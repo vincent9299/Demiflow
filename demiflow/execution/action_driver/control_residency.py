@@ -51,7 +51,7 @@ class DriverControlResidency:
 
     def retained_bytes(self):
         return owned_control_memory(tuple(getattr(self.execution, field) for field in _RETAINED_FIELDS),
-                                    maximum=self.budget.capacity_bytes)
+                                    maximum=self.budget.capacity_bytes, unique=True)
 
     def frame_admission(self, endpoint):
         return _FrameAdmission(self, endpoint)
@@ -92,7 +92,9 @@ class DriverControlResidency:
         self._route_event(hold, event.kind, event.payload)
 
     def _route_event(self, hold, kind, payload):
-        lane = 'completion' if control_completion(kind, payload) else 'control'
+        if not control_completion(kind, payload):
+            return False
+        lane = 'completion'
         try:
             return self.budget.transfer(hold, lane=lane, size=hold.size)
         except DataflowError as error:
@@ -161,6 +163,11 @@ class DriverControlResidency:
         hold = self._events.get(id(event))
         if hold is None:
             return None
+        # All carrier parsing has returned before the original service takes
+        # this DTO. Its closed request/handler/reply demand replaces that
+        # completed peak; neither the received DTO nor its future ACK is freed.
+        if size < hold.size:
+            hold.shrink_to(size)
         # A permanently oversized object is an explicit budget error. Only
         # temporary occupancy leaves the original received request deferred.
         if not self.budget.transfer(hold, lane=lane, size=size):
@@ -168,6 +175,19 @@ class DriverControlResidency:
         del self._events[id(event)]
         self._received_values.pop(id(hold), None)
         return hold
+
+    def prepare_event(self, event):
+        """Admit the current FIFO handler before it can retain new metadata.
+
+        Later ordinary frames stay with ingress. They cannot take the space
+        this handler needs to transfer its already admitted input into state.
+        Actual returns retain their separate completion room.
+        """
+        hold = self._events.get(id(event))
+        if hold is None:
+            return True  # Final ACKs borrow their still-live original frame.
+        lane = 'completion' if control_completion(event.kind, event.payload) else 'control'
+        return self.budget.transfer(hold, lane=lane, size=hold.size)
 
     def reserve_retained(self, value, *, copies=1):
         """Before creating new dispatch/restore maps, keep their actual shape."""

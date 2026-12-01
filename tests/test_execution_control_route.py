@@ -46,7 +46,8 @@ def test_settled_scheduler_event_retires_only_after_its_actual_handler(kind):
     execution = SimpleNamespace(_polled_events=deque((event,)),
         _validate_event=lambda value: None,
         _handle_execution_control=lambda value: calls.append(('handled', value)),
-        _control_residency=SimpleNamespace(finish_event=lambda value: calls.append(('finished', value))))
+        _control_residency=SimpleNamespace(prepare_event=lambda value: True,
+            finish_event=lambda value: calls.append(('finished', value))))
     assert DataflowExecution._settle_polled_controls(execution) is None
     assert calls == [('handled', event), ('finished', event)]
 
@@ -60,6 +61,6 @@ def test_failed_scheduler_handler_keeps_its_original_event_hold():
     retired = []
     execution = SimpleNamespace(_polled_events=deque((event,)),
         _validate_event=lambda value: None, _handle_execution_control=failed,
-        _control_residency=SimpleNamespace(finish_event=retired.append))
+        _control_residency=SimpleNamespace(prepare_event=lambda value: True, finish_event=retired.append))
     assert DataflowExecution._settle_polled_controls(execution) is failure
     assert not retired

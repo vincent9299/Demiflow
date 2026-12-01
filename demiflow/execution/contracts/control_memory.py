@@ -174,13 +174,15 @@ def journal_request_memory(event, *, maximum, shared_failures=False):
     return ControlMemory(retained, 4 * body, reply, completion)
 
 
-def owned_control_memory(value, *, maximum):
+def owned_control_memory(value, *, maximum, unique=False):
     """Pure resident bound for original platform DTOs and internal containers.
 
     This walks existing objects, never encodes/thaws them and never calls a
     business object's methods. Internal owner maps may use tuple identity keys;
     those are counted just like their values. Repeated references are charged
-    independently so replacement/copying cannot make an alias a free object.
+    independently for copy admission. ``unique`` measures an already retained
+    owner graph: aliases are one actual allocation, and the identity walk's
+    own bounded dictionary/ID workspace is included in the returned charge.
     """
     from dataclasses import fields
     from .dataflow_codec import _WIRE_TYPES
@@ -188,14 +190,23 @@ def owned_control_memory(value, *, maximum):
     from .request_budget import RequestBudgetDeclaration
     allowed = {entry[0] for entry in _WIRE_TYPES.values()} | {ResourceProfile, RequestBudgetDeclaration}
     nodes = 0
+    seen = {} if unique else None
 
     def visit(item, depth):
         nonlocal nodes
         nodes += 1
         if nodes > 65536 or depth > 48:
             raise DataflowError('BUDGET_EXCEEDED', 'Control metadata exceeds its closed structural budget')
+        if seen is not None:
+            if id(item) in seen:
+                return 0
+            # Bound the traversal workspace before adding an identity. The
+            # dict slot and retained integer ID together fit this allowance.
+            if 256 + 128 * (len(seen) + 1) > maximum:
+                raise DataflowError('BUDGET_EXCEEDED', 'Control identity walk exceeds original resident room')
+            seen[id(item)] = None
         kind = type(item)
-        size = 256
+        size = 256 + (128 if seen is not None else 0)
         if kind is str:
             size += 4 * len(item)
         elif kind is bytes:
@@ -209,12 +220,17 @@ def owned_control_memory(value, *, maximum):
                 raise DataflowError('INVALID_CONTRACT', 'Control metadata requires finite numbers')
         elif kind in (dict, MappingProxyType):
             size += 128 * len(item)
+            if kind is dict:
+                import sys
+                size = max(size, sys.getsizeof(item) + (128 if seen is not None else 0))
             for key, child in item.items():
                 size += visit(key, depth + 1) + visit(child, depth + 1)
                 if size > maximum:
                     break
         elif kind in (tuple, list, set, frozenset):
             size += 128 * len(item)
+            import sys
+            size = max(size, sys.getsizeof(item) + (128 if seen is not None else 0))
             for child in item:
                 size += visit(child, depth + 1)
                 if size > maximum:
@@ -232,4 +248,7 @@ def owned_control_memory(value, *, maximum):
 
     if type(maximum) is not int or maximum <= 0:
         raise ValueError('Control metadata requires its original byte ceiling')
-    return visit(value, 0)
+    result = visit(value, 0) + (256 if seen is not None else 0)
+    if result > maximum:
+        raise DataflowError('BUDGET_EXCEEDED', 'Control metadata exceeds original resident room')
+    return result

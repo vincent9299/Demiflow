@@ -1626,6 +1626,12 @@ class DataflowExecution:
                     continue
                 try:
                     self._validate_event(event)
+                    if (self._control_residency is not None and event.kind not in JOURNAL_EVENT_KINDS
+                            and not self._control_residency.prepare_event(event)):
+                        events.append(event)
+                        if event.kind in ordered:
+                            blocked.add(owner)
+                        continue
                     if event.kind in EXECUTION_SHARE_EVENTS:
                         self._handle_execution_control(event)
                     elif event.kind in JOURNAL_EVENT_KINDS:
@@ -1720,6 +1726,10 @@ class DataflowExecution:
             event = self._polled_events.popleft()
             try:
                 self._validate_event(event)
+                if (self._control_residency is not None and event.kind not in JOURNAL_EVENT_KINDS
+                        and not self._control_residency.prepare_event(event)):
+                    self._polled_events.append(event)
+                    continue
                 if event.kind in EXECUTION_SHARE_EVENTS:
                     self._handle_execution_control(event)
                 elif event.kind in JOURNAL_EVENT_KINDS:
@@ -3217,6 +3227,9 @@ class DataflowExecution:
     def _drain_worker_observations(self, endpoint):
         for event in endpoint.take_cleanup_observations():
             self._validate_event(event)
+            if self._control_residency is not None and not self._control_residency.prepare_event(event):
+                self._polled_events.append(event)
+                continue
             self._handle_event(event)
             if self._control_residency is not None:
                 self._control_residency.finish_event(event)
