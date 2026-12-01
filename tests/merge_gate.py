@@ -103,6 +103,7 @@ GUARDS = (
     'tests/test_output_combine_v4.py',
     'tests/test_output_v4_closure.py',
     'tests/test_checkpoint_publication_membership.py',
+    'tests/test_checkpoint_trigger_contract.py',
     'tests/test_chunk_publication_capture.py',
     'tests/test_drained_terminal_output.py',
     'tests/test_chunk_work_release.py',

@@ -1512,9 +1512,10 @@ class DataflowExecution:
         # A finite input may already be completely committed while its join or
         # sort still emits many rows. Actual output/ACK progress must also drive
         # the original checkpoint policy; source-only progress stalls that cut.
-        if (progress > 0 and self._current_work_endpoints().keys() - self._done
-                and (progress >= self._policy.checkpoint_rows
-                     or (time.monotonic() - self._checkpoint_at) * 1000 >= self._policy.checkpoint_interval_ms)):
+        if self._checkpoint.should_checkpoint(progress_rows=progress,
+                pending_work_count=self._checkpoint_pending_work_count(),
+                elapsed_ms=max(0, int((time.monotonic() - self._checkpoint_at) * 1000)),
+                policy=self._policy):
             self.request_checkpoint()
         self._advance_cut()
         if not events and not replies:
@@ -1733,6 +1734,18 @@ class DataflowExecution:
                 elif first_error is None:
                     first_error = error
         return first_error
+
+    def _checkpoint_pending_work_count(self):
+        """Count original unconfirmed work, including released completion owners."""
+        count = sum(1 for key in self._phase_work_assignments
+                    if key not in self._pending_completions
+                    or not self._pending_completions[key]['committed'])
+        count += sum(1 for key, item in self._pending_completions.items()
+                     if key not in self._phase_work_assignments and not item['committed'])
+        # Ready inputs are bounded by the original domain window. Their source
+        # ownership and materials still join the same coordinator's frontier.
+        count += sum(len(state['ready']) for state in self._chunk_domains.values())
+        return count
 
     def _checkpoint_frontiers(self):
         """Aggregate partitions of each original logical occurrence, not depth."""

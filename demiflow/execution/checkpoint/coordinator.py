@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from demiflow.execution.checkpoint.commit import CommitCoordinator
 from demiflow.execution.contracts.dataflow import (
     ArtifactRef, CutContribution, CutRequest, PhysicalDataflow, RECOVERY_IMAGE_SCHEMA,
-    RecoveryImage, SourceCursor, recovery_material_lower_bound, thaw_json,
+    RecoveryImage, RuntimePolicy, SourceCursor, recovery_material_lower_bound, thaw_json,
 )
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import MAX_SINKS, MAX_STATES, RecoveryContractError, UnresolvedCommit, SourcePosition, document, identifier, identity
@@ -286,6 +286,25 @@ class DataflowCheckpointCoordinator:
         self.residency = None
         self._last_image = None
         self._last_boundary_proof = None
+
+    def should_checkpoint(self, *, progress_rows: int, pending_work_count: int,
+                          elapsed_ms: int, policy: RuntimePolicy, pressure: bool = False) -> bool:
+        """Decide whether unconfirmed work needs a periodic cut under its sealed policy.
+
+        Progress and elapsed time are nonnegative integers. Pending work includes
+        completed but unconfirmed work; pressure can protect a zero-output prefix.
+        This decision neither starts a capture nor authorizes a final checkpoint.
+        """
+        if (any(type(value) is not int or value < 0
+                for value in (progress_rows, pending_work_count, elapsed_ms))
+                or type(pressure) is not bool
+                or type(policy) is not RuntimePolicy or policy != self._physical.policy):
+            raise DataflowError('INVALID_CONTRACT', 'Checkpoint trigger requires original policy and bounded progress')
+        with self._lock:
+            if self._pending or pending_work_count == 0:
+                return False
+            return (pressure or progress_rows >= policy.checkpoint_rows
+                    or elapsed_ms >= policy.checkpoint_interval_ms)
 
     # -- internal helpers -------------------------------------------------
     def _check_open(self) -> None:
