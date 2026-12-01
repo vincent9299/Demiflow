@@ -147,6 +147,7 @@ def recover_published_gc(journal, fence, *, deadline=None):
 
 _REF_FIELDS = {'digest', 'size_bytes', 'store_id', 'key', 'media_type'}
 _LEAVES = {'application/octet-stream', 'application/vnd.demiflow.arrow-schema.v1',
+    'application/vnd.demiflow.record-selection-bits.v1',
     'application/vnd.demiflow.arrow-batch.v1', 'application/vnd.apache.arrow.stream',
     'application/vnd.demiflow.mapped-arrow-batch.v1', 'application/vnd.demiflow.record.v3',
     'application/x-demiflow-program-payload-v3', 'text/x-python', 'text/plain'}
@@ -511,6 +512,11 @@ class _Trace:
             from demiflow.execution.storage.streams import iter_kernel_images
             if media == WORK_COMPLETION_MEDIA:
                 self.work_completion(self.read_control_material(store, ref))
+            elif media == 'application/vnd.demiflow.record-selection.v1':
+                from demiflow.execution.contracts.record_selection import selection_roots
+                value = self.decode(self.read_control_material(store, ref))
+                for member in selection_roots(value, max_rows=self.bounds.max_output_rows):
+                    self.add(member)
             elif media in (LOCAL_BOUNDARY_MEDIA, LOCAL_BOUNDARY_MEDIA_V2):
                 raw = self.read_control_material(store, ref)
                 for dependency in local_boundary_roots(raw, bounds=self.bounds):

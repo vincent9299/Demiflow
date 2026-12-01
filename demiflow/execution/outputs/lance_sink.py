@@ -535,28 +535,39 @@ class _BatchSink:
                               request_key=prepared['request_key'], no_effect=prepared['no_effect']))
 
     def _verify_graph_no_effect(self, prepared):
-        no_effect = prepared['no_effect']
-        reference = prepared['reference']
+        no_effect, reference = prepared['no_effect'], prepared['reference']
         from demiflow.lance.storage import require_compatible_schema
-        if no_effect['reason'] != 'finish' or reference['uri'] != self.spec.uri:
-            raise DataflowError('CORRUPT_ARTIFACT', 'No-effect finish differs from the original target scope')
-        dataset = open_lance_dataset(self.spec.uri, reference['version'])
-        require_compatible_schema(dataset.schema, self.spec.schema)
+        batch = self.declaration['batch']
+        reason = 'finish' if batch['finish'] else 'empty_selection'
+        if no_effect['reason'] != reason or not batch['finish'] and batch.get('selected') != []:
+            raise DataflowError('CORRUPT_ARTIFACT', 'No-effect scope did not select an empty target range')
+        if reference is not None:
+            if reference['uri'] != self.spec.uri:
+                raise DataflowError('CORRUPT_ARTIFACT', 'No-effect reference differs from the original target')
+            dataset = open_lance_dataset(self.spec.uri, reference['version'])
+            require_compatible_schema(dataset.schema, self.spec.schema)
         scope, commit, sink = (no_effect[key] for key in (
             'previous_scope_key', 'previous_commit_id', 'previous_sink_id'))
         if scope is None:
-            if (commit is not None or sink is not None or self.spec.expected_version != dataset.version
-                    or self.spec.mode != 'append'):
-                raise DataflowError('CORRUPT_ARTIFACT', 'No-effect finish has no fixed Lance baseline')
+            if commit is not None or sink is not None:
+                raise DataflowError('CORRUPT_ARTIFACT', 'No-effect scope has a partial predecessor')
+            if reference is None:
+                if batch['finish'] or self.spec.mode not in {'create', 'overwrite'}:
+                    raise DataflowError('CORRUPT_ARTIFACT', 'No-effect scope lost its fixed target baseline')
+            elif self.spec.expected_version != reference['version'] or batch['finish'] and self.spec.mode != 'append':
+                raise DataflowError('CORRUPT_ARTIFACT', 'No-effect scope differs from its fixed Lance baseline')
             return None
         fact = self.scope.context.journal.latest_execution_commit(scope)
         if (fact is None or fact['status'] != 'acked' or fact['commit_id'] != commit
                 or sink != self.sink_id or sink not in fact['receipts']):
-            raise DataflowError('CORRUPT_ARTIFACT', 'No-effect finish has no original preceding receipt')
-        native = fact['receipts'][sink]['data']['native']
-        if (native is None or native['commit_id'] != commit or native['status'] != 'committed'
-                or native['data']['uri'] != self.spec.uri or native['data']['committed_version'] != dataset.version):
-            raise DataflowError('CORRUPT_ARTIFACT', 'No-effect finish differs from the preceding target receipt')
+            raise DataflowError('CORRUPT_ARTIFACT', 'No-effect scope has no original preceding receipt')
+        data = fact['receipts'][sink]['data']
+        native = data['native']
+        original = data['reference']
+        if native is not None:
+            original = dict(uri=native['data']['uri'], version=native['data']['committed_version'])
+        if original != reference:
+            raise DataflowError('CORRUPT_ARTIFACT', 'No-effect scope differs from its preceding confirmed reference')
         return native
 
     def commit(self, prepared, context):

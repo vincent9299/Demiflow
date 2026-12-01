@@ -230,6 +230,8 @@ def graph_write_configuration(operation):
     options = {'mode': operation.mode, 'commit_scope': operation.commit_scope,
                'request_policy': operation.request_policy}
     capabilities = describe_target(target, mode=operation.mode, commit_scope=operation.commit_scope)
+    if operation.output_ref is not None and not capabilities['output_ref']:
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Write target cannot provide a confirmed output reference')
     if operation.request_policy is not None and not capabilities['controlled_attempts']:
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Write target cannot control its actual request attempts')
     if type(target) is FileWriteTarget:
@@ -258,7 +260,8 @@ def graph_write_configuration(operation):
     else:
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Graph write requires a supported passive target declaration')
     document(declaration)
-    return {'target_kind': kind, 'target': declaration, **options}
+    return {'target_kind': kind, 'target': declaration, **options,
+            'write_selection': operation.when is not None, 'output_ref': operation.output_ref}
 
 
 def native_operator_declaration(operation):

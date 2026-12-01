@@ -1942,12 +1942,15 @@ class Dataset:
 
 
     def write(self, target, *, mode: str, commit_scope: str = "whole",
-              request_policy: str | None = None) -> Dataset:
+              request_policy: str | None = None, when=None, output_ref: str | None = None) -> Dataset:
         """Declare a write barrier and continue with its original Dataset rows.
 
         Native targets expose their actual create/append/overwrite/merge modes.
         A custom Datasink uses mode='write' and whole scope: its callback owns
         destination semantics and does not gain CAS or safe retry by adaptation.
+        ``when`` selects target rows while every original row continues downstream.
+        ``output_ref`` adds the confirmed target reference to selected rows; it
+        must not collide with an input field or belong to the target schema.
         """
         from .datasink import _require_graph_write_target
         from .plan import WriteOp
@@ -1959,7 +1962,13 @@ class Dataset:
             raise ValueError("Dataset.write commit_scope must be batch or whole")
         if request_policy is not None and (type(request_policy) is not str or not request_policy):
             raise ValueError("Dataset.write request_policy must be a nonempty reference")
-        operation = WriteOp(target, mode, commit_scope, request_policy)
+        if when is not None and not callable(when):
+            raise TypeError('Dataset.write when must be a callable predicate')
+        if output_ref is not None and (type(output_ref) is not str or not output_ref):
+            raise ValueError('Dataset.write output_ref must be a nonempty field name')
+        if output_ref is not None and output_ref in getattr(getattr(target, 'schema', None), 'names', ()):
+            raise ValueError('Dataset.write output_ref must be outside the target schema')
+        operation = WriteOp(target, mode, commit_scope, request_policy, when, output_ref)
         return Dataset(self._source, self._plan.append(operation), self._executor, self._stages)
 
 

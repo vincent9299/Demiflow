@@ -536,8 +536,13 @@ def invoke_batch(
     _check_stop(services)
     if spec.configuration.get('completion_barrier') == 'ordered_fixed_write':
         from demiflow.execution.outputs.write_operator import submit_write_batch
-        submit_write_batch(spec, records, services=services, ordinal=ordinal)
-        yield from records
+        from demiflow.execution.outputs.write_projection import choose_record, output_reference, project_record
+        choices = [choose_record(record, spec=spec, instance=instance, services=services) for record in records]
+        selected = [index for index, choice in enumerate(choices) if choice] if instance is not None else None
+        reply = submit_write_batch(spec, records, services=services, ordinal=ordinal, selected=selected)
+        reference = output_reference(reply, spec) if spec.configuration.get('output_ref') else None
+        for record, choice in zip(records, choices):
+            yield project_record(record, selected=choice, reference=reference, spec=spec, services=services)
         return
     kind = spec.kind
     cfg = spec.configuration

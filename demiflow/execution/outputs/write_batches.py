@@ -7,11 +7,11 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError, SourcePosition, UnresolvedCommit, document, identity
 from demiflow.execution.storage.segments import MATERIAL_RECORDS_MEDIA, RECORDS_MEDIA
 
-BATCH_SCHEMA = 'demiflow.write-batch.v1'
-_FIELDS = {'schema', 'finish', 'rows', 'data_ref'}
+BATCH_SCHEMA = 'demiflow.write-batch.v2'
+_FIELDS = {'schema', 'finish', 'rows', 'data_ref', 'selected'}
 
 
-def spool_batch(records, *, services, finish):
+def spool_batch(records, *, services, finish, selected=None):
     """Persist original record frames, with no row conversion at the worker."""
     from demiflow.execution.contracts.dataflow import stage_resident_bytes
     from demiflow.execution.contracts.record_codec import frame_parts, retained_record_bytes
@@ -34,7 +34,8 @@ def spool_batch(records, *, services, finish):
         media = MATERIAL_RECORDS_MEDIA if any(record.material_refs for record in records) else RECORDS_MEDIA
         ref = services.store.put(chunks(), max_bytes=bounds.max_batch_bytes, media_type=media)
     raw = document(dict(schema=BATCH_SCHEMA, finish=finish, rows=len(records),
-                        data_ref=asdict(ref) if ref is not None else None), bounds.max_control_bytes)
+                        data_ref=asdict(ref) if ref is not None else None,
+                        selected=selected), bounds.max_control_bytes)
     return services.store.put(iter((raw,)), max_bytes=len(raw), media_type='application/json')
 
 
@@ -62,9 +63,9 @@ class GraphWriteBatches:
     def _input(self, body, ref):
         import json
 
-        if ref.media_type != 'application/json' or ref.size_bytes > 2048:
+        if ref.media_type != 'application/json' or ref.size_bytes > self.bounds.max_control_bytes:
             raise DataflowError('INVALID_CONTRACT', 'Invalid original write batch manifest reference')
-        batch = json.loads(b''.join(self.store.read(ref, max_bytes=2048)))
+        batch = json.loads(b''.join(self.store.read(ref, max_bytes=self.bounds.max_control_bytes)))
         self._check_batch(batch)
         if batch['finish']:
             if not set(self.edge.producer_partitions) <= self.producer_eoi:
@@ -74,12 +75,19 @@ class GraphWriteBatches:
         return batch
 
     def _check_batch(self, batch):
-        if (type(batch) is not dict or set(batch) != _FIELDS or batch['schema'] != BATCH_SCHEMA
+        if (type(batch) is not dict
+                or not (set(batch) == _FIELDS and batch['schema'] == BATCH_SCHEMA
+                        or set(batch) == _FIELDS - {'selected'} and batch['schema'] == 'demiflow.write-batch.v1')
                 or type(batch['finish']) is not bool or type(batch['rows']) is not int
                 or not 0 <= batch['rows'] <= self.node.kernel.configuration['batch_size']
                 or batch['finish'] != (batch['rows'] == 0)
                 or batch['finish'] != (batch['data_ref'] is None)):
             raise DataflowError('INVALID_CONTRACT', 'Write batch manifest differs from its closed scope')
+        selected = batch.get('selected')
+        if selected is not None and (type(selected) is not list
+                or any(type(index) is not int or not 0 <= index < batch['rows'] for index in selected)
+                or selected != sorted(set(selected)) or batch['finish']):
+            raise DataflowError('INVALID_CONTRACT', 'Write selection differs from its original fixed members')
 
     def _bound_members(self, body, batch):
         from demiflow.execution.contracts.dataflow_kinds import NATIVE_BATCH_SCHEMA
@@ -128,6 +136,7 @@ class GraphWriteBatches:
         from demiflow.lance.storage import open_lance_dataset, require_compatible_schema
 
         ordinal = body['ordinal']
+        empty = batch.get('selected') == []
         if ordinal:
             previous = write_scope_id(self.action.action_id, self.node.occurrence_id,
                                       body['work_id'], ordinal - 1)
@@ -141,22 +150,30 @@ class GraphWriteBatches:
             if prior_batch['finish']:
                 raise DataflowError('FENCED', 'A completed batch writer cannot admit another batch')
             native = fact['receipts'][self.node.occurrence_id]['data']['native']
-            if native is None:
-                raise DataflowError('FENCED', 'Previous fixed write batch has no native target receipt')
-            data = native['data']
-            base = data.get('committed_version')
-            if type(base) is not int or data.get('uri') != self.target.uri:
+            prior_data = fact['receipts'][self.node.occurrence_id]['data']
+            reference = prior_data.get('reference')
+            if native is not None:
+                data = native['data']
+                base = data.get('committed_version')
+                reference = dict(uri=data.get('uri'), version=base)
+            if reference is not None and (type(reference['version']) is not int or reference['uri'] != self.target.uri):
                 raise DataflowError('FENCED', 'Previous batch has no original target version')
-            if batch['finish']:
-                return None, dict(uri=self.target.uri, version=base), (previous, fact['commit_id'])
-            return replace(self.target, mode='append', expected_version=base), None, (previous, fact['commit_id'])
+            needs_empty_target = (batch['finish'] and native is None
+                                  and self.target.mode in {'create', 'overwrite'})
+            if empty or batch['finish'] and not needs_empty_target:
+                return None, reference, (previous, fact['commit_id'])
+            effective = (replace(self.target, mode='append', expected_version=reference['version'])
+                         if native is not None else self.target)
+            return effective, None, (previous, fact['commit_id'])
         if self.target.expected_version is not None:
             baseline = open_lance_dataset(self.target.uri, None)
             if baseline.version != self.target.expected_version:
                 raise DataflowError('UNKNOWN_EFFECT', 'Original fixed Lance batch target version changed')
             require_compatible_schema(self.target.schema, baseline.schema)
-            if batch['finish'] and self.target.mode == 'append':
+            if empty or batch['finish'] and self.target.mode == 'append':
                 return None, dict(uri=self.target.uri, version=baseline.version), None
+        if empty:
+            return None, None, None
         return self.target, None, None
 
     def _adapter(self, declaration, scope_id):
@@ -182,7 +199,7 @@ class GraphWriteBatches:
             no_effect = None
             if spec is None:
                 parent_scope, parent_commit = previous if previous is not None else (None, None)
-                no_effect = dict(reason='finish', previous_scope_key=parent_scope,
+                no_effect = dict(reason='finish' if batch['finish'] else 'empty_selection', previous_scope_key=parent_scope,
                     previous_commit_id=parent_commit, previous_sink_id=sink_id if parent_scope is not None else None)
             effective = spec or self.target
             declaration = dict(schema=body['schema'], node_id=sink_id, sink_id=sink_id, request=body,
@@ -213,6 +230,11 @@ class GraphWriteBatches:
                 blocks = publication_blocks(manifest, store=self.store, bounds=bounds,
                     batch_rows=self.run.limits['batch_rows'], publication_workspace=bounds.max_resident_bytes,
                     publication_metadata=True)
+                from .write_projection import selected_blocks
+                members = None if batch.get('selected') is None else frozenset(batch['selected'])
+                choices = None if members is None else (index in members for index in range(batch['rows']))
+                blocks = selected_blocks(blocks, choices=choices,
+                    columns=self.target.schema.names if self.target.schema is not None else None, bounds=bounds)
                 try:
                     fact = coordinator.commit(1, outputs={sink_id: (sink, blocks)},
                                              position=SourcePosition(body['work_id'], body['ordinal'] + 1))

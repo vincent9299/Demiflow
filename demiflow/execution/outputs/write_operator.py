@@ -23,14 +23,14 @@ def write_scope_id(action, occurrence, work_id, ordinal):
     return identity([_SCHEMA, action, occurrence, _invocation(occurrence, work_id, ordinal)])
 
 
-def submit_write_batch(spec, records, *, services, ordinal, finish=False):
+def submit_write_batch(spec, records, *, services, ordinal, finish=False, selected=None):
     from .write_batches import spool_batch
 
     if type(ordinal) is not int or ordinal < 0 or spec.configuration['commit_scope'] != 'batch':
         raise DataflowError('INVALID_CONTRACT', 'Graph write invocation differs from its fixed batch scope')
     if (not records) != finish:
         raise DataflowError('INVALID_CONTRACT', 'Only the admitted input finish may submit an empty batch')
-    manifest = spool_batch(records, services=services, finish=finish)
+    manifest = spool_batch(records, services=services, finish=finish, selected=selected)
     return _submit_write(spec, manifest, services=services, ordinal=ordinal, scope='batch')
 
 
@@ -144,15 +144,86 @@ class GraphWriteService:
                 except UnresolvedCommit as exc:
                     raise DataflowError('UNKNOWN_EFFECT', 'Original batch write effect cannot be established') from exc
             finite = self.execution._exchange.finite_seals.get(spec.channel_id)
+            selection = None
+            if node.kernel.configuration.get('write_selection'):
+                from .write_projection import read_selection, selection_bits
+                selection, manifest, _ = read_selection(manifest, store=self.store, bounds=self.bounds)
+                # Authenticate the complete selection before any target is opened.
+                for _ in selection_bits(selection, store=self.store, bounds=self.bounds):
+                    self.run.check_stop()
             residency = self.execution._checkpoint.residency or {}
             completed = set(residency.get('completed_stages', ()))
             if residency.get('phase_complete'):
                 completed.update(residency.get('active_stages', ()))
-            if (manifest != finite or residency.get('finite_seals', {}).get(spec.channel_id) != asdict(manifest)
-                    or producer_stage not in completed):
-                raise DataflowError('FENCED', 'Graph write input has no ACKed complete finite handoff')
+            phase_proof = (manifest == finite
+                and residency.get('finite_seals', {}).get(spec.channel_id) == asdict(manifest)
+                and producer_stage in completed)
+            if not phase_proof and not self._confirmed_producers(manifest, spec, producer_stage, body['partition']):
+                # A later output cut can retire that producer phase. It cannot
+                # recreate first-publication admission, but an already prepared
+                # original scope still owns its exact input and target identity.
+                from demiflow.execution.journal.dataflow_stage_facts import stream_scope
+                from demiflow.execution.storage.gc import validate_material_closure
+                config = thaw_json(node.kernel.configuration)
+                original = stream_scope(self.run.journal, self.action.action_id, command.operation_id)
+                expected = dict(schema=_SCHEMA, node_id=node.occurrence_id, request=body,
+                    target=config['target'], options={key: config[key]
+                        for key in ('mode', 'commit_scope', 'request_policy')})
+                fact = self.run.journal.latest_execution_commit(command.operation_id)
+                if (original != expected or fact is None or fact['status'] == 'pending'
+                        or fact['prepared'] is None):
+                    raise DataflowError('FENCED', 'Graph write input has no ACKed complete finite handoff')
+                original_input = self._manifest(manifest, spec, body['partition'])
+                if selection is not None and selection['rows'] != original_input['total_rows']:
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Original write selection input range changed')
+                validate_material_closure(self.run, self.bounds, (ArtifactRef(**body['manifest']),))
             self.execution._scheduler.admit_publication()
-            return self._commit(command, body, node, spec, manifest)
+            return self._commit(command, body, node, spec, manifest, selection=selection)
+
+    def _confirmed_producers(self, ref, spec, stage_id, partition):
+        """Consume 13's original whole-work ACK and 11's existing finite proof."""
+        from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id, decode_wire
+        from demiflow.execution.exchange.dataflow_channels import (
+            finite_scope_members, read_completion_frontiers, channel_producer_completions,
+        )
+        from demiflow.execution.storage.gc import validate_material_closure
+
+        image = self.execution._checkpoint._last_image or self.execution._restore_image
+        if image is None:
+            return False
+        fact = self.run.journal.execution_commit(image.commit_id)
+        if fact is None or fact['status'] != 'acked' or fact['action_id'] != self.action.action_id:
+            return False
+        physical, bounds = self.execution._physical, self.execution._physical.bounds
+        if image.cut.plan_revision != physical.plan_revision:
+            return False
+        members = {member['partition_id']: member for member in finite_scope_members(
+            ref, spec, target=partition, store=self.store, bounds=bounds)}
+        if set(members) != set(spec.producer_partitions):
+            return False
+        for producer, member in members.items():
+            work = compute_whole_work_id(self.action.action_id, physical.plan_revision, stage_id, producer)
+            completion_ref = image.completed_work.get(work)
+            if completion_ref is None:
+                return False
+            completion = decode_wire(b''.join(self.store.read(completion_ref, max_bytes=bounds.max_control_bytes)),
+                                     type_name='WorkCompletion', bounds=bounds)
+            if ((completion.run_id, completion.action_id, completion.plan_id, completion.plan_revision,
+                 completion.stage_id, completion.partition_id, completion.work_id) !=
+                    (self.run.ref.run_id, self.action.action_id, physical.plan_id, physical.plan_revision,
+                     stage_id, producer, work) or completion.completion_reason != 'source_exhausted'):
+                return False
+            frontier = read_completion_frontiers(completion, physical=physical, store=self.store,
+                                                 bounds=bounds).get(spec.channel_id)
+            if frontier is None or not frontier['emitted_eoi']:
+                return False
+            finished = channel_producer_completions(frontier['channel_state'])
+            if (len(finished) != 1 or finished[0].partition_id != producer
+                    or asdict(finished[0].manifest_ref) != member['manifest_ref']
+                    or finished[0].last_sequence != member['last_sequence']):
+                return False
+        validate_material_closure(self.run, bounds, (ref,))
+        return True
 
     def _authorized(self, command, body, lease, work_id, partition_id):
         target = self._targets.get(command.node_id)
@@ -188,7 +259,7 @@ class GraphWriteService:
             original = batch.verify_recovery(image) or original
         return original
 
-    def _commit(self, command, body, node, spec, ref):
+    def _commit(self, command, body, node, spec, ref, *, selection=None):
         from demiflow.data.datasink import FileWriteTarget
         from demiflow.execution.checkpoint.commit import CommitCoordinator
         from demiflow.execution.pipeline.run_context import RunAction, payload_scope
@@ -219,7 +290,16 @@ class GraphWriteService:
             program = verify_dataflow_program(node.program_ref,
                 expected_pin=pin['programs'][node.occurrence_id], store=self.store, bounds=bounds)
             target = program.value
-            if program.kind != 'sink' or target.recovery_identity() != config['target']:
+            if config.get('write_selection'):
+                from demiflow.data.plan import CallableSpec
+                from demiflow.execution.operator_bindings.write_selection import WriteSelection
+                if (program.kind != 'callable' or type(target) is not CallableSpec
+                        or target.target is not WriteSelection):
+                    raise DataflowError('INVALID_CONTRACT', 'Write selector has no original target declaration')
+                target = target.constructor_kwargs['target']
+            elif program.kind != 'sink':
+                raise DataflowError('INVALID_CONTRACT', 'Custom write has no original sink program')
+            if target.recovery_identity() != config['target']:
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'Custom target differs from its sealed declaration')
             from demiflow.execution.outputs.sinks import custom_sink_id
             sink_id = custom_sink_id(target)
@@ -234,7 +314,10 @@ class GraphWriteService:
         limits = dict(memory_bytes=bounds.max_resident_bytes,
                       max_row_bytes=bounds.max_row_bytes, max_batch_bytes=bounds.max_batch_bytes)
         with payload_scope(self.run, None, owner_limits=limits):
-            sink = resolve_native_target(scope, target, write_options=options, schema_merge_disk_bytes=disk_bytes)
+            from .write_projection import NoEffectSink
+            sink = (NoEffectSink(scope, sink_id) if selection is not None and selection['selected'] == 0
+                    and config['mode'] not in {'create', 'overwrite'}
+                    else resolve_native_target(scope, target, write_options=options, schema_merge_disk_bytes=disk_bytes))
             coordinator = CommitCoordinator(scope)
             existing = self.run.journal.latest_execution_commit(scope_id)
             try:
@@ -242,10 +325,16 @@ class GraphWriteService:
                     fact, = coordinator.recover({sink_id: sink})
                 else:
                     manifest = self._manifest(ref, spec, body['partition'])
+                    if selection is not None and selection['rows'] != manifest['total_rows']:
+                        raise DataflowError('CORRUPT_ARTIFACT', 'Write selection changed the original input size')
                     from demiflow.execution.outputs.sinks import publication_blocks
                     blocks = publication_blocks(manifest, store=self.store, bounds=bounds,
                         batch_rows=self.run.limits['batch_rows'],
                         publication_workspace=bounds.max_resident_bytes, publication_metadata=True, finite=True)
+                    from .write_projection import selected_blocks, selection_bits
+                    blocks = selected_blocks(blocks,
+                        choices=selection_bits(selection, store=self.store, bounds=bounds) if selection is not None else None,
+                        columns=getattr(getattr(target, 'schema', None), 'names', None), bounds=bounds)
                     try:
                         fact = coordinator.commit(1, outputs={sink_id: (sink, blocks)},
                             position=SourcePosition(body['work_id'], manifest['total_rows']))

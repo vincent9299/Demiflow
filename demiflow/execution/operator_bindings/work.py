@@ -108,6 +108,10 @@ def bind_work(instance, spec: KernelSpec, *, occurrence: str, services: RuntimeS
 
     from demiflow.data.result_cache import CacheCall
 
+    from .write_selection import WriteSelection
+    if type(instance) is WriteSelection:
+        instance.bind_state(state_binding(), services.bounds.max_state_bytes)
+
     if isinstance(instance, CacheCall):
         state = state_binding()
         restriction = instance.validate_runtime_state(state.parallelism)

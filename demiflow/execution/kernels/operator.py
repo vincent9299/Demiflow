@@ -744,7 +744,7 @@ class OperatorKernel:
             return
         self._validate_profile()
         try:
-            if self._spec.kind in _INSTANCE_KINDS:
+            if self._spec.kind in _INSTANCE_KINDS or self._spec.configuration.get('write_selection'):
                 count = self._concurrency if self._worker_scope else 1
                 self._instances = [None] * count
                 key = self._spec.configuration.get('program')
@@ -1311,7 +1311,8 @@ class OperatorKernel:
         self._batch_ordinal += 1
         if self._calls is None:
             yield from self._emit(preserve_block(invoke_batch(self._spec, batch,
-                instance=None if self._fixed_write_batch else self._slot_instance(0),
+                instance=(None if self._fixed_write_batch and not self._spec.configuration.get('write_selection')
+                          else self._slot_instance(0)),
                 services=self._services, schemas=self._schemas, ordinal=ordinal,
                 observe=self.observations.observe, observe_dead=self.observations.dead_batch), batch[0].block_partition))
         else:
@@ -1562,11 +1563,45 @@ class OperatorKernel:
         elif kind == 'WriteOp':
             from contextlib import closing
             from demiflow.execution.outputs.write_operator import submit_write
+            from demiflow.execution.outputs.write_projection import (
+                choose_record, output_reference, project_record, read_selection, seal_selection, selection_bits,
+            )
 
             port = self._ports[self._port_order[0]]
-            submit_write(self._spec, port.whole_seal(), services=self._services, ordinal=0)
+            manifest = port.whole_seal()
+            selection = None
+            if self._spec.configuration.get('write_selection'):
+                manifest = self._finish_cursor.get('selection')
+                if manifest is None:
+                    manifest = seal_selection(port, spec=self._spec, instance=self._slot_instance(0), services=services)
+                    self._finish_cursor['selection'] = manifest
+                selection, original, bits = read_selection(manifest, store=services.store, bounds=services.bounds)
+                if original != port.whole_seal() or selection['rows'] != port.count:
+                    raise _err('INCOMPATIBLE_HISTORY', 'Write selection changed its original finite input')
+                for ref in (manifest, bits):
+                    if ref not in self._spool_owner_refs:
+                        services.store.retain(ref, owner=_SPOOL_OWNER)
+                        self._spool_owner_refs.append(ref)
+            elif self._spec.configuration.get('output_ref'):
+                with closing(port.records()) as records:
+                    for record in records:
+                        choose_record(record, spec=self._spec, instance=None, services=services)
+            reply = submit_write(self._spec, manifest, services=services, ordinal=0)
+            reference = output_reference(reply, self._spec) if self._spec.configuration.get('output_ref') else None
+            choices = selection_bits(selection, store=services.store, bounds=services.bounds) if selection else None
             with closing(port.records()) as records:
-                yield from self._emit(records)
+                def projected():
+                    for record in records:
+                        choice = True if choices is None else next(choices)
+                        yield project_record(record, selected=choice, reference=reference,
+                                             spec=self._spec, services=services)
+                    if choices is not None and next(choices, None) is not None:
+                        raise _err('CORRUPT_ARTIFACT', 'Write selection exceeds original finite output')
+                try:
+                    yield from self._emit(projected())
+                finally:
+                    if choices is not None:
+                        choices.close()
         elif kind == 'AggregateOp':
             from demiflow.execution.kernels.aggregate import finish_aggregate
             yield from self._emit(iter((finish_aggregate(self._ports['main'], spec=self._spec, services=services),)))
@@ -1876,11 +1911,27 @@ class OperatorKernel:
         self._finish_cursor = None
         cursor = image.get('finish_cursor')
         if cursor is not None:
+            fields = {'port', 'emitted'}
+            if self._spec.kind == 'WriteOp' and self._spec.configuration.get('write_selection'):
+                fields |= {'selection'}
             if (not self.finish_replayable or type(cursor) is not dict
-                    or set(cursor) != {'port', 'emitted'} or cursor['port'] not in self._ports
+                    or set(cursor) != fields or cursor['port'] not in self._ports
                     or type(cursor['emitted']) is not int or not 0 <= cursor['emitted'] <= self._emitted
                     or not all(port.eoi for port in self._ports.values())):
                 raise _err('INCOMPATIBLE_HISTORY', 'invalid finite output recovery frontier')
+            if 'selection' in cursor:
+                from demiflow.execution.outputs.write_projection import read_selection, selection_bits
+                selection, original, bits = read_selection(cursor['selection'], store=self._services.store,
+                                                           bounds=self._services.bounds)
+                port = self._ports[cursor['port']]
+                if original != port.whole_seal() or selection['rows'] != port.count:
+                    raise _err('INCOMPATIBLE_HISTORY', 'Restored selection changed the original input')
+                for _ in selection_bits(selection, store=self._services.store, bounds=self._services.bounds):
+                    self._services.check_stop()
+                for ref in (cursor['selection'], bits):
+                    if ref not in self._spool_owner_refs:
+                        self._services.store.retain(ref, owner=_SPOOL_OWNER)
+                        self._spool_owner_refs.append(ref)
             self._finish_cursor = dict(cursor)
             self._skip = cursor['emitted']
         self.aggregate_state = image["aggregate_state"]

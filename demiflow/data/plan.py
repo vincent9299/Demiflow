@@ -454,6 +454,8 @@ class WriteOp(LogicalOp):
     mode: str
     commit_scope: str
     request_policy: str | None
+    when: object | None = None
+    output_ref: str | None = None
 
 
 @dataclass(frozen=True)
