@@ -314,6 +314,50 @@ def pending_capture_limits(graph, stages, bounds):
         ingress=quota, codec=16 * quota))
 
 
+def _finite_entry_counts(graph, *, bounds):
+    """Upper entry counts from sealed source extents and whole-call bounds.
+
+    This does not read a source or infer its width from a sample. Unknown
+    extents/outputs keep the original window. An EOI invocation is counted
+    separately; a partial batch still reserves its complete output vector.
+    """
+    from demiflow.execution.kernels.dataflow import invocation_output_bound
+    nodes = {node.occurrence_id: node for node in graph.nodes}
+    parents = {occ: [] for occ in nodes}
+    for edge in graph.edges:
+        parents[edge.consumer].append(edge.producer)
+    outputs, inputs, visiting = {}, {}, set()
+    def count(occ):
+        if occ in outputs:
+            return outputs[occ]
+        if occ in visiting:
+            return None
+        visiting.add(occ)
+        node = nodes[occ]
+        if node.kind == 'source':
+            cfg = node.kernel.configuration
+            value = cfg.get('row_count', cfg.get('count'))
+            if type(value) is not int or not 0 <= value < 2**63:
+                value = None
+            inputs[occ] = value
+        else:
+            counts = [count(parent) for parent in parents[occ]]
+            incoming = None if not counts or any(v is None for v in counts) else sum(counts)
+            inputs[occ] = incoming
+            bound = invocation_output_bound(node.kernel, bounds=bounds,
+                input_rows=checkpoint_batch_rows(node.kernel) or 1)
+            # One input can cause no more than one whole invocation, including
+            # batch/timer flushes. Keeping the full vector is conservative for
+            # partial batches and arbitrary bounded-many adapters alike.
+            value = None if incoming is None or bound is None else incoming * bound[0]
+        visiting.remove(occ)
+        outputs[occ] = value if value is None or value < 2**63 else None
+        return outputs[occ]
+    for occ in nodes:
+        count(occ)
+    return inputs
+
+
 def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds, chunk_policy=None):
     """Derive the same hard window from sealed facts for planning and execution.
 
@@ -345,6 +389,7 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
     if graph.jobs or len(stages) < 2:
         return None
     dynamic = pending_capture_limits(graph, stages, bounds) if chunk_policy is None else None
+    finite_counts = _finite_entry_counts(graph, bounds=bounds) if dynamic is not None else {}
     nodes = {node.occurrence_id: node for node in graph.nodes}
     chunk_units = (None if chunk_policy is None else
                    _chunk_stage_admission_units(graph, stages, chunk_policy, bounds))
@@ -477,6 +522,14 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
             64 // max(1, deliveries),
             bounds.max_pending_events // max(1, 2 * deliveries),
             bounds.max_pending_events // max(1, per_entry))
+        if dynamic is not None:
+            counts = [finite_counts.get(occ) for occ, _ in roots]
+            if all(value is not None for value in counts):
+                # Keep one real final-flush entry per batching root. This is
+                # a scheduling window only; no business batch is shortened.
+                finish_entries = sum(checkpoint_batch_rows(nodes[occ].kernel) is not None
+                                     for occ, _ in roots)
+                size = min(size, max(1, sum(counts) + finish_entries))
         if size < 1 or chunk_policy is not None and size != requested:
             return None  # A whole candidate chunk cannot be silently truncated.
         entries[stage.stage_id] = MappingProxyType(values)
@@ -534,8 +587,9 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
         # Partial batch membership may retain original peer roots. A batch
         # larger than the proved upstream body window needs ordinary execution;
         # a receipt cannot free those roots or grant extra publication space.
-        batches = [checkpoint_batch_rows(nodes[occ].kernel) for occ in stage.occurrences
-                   if checkpoint_batch_rows(nodes[occ].kernel) is not None]
+        batches = [min(checkpoint_batch_rows(nodes[occ].kernel), finite_counts[occ])
+                   if finite_counts.get(occ) is not None else checkpoint_batch_rows(nodes[occ].kernel)
+                   for occ in stage.occurrences if checkpoint_batch_rows(nodes[occ].kernel) is not None]
         if batches and incoming and max(batches) > min(value.rows for value in incoming.values()):
             return None
     return MappingProxyType(result)

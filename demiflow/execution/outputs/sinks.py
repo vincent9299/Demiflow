@@ -463,9 +463,10 @@ def publication_storage_bound(graph, stages, *, bounds):
     terminals = [node for node in graph.nodes if node.kind == 'terminal']
     ordinary = {'take', 'take_all', 'iter_rows', 'iter_batches', 'count', 'aggregate',
                 'schema', 'columns', 'size_bytes', 'materialize', 'run_stream', 'run'}
-    if (len(terminals) != 1 or terminals[0].kernel.kind not in ordinary
-            or any(n.kernel.kind == 'prompt' and n.kernel.configuration.get('response_format') == 'image'
-                   for n in graph.nodes)):
+    # Publication serializes the same bounded Record/material-reference
+    # grammar for every upstream adapter. External bodies keep their original
+    # material owner; 09 separately requires a complete upstream shape proof.
+    if len(terminals) != 1 or terminals[0].kernel.kind not in ordinary:
         return None
     owners = [stage for stage in stages if terminals[0].occurrence_id in stage.occurrences]
     if len(owners) != 1:
