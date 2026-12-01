@@ -2230,11 +2230,21 @@ class AggregateState:
 
 @dataclass(frozen=True)
 class DomainProof:
+    """One host's observed access and optional reclamation capability.
+
+    Ordinary durable reads do not imply deletion safety. An online capability
+    carries its original provider protocol and bounded identity document; 14
+    validates that provider's shape and 08 must actually prove its semantics.
+    """
     host_id: str
     store_id: str
     challenge_digest: str
     namespace_digest: str
     durable: bool
+    online_reclamation: bool = False
+    reclamation_protocol: str | None = None
+    root_identity: Mapping[str, Json] | None = None
+    capability_digest: str | None = None
 
     def __post_init__(self):
         _ident(self.host_id, "DomainProof.host_id")
@@ -2242,6 +2252,36 @@ class DomainProof:
         _sha256(self.challenge_digest, "DomainProof.challenge_digest")
         _sha256(self.namespace_digest, "DomainProof.namespace_digest")
         _bool(self.durable, "DomainProof.durable")
+        _bool(self.online_reclamation, "DomainProof.online_reclamation")
+        if not self.online_reclamation:
+            if any(value is not None for value in (
+                    self.reclamation_protocol, self.root_identity, self.capability_digest)):
+                raise _err('DomainProof without online reclamation cannot carry a capability')
+            return
+        if not self.durable:
+            raise _err('Online reclamation requires original durable access')
+        _ident(self.reclamation_protocol, 'DomainProof.reclamation_protocol')
+        _sha256(self.capability_digest, 'DomainProof.capability_digest')
+        if not isinstance(self.root_identity, _RuntimeMapping) or not self.root_identity:
+            raise _err('DomainProof requires its nonempty provider root identity')
+        raw = thaw_json(self.root_identity)
+        from .recovery_contract import document, identity, RecoveryContractError
+        try:
+            document(raw, 64 * 1024)
+            pending = [(raw, 0)]
+            while pending:
+                value, depth = pending.pop()
+                if depth > 8:
+                    raise RecoveryContractError('Reclamation identity exceeds depth budget')
+                if type(value) is dict:
+                    pending.extend((item, depth + 1) for item in value.values())
+                elif type(value) is list:
+                    pending.extend((item, depth + 1) for item in value)
+            if self.capability_digest != identity([self.reclamation_protocol, raw]):
+                raise RecoveryContractError('Reclamation capability digest differs')
+        except RecoveryContractError as exc:
+            raise _err(str(exc)) from exc
+        object.__setattr__(self, 'root_identity', _json_map(raw, 'DomainProof.root_identity'))
 
 
 @dataclass(frozen=True)

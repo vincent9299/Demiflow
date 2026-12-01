@@ -679,6 +679,10 @@ def _wire_fields(type_name, payload):
     original = _WIRE_TYPES[type_name][1]
     if type_name == 'HostDescriptor' and ('source_domains' in payload or 'online_reclamation_domains' in payload):
         return (*original, ('source_domains', _STRS), ('online_reclamation_domains', _STRS))
+    if type_name == 'DomainProof' and any(key in payload for key in (
+            'online_reclamation', 'reclamation_protocol', 'root_identity', 'capability_digest')):
+        return (*original, ('online_reclamation', _B), ('reclamation_protocol', _OI),
+                ('root_identity', _OJM), ('capability_digest', _OS))
     if type_name == 'ExchangeSpec' and 'chunk_domain_id' in payload:
         return (*original, ('chunk_domain_id', _S))
     if type_name in ('PartitionWork', 'WorkCompletion') and payload.get('chunk') is not None:
@@ -741,7 +745,9 @@ def _wire_fields(type_name, payload):
 def _frame_schema(type_name, payload):
     if (type_name == 'PhysicalDataflow' and payload.get('schema') == 'demiflow.physical_dataflow.v7'
             or type_name == 'HostDescriptor' and ('source_domains' in payload or 'online_reclamation_domains' in payload)
-            or type_name == 'ExchangeSpec' and 'chunk_domain_id' in payload):
+            or type_name == 'ExchangeSpec' and 'chunk_domain_id' in payload
+            or type_name == 'DomainProof' and any(key in payload for key in (
+                'online_reclamation', 'reclamation_protocol', 'root_identity', 'capability_digest'))):
         return 'demiflow.runtime_wire.v6'
     if type_name in ('WorkChunk', 'ChunkFrontier', 'ChunkPolicy'):
         return 'demiflow.runtime_wire.v6'
@@ -1171,6 +1177,9 @@ def _project_payload(value, type_name):
     if type_name == 'HostDescriptor' and not value.source_domains and not value.online_reclamation_domains:
         shape = {key: item for key, item in shape.items()
                  if key not in ('source_domains', 'online_reclamation_domains')}
+    if type_name == 'DomainProof' and not value.online_reclamation:
+        shape = {key: item for key, item in shape.items() if key not in (
+            'online_reclamation', 'reclamation_protocol', 'root_identity', 'capability_digest')}
     fields = _wire_fields(type_name, shape)
     payload = {}
     for name, spec in fields:
@@ -1521,6 +1530,8 @@ def _identity_project(value):
                      and value.chunk_domain_id is None)
             and not (isinstance(value, HostDescriptor) and field.name in {'source_domains', 'online_reclamation_domains'}
                      and not value.source_domains and not value.online_reclamation_domains)
+            and not (isinstance(value, DomainProof) and not value.online_reclamation and field.name in {
+                'online_reclamation', 'reclamation_protocol', 'root_identity', 'capability_digest'})
         }
     if isinstance(value, Mapping):
         return {key: _identity_project(item) for key, item in value.items()}
