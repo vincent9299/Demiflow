@@ -2,7 +2,7 @@
 import math
 from pathlib import Path
 from demiflow.services.inference_options import CALL_OPTION_DEFAULTS, normalize_call_options
-from demiflow.inference import request_admission_config
+from demiflow.inference import request_policy_reference
 
 
 def embedding_options(options=None):
@@ -89,8 +89,11 @@ def embedding_execution_config(*, batch_size=16, concurrency=1, queue_depth=None
         raise ValueError('flush_interval must be positive and finite')
     if max_requests is not None and (type(max_requests) is not int or max_requests < 1):
         raise ValueError('max_requests must be positive or None')
+    reference = request_policy_reference(request_policy)
+    from demiflow.inference import named_http_options
+    options = named_http_options(options, reference, transport='openai_compatible')
     return dict(batch_size=batch_size, concurrency=concurrency, queue_depth=queue_depth,
                 flush_interval=flush_interval, prefetch_batches=prefetch_batches,
                 max_requests=max_requests,
-                request_policy=request_admission_config(request_policy, concurrency=concurrency),
+                request_policy=reference,
                 options=embedding_options(options))

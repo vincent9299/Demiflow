@@ -50,19 +50,17 @@ class PromptFactory:
         actor._runtime.token_budget = settings.get('token_budget')
         policy = settings.get('request_policy')
         if policy is not None:
-            actor._request_policy = tuple(sorted(policy.items()))
+            actor._request_policy = policy
         return actor
 
 
 class EmbeddingFactory:
     def __new__(cls, declaration, policy):
         from demiflow.embeddings.runtime import EmbeddingActor
-        from demiflow.inference import resolve_request_gate as _resolve_request_gate
         if declaration.get('service') is not None:
             from demiflow.execution.operator_bindings.dataflow_managed_http import restore_worker_managed_http
             declaration = dict(declaration, service=restore_worker_managed_http(declaration['service']))
-        actor = EmbeddingActor(**declaration, request_gate=_resolve_request_gate(
-            policy=policy, gate=None, concurrency=declaration['concurrency']))
+        actor = EmbeddingActor(**declaration, request_gate=None)
         actor._request_policy = policy
         return actor
 

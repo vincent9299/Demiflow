@@ -25,10 +25,11 @@ def served_model_names(value):
     return [row[key] for row in rows]
 
 
-async def bounded_metadata_get(client, url):
+async def bounded_metadata_get(client, url, *, request_context=None):
     """Discovery/health documents are small; enforce the bound while reading."""
     import httpx
-    async with client.stream('GET',url) as response:
+    stream = client.stream if request_context is None else request_context
+    async with stream('GET',url) as response:
         response.raise_for_status(); raw=bytearray()
         async for chunk in response.aiter_bytes(chunk_size=65536):
             if len(raw)+len(chunk)>65536: raise ValueError('Service metadata exceeds 64 KiB')

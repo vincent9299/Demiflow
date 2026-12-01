@@ -57,6 +57,33 @@ class _Item:
     sent: bool = False
 
 
+class _EmptyDispatch(Exception):
+    pass
+
+
+class BatchDispatch:
+    """Original queue members, selected again only before the actual POST.
+
+    prepare and started run without yielding around sender admission. Cancelled
+    unsent rows disappear; once started, response positions cannot be regrouped.
+    """
+    def __init__(self, items):
+        self.items = items
+        self.selected = ()
+        self.sent = ()
+
+    def prepare(self):
+        self.selected = tuple(item for item in self.items if not item.result.cancelled())
+        if not self.selected:
+            raise _EmptyDispatch()
+        return [item.payload for item in self.selected]
+
+    def started(self):
+        self.sent = self.selected
+        for item in self.sent:
+            item.sent = True
+
+
 class BatchTransport:
     """A transport queue, not an executor: no retries, budgets or journal writes.
 
@@ -64,8 +91,9 @@ class BatchTransport:
     caller objects waiting for admission; one detached response per row remains
     owned by its existing client. In-flight batches are bounded by parallel.
     """
-    def __init__(self, options, send, *, create_task=None):
+    def __init__(self, options, send, *, create_task=None, controlled_send=False):
         self.options, self.send = batch_options(options), send
+        self.controlled_send = controlled_send
         self._create_task = create_task or asyncio.create_task
         self.queue = deque()
         self.bytes = 0
@@ -121,7 +149,7 @@ class BatchTransport:
                 candidate=self.queue[0]
                 if size+len(candidate.payload)+1>self.options['max_batch_bytes']: break
                 item=self.queue.popleft(); self.bytes -= len(item.payload)
-                item.sent=True; batch.append(item); size+=len(item.payload)+1
+                batch.append(item); size+=len(item.payload)+1
             self.condition.notify_all()
             return batch
 
@@ -130,9 +158,19 @@ class BatchTransport:
             batch=await self._take()
             if batch is None: return
             if not batch: continue
+            dispatch = BatchDispatch(batch)
             try:
-                results=await self.send([item.payload for item in batch])
+                if self.controlled_send:
+                    results = await self.send(dispatch)
+                    batch = dispatch.sent
+                else:
+                    payloads = dispatch.prepare()
+                    dispatch.started()
+                    batch = dispatch.sent
+                    results = await self.send(payloads)
                 if len(results)!=len(batch): raise ValueError('Batch response count differs')
+            except _EmptyDispatch:
+                continue
             except BaseException as exc:
                 for item in batch:
                     if not item.result.done():

@@ -106,6 +106,8 @@ def bind_model_services(instance: CallableInstance, spec: KernelSpec, *, service
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Unknown model kernel kind: ' + str(kind))
     from .request_diagnostics import bind_model_diagnostics
     bind_model_diagnostics(instance, services=services, node_id=node_id)
+    from .model_request_sender import bind_model_request_sender
+    bind_model_request_sender(instance, spec, services=services, node_id=node_id)
     return instance
 
 

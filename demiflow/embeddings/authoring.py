@@ -35,7 +35,7 @@ def normalize_embedding(arguments):
     if type(declaration) is not dict or set(declaration) != {'embedding_model'}:
         raise ValueError('Embedding model must use the original native EmbeddingModel value')
     values['model'] = normalize_model(declaration['embedding_model'])
-    if values['service'] is not None or values['request_gate'] is not None:
+    if values['service'] is not None:
         raise ValueError('Managed embedding requires an explicit HTTP endpoint and declarative request_policy')
     values.update(embedding_execution_config(**{k: values[k] for k in (
         'batch_size','concurrency','queue_depth','flush_interval','prefetch_batches',

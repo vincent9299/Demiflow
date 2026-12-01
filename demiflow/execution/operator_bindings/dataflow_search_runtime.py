@@ -82,7 +82,7 @@ class SearchEffects:
         if self.request_policy_ref is None:
             return
         from demiflow.services.sender_requests import SenderRequestAccess
-        from .search_request_route import SearchRequestRoute
+        from .http_request_route import HttpRequestRoute
         reference = self.request_policy_ref
         def check_active():
             self.check_stop()
@@ -91,7 +91,7 @@ class SearchEffects:
         control = await self.io.run(self.journal.sender_request_control)
         access = SenderRequestAccess(check_active, partial(self.journal.request_quota_shares, self.occurrence),
                                      self.journal.return_quota_shares)
-        self.route = SearchRequestRoute(control, access, reference)
+        self.route = HttpRequestRoute(control, access, reference)
         control.attach()
 
     def child_policy(self):

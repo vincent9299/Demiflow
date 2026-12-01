@@ -27,3 +27,29 @@ def resolve_request_gate(*, policy, gate, concurrency):
 
 
 __all__ = ['request_admission_config']
+
+
+def request_policy_reference(value):
+    """Validate a passive run policy name without constructing a request gate."""
+    if value is None:
+        return None
+    if type(value) is not str:
+        raise TypeError('request_policy must name a run request policy, not an adaptive dictionary or gate')
+    from demiflow.execution.contracts.recovery_contract import identifier
+    return identifier(value)
+
+
+def named_http_options(options, reference, *, transport):
+    """Seal a controllable HTTP path; explicit policies never inherit proxies."""
+    if reference is None:
+        return options
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    result = dict(options or {})
+    if (transport not in {'openai_compatible', 'azure_openai', 'systemone'}
+            or any(name in result for name in ('offline_dir', 'offline_store', 'codex_exec',
+                                               'codex_agent', 'cli', 'gateway'))):
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Named request policy requires a controlled actual HTTP sender')
+    if result.get('trust_env', False) is not False:
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Named request policy requires trust_env=False for actual egress proof')
+    result['trust_env'] = False
+    return result

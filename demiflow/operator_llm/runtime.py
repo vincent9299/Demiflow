@@ -111,6 +111,7 @@ class OperatorLLMRuntime:
         self._local = threading.local()
         self._diagnostics = None
         self._retain_call_output = True
+        self._request_sender = None
 
     def call(self, prompt_name: str, values: Mapping[str, Any]) -> dict[str, Any]:
         if resolve_prompt(self.config, prompt_name).response_format == 'image':
@@ -367,6 +368,7 @@ class AsyncOperatorLLMRuntime(OperatorLLMRuntime):
                 if type(client) is AsyncOperatorLLMClient:
                     client._create_service_task = self._create_service_task
                     client._diagnostics = self._diagnostics
+                    client._request_sender = self._request_sender
                 configure = getattr(client, 'configure_capacity', None)
                 if self.artifact_store is not None:client.artifact_store=self.artifact_store
                 if configure is not None:
@@ -479,6 +481,8 @@ class AsyncOperatorLLMRuntime(OperatorLLMRuntime):
             seen.add(id(resource))
             try: await resource.aclose()
             except BaseException as exc: errors.append(exc)
+        if not errors and self._request_sender is not None:
+            await self._request_sender.close()
         if errors: raise errors[0]
 
 
@@ -530,6 +534,12 @@ class PromptActor(BoundOperatorLLMMap):
         self._call_validations = {}
         self.environment = None
         self.label = operation.prompt_name
+
+    async def astart(self):
+        sender = self._runtime._request_sender
+        if sender is not None:
+            await sender.start()
+            self._runtime.request_gate = sender.adaptive_gate()
 
     async def __call__(self, row):
         try:

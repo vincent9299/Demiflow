@@ -50,6 +50,7 @@ class EmbeddingActor:
             service.bind(self.model)  # Validate endpoint binding without acquiring resources.
         self.request_gate = request_gate if request_gate is not None else RequestGate(concurrency)
         self._diagnostics = None
+        self._request_sender = None
         self._runtime = self  # StreamResources' shared native-model observation protocol.
         self._started = False
         self._pool = self._prepare_pool = self._client = self._owner = self._journal = None
@@ -73,6 +74,9 @@ class EmbeddingActor:
         if self._started:
             raise RuntimeError('Embedding node is already executing another action')
         self._started = True
+        if self._request_sender is not None:
+            await self._request_sender.start()
+            self.request_gate = self._request_sender.adaptive_gate() or self.request_gate
         if 'document' in self.inputs:
             from .documents import DocumentInputReader
             self._document_reader = DocumentInputReader(self.options)
@@ -109,9 +113,22 @@ class EmbeddingActor:
             sample.status(response[0])
             return response
 
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def _http_stream(self, encoded):
+        url = self.model.base_url.rstrip('/') + '/embeddings'
+        if self._request_sender is None:
+            async with self._client.stream('POST', url, content=encoded) as response:
+                yield response
+            return
+        async with self._request_sender.stream(self._client, 'POST', url, content=encoded,
+                timeout=self.options['timeout_s'], select=lambda: service_request_slot(self._owner),
+                rewrite=lambda endpoint: endpoint.rstrip('/') + '/embeddings' if endpoint else url) as response:
+            yield response
+
     async def _read_http(self, encoded):
-        async with self._client.stream('POST', self.model.base_url.rstrip('/') + '/embeddings',
-                                       content=encoded) as response:
+        async with self._http_stream(encoded) as response:
             content = bytearray()
             async for chunk in response.aiter_bytes(chunk_size=65536):
                 content.extend(chunk)
@@ -196,7 +213,10 @@ class EmbeddingActor:
         journal = self._journal
         started = time.monotonic()
         try:
-            async with service_request_slot(self._owner):
+            if self._request_sender is None:
+                async with service_request_slot(self._owner):
+                    status, raw = await self._http(encoded)
+            else:
                 status, raw = await self._http(encoded)
             record = await self._io(response_record, status, raw,
                                     _response=True)
@@ -297,6 +317,11 @@ class EmbeddingActor:
                     await resource.aclose()
                 except Exception as error:
                     errors.append(error)
+        if not errors and self._request_sender is not None:
+            try:
+                await self._request_sender.close()
+            except Exception as error:
+                errors.append(error)
         if self._pool is not None:
             try:
                 for pool in (self._pool, self._prepare_pool, self._response_pool):

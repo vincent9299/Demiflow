@@ -63,7 +63,7 @@ def routed_declaration(actor, target):
 
 
 def bind_routed_prompt(actor, *, services, node_id, configuration):
-    from demiflow.execution.operator_bindings.dataflow_model_journal import make_native_action_view, RemotePromptRecovery, _rebuild_request_gate
+    from demiflow.execution.operator_bindings.dataflow_model_journal import make_native_action_view, RemotePromptRecovery
     action = make_native_action_view(services, node_id=node_id)
     for name, child in actor.actors.items():
         if configuration['routes'][name].get('private_journal') is not None:
@@ -85,4 +85,3 @@ def bind_routed_prompt(actor, *, services, node_id, configuration):
         coordinator = child._runtime.coordinator
         coordinator.bind_execution(action.context, semantic_node)
         coordinator._native_group_journal = True
-        child._runtime.request_gate = _rebuild_request_gate(child, child._runtime.concurrency)

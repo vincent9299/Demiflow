@@ -57,11 +57,10 @@ def embedding_constructor_parameters(operation, actor):
         raise DataflowError('INVALID_CONTRACT', 'Managed embedding service was removed after declaration')
     policy = getattr(actor, '_request_policy', None)
     # Caller-owned gates have live state and cannot be silently discarded.
-    from demiflow.inference import resolve_request_gate as _resolve_request_gate
-    expected = _resolve_request_gate(policy=policy, gate=None, concurrency=actor.concurrency)
-    if expected is None:
-        from demiflow.services.request_limits import RequestGate
-        expected = RequestGate(actor.concurrency)
+    from demiflow.inference import request_policy_reference
+    request_policy_reference(policy)
+    from demiflow.services.request_limits import RequestGate
+    expected = RequestGate(actor.concurrency)
     if type(expected) is not type(actor.request_gate) or getattr(expected, 'policy', None) != getattr(actor.request_gate, 'policy', None):
         raise DataflowError('INVALID_CONTRACT', 'Embedding request gate differs from its declared policy')
     declaration = {name: getattr(actor, name) for name in (

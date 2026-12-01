@@ -57,6 +57,9 @@ def build_model_factory(operation: LogicalOp, *, program_ref: ArtifactRef | None
         kind, state, effect, role = 'embedding', 'none', 'journaled', 'remote_api'
         actor = getattr(operation.callable.target, '__self__', None)
         service = getattr(actor, 'service', None)
+        policy_ref = getattr(actor, '_request_policy', None)
+        if policy_ref is not None:
+            config['request_policy_ref'] = policy_ref
         if service is not None and service.gpus:
             config['managed_http_devices'] = {'indices': list(service.gpus),
                 'device_order': service.env.get('CUDA_DEVICE_ORDER')}
@@ -127,6 +130,9 @@ def lower_prompt_declaration(operation: LogicalOp, declaration, *, program_ref: 
     configuration = _json_config(model.configuration)
     configuration.update(concurrency=settings.get('concurrency', 1),
                          catch=[c.__module__ + '.' + c.__qualname__ for c in getattr(operation, 'catch', ())])
+    policy_ref = settings.get('request_policy')
+    if policy_ref is not None:
+        configuration['request_policy_ref'] = policy_ref
     state = model.state
     predicate = settings.get('when')
     if predicate is not None and model.kind == 'prompt' and state == 'none':
@@ -176,14 +182,18 @@ def compile_routed_prompt(operation, declaration, *, program_ref, bounds):
     children, limits, route, isolate, max_requests = declaration.constructor_args
     if any(child.constructor_args[1].get('service') is not None for child in children.values()):
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Owned Prompt route services require independent service placement')
-    models = {name: build_model_factory(child.constructor_args[0], program_ref=None, bounds=bounds)
-              for name, child in children.items()}
+    models = {name: lower_prompt_declaration(child.constructor_args[0], child,
+              program_ref=None, bounds=bounds) for name, child in children.items()}
     first = next(iter(models.values()))
     configuration = {'route': route, 'routes': {name: _json_config(model.configuration)
         for name, model in models.items()}, 'route_limits': limits,
         'isolate_route_failures': isolate, 'concurrency': operation.concurrency,
         'max_requests': max_requests,
         'catch': [c.__module__ + '.' + c.__qualname__ for c in operation.catch]}
+    refs = sorted({model.configuration['request_policy_ref'] for model in models.values()
+                   if 'request_policy_ref' in model.configuration})
+    if refs:
+        configuration['request_policy_refs'] = refs
     configuration['node_id'] = identity(['routed-prompt', configuration])
     from demiflow.execution.compiler_support.operator_policy import function_residency_kind
     state = 'nonrecoverable' if any('private_journal' in model.configuration for model in models.values()) else 'none'

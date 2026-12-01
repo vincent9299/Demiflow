@@ -1145,7 +1145,7 @@ class Dataset:
         self, *, model, inputs, output='embedding', batch_size=16,
         concurrency=1, queue_depth=None, flush_interval=None, prefetch_batches=0,
         call_output=None, error_output=None, options=None, max_requests=None,
-        service=None, request_gate=None, request_policy=None, label='map_embeddings',
+        service=None, request_policy: str | None=None, label='map_embeddings',
         node_concurrency: int | None = None, concurrency_group: str | None = None,
     ) -> "Dataset":
         """Encode images or text through a native, bounded async embedding node.
@@ -1170,30 +1170,27 @@ class Dataset:
         options.batch_decode_pixels additionally splits by aggregate image pixels;
         larger single images still obey max_decode_pixels without being resized.
         Groups run sequentially within a worker and retain independent journal
-        identities. request_gate can share fixed or adaptive request
-        admission. request_policy declares an operator-owned adaptive gate and
-        is mutually exclusive with request_gate. GPU placement remains explicit in service=VLLMService(...) or
+        identities. request_policy names the run's shared request policy. Its
+        adaptive settings control the original local HTTP gate; they never
+        replace the shared account, egress and target limits. GPU placement remains explicit in service=VLLMService(...) or
         ManagedHTTPService(...); None uses an external endpoint. Managed services
         start only on a journal miss and close at action exit. SQLite request
         journals preserve exact batches; uncertain calls require explicit recovery.
 
-        Execute with run_stream(), or materialize() before relational work/writers.
+        Trigger execution with run(), materialize() or the other consumption actions.
         Planned by the unified engine on either host. See docs/vectors.md for options and examples.
         """
         from ..embeddings.runtime import EmbeddingActor
         from ..embeddings import embedding_execution_config
-        from demiflow.inference import resolve_request_gate as _resolve_request_gate
         from ..planning.dataflow_declaration import validate_native_operation
         from .plan import EmbeddingMapOp
         execution = embedding_execution_config(batch_size=batch_size, concurrency=concurrency,
             queue_depth=queue_depth, flush_interval=flush_interval, prefetch_batches=prefetch_batches,
             max_requests=max_requests, request_policy=request_policy, options=options)
-        request_gate = _resolve_request_gate(policy=execution['request_policy'],
-                                             gate=request_gate, concurrency=concurrency)
         actor = EmbeddingActor(model=model, inputs=inputs, output=output,
             call_output=call_output, error_output=error_output, concurrency=concurrency,
             label=label, options=execution['options'], max_requests=max_requests,
-            service=service, request_gate=request_gate)
+            service=service, request_gate=None)
         from ..embeddings.flow_contract import freeze_declaration
         actor._request_policy = execution['request_policy']
         freeze_declaration(actor)
@@ -1262,7 +1259,7 @@ class Dataset:
         when=None, call_output: Optional[str] = None, error_output: Optional[str] = None,
         options: Mapping[str, Any] | None = None, temperature: float | None = None,
         max_requests: int | None = None,
-        service=None, request_policy=None, token_budget=None,
+        service=None, request_policy: str | None=None, token_budget=None,
         routes=None, route=None, isolate_route_failures=False, backend_options=None,
         node_concurrency: int | None = None, concurrency_group: str | None = None,
     ) -> "Dataset":
@@ -1293,8 +1290,9 @@ class Dataset:
         rows and retries. Checkpoint/recovery belongs to RunContext; this actor
         does not establish another result or request ledger. Repeating an action
         may repeat work; use materialize for in-run reuse. token_budget validates
-        rendered messages. request_policy currently retains its original policy
-        validation until named run policies are connected to actual senders.
+        rendered messages. request_policy names an ExecutionConfig request policy;
+        adaptive settings belong to that declaration, not to an operator-local
+        dictionary. Only the actual controlled HTTP transport consumes shares.
         """
         if 'journal_dir' in (options or {}):
             raise ValueError('map_prompt recovery is execution-owned; remove journal options')
@@ -1309,8 +1307,8 @@ class Dataset:
         if definition.response_format == 'image':
             from ..operator_llm.media import execution_options
             if (routes is not None or route is not None or isolate_route_failures
-                    or request_policy is not None or token_budget is not None):
-                raise ValueError('Image prompts do not support routing, request policies or token budgets')
+                    or token_budget is not None):
+                raise ValueError('Image prompts do not support routing or token budgets')
             if type(concurrency) is not int or not 1 <= concurrency <= 8:
                 raise ValueError('Image prompt concurrency must be in 1..8')
             if queue_depth is None:
@@ -1369,9 +1367,8 @@ class Dataset:
                            declared._stages+tuple(actors.values()))
         if route is not None or isolate_route_failures:
             raise ValueError('route/isolate_route_failures require routes')
-        from demiflow.inference import resolve_request_gate as _resolve_request_gate, request_admission_config
-        declared_request_policy = request_admission_config(request_policy, concurrency=concurrency)
-        request_gate = _resolve_request_gate(policy=request_policy, gate=None, concurrency=concurrency)
+        from demiflow.inference import request_policy_reference
+        declared_request_policy = request_policy_reference(request_policy)
         if isinstance(token_budget, Mapping):
             from ..operator_llm.tokens import input_budget
             token_budget = input_budget(token_budget, resource_root=getattr(self._executor, 'resource_root', Path.cwd()))
@@ -1383,7 +1380,9 @@ class Dataset:
             if any(key in (options or {}) for key in ('offline_dir', 'offline_store', 'codex_exec', 'codex_agent', 'cli')):
                 raise ValueError('Managed service requires online HTTP prompt execution')
         from ..operator_llm.http_options import merge_temperature_option
-        merged_options = merge_temperature_option(options, temperature)
+        from demiflow.inference import named_http_options
+        merged_options = named_http_options(merge_temperature_option(options, temperature),
+            declared_request_policy, transport=definition.model.transport)
         operation = self._prompt_operation(prompt, config=config, inputs=inputs,
             output=output, outputs=outputs, options=merged_options, max_requests=max_requests,
             backend_options=backend_options, concurrency=concurrency)
@@ -1408,13 +1407,8 @@ class Dataset:
             from ..operator_llm.http_options import validate_http_options
             validate_http_options({**(merged_options or {}),
                 'max_connections': (merged_options or {}).get('max_connections', concurrency)})
-        actor._runtime.request_gate = request_gate
         if declared_request_policy is not None:
-            # Immutable declaration, independent of the adaptive gate's mutable
-            # observations. Preserve the owned reference through serialization
-            # so replacing it with a caller-owned gate fails sealing.
-            actor._request_policy = tuple(sorted(declared_request_policy.items()))
-            actor._owned_request_gate = request_gate
+            actor._request_policy = declared_request_policy
         actor._runtime.token_budget = token_budget
         actor._runtime.concurrency = concurrency
         actor.when=when;actor.call_output=call_output;actor.error_output=error_output

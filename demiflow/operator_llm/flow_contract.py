@@ -47,8 +47,10 @@ def normalize_prompt(arguments):
         raise ValueError('Prompt requires exactly one of output or outputs')
     if any(result.get(k) is not None for k in ('service', 'routes', 'route')) or result['isolate_route_failures']:
         raise ValueError('This managed prompt contract requires a fixed external HTTP endpoint without routing or service construction')
-    from ..inference import request_admission_config
-    result['request_policy'] = request_admission_config(result.get('request_policy'), concurrency=result['concurrency'])
+    from ..inference import request_policy_reference
+    result['request_policy'] = request_policy_reference(result.get('request_policy'))
+    from ..inference import named_http_options
+    result['options'] = named_http_options(result['options'], result['request_policy'], transport='openai_compatible')
     if type(result['max_requests']) is not int or not 0 <= result['max_requests'] <= 2**40:
         raise ValueError('Managed prompt requires a finite nonnegative request budget <= 2**40')
     from .tokens import budget_declaration
@@ -104,7 +106,7 @@ def _native(prompt, inputs, output, outputs, options, maximum, when, call_output
             'call_output': call_output, 'error_output': error_output, 'token_budget': budget_declaration(budget)}
     # No-policy facts retain their historical bytes and identity.
     if request_policy is not None:
-        result['request_policy'] = dict(request_policy)
+        result['request_policy'] = request_policy
     return result
 
 
@@ -264,16 +266,11 @@ def prompt_facts(actor):
     prompt = resolve_prompt(op.config, op.prompt_name)
 
     prompt_service_declaration(actor)
-    from demiflow.services.adaptive_requests import AdaptiveRequestGate
-    from ..inference import request_admission_config
-    declaration = getattr(actor, '_request_policy', None)
-    policy = request_admission_config(dict(declaration), concurrency=runtime.concurrency) if declaration is not None else None
-    gate = runtime.request_gate
-    gate_matches = gate is None if policy is None else (
-        type(gate) is AdaptiveRequestGate
-        and gate is getattr(actor, '_owned_request_gate', None)
-        and gate.policy == policy and gate.concurrency == policy['max_concurrency']
-        and gate.state_path is None and gate.failures == 5 and gate.interval_s == 0)
+    from ..inference import request_policy_reference
+    policy = request_policy_reference(getattr(actor, '_request_policy', None))
+    # A plan carries only a name. Mutable gates are created from run bindings
+    # after the original Worker/work authority has been authenticated.
+    gate_matches = runtime.request_gate is None
     if (_value(prompt) != _value(resolve_prompt(runtime.config, op.prompt_name)) or _value(prompt) != _value(actor._prompt)
             or op.options != runtime.options or runtime.coordinator.max_requests != op.max_requests
             or actor.environment is not None
@@ -343,7 +340,7 @@ def prompt_constructor_settings(actor, operation):
     settings = {name: getattr(actor, name) for name in ('when', 'call_output', 'error_output', 'environment')}
     settings.update(concurrency=actor._runtime.concurrency,
                     token_budget=actor._runtime.token_budget,
-                    request_policy=dict(actor._request_policy) if hasattr(actor, '_request_policy') else None)
+                    request_policy=getattr(actor, '_request_policy', None))
 
     service = prompt_service_declaration(actor)
     if service is not None:

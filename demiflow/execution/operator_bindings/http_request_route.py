@@ -1,4 +1,4 @@
-"""Match a search child's actual HTTP route to its original request shares."""
+"""Match the actual domain HTTP route to its original declared request shares."""
 from urllib.parse import urlsplit
 
 from demiflow.execution.contracts.dataflow_errors import DataflowError
@@ -10,15 +10,16 @@ def _unsupported(message):
     return DataflowError('UNSUPPORTED_CAPABILITY', message)
 
 
-class SearchRequestRoute:
-    def __init__(self, control, access, policy_ref):
+class HttpRequestRoute:
+    def __init__(self, control, access, policy_ref, *, adaptive=False, select_resources=True):
         self.control, self.access, self.policy_ref = control, access, policy_ref
+        self.select_resources = select_resources
         self.resources = control.keys.bindings.resources
         self.policy = control.keys.bindings.policies.get(policy_ref)
         if self.policy is None:
-            raise DataflowError('FENCED', 'Search has no original request policy')
-        if self.policy.adaptive:
-            raise _unsupported('Search has no declared adaptive request controller')
+            raise DataflowError('FENCED', 'HTTP has no original request policy')
+        if self.policy.adaptive and not adaptive:
+            raise _unsupported('HTTP has no declared adaptive request controller')
         self.accounts = self._expand(self.policy.accounts)
         self.egresses = self._expand(self.policy.egresses)
         self.replicas = self._expand(self.policy.services)
@@ -26,16 +27,16 @@ class SearchRequestRoute:
         for name in self.accounts:
             account = self.resources[name]
             if account.credential_ref is None:
-                raise _unsupported('Search account requires a verifiable HTTP credential')
+                raise _unsupported('HTTP account requires a verifiable HTTP credential')
             value = account.credential_prefix + account.credential_ref.resolve()
             if len(value) > 4096 or any(not 32 <= ord(c) <= 126 for c in value):
-                raise DataflowError('INVALID_CONTRACT', 'Invalid resolved search account credential')
+                raise DataflowError('INVALID_CONTRACT', 'Invalid resolved HTTP account credential')
             self.credentials[name] = (account.credential_header.lower(), value)
         self.proxies = {}
         for name in self.egresses:
             egress = self.resources[name]
             if egress.egress_identity_kind != 'entry':
-                raise _unsupported('Search has no independent physical egress IP proof')
+                raise _unsupported('HTTP has no independent physical egress IP proof')
             self.proxies[name] = resolve(egress.proxy) if egress.proxy is not None else None
         self.credential_headers = tuple(sorted({header for header, _ in self.credentials.values()}))
 
@@ -47,24 +48,26 @@ class SearchRequestRoute:
         origin = request_origin(request['origin'])
         path = request['path']
         if type(path) is not str or not path.startswith('/') or len(path) > 8192:
-            raise DataflowError('INVALID_CONTRACT', 'Search HTTP path is not bounded')
+            raise DataflowError('INVALID_CONTRACT', 'HTTP path is not bounded')
         credentials = request['credentials']
         if (type(credentials) is not dict or len(credentials) > 16
                 or any(type(k) is not str or type(v) is not str or len(k) > 128 or len(v) > 4096
                        for k, v in credentials.items())):
-            raise DataflowError('INVALID_CONTRACT', 'Search credential projection is not bounded')
+            raise DataflowError('INVALID_CONTRACT', 'HTTP credential projection is not bounded')
         if request['other_auth'] or request['interface'] is not None:
-            raise _unsupported('Search request has an undeclared credential or physical egress')
+            raise _unsupported('HTTP request has an undeclared credential or physical egress')
         eligible = [name for name in self.accounts if origin in self.resources[name].origins]
         matches = [name for name in eligible if credentials == dict([self.credentials[name]])]
         account = None
         if credentials:
             if len(matches) != 1:
-                raise _unsupported('Actual search credentials have no unambiguous declared account')
+                raise _unsupported('Actual HTTP credentials have no unambiguous declared account')
             account = matches[0]
-        elif self.accounts:
+        elif self.accounts and (self.select_resources or eligible):
+            if not self.select_resources:
+                raise _unsupported('Actual HTTP request lacks the declared account credential')
             if len(eligible) != 1:
-                raise _unsupported('Search origin has no unambiguous declared account')
+                raise _unsupported('HTTP origin has no unambiguous declared account')
             account = eligible[0]
         actual_proxy = request['proxy']
         egress = None
@@ -72,15 +75,15 @@ class SearchRequestRoute:
             matching = [name for name in self.egresses if self.proxies[name] == actual_proxy]
             if len(matching) == 1:
                 egress = matching[0]
-            elif actual_proxy is None and len(self.egresses) == 1:
+            elif self.select_resources and actual_proxy is None and len(self.egresses) == 1:
                 egress = self.egresses[0]
             else:
-                raise _unsupported('Actual search egress has no unambiguous declared entry')
+                raise _unsupported('Actual HTTP egress has no unambiguous declared entry')
         elif actual_proxy is not None:
-            raise _unsupported('Search cannot use an undeclared proxy egress')
+            raise _unsupported('HTTP cannot use an undeclared proxy egress')
         replicas = [name for name in self.replicas if self._endpoint(self.resources[name].endpoint, origin, path)]
         if self.replicas and len(replicas) != 1:
-            raise _unsupported('Search origin has no unambiguous declared service replica')
+            raise _unsupported('HTTP origin has no unambiguous declared service replica')
         replica = replicas[0] if replicas else None
         targets = sorted(name for name, item in self.resources.items()
                          if item.kind == 'target' and origin in item.origins)

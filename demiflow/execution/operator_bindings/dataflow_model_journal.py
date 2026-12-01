@@ -519,18 +519,6 @@ def make_native_action_view(services: RuntimeServices, *, node_id: str) -> Nativ
     return NativeActionView(action_id=action_id, context=context, object_sinks={}, native_image_effects=True)
 
 
-def _rebuild_request_gate(actor, concurrency):
-    from demiflow.inference import request_admission_config
-    policy = getattr(actor, '_request_policy', None)
-    if policy is not None:
-        policy = dict(policy)
-    normalized = request_admission_config(policy, concurrency=concurrency)
-    if normalized is None:
-        return None
-    from demiflow.services.adaptive_requests import AdaptiveRequestGate
-    return AdaptiveRequestGate(normalized)
-
-
 def bind_prompt_adapter(actor, *, services: RuntimeServices, node_id: str) -> None:
     action = make_native_action_view(services, node_id=node_id)
     recovery = RemotePromptRecovery(actor, action, node_id, services=services)
@@ -540,7 +528,6 @@ def bind_prompt_adapter(actor, *, services: RuntimeServices, node_id: str) -> No
     # The group-journal flag precedes the first reserve so CALL_RESERVATION is
     # staged (and carried across BlockingIOPool) rather than double-charged.
     coordinator._native_group_journal = True
-    actor._runtime.request_gate = _rebuild_request_gate(actor, actor._runtime.concurrency)
 
 
 async def detach_prompt_work(actor, *, deadline):

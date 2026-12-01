@@ -1,0 +1,157 @@
+"""Native model HTTP borrows the original run SenderRequestControl.
+
+The adapter owns only an attachment and actual response-close bookkeeping. It
+cannot create quota authority, change request identities or acknowledge rows.
+"""
+from contextlib import AsyncExitStack, asynccontextmanager
+from functools import partial
+from urllib.parse import urlsplit
+
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.request_shares import request_origin
+from demiflow.services.blocking_io import BlockingIOPool
+from demiflow.services.sender_requests import SenderRequestAccess
+from .http_request_route import HttpRequestRoute
+
+
+class ModelRequestSender:
+    def __init__(self, services, occurrence, reference, concurrency):
+        self.services, self.occurrence, self.reference = services, occurrence, reference
+        self.concurrency = concurrency
+        self.route = self.pool = None
+        self.pending_close = set()
+        self.failed_send = False
+
+    async def start(self):
+        if self.route is not None:
+            return
+        journal = self.services.journal
+        def check_active():
+            self.services.check_stop()
+            journal.check_request_share_work(self.occurrence, self.reference)
+        check_active()
+        pool = BlockingIOPool(1, name='demiflow-model-request-control')
+        try:
+            control = await pool.run(journal.sender_request_control)
+            access = SenderRequestAccess(check_active,
+                partial(journal.request_quota_shares, self.occurrence), journal.return_quota_shares)
+            route = HttpRequestRoute(control, access, self.reference, adaptive=True, select_resources=False)
+            control.attach()
+        except BaseException:
+            await pool.aclose()
+            raise
+        self.route, self.pool = route, pool
+
+    def adaptive_gate(self):
+        policy = self.route.policy.adaptive
+        if policy is None:
+            return None
+        from demiflow.inference import resolve_request_gate
+        return resolve_request_gate(policy=dict(policy), gate=None, concurrency=self.concurrency)
+
+    def _identity(self, request):
+        route = self.route
+        headers = {name.lower(): value for name, value in request.headers.items()}
+        credential_names = set(route.credential_headers)
+        known_auth = {'authorization', 'proxy-authorization', 'api-key', 'x-api-key', 'x-goog-api-key'}
+        url = urlsplit(str(request.url))
+        return route.for_request({
+            'origin': request_origin(str(request.url), endpoint=True), 'path': url.path or '/',
+            'credentials': {name: headers[name] for name in credential_names if name in headers},
+            'other_auth': bool((known_auth - credential_names) & headers.keys() or url.username or url.password),
+            'interface': None, 'proxy': None,
+        })[0]
+
+    @asynccontextmanager
+    async def stream(self, client, method, url, *, timeout, select=None, rewrite=None,
+                     detached=False, before_send=None, prepare_send=None, **kwargs):
+        """Wait outside the service slot, admit, send, then release after real close.
+
+        select is the original model service context. rewrite receives its actual
+        endpoint, so every retry matches the actual account/egress/replica again.
+        Detached media requests deliberately inherit no model authorization.
+        """
+        import asyncio
+        import httpx
+        if self.route is None:
+            raise DataflowError('FENCED', 'Model request sender has not attached to its original work')
+        route = self.route
+        deadline = asyncio.get_running_loop().time() + timeout
+        while True:
+            route.access.check_active()
+            if self.failed_send:
+                raise DataflowError('FENCED', 'An earlier HTTP send has not proved its transport closed')
+            selected = None
+            async with AsyncExitStack() as stack:
+                await stack.enter_async_context(asyncio.timeout_at(deadline))
+                endpoint = await stack.enter_async_context(select()) if select is not None else None
+                actual_url = rewrite(endpoint) if rewrite is not None else url
+                actual_kwargs = {**kwargs, **(prepare_send() if prepare_send is not None else {})}
+                request = (httpx.Request(method, actual_url, **actual_kwargs) if detached
+                           else client.build_request(method, actual_url, **actual_kwargs))
+                selected = self._identity(request)
+                permit = route.control.try_start(route.access, selected, deadline)
+                if permit is not None:
+                    self.pending_close.add(permit)
+                    response = None
+                    try:
+                        if before_send is not None:
+                            before_send()
+                        # No await between the original permit and actual send.
+                        response = await client.send(request, stream=True, auth=None, follow_redirects=False)
+                        yield response
+                    finally:
+                        if response is not None:
+                            try:
+                                await response.aclose()
+                            except BaseException:
+                                self.failed_send = True
+                                raise
+                            else:
+                                route.control.local_closed(permit)
+                                self.pending_close.remove(permit)
+                        else:
+                            self.failed_send = True
+                        # A failed send without a response retains its permit
+                        # until the original client pool has actually closed.
+                    return
+            # Both service selection and local slot have exited before waiting.
+            await route.control.wait_ready(route.access, selected, deadline)
+
+    async def close(self):
+        """Called only after all original HTTP clients have actually closed."""
+        if self.route is None:
+            return
+        for permit in tuple(self.pending_close):
+            self.route.control.local_closed(permit)
+            self.pending_close.remove(permit)
+        try:
+            await self.route.control.detach()
+        finally:
+            await self.pool.aclose()
+            self.route = self.pool = None
+
+
+def bind_model_request_sender(actor, spec, *, services, node_id):
+    from demiflow.operator_llm.routed import RoutedPromptActor
+    from demiflow.operator_llm.native_actor import is_native_prompt_actor
+    from demiflow.embeddings.runtime import EmbeddingActor
+    from demiflow.execution.contracts.request_shares import sealed_request_policy_set
+    from types import SimpleNamespace
+    expected = set(sealed_request_policy_set(SimpleNamespace(kernel=spec)))
+    members = actor.actors.items() if type(actor) is RoutedPromptActor else ((None, actor),)
+    actual = set()
+    for name, target in members:
+        reference = getattr(target, '_request_policy', None)
+        config = spec.configuration['routes'][name] if name is not None else spec.configuration
+        if config.get('request_policy_ref') != reference:
+            raise DataflowError('FENCED', 'Model request reference differs from its sealed declaration')
+        if reference is None:
+            continue
+        if type(target) is not EmbeddingActor and not is_native_prompt_actor(target):
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Model adapter cannot control actual HTTP attempts')
+        actual.add(reference)
+        runtime = target if type(target) is EmbeddingActor else target._runtime
+        runtime._request_sender = ModelRequestSender(services, node_id, reference, runtime.concurrency)
+    if actual != expected:
+        raise DataflowError('FENCED', 'Model request policy set differs from its sealed occurrence')

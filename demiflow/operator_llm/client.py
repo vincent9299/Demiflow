@@ -261,6 +261,7 @@ class AsyncOperatorLLMClient:
         self.transport_context = None
         self._batch_transport = None
         self._diagnostics = None
+        self._request_sender = None
         self._create_service_task = None
         self._batch_capability = None
         self._batch_capability_lock = asyncio.Lock()
@@ -581,7 +582,7 @@ class AsyncOperatorLLMClient:
         if self.options.get('verify_model') and not self.checked and self.model.deployment is None:
             async with self._verification_lock:
                 if not self.checked:
-                    response=await bounded_metadata_get(self.client,self.base+'/models')
+                    response=await bounded_metadata_get(self.client,self.base+'/models', request_context=self._http_stream)
                     names=served_model_names(response.json())
                     matched = (self.model.name in names if self.options['verify_model'] == 'listed'
                                else names == [self.model.name])
@@ -621,15 +622,15 @@ class AsyncOperatorLLMClient:
             from contextlib import AsyncExitStack
             async with AsyncExitStack() as transport_stack:
                 transport_base = None
-                if self.transport_context is not None and not use_batch:
+                if self.transport_context is not None and not use_batch and self._request_sender is None:
                     transport_base = await transport_stack.enter_async_context(self.transport_context())
-                if self.model.deployment is not None and transport_base is None and not use_batch:
+                if self.model.deployment is not None and transport_base is None and not use_batch and self._request_sender is None:
                     raise ValueError('Managed deployment requires the operator service lifecycle')
                 await transport_stack.enter_async_context(asyncio.timeout(self.options.get('timeout_s',120)))
                 if self.options.get('verify_model') and not self.checked and self.model.deployment is not None and not use_batch:
                     async with self._verification_lock:
                         if not self.checked:
-                            check = await bounded_metadata_get(self.client,transport_base.rstrip('/')+'/models')
+                            check = await bounded_metadata_get(self.client,(transport_base or self.base).rstrip('/')+'/models', request_context=self._http_stream)
                             check.raise_for_status()
                             names = served_model_names(check.json())
                             if (self.model.name not in names if self.options['verify_model']=='listed'
@@ -648,7 +649,7 @@ class AsyncOperatorLLMClient:
                         request=httpx.Request('POST', 'http://local.invalid/diffusers'))
                 else:
                     url = None
-                    if self.model.deployment is not None:
+                    if self.model.deployment is not None and self._request_sender is None:
                         url = transport_base.rstrip('/')+self.url[len(self.base):]
                     exchange_args = {'url': url} if url is not None else {}
                     response, body = await self._exchange_http(source, metadata, assembler, raw_log_path, started, **exchange_args)
@@ -708,12 +709,13 @@ class AsyncOperatorLLMClient:
         from .systemone_batch import BatchTransport, encode_payload
         if self._batch_transport is None:
             self._batch_transport = BatchTransport(self.options['systemone_batch'], self._send_batch,
-                                                   create_task=self._create_service_task)
+                                                   create_task=self._create_service_task, controlled_send=True)
         encoded = await self._prepare_pool.run(encode_payload, source['payload'],
             self.options['systemone_batch']['max_batch_bytes']-1024)
         return await self._batch_transport.submit(encoded)
 
-    async def _send_batch(self, payloads):
+    async def _send_batch(self, dispatch):
+        payloads = dispatch.prepare()
         from contextlib import AsyncExitStack
         import httpx
         import uuid
@@ -721,14 +723,14 @@ class AsyncOperatorLLMClient:
         async with AsyncExitStack() as stack:
             await stack.enter_async_context(asyncio.timeout(self.options.get('timeout_s',120)))
             base = self.base
-            if self.transport_context is not None:
+            if self.transport_context is not None and self._request_sender is None:
                 base = await stack.enter_async_context(self.transport_context()) or base
-            if self.model.deployment is not None and base == self.base:
+            if self.model.deployment is not None and base == self.base and self._request_sender is None:
                 raise ValueError('Managed batch requires the operator service lifecycle')
             base=base.rstrip('/')
             async with self._batch_capability_lock:
                 if self._batch_capability is None:
-                    async with self.client.stream('GET',base+'/models') as response:
+                    async with self._http_stream('GET',base+'/models') as response:
                         response.raise_for_status()
                         raw=bytearray()
                         async for chunk in response.aiter_bytes(chunk_size=65536):
@@ -748,10 +750,15 @@ class AsyncOperatorLLMClient:
                             or self.options['systemone_batch']['max_size']>batch['max_size']):
                         raise ValueError('Batch requires matching model revision and validated service capability')
                     self._batch_capability=capability
-            wire=b'{"model":'+json.dumps(self.model.name).encode()+b',"requests":['+b','.join(payloads)+b']}'
+            def prepare_send():
+                nonlocal payloads
+                payloads = dispatch.prepare()
+                wire=b'{"model":'+json.dumps(self.model.name).encode()+b',"requests":['+b','.join(payloads)+b']}'
+                return {'content': wire}
             from demiflow.execution.operator_bindings.request_diagnostics import request_sample
             with request_sample(self._diagnostics, len(payloads)) as sample:
-                async with self.client.stream('POST',base+'/systemone_batch',content=wire,
+                async with self._http_stream('POST',base+'/systemone_batch',
+                                             prepare_send=prepare_send, before_send=dispatch.started,
                                              headers={'Content-Type':'application/json'}) as response:
                     raw=bytearray()
                     async for chunk in response.aiter_bytes(chunk_size=65536):
@@ -790,9 +797,8 @@ class AsyncOperatorLLMClient:
         location = await self._response_pool.run(response_location, body, self.model.provider, self.options)
         raw = location
         if isinstance(location, str):
-            download = httpx.Request('GET',location,headers={'Accept-Encoding':'identity'})
-            response = await self.client.send(download, stream=True, auth=None)
-            try:
+            async with self._http_stream('GET', location, service=False, detached=True,
+                                         headers={'Accept-Encoding':'identity'}) as response:
                 response.raise_for_status()
                 if response.headers.get('content-encoding','identity').lower() not in {'','identity'}:
                     raise ValueError('Compressed image download is not supported by the bounded image contract')
@@ -802,10 +808,39 @@ class AsyncOperatorLLMClient:
                         raise ValueError('Downloaded image exceeds max_image_bytes')
                     payload.extend(chunk)
                 raw = bytes(payload)
-            finally:
-                await response.aclose()
         image = await self._response_pool.run(store_image, raw, self.options,store=self.artifact_store)
         return {'image': image}
+
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def _http_stream(self, method, url, *, service=True, detached=False, before_send=None, prepare_send=None, **kwargs):
+        if self._request_sender is None:
+            import httpx
+            kwargs = {**kwargs, **(prepare_send() if prepare_send is not None else {})}
+            request = (httpx.Request(method, url, **kwargs) if detached
+                       else self.client.build_request(method, url, **kwargs))
+            if before_send is not None:
+                before_send()
+            response = await self.client.send(request, stream=True, auth=None, follow_redirects=False)
+            try:
+                yield response
+            finally:
+                await response.aclose()
+            return
+        def rewrite(endpoint):
+            if self.model.deployment is not None and not endpoint and service:
+                raise ValueError('Managed model requires its actual service endpoint')
+            if endpoint and service:
+                if not url.startswith(self.base):
+                    raise ValueError('Model request URL differs from its sealed base')
+                return endpoint.rstrip('/') + url[len(self.base):]
+            return url
+        async with self._request_sender.stream(self.client, method, url,
+                timeout=self.options.get('timeout_s', 120), detached=detached,
+                select=self.transport_context if service else None, rewrite=rewrite,
+                before_send=before_send, prepare_send=prepare_send, **kwargs) as response:
+            yield response
 
     async def _exchange_http(self, source, metadata, assembler, raw_log_path, started, *, url=None):
         import httpx
@@ -819,7 +854,7 @@ class AsyncOperatorLLMClient:
             wire = {'json': {**source['payload'], **self._gateway_credentials}}
         from demiflow.execution.operator_bindings.request_diagnostics import request_sample
         with request_sample(self._diagnostics) as sample:
-            async with self.client.stream('POST', url, params=self.params, **wire) as response:
+            async with self._http_stream('POST', url, params=self.params, **wire) as response:
                 if self.model.provider and response.headers.get('content-encoding','identity').lower() not in {'','identity'}:
                     raise PromptStreamError('Compressed image response is not supported by the bounded image contract')
                 metadata['http_status'] = response.status_code
