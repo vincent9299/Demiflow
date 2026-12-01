@@ -73,7 +73,10 @@ class ChunkInput:
                 body = size
                 member = dict(rows=rows, bytes=size, body_bytes=body, ref=asdict(ref))
             total += body
-            if rows > runner.bounds.max_output_rows or total > policy.max_chunk_resident_bytes:
+            # max_output_rows bounds one invocation, not this complete root's
+            # upstream expansion. C1 propagates full chunk rows within the
+            # original pending bound before selecting this physical policy.
+            if rows > runner.bounds.max_pending_events or total > policy.max_chunk_resident_bytes:
                 raise DataflowError('BUDGET_EXCEEDED', 'Chunk input exceeds its sealed complete-work bound')
             members.append(member)
         if restored_member < len(members) and restored_position > members[restored_member]['rows']:

@@ -273,6 +273,13 @@ class WorkerGraphRunner:
                 maximum = terminal.kernel.configuration['arguments']['max_rows']
                 if maximum is not None:
                     self._direct_collection = (source.occurrence_id, maximum)
+        self._chunk_output = None
+        self._chunk_closed_ports = set()
+        if work.chunk is not None:
+            self._finite_input.adopt_chunk(work)
+            if executor._output_specs:
+                from .chunk_output import ChunkOutput
+                self._chunk_output = ChunkOutput(self)
 
     def _restore_terminal(self):
         contribution = self._restore_contribution
@@ -1003,7 +1010,13 @@ class WorkerGraphRunner:
                         continue
                     if not self.e._cancel_event.is_set():
                         self.e._mark_work_finished(self._work_binding)
-                        self._send('work_finished', ref=completion)
+                        from demiflow.execution.contracts.dataflow import WorkCompletion
+                        if type(completion) is WorkCompletion:
+                            from demiflow.execution.contracts.dataflow_codec import _project_payload
+                            self._send('work_finished', {'completion_wire': dict(schema='demiflow.runtime_wire.v6',
+                                type='WorkCompletion', payload=_project_payload(completion, 'WorkCompletion'))})
+                        else:
+                            self._send('work_finished', ref=completion)
                         self.e._publish_checkpoint_work_completion(self._work_binding, completion)
                     return
                 if not processed:
@@ -1571,7 +1584,7 @@ class WorkerGraphRunner:
                 self._sealed_cut = snapshot_request.cut_id
         if wait_notice is not None:
             self._send('checkpoint_wait', wait_notice)
-        if notify_done:
+        if notify_done and (self._work_binding is None or self._work_binding[0].chunk is None):
             from demiflow.execution.contracts.checkpoint import cursor_json as _cursor_json
             self._send('eoi', {'scope': 'worker', 'cursors': [_cursor_json(r.snapshot())
                                                            for r in self.e._readers.values()],
@@ -1592,6 +1605,13 @@ class WorkerGraphRunner:
         return WorkerStep(processed=processed, blocked=not bool(processed), end_of_input=done, events=())
 
     def _whole_drained(self):
+        if self._work_binding is not None and self._work_binding[0].chunk is not None:
+            return (not self.e._cancel_event.is_set() and self._finite_input.chunk_eof
+                and set(self.e._node_specs) == self._finished
+                and not self._queue and not self._cut_controls and self._cut is None
+                and not self._cut_credit and not self._active_finishes and self._read_batch is None
+                and not self._replaying_checkpoint and not self._credits and not self._credit_payloads
+                and all(kernel.checkpoint_ready and not kernel.pending_calls for kernel in self.e._kernels.values()))
         return (not self.e._cancel_event.is_set()
                 and set(self.e._node_specs) == self._finished
                 and set(self.e._readers) == self._finished_splits
@@ -1609,6 +1629,8 @@ class WorkerGraphRunner:
                 and all(kernel.checkpoint_ready and not kernel.pending_calls for kernel in self.e._kernels.values()))
 
     def _completion_reason(self):
+        if self._work_binding is not None and self._work_binding[0].chunk is not None:
+            return 'terminal_satisfied' if self._closed_inputs or self._closed_outputs else 'chunk_exhausted'
         if (self._closed_inputs or self._closed_outputs
                 or any(not reader._eoi for reader in self.e._readers.values())):
             return 'terminal_satisfied'
@@ -1672,6 +1694,11 @@ class WorkerGraphRunner:
                 self._push(edge.consumer, edge.input_port, record)
                 continue
             spec = self._exchange[edge.edge_id]
+            if self._work_binding is not None and self._work_binding[0].chunk is not None:
+                if self._chunk_output is None or spec != self._chunk_output.spec:
+                    raise DataflowError('FENCED', 'Chunk output differs from its original sealed edge')
+                self._chunk_output.append(record)
+                continue
             routed_input = record
             if spec.routing in ('hash', 'target') and record.inline is None:
                 from demiflow.execution.contracts.dataflow import clone_record
@@ -1727,6 +1754,9 @@ class WorkerGraphRunner:
                               if self._checkpoint_window is not None else 0)
             retained = (restored_bytes + peer_bytes + kernel_bytes + reader_bytes + source_bytes + _frame_retained
                         + self._checkpoint_metadata_bytes + replay_bytes)
+            output = getattr(self, '_chunk_output', None)
+            if output is not None:
+                retained += output.retained_bytes
             from demiflow.execution.contracts.record_codec import metadata_bytes
             receipts = getattr(self, '_source_chunk_receipts', None)
             if receipts:
@@ -2594,6 +2624,8 @@ class WorkerGraphRunner:
     def _advance_input_completions(self, *, max_records, deadline_ms, drain_only=False):
         self._park_finish_pending = False
         processed = 0 if drain_only else self._finite_input.step(max_records=max_records, deadline_ms=deadline_ms)
+        if self._work_binding is not None and self._work_binding[0].chunk is not None and self._finite_input.chunk_eof:
+            self._chunk_closed_ports.add(self._finite_input._chunk.edge.edge_id)
         if processed >= max_records:
             return processed
         processed += self._advance_regions(max_records=max_records - processed, deadline_ms=deadline_ms, drain_only=drain_only)
@@ -2621,7 +2653,10 @@ class WorkerGraphRunner:
                         continue
                     producers = (self._exchange[edge.edge_id].producer_partitions
                                  if edge.edge_id in self._exchange else (self.partition,))
-                    if not all((edge.edge_id, p) in self._finished_inputs for p in producers):
+                    closed = (edge.edge_id in self._chunk_closed_ports
+                              if self._work_binding is not None and self._work_binding[0].chunk is not None else
+                              all((edge.edge_id, p) in self._finished_inputs for p in producers))
+                    if not closed:
                         continue
                     replay = getattr(self, '_checkpoint_replay', None)
                     if replay is not None and any(replay.blocks_stream(edge.edge_id, p) for p in producers):
@@ -2715,6 +2750,10 @@ class WorkerGraphRunner:
             payload = self._metrics_payload(occurrence)
             payload['node_finished'] = True
             self._send('progress', payload)
+        if self._work_binding is not None and self._work_binding[0].chunk is not None:
+            self._chunk_closed_ports.update(edge.edge_id for edge in self._outgoing.get(occurrence, ())
+                                           if edge.consumer in self.e._node_specs)
+            return  # Current-work EOF is never whole producer-partition EOI.
         for edge in self._outgoing.get(occurrence, ()):
             if edge.edge_id in self._closed_outputs:
                 continue
@@ -2895,6 +2934,9 @@ class WorkerGraphRunner:
         """Hold immutable evidence from this runner's naturally finished work."""
         if self._storage_pause_id is not None:
             raise DataflowError('CAPACITY_PENDING', 'Original storage pause precedes natural completion persistence')
+        if self._work_binding is not None and self._work_binding[0].chunk is not None:
+            from .chunk_output import capture_chunk_completion
+            return capture_chunk_completion(self, reason=reason)
         from demiflow.execution.contracts.dataflow import WORK_COMPLETION_MEDIA, WorkCompletion
         from demiflow.execution.contracts.dataflow_codec import compute_participant_id, encode_wire
         from demiflow.execution.contracts.recovery_contract import identity
@@ -3087,6 +3129,9 @@ class WorkerGraphRunner:
             if replay is not None:
                 replay.close()
             self._finite_input.close()
+            output = getattr(self, '_chunk_output', None)
+            if output is not None:
+                output.close()
             with self._condition:
                 ingress = tuple(getattr(self, '_checkpoint_ingress', {}).values())
             for item in ingress:

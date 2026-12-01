@@ -908,6 +908,36 @@ def retained_record_bytes(record, bounds):
                               record.payload_ref, record.schema_ref))
             + record_material_resident_bytes(record))
 
+def retained_records_bytes(records, bounds):
+    """Measure a bounded original collection with exact native-block sharing.
+
+    Every Record shell, position, field projection and material reference is
+    charged. Only rows of the very same trusted BufferBlock and original owner
+    share its body/layout charge. Ordinary business mappings and arrays retain
+    the single-record conservative measurement; no alias is inferred for them.
+    Removing the last row drops that block from this local holding projection.
+    It does not release a transport, grant, lease or external view.
+    """
+    from .buffer_layout import BufferRowRef, layout_bytes
+    from .dataflow import Record
+    if type(records) not in (list, tuple) or len(records) > bounds.max_pending_events:
+        _frame_budget_error('record collection exceeds its original row bound')
+    total, blocks = sys.getsizeof(records), set()
+    for record in records:
+        if type(record) is not Record:
+            _frame_budget_error('record collection requires original Record values')
+        total += retained_record_bytes(record, bounds)
+        value = record.inline
+        if type(value) is BufferRowRef:
+            key = (id(value.block), id(value.block.owner))
+            if key in blocks:
+                total -= value.block.resident_bytes + 3 * len(layout_bytes(value.block.layout))
+            else:
+                blocks.add(key)
+            if value.field_map is not None:
+                total += metadata_bytes(value.field_map)
+    return total
+
 def admit_row_copies(value, bounds, *, resident_bytes, retained=0):
     """Check the actual input/frozen copy and the native typed row codec peak."""
     size, native, tree = _typed_shape(value, bounds.max_row_bytes)
