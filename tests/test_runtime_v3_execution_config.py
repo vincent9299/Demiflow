@@ -165,7 +165,7 @@ def test_ever_authorized_sender_keeps_recovered_admission_unknown_without_exact_
     with pytest.raises(Interrupted), RunContext.start(tmp_path / 'run', execution=config()) as original:
         reference = original.ref
         state = original.request_shares
-        with original.action({'kind': 'test', 'purpose': 'trusted sender binding'}) as action:
+        with original.action({'kind': 'run', 'purpose': 'trusted sender binding'}) as action:
             _, bounds = resolve_runtime_policy({}, original.limits, provider='local')
             control = DriverJournalService(action, store=None, bounds=bounds, request_shares=state)
             try:
@@ -182,7 +182,7 @@ def test_ever_authorized_sender_keeps_recovered_admission_unknown_without_exact_
         assert resumed.execution.has_request_quotas
         assert resumed.journal.execution_action('action-1')['result'] == {'done': True}
         state = resumed.request_shares
-        with resumed.action({'kind': 'test', 'purpose': 'different trusted sender'}, action_id='action-new') as action:
+        with resumed.action({'kind': 'run', 'purpose': 'different trusted sender'}, action_id='action-new') as action:
             _, bounds = resolve_runtime_policy({}, resumed.limits, provider='local')
             control = DriverJournalService(action, store=None, bounds=bounds, request_shares=state)
             try:

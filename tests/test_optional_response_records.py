@@ -353,10 +353,11 @@ def test_real_resume_optional_hit_or_missing_preserves_original_budget(tmp_path,
         if not publishing:
             original_resume(execution)
     hits, acknowledged, injected = [], [], []
+    read_documents = []
     def store(*args, **kwargs):
         saved = original_store(*args, **kwargs)
         if saved and acknowledged and not injected:
-            injected.append(args[3])
+            injected.append((args[2], args[3]))
             # The record is actually committed after a prior acknowledged cut.
             # Fault before the next admission/cut; the paid result is outside
             # the original confirmation boundary and may be reused or redone.
@@ -366,6 +367,7 @@ def test_real_resume_optional_hit_or_missing_preserves_original_budget(tmp_path,
         reply = original_handle(self, command, request, value)
         if command.operation == 'optional_document' and command.options['method'] == 'read':
             hits.append((command.request_key, reply.value is not None))
+            read_documents.append(json.loads(command.options['input_document']))
         return reply
     def advance(execution, image):
         if not image.cut.final:
@@ -389,13 +391,18 @@ def test_real_resume_optional_hit_or_missing_preserves_original_budget(tmp_path,
     native_server.barrier = None
     assert acknowledged and len(injected) == 1 and len(_saved(run)) >= 3
     assert run.journal.budget_consumed('requests') == len(native_server)
-    if lose_file:
-        (run.directory / 'state' / 'optional-materials.sqlite').unlink()
-        assert _saved(run) == []
-    resumed_hits = len(hits)
-    saved_request = json.loads(injected[0])
+    saved_key, original_document = injected[0]
+    saved_request = json.loads(original_document)
     from demiflow.operator_llm.journal import request_key
-    saved_key = request_key(saved_request)
+    assert saved_key == request_key(saved_request)
+    assert native_server.count(saved_request['payload']) == 1
+    assert any(json.loads(request) == saved_request for request, _ in _saved(run))
+    if lose_file:
+        auxiliary = run.directory / 'state' / 'optional-materials.sqlite'
+        assert auxiliary.is_file()
+        auxiliary.unlink()
+        assert not auxiliary.exists() and _saved(run) == []
+    resumed_hits = len(hits)
     paid_before = len(native_server)
     with RunContext.resume(ref) as resumed, local_execution():
         assert pipeline().take_all(max_rows=10, max_bytes=1024**2) == [
@@ -405,9 +412,16 @@ def test_real_resume_optional_hit_or_missing_preserves_original_budget(tmp_path,
     # Other genuinely unrecorded in-flight calls may be paid again under D14.
     # This exact saved original request must not be sent again on a hit.
     assert native_server.count(saved_request['payload']) == (2 if lose_file else 1)
-    assert (saved_key, not lose_file) in hits[resumed_hits:]
     if lose_file:
-        assert not any(hit for _, hit in hits[resumed_hits:])
+        # A busy worker optional buffer may miss locally, before a driver RPC.
+        # The original missing file, exact second HTTP and cumulative charge
+        # above prove recomputation; every actual driver lookup must also miss.
+        assert hits[resumed_hits:] and not any(hit for _, hit in hits[resumed_hits:])
+        assert len(native_server) > paid_before
+    else:
+        assert (saved_key, True) in hits[resumed_hits:]
+        assert any(key == saved_key and hit and request == saved_request
+            for (key, hit), request in zip(hits[resumed_hits:], read_documents[resumed_hits:]))
 
 
 def test_optional_routed_records_keep_route_scopes_and_original_three_budget_layers(tmp_path, routed_server, monkeypatch):

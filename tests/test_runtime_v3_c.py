@@ -182,6 +182,12 @@ def make(type_name, **overrides):
     if type_name == 'WorkChunk' and not overrides:
         kwargs['end_cursor'] = dataclasses.replace(kwargs['start_cursor'], end_of_input=True)
         kwargs['last_in_split'] = True
+    if type_name == 'DrainedDomainOutput':
+        # A drained cut retains the same ordered, nonempty source membership.
+        cursor = make('SourceCursor')
+        for field in ('start_cursors', 'end_cursors'):
+            if field not in overrides:
+                kwargs[field] = {sha('source'): cursor}
     if type_name == 'WorkCompletion':
         if 'work_id' not in overrides:
             kwargs['work_id'] = c.compute_whole_work_id(

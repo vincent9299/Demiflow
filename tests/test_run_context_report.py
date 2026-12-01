@@ -19,14 +19,21 @@ def test_completed_native_report_reads_original_actions_and_budget_without_write
     with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(worker_mode='thread')) as run:
         rows = data.from_items([{'i': 1}, {'i': 2}]).take_all(max_rows=2, max_bytes=4096)
         assert rows == [{'i': 1}, {'i': 2}]
-        run.journal.reserve_budgets(run.fence, 'actual-charge', {'requests': (2, 3)})
+        run.journal.reserve_budgets(run.fence, 'actual-charge', {
+            'requests': (2, 3), 'requests-' + 'a' * 64: (1, 4),
+            'b' * 128: (2, 5), 'b' * 127 + 'c': (3, 6)})
     before = _digest(run)
     monkeypatch.setattr(run.journal, '_connection', lambda *a, **k: pytest.fail('Writer opened'))
     full = run.report(detail='full')
     facts = full['native_facts']
     assert full['state']['status'] == 'succeeded' and facts['identity']['run_id'] == run.ref.run_id
     assert facts['actions'] and facts['scope'] == 'run_cumulative'
-    assert facts['budgets']['requests'] == {'consumed': 2, 'ceiling': 3}
+    expected = {
+        'requests': {'consumed': 2, 'ceiling': 3},
+        'requests-' + 'a' * 64: {'consumed': 1, 'ceiling': 4},
+        'b' * 128: {'consumed': 2, 'ceiling': 5},
+        'b' * 127 + 'c': {'consumed': 3, 'ceiling': 6}}
+    assert {name: facts['budgets'][name] for name in expected} == expected
     assert full['observations'] == [] and full['diagnostics']['availability'] == 'disabled'
     selected = next(iter(facts['actions']))
     summary = run.report(action_ids=(selected,))
@@ -114,4 +121,51 @@ def test_optional_report_filters_actual_samples_and_corruption_does_not_hide_fac
     unavailable = run.report(detail='full')
     assert unavailable['state'] == value['state']
     assert unavailable['diagnostics']['availability'] == 'unavailable'
+    assert _digest(run) == before
+
+
+@pytest.mark.parametrize('name', ['x' * 129, 'x' * 4096, '', 'has space', 'bad/name',
+    'x\x00suffix', '汉', b'valid_ascii', 123, 1.25, None])
+def test_native_budget_reader_rejects_invalid_identity_without_casting_or_truncating(tmp_path, name):
+    with RunContext.start(tmp_path/'run') as run:
+        pass
+    with sqlite3.connect(run.directory/'run.sqlite') as db:
+        # Untrusted old files can carry any storage class; no TEXT affinity may
+        # convert an integer/blob into an apparently valid identity first.
+        db.execute('DROP TABLE runtime_budgets')
+        db.execute('CREATE TABLE runtime_budgets(name,consumed,ceiling)')
+        db.execute('INSERT INTO runtime_budgets VALUES (?,?,?)', (name, 1, 2))
+    before = _digest(run)
+    with pytest.raises(RunReadError, match='Invalid original native budget'):
+        run.report(detail='full')
+    assert _digest(run) == before
+
+
+@pytest.mark.parametrize('consumed,ceiling', [(-1, 2), (3, 2), (0, -1), (1.5, 2),
+    (1, 2.5), ('1', 2), (1, '2'), (None, 2), (1, None), (0, 2**63-1)])
+def test_native_budget_reader_keeps_original_integer_and_ceiling_contract(tmp_path, consumed, ceiling):
+    with RunContext.start(tmp_path/'run') as run:
+        pass
+    with sqlite3.connect(run.directory/'run.sqlite') as db:
+        db.execute('DROP TABLE runtime_budgets')
+        db.execute('CREATE TABLE runtime_budgets(name,consumed,ceiling)')
+        db.execute('INSERT INTO runtime_budgets VALUES (?,?,?)', ('requests', consumed, ceiling))
+    before = _digest(run)
+    if (consumed, ceiling) == (0, 2**63-1):
+        assert run.report()['native_facts']['budgets']['requests'] == dict(consumed=consumed, ceiling=ceiling)
+    else:
+        with pytest.raises(RunReadError, match='Invalid original native budget'):
+            run.report(detail='full')
+    assert _digest(run) == before
+
+
+def test_native_budget_reader_preserves_original_256_entry_boundary(tmp_path):
+    with RunContext.start(tmp_path/'run') as run:
+        for i in range(257):
+            run.journal.reserve_budgets(run.fence, f'original-{i:03}', {f'budget-{i:03}': (1, 2)})
+    before = _digest(run)
+    facts = run.report()['native_facts']
+    assert facts['truncated'] and facts['availability'] == 'partial'
+    assert len(facts['budgets']) == 256
+    assert set(facts['budgets']) == {f'budget-{i:03}' for i in range(256)}
     assert _digest(run) == before

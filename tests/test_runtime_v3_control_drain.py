@@ -1,5 +1,5 @@
 """Original async service replies remain deliverable during K3 worker cleanup."""
-from dataclasses import replace
+from dataclasses import fields, replace
 import select
 import threading
 import time
@@ -9,17 +9,42 @@ from types import SimpleNamespace
 
 from demiflow.execution.hosts.endpoints import LocalHostEndpoint
 from demiflow.execution.contracts.dataflow_codec import _thaw_json
-from test_runtime_v3_native_rpc_replay import interrupted_run, service, event, charged
+from test_release_work_authority import _bound_worker
+from test_native_request_budget import _command, _declarations
+from demiflow.execution.worker.runtime import WorkerJournalClient
+
+
+def _configure(authority):
+    original = authority._bounds
+    _declarations(authority)
+    authority._bounds = original
+
+
+def event(authority, client, reservation):
+    command = _command(authority, reservation)
+    payload = {field.name: _thaw_json(getattr(command, field.name)) for field in fields(command)}
+    return client._event("native_request", command.operation_id, payload)
+
+
+def charged(authority):
+    journal = authority._journal
+    with journal._connection() as db:
+        count = db.execute("SELECT count(*) FROM runtime_reservations WHERE name=?", ("requests",)).fetchone()[0]
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE name='calls'").fetchone() is None
+    return journal.budget_consumed("requests"), count
 
 
 @pytest.mark.parametrize('transport',['direct','thread'])
 def test_late_reply_drain_preserves_other_worker_boot_and_original_notify(tmp_path,monkeypatch,transport):
-    with interrupted_run(tmp_path/'run') as run, service(run) as (authority,store,lease):
+    with _bound_worker(tmp_path/'run', configure=_configure) as (_,authority,lease,work,client,store):
         other=replace(lease,allocation_id='worker-2',boot_id='boot-2')
-        authority.register_worker(other,('node-1',))
-        first=event(run,store,'own')
-        second=event(run,store,'other')
-        second=replace(second,allocation_id='worker-2',boot_id='boot-2',payload=_thaw_json(second.payload))
+        authority.register_worker(other,('occurrence',),work=work,assignment_epoch=4)
+        other_root=WorkerJournalClient(transport=client._root._transport,lease=other,
+            bounds=authority._bounds,action_id=authority._action.action_id)
+        other_root._grant_doc=dict(client._root._grant_doc)
+        other_client=other_root.bind_work(work,assignment_epoch=4)
+        first=event(authority,client,'own')
+        second=event(authority,other_client,'other')
         entered,release=threading.Event(),threading.Event()
         dispatch=authority.dispatch
         def delayed(request):
@@ -80,7 +105,7 @@ def test_late_reply_drain_preserves_other_worker_boot_and_original_notify(tmp_pa
             authority.acknowledge_reply(remaining[0])
             assert not select.select([authority.reply_waitable()],[],[],0)[0]
             endpoint.deliver_pending_journal_replies()
-            assert len(delivered)==1 and charged(run)==(2,2)
+            assert len(delivered)==1 and charged(authority)==(2,2)
         finally:release.set()
 
 
@@ -90,16 +115,16 @@ def test_early_stopped_reserve_returns_original_error_reply_and_releases_waiter(
     from demiflow.execution.worker.mailbox import ControlMailbox
     from demiflow.execution.contracts.dataflow_failures import restore_failure
     from demiflow.services.request_limits import ServiceStopped
-    with interrupted_run(tmp_path/'run') as run, service(run) as (authority,store,lease):
-        admitted=event(run,store,'admitted')
+    with _bound_worker(tmp_path/'run', configure=_configure) as (_,authority,lease,work,client,store):
+        admitted=event(authority,client,'admitted')
         assert authority.dispatch(admitted).status=='ok'
         authority.stop_model_admission(reason)
-        stopped=event(run,store,'stopped')
+        stopped=event(authority,client,'stopped')
         mailbox=ControlMailbox(bounds=authority._bounds,check_stop=lambda:None)
         endpoint=LocalHostEndpoint.__new__(LocalHostEndpoint)
         endpoint._allocation_id,endpoint._boot_id=lease.allocation_id,lease.boot_id
         endpoint._assignment=stopped
-        endpoint._work_binding=None
+        endpoint._work_binding=(work.work_id,3)
         endpoint._services=SimpleNamespace(journal_service=authority,bounds=authority._bounds)
         endpoint.deliver_reply=mailbox.deliver
         with ThreadPoolExecutor(1) as pool:
@@ -116,7 +141,7 @@ def test_early_stopped_reserve_returns_original_error_reply_and_releases_waiter(
                 assert reply.status=='error' and reply.operation_id==stopped.operation_id
                 error=restore_failure(dict(reply.payload))
                 assert type(error) is ServiceStopped and str(error)==reason.split(':',1)[1]
-                assert charged(run)==(1,1)
+                assert charged(authority)==(1,1)
                 assert not mailbox._pending
             finally:
                 mailbox.cancel_pending()

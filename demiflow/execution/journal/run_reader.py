@@ -32,7 +32,7 @@ import sqlite3
 import stat
 import time
 
-from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES, RecoveryContractError
+from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES, RecoveryContractError, identifier
 from demiflow.execution.contracts.recovery_contract import document as _checked_document
 from demiflow.execution.journal.run_journal import OBSERVATION_COUNT, _node_document, _node_key
 
@@ -819,10 +819,19 @@ class RunReader:
         budgets = None
         if self.has_table('runtime_budgets'):
             budgets = {}
-            for name, consumed, ceiling in self.db.execute(
-                    'SELECT substr(name,1,65),consumed,ceiling FROM runtime_budgets ORDER BY name LIMIT 257'):
-                if (type(name) is not str or not 1 <= len(name) <= 64
-                        or any(type(v) is not int or not 0 <= v < 2**63 for v in (consumed, ceiling))
+            for raw_name, consumed, ceiling in self.db.execute(
+                    "SELECT CASE WHEN typeof(name)='text' THEN substr(CAST(name AS BLOB),1,129) END,"
+                    'consumed,ceiling FROM runtime_budgets ORDER BY name LIMIT 257'):
+                # Use the writer's original identity contract. Preserve the SQL
+                # storage class before truncation, and retain one excess byte
+                # so hostile long names cannot turn into valid prefixes.
+                if type(raw_name) is not bytes:
+                    raise RunReadError('Invalid original native budget')
+                try:
+                    name = identifier(raw_name.decode('ascii'))
+                except (UnicodeDecodeError, RecoveryContractError):
+                    raise RunReadError('Invalid original native budget') from None
+                if (any(type(v) is not int or not 0 <= v < 2**63 for v in (consumed, ceiling))
                         or consumed > ceiling):
                     raise RunReadError('Invalid original native budget')
                 if len(budgets) == 256:
