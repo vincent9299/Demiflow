@@ -267,6 +267,25 @@ def _safe_copy(objects: Any, format: str) -> Any:
     raise DataflowError("INVALID_CONTRACT", f"unsupported input format: {format!r}")
 
 
+def materialized_record_materials_bound(source):
+    """Return a native reader's sidecar ceiling without pulling any row.
+
+    Input handles emit inline typed values and no material sidecar. Stored
+    handles emit decoded values with the original validated Record sidecar.
+    Unknown handles cannot borrow either grammar from a row-count hint.
+    """
+    from demiflow.data.sources import MaterializedSource
+    from demiflow.execution.outputs.dataflow_handles import StoredMaterializedHandle
+    from demiflow.execution.contracts.dataflow import MAX_RECORD_MATERIAL_REFS
+    if type(source) is not MaterializedSource:
+        return None
+    if type(source.handle) is InputMaterializedHandle:
+        return 0
+    if type(source.handle) is StoredMaterializedHandle:
+        return MAX_RECORD_MATERIAL_REFS
+    return None
+
+
 def literal_schema(source, *, bounds):
     """Inspect native already-owned data metadata, without consuming any rows."""
     from demiflow.data.sources import MaterializedSource

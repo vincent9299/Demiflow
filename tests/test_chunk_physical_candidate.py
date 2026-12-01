@@ -215,7 +215,11 @@ def test_public_graph_candidate_reuses_real_owner_bounds_and_sealed_loader(tmp_p
                 residency=replace(chosen.residency, required_spill_bytes=chosen.residency.required_spill_bytes - 1)))
 
 
-def test_durable_candidate_requires_actual_online_capability_and_uses_same_budget(tmp_path):
+def test_durable_candidate_requires_actual_online_capability_and_uses_same_budget(tmp_path, monkeypatch):
+    # This test compares both capability inputs against one original whole
+    # object. Public selection has separate real parking/activation coverage.
+    from demiflow.planning import dataflow_chunks
+    monkeypatch.setattr(dataflow_chunks, '_compile_chunk_candidate', lambda graph, whole, **kwargs: whole)
     with prepared(tmp_path, data.range(8).select_columns(['id']), limits=LIMITS,
                   options={'default_partitions': 1, 'max_active_workers': 1}) as execution:
         original, graph = execution._physical, execution._graph
