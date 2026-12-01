@@ -55,7 +55,8 @@ def offline_lookup(service, command, record):
         client = OfflinePromptClient(model, options)
     try:
         try:
-            response = client.lookup_record(dict(record), max_bytes=maximum)
+            response = client.lookup_record(dict(record), max_bytes=maximum,
+                memory_admission=service.control_memory_port())
             result = {'status': 'response', 'content': response.content,
                       'metadata': response.metadata}
         except PromptResponsePending as error:

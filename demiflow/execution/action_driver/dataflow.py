@@ -170,6 +170,10 @@ class DataflowExecution:
         self._sealed: SealedExecution | None = None
         self._physical: PhysicalDataflow | None = None
         self._graph = None
+        self._control_residency = None
+        self._driver_diagnostics = None
+        self._control_observations_delivered = False
+        self._control_physically_closed = False
         self._fit = None
         self._waiting_for_fit = False
         self._checkpoint_source_rows_only = False
@@ -860,6 +864,14 @@ class DataflowExecution:
             for node in graph.nodes)
         self._physical = physical
         self._policy = live_policy
+        from ..scheduler.driver_control import bind_run_control
+        from .control_residency import DriverControlResidency
+        from ..hosts.configuration import driver_control_raw_window
+        control_budget = bind_run_control(self._action.context, capacity_bytes=publication_reservation.base,
+                                          raw_window_bytes=driver_control_raw_window(live_policy))
+        self._control_residency = DriverControlResidency(self, control_budget)
+        self._services.journal_service.bind_control_budget(control_budget)
+        self._services.journal_service._control_ingress = self._control_residency
         self._services.journal_service.bind_recovery_policy(physical.policy)
         self._sealed = sealed
         from demiflow.execution.seal.plan import sealed_service_placements
@@ -895,6 +907,19 @@ class DataflowExecution:
             self._fit = FitDependencies(action=self._action, services=self._services, graph=graph,
                     physical=physical, sealed=sealed, scheduler=self._scheduler, check_stop=self._check_stop)
 
+        # Both selections use the same already fixed mandatory control lanes.
+        # Unknown owner shapes are unavailable from the outset, never a flag
+        # set after an exporter is already holding memory.
+        if self._services.diagnostics and self._action.record['result'] is None:
+            from .control_residency import diagnostic_shapes_proven
+            if diagnostic_shapes_proven(self):
+                from ..journal.driver_diagnostics import start_driver_diagnostics
+                config = self._action.context.execution
+                self._driver_diagnostics = start_driver_diagnostics(self._action.context,
+                    action_id=self._action.action_id, occurrences=tuple(node.occurrence_id for node in graph.nodes),
+                    budget=control_budget, capacity_bytes=self._services.diagnostic_buffer_bytes,
+                    probabilities=self._services.diagnostics,
+                    target=config.diagnostics_root or self._action.context.directory)
         if completed_live_nodes:
             # A final result belongs to the original journal, not the released
             # live registry. Authenticate that result through the SAME native
@@ -1479,10 +1504,12 @@ class DataflowExecution:
                         self._handle_execution_control(event)
                     elif event.kind in JOURNAL_EVENT_KINDS:
                         if not self._services.journal_service.submit(event):
-                            events.appendleft(event)
-                            break
+                            events.append(event)
+                            continue
                     else:
                         self._handle_event(event)
+                    if self._control_residency is not None and event.kind not in JOURNAL_EVENT_KINDS:
+                        self._control_residency.finish_event(event)
                 except DataflowError as exc:
                     if event.kind in {'data', 'terminal', 'work_released'} and exc.code == 'CAPACITY_PENDING' and exc.retryable:
                         events.append(event)
@@ -1578,6 +1605,8 @@ class DataflowExecution:
                       or event.kind == 'ack' and event.payload.get('phase') in ('consumer', 'producer_released')
                       or (event.kind == 'eoi' and event.payload.get('scope') == 'worker')):
                     self._handle_event(event)
+                if self._control_residency is not None and event.kind not in JOURNAL_EVENT_KINDS:
+                    self._control_residency.finish_event(event)
             except Exception as error:
                 if (event.kind == 'work_released' and isinstance(error, DataflowError)
                         and error.code == 'CAPACITY_PENDING' and error.retryable):
@@ -1765,6 +1794,8 @@ class DataflowExecution:
                 self._checked.progress(key, **{k: metrics[k] - (old[k] or 0)
                                               for k in metrics if metrics[k] is not None})
                 self._checked.flush_observations()
+            if self._driver_diagnostics is not None:
+                self._driver_diagnostics.submit(event, occurrences=assigned)
             observer = getattr(self, '_observe_progress', None)
             if observer is not None:
                 observer()
@@ -1950,7 +1981,11 @@ class DataflowExecution:
                         self._source_credit_needs_rotation = True
         elif event.kind == "cut":
             from ..contracts.dataflow_codec import decode_wire, encode_wire
+            residency = getattr(self, '_control_residency', None)
+            port = residency.event_port(event) if residency is not None else None
             if event.payload_ref is not None:
+                if port is not None:
+                    port.reserve_raw(event.payload_ref.size_bytes)
                 raw = b"".join(self._store.read(event.payload_ref, max_bytes=self._bounds.max_control_bytes))
             else:
                 if set(event.payload) != {'contribution'} or type(event.payload['contribution']) is not str:
@@ -1962,7 +1997,8 @@ class DataflowExecution:
                 raw = event.payload['contribution'].encode('utf-8')
                 if len(raw) > limit // 4:
                     raise DataflowError('BUDGET_EXCEEDED', 'inline cut exceeds its control allowance')
-            contribution = decode_wire(raw, type_name="CutContribution", bounds=self._bounds)
+            contribution = (decode_wire if port is None else port.decode_wire)(
+                raw, type_name="CutContribution", bounds=self._bounds)
             from ..contracts.dataflow_codec import compute_participant_id
             expected = {compute_participant_id(work.stage_id, work.partition_id)}
             if contribution.boot_id != lease.boot_id or contribution.participant_id not in expected:
@@ -2128,8 +2164,13 @@ class DataflowExecution:
                 or sum(item['ref'].size_bytes for item in self._pending_completions.values())
                     + ref.size_bytes > self._bounds.max_state_bytes):
             raise DataflowError('BUDGET_EXCEEDED', 'Pending work completions exceed the original metadata budget')
-        value = decode_wire(b''.join(self._store.read(ref, max_bytes=self._bounds.max_control_bytes)),
-                            type_name='WorkCompletion', bounds=self._bounds)
+        residency = getattr(self, '_control_residency', None)
+        port = residency.event_port(event) if residency is not None else None
+        if port is not None:
+            port.reserve_raw(ref.size_bytes)
+        value = (decode_wire if port is None else port.decode_wire)(
+            b''.join(self._store.read(ref, max_bytes=self._bounds.max_control_bytes)),
+            type_name='WorkCompletion', bounds=self._bounds)
         if ((value.run_id, value.action_id, value.attempt, value.fence, value.plan_id, value.plan_revision)
                 != (self._run_id(), self._action.action_id, self._attempt(), self._fence(),
                     self._physical.plan_id, self._physical.plan_revision)
@@ -2144,7 +2185,8 @@ class DataflowExecution:
             if (not cursor.end_of_input and not self._terminal_stop_authorized(event, cursor.split_id)
                     and not self._source_demand_satisfied(sources[cursor.split_id].source_id)):
                 raise DataflowError('FENCED', 'Finished source lacks original downstream stop authority')
-        frontiers = read_completion_frontiers(value, physical=self._physical, store=self._store, bounds=self._bounds)
+        frontiers = read_completion_frontiers(value, physical=self._physical, store=self._store, bounds=self._bounds,
+                                              frame_call=None if port is None else port.frame_call)
         durable_deliveries = {key: payload for doc in frontiers.values()
                               for key, payload in doc['durable_deliveries'].items()}
         hold = identity(['driver-work-completion-v1', value.run_id, value.action_id,
@@ -2922,6 +2964,8 @@ class DataflowExecution:
         for event in endpoint.take_cleanup_observations():
             self._validate_event(event)
             self._handle_event(event)
+            if self._control_residency is not None:
+                self._control_residency.finish_event(event)
         if self._checked is not None:
             self._checked.flush_observations(force=True)
 
@@ -2929,6 +2973,8 @@ class DataflowExecution:
     def close(self) -> None:
         if self._closed:
             return
+        if self._driver_diagnostics is not None:
+            self._driver_diagnostics.close()
         if self._services.execution_shares is not None:
             self._services.execution_shares.stop_action(self._action.action_id)
         cleanup_error = None
@@ -3169,11 +3215,32 @@ class DataflowExecution:
                 self._published_gc = collect_published_orphans(self._action, bounds=self._bounds)
         else:
             self._action.context._published_gc_guard_failed = True
+        if physical_closed and stopped:
+            for endpoint in self._endpoints.values():
+                endpoint._events.clear()
+                reader = getattr(endpoint, '_control_reader', None)
+                if reader is not None:
+                    reader._buffer.clear()
         self._endpoints.clear()
         self._active_worker_allocations.clear()
         self._current_worker_observations.clear()
         if physical_closed:
             from demiflow.execution.seal.thread_programs import owner, release
             release(owner(self._action))
+        # A physical exit alone cannot discard completion-material owners
+        # whose cleanup failed. Their original facts/refs remain available to
+        # the existing cleanup owner; the next action cannot reuse their room.
+        if physical_closed and stopped and cleanup_error is None:
+            self._control_physically_closed = True
+        if self._control_observations_delivered:
+            self.retire_control_observations()
         if cleanup_error is not None:
             raise cleanup_error
+
+    def retire_control_observations(self):
+        """After original result projection, retire only physically closed copies."""
+        self._control_observations_delivered = True
+        if self._control_physically_closed and self._control_residency is not None:
+            self._control_residency.close()
+            self._control_residency = None
+            self._services.journal_service._control_ingress = None

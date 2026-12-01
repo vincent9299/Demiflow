@@ -1,0 +1,210 @@
+"""Actual control-frame ownership inside one original driver reservation.
+
+This is transient residency bookkeeping, never an execution/request authority
+or an event log. A frame's hold follows the same received object into the
+original journal service, or is folded into the driver's retained metadata.
+"""
+from demiflow.execution.contracts.control_memory import (
+    SMALL_REPLY_BYTES, control_frame_memory, owned_control_memory,
+)
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+
+
+_RETAINED_FIELDS = (
+    '_works', '_completed_frontier_coordinates', '_phase_work_assignments',
+    '_work_restore_refs', '_started_works', '_pending_completions', '_last_released_work',
+    '_lease_by_operation', '_contributions', '_node_metrics', '_graph_finished',
+    '_observed_workers', '_current_worker_observations', '_last_checkpoint_outputs',
+    '_checkpoint_finite_wait', '_checkpoint_wait_sequence', '_checkpoint_pressure_sequences',
+    '_checkpoint_deferred', '_completed_stages', '_source_done', '_idle', '_done',
+)
+
+
+class DriverControlResidency:
+    def __init__(self, execution, budget):
+        self.execution, self.budget = execution, budget
+        self.action_id = execution._action.action_id
+        self._serial = 0
+        self._frames, self._events, self._raw, self._auxiliary = {}, {}, {}, {}
+        # The immutable sealed graph already has its original plan owner.
+        # Only this execution's additional mutable control containers live here.
+        self._base = 4096
+        self._retained = self.acquire(self._base + self.retained_bytes(), lane='control')
+        if self._retained is None:
+            raise DataflowError('RESOURCE_INFEASIBLE', 'Original control reservation cannot retain its sealed graph')
+
+    def acquire(self, size, *, lane='ingress'):
+        self._serial += 1
+        return self.budget.acquire(('driver', self.action_id, self._serial), size, lane=lane)
+
+    def retained_bytes(self):
+        return owned_control_memory(tuple(getattr(self.execution, field) for field in _RETAINED_FIELDS),
+                                    maximum=self.budget.capacity_bytes)
+
+    def frame_admission(self, endpoint):
+        return _FrameAdmission(self, endpoint)
+
+    def admit_event(self, event):
+        """Thread mailbox calls before transferring its immutable DTO."""
+        key = id(event)
+        if key in self._events:
+            return True
+        size = 5 * owned_control_memory(event, maximum=self.budget.capacity_bytes) + SMALL_REPLY_BYTES
+        hold = self.acquire(size)
+        if hold is None:
+            return False
+        self._events[key] = hold
+        return True
+
+    def event_from_frame(self, frame, event):
+        hold = self._frames.pop(id(frame), None)
+        if hold is None:
+            if not self.admit_event(event):
+                raise DataflowError('BUDGET_EXCEEDED', 'Original event has no retained control room')
+        else:
+            self._events[id(event)] = hold
+        return event
+
+    def finish_frame(self, frame):
+        hold = self._frames.pop(id(frame), None)
+        if hold is not None:
+            hold.release()
+
+    def claim_event(self, event, *, size, lane):
+        hold = self._events.get(id(event))
+        if hold is None:
+            return None
+        if not self.budget.transfer(hold, lane=lane, size=size):
+            return False
+        del self._events[id(event)]
+        return hold
+
+    def event_port(self, event):
+        """Current original input pays additional control-artifact materialization."""
+        from demiflow.execution.journal.control_decode import ControlDecode
+        hold = self._events.get(id(event))
+        if hold is None:
+            raise DataflowError('FENCED', 'Control artifact has no original received event owner')
+        return ControlDecode(hold)
+
+    def finish_event(self, event):
+        hold = self._events.get(id(event))
+        if hold is not None:
+            size = self._base + self.retained_bytes()
+            self.budget.settle(self._retained, hold, size=size)
+            del self._events[id(event)]
+
+    def close(self):
+        """Called after the original queues/readers are dropped, not cancellation."""
+        self.execution._polled_events.clear()
+        for field in _RETAINED_FIELDS:
+            getattr(self.execution, field).clear()
+        for values in (self._events, self._frames, self._raw, self._auxiliary):
+            for hold in values.values():
+                hold.release()
+            values.clear()
+        self._retained.release()
+        self.execution = None
+
+
+class _FrameAdmission:
+    def __init__(self, owner, endpoint):
+        self.owner, self.endpoint = owner, endpoint
+        self._host_holds = []
+
+    def acquire(self, raw):
+        return self.owner.acquire(control_frame_memory(raw) * 3 + SMALL_REPLY_BYTES)
+
+    def admit_owned_reply(self, value):
+        # Thread Future transfers an existing immutable platform result. It
+        # performs no deserialize/allocation; reserve before any driver copies.
+        size = 5 * owned_control_memory(value, maximum=self.owner.budget.capacity_bytes) + SMALL_REPLY_BYTES
+        hold = self.owner.acquire(size, lane='completion')
+        if hold is None:
+            raise DataflowError('BUDGET_EXCEEDED', 'Original control reply has no independent completion room')
+        self.accept(value, hold)
+
+    def accept(self, value, hold):
+        self.owner._frames[id(value)] = hold
+
+    def before_read(self, current, additional):
+        """Reserve actual raw/read-ahead growth before recv/bytearray growth."""
+        size = 4096 + 3 * (current + additional)
+        key = id(self.endpoint)
+        old = self.owner._raw.get(key)
+        if old is None:
+            hold = self.owner.acquire(size)
+            if hold is None:
+                return False
+            self.owner._raw[key] = hold
+        elif size > old.size and not old.grow(size - old.size):
+            return False
+        return True
+
+    def reserve_pull(self, maximum):
+        """Before an irreversible Native/Ray read, retain its bounded raw result."""
+        return self.before_read(0, maximum)
+
+    def decode_host(self, raw, decode):
+        hold = self.acquire(raw)
+        if hold is None:
+            raise DataflowError('BUDGET_EXCEEDED', 'Original host reply has no decode room')
+        self.owner._auxiliary[id(hold)] = hold
+        self._host_holds.append(hold)
+        return decode(raw)
+
+    def decode_frame(self, raw, decode):
+        hold = self.acquire(raw)
+        if hold is None:
+            raise DataflowError('BUDGET_EXCEEDED', 'Original worker reply has no decode room')
+        self.owner._auxiliary[id(hold)] = hold
+        value = decode(raw)
+        self.accept(value, hold)
+        del self.owner._auxiliary[id(hold)]
+        return value
+
+    def decode_event(self, raw, decode):
+        hold = self.acquire(raw)
+        if hold is None:
+            raise DataflowError('BUDGET_EXCEEDED', 'Original worker event has no decode room')
+        self.owner._auxiliary[id(hold)] = hold
+        event = decode(raw)
+        self.owner._events[id(event)] = hold
+        del self.owner._auxiliary[id(hold)]
+        return event
+
+    def drained(self, retained):
+        # Keep a partial raw frame charged between nonblocking polls. A fully
+        # drained original reader has no remaining raw owner after decode.
+        if not retained:
+            for hold in self._host_holds:
+                self.owner._auxiliary.pop(id(hold), None)
+                hold.release()
+            self._host_holds.clear()
+            hold = self.owner._raw.pop(id(self.endpoint), None)
+            if hold is not None:
+                hold.release()
+
+
+def diagnostic_shapes_proven(execution):
+    """Consume existing owner facts before constructing an optional exporter.
+
+    The current proven path consists of pure kernels and source grammars with
+    a closed cursor shape. Domain journals, arbitrary state, managed jobs and
+    opaque native cursors need their owners' additional proofs; they cannot be
+    enabled by observing a temporarily empty queue or a small sample response.
+    """
+    graph, physical = execution._graph, execution._physical
+    if graph.jobs or physical.jobs:
+        return False
+    if any(node.kernel.effect != 'pure' or (
+            node.kind not in {'source', 'terminal'} and node.kernel.state != 'none')
+            for node in graph.nodes):
+        return False
+    from demiflow.execution.sources.chunk_metadata import source_control_memory_bound
+    sources = {source.source_id: source for source in physical.sources}
+    for split in physical.splits:
+        source = sources.get(split.source_id)
+        if source is None or source_control_memory_bound(source, split, bounds=execution._bounds) is None:
+            return False
+    return bool(sources)

@@ -202,3 +202,46 @@ def test_unproven_owner_is_not_falsely_reported_as_zero_cost(tmp_path):
         assert reply.reply.status == 'ok'
         assert not env.service._control_shapes_known
         env.service.acknowledge_reply(reply)
+
+
+def test_control_bootstrap_uses_original_carrier_bound_and_same_optional_tail():
+    from threading import Lock
+    from types import SimpleNamespace
+    from demiflow.execution.scheduler.driver_control import bind_run_control
+    from demiflow.execution.hosts.configuration import driver_control_raw_window
+    run = SimpleNamespace(_object_resource_lock=Lock(), _driver_control_budget=None)
+    local = SimpleNamespace(provider='local', worker_mode='thread')
+    remote = SimpleNamespace(provider='native_remote', worker_mode=None)
+    assert driver_control_raw_window(local) == 0
+    assert driver_control_raw_window(remote) > 1 << 20
+    budget = bind_run_control(run, capacity_bytes=1 << 20, raw_window_bytes=driver_control_raw_window(local))
+    original = dict(budget.capacities)
+    assert sum(original.values()) == 1 << 20
+    tail = budget.acquire(('diagnostic','prior-action'), original['optional'], lane='optional')
+    assert bind_run_control(run, capacity_bytes=1 << 20, raw_window_bytes=0) is budget
+    assert budget.capacities == original and budget.usage()['optional'] == tail.size
+    with pytest.raises(DataflowError, match='RESOURCE_INFEASIBLE'):
+        bind_run_control(run, capacity_bytes=1 << 20, raw_window_bytes=driver_control_raw_window(remote))
+    assert budget.capacities == original and not tail.released
+    tail.release()
+
+
+def test_reserved_slot_rejection_keeps_original_ingress_owner(tmp_path):
+    with service_env(tmp_path) as env:
+        from types import SimpleNamespace
+        budget, _ = budget_for(event(env, 1))
+        env.service.bind_control_budget(budget)
+        env.service._bounds = replace(env.service._bounds, max_pending_events=2)
+        one, two = event(env, 1), event(env, 2)
+        assert env.service.submit(one)
+        wait_dispatched(env.service)
+        calls = []
+        def claim(value, **options):
+            calls.append(value)
+            pytest.fail('Reserved-slot rejection must not transfer and refund queued input')
+        env.service._control_ingress = SimpleNamespace(claim_event=claim)
+        assert not env.service.submit(two) and not calls
+        reply, = env.service.poll_replies(max_replies=4)
+        env.service.acknowledge_reply(reply)
+        env.service._control_ingress = None
+        assert not any(budget.usage().values())

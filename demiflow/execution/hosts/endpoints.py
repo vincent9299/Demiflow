@@ -118,6 +118,9 @@ class _EndpointBase:
     def __init__(self, lease: "WorkerLease", *, services: "DriverServices"):
         self._lease = lease
         self._services = services
+        self._control_residency = getattr(services.journal_service, '_control_ingress', None)
+        self._frame_admission = (None if self._control_residency is None
+                                 else self._control_residency.frame_admission(self))
         self._pending: dict[str, "CutRequest"] = {}
         self._cuts: dict[str, "CutRequest"] = {}
         self._checkpoint_captures = {}
@@ -546,6 +549,16 @@ class _EndpointBase:
         if command.get('kind') not in ('data', 'ack') or self._business_bytes >= _MAX_CONTROL_BYTES:
             self.flush_business()
 
+    def _event_from_control_frame(self, frame):
+        event = _event_from_dict(frame['event'], bounds=self._services.bounds)
+        if getattr(self, '_control_residency', None) is not None:
+            self._control_residency.event_from_frame(frame, event)
+        return event
+
+    def _finish_control_frame(self, frame):
+        if getattr(self, '_control_residency', None) is not None:
+            self._control_residency.finish_frame(frame)
+
     def _early_event(self, event):
         self._check_event_identity(event)
         from demiflow.execution.contracts.dataflow_kinds import EXECUTION_SHARE_EVENTS
@@ -578,6 +591,8 @@ class _EndpointBase:
                     for field in ('actor_lifecycle', 'callback_observations', 'output_handoff',
                                   'call_concurrency', 'prompt_usage', 'model_observations')):
                 raise DataflowError('INVALID_CONTRACT', 'cleanup only carries actual worker progress')
+            if getattr(self, '_control_residency', None) is not None and not self._control_residency.admit_event(event):
+                raise DataflowError('BUDGET_EXCEEDED', 'Final observation has no original receive room')
             self._early_event(event)
         transport = result.get('final_transport_acks', [])
         document(transport, self._services.bounds.max_control_bytes)
@@ -589,6 +604,8 @@ class _EndpointBase:
             if event.kind != 'ack':
                 raise DataflowError('INVALID_CONTRACT', 'Final transport receipts must be original acknowledgements')
             validate_transport_ack(event.payload)
+            if getattr(self, '_control_residency', None) is not None and not self._control_residency.admit_event(event):
+                raise DataflowError('BUDGET_EXCEEDED', 'Final observation has no original receive room')
             self._early_event(event)
 
     def take_cleanup_observations(self):
@@ -816,9 +833,10 @@ class LocalHostEndpoint(_EndpointBase):
                         raise DataflowError('INVALID_CONTRACT', 'duplicate transport response in one frame batch')
                     response = message
                 elif message.get('type') == 'worker_event':
-                    self._early_event(_event_from_dict(message['event'], bounds=self._services.bounds))
+                    self._early_event(self._event_from_control_frame(message))
                 elif message.get('kind') in ('Register', 'Ready', 'Heartbeat'):
                     self._model.handle(message, now_ms=int(time.time() * 1000))
+                    self._finish_control_frame(message)
                 elif message.get('response_to') is not None:
                     raise DataflowError('FENCED', 'transport reply belongs to another original command')
             if response is not None:
@@ -830,6 +848,7 @@ class LocalHostEndpoint(_EndpointBase):
                     raise DataflowError('INVALID_CONTRACT', 'transport acknowledgement has unexpected fields')
                 if field == 'transport_bound' and response[field] is not True:
                     raise DataflowError('UNKNOWN_EFFECT', 'transport binding was not installed')
+                self._finish_control_frame(response)
                 return response[field]
             if not messages:
                 self._wait_for_process_control(remaining)
@@ -846,6 +865,7 @@ class LocalHostEndpoint(_EndpointBase):
             capabilities=["cpu-map", "stream"])
         register = self._receive_registration()
         self._model.handle(register, now_ms=int(time.time() * 1000))
+        self._finish_control_frame(register)
         self._activate_assignment(assignment, grant, manifest_ref)
         confirm = getattr(self._connector, 'confirm_worker_birth', None)
         if confirm is not None:
@@ -866,7 +886,19 @@ class LocalHostEndpoint(_EndpointBase):
                                  context=context)
 
         try:
-            register = recv_message(self._sock)
+            if self._frame_admission is None:
+                register = recv_message(self._sock)
+            else:
+                deadline = time.monotonic() + self._services.policy.control_timeout_ms / 1000
+                register = None
+                while time.monotonic() < deadline:
+                    frames = self._read_control(max_messages=1, deadline=deadline)
+                    if frames is None:
+                        break
+                    if frames:
+                        register = frames[0]
+                        break
+                    self._wait_for_process_control(deadline - time.monotonic())
         except (ConnectionResetError, ConnectionAbortedError) as exc:
             raise lost_registration() from exc
         except TimeoutError as exc:
@@ -881,7 +913,8 @@ class LocalHostEndpoint(_EndpointBase):
 
     def _read_control(self, *, max_messages, deadline, polling=False):
         try:
-            return self._control_reader.read_ready(max_messages=max_messages)
+            return self._control_reader.read_ready(max_messages=max_messages,
+                admission=self._frame_admission)
         except (ConnectionResetError, ConnectionAbortedError) as exc:
             # A killed worker can terminate with a reset instead of EOF. Neither
             # proves whether its last operation completed; retain original
@@ -927,12 +960,15 @@ class LocalHostEndpoint(_EndpointBase):
                 if message.get("response_to") == envelope["operation_id"]:
                     response = message
                 if message.get("type") == "worker_event":
-                    event = _event_from_dict(message["event"], bounds=self._services.bounds)
+                    event = self._event_from_control_frame(message)
                     self._early_event(event)
                 if message.get("kind") in ("Register", "Ready", "Heartbeat"):
                     self._model.handle(message, now_ms=int(time.time() * 1000))
+                if message is not response:
+                    self._finish_control_frame(message)
             if response is not None:
                 self._accept_final_observations(response)
+                self._finish_control_frame(response)
                 if "error" in response:
                     from demiflow.execution.contracts.dataflow_failures import restore_failure
                     raise restore_failure(response["error"])
@@ -954,9 +990,12 @@ class LocalHostEndpoint(_EndpointBase):
                 raise DataflowError("UNKNOWN_EFFECT", "worker connection closed during execution")
             for frame in frames:
                 if frame.get("type") == "worker_event":
-                    events.append(_event_from_dict(frame["event"], bounds=self._services.bounds))
+                    events.append(self._event_from_control_frame(frame))
                 elif "error" in frame:
+                    self._finish_control_frame(frame)
                     raise DataflowError("INTERNAL_PROTOCOL", "worker control failed: " + str(frame["error"]))
+                else:
+                    self._finish_control_frame(frame)
         return tuple(events)
 
     def deliver_reply(self, reply: "ControlReply") -> None:
@@ -1055,7 +1094,14 @@ class NativeHostEndpoint(LocalHostEndpoint):
             # A received prefix remains owned by this endpoint.
             if time.monotonic() >= deadline:
                 break
-            result = self._connector.pull(self._allocation_id, deadline=request_deadline)
+            admission = self._frame_admission
+            if admission is not None:
+                from .remote_session import MAX_FRAME_BYTES, MAX_WORKER_CONTROL_BYTES
+                if not admission.reserve_pull(MAX_FRAME_BYTES + MAX_WORKER_CONTROL_BYTES):
+                    break
+            result = self._connector.pull(self._allocation_id, deadline=request_deadline, admission=admission)
+            if admission is not None:
+                admission.drained(0)
             if result['status'] == 'empty':
                 break
             if result['status'] == 'eof':

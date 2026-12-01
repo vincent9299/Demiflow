@@ -217,7 +217,7 @@ class _FramedPipes:
             result.extend(part)
         return result
 
-    def receive(self, deadline):
+    def receive(self, deadline, *, admission=None):
         header = self._read(4, deadline, before_frame=True)
         if header is None:
             return None
@@ -225,12 +225,14 @@ class _FramedPipes:
         if length == 0 or length > MAX_FRAME_BYTES:
             raise DataflowError("BUDGET_EXCEEDED", _ERROR_MESSAGES["BUDGET_EXCEEDED"])
         raw = self._read(length, deadline)
-        try:
-            value = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicates)
-            document(value, maximum=MAX_FRAME_BYTES)
-        except (ValueError, RecursionError, RecoveryContractError) as exc:
-            raise DataflowError("INTERNAL_PROTOCOL", _ERROR_MESSAGES["INTERNAL_PROTOCOL"]) from exc
-        return value
+        def decode(raw):
+            try:
+                value = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicates)
+                document(value, maximum=MAX_FRAME_BYTES)
+            except (ValueError, RecursionError, RecoveryContractError) as exc:
+                raise DataflowError("INTERNAL_PROTOCOL", _ERROR_MESSAGES["INTERNAL_PROTOCOL"]) from exc
+            return value
+        return decode(raw) if admission is None else admission.decode_host(raw, decode)
 
     def send(self, value, deadline):
         try:
@@ -397,7 +399,7 @@ class HostSession:
     def observation(self):
         return self._observation
 
-    def _exchange(self, kind, operation_id, body, deadline, *, raw=None, consume=None):
+    def _exchange(self, kind, operation_id, body, deadline, *, raw=None, consume=None, admission=None):
         duration = min(_remaining(deadline), MAX_OPERATION_MS / 1000)
         deadline = min(deadline, time.monotonic() + duration)
         if not self._calls.acquire(timeout=duration):
@@ -411,7 +413,8 @@ class HostSession:
                 self._pipes.send(request, deadline)
                 if raw is not None:
                     self._pipes.send_worker(raw, deadline)
-                response = self._pipes.receive(deadline)
+                response = (self._pipes.receive(deadline) if admission is None
+                            else self._pipes.receive(deadline, admission=admission))
                 if response is None:
                     raise DataflowError("UNKNOWN_EFFECT", "Remote host control channel closed before its reply")
                 _check_frame(response)
@@ -562,7 +565,7 @@ class HostSession:
             "provider_uid": provider_uid, "operation_id": operation_id,
         }, deadline)
 
-    def _worker_control(self, kind, scope, allocation, boot, deadline, *, raw=None):
+    def _worker_control(self, kind, scope, allocation, boot, deadline, *, raw=None, admission=None):
         run = asdict(self._run)
         target = {"scope_id": _identifier(scope), "allocation_id": _identifier(allocation),
                   "worker_boot_id": _identifier(boot)}
@@ -584,14 +587,16 @@ class HostSession:
             if status == "frame":
                 _fields(result, ("status", "worker_frame"))
                 inbound = self._pipes.receive_worker(result["worker_frame"], remaining_deadline)
-                return {"status": status, "message": _decode_worker(inbound)}
+                message = (_decode_worker(inbound) if admission is None
+                           else admission.decode_frame(inbound, _decode_worker))
+                return {"status": status, "message": message}
             _fields(result, ("status",))
             if status not in ("empty", "eof"):
                 raise DataflowError("INTERNAL_PROTOCOL", "Unknown Worker control pull status")
             return {"status": status, "message": None}
 
         reply = self._exchange(kind, correlation, {"run": run, "resource": target}, deadline,
-                               raw=raw, consume=consume)
+                               raw=raw, consume=consume, admission=admission)
         if type(reply) is dict and reply.get("kind") == "error":
             self._bound_result(reply, run)
         return reply
@@ -601,9 +606,10 @@ class HostSession:
         return self._worker_control("worker_send", scope_id, allocation_id, worker_boot_id, deadline,
                                     raw=_encode_worker(message))
 
-    def worker_pull(self, scope_id, allocation_id, worker_boot_id, *, deadline):
+    def worker_pull(self, scope_id, allocation_id, worker_boot_id, *, deadline, admission=None):
         """Drain at most one original Worker frame without waiting for the Worker."""
-        return self._worker_control("worker_pull", scope_id, allocation_id, worker_boot_id, deadline)
+        return self._worker_control("worker_pull", scope_id, allocation_id, worker_boot_id, deadline,
+                                    admission=admission)
 
     def reconnect(self, *, deadline: float) -> HostSession:
         """Open a fresh channel under the observed boot. No request is replayed."""

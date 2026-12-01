@@ -109,6 +109,35 @@ class ControlBudget:
             self._changed.notify_all()
             return True
 
+    def settle(self, retained, consumed, *, size):
+        """Replace charged owner metadata using the already charged input copy.
+
+        No new space is silently created: both old state and incoming copies
+        were admitted before the handler. The pure owner measures which values
+        it retained, then transfers that charge and drops consumed input bytes.
+        """
+        if (type(retained) is not ControlHold or type(consumed) is not ControlHold
+                or retained._budget is not self or consumed._budget is not self
+                or retained is consumed or type(size) is not int or size <= 0):
+            raise DataflowError('FENCED', 'Control settlement requires the two original owners')
+        with self._lock:
+            if any(hold._released or self._holds.get(hold.key) is not hold for hold in (retained, consumed)):
+                raise DataflowError('FENCED', 'Control settlement cannot revive retired metadata')
+            if size > retained.size + consumed.size:
+                raise DataflowError('BUDGET_EXCEEDED', 'Control handler exceeded its admitted input copies')
+            total = self._used[retained.lane] - retained.size
+            if consumed.lane == retained.lane:
+                total -= consumed.size
+            if total + size > self.capacities[retained.lane]:
+                raise DataflowError('BUDGET_EXCEEDED', 'Retained control metadata exceeds its original lane')
+            self._used[retained.lane] -= retained.size
+            self._used[consumed.lane] -= consumed.size
+            del self._holds[consumed.key]
+            consumed._released = True
+            retained.size = size
+            self._used[retained.lane] += size
+            self._changed.notify_all()
+
     def rebind(self, *, capacity_bytes, completion_bytes, optional_bytes, failure_bytes, ingress_bytes):
         """Reuse this run's account between actions, preserving its optional owner."""
         replacement = ControlBudget(capacity_bytes=capacity_bytes, completion_bytes=completion_bytes,

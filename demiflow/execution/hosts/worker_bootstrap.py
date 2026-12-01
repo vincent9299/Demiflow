@@ -155,6 +155,9 @@ class ControlFrameReader:
             needed = (_CONTROL_READ_CHUNK if frame_bytes is None
                       else min(_CONTROL_READ_CHUNK, frame_bytes - len(self._buffer)))
             needed = min(needed, _MAX_CONTROL_BYTES - read_bytes)
+            before_read = getattr(admission, 'before_read', None)
+            if before_read is not None and not before_read(len(self._buffer), needed):
+                break
             chunk = self.sock.recv(needed)
             if not chunk:
                 self._eof = True
@@ -162,6 +165,9 @@ class ControlFrameReader:
             self._buffer.extend(chunk)
             read_bytes += len(chunk)
             del chunk
+        drained = getattr(admission, 'drained', None)
+        if drained is not None:
+            drained(len(self._buffer))
         return tuple(messages)
 
 

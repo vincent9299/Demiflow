@@ -119,9 +119,12 @@ class NativeWorkerProvider:
         prepared, session = self._allocation(allocation)
         session.worker_send(prepared.scope_id, allocation, prepared.lease.boot_id, message, deadline=deadline)
 
-    def pull(self, allocation, *, deadline):
+    def pull(self, allocation, *, deadline, admission=None):
         prepared, session = self._allocation(allocation)
-        return session.worker_pull(prepared.scope_id, allocation, prepared.lease.boot_id, deadline=deadline)
+        if admission is None:
+            return session.worker_pull(prepared.scope_id, allocation, prepared.lease.boot_id, deadline=deadline)
+        return session.worker_pull(prepared.scope_id, allocation, prepared.lease.boot_id, deadline=deadline,
+                                   admission=admission)
 
     def request_cut(self, allocation, request):
         prepared, _ = self._allocation(allocation)

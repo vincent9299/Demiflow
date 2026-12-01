@@ -94,6 +94,7 @@ class DriverJournalService:
         self._completed: list[CompletedControl] = []
         self._pending_payloads: dict[str, WorkerEvent] = {}
         self._control_budget = None
+        self._control_ingress = None
         self._control_holds = {}
         self._control_failures = {}
         self._control_pending_execution = set()
@@ -203,9 +204,18 @@ class DriverJournalService:
             completion = event.kind in {'request_share_return', 'execution_share_return'}
             reply = SMALL_REPLY_BYTES if shared else FAILURE_REPLY_BYTES
             demand = ControlMemory(body + 8192, 4 * body, reply, completion)
-        hold = self._control_budget.acquire(
-            ('journal', self._action.action_id, event.operation_id), demand.peak_bytes,
-            lane='completion' if demand.completion else 'control')
+        lane = 'completion' if demand.completion else 'control'
+        # Test the original reserved slot before transferring the receive hold.
+        # A rejected admission still lives in the endpoint/driver queue.
+        if not demand.completion and len(self._pending_payloads) >= self._bounds.max_pending_events - 1:
+            return False
+        hold = (self._control_ingress.claim_event(event, size=demand.peak_bytes, lane=lane)
+                if self._control_ingress is not None else None)
+        if hold is False:
+            return False
+        if hold is None:
+            hold = self._control_budget.acquire(
+                ('journal', self._action.action_id, event.operation_id), demand.peak_bytes, lane=lane)
         if hold is None:
             return False
         self._control_holds[event.operation_id] = hold
@@ -781,12 +791,6 @@ class DriverJournalService:
                 return False
             if not self._reserve_control_locked(event):
                 return False
-            hold = self._control_holds.get(event.operation_id)
-            if (self._control_budget is not None
-                    and (hold is None or hold.lane != 'completion')
-                    and len(self._pending_payloads) >= self._bounds.max_pending_events - 1):
-                self._release_control_locked(event.operation_id)
-                return False  # One original slot remains usable by a return.
             try:
                 _payload_bytes(event, self._bounds)
                 if event.work_id is not None or event.kind in REQUEST_SHARE_EVENTS or event.kind == 'artifact':
@@ -1355,8 +1359,9 @@ class DriverJournalService:
         identifier(action_id)
         if action_id != self._action.action_id:
             raise DataflowError("FENCED", "read_action is scoped to the bound action")
-        record = self._action.record
-        if record is None:
+        with self._journal._connection() as db:
+            present = db.execute('SELECT 1 FROM runtime_actions WHERE action_id=?', (action_id,)).fetchone()
+        if present is None:
             raise DataflowError("UNKNOWN_EFFECT", "action declaration is unavailable")
         # Workers already load their sealed program/graph through authenticated
         # artifacts. This control read supplies only the action identity and
@@ -1385,7 +1390,7 @@ class DriverJournalService:
         return {'occurrence_id': occurrence_id, 'recovery': 'attempt_only'}
 
     def _read_configuration(self, event=None):
-        identity_doc = self._journal.recovery_identity()
+        identity_doc = self._journal.recovery_identity(memory_admission=self.control_memory_port())
         if identity_doc is None:
             raise DataflowError("UNKNOWN_EFFECT", "sealed configuration is unavailable")
         result = {"limits": identity_doc["limits"], "run_id": identity_doc["run_id"]}
@@ -1402,9 +1407,9 @@ class DriverJournalService:
         return result
 
     def _check_grant(self):
-        if self._journal.recovery_identity() is None:
-            raise DataflowError("FENCED", "no current owner")
         with self._journal._connection() as db:
+            if not db.execute('SELECT 1 FROM runtime_identity').fetchone():
+                raise DataflowError("FENCED", "no current owner")
             row = db.execute('SELECT attempt,fence FROM runtime_owner').fetchone()
         if row is None or row[1] != self._fence:
             raise DataflowError("FENCED", "worker grant is not the current owner")
@@ -1546,7 +1551,7 @@ def batch_membership_request(service,command,record,*,partition_id=None):
         raise DataflowError('INVALID_CONTRACT','Batch membership operation identity differs')
     key=identity([SCHEMA,command.action_id,command.node_id,value['partition'],value['ordinal']])
     journal=service._journal
-    existing=journal.source_binding(key)
+    existing=journal.source_binding(key, memory_admission=service.control_memory_port())
     if members is None:
         return NativeJournalReply(command.operation_id,existing['members'] if existing else None,None)
     if type(members) is not list or not 1<=len(members)<=declared['max_batch']:

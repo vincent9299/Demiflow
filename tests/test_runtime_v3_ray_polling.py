@@ -40,7 +40,8 @@ def endpoint(monkeypatch):
     ep._transport_endpoint = None
     ep._events, ep._allocation_id = deque(), 'owned'
     ep._services = NS(bounds=NS(max_pending_events=4), policy=NS(control_timeout_ms=1000),
-                      journal_service=NS(poll_worker_replies=lambda **options: ()))
+                      journal_service=NS(poll_worker_replies=lambda **options: (),
+                                         control_account_bound=lambda: False))
     ep._boot_id = 'boot'
     ep._connector = NS(_actor=lambda allocation: actor)
     ep._k3_envelope = lambda kind, payload: {'kind':kind, 'payload':payload}

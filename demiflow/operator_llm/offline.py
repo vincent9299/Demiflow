@@ -66,7 +66,7 @@ class OfflinePromptClient:
     def lookup(self, request):
         return self.lookup_record(request_record(request))
 
-    def lookup_record(self, record, *, max_bytes=None):
+    def lookup_record(self, record, *, max_bytes=None, memory_admission=None):
         record, path, response_path = materialize_record(record, self.directory)
         trace = {'mode': 'offline', 'request_path': str(path), 'response_path': str(response_path),
                  'request_sha256': record['request_sha256'], 'model': record['model'],
@@ -76,10 +76,20 @@ class OfflinePromptClient:
             error.call = {**trace, 'reused': False}
             raise error
         with response_path.open('rb') as stream:
-            raw = stream.read() if max_bytes is None else stream.read(max_bytes + 1)
+            if memory_admission is not None:
+                import os
+                maximum = os.fstat(stream.fileno()).st_size
+                if max_bytes is not None and maximum > max_bytes:
+                    raise ValueError('Offline response exceeds the admitted byte budget')
+                memory_admission.reserve_raw(maximum + 1)
+                raw = stream.read(maximum + 1)
+                if len(raw) > maximum:
+                    raise ValueError('Offline response grew beyond admitted raw bytes')
+            else:
+                raw = stream.read() if max_bytes is None else stream.read(max_bytes + 1)
         if max_bytes is not None and len(raw) > max_bytes:
             raise ValueError('Offline response exceeds the admitted byte budget')
-        result = json.loads(raw)
+        result = json.loads(raw) if memory_admission is None else memory_admission.decode(raw)
         if result.get('request_sha256') != record['request_sha256'] or result.get('model') != record['model']:
             raise ValueError('Offline response belongs to another request or model')
         trace['offline_metadata'] = result.get('metadata', {})

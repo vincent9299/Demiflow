@@ -96,16 +96,37 @@ class ControlMailbox:
                 self._on_outbox()
             self._condition.notify_all()
 
-    def drain(self, *, max_events: int) -> tuple["WorkerEvent", ...]:
+    def drain(self, *, max_events: int, admission=None) -> tuple["WorkerEvent", ...]:
         if max_events < 1:
             raise DataflowError("INVALID_CONTRACT", "drain max_events must be positive")
         limit = min(max_events, self._max)
         with self._condition:
             batch = []
             while self._outbox and len(batch) < limit:
+                if admission is not None and not admission(self._outbox[0]):
+                    break
                 batch.append(self._outbox.popleft())
             self._condition.notify_all()
             return tuple(batch)
+
+    def drain_encoded(self, *, max_events, encode, maximum):
+        """Same original outbox, one aggregate bounded carrier byte result."""
+        if type(max_events) is not int or max_events < 1 or type(maximum) is not int or maximum < 5:
+            raise DataflowError('INVALID_CONTRACT', 'Encoded control drain requires original finite limits')
+        with self._condition:
+            result, count = bytearray(), 0
+            while self._outbox and count < min(max_events, self._max):
+                raw = encode(self._outbox[0])
+                if type(raw) is not bytes or len(raw) + 4 > maximum:
+                    raise DataflowError('BUDGET_EXCEEDED', 'Original event cannot fit its aggregate carrier frame')
+                if len(result) + len(raw) + 4 > maximum:
+                    break
+                result.extend(len(raw).to_bytes(4, 'big'))
+                result.extend(raw)
+                self._outbox.popleft()
+                count += 1
+            self._condition.notify_all()
+            return bytes(result)
 
     def try_send(self, event):
         """Keep a synchronous control caller out of its own outbox wait.

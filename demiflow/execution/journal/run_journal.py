@@ -727,14 +727,13 @@ class RunJournal:
 
     # One execution authority. These typed tables replace per-operator progress
     # stores; they contain no model request/reply bodies or arbitrary user KV.
-    def recovery_identity(self):
+    def recovery_identity(self, *, memory_admission=None):
         if not self.path.exists():
             return None
         with self._connection() as db:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_identity'").fetchone():
                 return None
-            row = db.execute('SELECT document FROM runtime_identity').fetchone()
-            return json.loads(row[0]) if row else None
+            return self._control_document(db, 'runtime_identity', memory_admission=memory_admission)
 
     def resource_owner(self) -> tuple[str, int, str]:
         """Read the original run and its current resource mutation authority together."""
@@ -1523,10 +1522,34 @@ class RunJournal:
                 raise RecoveryContractError('Fixed source snapshot differs')
             db.execute('UPDATE runtime_actions SET snapshot=? WHERE action_id=?', (raw, action_id))
 
-    def source_binding(self, action_id):
-        with self._connection() as db:
-            row = db.execute('SELECT document FROM runtime_sources WHERE action_id=?', (action_id,)).fetchone()
+    @staticmethod
+    def _control_document(db, table, *, action_id=None, memory_admission=None):
+        # The trusted caller supplies one of the original two fact tables.
+        # Probe returns integers only; CASE rejects a concurrent larger value
+        # before SQLite transfers text to Python. Default readers stay unchanged.
+        if table not in {'runtime_identity', 'runtime_sources'}:
+            raise ValueError('Unknown original control document table')
+        where, args = (' WHERE action_id=?', (action_id,)) if table == 'runtime_sources' else ('', ())
+        if memory_admission is None:
+            row = db.execute('SELECT document FROM ' + table + where, args).fetchone()
             return json.loads(row[0]) if row else None
+        size = db.execute('SELECT length(CAST(document AS BLOB)) FROM ' + table + where, args).fetchone()
+        if size is None:
+            return None
+        memory_admission.reserve_raw(size[0])
+        row = db.execute('SELECT CASE WHEN length(CAST(document AS BLOB))<=? THEN document END FROM '
+                         + table + where, (size[0], *args)).fetchone()
+        if row is None:
+            return None
+        if row[0] is None:
+            from demiflow.execution.contracts.dataflow_errors import DataflowError
+            raise DataflowError('BUDGET_EXCEEDED', 'Original control fact grew beyond admitted raw room')
+        return memory_admission.decode(row[0])
+
+    def source_binding(self, action_id, *, memory_admission=None):
+        with self._connection() as db:
+            return self._control_document(db, 'runtime_sources', action_id=action_id,
+                                          memory_admission=memory_admission)
 
     def bind_source(self, fence, action_id, binding):
         from demiflow.execution.contracts.recovery_contract import document, RecoveryContractError

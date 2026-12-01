@@ -14,6 +14,7 @@ class ControlDecode:
     """
     def __init__(self, hold):
         self._hold = hold
+        self._frame_peak = 0
 
     def _grow(self, amount):
         if not self._hold.grow(amount):
@@ -36,3 +37,25 @@ class ControlDecode:
         # The raw/read conversion was separately reserved before its read.
         self._grow(3 * raw_workspace(encoded, typed=False))
         return json.loads(raw)
+
+    def decode_wire(self, raw, *, type_name, bounds):
+        """Keep an original closed DTO's parse/reconstruction on this same hold."""
+        from demiflow.execution.contracts.dataflow_codec import decode_wire
+        self._grow(3 * raw_workspace(raw, typed=False))
+        return decode_wire(raw, type_name=type_name, bounds=bounds)
+
+    def frame_call(self, function, *args, retained=0, _frame_retained=0, **kwargs):
+        """Borrow the existing metadata codec's before-allocation hook.
+
+        The existing reader supplies its simultaneously retained metadata and
+        actual next workspace. Only the maximum coexisting workspace is held;
+        sequential segment validation does not accumulate the entire dataset.
+        """
+        from demiflow.execution.contracts.record_codec import codec_workspace_scope
+        def admit(peak, retained, maximum):
+            if peak > self._frame_peak:
+                self._grow(peak - self._frame_peak)
+                self._frame_peak = peak
+        with codec_workspace_scope(admit):
+            return function(*args, resident_bytes=self._hold._budget.capacities[self._hold.lane],
+                            retained=retained + max(0, _frame_retained), **kwargs)

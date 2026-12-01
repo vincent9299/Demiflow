@@ -145,7 +145,7 @@ class HostedDataflowWorker:
         return (allocation_envelope(self._resource_envelope)
                 if self._resource_envelope is not None else nullcontext())
 
-    def handle(self, message: dict, *, resource_envelope=None) -> dict:
+    def handle(self, message: dict, *, resource_envelope=None, encoded=False):
         if resource_envelope is not None:
             self._bind_resource_envelope(resource_envelope)
         if (self._ray_host and self._resource_envelope is None
@@ -154,7 +154,11 @@ class HostedDataflowWorker:
         # GraphRunner copies this context into its business thread. Ray's actor
         # pool threads return to their previous context after each command.
         with self._allocation_context():
-            return self._handle(message)
+            result = self._handle(message)
+        if encoded:
+            from demiflow.execution.contracts.recovery_contract import document
+            return document(result)
+        return result
 
     def _handle(self, message: dict) -> dict:
         if message.get("response_to") is not None:
@@ -168,9 +172,14 @@ class HostedDataflowWorker:
     def poll(self, *, max_events: int, deadline_ms: int) -> tuple["WorkerEvent", ...]:
         return self.pull_events(max_events)
 
-    def pull_events(self, limit: int) -> tuple["WorkerEvent", ...]:
+    def pull_events(self, limit: int, *, admission=None, encoded=False):
         # K3 Register/Ready are lifecycle envelopes, never scheduling ReadyWork.
-        return self._mailbox.drain(max_events=limit)
+        if encoded:
+            from demiflow.execution.contracts.dataflow_codec import encode_wire
+            from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES
+            return self._mailbox.drain_encoded(max_events=limit, maximum=MAX_DOCUMENT_BYTES,
+                encode=lambda event: encode_wire(event, type_name='WorkerEvent', bounds=self._mailbox._bounds))
+        return self._mailbox.drain(max_events=limit, admission=admission)
 
     def pull_control(self, limit: int) -> tuple[dict, ...]:
         if type(limit) is not int or limit < 1:

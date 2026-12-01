@@ -625,6 +625,16 @@ def committed_graph_metrics(graph, physical, image, store, *, bounds, live_rows=
 
 
 def record_execution_metadata(request, execution):
+    """Transfer the original final view, then retire actually closed control copies."""
+    try:
+        _record_execution_metadata(request, execution)
+    finally:
+        retire = getattr(execution, 'retire_control_observations', None)
+        if retire is not None:
+            retire()
+
+
+def _record_execution_metadata(request, execution):
     """Retain the SDK result identity and original completion, without a report ledger."""
     if request.observe is None:
         return

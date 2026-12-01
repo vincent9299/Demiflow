@@ -146,9 +146,16 @@ class RayHostEndpoint(_EndpointBase):
             self._pull_limit = min(limit, self._services.bounds.max_pending_events)
             if self._pull_limit < 1:
                 raise DataflowError('BUDGET_EXCEEDED', 'Ray event read has no remaining credit')
+            admission = getattr(self, '_frame_admission', None)
+            if admission is not None:
+                from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES
+                if not admission.reserve_pull(MAX_DOCUMENT_BYTES):
+                    return ()
             self._pull_started = time.monotonic()
             try:
-                self._pending_pull = self._connector._actor(self._allocation_id).pull_events.remote(self._pull_limit)
+                options = {'encoded': True} if admission is not None else {}
+                self._pending_pull = self._connector._actor(self._allocation_id).pull_events.remote(
+                    self._pull_limit, **options)
             except (RayActorError, GetTimeoutError) as exc:
                 raise DataflowError('UNKNOWN_EFFECT', 'Ray worker became unreachable') from exc
         timeout = self._services.policy.control_timeout_ms / 1000
@@ -165,6 +172,26 @@ class RayHostEndpoint(_EndpointBase):
             events = ray.get(pending)
         except (RayActorError, GetTimeoutError) as exc:
             raise DataflowError('UNKNOWN_EFFECT', 'Ray worker became unreachable') from exc
+        if getattr(self, '_frame_admission', None) is not None:
+            from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES
+            from demiflow.execution.contracts.dataflow_codec import decode_wire
+            if type(events) is not bytes or len(events) > MAX_DOCUMENT_BYTES:
+                raise DataflowError('INVALID_CONTRACT', 'Ray control pull exceeded its aggregate raw reservation')
+            decoded, offset = [], 0
+            while offset < len(events):
+                if offset + 4 > len(events):
+                    raise DataflowError('INVALID_CONTRACT', 'Truncated Ray control frame')
+                size = int.from_bytes(events[offset:offset + 4], 'big')
+                offset += 4
+                if size < 1 or offset + size > len(events) or len(decoded) >= self._pull_limit:
+                    raise DataflowError('INVALID_CONTRACT', 'Ray control frame exceeds its original event credit')
+                raw = events[offset:offset + size]
+                decoded.append(self._frame_admission.decode_event(raw,
+                    lambda value: decode_wire(value, type_name='WorkerEvent', bounds=self._services.bounds)))
+                offset += size
+            del events
+            events = tuple(decoded)
+            self._frame_admission.drained(0)
         if type(events) not in (tuple, list) or len(events) > self._pull_limit:
             raise DataflowError('INVALID_CONTRACT', 'Ray mailbox exceeded its requested event credit')
         return tuple(events)
@@ -214,8 +241,15 @@ class RayHostEndpoint(_EndpointBase):
     def _send_k3(self, kind: str, payload: dict, *, timeout_ms=None, progress=None) -> dict:
         self.flush_business()
         actor = self._connector._actor(self._allocation_id)
+        reply_admission = (None if getattr(self, '_control_residency', None) is None else
+                           self._control_residency.frame_admission(object()))
+        if reply_admission is not None:
+            from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES
+            if not reply_admission.reserve_pull(MAX_DOCUMENT_BYTES):
+                raise DataflowError('BUDGET_EXCEEDED', 'Ray K3 response lacks original receive room')
         command = actor.handle.remote(self._k3_envelope(kind, payload),
-            resource_envelope=getattr(self, '_allocation_envelope', None))
+            resource_envelope=getattr(self, '_allocation_envelope', None),
+            encoded=reply_admission is not None)
         deadline = time.monotonic() + min(self._services.policy.control_timeout_ms,
             timeout_ms if timeout_ms is not None else payload.get("deadline_ms", self._services.policy.control_timeout_ms)) / 1000
         while True:
@@ -225,6 +259,17 @@ class RayHostEndpoint(_EndpointBase):
             ready, _ = ray.wait([command], timeout=0.01)
             if ready:
                 result = ray.get(command)
+                if reply_admission is not None:
+                    from demiflow.execution.contracts.recovery_contract import document
+                    import json
+                    if type(result) is not bytes or len(result) > MAX_DOCUMENT_BYTES:
+                        raise DataflowError('INVALID_CONTRACT', 'Ray K3 response exceeded its original raw window')
+                    raw = result
+                    result = reply_admission.decode_frame(raw, json.loads)
+                    if document(result) != raw:
+                        raise DataflowError('INVALID_CONTRACT', 'Ray K3 response is not canonical original control data')
+                    del raw
+                    reply_admission.drained(0)
                 # A previous nonblocking poll may already own the final events.
                 # Resolve it before declaring cleanup complete or dropping the
                 # endpoint. Do not issue another mailbox read on this path.
@@ -239,6 +284,7 @@ class RayHostEndpoint(_EndpointBase):
             for event in self._pull_ready(limit=self._services.bounds.max_pending_events - len(self._events)):
                 self._early_event(event)
         self._accept_final_observations(result)
+        self._finish_control_frame(result)
         if "error" in result:
             from demiflow.execution.contracts.dataflow_failures import restore_failure
             raise restore_failure(result["error"])

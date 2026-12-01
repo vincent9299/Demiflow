@@ -131,3 +131,78 @@ def test_growth_is_same_hold_and_cannot_take_optional_or_completion_room():
     with pytest.raises(DataflowError, match='Retired'):
         hold.grow(1)
     optional.release()
+
+
+@pytest.mark.parametrize('table', ['runtime_identity', 'runtime_sources'])
+def test_original_fact_read_cannot_materialize_text_before_its_shared_hold(table):
+    import sqlite3
+    from demiflow.execution.journal.run_journal import RunJournal
+    db = sqlite3.connect(':memory:')
+    db.execute('CREATE TABLE ' + table + '(action_id TEXT, document TEXT)')
+    original = {'body': 'x' * 200000}
+    db.execute('INSERT INTO ' + table + ' VALUES (?,?)', ('one', json.dumps(original)))
+    budget, hold, port = account()
+    calls = []
+    db.set_trace_callback(calls.append)
+    try:
+        with pytest.raises(DataflowError, match='resident lane'):
+            RunJournal._control_document(db, table, action_id='one', memory_admission=port)
+        assert not any('SELECT CASE WHEN' in query for query in calls)
+        assert RunJournal._control_document(db, table, action_id='one') == original
+        assert hold.size == 4096
+    finally:
+        db.close()
+        hold.release()
+
+
+@pytest.mark.parametrize('table', ['runtime_identity', 'runtime_sources'])
+def test_original_fact_growth_between_probe_and_select_is_refused(table):
+    import sqlite3
+    from demiflow.execution.journal.run_journal import RunJournal
+    db = sqlite3.connect(':memory:')
+    db.execute('CREATE TABLE ' + table + '(action_id TEXT, document TEXT)')
+    db.execute('INSERT INTO ' + table + ' VALUES (?,?)', ('one', '{}'))
+    budget, hold, port = account()
+    class Changed:
+        def reserve_raw(self, size):
+            port.reserve_raw(size)
+            db.execute('UPDATE ' + table + ' SET document=?', (json.dumps({'body':'x'*10000}),))
+        def decode(self, raw):
+            pytest.fail('Changed SQL payload must not be decoded')
+    try:
+        with pytest.raises(DataflowError, match='grew beyond'):
+            RunJournal._control_document(db, table, action_id='one', memory_admission=Changed())
+    finally:
+        db.close()
+        hold.release()
+
+
+@pytest.mark.parametrize('storage', ['offline_dir', 'offline_store'])
+def test_original_offline_client_uses_same_raw_and_decode_admission(tmp_path, storage):
+    from demiflow.operator_llm.model import OperatorLLMRequest, PromptModel
+    from demiflow.operator_llm.offline import PromptResponsePending, request_record
+    from demiflow.operator_llm.client import create_async_operator_llm_client
+    model = PromptModel('fixture', 'openai_compatible')
+    options = ({storage: str(tmp_path/'external')} if storage == 'offline_dir' else
+               {storage: {'path': str(tmp_path/'external.sqlite')}})
+    client = create_async_operator_llm_client(model, options)
+    record = request_record(OperatorLLMRequest('test', 'v1', model.name, ()))
+    budget, hold, port = account()
+    try:
+        with pytest.raises(PromptResponsePending) as pending:
+            client.lookup_record(record, max_bytes=1 << 20, memory_admission=port)
+        trace = pending.value.call
+        if storage == 'offline_dir':
+            from demiflow.operator_llm.offline import submit_response
+            submit_response(trace['request_path'], trace['response_path'], 'x'*200000, model=model.name)
+        else:
+            from demiflow.operator_llm.sqlite_offline import submit_response
+            submit_response(None, trace['request_ref'], 'x'*200000, model=model.name)
+        with pytest.raises(DataflowError, match='resident lane'):
+            client.lookup_record(record, max_bytes=1 << 20, memory_admission=port)
+        assert client.lookup_record(record, max_bytes=1 << 20).content == 'x'*200000
+    finally:
+        import asyncio
+        asyncio.run(client.aclose())
+        hold.release()
+    assert not any(budget.usage().values())

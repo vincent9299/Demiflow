@@ -163,9 +163,9 @@ class DataflowThreadConnector:
         unit.ready.result()
         return unit.host
 
-    def pull(self, allocation_id, *, limit):
+    def pull(self, allocation_id, *, limit, admission=None):
         host = self._host(allocation_id)
-        return () if host is None else host.pull_events(limit)
+        return () if host is None else host.pull_events(limit, admission=admission)
 
     def deliver_control_reply(self, allocation_id, reply):
         self._host(allocation_id).deliver_control_reply(reply)
@@ -235,7 +235,8 @@ class ThreadHostEndpoint(_EndpointBase):
             self.deliver_pending_journal_replies()
             if progress is not None:
                 progress(self, deadline)
-            for event in self._connector.pull(self._allocation_id, limit=self._services.bounds.max_pending_events):
+            for event in self._connector.pull(self._allocation_id, limit=self._services.bounds.max_pending_events,
+                    admission=None if self._control_residency is None else self._control_residency.admit_event):
                 self._early_event(event)
             remaining = deadline-time.monotonic()
             if remaining <= 0:
@@ -245,7 +246,10 @@ class ThreadHostEndpoint(_EndpointBase):
             except TimeoutError:
                 pass
         result = future.result()
+        if self._frame_admission is not None:
+            self._frame_admission.admit_owned_reply(result)
         self._accept_final_observations(result)
+        self._finish_control_frame(result)
         if 'error' in result:
             if cleanup:
                 self._cleanup_future = None
@@ -291,7 +295,8 @@ class ThreadHostEndpoint(_EndpointBase):
         while self._events and len(events) < max_events:
             events.append(self._events.popleft())
         if len(events) < max_events:
-            events.extend(self._connector.pull(self._allocation_id, limit=max_events-len(events)))
+            events.extend(self._connector.pull(self._allocation_id, limit=max_events-len(events),
+                admission=None if self._control_residency is None else self._control_residency.admit_event))
         return tuple(events)
 
     def deliver_reply(self, reply):

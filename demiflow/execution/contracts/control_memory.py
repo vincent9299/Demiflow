@@ -151,3 +151,63 @@ def journal_request_memory(event, *, maximum, shared_failures=False):
     # shared workspace; returns grow only their independent original hold.
     reply = SMALL_REPLY_BYTES if shared_failures else FAILURE_REPLY_BYTES
     return ControlMemory(retained, 4 * body, reply, completion)
+
+
+def owned_control_memory(value, *, maximum):
+    """Pure resident bound for original platform DTOs and internal containers.
+
+    This walks existing objects, never encodes/thaws them and never calls a
+    business object's methods. Internal owner maps may use tuple identity keys;
+    those are counted just like their values. Repeated references are charged
+    independently so replacement/copying cannot make an alias a free object.
+    """
+    from dataclasses import fields
+    from .dataflow_codec import _WIRE_TYPES
+    from demiflow.resources.contracts import ResourceProfile
+    allowed = {entry[0] for entry in _WIRE_TYPES.values()} | {ResourceProfile}
+    nodes = 0
+
+    def visit(item, depth):
+        nonlocal nodes
+        nodes += 1
+        if nodes > 65536 or depth > 48:
+            raise DataflowError('BUDGET_EXCEEDED', 'Control metadata exceeds its closed structural budget')
+        kind = type(item)
+        size = 256
+        if kind is str:
+            size += 4 * len(item)
+        elif kind is bytes:
+            size += len(item)
+        elif kind is int:
+            size += 2 * ((item.bit_length() + 7) // 8)
+        elif kind in (bool, type(None)):
+            pass
+        elif kind is float:
+            if not math.isfinite(item):
+                raise DataflowError('INVALID_CONTRACT', 'Control metadata requires finite numbers')
+        elif kind in (dict, MappingProxyType):
+            size += 128 * len(item)
+            for key, child in item.items():
+                size += visit(key, depth + 1) + visit(child, depth + 1)
+                if size > maximum:
+                    break
+        elif kind in (tuple, list, set, frozenset):
+            size += 128 * len(item)
+            for child in item:
+                size += visit(child, depth + 1)
+                if size > maximum:
+                    break
+        elif kind in allowed:
+            for field in fields(kind):
+                size += 128 + visit(object.__getattribute__(item, field.name), depth + 1)
+                if size > maximum:
+                    break
+        else:
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Control owner has no closed resident shape')
+        if size > maximum:
+            raise DataflowError('BUDGET_EXCEEDED', 'Control metadata exceeds original resident room')
+        return size
+
+    if type(maximum) is not int or maximum <= 0:
+        raise ValueError('Control metadata requires its original byte ceiling')
+    return visit(value, 0)

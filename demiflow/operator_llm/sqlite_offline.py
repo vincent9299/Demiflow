@@ -125,13 +125,28 @@ class SQLiteOfflinePromptClient:
     def lookup(self, request):
         return self.lookup_record(request_record(request))
 
-    def lookup_record(self, record, *, max_bytes=None):
+    def lookup_record(self, record, *, max_bytes=None, memory_admission=None):
         record, ref = materialize_record(record, self.options)
         key = record['request_sha256']
         trace = {'mode': 'offline', 'request_ref': ref.to_dict(), 'request_sha256': key,
                  'request_id': key, 'journal_path': str(self.journal.path),
                  'model': record['model'], 'provider_called': False, 'reused': True}
-        if max_bytes is None:
+        if memory_admission is not None:
+            with self.journal._lock:
+                db = self.journal._connect()
+                size = db.execute('SELECT length(CAST(response_json AS BLOB)) FROM calls WHERE request_key=?',
+                                  (key,)).fetchone()
+                maximum = size[0] if size and size[0] is not None else 0
+                if max_bytes is not None and maximum > max_bytes:
+                    raise ValueError('Offline response exceeds the admitted byte budget')
+                memory_admission.reserve_raw(maximum)
+                row = db.execute('SELECT length(CAST(response_json AS BLOB)), '
+                    'CASE WHEN length(CAST(response_json AS BLOB))<=? THEN response_json END '
+                    'FROM calls WHERE request_key=?', (maximum, key)).fetchone()
+                if row and row[0] is not None and row[0] > maximum:
+                    raise ValueError('Offline response grew beyond admitted raw bytes')
+            response = memory_admission.decode(row[1]) if row and row[1] is not None else None
+        elif max_bytes is None:
             response = self.journal.read(key)
         else:
             # Bound the SQL value before transferring it into Python. A single
