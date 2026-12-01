@@ -63,7 +63,7 @@ with context as run,data.local_execution(workers=16,worker_mode='thread',memory_
     schema=pa.schema([('id',pa.string()),('value',pa.string()),('call_json',pa.string()),('error_json',pa.string())])
     rows=data.from_items([{'id':'a','item':'first call'}]).map_prompt_async('enrich',config=pack,inputs={'payload':'item'},
         output='answer',call_output='call',error_output='error',options=options,max_requests=1,concurrency=1)
-    rows=rows.map(pack_call).write(LanceWriteSpec(str(root/'stage.lance'),schema=schema,mode='append'),mode='append',commit_scope='batch')
+    rows=rows.map(pack_call).write(LanceWriteSpec(str(root/'stage.lance'),schema=schema,mode='create'),mode='create',commit_scope='batch')
     rows=rows.map_prompt_async('enrich',config=pack,inputs={'payload':'value'},output='second',call_output='second_call',
         error_output='second_error',options=options,max_requests=1,concurrency=1)
     receipt=rows.map(pack_second).write(LanceWriteSpec(str(root/'result.lance'),schema=schema,mode='create'),mode='create').run()

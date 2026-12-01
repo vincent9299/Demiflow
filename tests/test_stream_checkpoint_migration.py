@@ -14,7 +14,7 @@ def test_explicit_identity_migration_rebinds_checkpoint(tmp_path):
             reference = run.ref
             result = data.from_items([{'value': 1}]).write(LanceWriteSpec(str(old),mode='create'),mode='create').run()
             receipt,=result.write_receipts.values()
-            original_version=receipt['data']['native']['data']['committed_version']
+            original_version=receipt['data']['committed_version']
             raise OSError('stop original')
     journal = RunJournal(reference.directory)
     identity, history = journal.recovery_identity(), journal.execution_commits('action-1')
@@ -26,7 +26,7 @@ def test_explicit_identity_migration_rebinds_checkpoint(tmp_path):
             lambda row: {'value': row['value'] + 1}).write(
                 LanceWriteSpec(str(tmp_path/'v2.lance'),mode='create'),mode='create').run()
         receipt,=result.write_receipts.values()
-        next_version=receipt['data']['native']['data']['committed_version']
+        next_version=receipt['data']['committed_version']
     assert migrated.ref.run_id != reference.run_id
     assert data.read_lance(str(tmp_path / 'v2.lance'), version=next_version).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'value': 2}]
     assert data.read_lance(str(old), version=original_version).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'value': 1}]
