@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from .model import (
-    LanceInspection, LanceQuerySpec, LanceScanSpec, LanceVectorSearchSpec,
+    LanceInspection, LanceQuerySpec, LanceScanSpec, LanceVectorSearchSpec, LanceVectorSource,
     LanceWriteReceipt, LanceWriteSpec,
 )
 
@@ -90,7 +90,7 @@ __all__ = [
     'ensure_lance_vector_index', 'vector_index_config',
     "Catalog", "CatalogConflict",
     "LanceInspection", "LanceQuerySpec", "LanceScanSpec",
-    "LanceVectorSearchSpec", "LanceWriteReceipt", "LanceWriteSpec",
+    "LanceVectorSearchSpec", "LanceVectorSource", "LanceWriteReceipt", "LanceWriteSpec",
     "aggregate_digest_v1", "checkpoint_lance", "DatasetRef",
     "find_committed_append", "inspect_lance", "iter_lance_batches",
     "iter_lance_partition_batches", "plan_lance_scan_partitions",

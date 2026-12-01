@@ -21,6 +21,7 @@ from . import flow_grouping as _flow_grouping
 from ..embeddings import authoring as _embedding_authoring
 from ..operator_llm.flow_contract import normalize_prompt as _normalize_prompt, prompt_resources as _prompt_resources, analyze_prompt as _analyze_prompt
 from ..operators.lookup_contract import normalize_lookup as _normalize_lookup, lookup_resources as _lookup_resources, analyze_lookup as _analyze_lookup
+from ..lance.flow_contract import normalize_vector_search as _normalize_vector_search, vector_search_resources as _vector_search_resources, analyze_vector_search as _analyze_vector_search
 from ..collect import flow_contract as _collect_contract
 from ..operator_llm import packing as _prompt_packing
 from .datasink import Datasink
@@ -1060,62 +1061,52 @@ class Dataset:
             bindings=dict(operation.inputs))
         return operation
 
-    def search_vectors(
-        self, *, query: str, output: str, uri: str, vector_column: str,
-        columns: Sequence[str], top_k: int = 20, version: int | None = None,
+    @_flow_api('vector_search', datasets=('self',), execution='stream', effects=('read_table',),
+               normalize=_normalize_vector_search, resource_references=_vector_search_resources,
+               analyze=_analyze_vector_search)
+    def map_search_vectors(
+        self, source, *, query: str, output: str, top_k: int = 20,
         metric: str | None = None, filter: str | None = None,
-        filter_column: str | None = None, storage_options=None,
-        concurrency: int = 4, queue_depth: int | None = None,
-        options: Mapping[str, Any] | None = None, label: str = 'search_vectors',
-        node_concurrency: int | None = None, concurrency_group: str | None = None,
+        filter_column: str | None = None, concurrency: int = 4,
+        queue_depth: int | None = None, options: Mapping[str, Any] | None = None,
+        label: str = 'map_search_vectors', node_concurrency: int | None = None,
+        concurrency_group: str | None = None, request_policy: str | None = None,
     ) -> "Dataset":
-        """Search Lance once per input row, preserving rows and adding top-k hits.
+        """Preserve each query row and attach bounded nearest-neighbor candidates.
 
-        query names the input vector column; vector_column names the table's
-        vector field. columns explicitly projects hit fields; _distance is added
-        by Lance. output is a list sorted by ascending distance (empty when no
-        matches), never flattened. Equal-distance tie order is unspecified.
-        filter is a fixed SQL prefilter; filter_column optionally supplies a
-        per-row SQL prefilter, combined with AND. Invalid input/search fails the
-        action rather than dropping a row or pretending it has no matches.
+        ``source`` is a passive LanceVectorSource. Candidate mappings retain its
+        selected columns plus Lance's ``_distance``, sorted by ascending distance
+        (ties unspecified). Source uri/version/vector_column remain in the sealed
+        node's search_spec; no user candidate field is overwritten with metadata.
+        A missing match is []; malformed queries and backend errors fail normally.
 
-        Each action lazily opens one table snapshot and shares its bounded
-        caches across thread workers. version=None pins the head at first use;
-        pass an explicit published version for reproducibility. concurrency and
-        queue_depth bound in-flight searches and queued rows. options controls
-        native ANN parameters (nprobes, refine_factor, HNSW ef) and
-        cache/scan/result budgets. Explicit ef must cover top_k * refine_factor;
-        max_search_candidates bounds expanded candidates and the HNSW beam. See
-        docs/vectors.md. The node does not create or update indices.
-
-        Planned by the unified engine on either host: chain after map_embeddings
-        and before downstream nodes, execute with run_stream() or materialize().
-        Completion order may differ from input order. Native calls drain before
-        cancellation cleanup.
+        An explicit version fixes the table. None pins the head lazily on first
+        query and keeps that pin in the original kernel checkpoint. Columns=None
+        projects all source fields. top_k, ANN options and Arrow/Python result
+        bounds retain their original meanings; no index is created automatically.
+        One ordinary map owns callbacks, concurrency and actual cancellation drain.
+        A single query is one input row; flattening candidates is an explicit flat_map.
         """
-        from ..lance.search import VectorSearch, positive_int
+        from ..lance.search import VectorSearch
+        from ..lance.flow_contract import vector_search_parameters
         from ..planning.dataflow_declaration import validate_native_operation
         from .plan import VectorSearchOp
-        positive_int(concurrency, 'concurrency')
-        if queue_depth is not None:
-            positive_int(queue_depth, 'queue_depth')
-        actor = VectorSearch(query=query, output=output, uri=uri,
-            vector_column=vector_column, columns=columns, top_k=top_k,
-            version=version, metric=metric, filter=filter,
-            filter_column=filter_column, storage_options=storage_options,
-            options=options, label=label)
-        declared = self.map_async(actor, concurrency=concurrency,
-            queue_depth=queue_depth, label=label, execution='thread', node_concurrency=node_concurrency, concurrency_group=concurrency_group)
+        parameters = vector_search_parameters(dict(source=source, query=query, output=output,
+            top_k=top_k, metric=metric, filter=filter, filter_column=filter_column,
+            concurrency=concurrency, queue_depth=queue_depth, options=options, label=label,
+            request_policy=request_policy))
+        actor = VectorSearch(**parameters)
+        declared = self.map(actor, concurrency=concurrency, queue_depth=queue_depth,
+            label=label, execution='thread', node_concurrency=node_concurrency,
+            concurrency_group=concurrency_group)
         operation = declared._plan.operations[-1]
-        from copy import deepcopy
         typed = VectorSearchOp(**vars(operation), query=query, output=output,
                                search_spec=deepcopy(actor.spec))
-        validate_native_operation("search_vectors",
-            configuration={"query": query, "output": output, "search_spec": typed.search_spec,
-                           "concurrency": concurrency, "queue_depth": queue_depth, "label": label},
-            bindings={"query": query})
-        return Dataset(self._source, self._plan.append(typed), self._executor,
-                       declared._stages)
+        validate_native_operation('search_vectors',
+            configuration={'query': query, 'output': output, 'search_spec': typed.search_spec,
+                           'concurrency': concurrency, 'queue_depth': queue_depth, 'label': label},
+            bindings={'query': query})
+        return Dataset(self._source, self._plan.append(typed), self._executor, declared._stages)
 
     @_flow_api("embeddings", datasets=("self",), effects=("network",), execution="stream",
                normalize=_embedding_authoring.normalize_embedding,

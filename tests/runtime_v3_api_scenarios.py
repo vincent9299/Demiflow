@@ -486,10 +486,11 @@ def _extra_cases(source):
     pos('native-stream-write','Dataset.save_lance,Dataset.run_stream',_save_stream)
     neg('save-invalid-batch','Dataset.save_lance',lambda r:_ds().save_lance(r/'out.lance',schema=pa.Table.from_pylist(ROWS).schema,key='id',stage='out',max_batch=0),'max_batch')
     neg('run-stream-negative-log','Dataset.run_stream',lambda r:_ds().map_async(_ainc).run_stream(log_every=-1),'log_every')
-    pos('vector-native-source','vector_search_lance',lambda r:_vectors(source,False))
-    pos('vector-per-row','Dataset.search_vectors',lambda r:_vectors(source,True))
-    neg('vector-zero-k','vector_search_lance',lambda r:data.vector_search_lance(str(source/'vectors.lance'),[1.,0.],vector_column='vector',top_k=0),'top_k')
-    neg('vector-row-zero-k','Dataset.search_vectors',lambda r:_ds().search_vectors(query='v',output='hits',uri=str(source/'vectors.lance'),vector_column='vector',columns=['id'],top_k=0),'top_k')
+    from demiflow.lance import LanceVectorSource
+    pos('vector-native-source','Dataset.map_search_vectors',lambda r:_vectors(source,False))
+    pos('vector-per-row','Dataset.map_search_vectors',lambda r:_vectors(source,True))
+    neg('vector-zero-k','Dataset.map_search_vectors',lambda r:data.from_items([{'q':[1.,0.]}]).map_search_vectors(LanceVectorSource(str(source/'vectors.lance'),'vector'),query='q',output='hits',top_k=0),'top_k')
+    neg('vector-row-zero-k','Dataset.map_search_vectors',lambda r:_ds().map_search_vectors(LanceVectorSource(str(source/'vectors.lance'),'vector',['id']),query='v',output='hits',top_k=0),'top_k')
     for kind,api in [('prompt','Dataset.map_prompt'),('async','Dataset.map_prompt'),('embedding','Dataset.map_embeddings'),('agent','Dataset.map_agent')]:
         pos('model-'+kind,api,lambda r,k=kind:_model_case(r,k),group='models')
     neg('prompt-missing-definition','Dataset.map_prompt',lambda r:_ds().map_prompt('missing',config=parse_prompt_pack(PACK),inputs={'payload':'id'},output='answer'),'missing|prompt',group='models')
@@ -563,16 +564,17 @@ def _save_stream(root):
 
 def _vectors(source,per_row):
     from demiflow import data
-    uri=str(source/'vectors.lance')
+    from demiflow.lance import LanceVectorSource
+    connector=LanceVectorSource(str(source/'vectors.lance'),'vector',['id'],version=1)
     if per_row:
-        out=data.from_items([{'q':[1.,0.]},{'q':[0.,1.]}]).search_vectors(query='q',output='hits',
-            uri=uri,version=1,vector_column='vector',columns=['id'],top_k=1,metric='l2').take_all(max_rows=1_000_000, max_bytes=1024**3)
+        out=data.from_items([{'q':[1.,0.]},{'q':[0.,1.]}]).map_search_vectors(connector,query='q',output='hits',top_k=1,metric='l2').take_all(max_rows=1_000_000, max_bytes=1024**3)
         # Native searches complete concurrently. Preserve the full row/query
         # association and multiplicity without inventing an input-order promise.
         _same([{'q':[1.,0.], 'hits':[{'id':1, '_distance':0.}]},
                {'q':[0.,1.], 'hits':[{'id':2, '_distance':0.}]}], out, ordered=False)
     else:
-        out=data.vector_search_lance(uri,[1.,0.],version=1,vector_column='vector',columns=['id'],top_k=1,metric='l2').take_all(max_rows=1_000_000, max_bytes=1024**3)
+        out=data.from_items([{'q':[1.,0.]}]).map_search_vectors(
+            connector,query='q',output='hits',top_k=1,metric='l2').flat_map(lambda row:row['hits']).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(out)==1 and out[0]['id']==1 and out[0]['_distance']==0
     return {'rows':out}
 

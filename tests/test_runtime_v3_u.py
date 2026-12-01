@@ -367,15 +367,16 @@ def test_u014(model):
 # U015 search_vectors
 # ---------------------------------------------------------------------------
 def test_u015(lance_uri):
+    from demiflow.lance import LanceVectorSource
     _bind()
-    result = _ds([{"vec": [1.0, 2.0]}]).search_vectors(
-        query="vec", output="hits", uri=lance_uri, vector_column="vec", columns=["x"])
+    result = _ds([{"vec": [1.0, 2.0]}]).map_search_vectors(
+        LanceVectorSource(lance_uri, "vec", ["x"]), query="vec", output="hits")
     assert _op_names(result) == ["VectorSearchOp"]
     assert RECORD.native_kinds() == ["search_vectors"]
     # Removed backend guard: non-local executor without materialize_stream constructs.
     ray = _ray_ds([{"vec": [1.0, 2.0]}])
-    ray_result = ray.search_vectors(query="vec", output="hits", uri=lance_uri,
-                                    vector_column="vec", columns=["x"])
+    ray_result = ray.map_search_vectors(LanceVectorSource(lance_uri, "vec", ["x"]),
+                                        query="vec", output="hits")
     assert _op_names(ray_result) == ["VectorSearchOp"]
 
 

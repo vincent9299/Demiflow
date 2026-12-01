@@ -7,7 +7,7 @@ from demiflow import data
 from demiflow.data.plan import CallableSpec
 from demiflow.execution.compiler_support.operator_policy import owned_factory_declaration
 from demiflow.execution.pipeline.run_context import RunContext
-from demiflow.execution.seal.sealed_plans import load_sealed_plan
+from demiflow.execution.seal.sealed_plans import load_execution_plan
 
 
 class NewOnlyFactory:
@@ -51,7 +51,7 @@ def test_new_only_factory_keeps_actual_shared_identity_and_lifecycle(tmp_path, k
             callable_scope='worker', **_arguments(shared, keyword)).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert result == [{'id': 1, 'shared_identity': id(shared)}]
         assert shared == ['construct', 'start', 'call', 'stop', 'close']
-        sealed = load_sealed_plan(run.ref.directory, 'action-1')
+        sealed = load_execution_plan(run.ref.directory, 'action-1')
         node = next(n for n in sealed['graph'].nodes if n.kernel.kind == 'MapOp')
         assert node.kernel.configuration['thread_attempt'] is True
         assert sealed['physical'].recovery == 'attempt_only'

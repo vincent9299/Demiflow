@@ -18,6 +18,7 @@ NATIVE_METHODS = {
     'map_fetch': ('FetchFactory', 'declare_fetch'),
     'map_search_web': ('SearchWeb',),
     'map_lookup': ('LanceLookup', 'Lookup'),
+    'map_search_vectors': ('VectorSearch',),
     'admit_rows': ('StreamAdmission',),
 }
 
@@ -141,6 +142,7 @@ def test_retained_native_classes_only_have_original_construction_and_uses():
     assert fixture['approved_native_delta'] == (
         'D15: retire queue/fetch/save_lance; ordinary map_fetch and map_search_web declarations; '
         'D09 map_lookup: passive Lance/KV adapters and common map execution controls; '
+        'D09 map_search_vectors: passive connector and common map execution controls; '
         'D09: common MapStreamOptions and passive ModelSelection validation; cache normalization retained; CacheFactory only constructs in worker')
     assert_native_boundary((ROOT / 'demiflow/data/dataset.py').read_text(), fixture['native_uses'])
 

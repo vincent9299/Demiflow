@@ -24,7 +24,6 @@ __all__ = [
     'read_datasource',
     'read_lance',
     'read_document_receipts',
-    'vector_search_lance',
     "FitRef",
     "ModelSelection",
     "TrainingRecipe",
@@ -64,7 +63,7 @@ _EXPORTS = {
         "from_items", "from_iter", "read_records", "range",
         "from_arrow", "from_numpy", "from_pandas", "read_parquet", "read_json", "read_csv",
         "read_text", "read_binary_files", "read_images", "read_sql", "read_datasource",
-        "read_lance", "read_document_receipts", "vector_search_lance",
+        "read_lance", "read_document_receipts",
     )},
 }
 

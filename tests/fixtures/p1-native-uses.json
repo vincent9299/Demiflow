@@ -1,6 +1,6 @@
 {
   "native_baseline": "568d55c90b696ad6b76fc34bb080b9f5aa2a408a",
-  "approved_native_delta": "D15: retire queue/fetch/save_lance; ordinary map_fetch and map_search_web declarations; D09 map_lookup: passive Lance/KV adapters and common map execution controls; D09: common MapStreamOptions and passive ModelSelection validation; cache normalization retained; CacheFactory only constructs in worker",
+  "approved_native_delta": "D15: retire queue/fetch/save_lance; ordinary map_fetch and map_search_web declarations; D09 map_lookup: passive Lance/KV adapters and common map execution controls; D09 map_search_vectors: passive connector and common map execution controls; D09: common MapStreamOptions and passive ModelSelection validation; cache normalization retained; CacheFactory only constructs in worker",
   "native_uses": {
     "imports": [
       [
@@ -22,6 +22,10 @@
       [
         "Dataset.map_lookup",
         "from ..operators.lookup import LanceLookup"
+      ],
+      [
+        "Dataset.map_search_vectors",
+        "from ..lance.search import VectorSearch"
       ],
       [
         "Dataset.map_search_web",
@@ -118,6 +122,20 @@
       [
         [],
         "return self.map(actor, execution=execution, concurrency=concurrency, queue_depth=queue_depth, label='lookup_' + output, node_concurrency=node_concurrency, concurrency_group=concurrency_group)"
+      ]
+    ],
+    "map_search_vectors": [
+      [
+        [],
+        "actor = VectorSearch(**parameters)"
+      ],
+      [
+        [],
+        "declared = self.map(actor, concurrency=concurrency, queue_depth=queue_depth, label=label, execution='thread', node_concurrency=node_concurrency, concurrency_group=concurrency_group)"
+      ],
+      [
+        [],
+        "typed = VectorSearchOp(**vars(operation), query=query, output=output, search_spec=deepcopy(actor.spec))"
       ]
     ]
   },

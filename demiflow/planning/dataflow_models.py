@@ -87,7 +87,8 @@ def build_model_factory(operation: LogicalOp | PromptCallSpec, *, program_ref: A
         role = 'remote_api'
         ports = _input_ports(('main',))
     elif isinstance(operation, (SearchWebOp, VectorSearchOp)):
-        config = {'output': operation.output, 'concurrency': operation.concurrency}
+        controls = getattr(operation, 'stream_options', None) or operation
+        config = {'output': operation.output, 'concurrency': controls.concurrency}
         if isinstance(operation, SearchWebOp):
             config.update({'requests': operation.requests})
         else:

@@ -12,6 +12,7 @@ import hashlib
 import pytest
 
 from demiflow import data
+from demiflow.lance import LanceVectorSource
 from demiflow.data import plan as ops
 from demiflow.data.plan import CallableSpec
 from demiflow.execution.seal.plan_facts import operation_capability, operation_facts
@@ -32,8 +33,10 @@ def _vector_op(**options):
     spec = dict(uri='file:///t', version=1, vector_column='vec',
                 columns=['id'], top_k=5, storage_options={})
     spec.update(options)
-    return data.from_items([{'q': [1., 2.]}]).search_vectors(
-        query='q', output='out', **spec)._plan.operations[-1]
+    source = LanceVectorSource(**{key: spec.pop(key) for key in
+        ('uri', 'vector_column', 'columns', 'version', 'storage_options')})
+    return data.from_items([{'q': [1., 2.]}]).map_search_vectors(
+        source, query='q', output='out', **spec)._plan.operations[-1]
 
 
 def _dag_id(ds):
@@ -164,7 +167,7 @@ def test_vector_search_admitted_with_domain():
     op = _vector_op()
     fact = operation_facts(op)
     document(fact)
-    assert fact["kind"] == "async_map"
+    assert fact["kind"] == "map"
     assert fact["native"]["contract"] == "demiflow.search_vectors"
 
 
@@ -185,7 +188,10 @@ def test_map_batches_has_no_native_domain():
     document(fact)
     assert fact["kind"] == "map_batches"
     assert fact.get("native") is None
-    assert fact["arguments"] == {"batch_size": 8, "batch_format": "pyarrow", "zero_copy_batch": False}
+    assert fact["arguments"] == {"batch_size": 8, "batch_format": "pyarrow", "zero_copy_batch": False,
+        "batch_semantics": "batch_dependent", "flush_interval": None, "queue_depth": 1,
+        "catch": [], "label": None, "hard_timeout": None, "request_policy": None,
+        "concurrency": 1, "node_concurrency": None, "concurrency_group": None}
 
 
 # --- model_map: bounded semantic identity, no secrets, no random node_id ---
@@ -217,9 +223,13 @@ def _model_op(options=None):
 def test_model_map_excludes_random_node_id():
     ds1, op1 = _model_op()
     ds2, op2 = _model_op()
-    assert op1.node_id != op2.node_id
+    actor1, actor2 = op1.callable.target.__self__, op2.callable.target.__self__
+    assert actor1._operation.node_id is actor2._operation.node_id is None
+    from dataclasses import replace
+    actor1._operation = replace(actor1._operation, node_id='old-observation-a')
+    actor2._operation = replace(actor2._operation, node_id='old-observation-b')
     fact = operation_facts(op1)
-    assert "node_id" not in fact["arguments"]
+    assert "node_id" not in fact["arguments"] and 'node_id' not in fact['native']
     assert _dag_id(ds1) == _dag_id(ds2)
 
 
@@ -227,8 +237,12 @@ def test_model_map_config_is_bounded_semantic_identity():
     _, op = _model_op()
     fact = operation_facts(op)
     document(fact)
-    assert set(fact["arguments"]["config"]) == {"schema_version", "content_hash"}
-    assert "prompts" not in fact["arguments"]["config"]
+    # The native declaration freezes precisely the selected prompt, without a
+    # full PromptPack or unrelated definitions, under the same document bound.
+    assert fact['native']['prompt']['name'] == 'enrich'
+    assert fact['native']['prompt']['version'] == 'enrich-v1'
+    assert 'config' not in fact['native'] and 'prompts' not in fact['native']
+    assert fact['native']['prompt']['response_schema']['required'] == ['summary']
 
 
 def test_model_map_options_exclude_credentials_and_environment_paths():
@@ -238,26 +252,23 @@ def test_model_map_options_exclude_credentials_and_environment_paths():
         "stream": True,
         "stream_log_dir": "/secret/logs",
     }
-    with pytest.raises((ValueError, RuntimeError), match='request_options|journal_dir|Unsupported|Unknown|offline'):
+    with pytest.raises((ValueError, RuntimeError), match='request_options|journal options|Unsupported|Unknown|offline'):
         _model_op(options)
     from dataclasses import replace
     _, original = _model_op()
-    op = replace(original, options=options)
-    fact = operation_facts(op)
-    blob = document(fact).decode()
-    assert "SUPERSECRET-KEY" not in blob
-    assert "/secret/journal/path" not in blob
-    assert "/secret/logs" not in blob
-    projected = fact["arguments"]["options"]
-    assert projected["request_options"] == {"temperature": 0.5}
-    assert projected["stream"] is True
-    assert "journal_dir" not in projected
-    assert "stream_log_dir" not in projected
+    actor = original.callable.target.__self__
+    actor._operation = replace(actor._operation, options=options)
+    # Forging only one copy must now fail native admission, before any plan
+    # could publish secrets or silently sanitize a mismatched runtime actor.
+    with pytest.raises(ValueError, match='copies differ') as caught:
+        operation_facts(original)
+    assert all(secret not in str(caught.value) for secret in
+               ('SUPERSECRET-KEY', '/secret/journal/path', '/secret/logs'))
 
 
 def test_model_map_none_options_stay_none():
     _, op = _model_op(None)
-    assert operation_facts(op)["arguments"]["options"] is None
+    assert operation_facts(op)['native']['options'] is None
 
 
 # --- T9: VectorSearch storage_options referenced by bounded identity, not copied ---

@@ -19,9 +19,9 @@ _DEFAULTS = {
     'refine_factor': None,
     'ef': None,
     'max_search_candidates': 10000,
-    'index_cache_size_bytes': 256 * 2**20,
-    'metadata_cache_size_bytes': 32 * 2**20,
-    'io_buffer_size': 16 * 2**20,
+    'index_cache_size_bytes': 8 * 2**20,
+    'metadata_cache_size_bytes': 2 * 2**20,
+    'io_buffer_size': 2**20,
     'batch_size': 64,
     'batch_size_bytes': 2**20,
     'max_result_bytes': 4 * 2**20,
@@ -85,65 +85,80 @@ def _python_values_size(array):
     raise InvalidLanceRequest(f'Unsupported search result Arrow type: {kind}')
 
 
+def search_declaration(*, query, output, uri, vector_column, columns, top_k,
+                       version, metric, filter, filter_column, storage_options,
+                       options, label):
+    """Validate the complete cold vector query without creating an actor or reader."""
+    query = _name(query, 'query')
+    output = _name(output, 'output')
+    label = _name(label, 'label')
+    if query == output or output == filter_column:
+        raise InvalidLanceRequest('output must differ from input query/filter columns')
+    if filter_column is not None:
+        _name(filter_column, 'filter_column')
+    positive_int(top_k, 'top_k')
+    if version is not None:
+        positive_int(version, 'version')
+    if metric not in (None, 'l2', 'cosine', 'dot'):
+        raise InvalidLanceRequest('metric must be l2, cosine, dot or None')
+    columns = normalize_columns(columns) if columns is not None else None
+    if columns == ():
+        raise InvalidLanceRequest('search_vectors requires explicit nonempty columns')
+    if columns is not None and '_distance' in columns:
+        raise InvalidLanceRequest('_distance is added automatically; omit it from columns')
+    options = _options(options)
+    # HNSW's beam must cover the expanded candidate count, not just the
+    # final output k. Do not silently raise an explicitly chosen ef.
+    candidates = top_k
+    if options['use_index']:
+        candidates *= options['refine_factor'] or 1
+        ef = options['ef']
+        if ef is not None and ef < candidates:
+            raise InvalidLanceRequest(
+                f'ef must be >= top_k * refine_factor ({candidates}); '
+                'omit ef to use the Lance default')
+        # Pinned pylance 12 uses k + k//2 when ef is omitted, with k
+        # already expanded for refinement. Conservative for non-HNSW
+        # indices, which do not use this beam. It is a candidate-count
+        # guard, not a bound on all native allocations or visited nodes.
+        beam = candidates + candidates // 2 if ef is None else ef
+        candidates = max(candidates, beam)
+    if candidates > options['max_search_candidates']:
+        raise MemoryError('Search candidate count exceeds max_search_candidates; '
+                          'reduce top_k/refine_factor/ef or raise the explicit budget')
+    # Reserve top-k row containers before native search scheduling. Payload
+    # bytes and nested values receive separate admission before to_pylist.
+    if columns is not None and top_k * (128 + 200 * (len(columns) + 1) + 24) > options['max_python_result_bytes']:
+        raise MemoryError('top_k row containers exceed max_python_result_bytes')
+    spec = dict(uri=normalize_lance_uri(uri), version=version,
+        vector_column=_name(vector_column, 'vector_column'), columns=list(columns) if columns is not None else None,
+        top_k=top_k, metric=metric, filter=normalize_filter(filter),
+        filter_column=filter_column,
+        storage_options=dict(normalize_storage_options(storage_options)),
+        options=dict(options))
+    return dict(query=query, output=output, label=label, spec=spec)
+
+
+
 class VectorSearch:
-    # Marks the object as a lifecycle-managed actor for Dataset.map_async.
+    # The ordinary map owns lifecycle and callback concurrency.
     concurrency = 1
 
     def __init__(self, *, query, output, uri, vector_column, columns, top_k,
                  version, metric, filter, filter_column, storage_options,
                  options, label):
-        self.query = _name(query, 'query')
-        self.output = _name(output, 'output')
-        self.label = _name(label, 'label')
-        if query == output or output == filter_column:
-            raise InvalidLanceRequest('output must differ from input query/filter columns')
-        if filter_column is not None:
-            _name(filter_column, 'filter_column')
-        self.filter_column = filter_column
-        positive_int(top_k, 'top_k')
-        if version is not None:
-            positive_int(version, 'version')
-        if metric not in (None, 'l2', 'cosine', 'dot'):
-            raise InvalidLanceRequest('metric must be l2, cosine, dot or None')
-        columns = normalize_columns(columns)
-        if not columns:
-            raise InvalidLanceRequest('search_vectors requires explicit nonempty columns')
-        if '_distance' in columns:
-            raise InvalidLanceRequest('_distance is added automatically; omit it from columns')
-        self.options = _options(options)
-        # HNSW's beam must cover the expanded candidate count, not just the
-        # final output k. Do not silently raise an explicitly chosen ef.
-        candidates = top_k
-        if self.options['use_index']:
-            candidates *= self.options['refine_factor'] or 1
-            ef = self.options['ef']
-            if ef is not None and ef < candidates:
-                raise InvalidLanceRequest(
-                    f'ef must be >= top_k * refine_factor ({candidates}); '
-                    'omit ef to use the Lance default')
-            # Pinned pylance 12 uses k + k//2 when ef is omitted, with k
-            # already expanded for refinement. Conservative for non-HNSW
-            # indices, which do not use this beam. It is a candidate-count
-            # guard, not a bound on all native allocations or visited nodes.
-            beam = candidates + candidates // 2 if ef is None else ef
-            candidates = max(candidates, beam)
-        if candidates > self.options['max_search_candidates']:
-            raise MemoryError('Search candidate count exceeds max_search_candidates; '
-                              'reduce top_k/refine_factor/ef or raise the explicit budget')
-        # Reserve top-k row containers before native search scheduling. Payload
-        # bytes and nested values receive separate admission before to_pylist.
-        if top_k * (128 + 200 * (len(columns) + 1) + 24) > self.options['max_python_result_bytes']:
-            raise MemoryError('top_k row containers exceed max_python_result_bytes')
-        self.spec = dict(uri=normalize_lance_uri(uri), version=version,
-            vector_column=_name(vector_column, 'vector_column'), columns=list(columns),
-            top_k=top_k, metric=metric, filter=normalize_filter(filter),
-            filter_column=filter_column,
-            storage_options=dict(normalize_storage_options(storage_options)),
-            options=dict(self.options))
+        declared = search_declaration(query=query, output=output, uri=uri,
+            vector_column=vector_column, columns=columns, top_k=top_k, version=version,
+            metric=metric, filter=filter, filter_column=filter_column,
+            storage_options=storage_options, options=options, label=label)
+        self.query, self.output, self.label = declared['query'], declared['output'], declared['label']
+        self.spec, self.filter_column = declared['spec'], filter_column
+        self.options = self.spec['options']
         self.resources = (self,)
         self._lock = Lock()
         self._dataset = None
         self._vector_type = None
+        self._columns = None
         self._version = None
         self._queries = self._hits = 0
 
@@ -155,7 +170,7 @@ class VectorSearch:
 
     async def aclose(self):
         # The streaming executor drains blocking calls before invoking this.
-        self._dataset = self._vector_type = None
+        self._dataset = self._vector_type = self._columns = None
 
     def snapshot_metrics(self):
         return dict(uri=self.spec['uri'], version=self._version,
@@ -216,7 +231,8 @@ class VectorSearch:
                 schema = dataset.schema
                 if not isinstance(schema, pa.Schema):
                     raise LanceExecutionError('Lance returned a non-Arrow schema')
-                missing = set(self.spec['columns'] + [self.spec['vector_column']]) - set(schema.names)
+                columns = self.spec['columns'] if self.spec['columns'] is not None else schema.names
+                missing = set(columns + [self.spec['vector_column']]) - set(schema.names)
                 if missing:
                     raise InvalidLanceRequest(f'Lance columns not found: {sorted(missing)}')
                 if '_distance' in schema.names:
@@ -226,11 +242,16 @@ class VectorSearch:
                     raise InvalidLanceRequest('Lance vector column must be a fixed-size floating list')
                 if kind.list_size > self.options['max_query_dimensions']:
                     raise InvalidLanceRequest('Vector column exceeds max_query_dimensions')
+                if self.spec['top_k'] * (128 + 200 * (len(columns) + 1) + 24) > self.options['max_python_result_bytes']:
+                    raise MemoryError('top_k row containers exceed max_python_result_bytes')
+                self._columns = tuple(columns)
                 self._vector_type, self._version = kind, dataset.version
                 self._dataset = dataset
             return self._dataset
 
     def __call__(self, row):
+        if self.output in row:
+            raise InvalidLanceRequest('Vector search output would overwrite an input field')
         value = row[self.query]
         if (isinstance(value, (str, bytes, Mapping)) or not hasattr(value, '__len__')
                 or not hasattr(value, '__iter__') or len(value) == 0):
@@ -266,7 +287,7 @@ class VectorSearch:
             for name in ('nprobes', 'refine_factor', 'ef'):
                 if self.options[name] is not None:
                     nearest[name] = self.options[name]
-        scanner = dataset.scanner(columns=[*self.spec['columns'], '_distance'], nearest=nearest,
+        scanner = dataset.scanner(columns=[*self._columns, '_distance'], nearest=nearest,
             filter=predicate, prefilter=True, limit=self.spec['top_k'],
             batch_size=min(self.options['batch_size'], self.spec['top_k']),
             batch_size_bytes=min(self.options['batch_size_bytes'], self.options['max_result_bytes']),

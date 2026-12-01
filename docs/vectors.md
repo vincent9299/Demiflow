@@ -14,6 +14,7 @@
 import pyarrow as pa
 from demiflow import data
 from demiflow.embeddings import EmbeddingModel
+from demiflow.lance import LanceVectorSource, LanceWriteSpec
 
 model = EmbeddingModel(
     name="my-embedding-model", revision="2026-01", dimensions=1024,
@@ -24,16 +25,17 @@ model = EmbeddingModel(
 schema = pa.schema([("id", pa.int64()), ("text", pa.string()),
                     ("embedding", pa.list_(pa.float32(), 1024))])
 docs = data.read_lance("/data/docs_raw.lance").select_columns(["id", "text"])
-receipt = (
+written = (
     docs.map_embeddings(model=model, inputs={"text": "text"}, output="embedding",
                         batch_size=32, concurrency=4)
-    .materialize()
-    .write_lance("/data/docs.lance", mode="create", schema=schema, return_receipt=True)
+    .write(LanceWriteSpec("/data/docs.lance", mode="create", schema=schema), mode="create")
+    .run()
 )
+receipt, = written.write_receipts.values()
 
 # 2. 建索引。返回值里的 uri/version 就是带索引的固定版本。
 index = data.ensure_lance_vector_index(
-    "/data/docs.lance", expected_version=receipt.committed_version,
+    "/data/docs.lance", expected_version=receipt["data"]["committed_version"],
     vector_column="embedding",
 )
 
@@ -41,10 +43,9 @@ index = data.ensure_lance_vector_index(
 hits = (
     data.from_items([{"q": "a wooden table near a window"}])
     .map_embeddings(model=model, inputs={"text": "q"}, output="query_embedding")
-    .search_vectors(query="query_embedding", output="candidates",
-                    uri=index["uri"], version=index["version"],
-                    vector_column="embedding", columns=["id", "text"],
-                    metric="cosine", top_k=3)
+    .map_search_vectors(
+        LanceVectorSource(index["uri"], "embedding", ["id", "text"], version=index["version"]),
+        query="query_embedding", output="candidates", metric="cosine", top_k=3)
     .materialize()
     .take_all(max_rows=1000, max_bytes=8 * 1024**2)
 )
@@ -150,7 +151,7 @@ index = data.ensure_lance_vector_index(
 - `num_partitions`（默认 256）不能超过表的行数，小表要显式调小。
 - 资源选项：`threads`（默认 8）、`memory_bytes`（8 GiB）、`max_rss_bytes`（20 GiB）、`timeout_s`（3600 秒）。
 
-## 检索：`search_vectors`
+## 检索：`map_search_vectors`
 
 每行输入提供一个查询向量，检索一次，原行保留并写入候选列表。
 
@@ -158,14 +159,13 @@ index = data.ensure_lance_vector_index(
 |---|---|
 | `query` | 输入行里查询向量所在的列 |
 | `output` | 写入候选列表的列 |
-| `uri`、`version` | 被检索的表及其固定版本；省略 `version` 时固定为第一次打开时的最新版本 |
-| `vector_column` | 表里的向量列 |
-| `columns` | 候选要带回的列，必须显式给出 |
+| `source` | 被动 `LanceVectorSource(uri, vector_column, columns=None, version=None)`；省略版本时在首次查询固定表头，并随原检查点恢复 |
+| `source.columns` | 候选要带回的列；`None` 投影全部列，查询前仍检查实际列数与结果预算 |
 | `metric` | 距离度量，例如 `cosine` |
 | `top_k` | 每个查询最多返回多少候选，默认 20 |
 | `concurrency` | 同时进行的查询数，默认 4 |
 
-- 候选按 `_distance` 从小到大排序。它是距离，不是相似度分数。
+- 候选保留所选列及 `_distance`，按距离从小到大排序，等距顺序不保证；它不是相似度分数。来源在封存节点的 `search_spec.uri/version/vector_column`，不会用元数据覆盖候选业务字段。
 - 每个输入保留一行；没有命中时候选为 `[]`。重复的查询不去重。
 - 输入、存储或检索出错时终止动作，不会返回空候选来掩盖错误。
 - 并发下输出顺序可能与输入不同。
@@ -189,15 +189,18 @@ index = data.ensure_lance_vector_index(
 | `refine_factor` | Lance 默认 | 候选扩大的倍数，用原始向量重新排序 |
 | `max_search_candidates` | 10000 | 候选池规模的上限，超出时在声明阶段报错 |
 | `max_result_bytes` | 4 MiB | 单次查询结果的大小上限，超出时报错而不是截断 |
+| `max_python_result_bytes` | 32 MiB | Python候选及转换工作区上限 |
+| `index_cache_size_bytes` / `metadata_cache_size_bytes` | 8 / 2 MiB | 每实例原生缓存；属于同一worker总预算，不能作为可退的codec余量 |
+| `io_buffer_size` | 1 MiB | 每实际查询的扫描缓冲 |
 
-增大 `nprobes`、`ef`、`refine_factor` 提高召回，也增加耗时。
+增大 `nprobes`、`ef`、`refine_factor` 提高召回，也增加耗时。缓存、扫描、Arrow/Python结果与查询转换空间一起纳入原资源预算；显式超限在业务启动前拒绝，不改小用户值。较小默认缓存可能降低命中率和吞吐，ANN参数与结果上限保持不变。
 
 ### 只查一次
 
-不在流里、只想对一个向量查一次时，用 `data.vector_search_lance(uri, vector, vector_column=..., top_k=...)`，它返回一个 Dataset。
+用 `data.from_items([{"q": vector}]).map_search_vectors(source, query="q", output="hits")`。若需要候选逐行输出，再接 `.flat_map(lambda row: row["hits"])`；不再有独立的向量查询source入口。
 
 ## 需要知道的限制
 
-- 编码、建索引和流式检索目前只支持本地执行。
+- 向量查询经共同Kernel运行；线程与进程worker的非最终检查点恢复已覆盖。建索引仍由独立Lance工具完成。
 - 各项预算限制的是请求、候选和单个对象的规模，不是进程内存的硬上限。需要硬隔离时，把整个任务放进有内存和时间限制的独立进程。
 - 检索不会建索引，也不会修改数据；新写入的向量在重建索引前按精确扫描参与检索。

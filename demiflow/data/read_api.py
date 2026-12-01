@@ -283,35 +283,3 @@ def read_lance(
         projection=projection,
         backend_options=backend_options,
     )
-
-
-def vector_search_lance(
-    uri: str,
-    vector: Sequence[float],
-    *,
-    vector_column: str,
-    top_k: int,
-    version: int | None = None,
-    columns: Sequence[str] | None = None,
-    filter: str | None = None,
-    metric: str | None = None,
-    storage_options: Mapping[str, str] | None = None,
-    backend_options=None,
-) -> Dataset:
-    """Create a lazy Dataset from one bounded Lance nearest-vector query.
-
-    Ray executes vector search as one read task so ``top_k`` remains a
-    global bound. The vector must match a fixed-size floating Lance column;
-    results include Lance's ``_distance`` field."""
-    return DataAPI(_current_executor.get()).vector_search_lance(
-        uri,
-        vector,
-        vector_column=vector_column,
-        top_k=top_k,
-        version=version,
-        columns=columns,
-        filter=filter,
-        metric=metric,
-        storage_options=storage_options,
-        backend_options=backend_options,
-    )

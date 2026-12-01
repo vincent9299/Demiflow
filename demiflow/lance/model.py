@@ -81,6 +81,32 @@ class LanceScanSpec:
 
 
 @dataclass(frozen=True)
+class LanceVectorSource:
+    """Cold vector-search connector; queries and top-k belong to the map node.
+
+    Columns select candidate fields; None retains the table's full projection.
+    The engine records uri/version in the sealed search_spec, while a lazy head
+    pin is retained by the original kernel state. No table is opened here.
+    """
+    uri: str
+    vector_column: str
+    columns: tuple[str, ...] | None = None
+    version: int | None = None
+    storage_options: StorageOptions = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'uri', normalize_lance_uri(self.uri))
+        object.__setattr__(self, 'vector_column', _normalized_text(self.vector_column, 'vector_column'))
+        object.__setattr__(self, 'version', _optional_positive_int(self.version, 'version'))
+        if self.columns is not None:
+            columns = normalize_columns(self.columns)
+            if not columns or '_distance' in columns:
+                raise InvalidLanceRequest('Vector source requires nonempty columns without reserved _distance')
+            object.__setattr__(self, 'columns', columns)
+        object.__setattr__(self, 'storage_options', normalize_storage_options(self.storage_options))
+
+
+@dataclass(frozen=True)
 class LanceVectorSearchSpec:
     uri: str
     vector: tuple[float, ...]
@@ -461,5 +487,5 @@ def _nonnegative_int(value: Any, label: str) -> int:
 
 __all__ = [
     "LanceInspection", "LanceQuerySpec", "LanceScanSpec",
-    "LanceVectorSearchSpec", "LanceWriteReceipt", "LanceWriteSpec",
+    "LanceVectorSearchSpec", "LanceVectorSource", "LanceWriteReceipt", "LanceWriteSpec",
 ]

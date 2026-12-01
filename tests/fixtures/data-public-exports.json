@@ -22,7 +22,6 @@
     "read_datasource",
     "read_lance",
     "read_document_receipts",
-    "vector_search_lance",
     "FitRef",
     "ModelSelection",
     "TrainingRecipe",
@@ -132,10 +131,6 @@
     "read_document_receipts": [
       "demiflow.data.read_api",
       "read_document_receipts"
-    ],
-    "vector_search_lance": [
-      "demiflow.data.read_api",
-      "vector_search_lance"
     ],
     "Dataset": [
       "demiflow.data.dataset",

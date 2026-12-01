@@ -300,8 +300,10 @@ def stage_dataflow_programs(compiled: CompiledDataflow, *, action: RunAction,
         # ordinary shared functions/instances must retain their live identity.
         thread_stream = bool(config.get('streaming_map') and config.get('execution') == 'thread')
         from demiflow.execution.compiler_support.operator_policy import owned_factory_declaration
+        from demiflow.execution.operator_bindings.dataflow_model_factory import owned_operator_factory
         owned_factory = (worker_mode == 'thread' and thread_stream
-                         and owned_factory_declaration(declaration.callable_spec))
+                         and (owned_operator_factory(declaration.callable_spec)
+                              or owned_factory_declaration(declaration.callable_spec)))
         force_live = bool(worker_mode == 'thread' and (live_iterator
                           or thread_stream and not owned_factory or shared_stream
                           and node.kernel.kind == 'AsyncMapOp' and not config.get('task_batch_rows')))

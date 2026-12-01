@@ -8,6 +8,26 @@ from demiflow.operator_llm.declaration import PromptCallSpec
 from demiflow.data.plan import CallableSpec, EmbeddingMapOp
 
 
+def owned_operator_factory(declaration):
+    """Prove an exact platform factory has only cold, data-only bindings.
+
+    The ordinary factory classifier deliberately rejects mutable captures in
+    business methods. A trusted adapter instead authenticates its own passive
+    constructor: no caller-owned actor, native handle or state hook is copied.
+    This fact does not describe unknown classes or make their state recoverable.
+    """
+    from demiflow.lance.search import VectorSearch, search_declaration
+    if type(declaration) is not CallableSpec or declaration.target is not VectorSearch:
+        return False
+    from demiflow.execution.contracts.recovery_contract import document
+    if (declaration.constructor_args or declaration.call_args or declaration.call_kwargs
+            or type(declaration.constructor_kwargs) is not dict):
+        raise DataflowError('INVALID_CONTRACT', 'Vector factory requires its cold keyword declaration')
+    document(declaration.constructor_kwargs)
+    search_declaration(**declaration.constructor_kwargs)
+    return True
+
+
 def supports_prompt_residency(operation, settings):
     """Original ordinary HTTP settings with work-local request and response state."""
     from demiflow.operator_llm.model import PromptPack, PromptDefinition, PromptModel

@@ -636,7 +636,7 @@ def reject_streaming_map_options(plan, backend):
 
 
 @dataclass(frozen=True)
-class VectorSearchOp(AsyncMapOp):
+class VectorSearchOp(MapOp):
     """One query vector per row, with a candidate list added to that row."""
     query: str = ''
     output: str = ''

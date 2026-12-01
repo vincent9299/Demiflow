@@ -195,6 +195,31 @@ def declared_output_growth(operation, *, row_bytes):
     return None
 
 
+def operator_instance_resident_bytes(operation):
+    """Indivisible instance-owned bytes already included in the kernel profile.
+
+    Exact platform owners describe their existing cache capacities. Zero means
+    there is no independently proven instance share to split from that profile;
+    it does not assert zero heap/RSS or release unknown business-owned objects.
+    Program decoding and per-call buffers never become instance residency here.
+    """
+    import types
+    declaration = getattr(operation, 'callable', None)
+    if not isinstance(declaration, CallableSpec):
+        return 0
+    target = declaration.target
+    actor = target.__self__ if type(target) is types.MethodType else target
+    from demiflow.operators.lookup import LanceLookup
+    if type(actor) is LanceLookup:
+        return 8 * 1024**2
+    from demiflow.lance.search import VectorSearch
+    if type(actor) is VectorSearch:
+        from demiflow.lance.flow_contract import vector_search_facts
+        options = vector_search_facts(operation)['arguments']['options']
+        return options['index_cache_size_bytes'] + options['metadata_cache_size_bytes']
+    return 0
+
+
 def collect_fixed_residency(operation, *, concurrency):
     """Fixed native collect workspace, counted once per actual concurrent call.
 
@@ -215,7 +240,19 @@ def collect_fixed_residency(operation, *, concurrency):
         return 0
     from demiflow.operators.lookup import LanceLookup
     if type(actor) is LanceLookup:
-        return 8 * 1024**2 + 2 * concurrency * actor.max_bytes
+        return operator_instance_resident_bytes(operation) + 2 * concurrency * actor.max_bytes
+    from demiflow.lance.search import VectorSearch
+    if type(actor) is VectorSearch:
+        from demiflow.lance.flow_contract import vector_search_facts
+        options = vector_search_facts(operation)['arguments']['options']
+        # Each actual query owns its scan, Arrow/Python results and converted
+        # query vector. The table caches belong to the single shared instance.
+        # Both profile endpoints call this function: codec slack cannot reclaim
+        # any of these native declarations. This is admitted capacity, not a
+        # claim that arbitrary native libraries have no other process RSS.
+        call = (options['io_buffer_size'] + options['max_result_bytes']
+                + options['max_python_result_bytes'] + 8 * options['max_query_dimensions'])
+        return operator_instance_resident_bytes(operation) + concurrency * call
     from demiflow.objects import ReadLocalObject
     from demiflow.collect.documents import DecodeDocument
     from demiflow.collect.image_resize import EncodeImage
@@ -420,7 +457,11 @@ def operator_execution_fields(spec, *, operation=None, facts=None):
         output_cardinality='one' if resident_prompt else _cardinality(spec, fetch), snapshot_mode=snapshot,
         replay_equivalence='exact' if field_only else 'unproven')
     ordered = kind in {'SortOp', 'WriteOp'} or kind == 'union' and spec.configuration.get('ordered', False)
-    return dict(execution_contract=contract, ordered_output=ordered, binding_adapter=adapter), effect
+    fields = dict(execution_contract=contract, ordered_output=ordered, binding_adapter=adapter)
+    instance_bytes = operator_instance_resident_bytes(operation)
+    if instance_bytes:
+        fields['instance_resident_bytes'] = instance_bytes
+    return fields, effect
 
 
 def graph_write_declaration(operation):

@@ -1,6 +1,7 @@
 """IR-02: real native declarations must bind semantics and actual actors."""
 import pytest
 from demiflow import data
+from demiflow.lance import LanceVectorSource
 from demiflow.execution.seal.program_identity import plan_identity
 from demiflow.execution.seal.business_sources import plan_code_pin
 from demiflow.execution.seal.plan_facts import operation_facts
@@ -39,15 +40,16 @@ def test_dedup_actor_drift_rejected(tmp_path, field, value):
 
 
 def vector(tmp_path):
-    return data.from_items([{'q': [1., 2.]}]).search_vectors(query='q', output='hits',
-        uri=str(tmp_path/'unopened.lance'), version=1, vector_column='v', columns=['id'])
+    return data.from_items([{'q': [1., 2.]}]).map_search_vectors(
+        LanceVectorSource(str(tmp_path/'unopened.lance'), 'v', ['id'], version=1),
+        query='q', output='hits')
 
 
 @pytest.mark.parametrize('field', ['output', 'query', 'spec', 'options', 'filter_column'])
 def test_vector_actual_actor_configuration_is_bound(tmp_path, field):
     ds = vector(tmp_path)
     op = ds._plan.operations[0]
-    actor = op.callable.target.__self__
+    actor = op.callable.target
     if field == 'spec':
         actor.spec['top_k'] += 1
     elif field == 'options':

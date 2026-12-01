@@ -19,15 +19,16 @@ def test_public_readers_match_the_existing_reader_contract():
         'from_items', 'from_iter', 'read_records', 'from_arrow', 'from_numpy',
         'from_pandas', 'read_parquet', 'read_json', 'read_csv', 'read_text',
         'read_binary_files', 'read_images', 'read_sql', 'read_datasource',
-        'read_lance', 'range', 'vector_search_lance',
+        'read_lance', 'range',
     ]
     for name in names:
         public = getattr(data, name)
         original = list(inspect.signature(getattr(DataAPI, name)).parameters.values())[1:]
         assert list(inspect.signature(public).parameters.values()) == original
         get_type_hints(public)
-    for name in ('read_queue', 'read_queue_records', 'read_document_receipts'):
-        get_type_hints(getattr(data, name))
+    get_type_hints(data.read_document_receipts)
+    for name in ('read_queue', 'read_queue_records', 'vector_search_lance'):
+        assert not hasattr(data, name)
     assert not hasattr(data, 'DataAPI')
     assert not hasattr(__import__('demiflow'), 'DataAPI')
 

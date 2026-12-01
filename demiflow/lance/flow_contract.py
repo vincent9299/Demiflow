@@ -75,13 +75,79 @@ def vector_search_declaration(actor):
     return {**actor.spec, 'query': actor.query, 'output': actor.output, 'label': actor.label}
 
 
+def vector_search_parameters(arguments):
+    """Resolve a cold connector into the original vector actor's parameters."""
+    from .model import LanceVectorSource
+    from .search import positive_int
+    from demiflow.inference import request_policy_reference
+    source = arguments['source']
+    if type(source) is not LanceVectorSource:
+        raise TypeError('map_search_vectors requires a passive LanceVectorSource connector')
+    if request_policy_reference(arguments.get('request_policy')) is not None:
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Vector connector cannot control its internal request attempts')
+    positive_int(arguments.get('concurrency', 4), 'concurrency')
+    if arguments.get('queue_depth') is not None:
+        positive_int(arguments['queue_depth'], 'queue_depth')
+    return dict(uri=source.uri, version=source.version, vector_column=source.vector_column,
+        columns=source.columns, storage_options=source.storage_options,
+        query=arguments['query'], output=arguments['output'], top_k=arguments.get('top_k', 20),
+        metric=arguments.get('metric'), filter=arguments.get('filter'),
+        filter_column=arguments.get('filter_column'), options=arguments.get('options'),
+        label=arguments.get('label', 'map_search_vectors'))
+
+
+def normalize_vector_search(arguments):
+    """Use the same pure query validation as the original runtime connector."""
+    from .search import search_declaration
+    search_declaration(**vector_search_parameters(arguments))
+    return dict(arguments)
+
+
+def vector_search_resources(arguments):
+    """Expose only the connector's original table reference for static inspection."""
+    source = arguments['source']
+    return [{'kind': 'table', 'parameter': 'source',
+             'value': {'uri': source.uri, 'version': source.version}}]
+
+
+def analyze_vector_search(arguments, *, inputs, callables, resources):
+    """Infer row-preserving candidates from supplied metadata, never table reads."""
+    from demiflow.data.flow_contract import scalar, field, require_fields
+    arguments = normalize_vector_search(arguments)
+    source, schema = arguments['source'], inputs[0]
+    table = resources['source']['fields']
+    require_fields(schema, [arguments['query']])
+    query = schema[arguments['query']]['type']
+    if query['kind'] not in ('list', 'tuple') or query.get('nullable') or query['item']['kind'] not in ('float', 'int'):
+        raise ValueError('Vector query requires a non-null numeric list')
+    require_fields(table, [source.vector_column])
+    vector = table[source.vector_column]['type']
+    if vector['kind'] != 'list' or vector['item']['kind'] != 'float':
+        raise ValueError('Vector source requires a floating vector column')
+    if arguments['output'] in schema or '_distance' in table:
+        raise ValueError('Vector output or reserved distance would overwrite a field')
+    if arguments.get('filter_column') is not None:
+        require_fields(schema, [arguments['filter_column']])
+        if schema[arguments['filter_column']]['type']['kind'] != 'str':
+            raise ValueError('Vector filter column must contain strings')
+    columns = source.columns if source.columns is not None else tuple(table)
+    require_fields(table, columns)
+    hits = {**{name: table[name] for name in columns}, '_distance': field(scalar('float'))}
+    result = {**schema, arguments['output']: field({**scalar('list'),
+              'item': {**scalar('record'), 'fields': hits}})}
+    return {'fields': result, 'cardinality': 'one', 'order': 'preserved',
+            'driver': 'stream', 'kind': 'map', 'callable_form': 'sync',
+            'placement': 'thread', 'scope': 'stage'}
+
+
 def vector_search_facts(operation):
     from demiflow.data.runtime_contract import RuntimeContractError
     from demiflow.execution.contracts.recovery_contract import identity
     from demiflow.lance.search import VectorSearch
     target = operation.callable.target
-    actor = getattr(target, '__self__', None)
-    if (type(actor) is not VectorSearch or getattr(target, '__func__', None) is not VectorSearch.__call__
+    actor = getattr(target, '__self__', target)
+    if (type(actor) is not VectorSearch or target is not actor and getattr(target, '__func__', None) is not VectorSearch.__call__
             or actor.spec != operation.search_spec or actor.query != operation.query
             or actor.output != operation.output or actor.options != operation.search_spec.get('options')
             or actor.filter_column != operation.search_spec.get('filter_column')):
