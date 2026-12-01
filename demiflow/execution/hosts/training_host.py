@@ -82,7 +82,7 @@ class ManagedFitHost:
         self._launch(request, request_key, requests, executable)
         return JobRef(binding.provider_scope, request_key)
 
-    def _requests(self, request):
+    def _requests(self, request, *, inspection=False):
         """Admit the original sealed loader floor inside the requested job group."""
         from demiflow.execution.seal.plan import load_sealed_dataflow, program_load_scratch_bytes
         graph, _, pins = load_sealed_dataflow(self.sealed, action_id=self.action.action_id,
@@ -108,7 +108,7 @@ class ManagedFitHost:
         gpus = request.semantics['topology'].get('gpus_per_node', 0)
         if type(gpus) is not int or gpus < 0:
             raise ValueError("Invalid GPUs per training host")
-        if gpus:
+        if gpus and not inspection:
             requests['accelerators'] = [{'type': 'gpu', 'count': gpus}]
         return requests
 
@@ -180,7 +180,7 @@ class ManagedFitHost:
             original = self._original_launch(key)
             request = FitRequest.from_dict(original['request'])
             options = self.binding.provider_options
-            resources = self._requests(request)
+            resources = self._requests(request, inspection=True)
             self._launch(request, key, resources, options.get('python_executable', sys.executable),
                          inspect_source={'key': key, 'launch_digest': self._authority(key)['launch_digest']})
         inspected = self._unit_status(inspection_key)

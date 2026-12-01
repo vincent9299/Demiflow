@@ -311,8 +311,8 @@ def prepare(root, entry, *, params, outputs=None, new_outputs=True, limits=None,
     from functools import partial
     args = dict(params=params, outputs=outputs, new_outputs=new_outputs, limits=limits, inputs=inputs,
                 overrides=overrides, output_prefix=output_prefix, telemetry=telemetry)
-    from demiflow.forge.runs.native_resources import trusted_deployment, capacity_domain, trusted_process_environment
-    args['capacity_domain'] = capacity_domain()
+    from demiflow.forge.runs.native_resources import trusted_deployment, trusted_capacity, trusted_process_environment
+    args.update(trusted_capacity())
     args.update(trusted_process_environment(workspace=root))
     if os.environ.get('DEMIFLOW_TRAINING_DEPLOYMENT'):
         args['training_location'] = os.environ['DEMIFLOW_TRAINING_DEPLOYMENT']
@@ -351,7 +351,7 @@ def _validate_output_prefix(prefix):
 def _prepare(root, entry, *, params, outputs=None, new_outputs=True, limits=None, inputs=None,
              overrides=None, output_prefix=None,
              reserved_run_id=None, prepare_request_id=None, telemetry=True, authority=None, native_deployment=None,
-             capacity_domain=None, environment_names=None, executable_dirs=None, source_modules=None, training_location=None):
+             capacity_domain=None, capacity_scratch_bytes=None, environment_names=None, executable_dirs=None, source_modules=None, training_location=None):
     operation_budget.check()
     if type(telemetry) is not bool:
         raise ForgeError('telemetry must be boolean',code='invalid_request')
@@ -488,6 +488,7 @@ def _prepare(root, entry, *, params, outputs=None, new_outputs=True, limits=None
             raise ForgeError('Training run requires its project deployment')
         training_deployment = training_deployment_reference(training_location, project_root=root)
     capacity_domain = native_resources.capacity_domain(capacity_domain)
+    capacity_scratch_bytes = native_resources.capacity_scratch_bytes(capacity_scratch_bytes)
     native_execution = native_resources.select(report, native_deployment, workspace=root,
                                                 training_deployment=training_deployment)
     if native_execution and native_execution['resource_root'] != capacity_domain:
@@ -563,6 +564,8 @@ def _prepare(root, entry, *, params, outputs=None, new_outputs=True, limits=None
                 object_locations=object_locations(report=report),
                 platform=dict(digest=platform['digests']['snapshot'], origin=str(platform_root),
                     declaration=declaration, environment=platform['environment'], files=platform['platform']['files'], limits=platform['limits']))
+            if capacity_scratch_bytes is not None:
+                manifest['capacity_scratch_bytes'] = capacity_scratch_bytes
             if dependencies is not None:
                 manifest['project_dependencies'] = {
                     'digest': dependencies['digest'],
@@ -747,7 +750,8 @@ def _require_native_execution(manifest, report):
 
 def verify_seal(target, manifest, *, environment=True):
     report = _report(target, manifest)
-    from demiflow.forge.runs.native_resources import verify
+    from demiflow.forge.runs.native_resources import verify, validate_capacity
+    validate_capacity(manifest)
     verify(target, manifest.get('native_execution'))
     _require_native_execution(manifest, report)
     if manifest['format'] in {FORMAT, PREVIOUS_FORMAT}:

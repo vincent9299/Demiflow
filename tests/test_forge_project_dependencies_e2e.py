@@ -874,7 +874,9 @@ def run(*, digest, target):
     registry.set_python(reg_path, wid, expected=digest, python=sys.executable)
     auth = WebAuthority(str(proj.resolve()), wid, str(reg_path.resolve()), 'run_submit', True, True)
 
-    prepared = runs.prepare(proj, 'flows/train.py:run', params='configs/train.json', authority=auth)
+    from demiflow.execution.hosts.capacity import local_capacity_domain
+    with local_capacity_domain(str(tmp_path / 'training-capacity'), scratch_bytes=2 << 20):
+        prepared = runs.prepare(proj, 'flows/train.py:run', params='configs/train.json', authority=auth)
     assert prepared['status'] == 'prepared'
     monkeypatch.delenv('DEMIFLOW_TRAINING_DEPLOYMENT')
     runs.start(proj, prepared['run_id'], expected=prepared['digest'], authority=auth)

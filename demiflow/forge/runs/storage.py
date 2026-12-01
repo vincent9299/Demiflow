@@ -211,12 +211,14 @@ def remove_attempt_work(work, *, deadline):
 def _resource_domain(run, manifest):
     from contextlib import nullcontext
     from demiflow.execution.host.control import local_capacity_domain
-    from .native_resources import environment
+    from .native_resources import environment, validate_capacity
+    scratch = validate_capacity(manifest)
     domain = manifest.get('capacity_domain')
     if domain is None:
         return nullcontext()
     env = environment(run.directory, manifest.get('native_execution'))
-    return local_capacity_domain(domain, device_inventory=env.get('DEMIFLOW_DEVICE_INVENTORY', ''))
+    return local_capacity_domain(domain, device_inventory=env.get('DEMIFLOW_DEVICE_INVENTORY', ''),
+                                 scratch_bytes=scratch)
 
 
 def reconcile_training(run, manifest, **control):

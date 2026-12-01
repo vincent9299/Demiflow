@@ -322,6 +322,11 @@ class LocalCapacityPool(AllocationRecords):
                     raise ResourceError(
                         "UNSATISFIABLE_CONSTRAINT", "deployment domain declares no scratch capacity",
                         allocation_id=allocation_id)
+                if any('scratch_bytes' in record['effective'] and
+                       record.get('scratch_capacity') != self.capacity['scratch_bytes'] for record in active):
+                    raise ResourceError('UNSATISFIABLE_CONSTRAINT',
+                        'Active allocation scratch capacity differs from the original deployment declaration',
+                        allocation_id=allocation_id)
                 if charged.get("scratch_bytes", 0) + effective_profile["scratch_bytes"] > self.capacity["scratch_bytes"]:
                     raise ResourceError(
                         "CAPACITY_PENDING", "deployment domain has no free scratch_bytes",
@@ -335,6 +340,7 @@ class LocalCapacityPool(AllocationRecords):
             }
             if "scratch_bytes" in effective_profile:
                 record["effective"]["scratch_bytes"] = effective_profile["scratch_bytes"]
+                record['scratch_capacity'] = self.capacity['scratch_bytes']
             if origin is not None:
                 record["origin"] = origin
             _save_atomic(self._records / (allocation_id + ".json"), record)

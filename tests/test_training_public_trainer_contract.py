@@ -167,7 +167,9 @@ def test_zero_internal_import_trainer_passes_forge_check_and_predictor_reads_sea
     deployment.write_text(json.dumps(dict(project_id='project', project_root=str(proj), binding=binding.to_dict())))
     monkeypatch.setenv('DEMIFLOW_TRAINING_DEPLOYMENT', str(deployment))
 
-    prepared = runs.prepare(proj, 'flows/train.py:run', params='configs/train.json')
+    from demiflow.execution.hosts.capacity import local_capacity_domain
+    with local_capacity_domain(str(tmp_path / 'private-resources'), scratch_bytes=2 << 20):
+        prepared = runs.prepare(proj, 'flows/train.py:run', params='configs/train.json')
     assert prepared['status'] == 'prepared'
     monkeypatch.delenv('DEMIFLOW_TRAINING_DEPLOYMENT')
     result = execute(proj, prepared)

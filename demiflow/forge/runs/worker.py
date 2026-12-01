@@ -140,8 +140,9 @@ def _execute(root, run_id, run, attempt=None):
             record=record, check_stop=check_stop, observe=None,
             targets=report['binding']['targets'], report_digest=manifest['report_digest'])
         from demiflow.forge.pipeline_policy import native_limits
+        from demiflow.forge.runs.storage import _resource_domain
         # Use the unified bounded host default; the manifest still owns all resource ceilings.
-        with RunContext.attach(run, entry_identity=manifest.get('source_digest'), training_project_root=root,
+        with _resource_domain(run, manifest), RunContext.attach(run, entry_identity=manifest.get('source_digest'), training_project_root=root,
                 limits=manifest['limits'], explicit_limits=manifest.get('limits_explicit'), check_stop=check_stop), local_execution(
                 worker_mode=(manifest.get('native_execution') or {}).get('worker_mode', 'thread'), partitions=1,
                 batch_rows=limits['batch_rows'], memory_bytes=limits['memory_bytes'],

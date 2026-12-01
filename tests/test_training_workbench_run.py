@@ -91,7 +91,11 @@ def run(*, digest, target):
         declare_existing_flow(root, entry, params=params)
     else:
         register_flow(root, entry, params=params)
-    prepared = runs.prepare(root, entry, params=params)
+    from demiflow.execution.hosts.capacity import local_capacity_domain
+    import os
+    with local_capacity_domain(os.environ['DEMIFLOW_RESOURCE_ROOT'], scratch_bytes=2 << 20):
+        prepared = runs.prepare(root, entry, params=params)
+    assert runs._load(root, prepared['run_id'])[1]['manifest']['capacity_scratch_bytes'] == 2 << 20
     assert prepared['status'] == 'prepared'
     # Start must use the already sealed deployment and inventory. The parent
     # may have since been restarted with an entirely different environment.
