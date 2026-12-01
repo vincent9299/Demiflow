@@ -331,8 +331,15 @@ def publication_storage_bound(graph, stages, *, bounds):
     from dataclasses import replace
     from demiflow.execution.contracts.dataflow_kinds import kinds_with
     preserving = kinds_with('keeps_layout')
-    single_forest = all(node.kernel.kind in {'range', 'items'} if node.kind == 'source'
-        else node.kind == 'terminal' or node.kernel.kind in preserving for node in graph.nodes)
+    def keeps_one_forest(node):
+        if node.kind == 'source':
+            return node.kernel.kind in {'range', 'items'}
+        if node.kernel.kind == 'RepartitionOp':
+            config = node.kernel.configuration
+            return config.get('num_blocks') == 1 and config.get('target_num_rows_per_block') is None
+        return node.kind == 'terminal' or (node.kernel.kind in preserving
+                                          and node.kernel.kind != 'RandomShuffleOp')
+    single_forest = all(keeps_one_forest(node) for node in graph.nodes)
     forest_bounds = replace(bounds, max_partitions=1) if single_forest else bounds
     # One frozen TerminalBlocks writer's bounded current tail and forest index,
     # one partition manifest, one publication

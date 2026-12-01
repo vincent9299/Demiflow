@@ -22,12 +22,16 @@ def checkpoint_capture_memory(graph, stage, *, bounds, splits, stages=(), exchan
     The original owner derives this from its formats and enforced windows;
     the compiler consumes the result without reaching live execution objects.
     """
-    from demiflow.execution.worker.checkpoint_budget import capture_memory_bound
+    from demiflow.execution.worker.checkpoint_budget import CheckpointMemory, capture_memory_bound
     if len(stages) > 1 and policy is not None:
         from demiflow.execution.worker.checkpoint_budget import work_snapshot_bounds
         works = work_snapshot_bounds(graph, stages, exchanges=exchanges,
             splits=splits, policy=policy, bounds=bounds)
-        return None if works is None else works[stage.stage_id].memory
+        if works is None:
+            return None
+        # Prefix works keep their original whole/spool memory. Only the
+        # topology-qualified suffix owns a new asynchronous capture/saver.
+        return works[stage.stage_id].memory if stage.stage_id in works else CheckpointMemory(0, 0)
     return capture_memory_bound(graph, stage, bounds=bounds, splits=splits)
 
 

@@ -1,8 +1,8 @@
 """Passive space for the original fixed capture and its one resident saver.
 
-The first proof is deliberately closed: a fully fused work, ordinary terminal,
-and finite integer source cursor. External channels/gaps and opaque source
-cursors need their owners' enforced windows before this function can prove them.
+The proof covers closed source/scalar layouts and finite material handed to
+a scalar suffix after its original producer has completed. Unknown algorithms
+and source metadata need their original owners' format and output proofs.
 No live reader, kernel, writer, or resource authority is constructed here.
 """
 from dataclasses import dataclass, replace
@@ -86,11 +86,12 @@ def _block_description(*, output, spec, partition, index=0):
         route_epoch=maximum), block=block)
 
 
-def _closed_row_sizes(*, bounds, policy):
+def _closed_row_sizes(*, bounds, policy, block_partition=False, finite_target=None):
     """range/items + original scalar adapters preserve this source metadata.
 
-    The scope below excludes native Arrow sources and block-layout mutations.
-    Ordinary Record construction detaches NumPy parents via freeze_array.
+    The scope excludes native Arrow sources; the admitted single-block
+    repartition sidecar is explicit. Ordinary Record construction detaches
+    NumPy parents via freeze_array.
     Schema refs are original RecordSchemas objects in the declared run store.
     """
     from demiflow.execution.contracts.record_codec import (
@@ -104,15 +105,22 @@ def _closed_row_sizes(*, bounds, policy):
     meta = dict(v=3, sp={'index': maximum,
         'dataflow_task': {'group': 'f' * 128, 'ordinal': maximum}},
         eb=maximum, p=None, r=None, s=ref)
+    partition = (dict(occurrence_id='f' * 64, index=maximum - 1, count=maximum)
+                 if block_partition else None)
+    if partition is not None:
+        meta['bp'] = partition
     metadata = len(document(meta, bounds.max_control_bytes))
-    outer = len(document(dict(record_id='f' * 64, sequence=maximum), bounds.max_control_bytes))
+    outer_value = dict(record_id='f' * 64, sequence=maximum)
+    if finite_target is not None:
+        outer_value['target'] = finite_target
+    outer = len(document(outer_value, bounds.max_control_bytes))
     frame = frame_storage_bound(1, bounds.max_row_bytes, bounds=bounds,
         metadata_bytes=metadata, outer_metadata_bytes=outer)
     native, tree = frozen_payload_memory_bound(bounds.max_row_bytes)
     layout_bound = frozen_row_layout_bound(bounds.max_row_bytes,
         record_metadata=dict(record_id='f' * 64, source_position=meta['sp'],
             sequence=maximum, encoded_bytes=maximum, schema_ref=ref,
-            block_partition=None, material_refs=[]),
+            block_partition=partition, material_refs=[]),
         backing_bytes=bounds.max_row_bytes, bounds=bounds)
     layout, layout_tree = layout_bound.encoded_bytes, layout_bound.metadata_bytes
     body = max(native + metadata_bytes(meta) + 256,
@@ -124,6 +132,65 @@ def _closed_row_sizes(*, bounds, policy):
     return frame, body, codec, layout_bound
 
 
+def _capture_stage_ids(graph, stages, exchanges):
+    """Static local-capable suffix; this does not certify a live finite seal.
+
+    A finite producer and its ancestors keep ordinary whole-work/spool
+    execution. Only their already sealed material may feed a local capture.
+    The Driver must separately prove those prefix completions and seals before
+    it enables this suffix's original checkpoint window.
+    """
+    owners = {occ: stage.stage_id for stage in stages for occ in stage.occurrences}
+    specs = {spec.edge_id: spec for spec in exchanges}
+    prefix = {owners[node.occurrence_id] for node in graph.nodes
+              if node.kind not in {'source', 'terminal'}
+              and any(port.requirement != 'incremental' for port in node.kernel.inputs)}
+    cross = [edge for edge in graph.edges if owners[edge.producer] != owners[edge.consumer]]
+    if any(edge.edge_id not in specs for edge in cross):
+        return None
+    prefix.update(owners[edge.producer] for edge in cross
+                  if specs[edge.edge_id].mode == 'finite_sealed')
+    while True:
+        enlarged = prefix | {owners[edge.producer] for edge in cross
+                             if owners[edge.consumer] in prefix}
+        if enlarged == prefix:
+            break
+        prefix = enlarged
+    suffix = {stage.stage_id for stage in stages} - prefix
+    if (not suffix or any(owners[node.occurrence_id] not in suffix
+                          for node in graph.nodes if node.kind == 'terminal')):
+        return None
+    if any(owners[edge.producer] in prefix and owners[edge.consumer] in suffix
+           and specs[edge.edge_id].mode != 'finite_sealed' for edge in cross):
+        return None
+    if prefix:
+        # Current finite candidates require every active suffix peer to be
+        # resident. Memory links already require one simultaneous cohort in
+        # the original solver; durable phase transitions need their own gap
+        # receiver proof before they can share this local window.
+        links = [(owners[edge.producer], owners[edge.consumer], specs[edge.edge_id].mode)
+                 for edge in cross if owners[edge.producer] in suffix and owners[edge.consumer] in suffix]
+        if any(mode != 'memory_incremental' for _, _, mode in links):
+            return None
+        reached = {next(iter(suffix))}
+        while True:
+            enlarged = reached | {left for left, right, _ in links if right in reached}
+            enlarged |= {right for left, right, _ in links if left in reached}
+            if enlarged == reached:
+                break
+            reached = enlarged
+        if reached != suffix:
+            return None
+    return frozenset(suffix)
+
+
+def _row_shape_options(graph, exchanges):
+    """Metadata preserved by the admitted source/scalar/material paths."""
+    return dict(block_partition=any(node.kernel.kind == 'RepartitionOp' for node in graph.nodes),
+        finite_target=max((part for spec in exchanges if spec.mode == 'finite_sealed'
+                           for part in spec.consumer_partitions), key=len, default=None))
+
+
 def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds):
     """Derive the same hard window from sealed facts for planning and execution.
 
@@ -132,6 +199,10 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds)
     The original target checkpoint_rows selects a window; unlike the trigger,
     this returned limit must be enforced before the first callback. No live
     allocation, measured row, callback, journal, or store is consulted.
+
+    With finite material, the returned mapping omits ordinary prefix works.
+    Its suffix still needs the Driver's actual completion/seal proof before
+    execution enables these limits; this query never issues that permission.
     """
     from demiflow.execution.kernels.dataflow import invocation_output_bound
     if graph.jobs or len(stages) < 2:
@@ -148,6 +219,15 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds)
         elif node.kind == 'terminal':
             if spec.kind not in {'take_all', 'count', 'materialize', 'iter_rows', 'iter_batches'}:
                 return None
+        elif spec.kind == 'RepartitionOp':
+            # Only the existing single-block, no-sort partition layout is
+            # proved here; its finite algorithm runs before the local suffix.
+            if (spec.state != 'none' or spec.effect != 'pure'
+                    or spec.configuration.get('num_blocks') != 1
+                    or spec.configuration.get('target_num_rows_per_block') is not None
+                    or spec.configuration.get('keys') or spec.configuration.get('sort')
+                    or spec.configuration.get('shuffle')):
+                return None
         elif (spec.kind not in _SCALAR_KINDS or spec.state != 'none' or spec.effect != 'pure'
               or (spec.configuration.get('streaming_map')
                   and spec.configuration.get('row_result') != 'mapping')
@@ -161,13 +241,18 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds)
     ex = {item.edge_id: item for item in exchanges}
     cross = {edge.edge_id: edge for edge in graph.edges
              if owners[edge.producer].stage_id != owners[edge.consumer].stage_id}
-    if any(key not in ex or ex[key].mode not in {'memory_incremental', 'durable_incremental'} for key in cross):
+    if any(key not in ex or ex[key].mode not in {'memory_incremental', 'durable_incremental', 'finite_sealed'} for key in cross):
+        return None
+    capture_stages = _capture_stage_ids(graph, stages, exchanges)
+    if capture_stages is None:
         return None
     outgoing = {}
     for edge in graph.edges:
         outgoing.setdefault(edge.producer, []).append(edge)
     entries, units, descriptors = {}, {}, {}
     for stage in stages:
+        if stage.stage_id not in capture_stages:
+            continue
         roots = {(occ, None) for occ in stage.occurrences if nodes[occ].kind == 'source'}
         roots.update((edge.consumer, edge.input_port) for edge in cross.values()
                      if owners[edge.consumer].stage_id == stage.stage_id)
@@ -215,15 +300,20 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds)
         entries[stage.stage_id] = MappingProxyType(values)
         units[stage.stage_id], descriptors[stage.stage_id] = size, size * per_entry
     try:
-        frame, body, _, layout = _closed_row_sizes(bounds=bounds, policy=policy)
+        frame, body, _, layout = _closed_row_sizes(bounds=bounds, policy=policy,
+            **_row_shape_options(graph, exchanges))
     except (ValueError, OverflowError):
         return None
     result = {}
     for stage in stages:
+        if stage.stage_id not in capture_stages:
+            continue
         incoming = {}
         for key, edge in cross.items():
             if owners[edge.consumer].stage_id != stage.stage_id:
                 continue
+            if ex[key].mode == 'finite_sealed':
+                continue  # Original sealed reader holds refs, not queued transfers.
             producer = owners[edge.producer]
             count = max(sum(value.rows for value in entry.outputs if value.edge_id == key)
                         for entry in entries[producer.stage_id].values()) * units[producer.stage_id]
@@ -246,7 +336,8 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds)
                             for entry in entries[stage.stage_id].values()) * units[stage.stage_id]
                 metadata += count * metadata_bytes(_block_description(output=True, spec=ex[key],
                     partition=stage.partitions[0]))
-            if owners[edge.consumer].stage_id == stage.stage_id:
+            if (owners[edge.consumer].stage_id == stage.stage_id
+                    and ex[key].mode != 'finite_sealed'):
                 metadata += units[stage.stage_id] * metadata_bytes(_block_description(output=False,
                     spec=ex[key], partition=stage.partitions[0]))
         if metadata > bounds.max_control_bytes or sum(v.descriptor_limit for v in incoming.values()) > bounds.max_pending_events:
@@ -305,8 +396,10 @@ class WorkSnapshotBound:
 def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds):
     """Compose original owner formats for the enforced scalar work windows.
 
-    Unknown whole-call/image/finite shapes return no proof. Every descriptor
+    Unknown whole-call/image/material shapes return no proof. Every descriptor
     count comes from checkpoint_work_windows, never a live grant or credit.
+    Completed finite prefix bodies remain under their original business owner;
+    only the local-capable suffix creates these new immutable snapshots.
     The complete state sum is checked by 13 before P can be sealed.
     """
     from demiflow.execution.kernels.operator import kernel_image_bound
@@ -328,9 +421,12 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds):
     maximum = 2**63 - 1
     reference = dict(store_id=policy.store_id, key='f' * 64, digest='f' * 64,
         size_bytes=maximum, media_type='\U0010ffff' * 256)
-    frame, _, codec, _ = _closed_row_sizes(bounds=bounds, policy=policy)
+    frame, _, codec, _ = _closed_row_sizes(bounds=bounds, policy=policy,
+        **_row_shape_options(graph, exchanges))
     result = {}
     for stage in stages:
+        if stage.stage_id not in windows:
+            continue
         window = windows[stage.stage_id]
         partition = stage.partitions[0]
         local_nodes = [nodes[occ] for occ in stage.occurrences]
@@ -341,6 +437,7 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds):
         incoming = [edge for edge in cross.values() if owners[edge.consumer] == stage.stage_id]
         outgoing = [edge for edge in cross.values() if owners[edge.producer] == stage.stage_id]
         inputs, pending, gaps, channels = [], [], [], []
+        finite_reads = {}
         prefix = dict(inputs=[], outputs=[], output_positions=[])
         source_bytes = 0
         for node in local_nodes:
@@ -357,7 +454,23 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds):
                 cursor=cursor, state_ids=state_ids))
             source_bytes += _frozen_size((node.occurrence_id, offset, (), None))
         for edge in incoming:
-            spec, ingress = specs[edge.edge_id], window.ingress[edge.edge_id]
+            spec = specs[edge.edge_id]
+            if spec.mode == 'finite_sealed':
+                finite_reads[edge.edge_id] = dict(seal_ref=reference,
+                    positions={producer: maximum for producer in spec.producer_partitions})
+                for producer in spec.producer_partitions:
+                    stream = dict(kind='edge', edge_id=edge.edge_id,
+                        producer_partition=producer, target_partition=partition, route_epoch=maximum)
+                    inputs.append(dict(input_id='f' * 64,
+                        port=dict(occurrence_id=edge.consumer, input_port=edge.input_port), stream=stream,
+                        coverage=dict(kind='finite', manifest_ref=reference, ranges=[[0, maximum - 1]]),
+                        cursor=None, state_ids=state_ids))
+                    gaps.append(dict(stream=stream, downstream_boundary='f' * 64,
+                        coverage=dict(kind='finite', manifest_ref=reference, ranges=[[maximum - 1, maximum]]),
+                        recovery=dict(kind='material', materials=[dict(kind='finite', data_ref=reference,
+                            frame_start=maximum - 1, frame_end=maximum)])))
+                continue
+            ingress = window.ingress[edge.edge_id]
             stream = dict(kind='edge', edge_id=edge.edge_id,
                 producer_partition=spec.producer_partitions[0], target_partition=partition, route_epoch=maximum)
             gap = checkpoint_gap_template(stream, blocks=ingress.descriptor_limit, reference=reference)
@@ -420,7 +533,8 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds):
                 for index in range(window.admission_units + window.ingress[edge.edge_id].descriptor_limit):
                     consumed[f'{len(consumed):064x}'] = specs[edge.edge_id].channel_id
         for edge in (*incoming, *outgoing):
-            channels.append(checkpoint_channel_template(specs[edge.edge_id], leases=counts.get(edge.edge_id, 0)))
+            channels.append(checkpoint_channel_template(specs[edge.edge_id], leases=counts.get(edge.edge_id, 0),
+                finite_seal=reference if specs[edge.edge_id].mode == 'finite_sealed' else None))
         frontier = dict(schema='demiflow.worker-frontier.v5', nodes=list(stage.occurrences),
             splits=[split.split_id for split in splits],
             inputs=[[edge.edge_id, producer] for edge in graph.edges if edge.consumer in stage.occurrences
@@ -432,9 +546,9 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds):
             metrics={node.occurrence_id: dict(rows_input=maximum, rows_output=maximum) for node in local_nodes},
             event_sequence=maximum, consumed_deliveries=consumed,
             memory_frontiers={edge.edge_id: {producer: maximum for producer in specs[edge.edge_id].producer_partitions}
-                              for edge in incoming},
+                              for edge in incoming if specs[edge.edge_id].mode != 'finite_sealed'},
             transport_tails={edge.edge_id: {target: maximum for target in specs[edge.edge_id].consumer_partitions}
-                             for edge in outgoing}, finite_reads={})
+                             for edge in outgoing}, finite_reads=finite_reads)
         try:
             local_wire = len(document(local, min(bounds.max_state_bytes, bounds.max_control_bytes)))
             frontier_wire = len(document(frontier, bounds.max_state_bytes))
@@ -451,7 +565,7 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds):
         # GapCapture also retains the complete producer frontier. Each local
         # saved gap, pending recovery and prefix template is counted separately
         # above; one full original metadata ceiling bounds that fixed frontier.
-        gap_metadata = len(incoming) * bounds.max_control_bytes
+        gap_metadata = sum(specs[edge.edge_id].mode != 'finite_sealed' for edge in incoming) * bounds.max_control_bytes
         captured = (images + frontier_wire + forest + source_bytes + local_memory
                     + channel_memory + ingress_memory + gap_metadata)
         index_bytes = min(bounds.max_control_bytes,
@@ -462,7 +576,11 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds):
             4 * local_memory + refs_memory, 4 * channel_memory + 65536 + refs_memory,
             codec + 2 * frame + gap_metadata + refs_memory,
             _IMAGE_WORKSPACE + 4 * _MAX_MEMBERS * _HEADER_BYTES + refs_memory,
-            metadata_bytes(frontier) + 2 * frontier_wire)
+            metadata_bytes(frontier) + 2 * frontier_wire,
+            # Original finite-manifest verification reads one bounded frame
+            # and one bounded forest index; material bodies are never copied.
+            (bounds.max_state_bytes + codec + 2 * frame + 4 * metadata_bytes(finite_reads))
+                if finite_reads else 0)
         gap_bytes = sum(window.ingress[edge.edge_id].rows * frame for edge in incoming
                         if specs[edge.edge_id].mode == 'memory_incremental')
         result[stage.stage_id] = WorkSnapshotBound(packed + frontier_wire, local_wire,

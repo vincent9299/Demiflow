@@ -53,12 +53,12 @@ _MAX_PENDING_CUTS = 8
 
 def checkpoint_storage_bound(graph, stages, *, bounds, exchanges=(), residency=None,
                              unconfirmed_window=None, policy=None, splits=()):
-    """Additional bytes for one genuinely capturable fully fused work.
+    """Additional bytes for a proved local capture, or no optional proof.
 
-    Every term belongs to an existing writer and format. This first executable
-    proof uses sealed forest captures and no memory handoff. Multi-work state,
-    finite exchange and asynchronous memory gaps await their enforced aggregate
-    windows; their instantaneous credit or checkpoint trigger is not a bound.
+    Every term belongs to an existing writer and format. Multi-work captures
+    use enforced aggregate windows; a completed finite prefix contributes its
+    existing material references and bounded new channel wrappers. Neither an
+    instantaneous credit nor the checkpoint trigger is an output bound.
     """
     from demiflow.execution.outputs.sinks import publication_storage_bound
     from demiflow.execution.kernels.operator import kernel_image_bound
@@ -94,7 +94,16 @@ def checkpoint_storage_bound(graph, stages, *, bounds, exchanges=(), residency=N
         # publication follows those savers, but using their sum is safe for
         # both phases and includes atomic RecoveryImage/native-carrier copies.
         staging = len(works) * staging_growth_step(bounds.max_spill_bytes)
-        return states + local + channels + gaps + publication + 2 * bounds.max_state_bytes + staging
+        # Prefix completions already own their durable bodies. Adoption only
+        # writes the original bind_completion_channels wrappers, whose total
+        # per work is enforced by one shared metadata limit, plus a staging
+        # extent while that synchronous original writer is active.
+        prefix = [stage for stage in stages if stage.stage_id not in works]
+        completion_wrappers = len(prefix) * min(bounds.max_control_bytes, bounds.max_state_bytes)
+        if prefix:
+            staging += staging_growth_step(bounds.max_spill_bytes)
+        return (states + local + channels + gaps + publication + completion_wrappers
+                + 2 * bounds.max_state_bytes + staging)
     if (len(stages) != 1 or len(stages[0].partitions) != 1 or graph.jobs
             or set(stages[0].occurrences) != {node.occurrence_id for node in graph.nodes}):
         return None

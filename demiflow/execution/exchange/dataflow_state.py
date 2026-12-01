@@ -20,11 +20,13 @@ _MODES = frozenset({"memory_incremental", "durable_incremental", "finite_sealed"
 _ROUTINGS = frozenset({"forward", "hash", "rebalance", "broadcast", "target"})
 
 
-def checkpoint_channel_template(spec, *, leases):
+def checkpoint_channel_template(spec, *, leases, finite_seal=None):
     """Passive original scalar channel snapshot; no ChannelSetState is opened.
 
-    The caller proves the modern one-record transfer path (no legacy enqueue,
-    finite buffer, or seal), and provides its enforced outstanding lease cap.
+    The caller proves the modern one-record transfer path (no legacy enqueue
+    or finite body buffer) and provides its enforced outstanding lease cap.
+    A completed finite producer keeps its original seal reference; the caller
+    must prove completion before enabling that material-only consumer phase.
     Includes the fields appended by snapshot_channels at actual persistence.
     """
     maximum = 2**63 - 1
@@ -37,7 +39,7 @@ def checkpoint_channel_template(spec, *, leases):
         tombstone=False, buffer_bytes=0, resident_bytes=maximum, lease_bytes=maximum,
         leases=[dict(operation_id=f'{index:064x}', reader_id=max(spec.consumer_partitions, key=len),
                      rows=maximum, size_bytes=maximum) for index in range(leases)],
-        buffer_segment=None, seal_ref=None, cut_id='f' * 64, plan_revision=maximum)
+        buffer_segment=None, seal_ref=finite_seal, cut_id='f' * 64, plan_revision=maximum)
 
 
 def _ident(value, label):
