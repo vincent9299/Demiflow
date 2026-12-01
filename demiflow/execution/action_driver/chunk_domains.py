@@ -394,6 +394,14 @@ def advance(ex, domain_id):
     selected = next_phase(ex)
     if (selected is not None and ex._durable_residency is not None
             and selected != ex._durable_residency.active_index):
+        if (not ex._phase_work_assignments and ex._restore_image is not None
+                and not any(state[name] for name in ('ready', 'active', 'completed', 'retained'))
+                and state['stages'][0] in ex._phases[selected]):
+            # The exact consumed ACK and 15's settlement already authorize
+            # this empty original phase to leave. Capturing it again would
+            # invent a participant and spend another P for no new progress.
+            ex._retire_phase(ex._restore_image, chunk_next=selected)
+            return
         ex.request_checkpoint()
     # Retained output remains in W until the original ACK and actual body exit.
 
@@ -527,6 +535,18 @@ def _retire_confirmed_durable(ex, domain_id):
         chunk = entry['chunk']
         state['released_position'] = ((chunk.split_ordinal + 1, 0) if chunk.last_in_split
                                       else (chunk.split_ordinal, chunk.chunk_ordinal + 1))
+        for endpoint in ex._endpoints.values():
+            binding = endpoint._work_binding
+            if binding is None or endpoint._assignment.lease.stage_id != state['stages'][0]:
+                continue
+            work_id, epoch = binding
+            source = ex._works[work_id]
+            if chunk.start_cursor.split_id not in source.source_split_ids:
+                raise DataflowError('FENCED', 'Settled source notice changed its original split')
+            endpoint.send_business(dict(schema='demiflow.source_chunk_consumed.v1', kind='source_chunk_consumed',
+                work_id=work_id, assignment_epoch=epoch, domain_id=domain_id,
+                split_ordinal=chunk.split_ordinal, through_chunk_ordinal=chunk.chunk_ordinal))
+            endpoint.flush_business()
 
 
 def _retire_confirmed_memory(ex, domain_id):
