@@ -117,3 +117,50 @@ def test_terminal_result_vector_is_charged_before_publish_without_releasing_wind
     w.capture('original')
     w.acknowledge('original')
     assert w.reserve(entry.entry) is not None
+
+
+def test_receipts_do_not_replenish_physical_outputs_or_live_unused_reservations():
+    w, releases = window(1), []
+    for cut in ('first', 'second'):
+        call = w.reserve(('source', None))
+        releases.extend(call.output('edge', 64) for _ in range(2))
+        call.release()
+        w.capture(cut)
+        w.acknowledge(cut)
+    assert w.active == 0 and w.reserve(('source', None)) is None
+    releases[0]()
+    releases[0]()  # The same original producer release is idempotent.
+    assert w.reserve(('source', None)) is None
+    releases[1]()
+    call = w.reserve(('source', None))
+    child = call.hold()
+    last_output = call.output('edge', 16)
+    call.release()
+    assert w.active == 1
+    child()
+    # Its unused second result and unused bytes retire only with the child.
+    w.capture('third')
+    w.acknowledge('third')
+    assert w.reserve(('source', None)) is None  # Three actual bodies remain.
+    last_output()
+    call = w.reserve(('source', None))
+    assert call is not None
+    w.undo_empty(call)
+
+
+def test_physical_result_callback_does_not_retain_original_work_runner():
+    import gc
+    import weakref
+    class Runner:
+        def wake(self): pass
+    runner = Runner()
+    original = window(1)
+    w = CheckpointWindow(original.spec, wake=runner.wake)
+    call = w.reserve(('source', None))
+    release = call.output('edge', 32)
+    call.release()
+    owner = weakref.ref(runner)
+    del runner, call
+    gc.collect()
+    assert owner() is None
+    release()

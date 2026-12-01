@@ -93,14 +93,14 @@ class _Runner:
         self.admitted.append(delivery)
 
 
-def _published():
+def _published(*, on_released=None, key='body'):
     executor, peer, runner = _Executor(), _Peer(), _Runner()
     manager = WorkerTransport(executor, peer)
     credits = []
     owner, delivery = ('a' * 64, 1), 'd' * 64
-    manager.publish(delivery, owner=owner, partition='partition', key='body',
+    manager.publish(delivery, owner=owner, partition='partition', key=key,
                     lease='lease', channels=SimpleNamespace(release=credits.append),
-                    notify=runner.notify)
+                    notify=runner.notify, on_released=on_released)
     command = {'kind': 'ack', 'delivery_id': delivery,
                'work_id': owner[0], 'assignment_epoch': owner[1]}
     return executor, peer, runner, manager, credits, command
@@ -139,6 +139,34 @@ def test_wrong_old_work_or_failed_cleanup_never_releases_or_confirms():
     assert executor.events == [] and command['delivery_id'] in manager._published
     peer.fail = False
     manager.acknowledge(dict(command, phase='release_body'))
+    assert executor.events[-1].payload['phase'] == 'producer_released'
+
+
+def test_output_reservation_returns_only_after_original_physical_body_release():
+    released = []
+    executor, peer, runner, manager, credits, command = _published(
+        on_released=lambda: released.append('actual body'))
+    manager.acknowledge(dict(command, phase='input_admitted'))
+    assert credits == ['lease'] and released == []
+    peer.fail = True
+    with pytest.raises(DataflowError, match='sender still holds'):
+        manager.acknowledge(dict(command, phase='release_body'))
+    assert released == []
+    peer.fail = False
+    manager.acknowledge(dict(command, phase='release_body'))
+    manager.acknowledge(dict(command, phase='release_body'))
+    assert released == ['actual body']
+
+
+def test_durable_window_returns_actual_consumer_hold_without_deleting_stored_artifact():
+    released = []
+    executor, peer, runner, manager, credits, command = _published(
+        key=None, on_released=lambda: released.append('actual material consumer'))
+    manager.acknowledge(dict(command, phase='input_admitted'))
+    assert credits == ['lease'] and not released
+    manager.acknowledge(dict(command, phase='release_body'))
+    manager.acknowledge(dict(command, phase='release_body'))
+    assert released == ['actual material consumer'] and peer.released == []
     assert executor.events[-1].payload['phase'] == 'producer_released'
 
 
@@ -297,6 +325,8 @@ def test_real_native_alias_releases_original_input_after_old_work_and_runner_are
     executor._transport_dirty = threading.Event()
     executor._execution_dirty = threading.Event()
     executor._checkpoint_dirty = threading.Event()
+    executor._storage_dirty = threading.Event()
+    executor._storage_pause = None
     executor._checkpoint_saver = None
     executor._service_stop = False
     executor._pending_work_command = None
@@ -402,6 +432,7 @@ def test_direct_receiver_uses_its_original_context_and_cannot_overlap_business_s
     runner._step_lock = threading.Lock()
     runner._paused = runner._inputs_sealed = False
     runner._sealed_cut = None
+    runner._storage_pause_id = None
     runner._cut_controls = deque()
     runner._queue = deque()
     runner._direct_context = receiver_context

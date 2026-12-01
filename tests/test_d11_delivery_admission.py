@@ -103,6 +103,54 @@ def test_impossible_minimum_fails_before_business_and_failed_binding_is_atomic()
     assert exchange._admission_plan is None and not exchange._inflight
 
 
+@pytest.mark.parametrize('checkpoint_window', [False, True])
+def test_original_durable_window_distinguishes_material_admission_and_actual_release(checkpoint_window):
+    graph, physical, works = plan(limit=8)
+    spec = replace(physical.exchanges[0], mode='durable_incremental')
+    physical = replace(physical, exchanges=(spec,), checkpoint_storage_bytes=1024 if checkpoint_window else None,
+        schema='demiflow.physical_dataflow.v6' if checkpoint_window else physical.schema)
+    exchange = DeliveryExchange(bounds=physical.bounds)
+    exchange.bind_admission(physical, graph, works,
+        checkpoint_work_ids=(works['p'].work_id,) if checkpoint_window else ())
+    sent = []
+    producer = SimpleNamespace(logical_worker_identity=(('p', 'boot-p'), (works['p'].work_id, 1)),
+                               send_business=sent.append)
+    consumer = SimpleNamespace(logical_worker_identity=(('c', 'boot-c'), (works['c'].work_id, 1)),
+                               send_business=lambda command: None)
+    key = sha('durable')
+    block = TransferBlock('demiflow.transfer_block.v1', key, 1, 10, make('ArtifactRef'), None)
+    payload = dict(delivery_id=key, producer_partition='p', target_partition='c',
+        edge_id=spec.edge_id, route_epoch=spec.route_epoch, block=transfer_document(block),
+        first_route_sequence=0, last_route_sequence=0)
+    exchange.route(payload, spec, producer, {'c': consumer}, parking=False, bounds=physical.bounds)
+    ack = dict(work_id=works['c'].work_id, assignment_epoch=1, producer_partition='p', admitted=True)
+    exchange.acknowledge(key, consumer, **ack, consumed_rows=0, released=False)
+    assert exchange._inflight[key].consumed_rows == 0 and not exchange._inflight[key].released
+    assert [value.get('phase') for value in sent] == ['input_admitted' if checkpoint_window else None]
+    if checkpoint_window:
+        with pytest.raises(DataflowError, match='precedes real reader release'):
+            exchange.confirm_release(key, producer, work_id=works['p'].work_id,
+                assignment_epoch=1, producer_partition='p')
+    exchange.acknowledge(key, consumer, **ack, consumed_rows=1, released=True)
+    if checkpoint_window:
+        assert [value['phase'] for value in sent] == ['input_admitted', 'release_body']
+        assert key in exchange._inflight
+        exchange.confirm_release(key, producer, work_id=works['p'].work_id,
+            assignment_epoch=1, producer_partition='p')
+    else:
+        assert len(sent) == 1
+    assert key not in exchange._inflight
+
+
+def test_checkpoint_delivery_binding_rejects_another_work_or_absent_plan_reservation():
+    graph, physical, works = plan(limit=8)
+    exchange = DeliveryExchange(bounds=physical.bounds)
+    for value in ((sha('foreign'),), (works['p'].work_id,)):
+        with pytest.raises(DataflowError, match='original admitted work proof'):
+            exchange.bind_admission(physical, graph, works, checkpoint_work_ids=value)
+        assert exchange._admission_plan is None and not exchange._checkpoint_output_works
+
+
 def test_real_process_sdk_join_sustains_one_thousand_rows_inside_unchanged_64_event_window(tmp_path, monkeypatch):
     from demiflow import data
     from demiflow.execution.pipeline.run_context import RunContext

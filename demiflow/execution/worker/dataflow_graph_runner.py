@@ -605,6 +605,7 @@ class WorkerGraphRunner:
         """Release this work's credit while the physical body can remain live."""
         with self._condition:
             self._credits.pop(delivery, None)
+            self._credit_payloads.pop(delivery, None)
             self._settled_delivery_acks[delivery] = ('input_admitted',)
             if len(self._settled_delivery_acks) > self.bounds.max_pending_events:
                 del self._settled_delivery_acks[next(iter(self._settled_delivery_acks))]
@@ -1745,12 +1746,13 @@ class WorkerGraphRunner:
 
     def _publish(self, record, *, edge=None, spec=None, target=None, delivery=None,
                  route_sequence=None, validated_raw=None):
+        output_release = None
         if self._checkpoint_window is not None:
             from demiflow.execution.worker.checkpoint_window import GROWTH_RESERVATION
             reservation = GROWTH_RESERVATION.get()
             if reservation is None or reservation.window is not self._checkpoint_window:
                 raise DataflowError('INVALID_CONTRACT', 'Output has no original whole invocation reservation')
-            reservation.output(edge.edge_id if edge is not None else None, record.encoded_bytes)
+            output_release = reservation.output(edge.edge_id if edge is not None else None, record.encoded_bytes)
         if spec is not None and spec.mode == 'finite_sealed':
             stream = self._finite_buffer(spec)
             size, chunks = self._frame_call(frame_parts, record, self.bounds,
@@ -1817,12 +1819,12 @@ class WorkerGraphRunner:
                 block = TransferBlock('demiflow.transfer_block.v1', delivery, 1,
                                       record.encoded_bytes, ref, None)
             payload['block'] = json.loads(encode_wire(block, type_name='TransferBlock', bounds=self.bounds))['payload']
-            if key is not None:
+            if key is not None or output_release is not None:
                 work, epoch = self._work_binding
                 self.e._transport.publish(delivery, owner=(work.work_id, epoch),
                     partition=self.partition, key=key, lease=lease, channels=self.e._channels,
                     notify=self._peer_admitted, payload=payload,
-                    receiver=self._delivery_receiver(edge, spec, target))
+                    receiver=self._delivery_receiver(edge, spec, target), on_released=output_release)
         except BaseException:
             if key is not None:
                 self._peer.release(key)

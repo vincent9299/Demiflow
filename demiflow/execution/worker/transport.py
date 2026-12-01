@@ -1,8 +1,11 @@
 """Physical Worker bookkeeping for original Exchange deliveries.
 
 The Exchange owns bodies and mappings. This bounded table retains only the
-original delivery identity and unreturned channel credit across work changes.
-It does not retain a runner, grant work, or create another transport service.
+original delivery identity, channel credit and optional publication reservation
+across work changes. A durable local-window output has no peer key: its original
+consumer must still release its actual material view before publication space
+returns. This does not delete the durable artifact or release its storage hold.
+The table never retains a runner, grants work, or creates a transport service.
 """
 from __future__ import annotations
 
@@ -50,7 +53,7 @@ def validate_restored_transport_frontier(frontier, *, outputs, partition, routin
 class _Published:
     owner: tuple[str, int]
     partition: str
-    key: str
+    key: str | None
     lease: object
     channels: object
     notify: object
@@ -58,6 +61,7 @@ class _Published:
     receiver: tuple | None = None
     admitted: bool = False
     released: bool = False
+    on_released: object = None
 
 
 class _ConsumerRelease:
@@ -118,7 +122,7 @@ class WorkerTransport:
             return len(self._published) < self._maximum
 
     def publish(self, delivery, *, owner, partition, key, lease, channels, notify,
-                payload=None, receiver=None):
+                payload=None, receiver=None, on_released=None):
         from demiflow.execution.contracts.recovery_contract import identity
         with self._lock:
             if delivery in self._published or delivery in self._settled:
@@ -126,7 +130,8 @@ class WorkerTransport:
             if len(self._published) >= self._maximum:
                 raise DataflowError('CAPACITY_PENDING', 'Physical delivery table is full', retryable=True)
             self._published[delivery] = _Published(owner, partition, key, lease, channels,
-                weakref.WeakMethod(notify), None if payload is None else identity(payload), receiver)
+                weakref.WeakMethod(notify), None if payload is None else identity(payload), receiver,
+                on_released=on_released)
 
     def authorize_local_delivery(self, command):
         from demiflow.execution.contracts.transport import endpoint_from_document
@@ -181,8 +186,12 @@ class WorkerTransport:
         # Sending may still own the body. No work-switch lock is held while
         # Exchange proves actual release; failure preserves this entry/charge.
         if entry is not None and not entry.released:
-            self.peer.release(entry.key)
+            if entry.key is not None:
+                self.peer.release(entry.key)
             entry.released = True
+            callback, entry.on_released = entry.on_released, None
+            if callback is not None:
+                callback()
         self.send_ack(owner, {'phase': 'producer_released', 'delivery_id': delivery,
                               'producer_partition': partition})
         with self._lock:

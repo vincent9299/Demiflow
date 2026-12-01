@@ -7,11 +7,19 @@ original captured boundary and its receipt retire the corresponding input units.
 from contextlib import contextmanager
 from contextvars import ContextVar
 import threading
+import weakref
 
 from ..contracts.dataflow_errors import DataflowError
 
 
 GROWTH_RESERVATION = ContextVar('demiflow_checkpoint_growth', default=None)
+
+
+def _output_vector(entry):
+    values = {value.edge_id: [value.rows, value.payload_bytes, value.deliveries]
+              for value in entry.outputs}
+    values[None] = [entry.terminal_rows, entry.terminal_payload_bytes, entry.terminal_rows]
+    return values
 
 
 @contextmanager
@@ -28,9 +36,7 @@ class GrowthReservation:
     def __init__(self, window, sequence, entry):
         self.window, self.sequence, self.entry = window, sequence, entry
         self._holds = 1
-        self._outputs = {value.edge_id: [value.rows, value.payload_bytes, value.deliveries]
-                         for value in entry.outputs}
-        self._outputs[None] = [entry.terminal_rows, entry.terminal_payload_bytes, entry.terminal_rows]
+        self._outputs = _output_vector(entry)
         self._finished = False
 
     def hold(self):
@@ -57,6 +63,11 @@ class GrowthReservation:
                 return
             self._finished = True
             self.window._active -= 1
+            # Only unused planned output retires with the invocation. Published
+            # bodies keep their own original producer release callback below.
+            for edge, remaining in self._outputs.items():
+                self.window._return_output(edge, remaining)
+                remaining[:] = [0, 0, 0]
         self.window._wake()
 
     def output(self, edge_id, payload_bytes):
@@ -69,17 +80,56 @@ class GrowthReservation:
             remaining[0] -= 1
             remaining[1] -= payload_bytes
             remaining[2] -= 1
+        window, actual, released = self.window, (1, payload_bytes, 1), False
+        def physical_release():
+            nonlocal released
+            with window._lock:
+                if released:
+                    return
+                released = True
+                window._return_output(edge_id, actual)
+            window._wake()
+        return physical_release
 
 
 class CheckpointWindow:
     """Consume the passive work window without depending on live resource grants."""
     def __init__(self, spec, *, wake):
-        self.spec, self._wake = spec, wake
+        self.spec = spec
+        # A physical output may outlive the work runner. Its small budget
+        # callback must not retain that runner's inputs, kernels or services.
+        if getattr(wake, '__self__', None) is not None:
+            owner = weakref.WeakMethod(wake)
+            def wake_owner():
+                callback = owner()
+                if callback is not None:
+                    callback()
+            self._wake = wake_owner
+        else:
+            self._wake = wake
         self._lock = threading.Lock()
         self._next = self._confirmed = self._active = 0
         self._captures = {}
         self._pressure_sequence = 0
         self._pressure_sent = False
+        self._output_limits = {}
+        self._delivery_limit = 0
+        for entry in spec.entries.values():
+            vector = _output_vector(entry)
+            self._delivery_limit = max(self._delivery_limit,
+                sum(value[2] for value in vector.values()) * 2 * spec.admission_units)
+            for edge, values in vector.items():
+                limit = self._output_limits.setdefault(edge, [0, 0, 0])
+                for index, value in enumerate(values):
+                    limit[index] = max(limit[index], value * 2 * spec.admission_units)
+        self._output_held = {edge: [0, 0, 0] for edge in self._output_limits}
+
+    def _return_output(self, edge, values):
+        held = self._output_held[edge]
+        if any(value > held[index] for index, value in enumerate(values)):
+            raise DataflowError('INVALID_CONTRACT', 'Original physical output returned more than it owns')
+        for index, value in enumerate(values):
+            held[index] -= value
 
     @property
     def active(self):
@@ -93,11 +143,21 @@ class CheckpointWindow:
                 raise DataflowError('INVALID_CONTRACT', 'Input lacks its sealed whole invocation proof')
             if self._next - self._confirmed >= self.spec.admission_units:
                 return None
+            vector = _output_vector(bound)
+            if any(self._output_held[edge][index] + value > self._output_limits[edge][index]
+                   for edge, values in vector.items() for index, value in enumerate(values)):
+                return None
+            if (sum(values[2] for values in self._output_held.values())
+                    + sum(values[2] for values in vector.values()) > self._delivery_limit):
+                return None
             if self._next >= 2**63 - 1:
                 raise DataflowError('BUDGET_EXCEEDED', 'Finite work admission sequence exhausted')
             self._next += 1
             self._active += 1
             self._pressure_sent = False
+            for edge, values in vector.items():
+                for index, value in enumerate(values):
+                    self._output_held[edge][index] += value
             return GrowthReservation(self, self._next, bound)
 
     def undo_empty(self, reservation):

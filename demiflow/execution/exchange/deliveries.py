@@ -21,6 +21,7 @@ class _Delivery:
     consumed_rows: int = 0
     admitted: bool = False
     released: bool = False
+    physical_output: bool = False
     producer_identity: tuple | None = field(init=False)
     receiver_identity: tuple | None = field(init=False)
 
@@ -53,6 +54,7 @@ class DeliveryExchange:
         self._peer_history_limit = bounds.max_pending_events if bounds is not None else 4096
         self._admission_plan = None
         self._admission_lanes = frozenset()
+        self._checkpoint_output_works = frozenset()
         self._target_eoi = {}
         self._target_last = {}
         self._pending_eoi = {}
@@ -83,7 +85,7 @@ class DeliveryExchange:
         return ({self._lane(entry.payload) for entry in self._inflight.values() if entry.payload is not None}
                 | {self._lane(entry['payload']) for entry in self._parked.values()})
 
-    def bind_admission(self, physical, graph, active_works):
+    def bind_admission(self, physical, graph, active_works, *, checkpoint_work_ids=()):
         """Reserve minimum downstream progress inside the original joint window.
 
         03 calls this with its actually admitted works before starting business
@@ -136,8 +138,13 @@ class DeliveryExchange:
             raise DataflowError('RESOURCE_INFEASIBLE', 'Simultaneous delivery descriptors exceed the original metadata window')
         if len(lanes | self._live_lanes()) > self._peer_history_limit:
             raise DataflowError('CAPACITY_PENDING', 'Old physical deliveries still own the next cohort window', retryable=True)
+        proved = frozenset(checkpoint_work_ids)
+        if (not proved <= {work.work_id for work in works}
+                or proved and not physical.checkpoint_storage_bytes):
+            raise DataflowError('FENCED', 'Checkpoint delivery ownership lacks original admitted work proof')
         self._admission_plan = physical.plan_id, graph.action_id
         self._admission_lanes = frozenset(lanes)
+        self._checkpoint_output_works = proved
         self._trim_recent()
 
     def _trim_recent(self):
@@ -152,7 +159,8 @@ class DeliveryExchange:
     def _delivery_metadata(key, entry):
         return len(document([key, dict(producer=entry.producer_identity, receiver=entry.receiver_identity,
             edge=entry.edge, peer=entry.peer, payload=entry.payload, row_count=entry.row_count,
-            consumed_rows=entry.row_count, admitted=False, released=False, pending_release=False)]))
+            consumed_rows=entry.row_count, admitted=False, released=False, pending_release=False,
+            physical_output=entry.physical_output)]))
 
     def _admit_delivery(self, payload, *, producer, receiver, edge, rows, peer):
         lane = self._lane(payload)
@@ -250,6 +258,11 @@ class DeliveryExchange:
         self._peer_history_limit = bounds.max_pending_events
         entry = _Delivery(producer if target is not None else None, target, spec.edge_id,
                           block.peer is not None, payload=dict(payload), row_count=block.row_count)
+        # A proved local window retains actual durable output independently of
+        # its channel credit, using the same original physical delivery table.
+        # Ordinary parked material and its committed custody are unchanged.
+        entry.physical_output = (block.artifact is not None and target is not None
+            and not parking and entry.producer_identity[1][0] in self._checkpoint_output_works)
         self._inflight[key] = entry
         self._target_last[tail_key] = payload['last_route_sequence']
         if target is not None and dispatch:
@@ -318,14 +331,14 @@ class DeliveryExchange:
             entry.admitted = True
             if entry.producer is not None:
                 command = _ack_command(key, entry.producer_identity,
-                                       **({'phase': 'input_admitted'} if entry.peer else {}))
+                                       **({'phase': 'input_admitted'} if entry.peer or entry.physical_output else {}))
                 entry.producer.send_business(command)
         if released and not entry.released:
             entry.released = True
-            if entry.peer:
+            if entry.peer or entry.physical_output:
                 entry.pending_release = True
                 entry.producer.send_business(_ack_command(key, entry.producer_identity, phase='release_body'))
-        if not entry.peer and entry.admitted and entry.released:
+        if not (entry.peer or entry.physical_output) and entry.admitted and entry.released:
             del self._inflight[key]
             self._released_peers[key] = entry.producer_identity, entry.receiver_identity, (entry.payload['producer_partition'] if entry.payload is not None else None)
             self._trim_recent()
@@ -348,7 +361,7 @@ class DeliveryExchange:
             raise DataflowError('FENCED', 'release is not from original producer binding')
         if entry.payload['producer_partition'] != producer_partition:
             raise DataflowError('FENCED', 'release partition differs from original delivery')
-        if not entry.peer or not entry.pending_release or not entry.released:
+        if not (entry.peer or entry.physical_output) or not entry.pending_release or not entry.released:
             raise DataflowError('INVALID_CONTRACT', 'producer release precedes real reader release')
         self._released_peers[key] = entry.producer_identity, entry.receiver_identity, (entry.payload['producer_partition'] if entry.payload is not None else None)
         del self._inflight[key]

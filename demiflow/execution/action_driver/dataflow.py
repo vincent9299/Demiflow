@@ -487,9 +487,16 @@ class DataflowExecution:
 
     def _bind_live_transport(self, *, deadline):
         """Install only the sealed routes of the currently assigned work."""
-        self._exchange.bind_admission(self._physical, self._graph,
-            tuple(self._works[endpoint._work_binding[0]] for endpoint in self._endpoints.values()
-                  if endpoint._work_binding is not None))
+        works = tuple(self._works[endpoint._work_binding[0]] for endpoint in self._endpoints.values()
+                      if endpoint._work_binding is not None)
+        from demiflow.execution.worker.checkpoint_budget import checkpoint_work_windows
+        physical = self._physical
+        windows = (checkpoint_work_windows(self._graph, physical.stages, exchanges=physical.exchanges,
+            splits=physical.splits, policy=physical.policy, bounds=self._bounds)
+            if physical.checkpoint_storage_bytes is not None else None)
+        self._exchange.bind_admission(physical, self._graph, works,
+            checkpoint_work_ids=tuple(work.work_id for work in works
+                if windows is not None and work.stage_id in windows))
         def remaining():
             value = int((deadline - time.monotonic()) * 1000)
             if value <= 0:

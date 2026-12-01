@@ -66,6 +66,48 @@ def assert_released(run):
     assert scopes and all(value == 'CLOSED' for value, in scopes)
 
 
+def sparse_expansion(row):
+    time.sleep(.01)
+    if row['id'] % 4 == 0:
+        yield row
+
+
+@pytest.mark.parametrize('durability', ['ephemeral', 'durable'])
+def test_repeated_receipts_keep_old_unconsumed_output_inside_original_hard_window(tmp_path, monkeypatch, durability):
+    from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
+    separated(monkeypatch, durability)
+    init, finish = WorkerGraphRunner.__init__, DataflowExecution._finish_publication
+    runners, cuts = [], []
+    def initialize(runner, *args, **kwargs):
+        init(runner, *args, **kwargs)
+        assert runner._checkpoint_window is not None
+        runners.append(runner)
+    def observe(execution, image):
+        if any(value.local_boundary_ref is not None for value in image.contributions):
+            cuts.append(image.cut.cut_id)
+        for runner in runners:
+            window = runner._checkpoint_window
+            with window._lock:
+                for edge, held in window._output_held.items():
+                    assert all(used <= maximum for used, maximum in zip(held, window._output_limits[edge]))
+            with runner._condition:
+                for edge, bound in window.spec.ingress.items():
+                    originals = [item for item in runner._checkpoint_ingress.values()
+                                 if item['payload']['edge_id'] == edge]
+                    assert len(originals) <= bound.descriptor_limit
+        return finish(execution, image)
+    monkeypatch.setattr(WorkerGraphRunner, '__init__', initialize)
+    monkeypatch.setattr(DataflowExecution, '_finish_publication', observe)
+    # This case executes at least thirty original commits. Keep every resource
+    # and per-checkpoint deadline unchanged; allow the longer complete run.
+    with RunContext.start(tmp_path / 'run', limits={**EXPANSION_LIMITS, 'timeout_s': 60}) as run, data.local_execution(
+            workers=4, partitions=1, worker_mode='thread'):
+        result = data.range(64).flat_map(sparse_expansion).take_all(max_rows=24, max_bytes=65536)
+        assert result == [{'id': value} for value in range(0, 64, 4)]
+        assert len(cuts) >= 10
+        assert_released(run)
+
+
 @pytest.mark.parametrize('worker_mode', ['thread', 'process'])
 def test_expansion_early_close_releases_original_readers_before_producers(tmp_path, monkeypatch, worker_mode):
     separated(monkeypatch, 'ephemeral')
