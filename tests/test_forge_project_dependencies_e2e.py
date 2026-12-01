@@ -851,7 +851,8 @@ def run(*, digest, target):
     fitted = data.from_items([{'x': 1}]).fit(recipe=recipe)
     holdout = data.from_items([{'x': 5}])
     scores = holdout.map_batches(fitted.select(steps=[100, 200]))
-    return scores.write_lance(target, mode='create', schema=pa.schema([('x', pa.int64()), ('decoded', pa.int64())]), return_receipt=True)
+    from demiflow.lance import LanceWriteSpec
+    return scores.write(LanceWriteSpec(target, mode='create', schema=pa.schema([('x', pa.int64()), ('decoded', pa.int64())])), mode='create').run()
 ''', encoding='utf-8')
 
     _, binding = setup_request(tmp_path, managed=True)

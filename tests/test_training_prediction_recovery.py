@@ -134,7 +134,8 @@ def _execute_in_domain(root, mode):
         holdout = data.range(100).rename_columns({'id':'x'})
         models = train.fit(recipe=replace(recipe(), trainer=managed_trainer, predictor=predictor,
                             budget={'optimizer_updates':800}, save_steps=(400,800))).select(steps=[400,800])
-        (holdout).map_batches(models).write_lance(str(root / 'scores.lance'), mode='create')
+        from demiflow.lance import LanceWriteSpec
+        (holdout).map_batches(models).write(LanceWriteSpec(str(root / 'scores.lance'), mode='create'), mode='create').run()
 
 
 def test_two_checkpoint_predictions_recover_original_partial_model_frontier(tmp_path):

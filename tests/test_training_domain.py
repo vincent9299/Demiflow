@@ -810,8 +810,9 @@ def _quota_lance_action_in_domain(root, resume):
         context = RunContext.start(directory,training=deployment)
     with context:
         model = data.read_lance(str(root/'input.lance'),version=1).fit(recipe=replace(recipe(),trainer=waiting_trainer))
-        (data.from_items([{'x':7}])).map_batches(model.select(steps=[1,3])).write_lance(
-            str(root/'scored.lance'),mode='create')
+        from demiflow.lance import LanceWriteSpec
+        (data.from_items([{'x':7}])).map_batches(model.select(steps=[1,3])).write(
+            LanceWriteSpec(str(root/'scored.lance'),mode='create'),mode='create').run()
 
 
 def test_original_submitted_action_recovers_using_raised_storage_quota(tmp_path):

@@ -116,6 +116,7 @@ def test_zero_internal_import_trainer_passes_forge_check_and_predictor_reads_sea
     (proj / 'flows' / 'train.py').write_text(
         '"""零内部导入的原生训练与封存权重评测流程。"""\n'
         'from demiflow import data\n'
+        'from demiflow.lance import LanceWriteSpec\n'
         'from operators.training import SealedPredictor, public_trainer\n\n\n'
         'def run(digest: str, target: dict):\n'
         '    predictor = data.PredictorSpec(\n'
@@ -139,7 +140,7 @@ def test_zero_internal_import_trainer_passes_forge_check_and_predictor_reads_sea
         '    fitted = data.from_items([{"x": 1}]).fit(recipe=recipe)\n'
         '    holdout = data.from_items([{"x": 5}, {"x": 7}])\n'
         '    scores = holdout.map_batches(fitted.select(steps=[400, 800]))\n'
-        '    return scores.write_lance(target["uri"], mode=target.get("mode", "create"), return_receipt=True)\n',
+        '    return scores.write(LanceWriteSpec(target["uri"], mode=target.get("mode", "create")), mode=target.get("mode", "create")).run()\n',
         encoding='utf-8',
     )
 

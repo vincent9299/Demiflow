@@ -10,8 +10,24 @@ from demiflow.workbench.graph.model import get
 from demiflow.forge.runs import manager as runs
 
 from demiflow.workbench.runs.view import snapshot
-from test_forge_runs import base, execute, root
+from test_forge_runs import execute
 from test_training_domain import setup_request
+
+
+@pytest.fixture
+def root(tmp_path, monkeypatch):
+    from demiflow.forge.project import initialize_project
+    from demiflow.workbench.projects import workspace
+    monkeypatch.setenv('DEMIFLOW_FORGE_DOMAIN', str(tmp_path / 'runtime-domain'))
+    target = tmp_path / 'workspace'
+    initialize_project(target, name='managed-training')
+    for directory in ('flows', 'operators', 'data'):
+        (target / directory).mkdir(exist_ok=True)
+    _, control = workspace.load_workspace_control(target)
+    expected = workspace.content_digest(control)
+    control['locations']['local'] = {'root': 'data', 'writable': True}
+    workspace.save_workspace_control(target, control, expected=expected)
+    return target
 
 
 @pytest.mark.parametrize(('native', 'gpu'), [(False, 0), (True, 0), (False, 1), (True, 1)],
@@ -48,6 +64,7 @@ class StepPredictor:
         return batch.append_column('step', pa.array([self.step]*len(batch)))
 ''')
     flow = '''from demiflow import data
+from demiflow.lance import LanceWriteSpec
 from operators.training import managed_trainer, StepPredictor
 
 def run(*, digest, target):
@@ -60,7 +77,7 @@ def run(*, digest, target):
     fitted = data.from_items([{'x':1}]).fit(recipe=recipe)
     holdout = data.from_items([{'x':5},{'x':7}])
     scores = holdout.map_batches(fitted.select(steps=[400,800]))
-    return scores.write_lance(target['uri'], mode='create', return_receipt=True)
+    return scores.write(LanceWriteSpec(target['uri'], mode='create'), mode='create').run()
 '''
     if gpu:
         from test_workbench_native_gpu import deployment as resource_deployment
@@ -73,7 +90,7 @@ def run(*, digest, target):
         flow = flow.replace("'gpus_per_node':0", "'gpus_per_node':1")
     if native:
         flow = flow.replace('from demiflow import data', 'from demiflow import data\nimport pyarrow as pa').replace(
-            "mode='create'", "mode='create', schema=pa.schema([('x', pa.int64()), ('step', pa.int64())])")
+            "LanceWriteSpec(target['uri'], mode='create')", "LanceWriteSpec(target['uri'], mode='create', schema=pa.schema([('x', pa.int64()), ('step', pa.int64())]))")
     (root / 'flows' / 'train.py').write_text(flow)
     _, binding = setup_request(tmp_path, managed=True)
     binding = replace(binding, provider_options={'cpu_millis': 100, 'memory_bytes': 16 << 20})
