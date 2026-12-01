@@ -211,14 +211,17 @@ class RayHostEndpoint(_EndpointBase):
         _, grant, manifest_ref = self._build_launch(assignment)
         self._activate_assignment(assignment, grant, manifest_ref)
 
-    def _send_k3(self, kind: str, payload: dict) -> dict:
+    def _send_k3(self, kind: str, payload: dict, *, timeout_ms=None, progress=None) -> dict:
         self.flush_business()
         actor = self._connector._actor(self._allocation_id)
         command = actor.handle.remote(self._k3_envelope(kind, payload),
             resource_envelope=getattr(self, '_allocation_envelope', None))
-        deadline = time.monotonic() + self._services.policy.control_timeout_ms / 1000
+        deadline = time.monotonic() + min(self._services.policy.control_timeout_ms,
+            timeout_ms if timeout_ms is not None else payload.get("deadline_ms", self._services.policy.control_timeout_ms)) / 1000
         while True:
-            self._deliver_pending_journal_replies()
+            self.deliver_pending_journal_replies()
+            if progress is not None:
+                progress(self, deadline)
             ready, _ = ray.wait([command], timeout=0.01)
             if ready:
                 result = ray.get(command)

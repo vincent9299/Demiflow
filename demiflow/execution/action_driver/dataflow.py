@@ -2801,11 +2801,40 @@ class DataflowExecution:
         # K3 Cancel itself closes that endpoint, so it needs the same actual
         # reader-before-writer order as Drain, including partial batch roots.
         for endpoint in self._endpoint_drain_order():
-            endpoint.cancel(reason, deadline_ms=self._cleanup_grace_ms())
+            endpoint.cancel(reason, deadline_ms=self._cleanup_grace_ms(),
+                progress=self._progress_cleanup_controls)
         if pending_error is not None:
             raise pending_error
         # Unknown model requests are never replayed and committed results are
         # never deleted; physical owners are released only on confirmed exit.
+
+    def _progress_cleanup_controls(self, current, deadline):
+        """Keep original sibling RPCs live while one K3 call owns its response.
+
+        A direct delivery can still be completing in another physical runner.
+        Its journal calls and release receipts must settle before either shell
+        can close. This path neither dispatches new rows nor reads the current
+        endpoint's socket, whose K3 response belongs to the waiting call.
+        """
+        self._settle_polled_controls()
+        for endpoint in self._endpoints.values():
+            if endpoint is current or time.monotonic() >= deadline:
+                continue
+            endpoint.deliver_pending_journal_replies()
+            room = self._bounds.max_pending_events - len(self._polled_events)
+            if room <= 0:
+                return
+            try:
+                events = endpoint.poll(max_events=room,
+                    deadline_ms=max(1, min(10, int((deadline-time.monotonic()) * 1000))))
+            except (DataflowError, OSError):
+                # Its own drain/provider will confirm exit or retain charges.
+                continue
+            for event in events:
+                if event.allocation_id != endpoint._allocation_id or event.boot_id != endpoint._boot_id:
+                    raise DataflowError('FENCED', 'Cleanup event came from a different original connection')
+                self._polled_events.append(event)
+            self._settle_polled_controls()
 
     def _drain_worker_observations(self, endpoint):
         for event in endpoint.take_cleanup_observations():
@@ -2845,7 +2874,7 @@ class DataflowExecution:
         for endpoint in endpoints:
             try:
                 if not endpoint.closed():
-                    endpoint.drain(deadline_ms=deadline_ms)
+                    endpoint.drain(deadline_ms=deadline_ms, progress=self._progress_cleanup_controls)
             except Exception as exc:
                 cleanup_error = cleanup_error or exc
             finally:
@@ -2959,7 +2988,7 @@ class DataflowExecution:
                         for endpoint in self._endpoint_drain_order():
                             try:
                                 if not endpoint.closed():
-                                    endpoint.drain(deadline_ms=250)
+                                    endpoint.drain(deadline_ms=250, progress=self._progress_cleanup_controls)
                                 self._drain_worker_observations(endpoint)
                                 endpoint.retire_transport_readers(deadline_ms=250)
                             except Exception:

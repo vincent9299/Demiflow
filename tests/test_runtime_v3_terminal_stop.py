@@ -35,7 +35,7 @@ def test_single_worker_declared_terminal_demand_keeps_typed_result(tmp_path, mon
             cuts = run.journal.execution_commits('action-1')
             assert cuts and all(c['status'] == 'acked' for c in cuts)
             if events:
-                assert cuts[-1]['prepared']['sinks'][terminal]['manifest']['final'] is False
+                assert cuts[-1]['prepared']['sinks']['take']['manifest']['final'] is False
     finally:
         (tmp_path/'source-stop-events.json').write_text(json.dumps(events, indent=2))
 

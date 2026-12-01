@@ -350,7 +350,7 @@ class FakeExecutor:
     def accept_receipt(self, commit_id, *, cut_id):
         self.receipts.append((commit_id, cut_id))
 
-    def cancel(self, reason, *, deadline_ms):
+    def cancel(self, reason, *, deadline_ms, progress=None):
         self.cancelled = (reason, deadline_ms)
 
     def close(self):
@@ -698,7 +698,7 @@ def test_h016(monkeypatch):
         assignment = mkassignment()
         calls = []
         ep._build_launch = lambda a: ({'dataflow_v3': {}}, {'grant_id': 'g', 'scope_id': 'action-1'}, {'sha256': oid('pin')})
-        ep._send_k3 = lambda kind, payload: calls.append(kind) or {}
+        ep._send_k3 = lambda kind, payload, **options: calls.append(kind) or {}
         monkeypatch.setattr(B, 'recv_message', lambda sock: {'kind': 'Register'})
         monkeypatch.setattr(W, 'WorkerProtocolModel', FakeModel)
         monkeypatch.setattr(WORKER_CONTRACT, 'make_worker_control_assignment', lambda *a, **k: {'restore_point': None})
@@ -772,7 +772,7 @@ def test_h019():
         ep = doubled_endpoint(HOSTS.LocalHostEndpoint, services, phase='RUNNING')
         ep._scope_id = 'scope-1'
         sent = []
-        ep._send_k3 = lambda kind, payload: sent.append((kind, payload)) or {}
+        ep._send_k3 = lambda kind, payload, **options: sent.append((kind, payload)) or {}
         ep.cancel('done', deadline_ms=100)
         assert sent[0][0] == 'Cancel' and sent[0][1]['reason'] == 'done'
         assert not ep.closed()  # cancel receipt alone cannot free physical capacity
@@ -810,7 +810,7 @@ def test_h021(monkeypatch):
         ep._apply = lambda *a: None
         monkeypatch.setattr(WORKER_CONTRACT, 'make_worker_control_assignment', lambda *a, **k: {'restore_point': None})
         assignment = mkassignment()
-        ep._send_k3 = lambda kind, payload: ep._connector.handled.append(kind) or {}
+        ep._send_k3 = lambda kind, payload, **options: ep._connector.handled.append(kind) or {}
         with pytest.raises(DataflowError, match='staged'):
             ep.activate(assignment)
         ep.prepare(assignment)
@@ -880,7 +880,7 @@ def test_h024():
         services = NS(action=e.action, policy=POLICY, bounds=BIG, hosts=(rayh,))
         ep = doubled_endpoint(RAY_HOSTS.RayHostEndpoint, services)
         ep._scope_id = 'scope-1'
-        ep._send_k3 = lambda kind, payload: {}
+        ep._send_k3 = lambda kind, payload, **options: {}
         ep.cancel('actor died', deadline_ms=100)
         assert not ep._closed_flag and ep._provider.absent_calls == []
         assert ep.closed()  # only allocator-confirmed exit releases capacity

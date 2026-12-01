@@ -343,11 +343,20 @@ def _finite_iterator():
 
 
 @pytest.mark.parametrize('terminal', ['take', 'count', 'write_lance'])
-def test_explicit_inline_iterator_stream_fits_two_original_workers(tmp_path, terminal):
+def test_explicit_inline_iterator_stream_fits_two_original_workers(tmp_path, terminal, monkeypatch):
     import pyarrow as pa
     import lance
     from demiflow.data.api import DataAPI
     from demiflow.execution.executors.local import LocalDatasetExecutor
+    from demiflow.resources.capacity import LocalCapacityPool
+    from demiflow.lance.model import LanceWriteSpec
+    original_bind = LocalCapacityPool.bind_identity
+    active = []
+    def observe_binding(pool, *args, **kwargs):
+        result = original_bind(pool, *args, **kwargs)
+        active.append(len(pool.snapshot()['active']))
+        return result
+    monkeypatch.setattr(LocalCapacityPool, 'bind_identity', observe_binding)
     executor = LocalDatasetExecutor(workers=2)
     api = DataAPI(executor)
     try:
@@ -356,13 +365,13 @@ def test_explicit_inline_iterator_stream_fits_two_original_workers(tmp_path, ter
             if terminal == 'take':
                 assert plan.take(2) == [{'n':0}, {'n':1}]
             elif terminal == 'count':
-                assert plan.count() == 3
+                assert plan.count().take_all(max_rows=1, max_bytes=65536) == [{'count': 3}]
             else:
                 target = tmp_path/'rows.lance'
-                plan.write_lance(str(target), schema=pa.schema([('n', pa.int64())]))
+                plan.write(LanceWriteSpec(uri=str(target), mode='create',
+                    schema=pa.schema([('n', pa.int64())])), mode='create').run()
                 assert lance.dataset(str(target)).to_table().to_pylist() == [{'n':n} for n in range(3)]
-            facts = plan.execution_metadata().diagnostics
-            assert facts['peak_active_workers'] <= 2
+            assert active and max(active) <= 2
     finally:
         executor.close()
 

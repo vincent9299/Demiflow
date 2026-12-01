@@ -101,8 +101,17 @@ class _ThreadUnit:
                 return False
             except BaseException as exc:
                 self.cleanup_error = exc
-                self._close_future = None
-                return False
+                # A failed hook is not an exit proof. Once every original
+                # owned thread really exits, the control shell may also exit;
+                # preserve the hook error rather than retrying it forever.
+                with self.owned_lock:
+                    owned = tuple(self.owned)
+                for thread in owned:
+                    if thread is not threading.current_thread():
+                        thread.join(timeout=max(0, deadline-time.monotonic()))
+                if any(thread.is_alive() for thread in owned):
+                    self._close_future = None
+                    return False
             else:
                 self.cleanup_error = None
         if not self._stop_sent and self.thread.is_alive():
@@ -183,6 +192,11 @@ class ThreadHostEndpoint(_EndpointBase):
         super().__init__(lease, services=services)
         self._argv = (sys.executable, '-B', '-m', 'demiflow.execution.hosts.dataflow_worker_host')
 
+    def _transport_exit_observation(self, *, deadline):
+        if time.monotonic() >= deadline:
+            raise DataflowError('DEADLINE_EXCEEDED', 'Thread exit observation deadline expired')
+        return self._provider.observe_unit_exit(self._scope_id, self._allocation_id)
+
     def _transport_rpc(self, command, *, deadline):
         host = self._connector._host(self._allocation_id)
         if host is None or not host.assigned():
@@ -207,7 +221,7 @@ class ThreadHostEndpoint(_EndpointBase):
         self._send_k3('Assign', {'assignment': control})
         self._activated = True
 
-    def _send_k3(self, kind, payload, *, timeout_ms=None):
+    def _send_k3(self, kind, payload, *, timeout_ms=None, progress=None):
         cleanup = kind in ('Drain', 'Quiesce', 'Cancel')
         future = getattr(self, '_cleanup_future', None) if cleanup else None
         if future is None:
@@ -218,7 +232,9 @@ class ThreadHostEndpoint(_EndpointBase):
             timeout_ms if timeout_ms is not None else payload.get('deadline_ms', self._services.policy.control_timeout_ms))
         deadline = time.monotonic() + timeout_ms / 1000
         while not future.done():
-            self._deliver_pending_journal_replies()
+            self.deliver_pending_journal_replies()
+            if progress is not None:
+                progress(self, deadline)
             for event in self._connector.pull(self._allocation_id, limit=self._services.bounds.max_pending_events):
                 self._early_event(event)
             remaining = deadline-time.monotonic()
@@ -240,11 +256,11 @@ class ThreadHostEndpoint(_EndpointBase):
             self._cleanup_completed = True
         return result.get('receipt')
 
-    def cancel(self, reason, *, deadline_ms):
+    def cancel(self, reason, *, deadline_ms, progress=None):
         import uuid
         try:
             self._send_k3('Cancel', {'operation_id': uuid.uuid4().hex, 'reason': reason},
-                          timeout_ms=deadline_ms)
+                          timeout_ms=deadline_ms, progress=progress)
         except DataflowError:
             pass  # Original provider retains every unconfirmed physical owner.
 

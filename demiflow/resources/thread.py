@@ -97,6 +97,19 @@ class ThreadResourceProvider(LocalResourceProvider):
         self._control.start(allocation_id, spec_hash=immutable_spec['spec_hash'], envelope=envelope)
         return self._view(record)
 
+    def observe_unit_exit(self, scope_id, allocation_id):
+        """Read the original all-thread shutdown proof before capacity refund.
+
+        The proof is frozen by ensure_absent only after the shell and every
+        tracked thread have exited. A pending transport reader can still keep
+        the allocation charged; it does not undo that physical exit fact.
+        """
+        record = self._read(scope_id, allocation_id)
+        if record is None:
+            return None
+        return {**self._view(record), 'physical_identity': record['identity'],
+                'worker_boot_id': record['boot_id']}
+
     def inspect(self, scope_id, page_token):
         identifier(scope_id)
         root = self.root / scope_id

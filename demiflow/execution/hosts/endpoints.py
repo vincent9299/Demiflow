@@ -1,4 +1,4 @@
-"""Local and Ray endpoints, actual process connections and bounded transport."""
+"""Carrier-neutral endpoints and actual local/native process connections."""
 from __future__ import annotations
 
 from demiflow.execution.contracts.worker import COORD_COMMANDS, next_worker_state, apply_assignment, validate_message
@@ -715,7 +715,7 @@ class _EndpointBase:
         self._check_event_identity(event)
         self._checkpoint_storage_route.acknowledge_resumed(event)
 
-    def _deliver_pending_journal_replies(self):
+    def deliver_pending_journal_replies(self):
         # Normal pump may have submitted a paid response just before stopping.
         # Its async reply still belongs to the same original service queue.
         # K3 cleanup consumes only this endpoint's boot; other workers keep
@@ -727,15 +727,16 @@ class _EndpointBase:
             self.deliver_reply(completed.reply)
             control.acknowledge_reply(completed)
 
-    def drain(self, *, deadline_ms: int) -> None:
+    def drain(self, *, deadline_ms: int, progress=None) -> None:
         if self._cleanup_completed or not self._activated:
             return
         self._send_k3("Drain", {"reason": "execution_close",
-                                "deadline_ms": deadline_ms})
+                                "deadline_ms": deadline_ms}, progress=progress)
 
-    def cancel(self, reason: str, *, deadline_ms: int) -> None:
+    def cancel(self, reason: str, *, deadline_ms: int, progress=None) -> None:
         try:
-            self._send_k3("Cancel", {"operation_id": uuid.uuid4().hex, "reason": reason})
+            self._send_k3("Cancel", {"operation_id": uuid.uuid4().hex, "reason": reason},
+                          timeout_ms=deadline_ms, progress=progress)
         except DataflowError:
             pass
 
@@ -787,7 +788,7 @@ class LocalHostEndpoint(_EndpointBase):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise DataflowError('UNKNOWN_EFFECT', 'transport installation reply was not confirmed')
-            self._deliver_pending_journal_replies()
+            self.deliver_pending_journal_replies()
             messages = self._read_control(max_messages=self._services.bounds.max_pending_events,
                                            deadline=deadline)
             if messages is None:
@@ -889,16 +890,19 @@ class LocalHostEndpoint(_EndpointBase):
 
         select.select([self._sock], [], [], min(.05, remaining))
 
-    def _send_k3(self, kind: str, payload: dict) -> dict:
+    def _send_k3(self, kind: str, payload: dict, *, timeout_ms=None, progress=None) -> dict:
         self.flush_business()
         envelope = self._k3_envelope(kind, payload)
-        deadline = time.monotonic() + self._services.policy.control_timeout_ms / 1000
+        deadline = time.monotonic() + min(self._services.policy.control_timeout_ms,
+            timeout_ms if timeout_ms is not None else payload.get("deadline_ms", self._services.policy.control_timeout_ms)) / 1000
         self._write_process_control(envelope, deadline=deadline)
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise DataflowError("DEADLINE_EXCEEDED", "Local worker control command timed out")
-            self._deliver_pending_journal_replies()
+            self.deliver_pending_journal_replies()
+            if progress is not None:
+                progress(self, deadline)
             messages = self._read_control(max_messages=self._services.bounds.max_pending_events, deadline=deadline)
             if messages is None:
                 raise DataflowError("UNKNOWN_EFFECT", "local worker closed before responding")

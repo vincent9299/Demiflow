@@ -23,7 +23,7 @@ def _endpoint(sock):
     value._business_bytes = 0
     value._services = NS(bounds=NS(max_pending_events=4), policy=NS(control_timeout_ms=1000))
     value._control_reader = ControlFrameReader(sock, timeout_s=1)
-    value._deliver_pending_journal_replies = lambda: None
+    value.deliver_pending_journal_replies = lambda: None
     value._k3_envelope = lambda kind, payload: {'operation_id':'original-op', 'kind':kind, 'payload':payload}
     return value
 

@@ -48,6 +48,7 @@ def test_late_reply_drain_preserves_other_worker_boot_and_original_notify(tmp_pa
             from demiflow.execution.hosts.thread import ThreadHostEndpoint
             host=ThreadHostEndpoint if transport=='thread' else LocalHostEndpoint
             endpoint=host.__new__(host)
+            endpoint._transport_endpoint = None
             endpoint._allocation_id,endpoint._boot_id=lease.allocation_id,lease.boot_id
             endpoint._services=SimpleNamespace(journal_service=authority,bounds=authority._bounds,
                 policy=SimpleNamespace(control_timeout_ms=1000))
@@ -65,7 +66,7 @@ def test_late_reply_drain_preserves_other_worker_boot_and_original_notify(tmp_pa
                 assert endpoint._send_k3('Cancel',{'reason':'cooperative:run_cancelled'})=={'status':'ok'}
                 assert endpoint._cleanup_completed
             else:
-                endpoint._deliver_pending_journal_replies()
+                endpoint.deliver_pending_journal_replies()
             assert len(delivered)==1 and delivered[0].operation_id==first.operation_id
             assert delivered[0].status=='ok'
             with authority._lock:
@@ -77,7 +78,7 @@ def test_late_reply_drain_preserves_other_worker_boot_and_original_notify(tmp_pa
             assert remaining==original and remaining[0].allocation_id=='worker-2'
             authority.acknowledge_reply(remaining[0])
             assert not select.select([authority.reply_waitable()],[],[],0)[0]
-            endpoint._deliver_pending_journal_replies()
+            endpoint.deliver_pending_journal_replies()
             assert len(delivered)==1 and charged(run)==(2,2)
         finally:release.set()
 
@@ -137,7 +138,7 @@ def test_rpc_after_failed_event_in_same_poll_still_receives_its_reply():
     release_attempts = []
     driver._polled_events = deque()
     driver._bounds = SimpleNamespace(max_pending_events=4)
-    driver._services = SimpleNamespace(journal_service=SimpleNamespace(
+    driver._services = SimpleNamespace(execution_shares=None, journal_service=SimpleNamespace(
         poll_replies=lambda **kwargs: (), dispatch_reply=lambda event: ('reply', event)))
     driver._endpoints = {'worker': SimpleNamespace(
         poll=lambda **kwargs: [failed, worker_eoi, edge_eoi, finished, released, rpc],

@@ -178,7 +178,7 @@ def test_e003(tmp_path):
         assert execution._scheduler is not None and execution._checkpoint is not None
         assert execution.prepare() is sealed
         binding = execution._action.context.journal.source_binding(execution._action.action_id+'-dataflow-sealed')
-        assert binding and execution._acquisition is None  # pure Dataset opens no queue owner
+        assert binding and not hasattr(execution, '_acquisition')  # retired queue owner stays absent
 
 
 def test_e004(tmp_path):
@@ -211,7 +211,7 @@ def test_e005(tmp_path, monkeypatch):
 
 
 def test_e006(tmp_path):
-    with runtime(tmp_path, kind='count') as execution:
+    with runtime(tmp_path, kind='run') as execution:
         execution.prepare(); execution.start()
         with pytest.raises(DataflowError): execution.finish()  # no fabricated success before cut
         deadline = time.monotonic()+30
@@ -219,11 +219,13 @@ def test_e006(tmp_path):
             assert time.monotonic() < deadline
             execution.pump(deadline_ms=50)
         result = execution.finish()
-        assert result.complete and result.scalar == 2 and execution.finish() is result
+        assert result.complete and result.rows == 2 and result.scalar is None and execution.finish() is result
         facts = execution._action.context.journal.execution_commits(execution._action.action_id)
         assert facts and facts[-1]['status'] == 'acked'
         carrier = execution._checkpoint._artifacts.read(facts[-1]['prepared']['state']['dataflow-cut-v3'])
-        assert carrier['cut']['final']
+        from demiflow.execution.contracts.dataflow_codec import decode_wire_document
+        image = decode_wire_document(carrier['image'], type_name='RecoveryImage', bounds=execution._bounds)
+        assert image.cut.final
 
 
 def test_e007(tmp_path, monkeypatch):
@@ -232,8 +234,8 @@ def test_e007(tmp_path, monkeypatch):
         calls = []
         for endpoint in execution._endpoints.values():
             original = endpoint.cancel
-            def cancel(reason, *, deadline_ms, native=original):
-                calls.append(reason); return native(reason, deadline_ms=deadline_ms)
+            def cancel(reason, *, deadline_ms, progress=None, native=original):
+                calls.append(reason); return native(reason, deadline_ms=deadline_ms, progress=progress)
             monkeypatch.setattr(endpoint, 'cancel', cancel)
         execution.cancel('user-stop'); execution.cancel('again')
         assert execution._cancelled and execution._state == 'cancelled'
@@ -347,7 +349,7 @@ def test_e015(tmp_path, monkeypatch):
         request = API.make_action_request(NS(NAME='local'), source, plan, kind='take', arguments={})
         assert request.provider == 'local' and len(calls) == 1
         monkeypatch.setattr(API, 'current_action', lambda: request.action)
-        reused = API.make_action_request(NS(NAME='local'), source, plan, kind='count', arguments={})
+        reused = API.make_action_request(NS(NAME='local'), source, plan, kind='run', arguments={})
         assert reused.action is request.action and len(calls) == 1
         ray = API.make_action_request(NS(NAME='ray'), source, plan, kind='take', arguments={})
         assert ray.provider == 'ray_core'
