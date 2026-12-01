@@ -10,7 +10,7 @@ from ..contracts.dataflow_errors import DataflowError
 
 class CaptureRound:
     """Only volatile orchestration; 13/15 still own registration and publication."""
-    def __init__(self, execution, works, owners, *, completed=None):
+    def __init__(self, execution, works, owners, *, completed=None, residency=None):
         self.execution = execution
         completed = completed or {}
         self.registrations, self.captured, self.saved, self.released = {}, {}, set(), set()
@@ -20,7 +20,7 @@ class CaptureRound:
         self.completion_frontiers.update(completed)
         self.sent = set()
         self.work_order = self._downstream_first(works)
-        self.cut = execution._checkpoint.begin(final=False,
+        self.cut = execution._checkpoint.begin(final=False, residency=residency,
             participants=tuple(compute_participant_id(w.stage_id, w.partition_id) for w in works.values()),
             work_specs=works, work_assignments=owners, completed_work={}, chunk_frontiers={}, handoff_completions={},
             logical_units=tuple((w.stage_id, w.partition_id) for w in works.values()),
@@ -143,7 +143,11 @@ class CaptureRound:
         e = self.execution
         receiver, producer = self.cut.work_specs[receiver_id], e._works[producer_id]
         from ..exchange.streams import exchange_stream_targets
-        if not any(producer.partition_id in edge.producer_partitions
+        # A finite reader already owns its authenticated immutable seal. Its
+        # gap extent never waits for a live producer frontier; 13 proves the
+        # original completion in the aggregate candidate.
+        if not any(edge.mode != 'finite_sealed'
+                   and producer.partition_id in edge.producer_partitions
                    and receiver.partition_id in exchange_stream_targets(edge, producer.partition_id)
                    for edge in e._physical.exchanges):
             return

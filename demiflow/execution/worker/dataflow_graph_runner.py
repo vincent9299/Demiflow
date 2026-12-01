@@ -119,10 +119,11 @@ class WorkerGraphRunner:
         # A legacy whole contribution has route counters, not the exact
         # descriptor certificate required for a mixed local candidate.
         self._checkpoint_exact = self._restore_contribution is None or boundary is not None
+        self._restored_finite_boundary = boundary
         if boundary is not None:
             from demiflow.execution.exchange.boundary_prefix import next_boundary_prefix
             for item in boundary['inputs']:
-                if item['stream']['kind'] == 'edge':
+                if item['coverage']['kind'] == 'edge':
                     key = item['stream']['edge_id'], item['stream']['producer_partition']
                     self._checkpoint_input_blocks[key] = {block['delivery_id']: block
                                                           for block in item['coverage']['blocks']}
@@ -144,7 +145,7 @@ class WorkerGraphRunner:
         windows = (checkpoint_work_windows(executor._graph, physical.stages,
             exchanges=physical.exchanges, splits=physical.splits, policy=physical.policy, bounds=self.bounds)
             if physical.checkpoint_storage_bytes is not None else None)
-        if windows is not None:
+        if windows is not None and work.stage_id in windows:
             self._checkpoint_window = CheckpointWindow(windows[work.stage_id], wake=self.wake)
         from demiflow.planning.dataflow_place import batch_carrier
         carrier = batch_carrier(executor._graph, physical)
@@ -484,8 +485,11 @@ class WorkerGraphRunner:
                     or not set(completed_ports) <= ready_ports):
                 raise DataflowError('FENCED', 'recovery completion contains an unclosed input port')
             self._finished_ports = set(completed_ports)
-            self._finite_input.restore(frontier.get('finite_reads', {}))
             self._closed_inputs = set(frontier.get('closed_inputs', ()))
+            self._finite_input.restore(frontier.get('finite_reads', {}))
+            if self._restored_finite_boundary is not None:
+                self._finite_input.validate_checkpoint_boundary(self._restored_finite_boundary)
+                self._restored_finite_boundary = None
             self._closed_outputs = set(frontier.get('closed_outputs', ()))
             for (occurrence, _), kernel in self.e._kernels.items():
                 cursor = kernel._finish_cursor

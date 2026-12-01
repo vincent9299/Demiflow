@@ -2177,6 +2177,48 @@ class DataflowExecution:
                 return False
         return True
 
+    def _local_checkpoint_ready(self):
+        """Choose capture only for actual completed finite prefixes.
+
+        P is a sealed budget, not evidence that a producer has sealed its
+        original input. Before that fact, the same coordinator uses ordinary
+        whole/spool cuts and their existing business-storage ownership.
+        """
+        if self._physical.checkpoint_storage_bytes is None:
+            return False
+        finite = [spec for spec in self._physical.exchanges if spec.mode == 'finite_sealed']
+        if not finite:
+            return True
+        durable = self._durable_residency
+        if durable is not None and not durable.can_drain_in_place():
+            # An absent incremental consumer still needs its original parked
+            # whole cut. A finite seal does not supply that consumer's gap.
+            return False
+        from demiflow.execution.worker.checkpoint_budget import checkpoint_work_windows
+        windows = checkpoint_work_windows(self._graph, self._physical.stages,
+            exchanges=self._physical.exchanges, splits=self._physical.splits,
+            policy=self._physical.policy, bounds=self._bounds)
+        if not windows:
+            return False
+        confirmed = getattr(self._restore_image, 'completed_work', {})
+        complete = set(confirmed) | self._pending_completions.keys()
+        if any(self._works[key].stage_id not in windows and key not in complete
+               for key in self._phase_work_assignments):
+            return False
+        from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
+        owners = {partition: stage.stage_id for stage in self._physical.stages for partition in stage.partitions}
+        for spec in finite:
+            if spec.channel_id not in self._exchange.finite_seals:
+                return False
+            for producer in spec.producer_partitions:
+                work_id = compute_whole_work_id(self._action.action_id,
+                    self._physical.plan_revision, owners[producer], producer)
+                if work_id not in complete:
+                    return False
+                if work_id not in confirmed and work_id not in self._phase_work_assignments:
+                    return False  # Pending evidence must contribute in this actual cut.
+        return True
+
     def _advance_cut(self):
         if self._storage_pause_round is not None:
             pause = self._storage_pause_round
@@ -2231,7 +2273,7 @@ class DataflowExecution:
                 self._start_publication()
             return
         if (self._cut is None and self._checkpoint_requested and not self._stopping
-                and self._physical.checkpoint_storage_bytes is not None and not phase_drained):
+                and self._local_checkpoint_ready() and not phase_drained):
             from .checkpoint_capture import CaptureRound
             confirmed = getattr(self._restore_image, 'completed_work', {})
             owners = {key: owner for key, owner in self._phase_work_assignments.items() if key not in confirmed}
@@ -2241,8 +2283,18 @@ class DataflowExecution:
                               for key, owner in owners.items()):
                 if not self._ensure_checkpoint_capacity():
                     return
+                residency = None
+                if self._durable_residency is not None:
+                    residency = self._durable_residency.metadata(
+                        False, self._checkpoint.satisfied_splits())
+                elif len(self._phases) > 1 or self._completed_stages:
+                    from demiflow.execution.checkpoint.residency import finite_metadata
+                    residency = finite_metadata(active_stages=self._phases[phase_index],
+                        completed_stages=self._completed_stages, phase_done=False,
+                        satisfied_splits=self._checkpoint.satisfied_splits(),
+                        finite_seals=self._exchange.finite_seals)
                 self._capture_round = CaptureRound(self, {key: self._works[key] for key in owners}, owners,
-                                                  completed=completed)
+                                                  completed=completed, residency=residency)
                 self._cut = self._capture_round.cut
                 self._capture_round.advance()
                 return
@@ -2653,7 +2705,7 @@ class DataflowExecution:
         self._checkpoint_requested = True
         self._clear_checkpoint_wait()
         self._start_checkpoint_deadline()
-        if self._physical.checkpoint_storage_bytes is not None:
+        if self._local_checkpoint_ready():
             return
         workers = self._current_work_endpoints()
         self._idle = self._completed_allocations(workers)

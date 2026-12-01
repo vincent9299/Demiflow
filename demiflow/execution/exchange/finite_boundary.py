@@ -188,6 +188,32 @@ def _verify_complete_members(members, *, spec, store, bounds, frame_call=None):
             store=store, bounds=bounds, frame_call=frame_call)
 
 
+def project_finite_input_boundary(*, spec, producer_partition, target_partition,
+        manifest_ref, total_frames, position, bounds):
+    """Format the original finite owner's authenticated global-frame cursor.
+
+    The caller owns the original adopted seal and complete scan. This pure
+    projection creates no completion, ACK, new material or target-row count.
+    13 independently authenticates the same manifest before confirming a cut.
+    """
+    if (spec.mode != 'finite_sealed' or producer_partition not in spec.producer_partitions
+            or target_partition not in exchange_stream_targets(spec, producer_partition)
+            or type(manifest_ref) is not ArtifactRef
+            or type(total_frames) is not int or not 0 <= total_frames <= bounds.max_output_rows
+            or type(position) is not int or not 0 <= position <= total_frames):
+        _fail('input projection differs from its original sealed cursor', 'FENCED')
+    stream = dict(kind='edge', edge_id=spec.edge_id, producer_partition=producer_partition,
+                  target_partition=target_partition, route_epoch=spec.route_epoch)
+    ref = asdict(manifest_ref)
+    processed = dict(kind='finite', manifest_ref=ref, ranges=[[0, position]] if position else [])
+    remaining = None if position == total_frames else dict(stream=stream,
+        coverage=dict(kind='finite', manifest_ref=ref, ranges=[[position, total_frames]]),
+        recovery=dict(kind='material', materials=[dict(kind='finite', data_ref=ref,
+            frame_start=position, frame_end=total_frames)]))
+    contract.decode_checkpoint_coverage(processed, bounds=bounds)
+    return stream, processed, remaining
+
+
 def project_finite_completion_coverage(*, spec, partition, channel_state,
         consumed_positions=None, store, bounds, frame_call=None):
     """Project actual full finite processing before WorkCompletion exists.

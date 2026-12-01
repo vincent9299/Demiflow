@@ -8,7 +8,7 @@ consumed them. Output/actor state and this cursor commit in the same native cut.
 from demiflow.execution.contracts.dataflow import stage_resident_bytes
 
 import json
-from demiflow.execution.contracts.dataflow import ArtifactRef, Record
+from demiflow.execution.contracts.dataflow import ArtifactRef, Record, thaw_json
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.storage.streams import _ChunkStream
 from demiflow.execution.storage.segments import block_chunks, block_totals
@@ -136,6 +136,49 @@ class FiniteInputDrain:
         return {edge: {'seal_ref': dict(state['seal_ref']), 'positions': dict(state['positions'])}
                 for edge, state in self._states.items()}
 
+    def checkpoint_inputs(self):
+        """Read only this drain's adopted manifests and actual consumed cursors."""
+        from demiflow.execution.exchange.finite_boundary import project_finite_input_boundary
+        values = []
+        for edge_id, entries in self._entries.items():
+            edge, spec = self._edge(edge_id)
+            for entry in entries:
+                stream, coverage, gap = project_finite_input_boundary(spec=spec,
+                    producer_partition=entry['producer'], target_partition=self.runner.partition,
+                    manifest_ref=entry['manifest_ref'], total_frames=entry['total_rows'],
+                    position=self._states[edge_id]['positions'][entry['producer']], bounds=self.runner.bounds)
+                values.append((dict(occurrence_id=edge.consumer, input_port=edge.input_port),
+                               stream, coverage, gap))
+        return tuple(values)
+
+    def validate_checkpoint_boundary(self, boundary):
+        """Bind the confirmed finite proof to the restored original reader.
+
+        Finite recovery uses this cursor/reader, never the incremental replay
+        executor. Reject mismatching saved ranges before any business input.
+        """
+        expected = {document(stream): (port, coverage, gap)
+                    for port, stream, coverage, gap in self.checkpoint_inputs()}
+        inputs = {document(thaw_json(item['stream'])): item for item in boundary['inputs']
+                  if item['coverage']['kind'] == 'finite'}
+        gaps = {document(thaw_json(item['stream'])): item for item in boundary['gaps']
+                if item['coverage']['kind'] == 'finite'}
+        if (set(inputs) != set(expected)
+                or any(item['coverage']['kind'] == 'finite' for item in boundary['pending_inputs'])):
+            raise DataflowError('FENCED', 'Finite checkpoint differs from its original reader membership')
+        wanted_gaps = set()
+        for key, (port, coverage, gap) in expected.items():
+            if inputs[key]['port'] != port or thaw_json(inputs[key]['coverage']) != coverage:
+                raise DataflowError('FENCED', 'Finite checkpoint differs from its actual processed cursor')
+            if gap is not None:
+                wanted_gaps.add(key)
+                value = gaps.get(key)
+                if (value is None or thaw_json(value['coverage']) != gap['coverage']
+                        or thaw_json(value['recovery']) != gap['recovery']):
+                    raise DataflowError('FENCED', 'Finite checkpoint lost its original unread material')
+        if set(gaps) != wanted_gaps:
+            raise DataflowError('FENCED', 'Finite checkpoint has foreign or duplicate unread material')
+
     def _next_member(self):
         if self._active_entry is not None:
             edge_id, entry = self._active_entry
@@ -183,50 +226,66 @@ class FiniteInputDrain:
                     runner.bounds, resident_bytes=stage_resident_bytes(getattr(runner.services, 'assignment', None)),
                     check_workspace=lambda size: self._frame_call(admit_workspace, size,
                         runner.bounds, _frame_reader_growth=True))
-            line = self._stream.readline(line_limit(runner.bounds))
-            if not line:
-                if self._scanned != entry['total_rows']:
-                    raise DataflowError('CORRUPT_ARTIFACT', 'finite producer row count differs from seal')
-                self.close()
-                runner._edge_eoi(*key)
-                processed += 1
-                continue
-            raw, item = self._frame_call(decode_frame, line, runner.bounds, finite=True)
-            del line
-            self._scanned += 1
-            if self._scanned > entry['total_rows']:
-                raise DataflowError('CORRUPT_ARTIFACT', 'finite producer exceeds sealed row count')
-            # Restart scans only the already committed prefix, without invoking
-            # its consumer again. Even skipped/foreign-target frames consume a
-            # step quantum; no replay scan blocks control for an entire input.
-            advancing = self._scanned > position[entry['producer']]
-            record = None
-            if advancing:
-                if item['target'] == runner.partition:
-                    record = self._frame_call(decode_document, raw,
-                        record_id=item['record_id'], sequence=item['sequence'], bounds=runner.bounds)
-            # No second serialized input copy survives into consumer encoding.
-            del raw, item
-            if record is not None:
-                self._services.check_stop()
-                runner._push(edge.consumer, edge.input_port, record)
-                del record
-            if advancing:
-                position[entry['producer']] = self._scanned
+            if not self._step_frame(edge, entry, position):
+                break
             processed += 1
-            if self._scanned == entry['total_rows']:
-                # Authenticate the original reader's EOF before recording EOI.
-                # This is not another business row or unbounded read-ahead.
-                if self._stream.readline(line_limit(runner.bounds)):
-                    raise DataflowError('CORRUPT_ARTIFACT', 'finite producer exceeds sealed row count')
-                self.close()
-                runner._edge_eoi(*key)
             if runner._park_requested:
                 pending = self._next_member()
                 if pending is not None:
                     following, _ = self._edge(pending[0])
                     runner._park_finish_pending = runner._park_can_output(following.consumer)
         return processed
+
+    def _step_frame(self, edge, entry, position):
+        runner = self.runner
+        window = getattr(runner, '_checkpoint_window', None)
+        reservation = (runner._reserve_checkpoint_entry((edge.consumer, edge.input_port))
+                       if window is not None else None)
+        if window is not None and reservation is None:
+            return False
+        used = False
+        try:
+            # Reserve before reading/decoding the next possible business row.
+            # Foreign frames and a restored prefix consume no business unit.
+            line = self._stream.readline(line_limit(runner.bounds))
+            if not line:
+                if self._scanned != entry['total_rows']:
+                    raise DataflowError('CORRUPT_ARTIFACT', 'finite producer row count differs from seal')
+                self.close()
+                runner._edge_eoi(edge.edge_id, entry['producer'])
+                return True
+            raw, item = self._frame_call(decode_frame, line, runner.bounds, finite=True)
+            del line
+            self._scanned += 1
+            if self._scanned > entry['total_rows']:
+                raise DataflowError('CORRUPT_ARTIFACT', 'finite producer exceeds sealed row count')
+            advancing = self._scanned > position[entry['producer']]
+            record = None
+            if advancing and item['target'] == runner.partition:
+                record = self._frame_call(decode_document, raw,
+                    record_id=item['record_id'], sequence=item['sequence'], bounds=runner.bounds)
+            del raw, item
+            if record is not None:
+                from demiflow.execution.worker.checkpoint_window import growth_scope
+                self._services.check_stop()
+                used = True
+                with growth_scope(reservation):
+                    runner._push(edge.consumer, edge.input_port, record)
+                del record
+            if advancing:
+                position[entry['producer']] = self._scanned
+            if self._scanned == entry['total_rows']:
+                if self._stream.readline(line_limit(runner.bounds)):
+                    raise DataflowError('CORRUPT_ARTIFACT', 'finite producer exceeds sealed row count')
+                self.close()
+                runner._edge_eoi(edge.edge_id, entry['producer'])
+            return True
+        finally:
+            if reservation is not None:
+                if used:
+                    reservation.release()
+                else:
+                    window.undo_empty(reservation)
 
     def close(self):
         if self._stream is not None:

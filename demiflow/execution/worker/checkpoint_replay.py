@@ -43,6 +43,10 @@ class CheckpointInputReplay:
             for original in values:
                 item = thaw_json(original)
                 stream = item['stream']
+                if item['coverage']['kind'] == 'finite':
+                    # Original FiniteInputDrain authenticates and resumes its
+                    # global cursor; never read its material a second way.
+                    continue
                 if stream['kind'] != 'edge' or item['coverage']['kind'] != 'edge':
                     raise DataflowError('UNSUPPORTED_CAPABILITY', 'Input replay requires its original edge material coordinates')
                 if not pending and item['recovery']['kind'] != 'material':

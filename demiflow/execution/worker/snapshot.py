@@ -57,6 +57,7 @@ class SnapshotHandle:
     effects: tuple
     retained_bytes: int
     gaps: tuple = ()
+    finite_gaps: tuple = field(default=(), kw_only=True)
     terminal_occurrences: tuple = ()
     workspace: object = None
     prefix: object = None
@@ -138,7 +139,8 @@ def _capture_snapshot(runner, command, *, deadline, captures):
     from demiflow.execution.exchange.streams import exchange_stream_producers
     e, services, bounds = runner.e, runner.services, runner.bounds
     from demiflow.execution.exchange.boundary_prefix import has_prefix
-    prefix = runner._checkpoint_prefix if has_prefix(runner._checkpoint_prefix) else None
+    prefix = (runner._checkpoint_prefix if has_prefix(runner._checkpoint_prefix)
+              or any(spec.mode == 'finite_sealed' for spec in e._input_specs) else None)
     work, epoch = runner._work_binding
     if not runner._checkpoint_exact and (e._input_specs or e._output_specs):
         raise DataflowError('INCOMPATIBLE_HISTORY',
@@ -189,7 +191,7 @@ def _capture_snapshot(runner, command, *, deadline, captures):
         frontier = document(frontier_value, bounds.max_state_bytes)
     replay = getattr(runner, '_checkpoint_replay', None)
     pending_inputs, old_gaps = replay.remaining() if replay is not None else ((), ())
-    inputs, outputs = [], []
+    inputs, outputs, finite_gaps = [], [], []
     states = sorted(images)
     for source in sources:
         snapshot = services.source_snapshots[source.source_id]
@@ -199,10 +201,16 @@ def _capture_snapshot(runner, command, *, deadline, captures):
         inputs.append(dict(input_id=boundary_contract.checkpoint_input_id(work.work_id, port, stream),
             port=port, stream=stream, coverage=dict(kind='source', through=source.cursor.next_sequence, complete=[]),
             cursor=cursor_json(source.cursor), state_ids=states))
+    adopted_finite = runner._finite_input.snapshot()
+    for port, stream, coverage, gap in runner._finite_input.checkpoint_inputs():
+        inputs.append(dict(input_id=boundary_contract.checkpoint_input_id(work.work_id, port, stream),
+            port=port, stream=stream, coverage=coverage, cursor=None, state_ids=states))
+        if gap is not None:
+            finite_gaps.append(gap)
     for spec in e._input_specs:
         if spec.mode == 'finite_sealed':
-            if spec.edge_id in runner._finite_input.snapshot():
-                raise DataflowError('CAPACITY_PENDING', 'Finite input capture requires its original block coverage')
+            if spec.edge_id not in adopted_finite:
+                raise DataflowError('CAPACITY_PENDING', 'Finite capture awaits its original adopted seal')
             continue
         edge = next(edge for edge in e._graph.edges if edge.edge_id == spec.edge_id)
         for producer in exchange_stream_producers(spec, work.partition_id):
@@ -242,7 +250,8 @@ def _capture_snapshot(runner, command, *, deadline, captures):
         work_id=work.work_id, assignment_epoch=epoch, stream=value['stream'], downstream_boundary=digest,
         processed=value['coverage'], pending=next((item['coverage'] for item in pending_inputs
             if item['stream'] == value['stream']), dict(kind='edge', through_route=0, blocks=[])), bounds=bounds)
-        for value in inputs if value['stream']['kind'] == 'edge')
+        for value in inputs if value['coverage']['kind'] == 'edge')
+    finite_gaps = [dict(value, downstream_boundary=digest) for value in finite_gaps]
     captures.extend(gaps)
     with runner._condition:
         ingress = tuple(getattr(runner, '_checkpoint_ingress', {}).values())
@@ -269,7 +278,7 @@ def _capture_snapshot(runner, command, *, deadline, captures):
     retained = (sum(len(raw) for raw in images.values()) + len(frontier) + terminal.retained_bytes
                 + sum(value.retained_bytes for _, value in finite)
                 + sum(value.retained_bytes for value in sources) + sum(gap.retained_bytes for gap in gaps)
-                + metadata_bytes(dict(inputs=inputs, outputs=outputs, prefix=prefix, pending_inputs=pending_inputs,
+                + metadata_bytes(dict(inputs=inputs, outputs=outputs, prefix=prefix, pending_inputs=pending_inputs, finite_gaps=finite_gaps,
                     channels=[channels.snapshot_document(spec.channel_id) for spec in channels.specs])))
     runner._frame_call(admit_workspace, retained, bounds)
     scoped = services.store.scoped(None, bounds=bounds, checkpoint_id=command.cut.cut_id,
@@ -282,7 +291,8 @@ def _capture_snapshot(runner, command, *, deadline, captures):
         channels, frontier, terminal, runner._terminal_spec, runner._terminal_schema_ref,
         runner._terminal_non_mapping_values, finite, tuple(e._effect_refs), retained, gaps,
         tuple(occurrence for occurrence, node in e._node_specs.items() if node.kind == 'terminal'),
-        e._frame_workspace, prefix=prefix, pending_inputs=tuple(_freeze(item) for item in pending_inputs), physical=e._physical)
+        e._frame_workspace, prefix=prefix, pending_inputs=tuple(_freeze(item) for item in pending_inputs), physical=e._physical,
+        finite_gaps=tuple(_freeze(value) for value in finite_gaps))
     from functools import partial
     object.__setattr__(captured_services, 'check_stop', partial(_check_deadline, deadline))
     return handle
@@ -432,7 +442,7 @@ def persist_snapshot(handle):
     if sinks is None:
         sinks = _persist_terminal(handle, (states, refs, sources))
         handle.saved['sinks'] = sinks
-    gaps = []
+    gaps = [thaw_json(value) for value in handle.finite_gaps]
     for gap in handle.gaps:
         handle.check_deadline()
         gap.persist(store=store, owner=command.capture_id, frame_call=handle.frame_call)
