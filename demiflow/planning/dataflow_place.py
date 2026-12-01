@@ -1433,17 +1433,26 @@ def _ordered_union_material_edges(graph, snapshots, *, all_ordered=False):
     for node in graph.nodes:
         if node.kernel.kind != 'union' or not node.kernel.configuration.get('ordered'):
             continue
-        edges = incoming.get(node.occurrence_id, ())
+        ports = {port.name: index for index, port in enumerate(node.kernel.inputs)}
+        edges = sorted(incoming.get(node.occurrence_id, ()), key=lambda edge: ports[edge.input_port])
         branches = [ancestors(edge.producer) for edge in edges]
         shared = any(left & right for i, left in enumerate(branches) for right in branches[i + 1:])
-        if not (all_ordered or shared):
+        last_sources = {occ for occ in branches[-1] if nodes[occ].kind == 'source'} if branches else set()
+        live_tail = not last_sources <= finite
+        if not (all_ordered or shared or live_tail):
             continue
-        sources = {occ for branch in branches for occ in branch if nodes[occ].kind == 'source'}
+        # A final live branch has no later port to unblock. Keep its original
+        # incremental cohort; only its finite prerequisites need material.
+        # Materializing that tail would destroy take/cancel on unknown streams.
+        material = list(zip(edges, branches))
+        if live_tail and not shared:
+            material.pop()
+        sources = {occ for _, branch in material for occ in branch if nodes[occ].kind == 'source'}
         if not sources <= finite:
             raise _error('RESOURCE_INFEASIBLE',
                 'Ordered fan-in needs a bounded local capture or finite original input material',
                 occurrence_id=node.occurrence_id)
-        selected.update(edge.edge_id for edge in edges)
+        selected.update(edge.edge_id for edge, _ in material)
     return selected
 
 

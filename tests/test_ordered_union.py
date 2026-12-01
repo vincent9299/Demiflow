@@ -64,6 +64,77 @@ def _ordered_ranges():
     return data.range(24).union(data.range(13), ordered=True)
 
 
+@pytest.mark.parametrize('prefix_rows', [2, 17])
+def test_finite_prefix_reaches_downstream_before_live_tail_can_produce(tmp_path, monkeypatch, prefix_rows):
+    import time
+    ready, reads = tmp_path / 'prefix-observed', tmp_path / 'tail-reads'
+    prepared = []
+    prepare = DataflowExecution.prepare
+    def observed_plan(execution, *args, **kwargs):
+        result = prepare(execution, *args, **kwargs)
+        prepared.append(execution._physical)
+        return result
+    monkeypatch.setattr(DataflowExecution, 'prepare', observed_plan)
+    def tail():
+        until = time.monotonic() + 10
+        while not ready.exists():
+            if time.monotonic() > until:
+                raise RuntimeError('prefix did not reach downstream')
+            time.sleep(.01)
+        for index in range(10000):
+            if index >= 500:
+                raise RuntimeError('live tail was materialized instead of backpressured')
+            with reads.open('a') as stream:
+                stream.write(str(index) + '\n')
+            yield {'id': index + prefix_rows + 1}
+    def observed(row):
+        if row['id'] == 1:
+            ready.write_text('seen')
+        return row
+    with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 2, 'timeout_s': 20}), data.local_execution():
+        rows = data.from_items([{'id': i} for i in range(1, prefix_rows + 1)]).union(
+            data.from_iter(tail), ordered=True).map(observed).take(prefix_rows + 1)
+    assert rows == [{'id': i} for i in range(1, prefix_rows + 2)]
+    assert 1 <= len(reads.read_text().splitlines()) < 500
+    assert any(edge.mode == 'finite_sealed' for edge in prepared[0].exchanges)
+    assert any(edge.mode == 'memory_incremental' for edge in prepared[0].exchanges)
+
+
+def test_ordered_live_tail_cancellation_keeps_original_run_completion(tmp_path):
+    import threading
+    import time
+    from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+    ready = tmp_path / 'prefix-seen'
+    def tail():
+        index = 3
+        while True:
+            yield {'id': index}
+            index += 1
+            time.sleep(.005)
+    def observed(row):
+        if row['id'] == 1:
+            ready.write_text('seen')
+        return row
+    with pytest.raises(RecoveryContractError, match='[Cc]ancel'):
+        with RunContext.start(tmp_path / 'run', limits={'timeout_s': 20}) as run, data.local_execution():
+            def cancel():
+                until = time.monotonic() + 10
+                while not ready.exists() and time.monotonic() < until:
+                    time.sleep(.01)
+                RunContext.cancel(run.ref)
+            thread = threading.Thread(target=cancel)
+            thread.start()
+            try:
+                with pytest.raises(Exception, match='[Cc]ancel'):
+                    data.from_items([{'id': 1}, {'id': 2}]).union(
+                        data.from_iter(tail), ordered=True).map(observed).take_all(
+                            max_rows=1000000, max_bytes=1024**3)
+            finally:
+                thread.join(12)
+            assert ready.exists() and not thread.is_alive()
+            assert not run.journal.execution_action('action-1')['result']
+
+
 @pytest.mark.parametrize('worker_mode', ['thread', 'process'])
 def test_multiport_original_capture_and_cold_resume_keep_order_and_exact_rows(tmp_path, monkeypatch, worker_mode):
     from test_checkpoint_window_sdk import separated
