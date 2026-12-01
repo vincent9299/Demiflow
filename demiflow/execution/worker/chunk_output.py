@@ -96,6 +96,42 @@ class ChunkOutput:
         self.rows += 1
         self.bytes += size
 
+    def restore(self, value):
+        """Rebuild the exact saved partial output before admitting new input."""
+        if value is None:
+            return
+        from demiflow.execution.contracts.dataflow import ArtifactRef
+        from demiflow.execution.storage.segments import block_totals, block_chunks
+        from demiflow.execution.storage.streams import frame_stream
+        from demiflow.execution.contracts.record_codec import decode_frame, decode_document, line_limit
+        ref = ArtifactRef(**dict(value['root_ref']))
+        actual = block_totals(self.runner.services.store, ref, self.runner.bounds,
+                              frame_call=self.runner._frame_call)
+        if (actual != (value['rows'], value['encoded_bytes']) or actual[0] > self.max_rows
+                or actual[1] > self.max_frame_bytes or self.rows or self._sealed is not None):
+            raise DataflowError('FENCED', 'Chunk output restore differs from its saved bounded prefix')
+        if self._blocks is not None:
+            self._blocks.restore(dict(data_ref=value['root_ref'], rows=actual[0], bytes=actual[1]))
+            self.rows, self.bytes = actual
+            return
+        stream = frame_stream(block_chunks(self.runner.services.store, ref, self.runner.bounds,
+            frame_call=self.runner._frame_call), self.runner.bounds,
+            check_workspace=lambda size: self.runner._frame_call(admit_workspace, size, self.runner.bounds))
+        try:
+            while True:
+                raw = stream.readline(line_limit(self.runner.bounds))
+                if not raw:
+                    break
+                data, meta = self.runner._frame_call(decode_frame, raw, self.runner.bounds)
+                record = self.runner._frame_call(decode_document, data, record_id=meta['record_id'],
+                    sequence=meta['sequence'], bounds=self.runner.bounds)
+                self.append(record)
+                del raw, data, meta, record
+        finally:
+            stream.close()
+        if self.rows != actual[0]:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Saved partial output omits original members')
+
     def seal(self):
         """Return actual data counts and its root, preserving source lineage."""
         if self._closed:

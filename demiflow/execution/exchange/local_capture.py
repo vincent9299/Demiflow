@@ -133,3 +133,26 @@ def read_confirmed_chunk_boundary(contribution, *, image, graph, physical, store
         if work.chunk is not None and state['input_cursor']['input_refs'] != [asdict(ref) for ref in work.input_refs]:
             raise DataflowError('FENCED', 'Confirmed work changed its original saved input material')
     return boundary, _digest(contribution, boundary, state_digests, physical=physical, bounds=bounds)
+
+
+def read_dispatched_chunk_boundary(contribution, *, work, graph, physical, store, bounds):
+    """Validate one already-authorized restore reference, never an arbitrary image.
+
+    03 selects it only from 13's exact ACK; 09 first binds the new original
+    work/epoch and exact registered restore_ref. This reader grants neither.
+    """
+    from dataclasses import asdict
+    from demiflow.execution.contracts.chunk_boundary import work_identity
+    if (contribution.schema != 'demiflow.dataflow_cut_contribution.v6'
+            or contribution.work_id != work.work_id or contribution.chunk != work.chunk
+            or contribution.completion_ref is not None):
+        raise DataflowError('FENCED', 'Dispatched chunk restore is not the original active work')
+    boundary, digests = _read_boundary_material(contribution, work=work, graph=graph,
+        physical=physical, store=store, bounds=bounds)
+    if boundary['schema'] != 'demiflow.local_boundary.v3':
+        raise DataflowError('FENCED', 'Chunk restore needs its original v3 boundary')
+    state = thaw_json(boundary['chunk_state'])
+    if (state['completed_digest'] is not None or state['work_identity'] != work_identity(work)
+            or work.chunk is not None and state['input_cursor']['input_refs'] != [asdict(ref) for ref in work.input_refs]):
+        raise DataflowError('FENCED', 'Dispatched chunk changed its original saved material or identity')
+    return boundary, _digest(contribution, boundary, digests, physical=physical, bounds=bounds)

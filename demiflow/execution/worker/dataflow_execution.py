@@ -131,6 +131,7 @@ class DataflowWorkerExecutor:
         self._sealed = None
         self._restore_contribution = None
         self._restored_boundary = None
+        self._restored_source_frontier = None
         self._restored_checkpoint_deliveries = frozenset()
         self._restored_cursors: dict = {}
         self._restored_states: dict = {}
@@ -514,8 +515,25 @@ class DataflowWorkerExecutor:
 
         services = self._services
         from demiflow.execution.storage.reading import read_sealed_chunks
+        from demiflow.execution.contracts.chunk_restore import MEDIA, decode_chunk_restore
+        if ref.media_type == MEDIA and (ref != self._work_restore_ref
+                or self._work_binding != (work, services.assignment_epoch)
+                or services.work != work or self.assignment.schema != 'demiflow.dataflow_assignment.v9'):
+            raise _dataflow_error('FENCED', 'Chunk restore lacks its current registered work reference')
         raw = b''.join(read_sealed_chunks(services.store, ref, media_type=ref.media_type,
                                           max_bytes=services.bounds.max_control_bytes))
+        if ref.media_type == MEDIA:
+            contribution, source_frontier = decode_chunk_restore(raw, work=work, bounds=services.bounds)
+            from demiflow.execution.exchange.local_capture import read_dispatched_chunk_boundary
+            self._restored_boundary, _ = read_dispatched_chunk_boundary(contribution, work=work,
+                graph=self._graph, physical=self._physical, store=services.store, bounds=services.bounds)
+            self._restored_source_frontier = source_frontier
+            self._restored_cursors = {cursor.split_id: cursor for cursor in contribution.sources}
+            self._restored_states = dict(contribution.operator_states)
+            # A cold attempt owns no previous channel lease, peer or delivery.
+            # Semantic state and actual reliable input/output are restored below.
+            self._restore_contribution = contribution
+            return
         contribution = decode_wire(raw, type_name='CutContribution', bounds=services.bounds)
         if (contribution.schema not in ('demiflow.dataflow_cut_contribution.v4', 'demiflow.dataflow_cut_contribution.v5')
                 or contribution.work_id != work.work_id or contribution.completion_ref is not None
@@ -717,8 +735,9 @@ class DataflowWorkerExecutor:
                 restore = ArtifactRef(**restore)
             except (TypeError, ValueError) as exc:
                 raise _dataflow_error('INVALID_CONTRACT', 'Invalid work restore reference') from exc
-            if restore.media_type != 'application/x-demiflow-cut-contribution-v4':
-                raise _dataflow_error('INVALID_CONTRACT', 'Work restore must name a v4 cut contribution')
+            from demiflow.execution.contracts.chunk_restore import MEDIA
+            if restore.media_type not in ('application/x-demiflow-cut-contribution-v4', MEDIA):
+                raise _dataflow_error('INVALID_CONTRACT', 'Work restore must name its explicit contribution version')
             if restore.size_bytes > self._instance_services.bounds.max_control_bytes:
                 raise _dataflow_error('BUDGET_EXCEEDED', 'Work restore exceeds the sealed control bound')
         binding = (work, epoch)
@@ -1453,6 +1472,7 @@ class DataflowWorkerExecutor:
             self._restored_states.clear()
             self._restore_contribution = None
             self._restored_boundary = None
+            self._restored_source_frontier = None
             self._restored_checkpoint_deliveries = frozenset()
             self._work_source_splits = ()
             self._work_restore_ref = None

@@ -28,7 +28,8 @@ def _cursor(reader):
 
 
 def validate_chunk_source_open(snapshot, split, policy, *, bounds, next_chunk_ordinal,
-                               consumed_through, put_peer):
+                               consumed_through, put_peer, restored_window=(), restore_frontier=None,
+                               building=None, cursor=None, store=None):
     """Reject unknown capability or a full W before opening any source adapter."""
     if (type(policy) is not ChunkPolicy or split.split_id not in policy.source_split_ids
             or split.source_id not in policy.occurrences or snapshot.replay == 'attempt_only'):
@@ -36,7 +37,13 @@ def validate_chunk_source_open(snapshot, split, policy, *, bounds, next_chunk_or
     if (type(next_chunk_ordinal) is not int or not 0 <= next_chunk_ordinal < CONTROL_INT_MAX
             or type(consumed_through) is not int or not -1 <= consumed_through < next_chunk_ordinal):
         raise DataflowError('INVALID_CONTRACT', 'Source chunk ordinals require an original bounded window')
-    if next_chunk_ordinal - consumed_through - 1 >= policy.max_pending_chunks:
+    if restore_frontier is not None:
+        _validate_restored_window(snapshot, split, policy, frontier=restore_frontier, chunks=restored_window,
+            building=building, cursor=cursor, next_ordinal=next_chunk_ordinal,
+            consumed=consumed_through, store=store, bounds=bounds)
+    elif restored_window:
+        raise DataflowError('FENCED', 'Source material cannot independently authorize an occupied window')
+    elif next_chunk_ordinal - consumed_through - 1 >= policy.max_pending_chunks:
         raise DataflowError('CAPACITY_PENDING', 'Chunk source open requires an original free building slot')
     if (policy.handoff_mode == 'memory_incremental') != callable(put_peer):
         raise DataflowError('INVALID_CONTRACT', 'Memory chunks require the original peer callback only')
@@ -49,6 +56,50 @@ def validate_chunk_source_open(snapshot, split, policy, *, bounds, next_chunk_or
                                metadata_bytes=proof[1], outer_metadata_bytes=outer)
     if frame > policy.max_input_bytes:
         raise DataflowError('RESOURCE_INFEASIBLE', 'Chunk cannot admit one complete source frame')
+
+
+def _validate_restored_window(snapshot, split, policy, *, frontier, chunks, building,
+                              cursor, next_ordinal, consumed, store, bounds):
+    """Check original occupied slots before adapter open; never authorize a pull."""
+    from demiflow.execution.contracts.dataflow import ChunkFrontier
+    from demiflow.execution.storage.segments import block_totals
+    ordinal = policy.source_split_ids.index(split.split_id)
+    if (type(frontier) is not ChunkFrontier or frontier.domain_id != policy.domain_id
+            or type(chunks) is not tuple or store is None
+            or frontier.released_position != (ordinal, consumed + 1)
+            or tuple(c for c in frontier.source_cursors if c.split_id == split.split_id) != (cursor,)
+            or len(chunks) != next_ordinal - consumed - 1
+            or len(chunks) + int(building is not None) > policy.max_pending_chunks
+            or tuple(frontier.building_chunks) != (() if building is None else (building,))):
+        raise DataflowError('FENCED', 'Source restore changed its original occupied window or cursor')
+    by_position = {(chunk.split_ordinal, chunk.chunk_ordinal): chunk for chunk in chunks}
+    expected = [work.chunk for work in frontier.ready_work]
+    for ref in (*frontier.completed.values(), *frontier.retained_deliveries.values()):
+        from demiflow.execution.contracts.dataflow import WORK_COMPLETION_MEDIA
+        if type(ref) is not ArtifactRef or ref.media_type != WORK_COMPLETION_MEDIA:
+            raise DataflowError('FENCED', 'Source restore cannot use an unconfirmed live completion')
+        completion = decode_wire(b''.join(store.read(ref, max_bytes=bounds.max_control_bytes)),
+                                 type_name='WorkCompletion', bounds=bounds)
+        expected.append(completion.chunk)
+    for chunk in expected:
+        if chunk is None or by_position.get((chunk.split_ordinal, chunk.chunk_ordinal)) != chunk:
+            raise DataflowError('FENCED', 'Source material differs from its confirmed frontier role')
+    previous = None
+    for index, chunk in enumerate((*chunks, *((building,) if building is not None else ()))):
+        if (type(chunk) is not WorkChunk or chunk.domain_id != policy.domain_id
+                or chunk.split_ordinal != ordinal or chunk.chunk_ordinal != consumed + 1 + index
+                or chunk.start_cursor.split_id != split.split_id or type(chunk.input_ref) is not ArtifactRef
+                or chunk.row_count > policy.max_rows or chunk.encoded_bytes > policy.max_input_bytes
+                or previous is not None and previous.end_cursor != chunk.start_cursor
+                or chunk.last_in_split and (chunk != chunks[-1] or building is not None)):
+            raise DataflowError('FENCED', 'Restored source material is not its original contiguous window')
+        if block_totals(store, chunk.input_ref, bounds) != (chunk.row_count, chunk.encoded_bytes):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Restored source material differs from its saved counts')
+        previous = chunk
+    if previous is not None and previous.end_cursor != cursor:
+        raise DataflowError('FENCED', 'Restored source cursor is not covered by actual saved material')
+    if building is not None and (building.last_in_split or building.chunk_ordinal != next_ordinal):
+        raise DataflowError('FENCED', 'Restored building tail changed its original slot')
 
 
 def source_chunk_view(services, policy, split, *, split_ordinal, chunk_ordinal, start):

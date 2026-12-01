@@ -582,11 +582,31 @@ class DataflowExecution:
             # Reserve before their dictionaries/identity tuples are constructed.
             residency.reserve_retained((work, lease.allocation_id, lease.boot_id, 2**63 - 1), copies=3)
         if work.work_id not in self._work_restore_refs:
-            contribution = self._recovery_contribution(stage, work.partition_id) if work.chunk is None else None
-            if work.chunk is not None and self._restore_image is not None:
-                raise DataflowError('UNSUPPORTED_CAPABILITY', 'Chunk restore needs the original confirmed domain frontier')
+            image = self._restore_image
+            chunk_image = image is not None and image.schema == 'demiflow.dataflow_recovery_image.v6'
+            if chunk_image:
+                contribution = next((value for value in image.contributions if value.work_id == work.work_id), None)
+                if work.work_id in image.resume_work_ids:
+                    if (contribution is None or image.cut.work_specs.get(work.work_id) != work
+                            or contribution.completion_ref is not None):
+                        raise DataflowError('FENCED', 'Chunk restore differs from the exact ACKed resume selection')
+                elif contribution is not None or work.work_id in image.cut.handoff_completions:
+                    raise DataflowError('FENCED', 'Completed chunk cannot be assigned again')
+            else:
+                contribution = self._recovery_contribution(stage, work.partition_id) if work.chunk is None else None
             restore_ref = None
-            if contribution is not None:
+            if contribution is not None and chunk_image:
+                from demiflow.execution.contracts.chunk_restore import MEDIA, encode_chunk_restore
+                frontier = None
+                if work.source_split_ids:
+                    policies = [policy for policy in self._physical.chunk_policies.values()
+                                if set(work.source_split_ids) <= set(policy.source_split_ids)]
+                    if len(policies) != 1:
+                        raise DataflowError('FENCED', 'Source restore lacks one original domain')
+                    frontier = image.chunk_frontiers[policies[0].domain_id]
+                raw = encode_chunk_restore(contribution, frontier, work=work, bounds=self._bounds)
+                restore_ref = self._store.put(iter((raw,)), max_bytes=self._bounds.max_control_bytes, media_type=MEDIA)
+            elif contribution is not None:
                 if contribution.local_boundary_ref is not None and self._physical.checkpoint_storage_bytes is not None:
                     prefix = self._checkpoint.confirmed_prefix(self._restore_image, work.work_id)
                     self._restored_window_frontiers[work.work_id] = (contribution.cut_id, prefix['outputs'])
@@ -1037,7 +1057,7 @@ class DataflowExecution:
                 self._set_result(self._restore_image)
                 return
             from demiflow.execution.contracts.dataflow import RECOVERY_IMAGE_SCHEMA
-            if self._restore_image.schema != RECOVERY_IMAGE_SCHEMA:
+            if self._restore_image.schema not in (RECOVERY_IMAGE_SCHEMA, 'demiflow.dataflow_recovery_image.v6'):
                 raise DataflowError('INCOMPATIBLE_HISTORY',
                     'Continuing this action needs original logical work recovery evidence. Start a new run.')
             restore_node_metrics(self, self._restore_image)
@@ -1050,6 +1070,9 @@ class DataflowExecution:
             from demiflow.execution.contracts.recovery_contract import identity
             partitions = {compute_participant_id(stage.stage_id, partition): partition
                           for stage in self._physical.stages for partition in stage.partitions}
+            if self._restore_image.schema == 'demiflow.dataflow_recovery_image.v6':
+                partitions = {item.participant_id: self._restore_image.cut.work_specs[item.work_id].partition_id
+                              for item in self._restore_image.contributions}
             transforms = {n.occurrence_id for n in self._graph.nodes if n.kind == "transform"}
             terminal_inputs = {edge.edge_id for edge in self._graph.edges
                                if edge.consumer in self._graph.terminals}

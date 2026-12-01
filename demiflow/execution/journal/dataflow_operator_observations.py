@@ -123,14 +123,34 @@ def restore_node_metrics(execution, image):
     from demiflow.execution.contracts.recovery_contract import identity
     participants = {compute_participant_id(stage.stage_id, partition): (stage, partition)
                     for stage in execution._physical.stages for partition in stage.partitions}
-    frontiers = {}
+    if image.schema == 'demiflow.dataflow_recovery_image.v6':
+        stages = {stage.stage_id: stage for stage in execution._physical.stages}
+        for work in image.cut.work_specs.values():
+            stage = stages.get(work.stage_id)
+            if stage is None or work.partition_id not in stage.partitions:
+                raise DataflowError('FENCED', 'Restored metric work has no original sealed stage')
+            participant = compute_participant_id(work.stage_id, work.partition_id,
+                work_id=None if work.chunk is None else work.work_id)
+            participants[participant] = stage, work.partition_id
+    frontiers, chunk_owners = {}, {}
     for contribution in image.contributions:
         if contribution.participant_id not in participants:
             raise DataflowError('FENCED', 'restored metric participant differs from physical plan')
         stage, partition = participants[contribution.participant_id]
+        if image.schema == 'demiflow.dataflow_recovery_image.v6':
+            work = image.cut.work_specs.get(contribution.work_id)
+            if (work is None or contribution.cut_id != image.cut.cut_id
+                    or compute_participant_id(work.stage_id, work.partition_id,
+                        work_id=None if work.chunk is None else work.work_id) != contribution.participant_id):
+                raise DataflowError('FENCED', 'Restored metric contribution differs from its exact original work')
         ref = contribution.operator_states.get(identity(['worker-frontier', partition]))
         if ref is None:
-            continue  # Legacy worker has no restored cumulative counters.
+            continue  # A completion without a frontier supplies no counters.
+        if image.schema == 'demiflow.dataflow_recovery_image.v6':
+            unit = work.stage_id, partition
+            if unit in chunk_owners and chunk_owners[unit] != work.work_id:
+                raise DataflowError('FENCED', 'Multiple active chunks cannot overwrite the same original unit counters')
+            chunk_owners[unit] = work.work_id
         frontiers.setdefault((ref, partition), set()).update(stage.occurrences)
     restored = {}
     for (ref, partition), assigned in frontiers.items():
