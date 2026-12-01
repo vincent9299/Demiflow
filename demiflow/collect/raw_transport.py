@@ -251,9 +251,35 @@ class Transfer:
                 def authorize_cost():
                     return grant(0,requests+1)
 
+                # A TLS rejection has no Response to close. Retain only this
+                # request's actual newly opened stream, so a certificate failure
+                # can prove its close without closing other concurrent requests.
+                opened_stream = None
+                tls_failed = application_started = False
+                async def trace(name, info):
+                    nonlocal opened_stream, tls_failed, application_started
+                    if name == 'connection.connect_tcp.complete':
+                        opened_stream = info['return_value']
+                    elif name == 'connection.start_tls.failed':
+                        tls_failed = True
+                    elif name.endswith('.send_request_headers.started'):
+                        application_started = True
+                req.extensions['trace'] = trace
                 async with self._admission(url, route, deadline, authorize_cost) as permit:
                     drained = False
-                    response = await self.client.send(req,stream=True,follow_redirects=False)
+                    try:
+                        response = await self.client.send(req,stream=True,follow_redirects=False)
+                    except httpx.ConnectError as exc:
+                        if (peer_certificate_error(exc) and tls_failed and opened_stream is not None
+                                and not application_started):
+                            # The failure's original stream, not Future/exception
+                            # completion, is the physical exit proof. Failed close
+                            # keeps the original unknown usage and sender permit.
+                            await opened_stream.aclose()
+                            drained = True
+                            if permit is not None:
+                                self.request_route.control.local_closed(permit)
+                        raise
                     self.client.cookies.clear()
                     try:
                         status = response.status_code

@@ -103,3 +103,57 @@ def test_cos_version_mismatch_never_falls_back_to_current(tmp_path,monkeypatch):
         row=data.from_items([{'request':{'uri':'cos://fixture-bucket/item','source_version':{'kind':'cos_version_id','value':'fixed'}}}]).map_fetch(
             concurrency=1,policy=policy(endpoint,cert,monkeypatch)).take(1)[0]
         assert row['result']['reason']=='source_version_mismatch' and len(seen)==1
+
+
+def test_tls_failed_connection_close_does_not_close_another_live_request(tmp_path,monkeypatch):
+    from demiflow.execution.pipeline.run_context import RunContext
+    from test_map_fetch_request_shares import _origin
+    from httpcore._backends.anyio import AnyIOStream
+    closed=threading.Event();calls=[]
+    original_close=AnyIOStream.aclose
+    def respond(handler):
+        calls.append(handler.path)
+        assert closed.wait(10)
+        handler.send_response(200);handler.send_header('Content-Length','2');handler.end_headers()
+        handler.wfile.write(b'ok')
+    with cos_origin(tmp_path,expired=True) as (endpoint,cert,_,seen),_origin(respond) as url:
+        tls_port=urlsplit(endpoint).port
+        async def observe(stream):
+            sock=stream.get_extra_info('socket')
+            try:port=sock.getpeername()[1] if sock is not None else None
+            except OSError:port=None
+            await original_close(stream)
+            if port==tls_port:closed.set()
+        monkeypatch.setattr(AnyIOStream,'aclose',observe)
+        with RunContext.start(tmp_path/'run') as run,data.local_execution(workers=1,partitions=1,worker_mode='thread'):
+            rows=data.from_items([{'request':{'uri':uri}} for uri in (url+'/body','cos://fixture-bucket/item')]).map_fetch(
+                policy=policy(endpoint,cert,monkeypatch),concurrency=2).take_all(max_rows=2,max_bytes=65536)
+            assert rows[0]['result']['status']=='ok'
+            assert ObjectRef(**rows[0]['result']['raw_ref']).read(max_bytes=2)==b'ok'
+            assert rows[1]['result']['reason']=='tls_peer_rejected'
+            with run.journal._connection() as db:
+                assert db.execute('SELECT sum(requests),sum(used),sum(finalized) FROM runtime_raw_attempts').fetchone()==(2,2,2)
+        assert calls==['/body'] and not seen and closed.is_set()
+
+
+def test_tls_close_without_confirmation_keeps_original_unknown_attempt(tmp_path,monkeypatch):
+    from httpcore._backends.anyio import AnyIOStream
+    from demiflow.execution.pipeline.run_context import RunContext
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    original_close=AnyIOStream.aclose
+    closes={}
+    async def lose_confirmation(stream):
+        count=closes[id(stream)]=closes.get(id(stream),0)+1
+        await original_close(stream)
+        if count==2:raise RuntimeError('TLS close proof lost')
+    with cos_origin(tmp_path,expired=True) as (endpoint,cert,_,seen):
+        monkeypatch.setattr(AnyIOStream,'aclose',lose_confirmation)
+        with pytest.raises(DataflowError,match='no confirmed transport drain'):
+            with RunContext.start(tmp_path/'run') as run,data.local_execution(workers=1,partitions=1,worker_mode='thread'):
+                try:
+                    data.from_items([{'request':{'uri':'cos://fixture-bucket/item'}}]).map_fetch(
+                        concurrency=1,policy=policy(endpoint,cert,monkeypatch)).take_all(max_rows=1,max_bytes=65536)
+                finally:
+                    with run.journal._connection() as db:
+                        assert db.execute('SELECT requests,finalized FROM runtime_raw_attempts').fetchone()==(1,0)
+        assert not seen and 2 in closes.values()
