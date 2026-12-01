@@ -10,7 +10,7 @@ from test_chunk_physical_candidate import LIMITS
 
 
 @contextmanager
-def resumed(reference, dataset, mode):
+def resumed(reference, dataset, mode, *, workers=3):
     from demiflow.execution.pipeline.run_context import RunContext
     from demiflow.execution.executors.dataflow_api import make_action_request
     from demiflow.execution.action_driver.dataflow import DataflowExecution
@@ -21,7 +21,7 @@ def resumed(reference, dataset, mode):
         with RunContext.resume(reference) as run:
             request = make_action_request(dataset._executor, dataset._source, dataset._plan,
                 kind='take_all', arguments={'max_rows': 100, 'max_bytes': 1048576})
-            policy, bounds = resolve_runtime_policy(dict(fusion=False, max_active_workers=3,
+            policy, bounds = resolve_runtime_policy(dict(fusion=False, max_active_workers=workers,
                 default_partitions=1, worker_mode=mode), run.limits, provider='local')
             ex = DataflowExecution(request, services=make_driver_services(request.action, policy=policy, bounds=bounds))
             try:
