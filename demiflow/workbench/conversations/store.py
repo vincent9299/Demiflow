@@ -58,9 +58,9 @@ def _live_only(kind, data):
     """Thinking and summary text and review progress only animate a running turn.
 
     Replays of a finished turn show a block's message.completed instead of its
-    deltas, and no review progress. Native DeepSeek and Codex store every block
-    whole in its message.completed; ACP thought chunks have none, so their text
-    dropped at the reserve is missing from the replay.
+    deltas, and no review progress. Providers that complete each block store it
+    whole in its message.completed; ACP thought chunks have no completion, so
+    their text dropped at the reserve is missing from the replay.
     """
     return kind == 'review.progress' or (
         kind == 'message.delta' and type(data) is dict and data.get('channel') in ('process', 'summary'))
