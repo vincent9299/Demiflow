@@ -3153,7 +3153,10 @@ class WorkerGraphRunner:
             with self._condition:
                 if (self._pending_completion_ref is None or self._thread is None or self._thread.is_alive()
                         or not self._inputs_sealed or self._queue or self._credits or self._credit_payloads):
-                    raise DataflowError('CAPACITY_PENDING', 'Finished work still has an original runner or delivery owner')
+                    raise DataflowError('CAPACITY_PENDING', 'Finished work still has an original runner or delivery owner '
+                        f'(thread={self._thread is not None and self._thread.is_alive()}, '
+                        f'sealed={self._inputs_sealed}, queue={[item["kind"] for item in tuple(self._queue)[:8]]}, '
+                        f'credits={len(self._credits)}, payloads={len(self._credit_payloads)})')
         # A local producer can still be executing this receiver's callback
         # under the same step lock after the receiver's own thread has exited.
         # Cancellation closes direct admission; only the actual lock handoff
