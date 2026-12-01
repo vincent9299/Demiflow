@@ -24,6 +24,7 @@ _MAX_FRAGMENT_TOKEN_BYTES = 1024 * 1024
 
 @dataclass(frozen=True)
 class LanceScanSpec:
+    """不可变的表扫描声明：uri/version 指定表版本，columns 或 projection 选择字段，filter/limit 与分批参数约束读取；构造不打开表。"""
     uri: str
     version: int | None = None
     columns: tuple[str, ...] = ()
@@ -66,6 +67,7 @@ class LanceScanSpec:
             object.__setattr__(self, name, _optional_positive_int(getattr(self, name), name))
 
     def to_dict(self) -> dict[str, Any]:
+        """返回包含版本、投影、过滤和显式分批参数的扫描声明字典；不读取数据或解析当前版本。"""
         return {
             "kind": "scan", "uri": self.uri, "version": self.version,
             "columns": list(self.columns), "filter": self.filter,
@@ -108,6 +110,7 @@ class LanceVectorSource:
 
 @dataclass(frozen=True)
 class LanceVectorSearchSpec:
+    """不可变向量查询声明：vector_column、vector、top_k 指定搜索，version/columns/filter/metric 固定读取条件；构造仅校验参数。"""
     uri: str
     vector: tuple[float, ...]
     vector_column: str
@@ -131,6 +134,7 @@ class LanceVectorSearchSpec:
         object.__setattr__(self, "storage_options", normalize_storage_options(self.storage_options))
 
     def to_dict(self) -> dict[str, Any]:
+        """返回向量查询的全部规范化参数字典，保留指定版本、度量和存储选项。"""
         return {
             "kind": "vector_search", "uri": self.uri,
             "vector": list(self.vector), "vector_column": self.vector_column,
@@ -149,6 +153,7 @@ LanceQuerySpec: TypeAlias = LanceScanSpec | LanceVectorSearchSpec
 
 @dataclass(frozen=True)
 class LanceWriteSpec:
+    """不可变写目标声明：uri、mode、expected_version 约束发布，schema 支持空输入，merge 的 on/update_columns/when_not_matched 定义匹配行为；构造不写表。"""
     uri: str
     expected_version: int | None = None
     storage_options: StorageOptions = ()
@@ -187,6 +192,7 @@ class LanceWriteSpec:
         object.__setattr__(self, "storage_options", normalize_storage_options(self.storage_options))
 
     def to_dict(self) -> dict[str, Any]:
+        """返回规范化写目标与版本条件；显式 Arrow schema 投影为 schema_hash，merge 参数保留，不执行发布。"""
         result = {
             "kind": self.mode, "uri": self.uri,
             "expected_version": self.expected_version,
@@ -207,6 +213,7 @@ class LanceWriteSpec:
 
 @dataclass(frozen=True)
 class LanceInspection:
+    """一次真实表检查的固定结果，含 requested_version、resolved_version、Arrow schema、向量字段和 inspection_hash；不授予写权限。"""
     uri: str
     requested_version: int | None
     resolved_version: int
@@ -215,6 +222,7 @@ class LanceInspection:
     inspection_hash: str
 
     def to_dict(self) -> dict[str, Any]:
+        """返回可序列化检查结果，schema 转为字段名称、类型与可空性；保留实际版本和检查摘要。"""
         return {
             "uri": self.uri, "requested_version": self.requested_version,
             "resolved_version": self.resolved_version,
@@ -231,6 +239,7 @@ class LanceInspection:
 
 @dataclass(frozen=True)
 class LanceWriteReceipt:
+    """原生写入回执：request_hash 绑定请求，版本和行数描述结果；committed 须有完整成功事实，indeterminate 保留错误且不宣称写入行数。"""
     request_hash: str
     uri: str
     expected_version: int | None
@@ -280,6 +289,7 @@ class LanceWriteReceipt:
             object.__setattr__(self, "error", validate_error(self.error))
 
     def to_dict(self) -> dict[str, Any]:
+        """按原 v1 或含 merge_stats 的 v2 格式序列化回执，保留 committed/indeterminate 状态。"""
         result = {
             "schema_version": "demiflow_lance_write_receipt_v2" if self.merge_stats is not None else "demiflow_lance_write_receipt_v1",
             "request_hash": self.request_hash, "uri": self.uri,
@@ -295,6 +305,7 @@ class LanceWriteReceipt:
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> "LanceWriteReceipt":
+        """从字段闭合的 v1/v2 回执字典重建并校验版本、行数、状态与合并统计；未知字段或不一致结果报错。"""
         fields = {
             "schema_version", "request_hash", "uri", "expected_version",
             "committed_version", "input_rows", "written_rows", "schema_hash",

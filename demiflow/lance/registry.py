@@ -103,6 +103,7 @@ class Catalog:
     # ------------------------------------------------------------------ read
 
     def rows(self) -> list[dict]:
+        """读取本地登记表的全部行并返回字典列表；尚未创建登记表时返回空列表。"""
         if not Path(self.uri).exists():
             return []
         import lance
@@ -111,9 +112,11 @@ class Catalog:
         return table.to_pylist()
 
     def registered(self) -> list[DatasetRef]:
+        """返回登记表中各行对应的 DatasetRef 列表，每个引用均指向其具体 Lance 版本。"""
         return [_ref_from_row(row) for row in self.rows()]
 
     def get(self, dataset_id: str, *, relative_uri: str, lance_version: int) -> DatasetRef | None:
+        """按 dataset_id、relative_uri 和 lance_version 查找唯一固定引用；不存在返回 None，重复身份抛 CatalogConflict。"""
         if not Path(self.uri).exists():
             return None
         import lance
@@ -137,6 +140,7 @@ class Catalog:
         return [_ref_from_row(row) for _, _, row in matched]
 
     def latest(self, dataset_id: str) -> DatasetRef | None:
+        """返回 dataset_id 按登记时间排序的最后一个固定引用，无登记时返回 None；不会跟随源表当前版本。"""
         versions = self.versions(dataset_id)
         return versions[-1] if versions else None
 
@@ -214,6 +218,7 @@ def _releases_schema():
 
 
 class ReleaseRegistry:
+    """本地发布登记表，以 release_id 绑定经核验的固定表引用；读取不创建发布，register 沿原锁与冲突规则登记。"""
     def __init__(self, root) -> None:
         self.root = Path(root)
 
@@ -222,6 +227,7 @@ class ReleaseRegistry:
         return str(resolve_local_uri(self.root / RELEASES_RELATIVE))
 
     def rows(self) -> list[dict]:
+        """读取发布登记表的全部行；登记表尚不存在时返回空列表。"""
         if not Path(self.uri).exists():
             return []
         import lance
@@ -229,6 +235,7 @@ class ReleaseRegistry:
         return lance.dataset(self.uri).to_table().to_pylist()
 
     def get(self, release_id: str) -> dict | None:
+        """按 release_id 返回唯一发布记录或 None；发现重复发布身份时抛 ReleaseConflict。"""
         if not Path(self.uri).exists():
             return None
         import lance
