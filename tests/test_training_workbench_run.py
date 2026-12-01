@@ -98,7 +98,7 @@ def run(*, digest, target):
     deployment.write_text(json.dumps(dict(project_id='project', project_root=str(root), binding=binding.to_dict())))
     monkeypatch.setenv('DEMIFLOW_TRAINING_DEPLOYMENT', str(deployment))
     params = 'flows/train.json'
-    target = {'kind': 'output', 'uri': str(root / 'native-scores.lance')} if native else {
+    target = {'kind': 'output', 'location_id': 'local', 'relative_uri': 'native-scores.lance'} if native else {
         'kind':'output','location_id':'local','relative_uri':'scores.lance'}
     (root / params).write_text(json.dumps(dict(format='demiflow_forge_flow_parameters_v1',
         arguments={'digest':'a'*64, 'target':target})))
