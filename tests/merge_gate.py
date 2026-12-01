@@ -54,6 +54,8 @@ GUARDS = (
     'tests/test_graph_custom_write.py',
     'tests/test_forge_explicit_write_submission.py',
     'tests/test_driver_control_budget.py',
+    'tests/test_control_frame_admission.py',
+    'tests/test_driver_diagnostics_owner.py',
     'tests/test_write_selection_projection.py',
     'tests/test_forge_release_boundaries.py',
     'tests/test_release_gate.py',

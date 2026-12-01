@@ -298,6 +298,7 @@ class RunContext:
         self.started = None
         self._draining = False
         self._quarantined_workers = []
+        self._diagnostic_owner = None
 
     @property
     def limits(self):
