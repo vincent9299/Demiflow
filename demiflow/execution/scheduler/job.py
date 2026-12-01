@@ -24,6 +24,8 @@ class JobAllocation:
 
     def admit(self, scheduler, occurrence, profile, launch, *, authority, timeout_ms):
         host, budget = scheduler.place_job(occurrence, profile, self.key)
+        if 'scratch_bytes' in profile.requests:
+            budget = {**budget, 'scratch_bytes': min(profile.requests['scratch_bytes'], self.run.limits['max_scratch_bytes'])}
         if host != 'local':
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'The managed process carrier needs one local resource host')
         binding = job_provider_binding(self.manager, profile, authority)

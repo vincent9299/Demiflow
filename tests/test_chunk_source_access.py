@@ -10,6 +10,14 @@ from demiflow.execution.hosts.configuration import source_access_domains
 from demiflow.planning.dataflow_chunks import _compile_chunk_candidate
 from test_checkpoint_work_window import prepared
 from test_chunk_physical_candidate import LIMITS
+from demiflow.execution.hosts.capacity import local_capacity_domain
+from test_host_domain_proofs import declaration
+
+
+@pytest.fixture(autouse=True)
+def explicit_provider(tmp_path):
+    with local_capacity_domain(str(tmp_path / 'capacity'), store_capabilities=declaration(tmp_path)):
+        yield
 
 
 def test_real_range_facts_produce_candidate_without_declaring_host_capabilities(tmp_path):

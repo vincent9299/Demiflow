@@ -90,7 +90,7 @@ class RayResourceProvider:
                     placement=placement)
         effective = {"cpu_millis": requests["cpu_millis"], "memory_bytes": requests["memory_bytes"]}
         if "scratch_bytes" in requests:
-            effective["scratch_bytes"] = requests["scratch_bytes"]
+            raise ResourceError('UNSUPPORTED_CAPABILITY', 'Ray Core has no original local scratch authority')
         if self._device_pool is not None and requests.get("accelerators"):
             effective["accelerators"] = [dict(item) for item in requests["accelerators"]]
         normalized = {"effective": effective, "spec": spec, "spec_hash": spec_hash(spec)}

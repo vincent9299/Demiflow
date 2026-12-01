@@ -24,6 +24,25 @@ def make_driver_services(action: "RunAction", *, policy: RuntimePolicy, bounds: 
                              journal=port, bounds=bounds)
     journal_service = None
     try:
+        from demiflow.execution.hosts.configuration import store_reclamation_binding
+        from demiflow.execution.contracts.recovery_contract import identity
+        from demiflow.execution.contracts.dataflow import thaw_json
+        binding = store_reclamation_binding(store, provider=policy.provider)
+        binding_key = identity(['artifact-reclamation-binding-v1', store.store_id])
+        original_binding = run.journal.source_binding(binding_key)
+        plain_binding = None if binding is None else thaw_json(binding)
+        if original_binding is not None and original_binding != plain_binding:
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Original store provider capability declaration changed')
+        if binding is not None:
+            final = RunArtifactStore(root=store.root, store_id=store.store_id, journal=port,
+                                     bounds=bounds, reclamation_binding=binding)
+            try:
+                store.close()
+            except BaseException:
+                final.close()
+                raise
+            store = final
+            run.journal.bind_source(run.fence, binding_key, plain_binding)
         if action.replaying and run.journal.source_binding(action.action_id + "-dataflow-sealed") is not None:
             from dataclasses import replace
             from demiflow.execution.seal.plan import load_dataflow
@@ -31,17 +50,6 @@ def make_driver_services(action: "RunAction", *, policy: RuntimePolicy, bounds: 
             policy = replace(policy, worker_mode=physical.policy.worker_mode)
         resources, job_resources, job_gpu = driver_resources(action, policy, store=store, bounds=bounds)
         hosts = driver_hosts(action, policy, store, bounds, provider=resources.provider)
-        if hosts and all(store.store_id in host.online_reclamation_domains for host in hosts):
-            from demiflow.execution.contracts.recovery_contract import identity
-            binding = run.journal.source_binding(identity(['artifact-reclamation-binding-v1', store.store_id]))
-            if binding is None:
-                raise DataflowError('FENCED', 'Verified reclamation hosts lack their original capability binding')
-            # Preparation owns this idle bootstrap writer; all challenge I/O
-            # has ended. Reopen through the original constructor so the physical
-            # root and read-only capability property are bound together.
-            store.close()
-            store = RunArtifactStore(root=run.directory / '.dataflow-store', store_id=policy.store_id,
-                                     journal=port, bounds=bounds, reclamation_binding=binding)
         journal_service = DriverJournalService(action, store=store, bounds=bounds,
                                                request_shares=getattr(run, 'request_shares', None))
         return DriverServices(action=action, journal_service=journal_service, store=store,

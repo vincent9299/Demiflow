@@ -710,10 +710,20 @@ class DataflowExecution:
         """Refresh actual deployment access without rewriting source history."""
         from dataclasses import replace
         from demiflow.execution.hosts.configuration import source_access_domains
+        from demiflow.execution.hosts.capacity import source_access_bindings
+        from demiflow.execution.contracts.dataflow import thaw_json
+        from demiflow.execution.contracts.recovery_contract import identity
+        declared = source_access_bindings()
+        key = identity(['source-access-deployment-v1', self._action.action_id])
+        original = self._action.context.journal.source_binding(key)
+        if original is not None and original != (None if declared is None else thaw_json(declared)):
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Original source deployment access binding changed')
         try:
             hosts, domains = source_access_domains(self._services.hosts, snapshots,
                 store=self._store, bounds=self._bounds,
-                deadline_ms=min(self._bounds.timeout_ms, self._policy.control_timeout_ms))
+                deadline_ms=min(self._bounds.timeout_ms, self._policy.control_timeout_ms),
+                provider=self._services.resources.provider,
+                access_bindings=declared)
         except DataflowError as error:
             if error.code != 'UNSUPPORTED_CAPABILITY':
                 raise
@@ -729,6 +739,8 @@ class DataflowExecution:
                 if split.required_domain not in ('local', domains.get(split.source_id)):
                     raise DataflowError('SOURCE_CHANGED', 'Original source access domain changed')
         self._source_access_domains = domains
+        if declared is not None:
+            self._action.context.journal.bind_source(self._action.context.fence, key, thaw_json(declared))
         self._services = replace(self._services, hosts=hosts)
 
     def prepare(self) -> SealedExecution:

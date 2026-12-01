@@ -1,0 +1,190 @@
+"""Closed, passive host probes over the existing local/native/Ray carriers."""
+from contextlib import ExitStack, closing
+from dataclasses import asdict, replace
+import hashlib
+import time
+import threading
+
+from ..contracts.dataflow import ArtifactRef, Bounds
+from ..contracts.dataflow_errors import DataflowError
+from ..contracts.recovery_contract import document
+from ..storage.lease import ObjectFileLease, ObjectLease, protocol_identity
+from ..storage.objects import RunArtifactStore
+
+
+def remaining(deadline):
+    value = int((deadline - time.monotonic()) * 1000)
+    if value <= 0:
+        raise DataflowError('DEADLINE_EXCEEDED', 'Host proof exhausted its original preparation deadline')
+    return value
+
+
+def execute_probe(request, *, root, store_id, host_id, deadline):
+    """Run one data-only platform operation and return only after its FDs close."""
+    from ..contracts.dataflow_codec import decode_wire_document
+    if type(request) is not dict or set(request) != {'kind', 'bounds', 'payload'}:
+        raise DataflowError('INVALID_CONTRACT', 'Host probe has an unknown request shape')
+    bounds = Bounds(**request['bounds'])
+    from ..contracts.control_memory import json_memory
+    retained = json_memory(request, maximum=bounds.max_resident_bytes)
+    # Original request and immutable SourceSnapshot reconstruction can coexist
+    # with manifest/cache metadata. Reserve both bounded trees first.
+    if 2 * retained >= bounds.max_resident_bytes:
+        raise DataflowError('BUDGET_EXCEEDED', 'Host probe has no original metadata workspace')
+    bounds = replace(bounds, max_resident_bytes=bounds.max_resident_bytes - 2 * retained)
+    remaining(deadline)
+    with closing(RunArtifactStore(root=root, store_id=store_id, journal=None, bounds=bounds, readonly=True)) as store:
+        try:
+            kind, payload = request['kind'], request['payload']
+            if kind == 'source':
+                from ..sources.access import probe_source_access
+                snapshot = decode_wire_document(payload, type_name='SourceSnapshot', bounds=bounds)
+                result = probe_source_access(snapshot, store=store, bounds=bounds, deadline=deadline)
+            elif kind == 'read':
+                ref = ArtifactRef(**payload)
+                if ref.size_bytes > min(256, bounds.max_control_bytes):
+                    raise DataflowError('INVALID_CONTRACT', 'Host read challenge exceeds original bound')
+                raw = b''.join(store.read(ref, max_bytes=256))
+                result = dict(digest=hashlib.sha256(raw).hexdigest())
+            elif kind == 'lock':
+                if type(payload) is not dict or set(payload) != {'artifact', 'exclusive', 'root_v2', 'object_version'}:
+                    raise DataflowError('INVALID_CONTRACT', 'Host lock probe shape differs')
+                ref = ArtifactRef(**payload['artifact'])
+                if ref.store_id != store_id or ref.size_bytes > 256 or type(payload['exclusive']) is not bool:
+                    raise DataflowError('INVALID_CONTRACT', 'Host lock probe extent differs')
+                with store.file_slots(2):
+                    original = protocol_identity(store.root)
+                    if list(original or ()) != payload['root_v2']:
+                        raise DataflowError('FENCED', 'Host lock probe root differs')
+                    try:
+                        with closing(ObjectFileLease(path=store.root / store_id / 'objects' / ref.digest,
+                                expected_size=ref.size_bytes, exclusive=payload['exclusive'],
+                                expected_object_version=payload['object_version'], content_digest=ref.digest)):
+                            acquired = True
+                    except DataflowError as error:
+                        if error.code != 'CAPACITY_PENDING':
+                            raise
+                        acquired = False
+                result = dict(acquired=acquired, object_version=payload['object_version'])
+            else:
+                raise DataflowError('INVALID_CONTRACT', 'Unknown passive host probe')
+            with store.file_slots(1):
+                original = protocol_identity(store.root)
+            remaining(deadline)
+            return dict(host_id=host_id, root_v2=list(original or ()), complete=True, result=result)
+        except (OSError, DataflowError) as error:
+            if isinstance(error, DataflowError) and error.code in {'INVALID_CONTRACT', 'FENCED'}:
+                raise
+            return dict(host_id=host_id, complete=False,
+                        code=error.code if isinstance(error, DataflowError) else 'RESOURCE_INFEASIBLE')
+
+
+def _ray_probe(request, root, store_id, deadline_ms):
+    import ray
+    return execute_probe(request, root=root, store_id=store_id,
+        host_id='ray-' + ray.get_runtime_context().get_node_id(), deadline=time.monotonic() + deadline_ms / 1000)
+
+
+class _PendingProbe:
+    """Keep original physical readers when a remote completion is unobserved."""
+    def __init__(self, store, ref):
+        self.owned = ExitStack()
+        self.closed = False
+        self.lock = threading.Lock()
+        try:
+            self.owned.enter_context(store.file_slots(2 if ref is None else 3))
+            root = self.owned.enter_context(closing(ObjectLease(store.root)))
+            if ref is not None:
+                self.owned.enter_context(closing(ObjectFileLease(
+                    path=store.root / store.store_id / 'objects' / ref.digest,
+                    expected_size=ref.size_bytes, content_digest=ref.digest, root_lease=root)))
+        except BaseException:
+            self.owned.close()
+            raise
+        self.future = None
+
+    def close(self):
+        with self.lock:
+            if not self.closed:
+                self.owned.close()
+                self.closed = True
+
+
+def _retain_unknown(store, owner):
+    pending = getattr(store, '_pending_host_probes', None)
+    if pending is None:
+        store._pending_host_probes = pending = []
+    pending[:] = [item for item in pending if not item.closed]
+    pending.append(owner)
+
+
+def invoke_probe(host, request, *, store, bounds, deadline, provider=None, retain_ref=None):
+    """One finite carrier call. Ray tasks keep their own CPU/memory until exit.
+
+    Timeout never cancels and refunds an unknown task. Its original reader is
+    retained with the future; only an actual normal task return closes it.
+    Native probes run synchronously inside the already authenticated controller.
+    """
+    from ..contracts.control_memory import json_memory
+    json_memory(request, maximum=bounds.max_resident_bytes)
+    document(request, maximum=bounds.max_control_bytes)
+    duration = remaining(deadline)
+    if any(not item.closed for item in getattr(store, '_pending_host_probes', ())):
+        raise DataflowError('UNKNOWN_EFFECT', 'Original host probe has not actually returned')
+    if host.provider == 'local':
+        if host.host_id != 'local':
+            raise DataflowError('FENCED', 'Local proof cannot authenticate another host identity')
+        reply = execute_probe(request, root=store.root, store_id=store.store_id,
+                              host_id=host.host_id, deadline=deadline)
+    elif host.provider == 'native_remote':
+        from .remote_session import MAX_FRAME_BYTES
+        document(request, maximum=min(bounds.max_control_bytes, MAX_FRAME_BYTES - 2048))
+        if provider is None:
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Native proof requires its original authenticated provider')
+        owner = _PendingProbe(store, retain_ref)
+        try:
+            reply = provider.probe_domain(host.host_id, request, deadline=deadline)
+        except BaseException as error:
+            _retain_unknown(store, owner)
+            raise DataflowError('UNKNOWN_EFFECT', 'Native host probe has no observed physical completion') from error
+        owner.close()
+    elif host.provider == 'ray_core':
+        from .ray_endpoints import require_ray_core
+        from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+        ray = require_ray_core()
+        if not host.host_id.startswith('ray-'):
+            raise DataflowError('INVALID_CONTRACT', 'Ray host proof lacks original node identity')
+        owner = _PendingProbe(store, retain_ref)
+        try:
+            task = ray.remote(num_cpus=1, memory=bounds.max_resident_bytes, max_retries=0)(_ray_probe).options(
+                scheduling_strategy=NodeAffinitySchedulingStrategy(host.host_id[4:], soft=False))
+            future = task.remote(request, str(store.root), store.store_id, duration)
+            owner.future = future
+            def returned(result):
+                try:
+                    value = result.result()
+                    if type(value) is dict and value.get('host_id') == host.host_id:
+                        owner.close()
+                except BaseException:
+                    # Failed/cancelled futures do not prove the remote reader exited.
+                    pass
+            future.future().add_done_callback(returned)
+            reply = ray.get(future, timeout=remaining(deadline) / 1000)
+        except BaseException as error:
+            if owner.future is None:
+                owner.close()
+                raise
+            # Keep the original handle reachable, including a failed callback.
+            _retain_unknown(store, owner)
+            raise DataflowError('UNKNOWN_EFFECT', 'Host probe has no observed physical completion') from error
+        owner.close()
+    else:
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Unknown host probe provider')
+    if type(reply) is not dict or reply.get('host_id') != host.host_id:
+        raise DataflowError('FENCED', 'Host probe returned another host identity')
+    remaining(deadline)
+    return reply
+
+
+def request(kind, payload, bounds):
+    return dict(kind=kind, payload=payload, bounds=asdict(bounds))

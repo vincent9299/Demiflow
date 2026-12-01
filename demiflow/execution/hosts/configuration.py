@@ -136,39 +136,20 @@ def driver_hosts(action: "RunAction", policy: RuntimePolicy, store: RunArtifactS
     elif policy.provider == "native_remote":
         if provider is None:
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Native hosts require prior deployment authentication')
-        return provider.hosts
+        hosts = provider.hosts
     else:
         raise DataflowError("INVALID_CONTRACT", "unsupported provider: " + str(policy.provider))
-    challenge_bytes = identity({"run_id": run.ref.run_id, "store_id": policy.store_id}).encode()
+    from dataclasses import replace
+    import secrets
+    deadline = time.monotonic() + min(bounds.timeout_ms, policy.control_timeout_ms) / 1000
+    challenge_bytes = secrets.token_bytes(32)
     challenge = store.put(iter([challenge_bytes]), max_bytes=len(challenge_bytes),
                           media_type="application/octet-stream")
     verified = []
     for host in hosts:
-        proof = verify_host_domain(host, store=store, challenge=challenge, bounds=bounds)
-        if host.provider == 'local':
-            from dataclasses import replace
-            from demiflow.execution.hosts.reclamation import local_reclamation_proof
-            from demiflow.execution.contracts.dataflow import thaw_json
-            from demiflow.execution.contracts.errors import ExecutionBudgetExceeded
-            try:
-                binding = local_reclamation_proof(action, host, store=store, bounds=bounds,
-                    deadline_ms=min(bounds.timeout_ms, policy.control_timeout_ms))
-            except ExecutionBudgetExceeded:
-                binding = None  # Optional capability never borrows more than the original allowance.
-            except DataflowError as error:
-                if error.code == 'DEADLINE_EXCEEDED':
-                    # An optional capability's shorter control deadline is not
-                    # the run's execution deadline. Preserve actual run stop.
-                    run.check_stop()
-                elif error.code not in ('UNSUPPORTED_CAPABILITY', 'BUDGET_EXCEEDED'):
-                    raise
-                binding = None
-            if binding is not None:
-                proof = replace(proof, online_reclamation=True, **thaw_json(binding))
-                run.journal.bind_source(run.fence, identity(['artifact-reclamation-binding-v1', store.store_id]),
-                                        thaw_json(binding))
-                host = replace(host, online_reclamation_domains=(store.store_id,))
-        verified.append(host)
+        proof = verify_host_domain(host, store=store, challenge=challenge, bounds=bounds,
+                                   deadline=deadline, provider=provider)
+        verified.append(replace(host, online_reclamation_domains=(store.store_id,) if proof.online_reclamation else ()))
     return tuple(verified)
 
 def _ray_hosts(policy: RuntimePolicy, revision: str, *, provider=None) -> tuple[HostDescriptor, ...]:
@@ -214,21 +195,21 @@ def validate_local_read_access(graph, hosts):
             'remote and Ray workers have no such proof')
 
 
-def source_access_domains(hosts, snapshots, *, store, bounds, deadline_ms, access_bindings=None):
-    """Prove source access separately from artifact readability on actual hosts.
+def source_access_domains(hosts, snapshots, *, store, bounds, deadline_ms, access_bindings=None, provider=None):
+    """Prove actual source access, separately from artifact and output domains.
 
-    Range needs the already verified runtime. Frozen literal/materialized
-    inputs use that runtime and the already probed artifact namespace; a
-    manifest, when present, must actually exist. No reader, connector factory,
-    SQL statement or business callback is executed by this declaration query.
-
-    Unsupported access proofs are explicit: callers may keep their established
-    whole path, but may not claim a chunk/source-domain proof from that fallback.
-    File/Lance and connector deployment probes must supply their full original
-    access evidence before they can enter this closed capability set.
+    Connector declarations are deployment supplied, never executable factories.
+    Files and Lance always need a complete probe on each admitted host.
     """
     from dataclasses import replace
     from types import MappingProxyType
+    from collections.abc import Mapping
+    from .domain_probe import invoke_probe, request
+    from ..sources.access import source_access_scope
+    from ..contracts.dataflow import thaw_json
+    from ..contracts.dataflow_codec import encode_wire
+    from ..contracts.control_memory import json_memory
+    import json
     if type(deadline_ms) is not int or not 0 < deadline_ms < 2**63:
         raise DataflowError('INVALID_CONTRACT', 'Source access needs one finite positive deadline')
     deadline = time.monotonic() + deadline_ms / 1000
@@ -236,30 +217,63 @@ def source_access_domains(hosts, snapshots, *, store, bounds, deadline_ms, acces
             or len({host.host_id for host in hosts}) != len(hosts)
             or len({snapshot.source_id for snapshot in snapshots}) != len(snapshots)):
         raise DataflowError('INVALID_CONTRACT', 'Source access membership exceeds its original unique bounds')
-    if access_bindings:
-        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Connector deployment access requires its original provider probe')
-    supported = {'range', 'items', 'materialized'}
-    if any(snapshot.kind not in supported for snapshot in snapshots):
-        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Source access has no complete provider probe for this source kind')
+    access_bindings = {} if access_bindings is None else access_bindings
+    if not isinstance(access_bindings, Mapping) or set(access_bindings) - {s.source_id for s in snapshots}:
+        raise DataflowError('INVALID_CONTRACT', 'Access declaration differs from original source membership')
+    json_memory(thaw_json(access_bindings), maximum=bounds.max_resident_bytes)
     domains = {}
     granted = {host.host_id: set(host.source_domains) for host in hosts}
     for snapshot in snapshots:
         if time.monotonic() >= deadline:
             raise DataflowError('DEADLINE_EXCEEDED', 'Source access preparation deadline expired')
+        declared = access_bindings.get(snapshot.source_id)
+        allowed = set(host.host_id for host in hosts)
+        if declared is not None:
+            if not isinstance(declared, Mapping) or set(declared) != {'domain_id', 'host_ids', 'binding_digest'}:
+                raise DataflowError('INVALID_CONTRACT', 'Source deployment binding fields differ')
+            identifier(declared['domain_id'])
+            members = declared['host_ids']
+            if (type(members) not in (list, tuple) or not members or len(members) > len(hosts)
+                    or list(members) != sorted(set(members)) or set(members) - allowed
+                    or declared['binding_digest'] != identity([snapshot.source_id, declared['domain_id'], list(members)])):
+                raise DataflowError('FENCED', 'Source deployment binding is not closed over original source and hosts')
+            allowed = set(members)
         if snapshot.kind == 'range':
             domain = identity(['source-runtime-access-v1', 'range'])
-            permitted = tuple(host for host in hosts if host.runtime_revision)
-        else:
+            permitted = tuple(host for host in hosts if host.runtime_revision and host.host_id in allowed)
+        elif snapshot.kind in ('items', 'materialized'):
             if snapshot.manifest_ref is not None:
                 if snapshot.manifest_ref.store_id != store.store_id or not store.inspect(snapshot.manifest_ref):
                     raise DataflowError('CORRUPT_ARTIFACT', 'Source access requires its actual frozen material')
             domain = identity(['source-artifact-access-v1', store.store_id])
-            permitted = tuple(host for host in hosts if host.runtime_revision and store.store_id in host.store_domains)
+            permitted = tuple(host for host in hosts if host.runtime_revision and store.store_id in host.store_domains
+                              and host.host_id in allowed)
+        elif snapshot.kind in ('file', 'lance'):
+            domain = source_access_scope(snapshot, store=store, bounds=bounds)
+            payload = json.loads(encode_wire(snapshot, type_name='SourceSnapshot', bounds=bounds))
+            permitted = []
+            for host in hosts:
+                if host.host_id not in allowed or store.store_id not in host.store_domains:
+                    continue
+                result = invoke_probe(host, request('source', payload, bounds), store=store, bounds=bounds,
+                    deadline=deadline, provider=provider, retain_ref=snapshot.manifest_ref)
+                facts = result.get('result', {})
+                if (result.get('complete') is True and facts.get('complete') is True
+                        and facts.get('source_id') == snapshot.source_id and facts.get('access_scope_digest') == domain
+                        and facts.get('snapshot_digest') == identity(thaw_json(snapshot.immutable_identity))):
+                    permitted.append(host)
+        elif declared is not None:
+            domain = declared['domain_id']
+            permitted = tuple(host for host in hosts if host.host_id in allowed and host.runtime_revision)
+        else:
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Connector has no original deployment access binding')
         if not permitted:
             raise DataflowError('RESOURCE_INFEASIBLE', 'No original host proves this source access')
         if time.monotonic() >= deadline:
             raise DataflowError('DEADLINE_EXCEEDED', 'Source access preparation deadline expired')
         domains[snapshot.source_id] = domain
+        for host in hosts:
+            granted[host.host_id].discard(domain)
         for host in permitted:
             granted[host.host_id].add(domain)
     return (tuple(replace(host, source_domains=tuple(sorted(granted[host.host_id]))) for host in hosts),
@@ -298,56 +312,40 @@ class NativeBudgetGuard:
                 raise DataflowError('RESOURCE_INFEASIBLE', 'native host lacks declared cgroup headroom')
 
 
-def verify_host_domain(host: "HostDescriptor", *, store: "ArtifactStore",
-                       challenge: "ArtifactRef", bounds: "Bounds") -> DomainProof:
+def verify_host_domain(host, *, store, challenge, bounds, deadline=None, deadline_ms=None, provider=None):
+    """Prove actual object access and optional lock capability on the target host."""
+    from dataclasses import replace
+    from .domain_probe import invoke_probe, request
+    from .reclamation import _probe_reclamation_domain
+    from ..contracts.dataflow import thaw_json
+    if deadline is None:
+        duration = bounds.timeout_ms if deadline_ms is None else deadline_ms
+        if type(duration) is not int or not 0 < duration < 2**63:
+            raise DataflowError('INVALID_CONTRACT', 'Host proof needs a finite positive deadline')
+        deadline = time.monotonic() + duration / 1000
     identifier(host.host_id)
     if store.store_id not in host.store_domains:
-        raise DataflowError("INVALID_CONTRACT", "host cannot reach the store domain")
-    if host.provider == 'ray_core':
-        import ray
-        from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
-        if not host.host_id.startswith('ray-'):
-            raise DataflowError('INVALID_CONTRACT', 'Ray host lacks an actual node identity')
-        task = ray.remote(num_cpus=0, max_retries=0)(_probe_read_domain).options(
-            scheduling_strategy=NodeAffinitySchedulingStrategy(host.host_id[4:], soft=False))
-        future = task.remote(str(store.root), store.store_id, _ref_dict(challenge),
-                             bounds.max_control_bytes)
-        try:
-            proof = ray.get(future, timeout=bounds.timeout_ms / 1000)
-        except Exception as exc:
-            ray.cancel(future, force=True)
-            raise DataflowError('RESOURCE_INFEASIBLE',
-                'Ray host cannot prove access to the sealed runtime and durable store') from exc
-        if proof['node_id'] != host.host_id[4:]:
-            raise DataflowError('CODE_MISMATCH', 'Remote node differs from its declaration')
-        if proof['digest'] != challenge.digest:
-            raise DataflowError('CORRUPT_ARTIFACT', 'Remote read-domain challenge differs')
-    raw = b"".join(store.read(challenge, max_bytes=bounds.max_spill_bytes))
-    if hashlib.sha256(raw).hexdigest() != challenge.digest:
-        raise DataflowError("INVALID_CONTRACT", "challenge bytes differ from the declared digest")
-    if not store.inspect(challenge):
-        raise DataflowError("UNKNOWN_EFFECT", "challenge is not durably present")
-    namespace_digest = identity({"store_id": store.store_id, "host_id": host.host_id,
-                                 "domains": list(host.store_domains)})
-    return DomainProof(host_id=host.host_id, store_id=store.store_id,
-                       challenge_digest=challenge.digest, namespace_digest=namespace_digest, durable=True)
+        raise DataflowError('INVALID_CONTRACT', 'Host cannot reach the declared store domain')
+    result = invoke_probe(host, request('read', _ref_dict(challenge), bounds), store=store, bounds=bounds,
+                          deadline=deadline, provider=provider, retain_ref=challenge)
+    if result.get('complete') is not True or result['result'] != dict(digest=challenge.digest):
+        raise DataflowError('RESOURCE_INFEASIBLE', 'Host could not read the original artifact challenge')
+    proof = DomainProof(host_id=host.host_id, store_id=store.store_id, challenge_digest=challenge.digest,
+        namespace_digest=identity([store.store_id, result['root_v2']]), durable=True)
+    try:
+        online = _probe_reclamation_domain(host, store=store, challenge=challenge, bounds=bounds,
+                                           deadline=deadline, provider=provider)
+    except DataflowError as error:
+        if error.code not in {'DEADLINE_EXCEEDED', 'BUDGET_EXCEEDED', 'RESOURCE_INFEASIBLE', 'UNSUPPORTED_CAPABILITY'}:
+            raise
+        online = False
+    if online:
+        proof = replace(proof, online_reclamation=True, **thaw_json(store.reclamation_binding))
+    return proof
 
-def _probe_read_domain(root, store_id, challenge, max_bytes):
-    """Executed on the specified Ray node without creating a run or journal."""
-    import ray
-    from demiflow.execution.storage.objects import _no_symlink
-    if challenge['key'] != challenge['digest'] or challenge['size_bytes'] > max_bytes:
-        raise ValueError('Unsupported read-domain challenge')
-    identifier(store_id)
-    identifier(challenge['digest'])
-    path = Path(root) / store_id / 'objects' / challenge['key']
-    _no_symlink(path)
-    with path.open('rb') as stream:
-        raw = stream.read(max_bytes + 1)
-    if len(raw) != challenge['size_bytes']:
-        raise ValueError('Remote challenge size differs')
-    return {'node_id': ray.get_runtime_context().get_node_id(),
-            'digest': hashlib.sha256(raw).hexdigest()}
+
+from .store_capabilities import store_reclamation_binding
+
 
 def resolve_data_location(ref: "ArtifactRef", *, host: "HostDescriptor", store: "ArtifactStore") -> DataLocation:
     identifier(ref.digest)

@@ -289,7 +289,8 @@ class RayHostEndpoint(_EndpointBase):
                 or observed.get('allocation_id') != self._allocation_id):
             raise DataflowError('FENCED', 'Ray worker lacks its original running allocation')
         effective = observed['effective_resources']
-        self._allocation_envelope = {'allocation_id': self._allocation_id,
+        self._allocation_envelope = {'schema': 'demiflow.allocation_envelope.v2',
+            'scratch_bytes': 0, 'control_reserved': None, 'allocation_id': self._allocation_id,
             'spec_hash': binding['spec_hash'], 'cpu_millis': effective['cpu_millis'],
             'memory_bytes': effective['memory_bytes'],
             'resource_directory': str(self._services.action.context.directory / 'worker-cache' / self._allocation_id)}

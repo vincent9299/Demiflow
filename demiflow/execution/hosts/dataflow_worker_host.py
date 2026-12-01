@@ -123,18 +123,24 @@ class HostedDataflowWorker:
         from demiflow.resources.capacity import allocation_envelope
         if not self._ray_host:
             raise DataflowError('FENCED', 'only the Ray host borrows a delivered resource envelope')
-        with allocation_envelope(value):  # original closed shape and byte bound
-            if (value['allocation_id'] != self._runtime.allocation_id
-                    or value['spec_hash'] != self._spec_hash
-                    or value['resource_directory'] != self._resource_directory):
-                raise DataflowError('FENCED', 'Ray envelope differs from original allocation identity')
-            import ray
-            actual = ray.get_runtime_context().get_assigned_resources()
-            if (type(value['cpu_millis']) is not int or value['cpu_millis'] <= 0
-                    or type(value['memory_bytes']) is not int or value['memory_bytes'] <= 0
-                    or value['cpu_millis'] != round(actual.get('CPU', 0) * 1000)
-                    or value['memory_bytes'] != actual.get('memory', 0)):
-                raise DataflowError('FENCED', 'Ray envelope differs from actual assigned CPU or memory')
+        from demiflow.resources.contracts import decode_allocation_envelope, ResourceError
+        try:
+            decode_allocation_envelope(value)
+        except ResourceError as error:
+            raise DataflowError('FENCED', 'Ray envelope differs from its original allocation contract') from error
+        if value['scratch_bytes'] != 0 or value['control_reserved'] is not None:
+            raise DataflowError('FENCED', 'Ray envelope has no original local scratch authority')
+        if (value['allocation_id'] != self._runtime.allocation_id
+                or value['spec_hash'] != self._spec_hash
+                or value['resource_directory'] != self._resource_directory):
+            raise DataflowError('FENCED', 'Ray envelope differs from original allocation identity')
+        import ray
+        actual = ray.get_runtime_context().get_assigned_resources()
+        if (type(value['cpu_millis']) is not int or value['cpu_millis'] <= 0
+                or type(value['memory_bytes']) is not int or value['memory_bytes'] <= 0
+                or value['cpu_millis'] != round(actual.get('CPU', 0) * 1000)
+                or value['memory_bytes'] != actual.get('memory', 0)):
+            raise DataflowError('FENCED', 'Ray envelope differs from actual assigned CPU or memory')
         with self._lock:
             if self._closed:
                 raise DataflowError('FENCED', 'Ray resource envelope belongs to a closed worker')

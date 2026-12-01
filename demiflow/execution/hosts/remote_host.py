@@ -187,6 +187,18 @@ def _serve_requests(pipes, nonce, run, observed, resources, artifact_root, store
                     raise DataflowError("FENCED", "Remote resource request differs from the session binding")
                 result = resources.invoke(operation, body["resource"], bounds=_PROBE_BOUNDS, deadline=outer)
                 reply = {"run": run, "host_id": observed.host_id, "host_boot": observed.boot_id, "result": result}
+            elif operation == 'probe_domain':
+                from .domain_probe import execute_probe
+                _fields(body, ('run', 'probe', 'remaining_ms'))
+                outer = _peer_deadline(body, outer)
+                operation_id = identity(['remote-host-domain-probe-v1', run, body['probe']])
+                if request['operation_id'] != operation_id or not _same_run(body['run'], run):
+                    raise DataflowError('FENCED', 'Host probe differs from its original session')
+                if resources is not None:
+                    resources.check_binding()
+                result = execute_probe(body['probe'], root=artifact_root, store_id=store_id,
+                                       host_id=observed.host_id, deadline=outer)
+                reply = dict(run=run, host_id=observed.host_id, host_boot=observed.boot_id, result=result)
             elif operation == "read_artifact":
                 _fields(body, ("run", "artifact", "remaining_ms"))
                 outer = _peer_deadline(body, outer)

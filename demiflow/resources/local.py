@@ -331,6 +331,8 @@ class LocalResourceProvider:
                 raise
         request = immutable_spec["request"]
         envelope = {
+            "schema": "demiflow.allocation_envelope.v2", "scratch_bytes": effective.get("scratch_bytes", 0),
+            "control_reserved": None,
             "allocation_id": allocation_id, "spec_hash": immutable_spec["spec_hash"],
             "cpu_millis": effective["cpu_millis"], "memory_bytes": effective["memory_bytes"],
             "resource_directory": str(self.unit.directory(scope_id, allocation_id) / "native"),

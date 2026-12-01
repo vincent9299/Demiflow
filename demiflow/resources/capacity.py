@@ -14,7 +14,7 @@ import stat
 from pathlib import Path
 import time
 
-from .contracts import ResourceError, document, identifier, spec_hash
+from .contracts import ResourceError, document, identifier, spec_hash, decode_allocation_envelope
 
 _thread_tracker = ContextVar("demiflow_owned_threads", default=None)
 
@@ -31,10 +31,8 @@ _thread_envelope = ContextVar("demiflow_allocation_envelope", default=None)
 @contextmanager
 def allocation_envelope(value, *, track_thread=None):
     """An admitted same-process host slice, without changing process env."""
-    if type(value) is not dict or set(value) != _ENVELOPE_KEYS:
-        raise ResourceError("INVALID_SPEC", "thread envelope has an unsupported shape")
-    document(value, 4096)
-    token = _thread_envelope.set(dict(value))
+    value = decode_allocation_envelope(value)
+    token = _thread_envelope.set(value)
     tracker_token = _thread_tracker.set(track_thread)
     try:
         yield
@@ -52,7 +50,7 @@ MAX_ARCHIVED_PER_SCAN = 64
 # cleanup contract). The reference binds the ledger root and the whole record:
 # identity, spec, and the origin naming the scope, unit and observing domain.
 OBSERVED_EXIT = "df-capacity-observed-exit:v1:"
-_ENVELOPE_KEYS = frozenset({"allocation_id", "spec_hash", "cpu_millis", "memory_bytes", "resource_directory"})
+
 
 
 def observed_exit_reference(root, record):
@@ -77,47 +75,24 @@ def _save_atomic(path, value):
 
 
 def write_envelope(path, envelope):
-    """Parent-owned slice handed to a managed worker before it spawns."""
-    if type(envelope) is not dict or set(envelope) != _ENVELOPE_KEYS:
-        raise ResourceError("INVALID_SPEC", "resource envelope key set is unsupported")
-    identifier(envelope["allocation_id"])
-    if type(envelope["spec_hash"]) is not str or len(envelope["spec_hash"]) != 64:
-        raise ResourceError("INVALID_SPEC", "envelope spec_hash must be sha256 hex")
-    for name in ("cpu_millis", "memory_bytes"):
-        if type(envelope[name]) is not int or envelope[name] <= 0:
-            raise ResourceError("INVALID_SPEC", "envelope " + name + " must be positive")
-    if type(envelope["resource_directory"]) is not str or not envelope["resource_directory"]:
-        raise ResourceError("INVALID_SPEC", "envelope needs a private resource_directory")
-    _save_atomic(Path(path), envelope)
+    """Parent-owned v2 slice handed to a managed worker before it spawns."""
+    value = dict(decode_allocation_envelope(envelope))
+    if value['control_reserved'] is not None:
+        value['control_reserved'] = dict(value['control_reserved'])
+    _save_atomic(Path(path), value)
 
 
-def inherited_envelope():
-    """Read the parent allocation slice inside a managed worker.
-
-    Absent means an independent consumer (root reservation path). Present but
-    malformed fails closed: a managed worker must not silently fall back to
-    whole-machine defaults and double-charge the deployment domain.
-    """
+def inherited_envelope(*, allow_legacy=False):
+    """Read the actual parent allocation; invalid/legacy new work fails closed."""
     current = _thread_envelope.get()
     if current is not None:
-        return dict(current)
+        return decode_allocation_envelope(current, allow_legacy=allow_legacy)
     value = os.environ.get(ENVELOPE_ENV)
     if value is None:
         return None
-    with open(value, "rb") as stream:
+    with open(value, 'rb') as stream:
         raw = stream.read(4097)
-    if len(raw) > 4096:
-        raise ValueError("Resource envelope exceeds byte budget")
-    envelope = json.loads(raw)
-    if type(envelope) is not dict or set(envelope) != _ENVELOPE_KEYS:
-        raise ValueError("Invalid resource envelope key set")
-    identifier(envelope["allocation_id"])
-    for name in ("cpu_millis", "memory_bytes"):
-        if type(envelope[name]) is not int or envelope[name] <= 0:
-            raise ValueError("Invalid resource envelope " + name)
-    if type(envelope["resource_directory"]) is not str or not envelope["resource_directory"]:
-        raise ValueError("Invalid resource envelope directory")
-    return envelope
+    return decode_allocation_envelope(raw, allow_legacy=allow_legacy)
 
 
 class AllocationRecords:
@@ -596,3 +571,6 @@ class LocalCapacityPool(AllocationRecords):
             return None if record is None else self._view(record)
         finally:
             os.close(fd)
+
+
+from .allocation_scratch import allocation_temporary_file

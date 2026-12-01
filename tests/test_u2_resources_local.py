@@ -274,7 +274,8 @@ def test_local_provider_never_revives_exited_allocation(local_env):
 
 def test_envelope_roundtrip_and_fail_closed(tmp_path, monkeypatch):
     path = tmp_path / "envelope.json"
-    envelope = {"allocation_id": "alloc-a", "spec_hash": "a" * 64, "cpu_millis": 2000,
+    envelope = {"schema": "demiflow.allocation_envelope.v2", "scratch_bytes": 0, "control_reserved": None,
+                "allocation_id": "alloc-a", "spec_hash": "a" * 64, "cpu_millis": 2000,
                 "memory_bytes": 2 * 1024 ** 3, "resource_directory": str(tmp_path / "native")}
     write_envelope(path, envelope)
     monkeypatch.setenv(ENVELOPE_ENV, str(path))
@@ -283,5 +284,5 @@ def test_envelope_roundtrip_and_fail_closed(tmp_path, monkeypatch):
     assert inherited_envelope() is None  # independent consumer keeps the root path
     path.write_text('{"allocation_id": "alloc-a"}')  # malformed: missing closed keys
     monkeypatch.setenv(ENVELOPE_ENV, str(path))
-    with pytest.raises(ValueError):
+    with pytest.raises(ResourceError):
         inherited_envelope()  # managed worker must not fall back to whole-machine defaults

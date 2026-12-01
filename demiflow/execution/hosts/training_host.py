@@ -76,6 +76,11 @@ class ManagedFitHost:
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'This deployment supports one process host per job')
         options = binding.provider_options
         requests = {key: options[key] for key in ('cpu_millis','memory_bytes')}
+        if 'scratch_bytes' in options and (type(options['scratch_bytes']) is not int
+                                           or not 0 <= options['scratch_bytes'] < 2**63):
+            raise ValueError('Managed trainer scratch_bytes must be an explicit finite nonnegative integer')
+        if options.get('scratch_bytes', 0) != 0:
+            requests['scratch_bytes'] = options['scratch_bytes']
         gpus = topology.get('gpus_per_node', 0)
         if type(gpus) is not int or gpus < 0:
             raise ValueError("Invalid GPUs per training host")

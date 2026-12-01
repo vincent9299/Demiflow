@@ -15,6 +15,66 @@ RESOURCE_PROTOCOL_VERSION = {"major": 1, "minor": 1}
 _IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 MAX_DOCUMENT_BYTES = 65536
 
+
+def decode_allocation_envelope(value, *, allow_legacy=False):
+    """Validate and freeze an original allocation slice without granting one.
+
+    New work requires the complete v2 declaration, including explicit scratch
+    and optional control-family shares. Legacy five-field identities are only
+    returned unchanged when an observation/cleanup caller opts in explicitly.
+    """
+    from types import MappingProxyType
+    if type(allow_legacy) is not bool:
+        raise ResourceError('INVALID_SPEC', 'allow_legacy must be boolean')
+    def pairs(items):
+        result = {}
+        for key, item in items:
+            if key in result:
+                raise ValueError('duplicate envelope key')
+            result[key] = item
+        return result
+    try:
+        if type(value) is bytes:
+            if len(value) > 4096:
+                raise ValueError('envelope byte bound')
+            value = json.loads(value.decode('utf-8'), object_pairs_hook=pairs,
+                               parse_constant=lambda _: (_ for _ in ()).throw(ValueError('nonfinite envelope')))
+        if type(value) not in (dict, MappingProxyType):
+            raise ValueError('envelope object')
+        value = dict(value)
+        legacy = {'allocation_id', 'spec_hash', 'cpu_millis', 'memory_bytes', 'resource_directory'}
+        if set(value) == legacy:
+            if not allow_legacy:
+                raise ResourceError('UNSUPPORTED_CAPABILITY', 'New work requires allocation envelope v2')
+        elif (set(value) != legacy | {'schema', 'scratch_bytes', 'control_reserved'}
+                or value['schema'] != 'demiflow.allocation_envelope.v2'):
+            raise ResourceError('UNSUPPORTED_CAPABILITY', 'Unsupported allocation envelope schema or fields')
+        identifier(value['allocation_id'])
+        if type(value['spec_hash']) is not str or not re.fullmatch(r'[0-9a-f]{64}', value['spec_hash']):
+            raise ValueError('envelope spec hash')
+        if type(value['resource_directory']) is not str or not 0 < len(value['resource_directory'].encode()) <= 4096:
+            raise ValueError('envelope resource directory')
+        for name in ('cpu_millis', 'memory_bytes', 'scratch_bytes'):
+            if name not in value:
+                continue
+            if type(value[name]) is not int or not (0 if name == 'scratch_bytes' else 1) <= value[name] < 2**63:
+                raise ValueError('envelope finite resource')
+        reserved = value.get('control_reserved')
+        if reserved is not None:
+            if type(reserved) not in (dict, MappingProxyType) or set(reserved) != {'cpu_millis', 'memory_bytes', 'scratch_bytes'}:
+                raise ValueError('control-family resource shape')
+            reserved = dict(reserved)
+            for name, amount in reserved.items():
+                if type(amount) is not int or not (0 if name == 'scratch_bytes' else 1) <= amount <= value[name]:
+                    raise ValueError('control-family resource exceeds original parent')
+            value['control_reserved'] = reserved
+        document(value, 4096)
+        if reserved is not None:
+            value['control_reserved'] = MappingProxyType(reserved)
+        return MappingProxyType(value)
+    except (ValueError, TypeError, KeyError, UnicodeError) as error:
+        raise ResourceError('INVALID_SPEC', 'Invalid allocation envelope') from error
+
 ERROR_CODES = frozenset({
     "INVALID_SPEC", "UNSUPPORTED_CAPABILITY", "RESOURCE_QUANTIZATION_EXCEEDS_BUDGET",
     "IDEMPOTENCY_CONFLICT", "REVISION_CONFLICT", "FENCED", "SCOPE_CLOSED",
@@ -34,7 +94,7 @@ CLEANUP_STATES = frozenset({"NONE", "REQUESTED", "CONFIRMED", "UNCONFIRMED"})
 RELEASE_MODES = frozenset({"DRAINED", "ABANDON"})
 
 _PROFILE_RESOURCES = frozenset({"cpu_millis", "memory_bytes", "scratch_bytes"})
-_BUDGET_KEYS = frozenset({"cpu_millis", "memory_bytes", "max_workers", "max_creates_per_minute"})
+_BUDGET_KEYS = frozenset({"cpu_millis", "memory_bytes", "scratch_bytes", "max_workers", "max_creates_per_minute"})
 # minor 1.1 additive family: per-device-type authorization ceilings, e.g.
 # accelerator_gpu. Documents without these keys remain valid minor-1.0 input.
 ACCELERATOR_BUDGET_PREFIX = "accelerator_"

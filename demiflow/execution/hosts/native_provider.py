@@ -46,6 +46,12 @@ class NativeWorkerProvider:
         observed = self._sessions[host_id].observation
         return observed.deployment_id, observed.host_id, observed.boot_id
 
+    def probe_domain(self, host_id, request, *, deadline):
+        """Use the original authenticated controller; no business Worker launch."""
+        if host_id not in self._sessions:
+            raise DataflowError('FENCED', 'Host probe is outside the original deployment')
+        return self._sessions[host_id].probe_domain(request, deadline=deadline)
+
     def offer_lease(self, lease):
         if lease.host_id not in self._sessions:
             raise DataflowError('INVALID_CONTRACT', 'native worker host is outside the bound deployment')

@@ -425,7 +425,7 @@ class HostSession:
                     code = response["body"]["code"]
                     if type(code) is not str or code not in _ERROR_MESSAGES:
                         raise DataflowError("INTERNAL_PROTOCOL", "Unknown remote host control error")
-                    if (kind in _RESOURCE_OPERATIONS
+                    if (kind in _RESOURCE_OPERATIONS or kind == 'probe_domain'
                             or kind in _WORKER_CONTROL_OPERATIONS and code in ("FENCED", "UNSUPPORTED_CAPABILITY")
                             or code in ("CORRUPT_ARTIFACT", "RESOURCE_INFEASIBLE") and kind == "read_artifact"):
                         # A completed negative read probe preserves framing and the session.
@@ -491,6 +491,13 @@ class HostSession:
         run = asdict(self._run)
         correlation = _resource_operation_id(operation, run, body)
         reply = self._exchange(operation, correlation, {"run": run, "resource": body}, deadline)
+        return self._bound_result(reply, run)
+
+    def probe_domain(self, request, *, deadline):
+        """Run a passive platform probe inside this original host/run session."""
+        run = asdict(self._run)
+        operation_id = identity(['remote-host-domain-probe-v1', run, request])
+        reply = self._exchange('probe_domain', operation_id, {'run': run, 'probe': request}, deadline)
         return self._bound_result(reply, run)
 
     def _bound_result(self, reply, run):

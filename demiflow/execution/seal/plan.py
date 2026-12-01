@@ -387,7 +387,8 @@ def verify_dataflow_program(ref: ArtifactRef, *, expected_pin, store, bounds: Bo
             try:
                 if private:
                     return load_private_payload(store, payload_ref)
-                return load_payload(read_sealed_chunks(store, payload_ref, media_type=PAYLOAD_MEDIA))
+                return load_payload(read_sealed_chunks(store, payload_ref, media_type=PAYLOAD_MEDIA),
+                                    store=store, payload_ref=payload_ref, bounds=bounds)
             except DataflowError as exc:
                 if exc.code not in {'CORRUPT_ARTIFACT', 'INVALID_CONTRACT', 'UNKNOWN_EFFECT'}:
                     raise

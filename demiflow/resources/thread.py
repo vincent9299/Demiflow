@@ -91,7 +91,8 @@ class ThreadResourceProvider(LocalResourceProvider):
                   'identity': identity, 'effective': effective, 'cleanup': 'NONE'}
         _save(path, record)
         self.pool.bind_identity(allocation_id, identity)
-        envelope = {'allocation_id': allocation_id, 'spec_hash': immutable_spec['spec_hash'],
+        envelope = {'schema': 'demiflow.allocation_envelope.v2', 'scratch_bytes': effective.get('scratch_bytes', 0),
+                    'control_reserved': None, 'allocation_id': allocation_id, 'spec_hash': immutable_spec['spec_hash'],
                     'cpu_millis': effective['cpu_millis'], 'memory_bytes': effective['memory_bytes'],
                     'resource_directory': str(path.parent / 'native')}
         self._control.start(allocation_id, spec_hash=immutable_spec['spec_hash'], envelope=envelope)
