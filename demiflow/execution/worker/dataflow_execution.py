@@ -270,6 +270,8 @@ class DataflowWorkerExecutor:
                 graph, physical, pin = load_sealed_dataflow(
                     assignment.sealed, action_id=assignment.action_id,
                     store=self._services.store, bounds=self._services.bounds)
+                if physical.chunk_policies:
+                    raise _dataflow_error('UNSUPPORTED_CAPABILITY', 'Chunk physical activation requires the complete D14 lifecycle')
                 sealed = assignment.sealed
                 if physical.plan_id != assignment.plan_id:
                     raise _dataflow_error("CODE_MISMATCH", "loaded plan_id differs from assignment")

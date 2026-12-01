@@ -45,7 +45,7 @@ def candidate(execution, rows=2):
     mode, = {item.mode for item in p.exchanges}
     return ChunkPolicy('demiflow.chunk-policy.v1',
         compute_chunk_domain_id(g.action_id, p.plan_revision, occurrences, splits),
-        occurrences, splits, rows, rows * p.bounds.max_row_bytes, 2, mode,
+        occurrences, splits, rows, p.bounds.max_resident_bytes, 2, mode,
         p.bounds.max_resident_bytes, 0 if mode == 'memory_incremental' else p.bounds.max_spill_bytes,
         p.bounds.max_control_bytes, p.bounds.max_control_bytes, p.bounds.max_control_bytes)
 

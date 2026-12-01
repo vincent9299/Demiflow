@@ -34,6 +34,7 @@ from demiflow.execution.contracts.dataflow_codec import compute_physical_digest
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.resources.contracts import ResourceProfile
 from .dataflow_policy import gpu_count
+from .dataflow_chunks import plan_chunk_work
 
 _LOG = logging.getLogger('demiflow.planning.memory')
 _RECOVERY_STRENGTH = {"attempt_only": 0, "delivery_only": 1, "final_commit": 2, "checkpoint": 3}
@@ -497,6 +498,8 @@ def solve_residency(
     if not hosts:
         raise _error("RESOURCE_INFEASIBLE", "no host can run the plan",
                      resource="hosts", required=1, available=0)
+    if len({host.host_id for host in hosts}) != len(hosts):
+        raise _error('INVALID_CONTRACT', 'A host capacity must appear exactly once')
     control_reserved = max(1, min(bounds.max_control_bytes, bounds.max_resident_bytes // 8))
     if type(publication_workspace_bytes) is not int or publication_workspace_bytes < 0:
         raise _error('INVALID_CONTRACT', 'publication workspace must be nonnegative')
@@ -635,7 +638,7 @@ def solve_residency(
     # nor that all fused source capabilities coexist on that host. This is a
     # conservative deterministic packing witness, not a placement authority.
     source_domains = {} if source_domains is None else source_domains
-    if any(type(source) is not str or type(domain) is not str or not domain
+    if not isinstance(source_domains, Mapping) or any(type(source) is not str or type(domain) is not str or not domain
            for source, domain in source_domains.items()):
         raise _error('INVALID_CONTRACT', 'Source access domains must be original source-to-domain facts')
     for group in ordered_components:
@@ -729,14 +732,17 @@ def _check_bounds(bounds: Bounds) -> None:
 
 
 def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow) -> None:
-    if physical.schema not in ("demiflow.physical_dataflow.v6", "demiflow.physical_dataflow.v5",
+    if physical.schema not in ("demiflow.physical_dataflow.v7", "demiflow.physical_dataflow.v6", "demiflow.physical_dataflow.v5",
                               "demiflow.physical_dataflow.v4" if graph.jobs else "demiflow.physical_dataflow.v3"):
         raise _error("INVALID_CONTRACT", "unexpected physical schema")
     if physical.dag_id != graph.dag_id:
         raise _error("INVALID_CONTRACT", "physical dag_id does not match the graph")
     _check_bounds(physical.bounds)
     nodes = _node_map(graph)
-    if physical.checkpoint_storage_bytes is not None:
+    if physical.chunk_policies:
+        from .dataflow_chunks import validate_chunk_candidate
+        validate_chunk_candidate(graph, physical)
+    elif physical.checkpoint_storage_bytes is not None:
         from demiflow.execution.compiler_support.capabilities import checkpoint_storage_requirement
         from demiflow.execution.compiler_support.capabilities import checkpoint_capture_memory
         from demiflow.execution.compiler_support.capabilities import checkpoint_business_minimum

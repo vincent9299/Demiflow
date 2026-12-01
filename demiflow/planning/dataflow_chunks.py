@@ -1,0 +1,218 @@
+"""Optional chunk candidates using the original compiler and owner proofs.
+
+No call here allocates resources or enables execution. The driver continues
+to select the original whole plan until the chunk lifecycle is complete.
+"""
+from dataclasses import replace
+from types import MappingProxyType
+
+from demiflow.execution.contracts.dataflow import ChunkPolicy
+from demiflow.execution.contracts.dataflow_codec import compute_chunk_domain_id, compute_physical_digest
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.compiler_support.capabilities import (
+    chunk_source_metadata, chunk_requirements, checkpoint_business_minimum,
+)
+
+
+def _domain(graph, stages, snapshots, splits, source_domains):
+    from .dataflow_place import _independent_row_work
+    if graph.jobs or len(graph.sources) != 1 or len(graph.terminals) != 1 or len(stages) < 2:
+        return None
+    nodes = {node.occurrence_id: node for node in graph.nodes}
+    if {occ for stage in stages for occ in stage.occurrences} != set(nodes):
+        raise DataflowError('INVALID_CONTRACT', 'Chunk candidate must use the complete original stage membership')
+    if set(source_domains) != set(graph.sources):
+        return None
+    if (len(snapshots) != 1 or snapshots[0].source_id != graph.sources[0]
+            or not snapshots[0].finite or snapshots[0].replay not in ('seek', 'durable_spool')):
+        return None
+    if not splits or any(split.source_id != graph.sources[0]
+                         or split.required_domain != source_domains[split.source_id] for split in splits):
+        return None
+    incoming, outgoing = {}, {}
+    for edge in graph.edges:
+        if edge.consumer in incoming or edge.producer in outgoing:
+            return None
+        incoming[edge.consumer], outgoing[edge.producer] = edge, edge
+    cursor, ordered = graph.sources[0], []
+    while cursor not in ordered:
+        node = nodes[cursor]
+        ordered.append(cursor)
+        if node.kind == 'terminal':
+            return tuple(ordered) if len(ordered) == len(nodes) and cursor not in outgoing else None
+        if node.kind != 'source' and (not _independent_row_work(node)
+                or any(port.requirement != 'incremental' for port in node.kernel.inputs)):
+            return None
+        edge = outgoing.get(cursor)
+        if edge is None:
+            return None
+        cursor = edge.consumer
+    return None
+
+
+def _exchanges(exchanges, chunk):
+    return tuple(replace(exchange, mode=chunk.handoff_mode, scope_id=None,
+                         storage_bytes=0, chunk_domain_id=chunk.domain_id)
+                 for exchange in exchanges)
+
+
+def _linear_exchange(exchange):
+    # Different original stage partition IDs cause the ordinary compiler to
+    # call a one-target edge rebalance. Its only actual target is still fixed;
+    # keep that routing and all IDs rather than fabricating equal partitions.
+    return (exchange.routing == 'forward' or exchange.routing == 'rebalance'
+            and len(exchange.consumer_partitions) == 1)
+
+
+def _stage_grants(graph, stages, chunk, works, overhead):
+    nodes = {node.occurrence_id: node for node in graph.nodes}
+    retained = dict(overhead.stage_retained_bytes)
+    result = []
+    for stage in stages:
+        business = sum((stage.kernel_memory_bytes or {}).get(occ,
+            nodes[occ].kernel.profile.requests['memory_bytes']) for occ in stage.occurrences)
+        # Frozen older bodies can coexist with the next active work. Their W
+        # footprint replaces the original ordinary output window; it is not a
+        # second grant and is never subtracted from a live allocation.
+        required = business + chunk.max_pending_chunks * retained[stage.stage_id] + works[stage.stage_id].memory.additional_bytes
+        resident = max(stage.resident_bytes, stage.profile.requests['memory_bytes'], required)
+        result.append(replace(stage, resident_bytes=resident,
+            profile=replace(stage.profile, requests={**stage.profile.requests, 'memory_bytes': resident})))
+    return tuple(result)
+
+
+def _evaluate(graph, stages, snapshots, splits, exchanges, residency, *, plan_revision,
+              policy, bounds, hosts, source_domains):
+    from .dataflow_place import solve_residency
+    from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
+    from demiflow.execution.contracts.dataflow import sealed_execution_ceilings
+    ordered = _domain(graph, stages, snapshots, splits, source_domains)
+    if ordered is None or not exchanges or any(not _linear_exchange(exchange) for exchange in exchanges):
+        return None
+    source_bounds = chunk_source_metadata(snapshots, splits, bounds=bounds)
+    if source_bounds is None:
+        return None
+    split_ids = tuple(split.split_id for split in splits)
+    domain = compute_chunk_domain_id(graph.action_id, plan_revision, ordered, split_ids)
+    maximum = min(64, bounds.max_output_rows, bounds.max_pending_events)
+    # W=2 is the smallest pipeline with a source building slot and an oldest
+    # admitted/retained slot. Larger windows are optional future optimization.
+    if bounds.max_pending_events < 2:
+        return None
+    for mode in ('memory_incremental', 'durable_incremental'):
+        if mode == 'durable_incremental' and any(
+                policy.store_id not in host.online_reclamation_domains for host in hosts):
+            continue
+        rows = maximum
+        while rows:
+            candidate = ChunkPolicy('demiflow.chunk-policy.v1', domain, ordered, split_ids,
+                rows, bounds.max_resident_bytes, 2, mode, bounds.max_resident_bytes,
+                0 if mode == 'memory_incremental' else bounds.max_spill_bytes,
+                bounds.max_control_bytes, max(item[0] for item in source_bounds),
+                max(item[1] for item in source_bounds))
+            rewritten = _exchanges(exchanges, candidate)
+            proof = chunk_requirements(graph, stages, exchanges=rewritten, snapshots=snapshots,
+                splits=splits, policy=policy, bounds=bounds, chunk_policy=candidate)
+            if proof is not None:
+                works, overhead, progress = proof
+                candidate = replace(candidate, max_input_bytes=overhead.input_bytes,
+                    max_chunk_resident_bytes=overhead.chunk_resident_bytes,
+                    max_chunk_spill_bytes=overhead.chunk_spill_bytes,
+                    max_chunk_metadata_bytes=overhead.chunk_metadata_bytes)
+                grants = _stage_grants(graph, stages, candidate, works, overhead)
+                try:
+                    placed = solve_residency(grants, rewritten, hosts=hosts, bounds=bounds,
+                        source_domains=source_domains, chunk_policies={domain: candidate},
+                        progress_spill_bytes=progress, checkpoint_workspace_bytes=overhead.memory.additional_bytes,
+                        max_active_workers=policy.max_active_workers,
+                        max_cpu_millis=sealed_execution_ceilings(graph).get('cpu_millis'),
+                        publication_reservation=PublicationReservation(graph, grants, bounds))
+                    if residency.execution_progress or residency.execution_group_progress:
+                        if placed.simultaneous_groups != residency.simultaneous_groups:
+                            raise DataflowError('RESOURCE_INFEASIBLE', 'Chunk candidate changes the original shared-call cohort proof')
+                        placed = replace(placed, execution_progress=residency.execution_progress,
+                                         execution_group_progress=residency.execution_group_progress)
+                    if placed.required_spill_bytes + checkpoint_business_minimum(bounds=bounds) > bounds.max_spill_bytes:
+                        raise DataflowError('RESOURCE_INFEASIBLE', 'Chunk P leaves no ordinary completion extent')
+                except DataflowError as exc:
+                    if exc.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
+                        raise
+                else:
+                    # Requery exact frozen values, not the loose search seed.
+                    final = chunk_requirements(graph, grants, exchanges=rewritten, snapshots=snapshots,
+                        splits=splits, policy=policy, bounds=bounds, chunk_policy=candidate)
+                    if final is not None and final[2] == progress:
+                        return candidate, progress, grants, rewritten, placed
+            rows //= 2
+    return None
+
+
+def plan_chunk_work(graph, stages, snapshots, splits, exchanges, residency, *,
+                    plan_revision, policy, bounds, hosts, source_domains):
+    """Return an owner-proved domain policy and one-cut P, or the whole fallback.
+
+    The candidate preserves all original logical partitions, only decreases
+    whole-chunk row count, and never infers replay equivalence from a function
+    name. Unknown source/state/output/terminal facts return an empty mapping.
+    The caller must bind the same grants/exchanges with the original solver.
+    """
+    value = _evaluate(graph, stages, snapshots, splits, exchanges, residency,
+        plan_revision=plan_revision, policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
+    return (MappingProxyType({}), 0) if value is None else (MappingProxyType({value[0].domain_id: value[0]}), value[1])
+
+
+def _compile_chunk_candidate(graph, whole, *, hosts, source_domains):
+    """Bind a private, sealable candidate; failure returns the exact whole object.
+
+    C2-C5 must close input ownership, activation, W and recovery before the
+    ordinary compiler may choose this candidate for production execution.
+    """
+    if whole.chunk_policies:
+        raise DataflowError('INVALID_CONTRACT', 'Chunk evaluation requires the complete original whole candidate')
+    value = _evaluate(graph, whole.stages, whole.sources, whole.splits, whole.exchanges, whole.residency,
+        plan_revision=whole.plan_revision, policy=whole.policy, bounds=whole.bounds,
+        hosts=hosts, source_domains=source_domains)
+    if value is None:
+        return whole
+    chunk, progress, stages, exchanges, residency = value
+    candidate = replace(whole, schema='demiflow.physical_dataflow.v7',
+        stages=stages, exchanges=exchanges, residency=residency, scopes=(),
+        chunk_policies={chunk.domain_id: chunk}, checkpoint_storage_bytes=progress)
+    candidate = replace(candidate, plan_id=compute_physical_digest(candidate))
+    from .dataflow_place import validate_physical_dataflow
+    validate_physical_dataflow(graph, candidate)
+    return candidate
+
+
+def validate_chunk_candidate(graph, physical):
+    """Recheck frozen topology, identity and owner budgets without live grants."""
+    policies = tuple(physical.chunk_policies.values())
+    if len(policies) != 1:
+        raise DataflowError('INVALID_CONTRACT', 'Current chunk candidate requires one complete proved domain')
+    chunk, = policies
+    domains = {split.source_id: split.required_domain for split in physical.splits}
+    ordered = _domain(graph, physical.stages, physical.sources, physical.splits, domains)
+    if (ordered != chunk.occurrences or tuple(split.split_id for split in physical.splits) != chunk.source_split_ids
+            or compute_chunk_domain_id(graph.action_id, physical.plan_revision, chunk.occurrences,
+                                       chunk.source_split_ids) != chunk.domain_id
+            or any(exchange.chunk_domain_id != chunk.domain_id or not _linear_exchange(exchange)
+                   for exchange in physical.exchanges)):
+        raise DataflowError('INVALID_CONTRACT', 'Sealed chunk differs from its original independent linear domain')
+    proof = chunk_requirements(graph, physical.stages, exchanges=physical.exchanges,
+        snapshots=physical.sources, splits=physical.splits, policy=physical.policy,
+        bounds=physical.bounds, chunk_policy=chunk)
+    if proof is None:
+        raise DataflowError('INVALID_CONTRACT', 'Sealed chunk lacks complete owner format and capture proofs')
+    works, overhead, progress = proof
+    required = sum(value.max_pending_chunks * value.max_chunk_spill_bytes for value in policies) + progress
+    if (progress != physical.checkpoint_storage_bytes or required != physical.residency.required_spill_bytes
+            or required + checkpoint_business_minimum(bounds=physical.bounds) > physical.bounds.max_spill_bytes):
+        raise DataflowError('INVALID_CONTRACT', 'Sealed chunk P or domain storage differs from the original owners')
+    grants = _stage_grants(graph, physical.stages, chunk, works, overhead)
+    if any(original.resident_bytes != checked.resident_bytes or original.profile != checked.profile
+           for original, checked in zip(physical.stages, grants)):
+        raise DataflowError('INVALID_CONTRACT', 'Sealed chunk lacks its complete Worker body/capture workspace')
+    from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
+    if physical.residency.control_reserved_bytes < (
+            PublicationReservation(graph, physical.stages, physical.bounds).maximum + overhead.memory.additional_bytes):
+        raise DataflowError('INVALID_CONTRACT', 'Sealed chunk lacks its domain capture workspace')

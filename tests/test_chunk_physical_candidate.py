@@ -14,6 +14,20 @@ from test_chunk_contract import policy
 from test_chunk_checkpoint_bounds import candidate
 from test_checkpoint_work_window import prepared, identity_row
 from test_runtime_v3_x import make_bounds
+from demiflow.planning.dataflow_chunks import _compile_chunk_candidate
+from demiflow.planning.dataflow_place import validate_physical_dataflow, plan_chunk_work
+
+LIMITS = {'max_row_bytes': 128, 'max_scratch_bytes': 512 * 1024**2, 'memory_bytes': 1024**3}
+
+
+def source_facts(execution, *, online=False):
+    """Declared passive test inputs; real provider probing remains C2 work."""
+    physical = execution._physical
+    domains = {split.source_id: split.required_domain for split in physical.splits}
+    hosts = tuple(replace(item, source_domains=tuple(sorted(set(domains.values()))),
+        online_reclamation_domains=(physical.policy.store_id,) if online else ())
+        for item in execution._services.hosts)
+    return dict(hosts=hosts, source_domains=domains)
 
 
 def host(name='host', *, memory=1024**3, sources=(), stores=('run',), online=(), isolation=()):
@@ -141,3 +155,101 @@ def test_solver_counts_each_domain_once_and_preserves_original_disk_ceiling():
         solve_residency((first, second), (chunked,), **dict(kwargs, bounds=replace(b, max_spill_bytes=2056)))
     with pytest.raises(DataflowError, match='original domain'):
         solve_residency((first, second), (chunked,), **dict(kwargs, chunk_policies={}))
+
+
+def test_public_graph_candidate_reuses_real_owner_bounds_and_sealed_loader(tmp_path):
+    from demiflow.execution.seal.plan import load_sealed_dataflow, load_worker_programs, PHYSICAL_MEDIA
+    from demiflow.execution.compiler_support.capabilities import chunk_requirements
+    with prepared(tmp_path, data.range(8).select_columns(['id']), limits=LIMITS,
+                  options={'default_partitions': 1}) as execution:
+        original, graph = execution._physical, execution._graph
+        chosen = _compile_chunk_candidate(graph, original, **source_facts(execution))
+        assert chosen.schema == 'demiflow.physical_dataflow.v7'
+        chunk, = chosen.chunk_policies.values()
+        assert chunk.handoff_mode == 'memory_incremental' and chunk.max_chunk_spill_bytes == 0
+        assert chunk.max_pending_chunks == 2 and 0 < chunk.max_rows <= 64
+        assert all(ex.storage_bytes == 0 and ex.scope_id is None for ex in chosen.exchanges)
+        assert [s.partitions for s in chosen.stages] == [s.partitions for s in original.stages]
+        assert [ex.routing for ex in chosen.exchanges] == [ex.routing for ex in original.exchanges]
+        proof = chunk_requirements(graph, chosen.stages, exchanges=chosen.exchanges,
+            snapshots=chosen.sources, splits=chosen.splits, policy=chosen.policy,
+            bounds=chosen.bounds, chunk_policy=chunk)
+        assert proof and proof[2] == chosen.checkpoint_storage_bytes
+        assert chunk.max_input_bytes == proof[1].input_bytes > chunk.max_rows * chosen.bounds.max_row_bytes
+        assert chunk.max_chunk_resident_bytes == sum(value for _, value in proof[1].stage_retained_bytes)
+        policies, progress = plan_chunk_work(graph, original.stages, original.sources, original.splits,
+            original.exchanges, original.residency, plan_revision=original.plan_revision,
+            policy=original.policy, bounds=original.bounds, **source_facts(execution))
+        assert policies == chosen.chunk_policies and progress == chosen.checkpoint_storage_bytes
+        # Real 14 put -> existing 06 loader; no parallel codec or program seal.
+        raw = encode_wire(chosen, type_name='PhysicalDataflow', bounds=chosen.bounds)
+        ref = execution._services.store.put(iter((raw,)), max_bytes=chosen.bounds.max_control_bytes,
+                                             media_type=PHYSICAL_MEDIA)
+        sealed = replace(execution._sealed, physical_ref=ref)
+        actual_graph, actual_physical, _ = load_sealed_dataflow(sealed, action_id=graph.action_id,
+            store=execution._services.store, bounds=chosen.bounds)
+        assert actual_graph == graph and actual_physical == chosen
+        assert not original.chunk_policies and execution._physical is original
+        # Pointing an old empty-policy Assignment at the new physical ref must
+        # not activate its program factories or silently execute it as whole.
+        from test_runtime_v3_real_seams import reader_services
+        from demiflow.execution.worker.dataflow_execution import DataflowWorkerExecutor
+        from demiflow.execution.worker.mailbox import ControlMailbox
+        runtime = reader_services(execution, execution._services)
+        assignment = replace(runtime.assignment, sealed=sealed, plan_id=chosen.plan_id)
+        runtime = replace(runtime, assignment=assignment)
+        with pytest.raises(DataflowError, match='Chunk physical activation'):
+            load_worker_programs(assignment, store=execution._services.store, bounds=chosen.bounds)
+        worker = DataflowWorkerExecutor(services=runtime,
+            mailbox=ControlMailbox(bounds=chosen.bounds, check_stop=lambda: None))
+        try:
+            with pytest.raises(DataflowError, match='Chunk physical activation'):
+                worker.load(assignment)
+        finally:
+            worker.close()
+        with pytest.raises(DataflowError, match='complete owner'):
+            validate_physical_dataflow(graph, replace(chosen, chunk_policies={chunk.domain_id:
+                replace(chunk, max_input_bytes=chunk.max_input_bytes - 1)}))
+        with pytest.raises(DataflowError, match='P or domain storage'):
+            validate_physical_dataflow(graph, replace(chosen,
+                residency=replace(chosen.residency, required_spill_bytes=chosen.residency.required_spill_bytes - 1)))
+
+
+def test_durable_candidate_requires_actual_online_capability_and_uses_same_budget(tmp_path):
+    with prepared(tmp_path, data.range(8).select_columns(['id']), limits=LIMITS,
+                  options={'default_partitions': 1, 'max_active_workers': 1}) as execution:
+        original, graph = execution._physical, execution._graph
+        assert _compile_chunk_candidate(graph, original, **source_facts(execution)) is original
+        chosen = _compile_chunk_candidate(graph, original, **source_facts(execution, online=True))
+        assert chosen is not original
+        chunk, = chosen.chunk_policies.values()
+        assert chunk.handoff_mode == 'durable_incremental' and chunk.max_chunk_spill_bytes > 0
+        assert chosen.residency.required_spill_bytes == (
+            chunk.max_pending_chunks * chunk.max_chunk_spill_bytes + chosen.checkpoint_storage_bytes)
+        assert len(chosen.residency.simultaneous_groups) == len(chosen.stages)
+        assert [s.partitions for s in chosen.stages] == [s.partitions for s in original.stages]
+
+
+@pytest.mark.parametrize('kind', ['unknown_udf', 'fixed_batch', 'relation', 'multi_input', 'unknown_source'])
+def test_public_unknown_or_nonindependent_shapes_keep_complete_whole_candidate(tmp_path, kind):
+    source = data.range(8)
+    dataset = {'unknown_udf': lambda: source.map(identity_row),
+        'fixed_batch': lambda: source.map_batches(lambda rows: rows, batch_size=2),
+        'relation': lambda: source.sort('id'),
+        'multi_input': lambda: source.union(source),
+        'unknown_source': lambda: data.from_iter(lambda: iter([{'id': 0}])).select_columns(['id'])}[kind]()
+    with prepared(tmp_path, dataset, limits=LIMITS, options={'default_partitions': 1}) as execution:
+        original = execution._physical
+        before = encode_wire(original, type_name='PhysicalDataflow', bounds=original.bounds)
+        assert _compile_chunk_candidate(execution._graph, original, **source_facts(execution, online=True)) is original
+        assert encode_wire(original, type_name='PhysicalDataflow', bounds=original.bounds) == before
+
+
+def test_absent_source_access_and_insufficient_original_disk_keep_whole(tmp_path):
+    with prepared(tmp_path, data.range(8).select_columns(['id']), limits={'max_row_bytes': 128},
+                  options={'default_partitions': 1}) as execution:
+        original = execution._physical
+        declared = source_facts(execution)
+        assert _compile_chunk_candidate(execution._graph, original,
+            **dict(declared, hosts=execution._services.hosts)) is original
+        assert _compile_chunk_candidate(execution._graph, original, **declared) is original

@@ -67,3 +67,39 @@ def minimum_record_storage(*, bounds):
     """Ask the original segment format for one ordinary retained record extent."""
     from demiflow.execution.storage.segments import record_tail_storage_bound
     return record_tail_storage_bound(bounds=bounds)
+
+
+def chunk_source_metadata(snapshots, splits, *, bounds):
+    """Read the original source grammar proof without opening any reader."""
+    from demiflow.execution.sources.source_readers import source_chunk_metadata_bounds
+    sources = {snapshot.source_id: snapshot for snapshot in snapshots}
+    result = []
+    for split in splits:
+        source = sources.get(split.source_id)
+        if source is None:
+            return None
+        proof = source_chunk_metadata_bounds(source, split, bounds=bounds)
+        if proof is None:
+            return None
+        result.append(proof)
+    return tuple(result) if result else None
+
+
+def chunk_requirements(graph, stages, *, exchanges, snapshots, splits, policy, bounds, chunk_policy):
+    """Compose the existing Worker, checkpoint and terminal owner proofs.
+
+    Values are passive format/workspace facts. Neither this query nor the
+    compiler acquires a run scope, creates a saver or grants a live allowance.
+    """
+    from demiflow.execution.worker.checkpoint_budget import work_snapshot_bounds, chunk_snapshot_overhead
+    from demiflow.execution.checkpoint.coordinator import checkpoint_storage_bound
+    from demiflow.execution.outputs.sinks import chunk_terminal_supported
+    if not chunk_terminal_supported(graph):
+        return None
+    args = dict(exchanges=exchanges, splits=splits, policy=policy, bounds=bounds, chunk_policy=chunk_policy)
+    works = work_snapshot_bounds(graph, stages, **args)
+    overhead = chunk_snapshot_overhead(graph, stages, sources=snapshots, **args)
+    storage = checkpoint_storage_bound(graph, stages, sources=snapshots, **args)
+    if works is None or overhead is None or storage is None:
+        return None
+    return works, overhead, storage

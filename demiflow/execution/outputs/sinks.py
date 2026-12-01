@@ -423,6 +423,17 @@ def _partition_id(spec: KernelSpec, services: RuntimeServices) -> str:
         return lease.partition_ids[0]
     raise DataflowError("INVALID_CONTRACT", "Sink partition id is ambiguous for this lease")
 
+def chunk_terminal_supported(graph):
+    """Prove that the existing consumer can accept ordered chunk row output.
+
+    Whole-result aggregators and native target finalizers are domain boundaries.
+    This passive statement does not enable chunk execution or publish a result.
+    """
+    terminals = [node for node in graph.nodes if node.kind == 'terminal']
+    return (not graph.jobs and len(terminals) == 1
+            and terminals[0].kernel.kind in {'take', 'take_all', 'iter_rows', 'iter_batches', 'materialize', 'run'})
+
+
 def publication_storage_bound(graph, stages, *, bounds):
     """Bound new publication bytes from one immutable terminal capture.
 

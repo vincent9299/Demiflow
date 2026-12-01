@@ -885,6 +885,11 @@ class ChunkSnapshotOverhead:
     frontier_bytes: int
     material_bytes: int
     memory: CheckpointMemory
+    input_bytes: int
+    chunk_resident_bytes: int
+    chunk_spill_bytes: int
+    chunk_metadata_bytes: int
+    stage_retained_bytes: tuple[tuple[str, int], ...]
 
 
 def chunk_snapshot_overhead(graph, stages, *, exchanges, sources, splits,
@@ -922,10 +927,18 @@ def chunk_snapshot_overhead(graph, stages, *, exchanges, sources, splits,
         # Source, every actual boundary output, and terminal publication may
         # coexist. Count complete invocation vectors, including fused expansion.
         row_totals = [chunk_policy.max_rows]
-        for window in windows.values():
-            row_totals.append(window.admission_units * max(
+        stage_rows = {}
+        for stage_id, window in windows.items():
+            produced = window.admission_units * max(
                 entry.terminal_rows + sum(item.rows for item in entry.outputs)
-                for entry in window.entries.values()))
+                for entry in window.entries.values())
+            stage_rows[stage_id] = produced
+            row_totals.append(produced)
+        source_stage = next(stage.stage_id for stage in stages if graph.sources[0] in stage.occurrences)
+        stage_rows[source_stage] += chunk_policy.max_rows
+        input_bytes = chunk_policy.max_rows * max(frame, body, layout.encoded_bytes + layout.backing_bytes)
+        if input_bytes > chunk_policy.max_input_bytes:
+            return None
         block_rows = max(row_totals)
         transfer_bytes = max(checkpoint_transfer_metadata_bound(spec=spec, store_id=policy.store_id,
             layout_bytes=block_rows * layout.encoded_bytes,
@@ -945,6 +958,7 @@ def chunk_snapshot_overhead(graph, stages, *, exchanges, sources, splits,
         per_chunk_body = sum(row_totals) * body
         if per_chunk_body > chunk_policy.max_chunk_resident_bytes:
             return None
+        owned = 0
         if chunk_policy.handoff_mode == 'durable_incremental':
             from demiflow.execution.storage.segments import chunk_storage_bound
             owned = chunk_storage_bound(payload_bytes=sum(row_totals) * frame,
@@ -967,6 +981,8 @@ def chunk_snapshot_overhead(graph, stages, *, exchanges, sources, splits,
         captured = metadata['resident_bytes'] + count * body
         saving = 4 * metadata['resident_bytes'] + 2 * frame + codec
         return ChunkSnapshotOverhead(metadata['chunk_frontier'], material,
-                                      CheckpointMemory(captured, saving))
+            CheckpointMemory(captured, saving), input_bytes, per_chunk_body, owned,
+            max(metadata[key] for key in ('work_chunk', 'partition_work', 'work_completion')),
+            tuple((stage_id, rows * body) for stage_id, rows in stage_rows.items()))
     except (DataflowError, ValueError, OverflowError, RecoveryContractError, KeyError):
         return None

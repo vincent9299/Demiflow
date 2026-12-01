@@ -830,6 +830,8 @@ class _VerifiedPrograms(dict):
 def load_worker_programs(assignment: WorkerAssignment, *, store: RunArtifactStore, bounds: Bounds, cache=None) -> dict[str, LoadedProgram]:
     graph, physical, pin = load_sealed_dataflow(assignment.sealed,
         action_id=assignment.action_id, store=store, bounds=bounds)
+    if physical.chunk_policies:
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Chunk physical activation requires the complete D14 lifecycle')
     from demiflow.execution.contracts.operator_execution import require_execution_contract
     require_execution_contract(graph)
     if physical.plan_id != assignment.plan_id:
