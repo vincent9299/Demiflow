@@ -73,3 +73,19 @@ def test_old_receipt_cannot_ack_late_work_or_refund_live_output():
         value.acknowledge('cut')
     assert value.active == 1 and value._output_held['edge'] == [1, 32, 1]
     actual_exit()
+
+
+def test_unstarted_restore_is_logical_pending_until_real_close_without_starting_io():
+    from demiflow.execution.kernels.concurrent_calls import ConcurrentCalls
+    from demiflow.execution.kernels.operator import OperatorKernel
+    from test_runtime_v3_x import make_record
+    calls = ConcurrentCalls(1, check_stop=lambda: None, snapshot_pending=True)
+    invoked = []
+    image = dict(slot=0, input=make_record({'value': 'original'}), scope='f' * 64, emitted=0)
+    calls.restore([image], slots=[], compute=lambda slot, value: invoked.append(value), defer=True)
+    kernel = OperatorKernel.__new__(OperatorKernel)
+    kernel._calls = calls
+    assert kernel.pending_calls and not kernel.physical_calls_pending
+    assert calls.snapshot() == [image] and not invoked
+    calls.close(timeout=1)
+    assert not kernel.pending_calls and not kernel.physical_calls_pending and not invoked

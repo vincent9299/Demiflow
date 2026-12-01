@@ -1022,6 +1022,11 @@ class OperatorKernel:
         return self._calls is not None and self._calls.pending
 
     @property
+    def physical_calls_pending(self):
+        """Real admitted callbacks still own resources, excluding unstarted restore inputs."""
+        return self._calls is not None and bool(self._calls.jobs)
+
+    @property
     def can_snapshot_pending(self):
         from demiflow.execution.operator_bindings.state import snapshot_ready
         if not self._instances:
@@ -1688,6 +1693,19 @@ class OperatorKernel:
                                      occurrence=self._occurrence)
         if self._measured_task:
             self._task_state_bytes(copy=True)
+        if capture_bytes is not None:
+            # The fixed tuple/list/dict descriptors are new allocations even
+            # though their Record bodies stay under the original call owners.
+            # Reject excessive topology before constructing that snapshot.
+            calls = self._calls
+            deferred = (() if calls is None or calls._deferred_restore is None
+                        else calls._deferred_restore[0])
+            descriptors = (len(self._batch) + len(self._groups) + len(self._group_base)
+                + sum(len(group) for group in self._groups.values())
+                + len(self._instances) + len(self._ports)
+                + (0 if calls is None else len(calls.jobs)) + len(deferred))
+            if 1024 * (descriptors + 1) > capture_workspace:
+                raise _err('CAPACITY_PENDING', 'Original snapshot topology exceeds its encoding subwindow')
         worker_states = [self._snapshot_state(instance) if instance is not None else None for instance in self._instances] if self._worker_scope else None
         completed_task = bool(self._shared_actor is None and self._task_rows and self._task_origin and self._task_frontier and self._task_frontier % self._task_rows == 0)
         image = {

@@ -1096,7 +1096,7 @@ class WorkerGraphRunner:
         if not self._storage_run_exited or not self._step_lock.acquire(blocking=False):
             return False
         try:
-            if self._active_finishes or any(kernel.pending_calls for kernel in self.e._kernels.values()):
+            if self._active_finishes or any(kernel.physical_calls_pending for kernel in self.e._kernels.values()):
                 return False
             self._suspend_storage_readers()
             self._storage_pause_ready = self._storage_pause_id is not None
@@ -1109,7 +1109,7 @@ class WorkerGraphRunner:
             return WorkerStep(processed=0, blocked=True, end_of_input=False, events=())
         processed = 0
         if ((self._sealed_cut is not None or self._paused and self._idle_sent)
-                and (self._active_finishes or any(kernel.pending_calls for kernel in self.e._kernels.values()))):
+                and (self._active_finishes or any(kernel.physical_calls_pending for kernel in self.e._kernels.values()))):
             # A storage request does not reopen a previously sealed business
             # frontier. Its driver can cancel this pause and resume the same
             # physical lease if that frontier cannot yet drain.
@@ -1128,7 +1128,7 @@ class WorkerGraphRunner:
             processed += self._advance_input_completions(max_records=max_records,
                                                         deadline_ms=deadline_ms, drain_only=True)
         if (not self._active_finishes and self._read_batch is None
-                and not any(kernel.pending_calls for kernel in self.e._kernels.values())):
+                and not any(kernel.physical_calls_pending for kernel in self.e._kernels.values())):
             self._suspend_storage_readers()
             self._storage_pause_candidate = True
         return WorkerStep(processed=processed, blocked=not bool(processed), end_of_input=False, events=())

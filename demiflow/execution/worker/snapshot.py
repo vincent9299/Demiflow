@@ -216,6 +216,20 @@ def _capture_snapshot(runner, command, *, deadline, captures):
     if runner._checkpoint_finishes:
         raise DataflowError('CAPACITY_PENDING', 'Capture awaits original finite invocation safe point')
     dynamic = None if window is None else window.spec.capture_limits
+    if dynamic is not None:
+        # Admit the complete metadata construction/freeze peak before making
+        # any new list/channel/forest/image tree. The caller holds the same
+        # business step lock until this peak becomes an immutable capture hold.
+        from demiflow.execution.worker.checkpoint_budget import work_snapshot_bounds
+        physical = e._physical
+        proofs = work_snapshot_bounds(e._graph, physical.stages,
+            exchanges=physical.exchanges, splits=physical.splits,
+            policy=physical.policy, bounds=physical.bounds)
+        proof = None if proofs is None else proofs.get(work.stage_id)
+        if proof is None:
+            raise DataflowError('INVALID_CONTRACT', 'Capture lost its sealed complete workspace proof')
+        runner._frame_call(admit_workspace,
+            proof.memory.additional_bytes + dynamic['codec'], bounds, _frame_optional_capture=True)
     forest_limit = None if dynamic is None else dynamic['forest']
     terminal = capture_record_blocks(runner._terminal_blocks, bounds=bounds, capture_limit=forest_limit)
     captures.append(terminal)

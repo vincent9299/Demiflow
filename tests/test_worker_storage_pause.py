@@ -189,6 +189,9 @@ def test_pause_keeps_control_live_while_original_callback_finishes_its_real_writ
             @property
             def pending_calls(self):
                 return calls.pending
+            @property
+            def physical_calls_pending(self):
+                return bool(calls.jobs)
             def poll(self):
                 return calls.poll(wait_for=False)
         worker._kernels = {('operator', 'partition'): Kernel()}

@@ -522,6 +522,7 @@ class ConcurrentCalls:
             self.jobs.clear()
             self._call_states.clear()
             self._charges.clear()
+            self._deferred_restore = None
         for _, release in growth:
             release()
         self.bytes_in_flight = 0

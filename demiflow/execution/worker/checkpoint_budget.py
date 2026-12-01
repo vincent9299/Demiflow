@@ -423,8 +423,7 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
         elif pending_image_capability(spec) is not None:
             if chunk_policy is not None:
                 return None  # Pending independent calls do not prove chunk replay independence.
-        elif (dynamic is not None and not spec.configuration.get('material_output')
-                and invocation_output_bound(spec, bounds=bounds) is not None
+        elif (dynamic is not None and invocation_output_bound(spec, bounds=bounds) is not None
                 and all(port.requirement == 'incremental' for port in spec.inputs)):
             # Quiescent remains mandatory for every unproved pending owner.
             # Capturing an attempt-only image does not authorize its recovery.
