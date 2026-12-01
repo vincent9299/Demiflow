@@ -3,7 +3,8 @@
 The journal is real; the content-addressed store is the D lane's bounded unit
 fixture. Real workbench/browser coverage lives in execution_binding_browser.
 """
-from test_runtime_v3_d import ACTION, env, compile_programs, current_program_bounds, make_physical, _stage_graph
+from test_runtime_v3_d import ACTION, env, compile_programs, current_program_bounds, _stage_graph
+from test_work_completion_contract import make_physical
 from demiflow.execution.seal import plan as seal
 
 

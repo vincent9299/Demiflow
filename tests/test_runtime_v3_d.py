@@ -716,10 +716,11 @@ def test_d012(env):
 
 # --- D013 -------------------------------------------------------------------
 def test_d013(env):
+    from test_work_completion_contract import make_physical as current_physical
     bounds = current_program_bounds(env.action)
     compiled = compile_programs(env.action, bounds=bounds)
     graph = compiled.graph
-    physical = make_physical(ACTION, graph, env.store, bounds=bounds)
+    physical = current_physical(ACTION, graph, env.store, bounds=bounds)
     staged = _stage_graph(env.action, compiled, env.store, bounds=bounds)
     sealed = seal.seal_dataflow(env.action, staged, physical, store=env.store)
     loaded_graph, loaded_physical, loaded_sealed = seal.load_dataflow(
@@ -730,6 +731,13 @@ def test_d013(env):
     # The old shallow unit graph budget cannot decode current compiled owner facts.
     _code_error(lambda: seal.load_dataflow(env.run_dir, ACTION, store=env.store,
                 bounds=replace(bounds, max_depth=8)), 'BUDGET_EXCEEDED')
+    # Legacy physical carriers remain read-only; a new fixture is not permission
+    # to turn a previously sealed v3 plan back into an executable DTO.
+    legacy = make_physical(ACTION, graph, env.store, bounds=bounds)
+    from demiflow.execution.contracts.dataflow_codec import decode_wire, encode_wire
+    legacy_wire = encode_wire(legacy, type_name='PhysicalDataflow', bounds=bounds)
+    _code_error(lambda: decode_wire(legacy_wire, type_name='PhysicalDataflow', bounds=bounds),
+                'INCOMPATIBLE_HISTORY')
     # wrong action refused
     _code_error(lambda: seal.load_dataflow(env.run_dir, "action-other", store=env.store, bounds=bounds),
                 "INCOMPATIBLE_HISTORY")
@@ -742,7 +750,7 @@ def test_d013(env):
     action3 = RunAction(env.run, 'action-partial', {'kind': 'dataflow'})
     compiled3 = compile_programs(action3, bounds=bounds)
     graph3 = compiled3.graph
-    physical3 = make_physical('action-partial', graph3, env.store, bounds=bounds)
+    physical3 = current_physical('action-partial', graph3, env.store, bounds=bounds)
     staged3 = _stage_graph(action3, compiled3, env.store, bounds=bounds)
     sealed3 = seal.seal_dataflow(action3, staged3, physical3, store=env.store)
     env.store._path(sealed3.programs[0].key).unlink()
