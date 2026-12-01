@@ -1,0 +1,70 @@
+{
+  "requests": [
+    {
+      "body": {
+        "input": "A",
+        "media": "data:image/png;base64,AQID"
+      },
+      "protocol": "chat"
+    },
+    {
+      "body": {
+        "input": "B"
+      },
+      "protocol": "chat"
+    },
+    {
+      "body": {
+        "input": "C"
+      },
+      "protocol": "chat"
+    }
+  ],
+  "source_commit": "f233485f3ecd8726d9727fa3a6136977dae8cd8c",
+  "source_file_sha256": "bd947486b04fcc00137e62c1d8ce8b0419e723ceea551628f2d1052933f32895",
+  "sql_sha256": "48d691995df8762bfb473eef409201702897e052d60a00d165891ffa73b889c7",
+  "tables": {
+    "calls": [
+      [
+        "6edf9c00986de8ab5cafeab8e439d77f0c05326243300ae17d736505a4c0e1f5",
+        "{\"body\":{\"input\":\"A\",\"media\":{\"data_uri_chars\":26,\"data_uri_sha256\":\"8a37c75fc31bfff9652678f50164cf27b31c787b8a946f87f1cd3cbf61365db1\",\"media_type\":\"image/png\"}},\"protocol\":\"chat\"}",
+        "{\"body\":{\"value\":\"old complete\"},\"status_code\":200,\"usage\":{\"total_tokens\":7}}",
+        null,
+        null
+      ],
+      [
+        "dd9fc758f53398bf67a04e38764f04907469da687244aac346b9a9cb1931088c",
+        "{\"body\":{\"input\":\"B\"},\"protocol\":\"chat\"}",
+        null,
+        "{\"call\":{\"partial_body\":\"not a complete response\",\"request_sent\":true},\"detail\":\"connection outcome unknown\",\"type\":\"TimeoutError\"}",
+        null
+      ],
+      [
+        "f5a303bb6b6bea2fca2ec8b47a416b2225b8a258de83b1c0cea6fe3bdedc4a90",
+        "{\"body\":{\"input\":\"C\"},\"protocol\":\"chat\"}",
+        "{\"body\":{\"error\":\"capacity\"},\"status_code\":429}",
+        null,
+        null
+      ]
+    ],
+    "journal_state": [
+      [
+        "request_count",
+        "4"
+      ]
+    ],
+    "recovery_events": [
+      [
+        "http-retry:6edf9c00986de8ab5cafeab8e439d77f0c05326243300ae17d736505a4c0e1f5:1",
+        "6edf9c00986de8ab5cafeab8e439d77f0c05326243300ae17d736505a4c0e1f5",
+        "native-http-retry",
+        "Explicit HTTP 503 retry policy; max_attempts=3",
+        1730000000.25,
+        "{\"body\":{\"input\":\"A\",\"media\":{\"data_uri_chars\":26,\"data_uri_sha256\":\"8a37c75fc31bfff9652678f50164cf27b31c787b8a946f87f1cd3cbf61365db1\",\"media_type\":\"image/png\"}},\"protocol\":\"chat\"}",
+        null,
+        1,
+        "{\"body\":{\"error\":\"busy\"},\"status_code\":503}"
+      ]
+    ]
+  }
+}

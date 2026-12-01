@@ -23,8 +23,13 @@ from demiflow.operator_llm.call_ref import (
 from demiflow.operator_llm.errors import PromptBudgetExceededError
 from demiflow.operator_llm.journal import UncertainPromptCall, canonical, request_key
 from demiflow.operator_llm.sqlite_journal import (
-    SQLitePromptJournal, _BatchItem, _DatabaseLease, _LEASE_INSERT, _process_start,
+    SQLitePromptJournal,
 )
+
+from demiflow.execution.journal.request_history import (
+    _BatchItem, _DatabaseLease, _LEASE_INSERT, _process_start, HistoryRequest,
+)
+from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 
 def options(**overrides):
@@ -33,7 +38,7 @@ def options(**overrides):
 
 def one_batch(journal, operations, shard_index=0):
     """Run exactly these operations through one deterministic commit attempt."""
-    shard = journal._shards[shard_index]
+    shard = journal._history._shards[shard_index]
     items = []
     for operation, payload, size in operations:
         shard._bytes.reserve(size, shard._stopped)
@@ -210,7 +215,7 @@ def test_empty_throughput_enables_batching_and_validates_shards(tmp_path):
     journal = SQLitePromptJournal(path, throughput={})
     assert journal.reserve({'item': 1})
     journal.close()
-    assert journal._shards[0]._batch_thread is None
+    assert journal._history._shards[0]._batch_thread is None
     with sqlite3.connect(path) as db:
         assert db.execute('PRAGMA journal_mode').fetchone()[0].lower() == 'delete'
         assert db.execute('PRAGMA synchronous').fetchone()[0] == 2
@@ -226,7 +231,7 @@ def test_database_lease_stores_owner_and_replaces_dead_writer(tmp_path):
     request = {'item': 'dead-owner'}
     key = request_key(request)
     journal = SQLitePromptJournal(path, throughput=options())
-    journal._connect()
+    journal._history._connect()
     # A dead process left an unanswered reservation and its lease row behind.
     with sqlite3.connect(path) as db:
         db.execute('INSERT INTO calls(request_key,request_json) VALUES (?,?)', (key, canonical(request)))
@@ -275,7 +280,7 @@ def test_legacy_writer_lease_table_and_calls_are_migrated(tmp_path):
         db.execute('CREATE TABLE writer_leases (request_key TEXT PRIMARY KEY, owner_token TEXT NOT NULL)')
         db.execute('INSERT INTO writer_leases VALUES (?,?)', (key, 'legacy-token'))
     journal = SQLitePromptJournal(path, throughput=options())
-    journal._connect()
+    journal._history._connect()
     with sqlite3.connect(path) as db:
         leases = {row[1] for row in db.execute('PRAGMA table_info(writer_leases)')}
         calls = {row[1] for row in db.execute('PRAGMA table_info(calls)')}
@@ -298,14 +303,16 @@ def test_partial_batch_failure_keeps_other_rows_and_no_leak(tmp_path):
     blocked = {'item': 'already-reserved'}
     blocked_key = request_key(blocked)
     assert journal.reserve(blocked)
-    shard = journal._shards[0]
+    shard = journal._history._shards[0]
     operations = []
     for request in [blocked, *({'item': f'fresh-{i}'} for i in range(4))]:
         key, metadata = request_key(request), canonical(request)
         lease = _DatabaseLease(uuid.uuid4().hex) if key == blocked_key else shard._lease(key)
         operations.append(('reserve', (key, metadata, lease, None), len(metadata) + len(key)))
     items = one_batch(journal, operations)
-    assert isinstance(items[0].future.exception(), UncertainPromptCall)
+    assert isinstance(items[0].future.exception(), DataflowError)
+    assert items[0].future.exception().code == 'UNKNOWN_EFFECT'
+    assert not items[0].future.exception().retryable
     assert all(item.future.result() is True for item in items[1:])
     assert journal.stats() == {'requests': 5, 'responses': 0, 'uncertain': 5}
     with sqlite3.connect(path) as db:
@@ -321,7 +328,7 @@ def test_partial_batch_failure_keeps_other_rows_and_no_leak(tmp_path):
 def test_failed_batch_commit_fails_every_future_and_keeps_memory_consistent(tmp_path):
     path = tmp_path / 'calls.sqlite'
     journal = SQLitePromptJournal(path, throughput=options())
-    shard = journal._shards[0]
+    shard = journal._history._shards[0]
     requests = [{'item': f'batch-{i}'} for i in range(3)]
     operations = []
     for request in requests:
@@ -351,19 +358,21 @@ def test_failed_batch_commit_fails_every_future_and_keeps_memory_consistent(tmp_
 def test_fresh_reservation_conflict_rolls_back_its_half_write(tmp_path):
     path = tmp_path / 'calls.sqlite'
     journal = SQLitePromptJournal(path, throughput=options())
-    journal._connect()
+    journal._history._connect()
     fresh = {'item': 'fresh-conflict'}
     fresh_key = request_key(fresh)
     # The key has no calls row yet, but another live process already owns it.
     with sqlite3.connect(path) as db:
         db.execute(_LEASE_INSERT, (fresh_key, 'other-owner', os.getpid(), _process_start(os.getpid())))
-    shard = journal._shards[0]
+    shard = journal._history._shards[0]
     peers = [{'item': f'peer-{index}'} for index in range(2)]
     operations = [('reserve', (fresh_key, canonical(fresh), _DatabaseLease(uuid.uuid4().hex), None), 100)]
     operations += [('reserve', (request_key(peer), canonical(peer), shard._lease(request_key(peer)), None), 100)
                    for peer in peers]
     items = one_batch(journal, operations)
-    assert isinstance(items[0].future.exception(), UncertainPromptCall)
+    assert isinstance(items[0].future.exception(), DataflowError)
+    assert items[0].future.exception().code == 'UNKNOWN_EFFECT'
+    assert not items[0].future.exception().retryable
     assert all(item.future.result() is True for item in items[1:])
     with sqlite3.connect(path) as db:
         # The half-written calls row is gone, the live lease is untouched, and
@@ -410,7 +419,7 @@ def test_manifest_first_creation_rejects_a_competing_layout(tmp_path):
         def initialize(journal):
             barrier.wait()
             try:
-                journal._ensure_manifest()
+                journal._history._ensure_manifest()
                 outcome = 'ok'
             except ValueError:
                 outcome = 'conflict'
@@ -444,7 +453,7 @@ def test_manifest_first_creation_is_idempotent_for_one_layout(tmp_path):
     def initialize(journal):
         barrier.wait()
         try:
-            journal._ensure_manifest()
+            journal._history._ensure_manifest()
         except BaseException as exc:  # noqa: BLE001 - the test records any failure
             errors.append(exc)
 
@@ -465,7 +474,7 @@ def test_completion_failure_rolls_back_one_save_and_keeps_writer_alive(tmp_path)
     journal = SQLitePromptJournal(path, throughput=options())
     request = {'item': 'completion-failure'}
     assert journal.reserve(request)
-    shard = journal._shards[0]
+    shard = journal._history._shards[0]
     real_references = shard._references_at
 
     def broken(key, attempt):
@@ -590,7 +599,7 @@ def _shard_groups(journal, count):
     groups, index = {}, 0
     while len(groups) < count:
         request = {'item': f'sharded-{index}'}
-        shard = journal._for_key(request_key(request))
+        shard = journal._history._for_key(request_key(request))
         groups.setdefault(id(shard), (shard, []))[1].append(request)
         index += 1
         assert index < 10_000
@@ -627,7 +636,7 @@ def test_sharded_requeue_retry_completes_remaining_shards(tmp_path):
     # The wrapper executes shard groups in sorted-key order; break the last one.
     reopened = {}
     for key in sorted(keys):
-        shard = journal._for_key(key)
+        shard = journal._history._for_key(key)
         reopened.setdefault(id(shard), shard)
     failing = list(reopened.values())[-1]
     real = failing.requeue_uncertain

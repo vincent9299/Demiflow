@@ -143,5 +143,6 @@ def private_prompt_request(service, command, request):
         raise PromptBudgetExceededError('Operator LLM request budget exhausted') from error
     # No refund or cross-database atomicity claim. Original SQLite owns the HTTP
     # lease/retry decision and response; run admission only precedes that work.
-    reserved = journal.reserve_http_retry(request, **options) if retry else journal.reserve(request)
+    reserved = (journal.reserve_http_retry(request, **options, memory_admission=service.control_memory_port())
+                if retry else journal.reserve(request))
     return NativeJournalReply(command.operation_id, bool(reserved), None)
