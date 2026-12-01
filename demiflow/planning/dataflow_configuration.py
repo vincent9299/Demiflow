@@ -242,7 +242,7 @@ SOURCE_KEYS: Mapping[str, frozenset] = {
     'file': frozenset({'kind', 'format', 'paths', 'options'}),
     'sql': frozenset({'kind', 'sql', 'options', 'connection_factory'}),
     'lance': frozenset({'kind', 'query', 'key_only'}),
-    'materialized': frozenset({'kind', 'row_count', 'reference'}),
+    'materialized': frozenset({'kind', 'row_count', 'reference', 'record_material_refs_max'}),
     'iterable': frozenset({'kind', 'factory'}),
     'datasource': frozenset({'kind', 'datasource'}),
     'literal_empty': frozenset({'kind'}),

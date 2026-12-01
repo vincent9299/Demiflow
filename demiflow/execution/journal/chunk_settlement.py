@@ -17,7 +17,7 @@ def _unchanged(db, action, generation):
         raise RecoveryContractError('Scope takeover changed its original current generation')
 
 
-def _closed(db, scope, source_works):
+def _closed(journal, db, scope, source_works):
     if (db.execute("SELECT 1 FROM runtime_artifact_scope_producers WHERE scope_id=? AND status!='retired' LIMIT 1",
                    (scope,)).fetchone()
             or db.execute('SELECT 1 FROM runtime_dataflow_staging s LEFT JOIN runtime_dataflow_settlements d '
@@ -40,7 +40,9 @@ def _closed(db, scope, source_works):
         if binding is not None:
             value = json.loads(binding[0])
             if (value['boot_id'], value['work_id'], value['assignment_epoch']) == (boot, work, epoch):
-                return False
+                from .chunk_custody import _cleanup
+                if not _cleanup(journal, db, raw):
+                    return False
     return True
 
 
@@ -112,7 +114,7 @@ def reconcile(journal, fence, action_id, *, limit=64, deadline):
             continue
         with journal.execution_guard(fence) as db:
             _unchanged(db, action_id, generation)
-            if not _closed(db, scope, source_works):
+            if not _closed(journal, db, scope, source_works):
                 continue
             qualified = []
             for op, owner, role, ref in operations:

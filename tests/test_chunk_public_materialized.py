@@ -65,7 +65,7 @@ def test_material_sidecar_bound_covers_original_record_codec_and_unknown_handle(
     from demiflow.execution.sources.materialized_input import materialized_record_materials_bound
     from demiflow.execution.outputs.dataflow_handles import StoredMaterializedHandle
     from demiflow.execution.contracts.dataflow import ArtifactRef, Record, MAX_RECORD_MATERIAL_REFS
-    from demiflow.execution.contracts.record_codec import encode_frame, retained_record_bytes
+    from demiflow.execution.contracts.record_codec import encode_frame, retained_record_bytes, row_bytes
     from demiflow.execution.worker.checkpoint_budget import _closed_row_sizes
     from test_runtime_v3_x import make_bounds
     from demiflow.planning.dataflow_policy import resolve_runtime_policy, RECOVERY_LIMITS
@@ -82,7 +82,8 @@ def test_material_sidecar_bound_covers_original_record_codec_and_unknown_handle(
     refs = tuple(ArtifactRef(f'{index:064x}', 2**63 - 1, 's' * 128, f'{index:064x}', '\x01' * 256)
                  for index in range(MAX_RECORD_MATERIAL_REFS))
     record = Record('f' * 64, {'index': 2**63 - 1, 'dataflow_task': {'group': 'f' * 128,
-        'ordinal': 2**63 - 1}}, None, {'id': 1}, 32, 2**63 - 1, material_refs=refs)
+        'ordinal': 2**63 - 1}}, None, {'id': 1}, row_bytes({'id': 1}, max_bytes=bounds.max_row_bytes),
+        2**63 - 1, material_refs=refs)
     frame, body, _, layout = _closed_row_sizes(bounds=bounds, policy=policy, material_refs=len(refs))
     assert len(encode_frame(record, bounds)) <= frame
     assert retained_record_bytes(record, bounds) <= body
@@ -90,9 +91,11 @@ def test_material_sidecar_bound_covers_original_record_codec_and_unknown_handle(
     assert frame > empty[0] and body > empty[1] and layout.metadata_bytes > empty[3].metadata_bytes
 
 
-def test_public_unproved_source_keeps_whole_parking(tmp_path):
-    # A finite custom iterator lacks the source owner's closed cursor/row proof.
-    with prepared(tmp_path, data.from_iter(lambda: iter([{'id': 1}])).select_columns(['id']),
-            limits=LIMITS, options={'max_active_workers': 1, 'default_partitions': 1}) as ex:
-        assert len(ex._physical.residency.simultaneous_groups) > 1
-        assert not ex._physical.chunk_policies
+def test_public_unproved_source_refuses_unproved_parking(tmp_path):
+    # An attempt-only iterator lacks a finite replayable source proof; a row
+    # count observed by sampling it cannot manufacture a legal one-Worker path.
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    with pytest.raises(DataflowError, match='RESOURCE_INFEASIBLE'):
+        with prepared(tmp_path, data.from_iter(lambda: iter([{'id': 1}])).select_columns(['id']),
+                limits=LIMITS, options={'max_active_workers': 1, 'default_partitions': 1}):
+            pytest.fail('Unknown source was admitted as a parked chunk')
