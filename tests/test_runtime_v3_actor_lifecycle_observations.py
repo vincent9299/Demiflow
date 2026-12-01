@@ -84,8 +84,8 @@ def test_declared_payload_limits_are_not_silently_shrunk():
     from demiflow.execution.seal.plan_facts import operation_facts
     from demiflow.forge.pipeline_policy import limits_with
     async def batch(rows): return rows
-    flow = data.from_items([{'x':1}]).flat_map(lambda row:[row,row]).batch_map(
-        batch, max_batch=2, concurrency=1, queue_depth=1)
+    flow = data.from_items([{'x':1}]).flat_map(lambda row:[row,row]).map_batches(
+        batch, batch_size=2, concurrency=1, queue_depth=1, batch_format='rows')
     facts = [operation_facts(op) for op in flow._plan.operations]
     limits = limits_with()
     with pytest.raises(ValueError, match='fixed residency'):
@@ -131,7 +131,7 @@ async def batch(rows: list[Output]) -> list[Output]:
 '''
     flow = '''from operators.custom import transform,batch
 def run(*,source,target):
-    result=data.read_lance(source['uri'], version=source['version'], columns=['case_id']).flat_map(transform).batch_map(batch,max_batch=2,concurrency=1,queue_depth=1).materialize()
+    result=data.read_lance(source['uri'], version=source['version'], columns=['case_id']).flat_map(transform).map_batches(batch,batch_size=2,batch_format='rows',concurrency=1,queue_depth=1).materialize()
     return result.write_lance(target['uri'],mode='create',return_receipt=True)
 '''
     if not supported:

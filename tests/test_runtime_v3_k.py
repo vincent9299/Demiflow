@@ -466,7 +466,7 @@ def test_k003():
         list(kdf.invoke_batch(s, records, instance=lambda b: b, services=svc_tight))
     assert exc.value.code == "BUDGET_EXCEEDED"
 
-    s = spec("BatchMapOp")
+    s = spec("MapBatchesOp", {"batch_format": "rows"})
     out = list(kdf.invoke_batch(s, records, instance=lambda b: [{"sum": sum(r["v"] for r in b)}], services=svc))
     assert rows_of(out) == [{"sum": 3}]
 
@@ -855,7 +855,7 @@ def test_k019():
 # ---------------------------------------------------------------------------
 def test_k020():
     svc = services(programs={"fn": program(lambda b: [{"v": r["v"]} for r in b])})
-    s = spec("BatchMapOp", {"program": "fn", "max_batch": 4}, inputs=[InputPort("input", "incremental")])
+    s = spec("MapBatchesOp", {"program": "fn", "batch_size": 4, "batch_format": "rows"}, inputs=[InputPort("input", "incremental")])
     kernel = OperatorKernel(s, services=svc, partition_id="p0")
     kernel.start()
     list(kernel.push("input", rec({"v": 1})))

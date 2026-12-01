@@ -17,8 +17,8 @@ async def _batch_rows(rows):
 
 @pytest.mark.parametrize('control', ['cut', 'receipt'])
 def test_idle_cut_control_keeps_due_batch_until_resume(tmp_path, monkeypatch, control):
-    dataset = data.from_items([{'x': 1}, {'x': 2}]).batch_map(
-        _batch_rows, max_batch=3, concurrency=1, flush_interval=10)
+    dataset = data.from_items([{'x': 1}, {'x': 2}]).map_batches(
+        _batch_rows, batch_size=3, concurrency=1, flush_interval=10, batch_format='rows')
     # Reuse the real lease/journal/worker fixture with a real batch program.
     # Only the external clock is controlled; compiler, kernels, transport,
     # snapshots, peer bytes and per-record ACKs are all original implementations.

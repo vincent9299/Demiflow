@@ -188,7 +188,7 @@ def multiworker_barrier(fx, fault=None):
         raise ValueError('multiworker_barrier uses the original nonfinal ACK boundary')
     from demiflow import data
     def build():
-        left = data.from_items([{'seed':0}]).flat_map(_expand).batch_map(_batch,max_batch=4)
+        left = data.from_items([{'seed':0}]).flat_map(_expand).map_batches(_batch,batch_size=4, batch_format='rows')
         empty = data.from_items([{'k':0,'i':99}]).filter(_empty)
         right = data.from_items([{'k':0,'j':j} for j in range(3)])
         return left.union(empty).join(right,on='k')

@@ -138,3 +138,20 @@ def test_over_budget_fixed_batch_is_rejected_before_call_without_splitting(tmp_p
         with RunContext.start(tmp_path / 'run', limits={'max_row_bytes': 65536, 'max_batch_bytes': 65536}):
             data.from_items([{'value': 'x' * 40000}, {'value': 'y' * 40000}]).map_batches(
                 must_not_invoke_batch, batch_size=2, batch_format='rows').run()
+
+
+@pytest.mark.parametrize('name', ['batch_map', 'add_column'])
+def test_old_batch_and_column_entry_cannot_start_business(name):
+    from demiflow.data import plan
+    from demiflow.planning.dataflow_registry import operator_registry
+    assert not hasattr(data.range(1), name)
+    retired_kind = 'BatchMapOp' if name == 'batch_map' else 'AddColumnOp'
+    assert not hasattr(plan, retired_kind) and retired_kind not in operator_registry()
+
+
+def test_batch_returned_columns_replace_special_column_configuration(tmp_path):
+    with RunContext.start(tmp_path / 'run'):
+        result = data.range(3).map_batches(lambda rows: [dict(row, twice=row['id']*2)
+            for row in rows for _ in range(2)], batch_size=2, batch_format='rows').take_all(
+                max_rows=6, max_bytes=65536)
+    assert result == [{'id': i, 'twice': i*2} for i in range(3) for _ in range(2)]

@@ -67,8 +67,8 @@ def test_the_minimum_holds_one_call_whatever_the_declared_concurrency(build, kin
 
 
 def test_batch_calls_keep_a_full_window_per_slot():
-    kernel, *_ = _compiled(data.from_items([{'i': 1}]).batch_map(_same_batch, max_batch=2, concurrency=4),
-                           'BatchMapOp')
+    kernel, *_ = _compiled(data.from_items([{'i': 1}]).map_batches(_same_batch, batch_size=2, concurrency=4, batch_format='rows'),
+                           'MapBatchesOp')
     assert kernel.configuration.get('concurrency') == 4
     assert 'call_input_min_bytes' not in kernel.configuration
     assert 'call_output_min_bytes' not in kernel.configuration

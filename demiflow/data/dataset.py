@@ -27,9 +27,7 @@ from ..operator_llm import packing as _prompt_packing
 from .datasink import Datasink
 from .plan import (
     AggregateOp,
-    AddColumnOp,
     AsyncMapOp,
-    BatchMapOp,
     BoundMapOp,
     CallableSpec,
     DropColumnsOp,
@@ -578,57 +576,6 @@ class Dataset:
         )
 
 
-    @_flow_api("batch_map", datasets=("self",), callable="fn", execution="stream")
-    def batch_map(
-        self,
-        fn: Callable[..., Any],
-        *,
-        max_batch: int,
-        flush_interval: Optional[float] = None,
-        concurrency: int = 1,
-        queue_depth: Optional[int] = None,
-        catch: Optional[tuple] = None,
-        label: Optional[str] = None,
-        hard_timeout: Optional[float] = None,
-        checkpoint=None,
-        checkpoint_operator: Optional[str] = None,
-        checkpoint_lease_s: float = 300.0,
-        node_concurrency: int | None = None, concurrency_group: str | None = None,
-    ) -> "Dataset":
-        """Append a batching async transformation（引擎攒批，2026-09-14）。
-
-        fn(list[row]) -> list[row] | None。引擎在级前把连续行攒成批：
-        条数满 max_batch / 首行起 flush_interval 秒 / 上游 EOF 三触发；
-        批输出经既有 list 展开扇出，批调用异常按 catch 整批计 miss 并
-        记入 stats.dead_batches（幂等重跑即重试）。动机与契约详见
-        plan.BatchMapOp；惰性路径遇到本算子将显式拒绝（同 AsyncMapOp）。
-        """
-        from demiflow.execution.compiler_support.capabilities import require_action
-        require_action('batch_map', dict(checkpoint=checkpoint,
-            checkpoint_operator=checkpoint_operator, checkpoint_lease_s=checkpoint_lease_s))
-        from .plan import _validate_execution_limits
-        _validate_execution_limits(concurrency, node_concurrency, concurrency_group)
-        from .flow_contract import normalize_stream_parameters
-        policy = normalize_stream_parameters(dict(max_batch=max_batch, flush_interval=flush_interval,
-            concurrency=concurrency, queue_depth=queue_depth, hard_timeout=hard_timeout), batch=True, effective=False)
-        import inspect
-        owner = fn.__self__ if inspect.ismethod(fn) else fn
-        owns_instance = not inspect.isclass(owner) and not (inspect.isfunction(owner) or inspect.isbuiltin(owner))
-        operation = BatchMapOp(
-            CallableSpec.create(fn.__call__ if owns_instance and not inspect.ismethod(fn) else fn),
-            policy['max_batch'],
-            policy['flush_interval'],
-            policy['concurrency'],
-            policy['queue_depth'],
-            tuple(catch) if catch is not None else (),
-            label,
-            policy['hard_timeout'],
-            node_concurrency=node_concurrency, concurrency_group=concurrency_group,
-        )
-        return Dataset(
-            self._source, self._plan.append(operation), self._executor,
-            self._stages + ((owner,) if owns_instance else ()),
-        )
 
     # map_stage 已于 2026-09-07 移除：actor 形态输入由 map_async 多态承接
     # （策略随对象、显式 kwargs 覆盖、记入计划算子表供 aclose）。注入
@@ -1554,21 +1501,6 @@ class Dataset:
         operation = RenameColumnsOp(normalized)
         return Dataset(self._source, self._plan.append(operation), self._executor, self._stages)
 
-    def add_column(
-        self, col: str, fn: Callable[..., Any], *,
-        batch_format: Optional[str] = "pandas", backend_options=None,
-    ) -> "Dataset":
-        """Append a lazy batch callable that computes one new column."""
-        column = str(col or "")
-        if not column:
-            raise ValueError(
-                "Dataset.add_column requires a non-empty column name"
-            )
-        operation = AddColumnOp(
-            column, CallableSpec.create(fn), _batch_format(batch_format),
-            parse_native_options(backend_options, family="batch_transform"),
-        )
-        return Dataset(self._source, self._plan.append(operation), self._executor)
 
     @_flow_api("sample", datasets=("self",))
     def random_sample(
@@ -1752,9 +1684,6 @@ class Dataset:
             elif kind is RenameColumnsOp and names is not None:
                 mapping = operation.names
                 names = tuple(mapping.get(name, name) for name in names) if isinstance(mapping, Mapping) else tuple(mapping)
-            elif kind is AddColumnOp and names is not None:
-                if operation.column not in names:
-                    names = (*names, operation.column)
             elif kind not in (FilterOp, LimitOp, RandomSampleOp, SortOp,
                               RepartitionOp, RandomShuffleOp, RandomizeBlockOrderOp):
                 names = None

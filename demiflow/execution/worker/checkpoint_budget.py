@@ -73,7 +73,7 @@ class WorkCheckpointWindow:
 
 
 _SCALAR_KINDS = frozenset({'union', 'MapOp', 'BoundMapOp', 'FlatMapOp', 'FilterOp', 'SelectColumnsOp',
-                         'DropColumnsOp', 'RenameColumnsOp', 'AddColumnOp', 'RandomSampleOp'})
+                         'DropColumnsOp', 'RenameColumnsOp', 'RandomSampleOp'})
 
 
 def _block_description(*, output, spec, partition, index=0):

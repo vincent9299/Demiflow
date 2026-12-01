@@ -15,7 +15,7 @@ def fuse_single_worker_dag(graph, stages, *, policy, bounds, hosts):
         return stages
     if any('graph_route' in node.kernel.configuration for node in graph.nodes):
         return stages  # Declared reader partitions have independent identities.
-    concurrent = any(node.kernel.kind in {'AsyncMapOp','BatchMapOp','StreamGroupBatchesOp'}
+    concurrent = any(node.kernel.kind in {'AsyncMapOp','StreamGroupBatchesOp'}
         or node.kernel.configuration.get('streaming_map')
         or node.kernel.configuration.get('concurrency',1) != 1
         or node.kernel.configuration.get('flush_interval') for node in graph.nodes)

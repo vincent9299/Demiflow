@@ -8,29 +8,6 @@ from typing import Any
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 
-def single_row_batch(
-    row: Mapping[str, Any], batch_format: str, bounds
-) -> tuple[Any, int]:
-    from demiflow.execution.contracts.record_codec import admit_batch_conversion
-    admit_batch_conversion([row], 'pandas' if batch_format == 'default' else batch_format,
-        schema=None, bounds=bounds)
-    if batch_format in ("default", "pandas"):
-        import pandas as pd
-
-        frame = pd.DataFrame([dict(row)])
-        return frame, int(frame.memory_usage(deep=True).sum())
-    if batch_format == "pyarrow":
-        import pyarrow as pa
-
-        table = pa.Table.from_pylist([dict(row)])
-        return table, table.nbytes
-    raise DataflowError("UNSUPPORTED_CAPABILITY", "unknown batch_format", context={"format": batch_format})
-
-def batch_values(result: Any) -> list[Any]:
-    if hasattr(result, "to_pylist"):
-        return list(result.to_pylist())
-    return list(result)
-
 def rows_to_batch(
     rows: list[dict[str, Any]], batch_format: str, bounds, *, schema=None
 ) -> tuple[Any, int]:

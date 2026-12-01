@@ -55,7 +55,7 @@ class RecoveryRows:
             for value in iterator:
                 kernel._services.check_stop()
                 # The old batch actor hook permits lists of input rows.
-                rows = value if kernel._spec.kind in {'BatchMapOp', 'MapBatchesOp'} and type(value) is list else (value,)
+                rows = value if kernel._spec.kind == 'MapBatchesOp' and type(value) is list else (value,)
                 for row in rows:
                     if ordinal >= kernel._services.bounds.max_output_rows:
                         raise DataflowError('BUDGET_EXCEEDED', 'recovery inputs exceed original row bound')

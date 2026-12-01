@@ -121,7 +121,7 @@ def test_shared_recovery_waits_live_drain_before_timed_batch_tail(tmp_path):
             'max_row_bytes':1024**2,'max_batch_bytes':1024**2}):
         rows=(data.from_items([{'id':i,'visits':0} for i in range(4)])
             .map_async(actor,concurrency=2).map_async(actor,concurrency=2)
-            .batch_map(batch_rows,max_batch=3,concurrency=1,flush_interval=.01)
+            .map_batches(batch_rows,batch_size=3,concurrency=1,flush_interval=.01, batch_format='rows')
             .materialize().take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert sorted(rows,key=lambda r:r['id'])==[
         {'id':i,'visits':2} for i in [0,1,2,3,101,102]]
@@ -173,7 +173,7 @@ def test_shared_recovery_branch_does_not_wait_for_unrelated_batch_tail(tmp_path)
             data.local_execution(workers=6,partitions=1):
         base=data.from_items([{'id':i,'visits':0} for i in range(2)]).map_async(actor,concurrency=2)
         left=base.map_async(actor,concurrency=2)
-        right=base.batch_map(batch_rows,max_batch=3,concurrency=1,flush_interval=.01)
+        right=base.map_batches(batch_rows,batch_size=3,concurrency=1,flush_interval=.01, batch_format='rows')
         rows=left.union(right).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted((r['id'],r['visits']) for r in rows)==[(i,v) for i in [0,1,101,102] for v in [1,2]]
     events=[json.loads(v) for v in (tmp_path/'events').read_text().splitlines()]

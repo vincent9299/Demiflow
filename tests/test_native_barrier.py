@@ -114,8 +114,8 @@ async def batch_identity(rows):
 
 def test_fixed_batch_spans_barriers_without_checkpoint_flush(tmp_path):
     with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 2, 'checkpoint_interval_ms': 60000}) as run:
-        result = data.from_items([{'id': i} for i in range(11)]).batch_map(
-            batch_identity, max_batch=3, concurrency=1).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
+        result = data.from_items([{'id': i} for i in range(11)]).map_batches(
+            batch_identity, batch_size=3, concurrency=1, batch_format='rows').materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert result == [{'id': i, 'group': list(range(i//3*3, min(11, i//3*3+3)))} for i in range(11)]
     facts = RunJournal(tmp_path/'run').execution_commits('action-1')
     assert 2 <= len(facts) <= 6

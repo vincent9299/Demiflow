@@ -20,7 +20,7 @@ def mapped(rows, kind, callback, **options):
     source = data.from_items(rows)
     options = dict(concurrency=1, queue_depth=1, label='probe', **options)
     if kind == 'batch':
-        return source.batch_map(callback, max_batch=2, **options)
+        return source.map_batches(callback, batch_size=2, **options, batch_format='rows')
     return source.map_async(callback, **options)
 
 

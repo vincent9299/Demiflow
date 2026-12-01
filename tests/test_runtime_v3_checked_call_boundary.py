@@ -29,7 +29,7 @@ def test_real_call_rejects_wrong_value_before_sink_commit(tmp_path,kind,invalid)
     async def awaiting(row):return result(row)
     def batch(rows):return [result(row) for row in rows]
     rows=data.from_items([{'x':'wrong' if invalid=='input' else 1}])
-    ds=rows.map(result) if kind=='sync' else rows.map_async(awaiting,concurrency=1) if kind=='await' else rows.batch_map(batch,max_batch=2)
+    ds=rows.map(result) if kind=='sync' else rows.map_async(awaiting,concurrency=1) if kind=='await' else rows.map_batches(batch,batch_size=2, batch_format='rows')
     ds=checked(ds,batch=kind=='batch')
     target=tmp_path/'out.lance'
     with pytest.raises(RuntimeContractError,match='expected int'):

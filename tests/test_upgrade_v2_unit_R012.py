@@ -56,8 +56,8 @@ def test_grouped_crash_recovers_pending_groups_exactly_once(tmp_path, monkeypatc
 def test_timed_batch_crash_recovers_pending_window_exactly_once(tmp_path, monkeypatch):
     items = [{'id': i} for i in range(12)]
     def build():
-        return data.from_items(items).batch_map(batch_identity, max_batch=3, flush_interval=10)
-    rows, images = _recover(tmp_path, monkeypatch, build, kind='BatchMapOp',
+        return data.from_items(items).map_batches(batch_identity, batch_size=3, flush_interval=10, batch_format='rows')
+    rows, images = _recover(tmp_path, monkeypatch, build, kind='MapBatchesOp',
         pending=lambda image: bool(image['batch']))
     assert any(image['batch'] and 0 <= image['batch_remaining_ms'] <= 10000 for image in images)
     assert sorted(row['id'] for row in rows) == list(range(12)) and len(rows) == 12

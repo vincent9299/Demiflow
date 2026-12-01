@@ -38,8 +38,6 @@ def infer_output_distribution(node, input_distributions, *, output_partitions):
     lineage = facts.get('field_lineage')
     if kind == 'DropColumnsOp':
         keep = not set(keys).intersection(spec.configuration['columns'])
-    elif kind == 'AddColumnOp':
-        keep = spec.configuration['column'] not in keys
     elif kind == 'RenameColumnsOp':
         names = spec.configuration['names']
         if not isinstance(names, Mapping):

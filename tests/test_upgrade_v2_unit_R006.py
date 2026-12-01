@@ -9,7 +9,7 @@ import pytest
 from demiflow import data
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.journal.run_journal import RunJournal
-from demiflow.execution.seal.sealed_plans import load_sealed_plan
+from demiflow.execution.seal.sealed_plans import load_execution_plan
 from _runtime_v3_buffer_recovery import images_at, crash_with_remainder, assert_prefix_unchanged
 
 
@@ -22,9 +22,9 @@ def _recover(tmp_path, monkeypatch, *, concurrency, count):
     items = [{'id': i} for i in range(count)]
     holders = []
     def execute():
-        return data.from_items(items).batch_map(batch_identity,
-            max_batch=3, concurrency=concurrency).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
-    with crash_with_remainder(monkeypatch, holders, kind='BatchMapOp',
+        return data.from_items(items).map_batches(batch_identity,
+            batch_size=3, concurrency=concurrency, batch_format='rows').materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
+    with crash_with_remainder(monkeypatch, holders, kind='MapBatchesOp',
             pending=lambda image: bool(image['batch'])) as fired:
         with pytest.raises(RuntimeError, match='crash after publication'):
             with RunContext.start(tmp_path / 'run', limits=limits) as run:
@@ -34,10 +34,10 @@ def _recover(tmp_path, monkeypatch, *, concurrency, count):
     before = [f for f in RunJournal(tmp_path / 'run').execution_commits('action-1')
               if f['status'] == 'acked']
     with RunContext.resume(ref) as resumed:
-        cut, snapshots = images_at(resumed, fired[0], 'BatchMapOp')
+        cut, snapshots = images_at(resumed, fired[0], 'MapBatchesOp')
         assert not cut['cut']['final'] and any(snapshot['batch'] for snapshot in snapshots)
-        sealed = load_sealed_plan(resumed.directory, 'action-1', version='v3')
-        specs = [node.kernel for node in sealed['graph'].nodes if node.kernel.kind == 'BatchMapOp']
+        sealed = load_execution_plan(resumed.directory, 'action-1')
+        specs = [node.kernel for node in sealed['graph'].nodes if node.kernel.kind == 'MapBatchesOp']
         assert len(specs) == 1 and specs[0].configuration['concurrency'] == concurrency
         for snapshot in snapshots:
             assert len(snapshot['batch']) < 3

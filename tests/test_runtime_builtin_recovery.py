@@ -289,7 +289,7 @@ def batch_graph():
     return (
         data.from_items(rows)
         .flat_map(expand)
-        .batch_map(fixed_batch, max_batch=7, concurrency=1, queue_depth=1)
+        .map_batches(fixed_batch, batch_size=7, concurrency=1, queue_depth=1, batch_format='rows')
         .materialize()
     )
 
@@ -359,9 +359,9 @@ def test_fixed_batch_cancel_does_not_confirm_source_or_publish_partial_output(tm
         with RunContext.start(
             tmp_path / "run", limits={"max_row_bytes": 4096, "max_batch_bytes": 8192}
         ):
-            data.from_items([{"id": i} for i in range(7)]).batch_map(
-                cancel_batch, max_batch=2, concurrency=1
-            ).materialize()
+            data.from_items([{"id": i} for i in range(7)]).map_batches(
+                cancel_batch, batch_size=2, concurrency=1
+            , batch_format='rows').materialize()
     journal = RunJournal(tmp_path / "run")
     assert journal.execution_status()["status"] == "cancelled"
     assert journal.execution_commits("action-1") == []
@@ -386,7 +386,7 @@ def test_fixed_batch_empty_and_short_eof_commit_exact_source(tmp_path, count):
     ):
         result = (
             data.from_items([{"id": i} for i in range(count)])
-            .batch_map(fixed_batch, max_batch=7, concurrency=1)
+            .map_batches(fixed_batch, batch_size=7, concurrency=1, batch_format='rows')
             .materialize()
             .take_all(max_rows=1_000_000, max_bytes=1024**3)
         )
@@ -411,6 +411,6 @@ def test_fixed_batch_native_aggregate_byte_limit_precedes_callback(tmp_path):
         ):
             data.from_items(
                 [{"id": i, "text": "x" * 2200} for i in range(4)]
-            ).batch_map(callback, max_batch=4, concurrency=1).materialize()
+            ).map_batches(callback, batch_size=4, concurrency=1, batch_format='rows').materialize()
     assert not Path(trace).exists()
     assert RunJournal(tmp_path / "run").execution_commits("action-1") == []

@@ -19,7 +19,7 @@ def test_local_exception_whitelist_preserves_qualified_identity(batch):
         return rows if batch else rows[0]
 
     ds = DataAPI().from_items([{'id': 0}, {'id': 1}])
-    ds = (ds.batch_map(callback, max_batch=1, catch=(Soft,)) if batch
+    ds = (ds.map_batches(callback, batch_size=1, catch=(Soft,), batch_format='rows') if batch
           else ds.map_async(callback, catch=(Soft,)))
     assert ds.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'id': 1}]
 

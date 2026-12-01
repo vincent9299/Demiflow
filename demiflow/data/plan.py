@@ -306,34 +306,6 @@ class AgentMapOp(MapOp):
 
 
 @dataclass(frozen=True)
-class BatchMapOp(LogicalOp):
-    """async 攒批算子（streaming 专用，2026-09-14）：引擎在级前攒批。
-
-    fn(list[row]) -> list[row] | None：一次调用消化 max_batch 行（条数
-    满 / flush_interval 到 / 尾部三触发），输出经既有 list 展开扇出。
-    机制动机：限速 API 按请求计费而批端点一次背 N 条——攒批把条目
-    吞吐从请求吞吐解耦（如 MediaWiki 50 题/次，配额杠杆 ×50）。批
-    调用异常按 catch 白名单整批计 miss，批内容记入 stats.dead_batches
-    供幂等重跑回收（账本续跑即重试，不设平台级 DLQ）。
-    惰性路径遇到本算子显式拒绝（与 AsyncMapOp 同款不对称）。
-    """
-    callable: CallableSpec
-    max_batch: int = 50
-    flush_interval: float | None = None   # 秒；首行入批起算的刷出窗口
-    concurrency: int = 1
-    queue_depth: int | None = None
-    catch: Tuple[type[BaseException], ...] = ()
-    label: str | None = None
-    hard_timeout: float | None = None     # 单批调用硬超时；同 AsyncMapOp
-    node_concurrency: int | None = field(default=None, kw_only=True)
-    concurrency_group: str | None = field(default=None, kw_only=True)
-    _execution_token: str | None = field(default=None, repr=False, compare=False, kw_only=True)
-
-    def __post_init__(self):
-        _initialize_execution_control(self)
-
-
-@dataclass(frozen=True)
 class EmbeddingMapOp(MapBatchesOp):
     """Native embeddings using the ordinary fixed-batch declaration and lifecycle."""
     model_contract: Mapping[str, Any] = field(default_factory=dict)
@@ -368,14 +340,6 @@ class DropColumnsOp(LogicalOp):
 @dataclass(frozen=True)
 class RenameColumnsOp(LogicalOp):
     names: Tuple[str, ...] | Mapping[str, str]
-
-
-@dataclass(frozen=True)
-class AddColumnOp(LogicalOp):
-    column: str
-    callable: CallableSpec
-    batch_format: str = "pandas"
-    native_options: NativeOptions | None = None
 
 
 @dataclass(frozen=True)
@@ -613,7 +577,7 @@ class StandardCallable:
 
 def is_stream_operation(operation) -> bool:
     """One dispatch predicate shared by streaming actions and checkpoint bridges."""
-    return isinstance(operation, (AsyncMapOp, BatchMapOp)) or (
+    return isinstance(operation, (AsyncMapOp, MapBatchesOp)) or (
         isinstance(operation, (MapOp, BoundMapOp)) and operation.stream_options is not None
     )
 
@@ -667,8 +631,6 @@ class RegisterDocumentsBatchOp(MapBatchesOp):
 class ReadDocumentsOp(MapOp):
     request: str = ''
     output: str = ''
-
-
 
 
 def actor_owner(target):

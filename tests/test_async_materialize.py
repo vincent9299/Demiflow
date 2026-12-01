@@ -153,7 +153,7 @@ def test_batch_materialize_reuses_complete_batches(tmp_path):
 
     cached = (
         data.from_items([{'i': i} for i in range(5)])
-        .batch_map(summarize, max_batch=2, concurrency=1)
+        .map_batches(summarize, batch_size=2, concurrency=1, batch_format='rows')
         .materialize()
     )
     assert sorted(row['total'] for row in cached.take_all(max_rows=1_000_000, max_bytes=1024**3)) == [1, 4, 5]

@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
 from demiflow.execution.contracts.record_codec import dumps_row as _dumps_row, loads_row as _loads_row, row_bytes as _row_bytes, input_row_bytes as _input_row_bytes
 from demiflow.execution.storage.streams import materialize_row as _materialize_row
-from demiflow.operators.arrow_batches import batch_to_rows as _batch_to_rows, batch_values as _batch_values, rows_to_batch as _rows_to_batch, single_row_batch as _single_row_batch
+from demiflow.operators.arrow_batches import batch_to_rows as _batch_to_rows, rows_to_batch as _rows_to_batch
 from demiflow.operators.ordering import shuffle_key_bytes as _shuffle_key_bytes
 from demiflow.execution.contracts.record_codec import record_identity as _hash_id
 from demiflow.execution.contracts.dataflow import stage_resident_bytes
@@ -151,7 +151,7 @@ def invocation_output_bound(spec: KernelSpec, *, bounds, input_rows=1):
     if cfg.get('completion_barrier') == 'ordered_fixed_write':
         return input_rows, input_rows * bounds.max_row_bytes
     scalar = kind in ('union', 'FilterOp', 'LimitOp', 'RandomSampleOp', 'SelectColumnsOp',
-                      'DropColumnsOp', 'RenameColumnsOp', 'AddColumnOp')
+                      'DropColumnsOp', 'RenameColumnsOp')
     scalar = scalar or kind in ('MapOp', 'BoundMapOp') and (
         not cfg.get('streaming_map') or cfg.get('row_result') == 'mapping')
     if scalar:
@@ -162,7 +162,7 @@ def invocation_output_bound(spec: KernelSpec, *, bounds, input_rows=1):
     unary = kind in ('FlatMapOp', 'MapOp', 'BoundMapOp', 'AsyncMapOp', 'DeduplicateOp',
         'AgentMapOp', 'prompt', 'agent', 'fetch', 'document',
         'VectorSearchOp', 'SearchWebOp', 'RegisterDocumentsOp', 'ReadDocumentsOp')
-    batch = kind in ('MapBatchesOp', 'BatchMapOp', 'embedding', 'EmbeddingMapOp',
+    batch = kind in ('MapBatchesOp', 'embedding', 'EmbeddingMapOp',
                      'RegisterDocumentsBatchOp')
     if not (batch or unary and input_rows == 1):
         return None
@@ -402,15 +402,6 @@ def invoke_unary(
         renamed = rename_columns(row, names)
         yield output_record(record.record_id, position, renamed, sequence, services,
                              schema_ref=schemas.project(record.schema_ref, names=tuple(renamed)))
-    elif kind == "AddColumnOp":
-        column = _cfg(spec, "column")
-        batch_format = cfg.get("batch_format", "default")
-        batch, extra = _single_row_batch(row, batch_format, services.bounds)
-        if _input_row_bytes(record) + extra > services.bounds.max_batch_bytes:
-            raise _err("BUDGET_EXCEEDED", "add_column batch coexistence exceeds budget")
-        values = _batch_values(instance(batch))
-        from demiflow.operators.relational import add_column_row
-        yield output_record(record.record_id, position, add_column_row(row, column, values), sequence, services)
     elif kind == "RandomSampleOp":
         from demiflow.operators.ordering import sample_fraction, sample_record
         fraction = sample_fraction(_cfg(spec, "fraction"))
@@ -547,7 +538,7 @@ def invoke_batch(
     observe=None,
     ordinal=None,
 ) -> Iterator[Record]:
-    """K003: map_batches (format/zero-copy) and batch_map (max_batch) semantics."""
+    """K003: common map_batches formats, cardinality and zero-copy semantics."""
     _check_stop(services)
     if spec.configuration.get('completion_barrier') == 'ordered_fixed_write':
         from demiflow.execution.outputs.write_operator import submit_write_batch
@@ -645,28 +636,18 @@ def invoke_batch(
         if result is _MISSING:
             return
         out_rows = iter(()) if result is None else _batch_to_rows(result, batch_format, on_schema=output_schema)
-    elif kind in ("BatchMapOp", "AddColumnOp", "embedding", "EmbeddingMapOp", "RegisterDocumentsBatchOp"):
+    elif kind in ("embedding", "EmbeddingMapOp", "RegisterDocumentsBatchOp"):
         if input_bytes > services.bounds.max_batch_bytes:
             raise _err("BUDGET_EXCEEDED", "batch exceeds max_batch_bytes", bytes=input_bytes)
-        if kind == "AddColumnOp":
-            batch_format = cfg.get("batch_format", "default")
-            batch, extra = _rows_to_batch(rows, batch_format, services.bounds, schema=schema)
-            if input_bytes + extra > services.bounds.max_batch_bytes:
-                raise _err("BUDGET_EXCEEDED", "add_column coexistence exceeds budget")
-            values = _batch_values(invoke_callback(instance, batch))
-            from demiflow.operators.relational import add_column_rows
-            column = _cfg(spec, "column")
-            out_rows = add_column_rows(rows, column, values, schema=schema, on_schema=output_schema)
-        else:
-            try:
-                result = _observed_call(_invoke_scoped, instance, rows, records, spec, observe=observe)
-            except Exception as exc:
-                if _business_miss(exc, cfg) is None:
-                    raise
-                return
-            if result is None:
-                return
-            out_rows = _batch_to_rows(result, "rows")
+        try:
+            result = _observed_call(_invoke_scoped, instance, rows, records, spec, observe=observe)
+        except Exception as exc:
+            if _business_miss(exc, cfg) is None:
+                raise
+            return
+        if result is None:
+            return
+        out_rows = _batch_to_rows(result, "rows")
     else:
         raise _err("INVALID_CONTRACT", "kind is not a batch kernel", kind=kind)
 

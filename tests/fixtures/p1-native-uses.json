@@ -39,7 +39,7 @@
       ],
       [
         [],
-        "operation = AsyncMapOp(CallableSpec.create(FetchFactory, fn_constructor_args=(plan,)), concurrency, depth, (), label, node_concurrency=node_concurrency, concurrency_group=concurrency_group)"
+        "return self.map(FetchFactory, fn_constructor_args=(plan,), concurrency=concurrency, queue_depth=depth, label=label, node_concurrency=node_concurrency, concurrency_group=concurrency_group)"
       ]
     ],
     "map_search_web": [
@@ -59,7 +59,7 @@
       ],
       [
         [],
-        "return self.map_async(actor, concurrency=1, queue_depth=queue_depth, label='admit_' + output)"
+        "return self.map(actor.__call__, concurrency=1, queue_depth=queue_depth, label='admit_' + output)"
       ]
     ],
     "map": [

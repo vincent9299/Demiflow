@@ -423,8 +423,8 @@ def test_batch_map_count_trigger_and_expand():
     """U2：条数触发攒批 + list 展开扇出。"""
     ctx, items = build(20)
     ds = (ctx.from_items(items)
-          .batch_map(lambda bs: [{"i": r["i"], "b": len(bs)} for r in bs],
-                     max_batch=5, label="meta"))
+          .map_batches(lambda bs: [{"i": r["i"], "b": len(bs)} for r in bs],
+                     batch_size=5, label="meta", batch_format='rows'))
     stats = ds.run_stream()
     assert stats.emitted == 20
     assert stats.stage("meta")["in"] == 20
@@ -440,8 +440,8 @@ def test_batch_map_time_flush_and_tail(tmp_path):
         emit(observed, "batch", count=len(bs))
         return bs
 
-    ds = ctx.from_items(items).batch_map(
-        meta, max_batch=7, flush_interval=0.05, label="meta")
+    ds = ctx.from_items(items).map_batches(
+        meta, batch_size=7, flush_interval=0.05, label="meta", batch_format='rows')
     stats = ds.run_stream()
     assert stats.emitted == 20
     batches = [e["count"] for e in events(observed)]
@@ -456,8 +456,8 @@ def test_batch_map_whole_batch_miss_recorded():
     async def boom(bs):
         raise ValueError("batch boom")
 
-    ds = ctx.from_items(items).batch_map(
-        boom, max_batch=5, catch=(ValueError,), label="meta")
+    ds = ctx.from_items(items).map_batches(
+        boom, batch_size=5, catch=(ValueError,), label="meta", batch_format='rows')
     stats = ds.run_stream()
     assert stats.miss["meta:ValueError"] >= 1
     assert stats.dead_batches and stats.dead_batches[0]["rows"]

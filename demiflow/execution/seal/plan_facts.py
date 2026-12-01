@@ -84,9 +84,9 @@ def operation_capability(operation):
         ops.ReadDocumentsOp: "map", ops.FilterOp: "filter",
         ops.FlatMapOp: "flat_map", ops.MapBatchesOp: "map_batches", ops.EmbeddingMapOp: "map_batches",
         ops.StreamGroupBatchesOp: "map_batches", ops.RegisterDocumentsBatchOp: "map_batches", ops.PredictOp: "predict",
-        ops.AsyncMapOp: "async_map", ops.BatchMapOp: "batch_map",
+        ops.AsyncMapOp: "async_map",
         ops.LimitOp: "limit", ops.SelectColumnsOp: "project", ops.DropColumnsOp: "drop",
-        ops.RenameColumnsOp: "rename", ops.AddColumnOp: "add_column",
+        ops.RenameColumnsOp: "rename",
         ops.RandomSampleOp: "sample",
         ops.SortOp: "sort", ops.RepartitionOp: "repartition",
         ops.RandomShuffleOp: "shuffle", ops.RandomizeBlockOrderOp: "block_order",
@@ -98,8 +98,6 @@ def operation_capability(operation):
     if kind is None and type(operation).__module__ == ops.__name__:
         if isinstance(operation, ops.AsyncMapOp):
             kind = "async_map"
-        elif isinstance(operation, ops.BatchMapOp):
-            kind = "batch_map"
     if kind is None:
         kind = "unknown"
     native = getattr(operation, "native_options", None) if type(operation) in kinds else None
@@ -107,14 +105,14 @@ def operation_capability(operation):
         native = operation.native_options or operation.fit.recipe.predictor.native_options
     stream = operation.stream_options if type(operation) in {ops.MapOp, ops.BoundMapOp, ops.VectorSearchOp, ops.AgentMapOp,
         ops.SearchWebOp, ops.DeduplicateOp, ops.RegisterDocumentsOp, ops.ReadDocumentsOp} else None
-    fact = {"kind": kind, "driver": "stream" if kind in {"async_map", "batch_map", "map_batches"} or stream is not None else "pull",
+    fact = {"kind": kind, "driver": "stream" if kind in {"async_map", "map_batches"} or stream is not None else "pull",
             "native_options": native is not None, "stream_options": stream is not None,
             "bound": type(operation) is ops.BoundMapOp}
     if native is not None:
         from demiflow.data.native_options import resource_only_options
         try:
             fact['resource_declaration'] = resource_only_options(native,
-                family='batch_transform' if kind in {'map_batches', 'batch_map','predict'} else 'row_transform')
+                family='batch_transform' if kind in {'map_batches','predict'} else 'row_transform')
         except (ValueError, TypeError):
             # Retain the original unsupported-fact/error path for legacy
             # compute/ranges and unknown options. No declaration means no grant.
@@ -179,15 +177,12 @@ def operation_facts(operation):
                     arguments[field.name] = value
             arguments["catch"] = _catch_facts(arguments["catch"])
             arguments["queue_depth"] = arguments["queue_depth"] or arguments["concurrency"]
-    elif kind in {"async_map", "batch_map"}:
+    elif kind == "async_map":
         names = ("concurrency", "queue_depth", "catch", "label", "hard_timeout")
         arguments.update({name: getattr(operation, name) for name in names})
         arguments["catch"] = _catch_facts(arguments["catch"])
         arguments["queue_depth"] = arguments["queue_depth"] or arguments["concurrency"]
-        if kind == "async_map":
-            arguments["execution"] = operation.execution
-        else:
-            arguments.update(max_batch=operation.max_batch, flush_interval=operation.flush_interval)
+        arguments["execution"] = operation.execution
     elif kind == "limit":
         arguments["limit"] = operation.limit
     elif kind in {"project", "drop"}:
@@ -211,8 +206,6 @@ def operation_facts(operation):
                          label=operation.label, hard_timeout=operation.hard_timeout, request_policy=operation.request_policy,
                          concurrency=operation.concurrency, node_concurrency=operation.node_concurrency,
                          concurrency_group=operation.concurrency_group)
-    elif kind == "add_column":
-        arguments.update(column=operation.column, batch_format=operation.batch_format)
     elif kind == "sample":
         arguments.update(fraction=operation.fraction, seed=operation.seed)
     elif kind == "sort":

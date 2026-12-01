@@ -186,7 +186,7 @@ def test_stream_limits_are_validated_before_legacy_integer_coercion():
     with pytest.raises(DataflowError):
         data.range(1).map_async(Actor(), node_concurrency=2)
     with pytest.raises(DataflowError):
-        data.range(1).batch_map(never_called, max_batch=2, concurrency=1.5, node_concurrency=2)
+        data.range(1).map_batches(never_called, batch_size=2, concurrency=1.5, node_concurrency=2, batch_format='rows')
 
 
 def test_actual_staged_prompt_program_contains_no_build_token(tmp_path):

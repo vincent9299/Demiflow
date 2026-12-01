@@ -18,7 +18,7 @@ def test_timer_operator_cannot_share_a_blocking_source_business_thread():
     from demiflow.planning.dataflow_fusion import fuse_single_worker_pipeline
     from demiflow.planning.dataflow_place import partition_stages
     from demiflow.planning.dataflow_policy import resolve_runtime_policy
-    dataset = data.range(2).batch_map(lambda rows: rows, max_batch=2, flush_interval=.01)
+    dataset = data.range(2).map_batches(lambda rows: rows, batch_size=2, flush_interval=.01, batch_format='rows')
     action = RunAction(_CompileContext(), 'timer-compile', {})
     request = ActionRequest(kind='take_all', source=dataset._source, plan=dataset._plan,
         arguments={}, sink=None, programs=(), provider='local', action=action)

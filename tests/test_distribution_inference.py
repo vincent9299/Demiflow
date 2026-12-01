@@ -32,7 +32,7 @@ def node(dataset):
     (lambda ds: ds.drop_columns(['k']), ('unknown', ())),
     (lambda ds: ds.rename_columns({'k': '新.键'}), ('hash', ('新.键',))),
     (lambda ds: ds.map(corpus.identity), ('unknown', ())),
-    (lambda ds: ds.add_column('k', corpus.identity), ('unknown', ())),
+    (lambda ds: ds.map_batches(corpus.identity, batch_size=4, batch_format='rows'), ('unknown', ())),
 ])
 def test_actual_operator_lineage_preserves_only_proven_hash_keys(operation, expected):
     value = node(operation(data.from_items([{'k': 'a', 'x': 1}])))

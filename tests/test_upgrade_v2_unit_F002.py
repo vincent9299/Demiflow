@@ -63,8 +63,9 @@ def test_bound_map_facts_match_sealed_baseline():
     (ops.FlatMapOp(_spec()), "flat_map", set()),
     (ops.AsyncMapOp(_spec()), "async_map",
      {"concurrency", "queue_depth", "catch", "label", "hard_timeout", "execution"}),
-    (ops.BatchMapOp(_spec()), "batch_map",
-     {"concurrency", "queue_depth", "catch", "label", "hard_timeout", "max_batch", "flush_interval"}),
+    (ops.MapBatchesOp(_spec()), "map_batches",
+     {"concurrency", "node_concurrency", "concurrency_group", "queue_depth", "catch", "label", "hard_timeout",
+      "batch_size", "batch_format", "zero_copy_batch", "batch_semantics", "flush_interval", "request_policy"}),
     (ops.LimitOp(5), "limit", {"limit"}),
     (ops.SelectColumnsOp(("a",)), "project", {"cols"}),
     (ops.DropColumnsOp(("a",)), "drop", {"cols"}),
@@ -90,7 +91,7 @@ def test_third_party_subclass_rejected():
     class Evil(ops.AsyncMapOp):
         pass
 
-    class Evil2(ops.BatchMapOp):
+    class Evil2(ops.MapBatchesOp):
         pass
 
     for cls in (Evil, Evil2):
@@ -128,7 +129,7 @@ def test_deduplicate_admitted_with_domain(tmp_path):
     assert type(op) is ops.DeduplicateOp
     fact = operation_facts(op)
     document(fact)
-    assert fact["kind"] == "async_map"
+    assert fact["kind"] == "map"
     assert fact["native"]["contract"] == "demiflow.deduplicate"
     assert fact["arguments"]["queue_depth"] == fact["arguments"]["concurrency"]
 
@@ -159,7 +160,7 @@ def test_embedding_admitted_with_domain():
         model=EmbeddingModel('m', 'r1', 4, 'http://127.0.0.1:1/v1'), inputs={'text': 't'}, output='emb')
     fact = operation_facts(ds._plan.operations[-1])
     document(fact)
-    assert fact['kind'] == 'batch_map'
+    assert fact['kind'] == 'map_batches'
     assert fact['native']['contract'] == 'demiflow.embeddings.v2'
 
 
@@ -223,7 +224,7 @@ def _model_op(options=None):
 def test_model_map_excludes_random_node_id():
     ds1, op1 = _model_op()
     ds2, op2 = _model_op()
-    actor1, actor2 = op1.callable.target.__self__, op2.callable.target.__self__
+    actor1, actor2 = op1.callable.target, op2.callable.target
     assert actor1._operation.node_id is actor2._operation.node_id is None
     from dataclasses import replace
     actor1._operation = replace(actor1._operation, node_id='old-observation-a')
@@ -256,7 +257,7 @@ def test_model_map_options_exclude_credentials_and_environment_paths():
         _model_op(options)
     from dataclasses import replace
     _, original = _model_op()
-    actor = original.callable.target.__self__
+    actor = original.callable.target
     actor._operation = replace(actor._operation, options=options)
     # Forging only one copy must now fail native admission, before any plan
     # could publish secrets or silently sanitize a mismatched runtime actor.

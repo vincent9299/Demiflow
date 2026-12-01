@@ -30,7 +30,7 @@ class Output(TypedDict):
 async def batch(rows: list[Output]) -> list[Output]:
     return rows
 '''
-        wiring = '.flat_map(transform).batch_map(batch, max_batch=2, concurrency=1, queue_depth=1)'
+        wiring = '.flat_map(transform).map_batches(batch, batch_size=2, batch_format="rows", concurrency=1, queue_depth=1)'
     elif family == 'iterator':
         operator = declaration + '''from typing import Iterator
 def transform(row: Input) -> Iterator[Output]:

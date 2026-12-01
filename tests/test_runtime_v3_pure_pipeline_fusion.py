@@ -90,7 +90,7 @@ def test_blocking_source_cannot_starve_async_or_timer_before_first_public_result
         return row
     ds=data.from_iter(source)
     if kind=='async':ds=ds.map_async(echo,concurrency=1)
-    else:ds=ds.batch_map(lambda batch:batch,max_batch=8,flush_interval=.04,concurrency=1)
+    else:ds=ds.map_batches(lambda batch:batch,batch_size=8,flush_interval=.04,concurrency=1, batch_format='rows')
     with RunContext.start(tmp_path/'run',limits={'timeout_s':25}),data.local_execution(workers=4,worker_mode=mode):
         cursor=ds.iter_rows()
         try:

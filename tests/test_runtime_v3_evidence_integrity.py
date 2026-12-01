@@ -87,7 +87,7 @@ def test_stream_facade_alias_is_observed_even_when_imported_before_recorder(tmp_
     for attempt in range(2):
         with RunContext.start(tmp_path/str(attempt)),data.local_execution():
             with support._ExecuteActionRecorder() as recorder:
-                data.from_items([{'i':attempt}]).batch_map(lambda rows:rows,max_batch=1).run_stream()
+                data.from_items([{'i':attempt}]).map_batches(lambda rows:rows,batch_size=1, batch_format='rows').run_stream()
             assert len(recorder.calls)==1
             assert recorder.calls[0]['terminal_kind']=='run_stream'
 
