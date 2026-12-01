@@ -455,6 +455,8 @@ class ObjectRowsSink(Datasink):
         for store in self.object_sinks.values():
             if not path.is_relative_to(store.root):
                 continue
+            if store.resource not in store.run.journal.object_roots():
+                raise RecoveryContractError('Object reference lacks its registered run namespace')
             expected = store.root / reference.sha256[:2] / reference.sha256
             if path != expected:
                 raise RecoveryContractError('Object reference differs from its original root')
@@ -527,7 +529,7 @@ def object_rows_for_write_scope(parent, scope, rows_sink, *, blocks_factory=None
         for root, store in sink.object_sinks.items():
             original = stores[root]
             if (store.root != original.root or store.resource != original.resource
-                    or registered.get(root) != store.resource):
+                    or root in registered and registered[root] != store.resource):
                 raise RecoveryContractError('Object write changed its original registered root')
             store._effect_watermark = original._effect_watermark
         sink._object_blocks, sink._object_bounds = blocks_factory, bounds

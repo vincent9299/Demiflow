@@ -278,6 +278,25 @@ def test_empty_selection_has_no_row_effect_to_mistake_for_early_publication(tmp_
         assert fact['prepared']['sinks']['selection']['objects']['objects'] == []
 
 
+def test_declared_but_unused_object_root_does_not_block_ordinary_error_rows(tmp_path):
+    with RunContext.start(tmp_path / 'run') as run:
+        with run.action({'kind': 'declared-empty-objects-fixture'}) as parent:
+            owner = ObjectRowsSink(parent, rows_sink=BlockSink(parent),
+                object_specs={str(tmp_path / 'assets'): 4096})
+            parent.object_sinks = owner.object_sinks
+            assert run.journal.object_roots() == []
+            scope = child(parent)
+            target = LanceWriteSpec(str(tmp_path / 'errors.lance'), mode='create')
+            block = pa.table({'error': ['no object was received']})
+            native = LanceSink(scope, target)
+            sink = object_rows_for_write_scope(parent, scope, native,
+                blocks_factory=lambda bounds: iter((block,)), bounds=bounds_for(parent))
+            fact = commit(scope, sink, block)
+            assert fact['prepared']['sinks']['lance']['objects']['objects'] == []
+            assert lance.dataset(target.uri).to_table().to_pylist() == [{'error': 'no object was received'}]
+            parent.complete({'fixture': True})
+
+
 def test_material_finish_reads_original_object_envelope_before_returning_native_reference(tmp_path):
     from demiflow.execution.outputs.material_batches import MaterialBatchSink
     from demiflow.execution.storage.staging import DriverArtifactPort
