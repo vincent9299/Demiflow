@@ -127,8 +127,12 @@ def checkpoint_storage_bound(graph, stages, *, bounds, exchanges=(), residency=N
                 # ordinary combine. The same 12 writer-format query bounds it;
                 # payload still belongs to the worker/run, never this P reserve.
                 total += publication
-            if total >= 2**63 or total > bounds.max_spill_bytes:
-                return None
+        from demiflow.execution.outputs.sinks import completion_business_minimum
+        if (total >= 2**63
+                or total + completion_business_minimum(bounds=bounds) > bounds.max_spill_bytes):
+            # Optional asynchronous capture cannot invalidate the already
+            # feasible ordinary execution. No full-row/P proof is clipped.
+            return None
         return total
     if (len(stages) != 1 or len(stages[0].partitions) != 1 or graph.jobs
             or set(stages[0].occurrences) != {node.occurrence_id for node in graph.nodes}):
