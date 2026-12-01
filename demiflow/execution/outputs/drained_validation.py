@@ -1,0 +1,77 @@
+"""Compare compressed output with the original authenticated current work roots.
+
+13 owns membership and confirmed-prefix qualification. This module only verifies
+12's manifests and actual row ranges; counts never establish material equality.
+"""
+from demiflow.execution.contracts.dataflow import ArtifactRef
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.storage.reading import read_sink_json
+from .manifests import MANIFEST_MEDIA, validate_work_manifest, validate_combined_manifest
+from .ranges import verify_prefix, verify_range
+
+
+def confirmed_start(value, ref, *, store, bounds):
+    """Read one 13-authenticated old root and prove its immutable work prefix."""
+    if ref is None:
+        return 0
+    old = read_sink_json(store, ref, max_bytes=bounds.max_control_bytes, media_type=MANIFEST_MEDIA)
+    if any(old.get(key) != value[key] for key in ('schema', 'action_id', 'sink_id', 'work_id',
+                                                'stage_id', 'partition_id', 'chunk')):
+        raise DataflowError('FENCED', 'Confirmed output changed its original work identity')
+    if (len(old['partitions']) != len(value['partitions'])
+            or old['rows'] != sum(part['rows'] for part in old['partitions'])):
+        raise DataflowError('FENCED', 'Confirmed output changed its original partition extent')
+    for before, after in zip(old['partitions'], value['partitions']):
+        if before['partition_id'] != after['partition_id'] or before['block_partition'] != after['block_partition']:
+            raise DataflowError('FENCED', 'Confirmed output changed its original partition layout')
+        verify_prefix(before, after, store=store, bounds=bounds, schema_ref=value['schema_ref'])
+    return old['rows']
+
+
+def verify(output, facts, *, confirmed_work, store, bounds, action_id):
+    """Verify exact new work ranges, or recheck the ACKed image's actual suffix.
+
+    ``confirmed_work=None`` is reserved for 13's already authenticated complete
+    recovery carrier. It proves only that the saved delta is an actual suffix of
+    this current window; the original journal ACK remains the confirmation.
+    """
+    refs = tuple(ref for _, ref in facts)
+    old = () if confirmed_work is None else tuple(confirmed_work.values())
+    if sum(ref.size_bytes for ref in set((*refs, *old, output.data_ref))) > bounds.max_control_bytes:
+        raise DataflowError('BUDGET_EXCEEDED', 'Drained work manifests exceed the original control window')
+    value = read_sink_json(store, output.data_ref, max_bytes=bounds.max_control_bytes, media_type=MANIFEST_MEDIA)
+    validate_combined_manifest(value, action_id=action_id, sink_id=output.sink_id, bounds=bounds, kind='delta')
+    if (value['total_rows'], value['total_bytes']) != (output.row_count, output.encoded_bytes):
+        raise DataflowError('FENCED', 'Drained output changed its actual original extent')
+    if (len(value['partitions']) != 1 or any(part['frontier'] !=
+            dict(work_id=None, stage_id=None, chunk=None) for part in value['partitions'])):
+        raise DataflowError('FENCED', 'Drained output requires its original contiguous logical partition')
+    current = []
+    for work, ref in facts:
+        manifest = read_sink_json(store, ref, max_bytes=bounds.max_control_bytes, media_type=MANIFEST_MEDIA)
+        validate_work_manifest(manifest, action_id=action_id, sink_id=output.sink_id,
+                               expected_work=work, bounds=bounds)
+        if len(manifest['partitions']) != 1:
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Drained work needs a contiguous logical partition')
+        current.append((work, manifest))
+    skip = sum(manifest['rows'] for _, manifest in current) - output.row_count
+    if skip < 0:
+        raise DataflowError('FENCED', 'Drained output exceeds its authenticated completed work')
+    part, = value['partitions']
+    offset, seen_new = 0, False
+    for work, manifest in current:
+        start = (min(skip, manifest['rows']) if confirmed_work is None else
+                 confirmed_start(manifest, confirmed_work.get(work.work_id), store=store, bounds=bounds))
+        skip -= start
+        if seen_new and start:
+            raise DataflowError('FENCED', 'Confirmed output creates a hole inside the drained window')
+        seen_new |= start < manifest['rows']
+        original, = manifest['partitions']
+        if original['partition_id'] != part['partition_id']:
+            raise DataflowError('FENCED', 'Drained output changed its original logical partition')
+        verify_range(part, original, start=offset, original_start=start,
+                     store=store, bounds=bounds, schema_ref=value['schema_ref'])
+        offset += manifest['rows'] - start
+    if skip or offset != output.row_count:
+        raise DataflowError('FENCED', 'Drained output omits or duplicates its authenticated new range')
+    return frozenset(work.work_id for work, _ in facts)

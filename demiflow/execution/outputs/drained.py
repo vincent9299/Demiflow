@@ -27,7 +27,7 @@ def read_output(output, *, store, bounds, sink_id):
 
 def metadata(subscription, extra=()):
     from demiflow.execution.contracts.record_codec import metadata_bytes
-    prepared = tuple((key, pending['coverage'], vars(pending['output']))
+    prepared = tuple((key, pending['coverage'], vars(pending['output']), pending.get('confirmed_work', {}))
         for key, pending in subscription._prepared_outputs.items())
     return metadata_bytes((subscription._accepted_outputs, prepared,
                            subscription._publication, subscription._replay_work, extra))
@@ -41,13 +41,17 @@ def admit(subscription, extra=()):
     return size
 
 
-def prepare(subscription, *, domain_id, sink_id, start_cursors, end_cursors, completion, cut_id):
+def prepare(subscription, *, domain_id, sink_id, start_cursors, end_cursors, completion, cut_id, confirmed_work=None):
+    confirmed_work = {} if confirmed_work is None else confirmed_work
+    if len(confirmed_work) > subscription._bounds.max_pending_events:
+        raise DataflowError('BUDGET_EXCEEDED', 'Confirmed output roots exceed the original work window')
+    admit(subscription, confirmed_work)
     key = (cut_id, domain_id, sink_id)
     pending = subscription._prepared_outputs.get(key)
     if pending is not None:
         output = pending['output']
         if (dict(output.start_cursors) != dict(start_cursors) or dict(output.end_cursors) != dict(end_cursors)
-                or output.completion != completion):
+                or output.completion != completion or pending.get('confirmed_work', {}) != confirmed_work):
             raise DataflowError('FENCED', 'Prepared output range cannot change inside its original cut')
         return output
     entries = list(subscription._accepted_outputs)
@@ -61,9 +65,16 @@ def prepare(subscription, *, domain_id, sink_id, start_cursors, end_cursors, com
             if entry['consumed'] != entry['total'] or not entry['eof']:
                 if completion != 'terminal_satisfied':
                     raise DataflowError('CAPACITY_PENDING', 'Only a truly drained domain can compact its output')
-            selected.append((entry, entry['range_start'], entry['consumed']))
+            from .drained_validation import confirmed_start
+            start = max(entry['range_start'], confirmed_start(value, confirmed_work.get(entry['work_id']),
+                store=subscription._store, bounds=subscription._bounds))
+            if start > entry['consumed']:
+                raise DataflowError('CAPACITY_PENDING', 'Confirmed output is not yet actually consumed')
+            selected.append((entry, start, entry['consumed']))
     if not selected:
         raise DataflowError('INVALID_CONTRACT', 'Drained output has no original accepted terminal range')
+    if not set(confirmed_work) <= {entry['work_id'] for entry, _, _ in selected}:
+        raise DataflowError('FENCED', 'Confirmed output names work outside the actual terminal window')
     bounds = subscription._bounds
     action_id = selected[0][0]['manifest']['action_id']
     from demiflow.execution.contracts.local_boundary import checkpoint_storage_key
@@ -95,7 +106,7 @@ def prepare(subscription, *, domain_id, sink_id, start_cursors, end_cursors, com
                 append_range(forests[pid], part, start=lo, end=hi, store=store, bounds=bounds,
                              schema_ref=value['schema_ref'])
             offset += part['rows']
-        coverage.append((entry['work_id'], start, end))
+        coverage.append((entry['work_id'], entry['range_start'], end))
     parts = [dict(descriptors[pid], data_ref=asdict(forest.seal()), rows=forest.rows, bytes=forest.bytes)
              for pid, forest in forests.items()]
     value = dict(schema=COMBINED_SCHEMA, kind='delta', action_id=action_id, sink_id=sink_id,
@@ -108,13 +119,13 @@ def prepare(subscription, *, domain_id, sink_id, start_cursors, end_cursors, com
         start_cursors, end_cursors, root, value['total_rows'], value['total_bytes'], completion)
     # Count all passive fields before retaining a new pending range. Cursor maps
     # are frozen mappings; no user object or executable codec is involved.
-    admit(subscription, (key, tuple(coverage), vars(output)))
+    admit(subscription, (key, tuple(coverage), vars(output), confirmed_work))
     # The original cut owns this root; 13 adopts the same idempotent owner and
     # releases it using its ordinary pending/ACK lifecycle, never a new ledger.
     reply = store.retain_closure(root, owner=cut_id)
     if reply.present is not True or reply.charged_bytes:
         raise DataflowError('UNKNOWN_EFFECT', 'Drained output original material closure is not fully held')
-    held = dict(output=output, coverage=tuple(coverage))
+    held = dict(output=output, coverage=tuple(coverage), confirmed_work=dict(confirmed_work))
     subscription._prepared_outputs[key] = held
     return output
 

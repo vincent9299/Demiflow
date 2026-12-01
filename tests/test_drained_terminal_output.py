@@ -124,3 +124,40 @@ def test_ordinary_cut_ack_retires_the_same_local_metadata_without_requiring_doma
                 sub.acknowledge_publication_range('a' * 64, end_row=2)
         finally:
             sub.close()
+
+
+def test_live_confirmed_prefix_is_not_compacted_twice_or_before_consumption(tmp_path):
+    from demiflow.execution.contracts.recovery_contract import document
+    with plan(tmp_path, data.range(4)) as (execution, _):
+        store, bounds = execution._store, execution._bounds
+        root = root_for(execution, 'terminal-confirmed-prefix')
+        journal, run = execution._action.context.journal, execution._action.context
+        key = journal.register_checkpoint_storage(run.fence, binding=root, bounds=bounds)
+        sub = TerminalSubscription(bounds, None, batch_commands=nullcontext, store=store)
+        try:
+            old = publication(store, bounds, 0, [0])
+            raw = document(old['manifest'], bounds.max_control_bytes)
+            ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=MANIFEST_MEDIA)
+            value = publication(store, bounds, 0, [0, 1, 2])
+            sub.append_publication(value, work=work(chunk(0)), action_id='action-1', sink_id='sink')
+            records = sub.read_admitted(max_records=3, deadline_ms=1000)
+            assert len(records) == 3
+            args = prepare_args(root, 1, 'terminal_satisfied')
+            args['end_cursors'] = dict(args['start_cursors'])
+            args['confirmed_work'] = {value['work_id']: ref}
+            with pytest.raises(DataflowError, match='not yet actually consumed'):
+                sub.prepare_drained_output(**args)
+            assert sub._publication['consumed'] == 0 and sub._prepared_outputs == {}
+            sub.mark_consumed(2)
+            output = sub.prepare_drained_output(**args)
+            assert output.row_count == 1
+            assert rows(read_output(output, store=store.for_checkpoint(key), bounds=bounds, sink_id='sink'), store, bounds) == [1]
+            assert sub.prepare_drained_output(**args) == output
+            with pytest.raises(DataflowError, match='cannot change'):
+                sub.prepare_drained_output(**dict(args, confirmed_work={}))
+            sub.acknowledge_drained_output(output)
+            assert sub._publication['range_start'] == 2 and sub._publication['consumed'] == 2
+            assert sub._publication['read'] == 3 and sub.poll_drained_work() is None
+        finally:
+            sub.close()
+            journal.close_checkpoint_storage(run.fence, cut_key=key, bounds=bounds)

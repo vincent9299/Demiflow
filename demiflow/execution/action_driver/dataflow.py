@@ -2652,6 +2652,12 @@ class DataflowExecution:
         # ObjectSink.prepare already transfers exactly its generation.
         # Calls finishing during publication append to the next generation.
         self._restore_image = image
+        for output in image.drained_outputs:
+            self._terminal.acknowledge_drained_output(output)
+            state = self._chunk_domains[output.domain_id]
+            for entry in state['retained'].values():
+                if entry['completion'].work_id in image.chunk_frontiers[output.domain_id].retained_deliveries:
+                    entry['output_acknowledged'] = True
         self._checkpoint_deadline = None
         self._clear_checkpoint_wait()
         self._last_checkpoint_rows, self._last_checkpoint_outputs, deliveries, self._last_edge_acks = self._publication_frontiers
@@ -2896,9 +2902,16 @@ class DataflowExecution:
 
         future = Future()
 
+        def publish_cut():
+            if self._chunk_domains:
+                for plan in self._checkpoint.drained_plans(cut_id):
+                    output = self._terminal.prepare_drained_output(**plan)
+                    self._checkpoint.contribute(output)
+            return self._checkpoint.commit(cut_id, sinks=self._sinks, **options)
+
         def publish():
             try:
-                image = context.run(self._checkpoint.commit, cut_id, sinks=self._sinks, **options)
+                image = context.run(publish_cut)
             except BaseException as exc:
                 future.set_exception(exc)
             else:

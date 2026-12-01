@@ -40,6 +40,7 @@ def test_memory_window_advances_beyond_W_only_after_actual_confirmed_release(tmp
                     and entry.chunk_position[1:] < state['released_position']
                     for entry in ex._exchange._inflight.values())
         assert values == list(range(10))
+        assert ex._restore_image.drained_outputs
         assert ex._restore_image.cut.sequence >= 2 and state['released_position'] > (0, policy.max_pending_chunks)
         assert len(state['ready']) + len(state['active']) + len(state['completed']) + len(state['retained']) <= policy.max_pending_chunks
 
@@ -80,7 +81,7 @@ def test_confirmed_memory_window_waits_for_its_last_real_material_holder(tmp_pat
             deadline = time.monotonic() + 10
             while (ex._restore_image is None or ex._capture_round is not None) and time.monotonic() < deadline:
                 ex.pump(deadline_ms=10)
-            assert ex._restore_image is not None
+            assert ex._restore_image is not None and ex._restore_image.drained_outputs
             for _ in range(30):
                 ex.pump(deadline_ms=2)
             assert state['released_position'] == (0, 0)

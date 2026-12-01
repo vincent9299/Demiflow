@@ -461,7 +461,7 @@ def _retire_confirmed_memory(ex, domain_id):
             state['last_ready'] = None
         state['released_position'] = ((chunk.split_ordinal + 1, 0) if chunk.last_in_split else
                                       (chunk.split_ordinal, chunk.chunk_ordinal + 1))
-        if not entry.get('restored_consumed', False):
+        if not entry.get('restored_consumed', False) and not entry.get('output_acknowledged', False):
             ex._terminal.acknowledge_publication_range(entry['completion'].work_id,
                                                       end_row=entry['terminal_rows'])
 

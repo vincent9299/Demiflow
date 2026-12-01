@@ -187,14 +187,18 @@ def range_part(part, *, start, end, store, bounds, schema_ref):
     return dict(part, data_ref=asdict(forest.seal()), rows=forest.rows, bytes=forest.bytes)
 
 
-def verify_range(cumulative, original, *, start, store, bounds, schema_ref):
+def verify_range(cumulative, original, *, start, store, bounds, schema_ref, original_start=0, original_end=None):
     """Compare one current work's actual bounded rows against the ACKed tail.
 
     Historical bodies before the selected tree range are never scanned. Two
     original leaf readers share the same resident limit; no new material is
     written and equal row counts alone never establish equality.
     """
-    rows = original['rows']
+    end = original['rows'] if original_end is None else original_end
+    if (type(original_start) is not int or type(end) is not int
+            or not 0 <= original_start <= end <= original['rows']):
+        raise DataflowError('FENCED', 'Original output range crosses its authenticated work')
+    rows = end - original_start
     if (type(start) is not int or not 0 <= start <= start + rows <= cumulative['rows']
             or original['block_partition'] != cumulative['block_partition']):
         raise DataflowError('FENCED', 'Confirmed output range changed its original layout or boundaries')
@@ -237,7 +241,7 @@ def verify_range(cumulative, original, *, start, store, bounds, schema_ref):
             close = getattr(entries, 'close', None)
             if close is not None:
                 close()
-    left, right = records(cumulative, start, start + rows), records(original, 0, rows)
+    left, right = records(cumulative, start, start + rows), records(original, original_start, end)
     try:
         from itertools import zip_longest
         missing = object()

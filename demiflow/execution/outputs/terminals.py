@@ -541,10 +541,10 @@ class TerminalSubscription:
         self._publication = None
         return work
 
-    def prepare_drained_output(self, *, domain_id, sink_id, start_cursors, end_cursors, completion, cut_id):
+    def prepare_drained_output(self, *, domain_id, sink_id, start_cursors, end_cursors, completion, cut_id, confirmed_work=None):
         from .drained import prepare
         return prepare(self, domain_id=domain_id, sink_id=sink_id, start_cursors=start_cursors,
-                       end_cursors=end_cursors, completion=completion, cut_id=cut_id)
+                       end_cursors=end_cursors, completion=completion, cut_id=cut_id, confirmed_work=confirmed_work)
 
     def acknowledge_drained_output(self, output):
         from .drained import acknowledge
