@@ -1569,6 +1569,9 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
         storage_bytes=bounds.max_spill_bytes,
         reason='ordered_port_requires_finite_material;' + edge.reason)
         if edge.edge_id in ordered_material and edge.mode != 'finite_sealed' else edge for edge in exchanges)
+    # The ordered handoff adds durable owners after plan_exchanges divided
+    # storage. Divide that same run ceiling again before feasibility checks.
+    exchanges = _share_exchange_storage(exchanges, bounds)
     adapted = specialize_graph_exchanges(graph, stages, exchanges, bounds=bounds)
     if adapted != exchanges:
         stages, exchanges = plan_exchanges(graph, stages, policy=policy, bounds=bounds, exchange_overrides=adapted)

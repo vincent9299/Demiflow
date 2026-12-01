@@ -228,7 +228,14 @@ def test_original_multiport_window_advances_during_slow_save_without_growing_fut
         unblock.set()
 
 
-def test_shared_source_is_not_reexecuted_and_empty_inputs_do_not_block_order(tmp_path):
+def test_shared_source_is_not_reexecuted_and_empty_inputs_do_not_block_order(tmp_path, monkeypatch):
+    prepared = []
+    prepare = DataflowExecution.prepare
+    def observe(execution, *args, **kwargs):
+        result = prepare(execution, *args, **kwargs)
+        prepared.append(execution._physical)
+        return result
+    monkeypatch.setattr(DataflowExecution, 'prepare', observe)
     seen = tmp_path / 'source-calls.txt'
     def note(row):
         with open(seen, 'a') as output:
@@ -241,6 +248,10 @@ def test_shared_source_is_not_reexecuted_and_empty_inputs_do_not_block_order(tmp
         rows = empty.union(shared, empty, shared, ordered=True).take_all(max_rows=10, max_bytes=65536)
     assert rows == [{'id': i} for i in (*range(5), *range(5))]
     assert seen.read_text().splitlines() == [str(i) for i in range(5)]
+    durable = [edge for edge in prepared[0].exchanges
+               if edge.mode in ('finite_sealed', 'durable_incremental')]
+    assert len(durable) >= 2
+    assert sum(edge.storage_bytes for edge in durable) <= prepared[0].bounds.max_spill_bytes
 
 
 @pytest.mark.parametrize('ordered', [False, True])
