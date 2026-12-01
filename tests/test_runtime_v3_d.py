@@ -164,8 +164,8 @@ def make_graph(action_id=ACTION, *, kinds=("source", "transform", "terminal"), s
 
 
 def make_physical(action_id, graph, store, *, partitions=("p0", "p1"), with_sources=False,
-                  plan_revision=1, route_epoch=0):
-    bounds = make_bounds()
+                  plan_revision=1, route_epoch=0, bounds=None):
+    bounds = make_bounds() if bounds is None else bounds
     constants_raw = document({"schema": "demiflow.dataflow_constants.v3", "constants": {}})
     constants_ref = store.put(iter([constants_raw]), max_bytes=bounds.max_state_bytes,
                               media_type=seal.CONSTANTS_MEDIA)
@@ -567,7 +567,9 @@ def test_d008(env):
     assert spec.kind == 'WriteOp' and spec.effect == 'committing'
     options = {'mode': 'write', 'commit_scope': 'whole'}
     assert sinks.resolve_native_target(env.action, durable, write_options=options) is durable
-    assert sinks.describe_target(durable, **options)['durable_prepare']
+    capabilities = sinks.describe_target(durable, **options)
+    assert capabilities['commit_lookup'] == 'limited'
+    assert not capabilities['durable_prepare']  # methods cannot prove backend guarantees
     _code_error(lambda: sinks.resolve_native_target(env.action, _LegacyWriteSink(),
         write_options=options), 'INVALID_CONTRACT')
     # legacy write callback cannot impersonate a recoverable sink
@@ -650,6 +652,12 @@ def _fixture_rows():
     yield {'x': 1}
 
 
+def current_program_bounds(action):
+    from demiflow.planning.dataflow_policy import resolve_runtime_policy
+    _, bounds = resolve_runtime_policy({}, action.context.limits, provider='local')
+    return bounds
+
+
 def compile_programs(action, *, specs=None, bounds=None, batch_rows=None):
     from demiflow import data
     from demiflow.data.plan import MapOp, LogicalPlan
@@ -708,17 +716,20 @@ def test_d012(env):
 
 # --- D013 -------------------------------------------------------------------
 def test_d013(env):
-    compiled = compile_programs(env.action)
+    bounds = current_program_bounds(env.action)
+    compiled = compile_programs(env.action, bounds=bounds)
     graph = compiled.graph
-    physical = make_physical(ACTION, graph, env.store)
-    staged = _stage_graph(env.action, compiled, env.store)
+    physical = make_physical(ACTION, graph, env.store, bounds=bounds)
+    staged = _stage_graph(env.action, compiled, env.store, bounds=bounds)
     sealed = seal.seal_dataflow(env.action, staged, physical, store=env.store)
-    bounds = make_bounds()
     loaded_graph, loaded_physical, loaded_sealed = seal.load_dataflow(
         env.run_dir, ACTION, store=env.store, bounds=bounds)
     assert loaded_graph.dag_id == staged.dag_id
     assert loaded_physical.plan_id == physical.plan_id
     assert loaded_sealed == sealed
+    # The old shallow unit graph budget cannot decode current compiled owner facts.
+    _code_error(lambda: seal.load_dataflow(env.run_dir, ACTION, store=env.store,
+                bounds=replace(bounds, max_depth=8)), 'BUDGET_EXCEEDED')
     # wrong action refused
     _code_error(lambda: seal.load_dataflow(env.run_dir, "action-other", store=env.store, bounds=bounds),
                 "INCOMPATIBLE_HISTORY")
@@ -729,10 +740,10 @@ def test_d013(env):
     # partial files (a program artifact removed) refused — fresh action, clean seal
     env.run.journal.bind_execution_action(env.run.fence, 'action-partial', {'kind': 'dataflow'})
     action3 = RunAction(env.run, 'action-partial', {'kind': 'dataflow'})
-    compiled3 = compile_programs(action3)
+    compiled3 = compile_programs(action3, bounds=bounds)
     graph3 = compiled3.graph
-    physical3 = make_physical('action-partial', graph3, env.store)
-    staged3 = _stage_graph(action3, compiled3, env.store)
+    physical3 = make_physical('action-partial', graph3, env.store, bounds=bounds)
+    staged3 = _stage_graph(action3, compiled3, env.store, bounds=bounds)
     sealed3 = seal.seal_dataflow(action3, staged3, physical3, store=env.store)
     env.store._path(sealed3.programs[0].key).unlink()
     _code_error(lambda: seal.load_dataflow(env.run_dir, "action-partial", store=env.store, bounds=bounds),
