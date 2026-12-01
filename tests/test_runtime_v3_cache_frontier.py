@@ -23,7 +23,7 @@ class Counter:
 def bind_cache_state(actor, owner):
     from demiflow.execution.kernels.task_scope import snapshot_resident_function, restore_resident_function
     from demiflow.execution.kernels.operator_state import snapshot_auto_state, restore_auto_state
-    actor.bind_checkpoint_cache(owner,
+    actor.bind_checkpoint_cache(owner, program_digest='a' * 64,
         snapshot_function=snapshot_resident_function, restore_function=restore_resident_function,
         snapshot_instance=snapshot_auto_state, restore_instance=restore_auto_state)
 
@@ -166,13 +166,13 @@ def test_native_kv_sink_keeps_creator_metadata_and_refuses_replacement(tmp_path)
     store = SQLiteKV(tmp_path / 'index.sqlite', 'n', max_value_bytes=128, max_bytes=128)
     store.put_many([('a', 1)], _origin='x' * 126)
     with RunContext.start(tmp_path / 'run'), data.local_execution():
-        data.from_items([{'key': 'a', 'value': 1}, {'key': 'b', 'value': 3}]).write_datasink(store.datasink())
+        data.from_items([{'key': 'a', 'value': 1}, {'key': 'b', 'value': 3}]).write(store.datasink(), mode='write').run()
     assert store.get('a', _with_origin=True) == {'hit': True, 'value': 1, 'origin': 'x' * 126}
     with sqlite3.connect(store.path) as db:
         assert db.execute('SELECT entries,bytes FROM kv_usage WHERE namespace=?', ('n',)).fetchone() == (2, 128)
     with pytest.raises(ValueError, match='provenance'):
         with RunContext.start(tmp_path / 'rejected'), data.local_execution():
-            data.from_items([{'key': 'a', 'value': 22}]).write_datasink(store.datasink())
+            data.from_items([{'key': 'a', 'value': 22}]).write(store.datasink(), mode='write').run()
     assert store.get('a', _with_origin=True) == {'hit': True, 'value': 1, 'origin': 'x' * 126}
 
 
@@ -196,16 +196,14 @@ def test_other_owner_cannot_erase_post_cut_creator_state_evidence(tmp_path):
     assert resumed({'value': 2})['count'] == 2
 
 
-def test_actual_task_lifetimes_do_not_replay_other_tasks_cache_hits(tmp_path):
+def test_stage_owner_counts_only_actual_cache_misses(tmp_path):
     from demiflow import data
     from demiflow.execution.pipeline.run_context import RunContext
-    # Each two-input task owns a fresh counter. The second task hits a result
-    # made by task 0, which must not count as an invocation on the fresh owner.
+    # Unified map keeps one declared stage owner; transport/task batch_rows do
+    # not reset business state. Duplicate cache hits still cause no invocation.
     with RunContext.start(tmp_path / 'run'), data.local_execution(batch_rows=2):
-        rows = data.from_items([{'value': n} for n in (0, 1, 1, 2, 2, 3)]).map_cached(
-            Counter(), cache_dir=tmp_path / 'cache', version='v1', synchronous=True,
-            inputs=['value'], output='count').take_all(max_rows=1_000_000, max_bytes=1024**3)
-    assert [row['count'] for row in rows] == [1, 2, 2, 1, 1, 1]
+        rows = data.from_items([{'value': n} for n in (0, 1, 1, 2, 2, 3)]).map(Counter(), inputs=['value'], output='count', cache={'cache_dir': tmp_path / 'cache', 'version': 'v1'}).take_all(max_rows=1_000_000, max_bytes=1024**3)
+    assert [row['count'] for row in rows] == [1, 2, 2, 3, 3, 4]
 
 
 CRASH_DRIVER = r'''
@@ -289,12 +287,11 @@ identity=RunJournal(root/'run').recovery_identity() if (root/'run').exists() els
 scope=(RunContext.resume(RunRef(str(root/'run'),identity['run_id'])) if identity else
        RunContext.start(root/'run',limits={'checkpoint_rows':2}))
 with scope as run, data.local_execution():
-    rows=data.from_items([{'value':n} for n in range(6)]).map_cached(callback(),cache_dir=root/'cache',
-        version='v1',inputs=['value'],output='count').take_all(max_rows=128, max_bytes=65536)
+    rows=data.from_items([{'value':n} for n in range(6)]).map(callback(),inputs=['value'],output='count',cache={'cache_dir':root/'cache','version':'v1'}).take_all(max_rows=128, max_bytes=65536)
     bundle=load_sealed_plan(run.ref.directory,'action-1')
     (root/'result.json').write_text(json.dumps({'rows':rows,'commits':run.journal.execution_commits('action-1'),
         'restriction':run.journal.source_binding('action-1-state-recovery-restriction'),
-        'map_states':[node.kernel.state for node in bundle['graph'].nodes if node.kernel.kind=='AsyncMapOp']}))
+        'map_states':[node.kernel.state for node in bundle['graph'].nodes if node.kernel.kind=='BoundMapOp']}))
 '''
 
 
@@ -382,6 +379,7 @@ def test_unadapted_and_shared_function_data_remain_usable_but_cannot_restore(tmp
     exec('def count(value):\n counter[0]+=1\n return counter[0]', namespace)
     actor = cache(tmp_path / 'global', counter=namespace['count'])
     assert actor.validate_runtime_state() is not None
+    bind_cache_state(actor, 'a' * 64)
     assert actor({'value': 0})['count'] == 1
     image = asyncio.run(actor.snapshot_state())
     assert image['fn']['mode'] == 'nonrecoverable'
@@ -396,6 +394,7 @@ def test_unadapted_and_shared_function_data_remain_usable_but_cannot_restore(tmp
     actor = CacheFactory(CallableSpec.create(compute), tmp_path / 'shared', 'v1',
         {'inputs': ['value'], 'output': 'count', 'when': when, 'max_input_bytes': 4096}, True)
     assert actor.validate_runtime_state() is not None
+    bind_cache_state(actor, 'a' * 64)
     assert actor({'value': 0})['count'] == 1
     assert actor({'value': 1})['count'] == 2
     with pytest.raises(DataflowError, match='attempt_only'):
@@ -410,6 +409,7 @@ def test_unadapted_and_shared_function_data_remain_usable_but_cannot_restore(tmp
     actor = CacheFactory(CallableSpec.create(read_scalar), tmp_path / 'shared-cell', 'v1',
         {'inputs': ['value'], 'output': 'count', 'when': write_scalar, 'max_input_bytes': 4096}, True)
     assert actor.validate_runtime_state() is not None
+    bind_cache_state(actor, 'a' * 64)
     assert actor({'value': 0})['count'] == 1
     assert actor({'value': 1})['count'] == 2
     with pytest.raises(DataflowError, match='attempt_only'):

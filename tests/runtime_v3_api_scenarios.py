@@ -471,8 +471,8 @@ def _extra_cases(source):
     def neg(name,api,fn,match,group='native'):
         result.append(Case(name,(api,),group,fn,(ValueError,TypeError,KeyError,DataflowError),match,False,'negative'))
     for sync in (True,False):
-        pos('cache-'+str(sync),'Dataset.map_cached',lambda r,v=sync:_cache(r,v))
-    neg('cache-invalid-capacity','Dataset.map_cached',lambda r:_ds().map_cached(_inc,cache_dir=r/'cache',version='v1',max_entries=0),'max_entries')
+        pos('cache-'+str(sync),'Dataset.map',lambda r,v=sync:_cache(r,v))
+    neg('cache-invalid-capacity','Dataset.map',lambda r:_ds().map(_inc, cache={'cache_dir': r/'cache', 'version': 'v1', 'max_entries': 0}),'max_entries')
     pos('kv-lookup','Dataset.lookup',_kv_lookup)
     neg('lookup-invalid-concurrency','Dataset.lookup',lambda r:_ds().lookup(None,key='id',concurrency=0),'concurrency|lookup source')
     pos('durable-admission','Dataset.admit_rows',lambda r:_admission(r,False))
@@ -516,8 +516,7 @@ def _cache(root,sync):
         return text.upper()
     async def avalue(text): return value(text)
     for number in (1,2):
-        rows=data.from_items([{'text':'one','current':number}]).map_cached(value if sync else avalue,
-            cache_dir=root/'cache',version='v1',synchronous=sync,inputs=['text'],output='answer').take_all(max_rows=1_000_000, max_bytes=1024**3)
+        rows=data.from_items([{'text':'one','current':number}]).map(value if sync else avalue, inputs=['text'], output='answer', cache={'cache_dir': root/'cache', 'version': 'v1'}).take_all(max_rows=1_000_000, max_bytes=1024**3)
         _same([{'text':'one','current':number,'answer':'ONE'}],rows)
     assert calls.read_text().splitlines()==['one']
     return {'provider_calls':len(calls.read_text().splitlines())}

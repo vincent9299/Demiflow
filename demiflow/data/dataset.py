@@ -244,44 +244,6 @@ class Dataset:
         )
         return Dataset(source, LogicalPlan(), self._executor)
 
-    def map_cached(self, fn, *, cache_dir, version, synchronous=False, cache_when=None,
-                   inputs=None, output=None, outputs=None, when=None, namespace='default',
-                   wait_timeout_s=120., max_input_bytes=8*1024**2,
-                   max_result_bytes=8*1024**2, max_entries=2_000_000,
-                   max_cache_bytes=8*1024**3, concurrency=None, queue_depth=None):
-        """Map with atomic per-input results and separate error records.
-
-        The default accepts async callables. ``synchronous=True`` accepts only
-        synchronous callables and runs as a normal map, including in the local
-        process kernel. Inputs and outputs must be JSON-compatible. Namespace,
-        version, actual inputs and optional callable.cache_identity define the
-        identity. With inputs/output(s), cache only the callable return value
-        and attach it to the current row, preserving unrelated fields.
-        Optional cache_when(output) selects completed results to persist/reuse;
-        false still delivers the row, e.g. a budget-exhausted item never submitted.
-        """
-        from .result_cache import CachedMap, CachedSyncMap
-        if type(synchronous) is not bool:
-            raise TypeError('synchronous must be a boolean')
-        if cache_when is not None and not callable(cache_when):
-            raise TypeError('cache_when must be a synchronous callable or None')
-        options = dict(cache_when=cache_when, inputs=inputs, output=output, outputs=outputs,
-            when=when, namespace=namespace, wait_timeout_s=wait_timeout_s,
-            max_input_bytes=max_input_bytes, max_result_bytes=max_result_bytes,
-            max_entries=max_entries, max_cache_bytes=max_cache_bytes)
-        from ..planning.dataflow_declaration import validate_native_operation
-        validate_native_operation("cache",
-            configuration={"cache_dir": str(cache_dir), "version": version,
-                           "namespace": namespace, "synchronous": synchronous,
-                           "max_entries": max_entries},
-            bindings={"version": version})
-        if synchronous:
-            if concurrency is not None or queue_depth is not None:
-                raise ValueError('synchronous map_cached uses normal map execution policy')
-            return self.map(CachedSyncMap(fn, cache_dir, version, **options))
-        return self.map_async(CachedMap(fn, cache_dir, version, **options),
-                              concurrency=concurrency, queue_depth=queue_depth)
-
     def lookup(self, source, *, key, output='lookup', when=None, concurrency=1, queue_depth=1, node_concurrency=None, concurrency_group=None):
         """Read one KV value per input row; missing is {hit: False, value: None}.
 
@@ -334,6 +296,7 @@ class Dataset:
         catch: Optional[tuple] = None,
         label: Optional[str] = None,
         callable_scope: Optional[str] = None,
+        cache: Mapping[str, Any] | None = None,
         hard_timeout: Optional[float] = None,
         node_concurrency: int | None = None,
         concurrency_group: str | None = None,
@@ -347,6 +310,9 @@ class Dataset:
         declared. ``output`` stores the complete callable
         return value in one row field. ``outputs`` maps callable return keys to
         destination row fields. Use at most one of ``output`` and ``outputs``.
+        ``cache`` declares a bounded result cache with required ``cache_dir``
+        and ``version``. It stores the raw callable result; both a cache hit and
+        a new result use the same input validation and output projection.
         Demiflow plans worker resources and parallelism at action time.
 
         Local and Ray Core use the same dataflow runtime for lazy iteration and
@@ -374,6 +340,8 @@ class Dataset:
         ``node_concurrency`` caps this declaration across its replicas in the
         run; ``concurrency_group`` shares the run's named execution cap.
         """
+        from .result_cache import normalize_cache_configuration
+        cache = normalize_cache_configuration(cache)
         spec = CallableSpec.create(
             fn,
             fn_args=fn_args,
@@ -386,8 +354,20 @@ class Dataset:
         values = dict(concurrency=concurrency, queue_depth=queue_depth, execution=execution,
                       catch=catch, label=label, callable_scope=callable_scope, hard_timeout=hard_timeout,
                       node_concurrency=node_concurrency, concurrency_group=concurrency_group)
+        # Read passive actor policy only. Descriptors must never execute during
+        # plan construction; explicit map arguments always take precedence.
+        import inspect
+        owner = fn.__self__ if inspect.ismethod(fn) else fn
+        is_actor = not (inspect.isclass(owner) or inspect.isroutine(owner))
+        for name in ('concurrency', 'queue_depth', 'catch', 'label', 'hard_timeout'):
+            if values[name] is None:
+                declared = inspect.getattr_static(owner, name, None)
+                if declared is not None:
+                    if hasattr(type(declared), '__get__'):
+                        raise TypeError('map actor policy must be passive: ' + name)
+                    values[name] = declared
         stream_options = None
-        if (any(value is not None for value in values.values()) or is_async_callable(spec.target)
+        if (cache is not None or any(value is not None for value in values.values()) or is_async_callable(spec.target)
                 or inputs is not None and output is None and outputs is None):
             stream_options = MapStreamOptions(row_result='mapping',
                 **{key: value for key, value in values.items() if value is not None})
@@ -397,7 +377,7 @@ class Dataset:
         if inputs is None:
             if output is not None or outputs is not None:
                 raise TypeError("Dataset.map output(s) require inputs")
-            operation = MapOp(spec, native_options, stream_options)
+            operation = MapOp(spec, native_options, stream_options, cache=cache)
         else:
             if output is not None and outputs is not None:
                 raise TypeError("Dataset.map accepts either output or outputs, not both")
@@ -414,9 +394,10 @@ class Dataset:
                 normalized_outputs,
                 native_options,
                 stream_options,
+                cache=cache,
             )
         return Dataset(
-            self._source, self._plan.append(operation), self._executor, self._stages,
+            self._source, self._plan.append(operation), self._executor, self._stages + (owner,) if is_actor else self._stages,
         )
 
     @_flow_api("flat_map", datasets=("self",), callable="fn")

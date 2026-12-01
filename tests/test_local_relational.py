@@ -38,9 +38,7 @@ def test_checkpoint_cached_map_failure_resume(tmp_path):
     def plan(version='v1'):
         transform = partial(cached_transform, log=str(log), failure=str(failure),
                             key='i', output='square', square=True)
-        return data.from_items([{'i': i} for i in range(4)]).map_cached(
-            transform, cache_dir=tmp_path / 'cache', version=version,
-            concurrency=1, queue_depth=1)
+        return data.from_items([{'i': i} for i in range(4)]).map(transform, concurrency=1, queue_depth=1, cache={'cache_dir': tmp_path / 'cache', 'version': version})
     limits = {'checkpoint_rows': 1, 'checkpoint_unconfirmed_rows': 1,
               'checkpoint_interval_ms': 60000}
     with pytest.raises(RuntimeError, match='interrupted'):
@@ -92,7 +90,7 @@ def test_checkpoint_sync_and_mixed_prefix(tmp_path):
     with RunContext.start(tmp_path / 'sync'), data.local_execution(worker_mode='thread'):
         assert rows().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': 3}]
     with RunContext.start(tmp_path / 'mixed') as run, data.local_execution(worker_mode='thread'):
-        materialized = rows().map_cached(double, cache_dir=tmp_path / 'cache', version='v1').materialize()
+        materialized = rows().map(double, cache={'cache_dir': tmp_path / 'cache', 'version': 'v1'}).materialize()
         result = materialized.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert result == [{'n': 3, 'doubled': 6}]
     facts = run.journal.execution_commits('action-1')
@@ -115,8 +113,7 @@ def test_async_checkpoint_preserves_source_context_across_feed_chunks(tmp_path, 
     # source/batch window. Seven rows span more than one two-row window.
     with RunContext.start(tmp_path / 'run', limits={'batch_rows': 2, 'checkpoint_rows': 2,
             'checkpoint_interval_ms': 60000}) as run, data.local_execution(worker_mode='thread', batch_rows=2):
-        result = (data.from_iter(partial(source_with_context, str(log)))
-                  .map_cached(echo, cache_dir=tmp_path / 'cache', version='v1')
+        result = (data.from_iter(partial(source_with_context, str(log))).map(echo, cache={'cache_dir': tmp_path / 'cache', 'version': 'v1'})
                   .materialize().take_all(max_rows=1_000_000, max_bytes=1024**3))
         assert current_run() is run and current_action() is None
         assert _CURRENT_ACTION.get() is before
@@ -149,9 +146,7 @@ def test_checkpoint_async_in_running_loop_resume_and_version(tmp_path):
     from _worker_event_fixtures import events
     log, failure = tmp_path / 'calls.jsonl', tmp_path / 'failed-once'
     def plan(version='v1'):
-        return data.from_items([{'n': 1}, {'n': 2}]).map_cached(
-            partial(cached_transform, log=str(log), failure=str(failure), key='n', output='twice'),
-            cache_dir=tmp_path / 'cache', version=version, concurrency=1, queue_depth=1)
+        return data.from_items([{'n': 1}, {'n': 2}]).map(partial(cached_transform, log=str(log), failure=str(failure), key='n', output='twice'), concurrency=1, queue_depth=1, cache={'cache_dir': tmp_path / 'cache', 'version': version})
     async def notebook():
         # Public materialize is synchronous. The same to_thread context bridge
         # formerly used by checkpoint_async keeps a live notebook loop free.
@@ -170,17 +165,17 @@ def test_checkpoint_async_in_running_loop_resume_and_version(tmp_path):
         assert events(log) == failed_calls and run.journal.execution_commits('action-1') == failed_facts
         with RunContext.resume(run.ref), data.local_execution(worker_mode='thread'):
             out = await asyncio.to_thread(plan().materialize)
-            rows = await asyncio.to_thread(out.take_all)
+            rows = await asyncio.to_thread(out.take_all, max_rows=128, max_bytes=65536)
         assert rows == [{'n': 1, 'twice': 2}, {'n': 2, 'twice': 4}]
         assert [e['value'] for e in events(log)].count(1) == 1
         calls, facts = events(log), run.journal.execution_commits('action-1')
         assert facts[-1]['status'] == 'acked' and facts[-1]['prepared']['sinks']['materialize']['manifest']['final']
         with data.local_execution(worker_mode='thread'):
-            assert await asyncio.to_thread(out.take_all) == rows
+            assert await asyncio.to_thread(out.take_all, max_rows=128, max_bytes=65536) == rows
         assert events(log) == calls and run.journal.execution_commits('action-1') == facts
         with RunContext.start(tmp_path / 'sync'), data.local_execution(worker_mode='thread'):
             sync = await asyncio.to_thread(data.from_items([{'n': 3}]).materialize)
-            assert await asyncio.to_thread(sync.take_all) == [{'n': 3}]
+            assert await asyncio.to_thread(sync.take_all, max_rows=128, max_bytes=65536) == [{'n': 3}]
         assert current_run() is None and asyncio.get_running_loop() is loop
     asyncio.run(notebook())
 

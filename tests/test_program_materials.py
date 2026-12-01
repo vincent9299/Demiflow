@@ -63,19 +63,16 @@ def test_cache_wraps_the_same_prompt_and_keeps_original_binding_shape(no_executi
     assert result.inputs is unusual.inputs and result.outputs is unusual.outputs
 
 
-def test_real_cached_prompt_declaration_remains_passive(tmp_path, no_execution, monkeypatch):
+def test_real_cached_prompt_is_rejected_without_constructing_or_requesting(tmp_path, no_execution, monkeypatch):
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
     source = data.from_items([{'item': 'x'}])
     prompt = source.map_prompt_async('enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'item'},
         output='answer', when=predicate, max_requests=2)
-    cached = source.map_cached(prompt._plan.operations[-1].callable.target,
-        cache_dir=str(tmp_path / 'unused-cache'), version='fixture')
-    captured = capture_pipeline(cached.take_all, {})
-    declaration = next(d for d in captured.compiled.declarations if d.callable_spec is not None)
-    assert declaration.callable_spec.target is CacheFactory
+    cached = source.map(prompt._plan.operations[-1].callable.target,
+        cache={'cache_dir': str(tmp_path / 'unused-cache'), 'version': 'fixture'})
     monkeypatch.setattr(CallableSpec, 'instantiate', forbidden)
-    value = program_prompt_materials(declaration)
-    assert value.state == 'available' and len(value.prompts) == 1
-    assert value.prompts[0].name == 'enrich' and value.prompts[0].predicate is predicate
+    with pytest.raises(DataflowError, match='Native external effects'):
+        capture_pipeline(cached.take_all, {'max_rows': 4, 'max_bytes': 65536})
     assert not (tmp_path / 'unused-cache').exists()
 
 

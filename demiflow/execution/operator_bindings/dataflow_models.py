@@ -65,14 +65,10 @@ def embedding_cache_key(record_id: str, *, model_digest: str, payload_digest: st
 
 
 def bind_cached_model_services(fn, *, services: RuntimeServices, node_id: str) -> None:
-    """Bind the cached callable to the effect journal for this worker occurrence."""
-    from demiflow.operator_llm.native_actor import is_native_prompt_actor
-    if is_native_prompt_actor(fn):
-        from demiflow.execution.operator_bindings.dataflow_model_journal import bind_agent_adapter, bind_prompt_adapter
-        if fn.environment is None:
-            bind_prompt_adapter(fn, services=services, node_id=node_id)
-        else:
-            bind_agent_adapter(fn, services=services, node_id=node_id)
+    """Defend the result-only cache boundary before any external sender binds."""
+    from demiflow.data.plan import CallableSpec
+    from demiflow.execution.operator_bindings.dataflow_model_factory import reject_cached_external
+    reject_cached_external(CallableSpec.create(fn))
 
 
 def bind_model_services(instance: CallableInstance, spec: KernelSpec, *, services: RuntimeServices) -> CallableInstance:

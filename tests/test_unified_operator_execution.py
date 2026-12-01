@@ -127,7 +127,7 @@ def test_cached_and_paid_model_declarations_keep_independent_owners(tmp_path):
     assert captured.configuration['execution_contract']['state_ownership'] == 'semantic_owner'
     assert captured.configuration['execution_contract']['snapshot_mode'] == 'quiescent'
     cache = tmp_path / 'not-opened-cache'
-    cached = _kernel(fixtures.rows().map_cached(_identity, cache_dir=cache, version='v1', synchronous=True))
+    cached = _kernel(fixtures.rows().map(_identity, cache={'cache_dir': cache, 'version': 'v1'}))
     assert not cache.exists()
     assert cached.configuration['execution_contract']['replay_equivalence'] == 'unproven'
     model = _kernel(fixtures.rows().map_prompt('enrich', config=fixtures.pack,

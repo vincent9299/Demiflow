@@ -963,58 +963,40 @@ def test_m005():
     assert budget.value.code == 'BUDGET_EXCEEDED'
 
 
-# --- M006 bind_cached_map ----------------------------------------------------
+# --- M006 retired bypass / original CacheFactory -----------------------------
 def test_m006(tmp_path):
+    import asyncio
+    from demiflow.data.plan import CallableSpec
+    from demiflow.execution.operator_bindings.dataflow_model_factory import CacheFactory
+    from demiflow.execution.kernels.dataflow import make_kernel
+    from test_unified_map_cache import _bind
     calls = []
-
     def compute(n):
         calls.append(n)
         return None if n == 0 else [n, n * 2]
-
-    services, store, port = make_services(programs={
-        'node-cache': LoadedProgram(kind='callable', value=compute, digest=identity(['compute']))})
-    spec = KernelSpec(kind='transform', implementation_ref=None,
-                      configuration={'node_id': 'node-cache',
-                                     'cache': {'cache_dir': str(tmp_path / 'cache'), 'version': 'v1',
-                                               'inputs': {'n': 'n'}, 'output': 'answer'}},
-                      inputs=(), state='none', effect='pure', resource_role='cpu',
-                      profile=ResourceProfile(requests={'cpu_millis': 1, 'memory_bytes': 1}),
-                      output_bound_bytes=1024, mergeable=False)
-    kernel = model_state.bind_cached_map(spec, services=services)
-    kernel.start()
-    record = Record(record_id=identity(['record', 0]), source_position={}, payload_ref=None,
-                    inline={'n': 1}, encoded_bytes=8, sequence=0)
-    out = list(kernel.push('in', record))
-    assert thaw_record_value(out[0].inline) == {'n': 1, 'answer': [1, 2]}  # list result fidelity
-    # second read reuses the shared result without recomputation
-    out2 = list(kernel.push('in', Record(record_id=identity(['record', 1]), source_position={}, payload_ref=None,
-                                         inline={'n': 1}, encoded_bytes=8, sequence=1)))
-    assert thaw_record_value(out2[0].inline) == {'n': 1, 'answer': [1, 2]}
-    assert calls == [1]
-    none_out = list(kernel.push('in', Record(record_id=identity(['record', 2]), source_position={}, payload_ref=None,
-                                             inline={'n': 0}, encoded_bytes=8, sequence=2)))
-    assert none_out[0].inline == {'n': 0, 'answer': None}  # None result fidelity
-    # cache Path/lock are coordination resources, not business state
-    assert kernel.snapshot() is None
-    assert kernel.restore(None) is None
-    kernel.close()
-
-    # bytes payload fidelity: inline preserves the exact object, no JSON corruption
+    actor = _bind(CacheFactory(CallableSpec.create(compute), tmp_path / 'cache', 'v1',
+        {'inputs': {'n': 'n'}, 'output': 'answer'}, False))
+    assert asyncio.run(actor({'n': 1})) == {'n': 1, 'answer': [1, 2]}
+    assert asyncio.run(actor({'n': 1})) == {'n': 1, 'answer': [1, 2]}
+    assert asyncio.run(actor({'n': 0})) == {'n': 0, 'answer': None}
+    image = asyncio.run(actor.snapshot_state())
+    assert image['fn']['mode'] == 'function_slots_v1'
+    assert image['fn']['value']['cell:calls'] == [1, 0]
+    assert calls == []  # admitted function data is owned by the worker instance
+    assert not hasattr(model_state, 'bind_cached_map')
     def bytes_compute(n):
         return b'\x00\x01binary'
-    from demiflow.data.result_cache import CachedSyncMap
-    cached = CachedSyncMap(bytes_compute, str(tmp_path / 'bytes2'), 'v1',
-                           inputs={'n': 'n'}, output='answer', cache_when=lambda value: False)
-    result = cached({'n': 1})
-    assert result['answer'] == b'\x00\x01binary'
-
-    with pytest.raises(DataflowError) as missing:
-        model_state.bind_cached_map(KernelSpec(kind='transform', implementation_ref=None,
-                                          configuration={'node_id': 'x'}, inputs=(), state='none',
-                                          effect='pure', resource_role='cpu',
-                                          profile=ResourceProfile(requests={'cpu_millis': 1, 'memory_bytes': 1}),
-                                          output_bound_bytes=1, mergeable=False), services=services)
-    assert missing.value.code == 'INVALID_CONTRACT'
+    cached = _bind(CacheFactory(CallableSpec.create(bytes_compute), tmp_path / 'bytes', 'v1',
+        {'inputs': {'n': 'n'}, 'output': 'answer', 'cache_when': lambda value: False}, False))
+    assert asyncio.run(cached({'n': 1}))['answer'] == b'\x00\x01binary'
+    services, _store, _port = make_services()
+    for configuration in ({'cache': {}}, {'cache_namespace': 'old'}):
+        spec = KernelSpec(kind='MapOp', implementation_ref=None, configuration=configuration,
+            inputs=(), state='none', effect='pure', resource_role='cpu',
+            profile=ResourceProfile(requests={'cpu_millis': 1, 'memory_bytes': 1}),
+            output_bound_bytes=1024, mergeable=False)
+        with pytest.raises(DataflowError, match='Retired cache kernel'):
+            make_kernel(spec, services=services, partition_id='p0')
 
 
 # --- M007 embedding_cache_key -----------------------------------------------

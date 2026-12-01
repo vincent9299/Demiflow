@@ -134,7 +134,17 @@ def _resolve_instance(spec: KernelSpec, services: RuntimeServices, *, declaratio
     from demiflow.data.plan import CallableSpec
     declaration = program.value if declaration is None else declaration
     if isinstance(declaration, CallableSpec):
-        if spec.kind == "BoundMapOp":
+        from demiflow.execution.operator_bindings.dataflow_model_factory import CacheFactory
+        if declaration.target is CacheFactory:
+            args = declaration.constructor_args
+            if len(args) != 5 or declaration.call_args or declaration.call_kwargs:
+                raise _err('INVALID_CONTRACT', 'Cache factory differs from its sealed map declaration')
+            options = args[3]
+            expected = {key: spec.configuration.get(key) if spec.kind == 'BoundMapOp' else None
+                        for key in ('inputs', 'output', 'outputs')}
+            if any(options.get(key) != value for key, value in expected.items()):
+                raise _err('INVALID_CONTRACT', 'Cache binding differs from its sealed map declaration')
+        if spec.kind == "BoundMapOp" and declaration.target is not CacheFactory:
             from demiflow.data.plan import BoundMapOp, MapStreamOptions
             op = BoundMapOp(callable=declaration, inputs=dict(spec.configuration["inputs"]),
                             output=spec.configuration.get("output"),

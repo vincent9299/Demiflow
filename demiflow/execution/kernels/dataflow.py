@@ -716,10 +716,8 @@ def make_kernel(
     kind = spec.kind
     if kind not in KERNEL_KINDS:
         raise _err("INVALID_CONTRACT", "unknown kernel kind", kind=kind)
-    if kind not in _AGGREGATE_KINDS and spec.configuration.get("cache_namespace") is not None:
-        from demiflow.execution.kernels.model_state import bind_cached_map
-
-        return bind_cached_map(spec, services=services)
+    if 'cache' in spec.configuration or 'cache_namespace' in spec.configuration:
+        raise _err('INVALID_CONTRACT', 'Retired cache kernel configuration; use the sealed map factory')
     from demiflow.execution.kernels.operator import OperatorKernel
 
     return OperatorKernel(spec, services=services, partition_id=partition_id,

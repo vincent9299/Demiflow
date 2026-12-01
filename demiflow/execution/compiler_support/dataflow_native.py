@@ -292,8 +292,20 @@ def describe_operator(operation, *, bounds):
         if policy.mode == 'function':
             state = function_residency_kind(callable_spec.target, call_args=callable_spec.call_args,
                                             call_kwargs=callable_spec.call_kwargs)
-        elif model == 'cache' and cache_runtime_state(callable_spec) is not None:
+        elif model == 'cache' and getattr(operation, 'cache', None) is None and cache_runtime_state(callable_spec) is not None:
             state = 'nonrecoverable'
+    if model == 'cache':
+        # CacheCall owns the original callbacks and authenticated frontier even
+        # when the underlying business function itself has no mutable slots.
+        if getattr(operation, 'cache', None) is not None:
+            from demiflow.data.result_cache import cache_state_restriction
+            restriction = cache_state_restriction(callable_spec.target,
+                operation.cache.get('when'), operation.cache.get('cache_when'),
+                call_args=callable_spec.call_args, call_kwargs=callable_spec.call_kwargs,
+                concurrency=operation.stream_options.concurrency if operation.stream_options is not None else 1)
+            state = 'nonrecoverable' if restriction is not None else 'adapter'
+        else:
+            state = 'adapter' if state != 'nonrecoverable' else state
     from demiflow.execution.operator_bindings.dataflow_model_factory import prompt_residency_declared
 
     return dict(declaration=declaration, model=model, variant=variant, state=state, ownership=ownership,

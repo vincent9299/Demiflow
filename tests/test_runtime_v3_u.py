@@ -363,14 +363,15 @@ def test_u015(lance_uri):
 
 
 # ---------------------------------------------------------------------------
-# U016 map_cached
+# U016 unified map result cache
 # ---------------------------------------------------------------------------
 def test_u016(tmp_path):
     _bind()
-    result = _ds().map_cached(lambda r: r, cache_dir=str(tmp_path / "cache"), version="v1")
+    result = _ds().map(lambda r: r, cache={'cache_dir': str(tmp_path / "cache"), 'version': "v1"})
     assert isinstance(result, Dataset)
-    assert RECORD.native_kinds() == ["cache"]
-    assert RECORD.native[0].configuration["version"] == "v1"
+    assert RECORD.native_kinds() == []
+    assert result._plan.operations[-1].cache['version'] == 'v1'
+    assert not (tmp_path / 'cache').exists()
 
 
 # ---------------------------------------------------------------------------

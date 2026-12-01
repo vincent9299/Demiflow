@@ -57,20 +57,20 @@ def _counter(kind):
 def test_cached_actor_resume_materialize_shuffle_and_read(provider, callback_kind, tmp_path, monkeypatch,
                                                         record_property):
     def flow():
-        return data.from_items([{'value': n} for n in range(6)]).map_cached(
-            _counter(callback_kind), cache_dir=tmp_path / 'cache', version='v1',
-            inputs=['value'], output='count')
+        return data.from_items([{'value': n} for n in range(6)]).map(_counter(callback_kind), inputs=['value'], output='count', cache={'cache_dir': tmp_path / 'cache', 'version': 'v1'})
 
     original = DataflowExecution.pump
     reached = []
+    wait_deadline = None
 
     def interrupt(execution, **kwargs):
+        nonlocal wait_deadline
         result = original(execution, **kwargs)
         if execution._restore_image is not None and not execution._restore_image.cut.final:
             from demiflow.execution.contracts import state_codec
             from demiflow.execution.contracts.state_codec import PACK_MEDIA
             nodes = {node.occurrence_id for node in execution._graph.nodes
-                     if node.kernel.kind == 'AsyncMapOp'}
+                     if node.kernel.kind == 'BoundMapOp'}
             images = []
             for contribution in execution._restore_image.contributions:
                 for occurrence, reference in contribution.operator_states.items():
@@ -89,17 +89,17 @@ def test_cached_actor_resume_materialize_shuffle_and_read(provider, callback_kin
             # Require the actual failure window: shared cache is ahead of the
             # authenticated state image, on both Local and Ray workers. The
             # number allowed to prefetch belongs to the runtime's finite credit.
-            deadline = time.monotonic() + 15
-            while True:
-                with sqlite3.connect(tmp_path / 'cache' / 'results.sqlite') as database:
-                    cached = database.execute('SELECT COUNT(*) FROM kv').fetchone()[0]
-                if cached > accepted_calls:
-                    break
-                assert time.monotonic() < deadline, 'cache did not advance beyond the original ACK'
-                # Ray workers still need real driver RPC replies to advance.
-                # Hold the next cut, not the original journal/control service.
-                execution._renew_workers()
-                execution._poll_control(min(deadline, time.monotonic() + .01))
+            if wait_deadline is None:
+                wait_deadline = time.monotonic() + 15
+            with sqlite3.connect(tmp_path / 'cache' / 'results.sqlite') as database:
+                cached = database.execute('SELECT COUNT(*) FROM kv').fetchone()[0]
+            if cached <= accepted_calls:
+                assert time.monotonic() < wait_deadline, 'cache did not advance beyond the original ACK'
+                # Keep the complete driver progressing: Ray needs data-plane
+                # dispatch/credit as well as the original control RPC replies.
+                # Re-enter through the next real pump; never manufacture a
+                # cache write, hold a cut open, or replace the ACK we compare.
+                return result
             reached.append({'commit': execution._restore_image.commit_id,
                             'accepted_calls': accepted_calls, 'cached_results': cached})
             raise Interrupted('after original nonfinal ACK')

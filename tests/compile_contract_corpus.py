@@ -428,10 +428,10 @@ CASES = {
         'enrich', config=c.path('prompt.yaml'), inputs={'payload': 'items'}, item_argument='payload', output='packed', max_items=4,
         max_input_chars=4096, max_request_bytes=65536, max_expansion_bytes=65536)),
     # -- SDK native entries (typed operation + passive factory) -------------
-    'map_cached': lambda c: case(c.rows().map_cached(identity, cache_dir=c.path('cache'), version='v1')),
-    'map_cached_sync': lambda c: case(c.rows().map_cached(identity, cache_dir=c.path('cache'), version='v1', synchronous=True)),
-    'map_cached_stateful': lambda c: case(c.rows().map_cached(Counter(), cache_dir=c.path('cache'), version='v1')),
-    'map_cached_async': lambda c: case(c.rows().map_cached(identity_async, cache_dir=c.path('cache'), version='v1')),
+    'map_cached': lambda c: case(c.rows().map(identity, cache={'cache_dir': c.path('cache'), 'version': 'v1'})),
+    'map_cached_sync': lambda c: case(c.rows().map(identity, cache={'cache_dir': c.path('cache'), 'version': 'v1'})),
+    'map_cached_stateful': lambda c: case(c.rows().map(Counter(), cache={'cache_dir': c.path('cache'), 'version': 'v1'})),
+    'map_cached_async': lambda c: case(c.rows().map(identity_async, cache={'cache_dir': c.path('cache'), 'version': 'v1'})),
     'lookup': lambda c: case(c.rows().lookup({'a': 1}, key='k')),
     'lookup_lance': lambda c: case(c.rows().lookup_lance({'uri': c.lance_uri, 'version': 1}, on='k')),
     'search_vectors': lambda c: case(c.rows([{'vec': [1.0, 2.0]}]).search_vectors(

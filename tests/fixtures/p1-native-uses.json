@@ -1,6 +1,6 @@
 {
   "native_baseline": "568d55c90b696ad6b76fc34bb080b9f5aa2a408a",
-  "approved_native_delta": "D15: retire queue/fetch/save_lance; ordinary map_fetch and map_search_web declarations; lookup_lance: retain node_concurrency and concurrency_group forwarding",
+  "approved_native_delta": "D15: retire queue/fetch/save_lance; ordinary map_fetch and map_search_web declarations; lookup_lance: retain node_concurrency and concurrency_group forwarding; D09: map retains passive cache normalization; CacheFactory only constructs in worker",
   "native_uses": {
     "imports": [
       [
@@ -12,8 +12,8 @@
         "from demiflow.operators.lookup import LanceLookup"
       ],
       [
-        "Dataset.map_cached",
-        "from .result_cache import CachedMap, CachedSyncMap"
+        "Dataset.map",
+        "from .result_cache import normalize_cache_configuration"
       ],
       [
         "Dataset.map_fetch",
@@ -22,22 +22,6 @@
       [
         "Dataset.map_search_web",
         "from ..collect.operators import SearchWeb"
-      ]
-    ],
-    "map_cached": [
-      [
-        [
-          [
-            "if",
-            "synchronous",
-            "body"
-          ]
-        ],
-        "return self.map(CachedSyncMap(fn, cache_dir, version, **options))"
-      ],
-      [
-        [],
-        "return self.map_async(CachedMap(fn, cache_dir, version, **options), concurrency=concurrency, queue_depth=queue_depth)"
       ]
     ],
     "map_fetch": [
@@ -74,6 +58,36 @@
       [
         [],
         "return self.map_async(actor, concurrency=1, queue_depth=queue_depth, label='admit_' + output)"
+      ]
+    ],
+    "map": [
+      [
+        [],
+        "cache = normalize_cache_configuration(cache)"
+      ],
+      [
+        [],
+        "if cache is not None or any((value is not None for value in values.values())) or is_async_callable(spec.target) or (inputs is not None and output is None and (outputs is None)):\n    stream_options = MapStreamOptions(row_result='mapping', **{key: value for key, value in values.items() if value is not None})\n    stream_options.validate_callable(spec)\n    from .native_options import validate_stream_native_options\n    validate_stream_native_options(native_options)"
+      ],
+      [
+        [
+          [
+            "if",
+            "inputs is None",
+            "body"
+          ]
+        ],
+        "operation = MapOp(spec, native_options, stream_options, cache=cache)"
+      ],
+      [
+        [
+          [
+            "if",
+            "inputs is None",
+            "orelse"
+          ]
+        ],
+        "operation = BoundMapOp(spec, normalized_inputs, normalized_output, normalized_outputs, native_options, stream_options, cache=cache)"
       ]
     ]
   },

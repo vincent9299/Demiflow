@@ -360,7 +360,7 @@ def compile_kernel_spec(
         field.name: ([c.__module__ + "." + c.__qualname__ for c in operation.catch]
                      if field.name == "catch" else _plain(getattr(operation, field.name)))
         for field in fields(operation)
-        if field.name not in _NON_SEMANTIC_FIELDS | {"callable", "native_options", "stream_options"}
+        if field.name not in _NON_SEMANTIC_FIELDS | {"callable", "native_options", "stream_options", "cache"}
     }
     if kind == 'SortOp':
         configuration['wide_body_refs'] = True
@@ -851,7 +851,8 @@ class _Capture:
             native_declaration = native_model_declaration(operation)
             if native_declaration is not None:
                 callable_spec = replace(native_declaration,
-                    runtime_contract=getattr(callable_spec, 'runtime_contract', None))
+                    runtime_contract=(None if getattr(operation, 'cache', None) is not None
+                                      else getattr(callable_spec, 'runtime_contract', None)))
             if isinstance(operation, NativeOperation):
                 callable_spec = operation.factory
             from demiflow.execution.contracts.dataflow_kinds import TASK_KINDS

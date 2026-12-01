@@ -158,6 +158,7 @@ class MapOp(LogicalOp):
     callable: CallableSpec
     native_options: NativeOptions | None = None
     stream_options: MapStreamOptions | None = None
+    cache: Mapping[str, Any] | None = field(default=None, kw_only=True)
     _execution_token: str | None = field(default=None, repr=False, compare=False, kw_only=True)
 
     def __post_init__(self):
@@ -201,6 +202,7 @@ class BoundMapOp(LogicalOp):
     outputs: Optional[Mapping[str, str]] = None
     native_options: NativeOptions | None = None
     stream_options: MapStreamOptions | None = None
+    cache: Mapping[str, Any] | None = field(default=None, kw_only=True)
     _execution_token: str | None = field(default=None, repr=False, compare=False, kw_only=True)
 
     def __post_init__(self):

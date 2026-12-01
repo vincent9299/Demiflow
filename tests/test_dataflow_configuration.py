@@ -116,7 +116,7 @@ def test_every_key_a_reader_asks_for_is_explained():
 
 def test_keys_without_a_writer_are_one_of_two_things(graphs):
     assert set(schema.HISTORICAL_KEYS) == {'initial', 'initial_program', 'reducer_kwargs'}
-    assert set(schema.UNPRODUCED_KEYS) == {'aggregates', 'cache', 'cache_namespace'}
+    assert set(schema.UNPRODUCED_KEYS) == {'aggregates'}
     assert not set(schema.HISTORICAL_KEYS) & set(schema.UNPRODUCED_KEYS)
     root = Path(__file__).resolve().parents[1]
     relational = (root / 'demiflow/execution/kernels/relational.py').read_text(encoding='utf-8')
@@ -133,7 +133,7 @@ def test_keys_without_a_writer_are_one_of_two_things(graphs):
     engine = root / 'demiflow'
     writers = [path.relative_to(engine).as_posix() for path in sorted(engine.rglob('*.py'))
                if 'cache_namespace' in path.read_text(encoding='utf-8')]
-    assert writers == ['execution/kernels/dataflow.py', 'planning/dataflow_configuration.py']   # one reader, this schema
+    assert writers == ['execution/kernels/dataflow.py']   # only a rejection guard; no alternate executor
 
 
 def _mutate(graph, kernel_kind, change):

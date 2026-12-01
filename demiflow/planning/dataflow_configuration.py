@@ -65,7 +65,7 @@ def _check_purpose(purpose):
 
 # Operation fields the generic lowering does not copy into the configuration.
 NOT_COPIED = frozenset({'runtime_contract', 'label', 'node_id', 'source_dataset',
-                        'callable', 'native_options', 'stream_options', '_execution_token'})
+                        'callable', 'native_options', 'stream_options', 'cache', '_execution_token'})
 TASK_KINDS = kinds_with('task')
 # Column projections never start a task group; they stay in the one they follow.
 TASK_FOLLOWERS = frozenset({'SelectColumnsOp', 'DropColumnsOp', 'RenameColumnsOp', 'RandomSampleOp'})
@@ -263,12 +263,8 @@ HISTORICAL_KEYS: Mapping[str, str] = {
 # stage produces. No compiled plan can reach these kernels:
 # - the kernel-level aggregate (kernels/aggregate.py): the aggregate terminal of a
 #   compiled plan is computed in the worker terminal from its action program;
-# - the cached-map kernel (dataflow_models.bind_cached_map): map_cached is lowered
-#   as a cache declaration on an ordinary kernel.
 UNPRODUCED_KEYS: Mapping[str, str] = {
     'aggregates': 'aggregate declarations of the kernel-level aggregate',
-    'cache': 'cache declaration of the cached-map kernel',
-    'cache_namespace': 'what makes the kernel factory choose the cached-map kernel',
 }
 # A newly compiled graph that carried one of either group would be reported.
 READ_WITHOUT_WRITER: Mapping[str, str] = {**HISTORICAL_KEYS, **UNPRODUCED_KEYS}

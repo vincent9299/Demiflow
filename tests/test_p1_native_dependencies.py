@@ -14,7 +14,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / 'tests/fixtures/p1-native-uses.json'
 NATIVE_METHODS = {
-    'map_cached': ('CachedMap', 'CachedSyncMap'),
+    'map': ('normalize_cache_configuration', 'CacheFactory', 'CachedMap', 'CachedSyncMap'),
     'map_fetch': ('FetchFactory', 'declare_fetch'),
     'map_search_web': ('SearchWeb',),
     'lookup_lance': ('LanceLookup',),
@@ -140,7 +140,8 @@ def test_retained_native_classes_only_have_original_construction_and_uses():
     # arguments and instance uses remain exact, including lookup forwarding.
     assert fixture['approved_native_delta'] == (
         'D15: retire queue/fetch/save_lance; ordinary map_fetch and map_search_web declarations; '
-        'lookup_lance: retain node_concurrency and concurrency_group forwarding')
+        'lookup_lance: retain node_concurrency and concurrency_group forwarding; '
+        'D09: map retains passive cache normalization; CacheFactory only constructs in worker')
     assert_native_boundary((ROOT / 'demiflow/data/dataset.py').read_text(), fixture['native_uses'])
 
 
@@ -193,3 +194,13 @@ def test_guard_rejects_an_action_import_in_a_reader():
     method.body.insert(1, ast.ImportFrom(module='execution.checked', names=[ast.alias(name='action')], level=2))
     expected = json.loads(FIXTURE.read_text())['assembly_entries'][filename]
     assert execution_entries(Path(filename), ast.unparse(tree)) != expected
+
+
+def test_guard_rejects_driver_cache_construction_after_unification():
+    source = (ROOT / 'demiflow/data/dataset.py').read_text()
+    expected = json.loads(FIXTURE.read_text())['native_uses']
+    tree = ast.parse(source)
+    method = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == 'map')
+    method.body.insert(-1, ast.parse("actor = CachedMap(fn, '/tmp/forbidden', 'v1')").body[0])
+    with pytest.raises(AssertionError, match='constructor/instance use changed'):
+        assert_native_boundary(ast.unparse(tree), expected)

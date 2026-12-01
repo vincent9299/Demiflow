@@ -74,24 +74,60 @@ class RoutedPromptFactory:
             limits, route, isolate_failures=isolate_failures, max_requests=max_requests)
 
 
+def reject_cached_external(declaration):
+    """Refuse known native effects whose result hits cannot prove zero requests."""
+    import functools
+    import inspect
+    target = declaration.target
+    while isinstance(target, functools.partial):
+        target = target.func
+    owner = target.__self__ if inspect.ismethod(target) else target
+    cls = owner if inspect.isclass(owner) else type(owner)
+    known = {
+        ('demiflow.operator_llm.runtime', 'PromptActor'),
+        ('demiflow.operator_llm.routed', 'RoutedPromptActor'),
+        ('demiflow.embeddings.runtime', 'EmbeddingActor'),
+        ('demiflow.collect.fetch_declaration', 'FetchFactory'),
+        ('demiflow.collect.operators', 'SearchWeb'),
+        ('demiflow.execution.operator_bindings.dataflow_fetch', 'FetchCall'),
+        ('demiflow.execution.operator_bindings.dataflow_search', 'NativeSearchCall'),
+    }
+    from demiflow.operator_llm.native_actor import is_native_prompt_actor
+    if (is_native_prompt_actor(owner) or any((base.__module__, base.__name__) in known for base in cls.__mro__)
+            or cls in (PromptFactory, EmbeddingFactory, RoutedPromptFactory)):
+        raise DataflowError('UNSUPPORTED_CAPABILITY',
+            'Native external effects cannot be wrapped in a result cache; use the original confirmed effect journal')
+
+
 class CacheFactory:
     def __new__(cls, declaration, directory, version, options, synchronous):
         from demiflow.data.result_cache import CachedMap, CachedSyncMap
         from demiflow.execution.compiler_support.operator_policy import function_residency_kind
-        from demiflow.execution.kernels.task_scope import clone_resident_function
+        from demiflow.execution.kernels.task_scope import clone_resident_callable
+        reject_cached_external(declaration)
         fn = declaration.instantiate()
-        actor = (CachedSyncMap if synchronous else CachedMap)(fn, directory, version, **options)
+        reject_cached_external(CallableSpec.create(fn))
+        actor = (CachedSyncMap if synchronous else CachedMap)(fn, directory, version,
+            call_args=declaration.call_args, call_kwargs=declaration.call_kwargs,
+            runtime_contract=declaration.runtime_contract, **options)
         if actor.validate_runtime_state() is not None:
             return actor  # Retain borrowed/aliased identity during this attempt.
-        # A loaded program is a sealed declaration, never the mutable owner of
-        # admitted closure/default/partial slots for a running cache instance.
-        cloned = {}
+        # Copy admitted function and explicit argument slots together. Actor
+        # hooks cannot silently take ownership of values bound outside them.
+        cloned_owners = {}
         for name in ('fn', 'when', 'cache_when'):
             value = getattr(actor, name)
-            if value is not None and function_residency_kind(value) == 'adapter':
-                if id(value) not in cloned:
-                    cloned[id(value)] = clone_resident_function(value, max_bytes=options['max_input_bytes'])
-                setattr(actor, name, cloned[id(value)])
+            bindings = actor._bindings(name)
+            if value is not None and function_residency_kind(value, **bindings) == 'adapter':
+                if id(value) not in cloned_owners:
+                    cloned_owners[id(value)] = clone_resident_callable(value,
+                        max_bytes=actor.max_input_bytes, **bindings)
+                cloned, args, kwargs = cloned_owners[id(value)]
+                setattr(actor, name, cloned)
+                if name == 'fn':
+                    actor.call_args, actor.call_kwargs = args, kwargs
+        from demiflow.data.runtime_contract import validator
+        actor._validation = validator(actor.fn, actor.runtime_contract)
         return actor
 
 
@@ -101,6 +137,25 @@ def native_model_declaration(operation):
     No started actor, lock, client or mutable admission gate crosses the wire.
     Native fact guards remain the authority for rejecting modified/live actors.
     """
+    cache = getattr(operation, 'cache', None)
+    if cache is not None:
+        from demiflow.data.result_cache import normalize_cache_configuration
+        from demiflow.data.plan import MapOp, BoundMapOp
+        if type(operation) not in (MapOp, BoundMapOp):
+            raise DataflowError('INVALID_CONTRACT', 'Result cache requires an ordinary map declaration')
+        options = normalize_cache_configuration(cache)
+        declaration = operation.callable
+        reject_cached_external(declaration)
+        native = native_model_declaration(replace(operation, cache=None))
+        if native is not None:
+            raise DataflowError('UNSUPPORTED_CAPABILITY',
+                'Native external effects cannot be wrapped in a result cache')
+        directory, version = options.pop('cache_dir'), options.pop('version')
+        options.update(inputs=getattr(operation, 'inputs', None), output=getattr(operation, 'output', None),
+                       outputs=getattr(operation, 'outputs', None))
+        synchronous = operation.stream_options is not None and operation.stream_options.execution == 'thread'
+        return CallableSpec.create(CacheFactory,
+            fn_constructor_args=(declaration, directory, version, options, synchronous))
     if isinstance(operation, OperatorLLMMapOp):
         from demiflow.operator_llm.runtime import validate_prompt_binding
         validate_prompt_binding(operation, operation.config)
@@ -146,11 +201,17 @@ def native_model_declaration(operation):
     if type(actor) in (CachedMap, CachedSyncMap):
         from types import SimpleNamespace
         actor.validate_runtime_state()
-        wrapped = native_model_declaration(SimpleNamespace(callable=CallableSpec.create(actor.fn)))
-        wrapped = wrapped if wrapped is not None else CallableSpec.create(actor.fn)
+        original = CallableSpec.create(actor.fn, fn_args=actor.call_args, fn_kwargs=actor.call_kwargs)
+        original = replace(original, runtime_contract=actor.runtime_contract)
+        reject_cached_external(original)
+        wrapped = native_model_declaration(SimpleNamespace(callable=original))
+        if wrapped is not None:
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Native external effects cannot be wrapped in a result cache')
         from demiflow.data.result_cache import cache_constructor_options
         options = cache_constructor_options(actor)
-        return CallableSpec.create(CacheFactory, fn_constructor_args=(wrapped, str(actor.directory),
+        for key in ('call_args', 'call_kwargs', 'runtime_contract'):
+            options.pop(key)
+        return CallableSpec.create(CacheFactory, fn_constructor_args=(original, str(actor.directory),
             actor.version, options, type(actor) is CachedSyncMap))
     from demiflow.operator_llm.routed import RoutedPromptActor
     if type(actor) is RoutedPromptActor:
