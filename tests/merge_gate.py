@@ -73,6 +73,8 @@ GUARDS = (
     'tests/test_chunk_snapshot_material.py',
     'tests/test_whole_replica_targets.py',
     'tests/test_incremental_suffix_capabilities.py',
+    'tests/test_incremental_single_worker_capabilities.py',
+    'tests/test_collect_flow_contract.py',
     'tests/test_runtime_v3_codec_profile_groups.py',
     'tests/test_stream_threads.py',
     'tests/test_unified_map_callbacks.py',
