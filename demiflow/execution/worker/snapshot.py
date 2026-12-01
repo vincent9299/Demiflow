@@ -738,3 +738,16 @@ class CheckpointSaver:
             thread.join(max(0, deadline - time.monotonic()))
             if thread.is_alive():
                 raise DataflowError('DEADLINE_EXCEEDED', 'Checkpoint save still owns its original I/O and capture')
+
+    def discard_stopped_completion(self):
+        """Cleanup consumes only an exited save after its service pump joins.
+
+        This releases the result carrier, not a capture root, storage purpose,
+        contribution or receipt. The physical owner closes those original
+        resources separately; cancellation cannot impersonate actual I/O exit.
+        """
+        with self._condition:
+            if (not self._stopping or self._thread is not None and self._thread.is_alive()
+                    or self._pending is not None or self._running is not None):
+                raise DataflowError('FENCED', 'Checkpoint completion still has an original live saver')
+            self._completed = None

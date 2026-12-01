@@ -1877,13 +1877,10 @@ class DataflowWorkerExecutor:
             self._runner.close(deadline=deadline)
         if self._checkpoint_saver is not None:
             self._checkpoint_saver.stop(deadline=deadline)
-            self._wake_checkpoint()
-            with self._work_condition:
-                while self._checkpoint_saver.busy:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise _dataflow_error('DEADLINE_EXCEEDED', 'Checkpoint completion has not left the original control pump')
-                    self._work_condition.wait(remaining)
+        # A cancelled/failed service pump may already have exited before it
+        # consumes the saver's final result. Join both original threads before
+        # cleanup takes that result; waiting for busy=False first would wait on
+        # a consumer that no longer exists. No contribution/ACK is synthesized.
         with self._work_condition:
             self._service_stop = True
             self._work_condition.notify_all()
@@ -1892,6 +1889,8 @@ class DataflowWorkerExecutor:
             if starter.is_alive():
                 phase = 'service' if hasattr(self, '_runner') else 'startup'
                 raise _dataflow_error('DEADLINE_EXCEEDED', f'Work {phase} still owns its original resources')
+        if self._checkpoint_saver is not None:
+            self._checkpoint_saver.discard_stopped_completion()
         if hasattr(self, "_runner"):
             self._runner.close(deadline=deadline)
         handle = self._checkpoint_handle
