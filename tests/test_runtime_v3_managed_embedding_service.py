@@ -69,7 +69,7 @@ def test_overridden_native_class_method_and_ungranted_gpu_are_rejected(tmp_path,
     operation = dataset(fixture, tmp_path)._plan.operations[-1]
     worker = native_model_declaration(operation).instantiate()
     import asyncio
-    with pytest.raises(ModelServiceError, match='device grant'):
+    with pytest.raises(ModelServiceError, match='no admitted process port'):
         asyncio.run(worker.service.bind(worker.model).ensure_ready())
     assert events(fixture) == []
 

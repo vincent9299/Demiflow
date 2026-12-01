@@ -811,7 +811,11 @@ class DataflowWorkerExecutor:
                 store = store.scoped(compute_chunk_allocation_scope_id(self.assignment.run_id,
                     self.assignment.action_id, policy.domain_id, work.chunk.split_ordinal,
                     work.chunk.chunk_ordinal), bounds=parent.bounds)
-        self._services = parent.with_work(work, assignment_epoch=epoch, journal=journal, store=store)
+        from ..hosts.managed_http_child import bind_work_processes
+        processes = bind_work_processes(assignment=self.assignment, work=work, assignment_epoch=epoch,
+            constants=parent.constants, journal=journal, check_stop=parent.check_stop)
+        self._services = parent.with_work(work, assignment_epoch=epoch, journal=journal, store=store,
+                                          processes=processes)
         if self._execution_slots is not None:
             self._execution_ports[(work.work_id, epoch)] = journal
             self._execution_slots.bind_work(work, assignment_epoch=epoch)

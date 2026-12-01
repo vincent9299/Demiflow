@@ -34,6 +34,7 @@ from typing import (
 )
 
 from .write_result import WriteResult
+from .worker_process import WorkerProcessControl
 from demiflow.resources.contracts import ResourceProfile
 
 from .dataflow_errors import DATAFLOW_ERROR_CODES, DataflowError
@@ -2530,6 +2531,9 @@ class RuntimeServices:
     # Optional process-local diagnostic binding, owned by this physical Worker.
     # This is never a wire value, recovery field or resource authority.
     diagnostics: object | None = None
+    # Already bound by09 after its original work/epoch admission;10 consumes
+    # only the operator's spawn/device/actual-exit port, never host constructors.
+    processes: WorkerProcessControl | None = None
 
     def __post_init__(self):
         if not isinstance(self.bounds, Bounds):
@@ -2593,7 +2597,7 @@ class RuntimeServices:
                         self.assignment.plan_revision, self.work.stage_id, self.work.partition_id):
                     raise _err('RuntimeServices.work differs from its sealed logical identity')
 
-    def with_work(self, work, *, assignment_epoch, journal, store, bounds=None):
+    def with_work(self, work, *, assignment_epoch, journal, store, bounds=None, processes=None):
         """Make a private work view while borrowing the physical sealed services.
 
         The caller supplies already authenticated journal/store views. This
@@ -2610,7 +2614,7 @@ class RuntimeServices:
         bound = copy(self)
         for name, value in (('work', work), ('assignment_epoch', assignment_epoch),
                             ('journal', journal), ('store', store),
-                            ('bounds', working)):
+                            ('bounds', working), ('processes', processes)):
             object.__setattr__(bound, name, value)
         bound._validate_work_view()
         return bound

@@ -90,17 +90,20 @@ child.main(sys.argv[1])
     worker_script = '''import asyncio,json,os,subprocess,sys,time
 from pathlib import Path
 from demiflow.execution.operator_bindings.dataflow_managed_http import restore_worker_managed_http
+from demiflow.execution.hosts import managed_http_child as child_control
 from demiflow.resources.process_observation import inherited_unit,UNIT_ENV
 from demiflow.resources.process_unit import birth_start
 service=restore_worker_managed_http(json.loads(sys.argv[1]))
+service._worker_process_control=child_control._OwnedProcessControl(
+    constants={},occurrence_id='physical-owner-test',check=lambda:None)
 owner=service.bind()
-def spawn(env):
+def spawn(command, *, cwd, env, shutdown_timeout_s, resource_fds, **kwargs):
     unit=inherited_unit()
     launch=dict(parent=os.getpid(),birth=birth_start(os.getpid()),command=list(service.command),shutdown_timeout_s=.5)
     return subprocess.Popen([sys.executable,'-B','-c',sys.argv[2],json.dumps(launch),sys.argv[3],sys.argv[4]],
-        cwd=service.root,env={**env,UNIT_ENV:str(unit[0])},pass_fds=(*unit,*owner._resource_fds),stdin=subprocess.DEVNULL,
+        cwd=cwd,env={**env,UNIT_ENV:str(unit[0])},pass_fds=(*unit,*resource_fds),stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,stderr=subprocess.STDOUT,start_new_session=True)
-owner._spawn_process=spawn
+child_control.spawn_command=spawn
 async def run():
     await owner.ensure_ready()
     Path(sys.argv[5]).write_text(json.dumps(dict(guardian=owner._process.pid,birth=birth_start(owner._process.pid))))

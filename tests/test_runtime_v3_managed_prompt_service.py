@@ -84,7 +84,7 @@ def test_service_facts_keep_native_identity_and_private_environment_in_program(t
     value = fixture(tmp_path, monkeypatch, request)
     value['service'].env['FIXTURE_PRIVATE_TOKEN'] = 'fixture-secret-only'
     op = dataset(value, tmp_path)._plan.operations[-1]
-    actor = op.callable.target.__self__
+    actor = op.callable.target
     facts = prompt_facts(actor)
     from copy import copy
     plain = copy(actor); plain._runtime = copy(actor._runtime)
@@ -105,7 +105,7 @@ def test_prompt_service_mutations_are_rejected_before_start(tmp_path, monkeypatc
     from demiflow.execution.operator_bindings.dataflow_model_factory import native_model_declaration
     value = fixture(tmp_path, monkeypatch, request)
     op = dataset(value, tmp_path)._plan.operations[-1]
-    actor = op.callable.target.__self__
+    actor = op.callable.target
     if mutation == 'environment': value['service'].env['CHANGED'] = 'yes'
     elif mutation == 'removed': actor._runtime._service = None
     elif mutation == 'owner': actor._runtime._service_owner = object()
