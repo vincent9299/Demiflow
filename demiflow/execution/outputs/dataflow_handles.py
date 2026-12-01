@@ -278,20 +278,26 @@ class RuntimeActionHandle:
         from demiflow.execution.outputs.terminals import _record_row
         while records:
             record = records.popleft()
-            if isinstance(record, PublishedArrowRows):
-                for row in record.values():
+            try:
+                if isinstance(record, PublishedArrowRows):
+                    for row in record.values():
+                        self._yielded_rows += 1
+                        yield row
+                    self._yielded_bytes += record.batch.nbytes
+                else:
                     self._yielded_rows += 1
-                    yield row
-                self._yielded_bytes += record.batch.nbytes
-            else:
-                self._yielded_rows += 1
-                self._yielded_bytes += record.encoded_bytes
-                yield _record_row(record, self) if values else record
-            del record
+                    self._yielded_bytes += record.encoded_bytes
+                    yield _record_row(record, self) if values else record
+            finally:
+                # GeneratorExit can retain its traceback through the outer
+                # result drain. Release this frame's own borrow first; a user
+                # still holding the delivered Record/view keeps its own root.
+                record = None
 
     def _iter_records(self, *, values=False):
         deadline = self._deadline()
         completed = False
+        records = tail = None
         try:
             while True:
                 self._check_open()
@@ -302,7 +308,7 @@ class RuntimeActionHandle:
                 from collections import deque
                 records = deque(self._read_records(values=values))
                 yield from self._deliver(records, values)
-                del records
+                records = None
                 if status.state == "failed":
                     failure = self._terminal_failure()
                     self._failure = failure
@@ -311,10 +317,10 @@ class RuntimeActionHandle:
                     while True:
                         tail = deque(self._read_records(values=values))
                         if not tail:
-                            del tail
+                            tail = None
                             break
                         yield from self._deliver(tail, values)
-                        del tail
+                        tail = None
                     if status.state == "cancelled":
                         failure = _error("CANCELLED", "action cancelled while reading output")
                         self._failure = failure
@@ -322,6 +328,13 @@ class RuntimeActionHandle:
                     completed = True
                     break
         finally:
+            # Unread rows already pulled from the subscription belong to this
+            # iterator. Keeping them while waiting for terminal completion
+            # would wait on our own live physical borrows indefinitely.
+            if records is not None:
+                records.clear()
+            if tail is not None:
+                tail.clear()
             if completed:
                 with self._lock:
                     self._finished = True
