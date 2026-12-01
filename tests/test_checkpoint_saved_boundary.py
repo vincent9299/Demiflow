@@ -1,6 +1,7 @@
 """13 proves actual local material before original publication and recovery."""
 from contextlib import contextmanager
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -11,11 +12,11 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import identity
 from test_checkpoint_capture_registration import _coordinator, _contribution
 from test_release_work_authority import _bound_worker
-from test_runtime_v3_d import runtime_services, make_kernel, make_record, make_adapter, SINK_ID
+from test_runtime_v3_d import make_record, make_adapter, SINK_ID
 
 
 @contextmanager
-def saved_boundary(tmp_path, *, rows=()):
+def saved_boundary(tmp_path, *, rows=(), legacy_manifest=False):
     with _bound_worker(tmp_path) as (store, service, lease, work, _, _):
         coordinator = _coordinator(store, service, work)
         bounds = coordinator._physical.bounds
@@ -24,12 +25,28 @@ def saved_boundary(tmp_path, *, rows=()):
         registration = coordinator.register_capture(cut.cut_id,
             logical_unit=(work.stage_id, work.partition_id), works={work.work_id: work},
             assignments={work.work_id: (lease.allocation_id, lease.boot_id, 3)}, completed={})
-        from demiflow.execution.outputs.sinks import prepare_sink_partition
-        services = runtime_services(service._action, coordinator._physical, store)
-        services = replace(services, assignment=replace(services.assignment,
-            lease=replace(services.assignment.lease, partition_ids=(work.partition_id,))))
-        sink = prepare_sink_partition(iter(make_record(i, row, bounds) for i, row in enumerate(rows)),
-            spec=make_kernel(configuration={'sink_id': SINK_ID, 'partition_id': work.partition_id}), services=services)
+        from demiflow.execution.contracts.record_codec import encode_frame
+        from demiflow.execution.contracts.recovery_contract import document
+        from demiflow.execution.outputs.manifests import build_work_manifest, MANIFEST_MEDIA
+        from demiflow.execution.outputs.terminal_blocks import TerminalBlocks
+        writer = TerminalBlocks(SimpleNamespace(store=store, bounds=bounds, check_stop=lambda: None),
+                                work.partition_id, partitioned=False)
+        try:
+            for i, row in enumerate(rows):
+                record = make_record(i, row, bounds)
+                writer.append(record, encode_frame(record, bounds))
+            manifest = build_work_manifest(action_id=graph.action_id, sink_id=SINK_ID, work=work,
+                partitions=writer.manifest_partitions(), columns=list(rows[0]) if rows else None,
+                schema_ref=None, non_mapping_values=False, bounds=bounds)
+            if legacy_manifest:
+                from demiflow.execution.contracts.dataflow_codec import _MANIFEST_SCHEMA, MANIFEST_MEDIA
+                manifest = dict(schema=_MANIFEST_SCHEMA, sink_id=SINK_ID, partition_id=work.partition_id,
+                    rows=manifest['rows'], bytes=manifest['bytes'], columns=manifest['columns'],
+                    data_ref=manifest['partitions'][0]['data_ref'])
+            raw = document(manifest, bounds.max_control_bytes)
+            sink = store.put(iter((raw,)), max_bytes=len(raw), media_type=MANIFEST_MEDIA)
+        finally:
+            writer.close()
         output = dict(output_id=identity('placeholder'), occurrence_id=graph.terminals[0],
             partition_id=work.partition_id, output_port='main', start_output=0,
             end_output=len(rows), rows=len(rows), data_ref=artifact_reference_fields(sink) if rows else None,
@@ -99,6 +116,34 @@ def test_original_ack_and_recovery_recheck_saved_boundary_and_terminal_manifest(
         recovered = coordinator.recover(sinks={SINK_ID: sink})
         assert recovered == image
         assert coordinator.confirmed_prefix(recovered, value.work_id) == prefix
+
+
+@pytest.mark.parametrize('kind', ['captured', 'completed'])
+def test_active_checkpoint_rejects_legacy_manifest_without_original_work_identity(tmp_path, kind):
+    from demiflow.execution.outputs.checkpoint_evidence import completed_terminal_evidence
+    from test_work_completion_contract import completion
+    with saved_boundary(tmp_path, rows=({'value': 4},), legacy_manifest=True) as (
+            coordinator, registration, captured, saved, value, store, service):
+        if kind == 'captured':
+            coordinator.observe_captured(captured)
+            coordinator.contribute_saved(registration.capture_id, value, event=saved)
+            with pytest.raises(DataflowError, match='Sink artifact media type differs'):
+                coordinator.commit(value.cut_id, sinks={SINK_ID:
+                    make_adapter(service._action, coordinator._physical, store)})
+        else:
+            context = service._action.context
+            work = registration.request.work_specs[value.work_id]
+            done = completion(run_id=context.ref.run_id, action_id=service._action.action_id,
+                attempt=context.attempt, fence=context.fence, plan_id=coordinator._physical.plan_id,
+                stage_id=work.stage_id, partition_id=work.partition_id, work_id=work.work_id,
+                participant_id=value.participant_id, allocation_id=value.allocation_id, boot_id=value.boot_id,
+                assignment_epoch=value.assignment_epoch, sinks=value.sinks)
+            with pytest.raises(DataflowError, match='Sink artifact media type differs'):
+                completed_terminal_evidence(done, graph=coordinator._boundary_graph(),
+                    physical=coordinator._physical, store=store, bounds=coordinator._physical.bounds)
+            assert not coordinator._pending[value.cut_id].contributions
+        assert not service._journal.execution_commits(service._action.action_id)
+        coordinator.abort_pending(registration.request, reason='legacy output rejected')
 
 
 def test_actual_natural_completion_can_finish_unused_capture_but_not_replace_fixed_boundary(tmp_path):

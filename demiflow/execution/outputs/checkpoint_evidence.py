@@ -1,10 +1,9 @@
 """Original terminal publication evidence for a captured logical boundary."""
 from demiflow.execution.contracts.dataflow import thaw_json
-from demiflow.execution.contracts.dataflow_codec import MANIFEST_MEDIA, artifact_reference_fields
+from demiflow.execution.contracts.dataflow_codec import artifact_reference_fields
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.storage.reading import read_sink_json
-from .sinks import combine_prepared_sinks
-from .manifests import MANIFEST_MEDIA as V4_MANIFEST_MEDIA, validate_work_manifest, validate_work_shape, chunk_coordinates
+from .manifests import MANIFEST_MEDIA, validate_work_manifest, validate_work_shape, chunk_coordinates
 
 
 def terminal_boundary_evidence(boundary, contribution, *, work, graph, store, bounds):
@@ -27,13 +26,9 @@ def terminal_boundary_evidence(boundary, contribution, *, work, graph, store, bo
         ref = contribution.sinks.get(sink_id)
         if ref is None:
             raise DataflowError('CORRUPT_ARTIFACT', 'Terminal boundary lacks its original saved manifest')
-        media = V4_MANIFEST_MEDIA if ref.media_type == V4_MANIFEST_MEDIA else MANIFEST_MEDIA
-        manifest = read_sink_json(store, ref, max_bytes=bounds.max_control_bytes, media_type=media)
-        if media == V4_MANIFEST_MEDIA:
-            validate_work_manifest(manifest, action_id=graph.action_id, sink_id=sink_id, expected_work=work, bounds=bounds)
-            rows = manifest['rows']
-        else:
-            rows = combine_prepared_sinks((ref,), sink_id=sink_id, store=store, bounds=bounds)['total_rows']
+        manifest = read_sink_json(store, ref, max_bytes=bounds.max_control_bytes, media_type=MANIFEST_MEDIA)
+        validate_work_manifest(manifest, action_id=graph.action_id, sink_id=sink_id, expected_work=work, bounds=bounds)
+        rows = manifest['rows']
         if (manifest['partition_id'] != work.partition_id
                 or ('prefix' not in boundary and output['start_output'] != 0)
                 or rows != output['end_output']):
@@ -57,17 +52,13 @@ def completed_terminal_evidence(completion, *, graph, physical, store, bounds):
         raise DataflowError('FENCED', 'Completed sinks differ from the original sealed terminal work')
     result = {}
     for sink_id, ref in completion.sinks.items():
-        media = V4_MANIFEST_MEDIA if ref.media_type == V4_MANIFEST_MEDIA else MANIFEST_MEDIA
-        manifest = read_sink_json(store, ref, max_bytes=bounds.max_control_bytes, media_type=media)
-        if media == V4_MANIFEST_MEDIA:
-            validate_work_shape(manifest, bounds=bounds)
-            expected_identity = dict(action_id=graph.action_id, sink_id=sink_id, work_id=completion.work_id,
-                stage_id=completion.stage_id, partition_id=completion.partition_id, chunk=chunk_coordinates(completion.chunk))
-            if any(manifest[key] != value for key, value in expected_identity.items()):
-                raise DataflowError('FENCED', 'Completed terminal manifest differs from its authenticated completion')
-            rows = manifest['rows']
-        else:
-            rows = combine_prepared_sinks((ref,), sink_id=sink_id, store=store, bounds=bounds)['total_rows']
+        manifest = read_sink_json(store, ref, max_bytes=bounds.max_control_bytes, media_type=MANIFEST_MEDIA)
+        validate_work_shape(manifest, bounds=bounds)
+        expected_identity = dict(action_id=graph.action_id, sink_id=sink_id, work_id=completion.work_id,
+            stage_id=completion.stage_id, partition_id=completion.partition_id, chunk=chunk_coordinates(completion.chunk))
+        if any(manifest[key] != value for key, value in expected_identity.items()):
+            raise DataflowError('FENCED', 'Completed terminal manifest differs from its authenticated completion')
+        rows = manifest['rows']
         if manifest['partition_id'] != completion.partition_id:
             raise DataflowError('FENCED', 'Completed terminal manifest belongs to another partition')
         result[(completion.work_id, sink_id)] = ref, 0, rows
