@@ -58,7 +58,7 @@ def require_candidate(db, *, scope_id, revision, store_id, digest, charge_id):
         raise DataflowError('INVALID_CONTRACT', 'Invalid original scope revision')
     row = db.execute('SELECT status,revision,unused_bytes FROM runtime_artifact_scopes WHERE scope_id=?',
                      (scope_id,)).fetchone()
-    if row != ('closed', revision, 0):
+    if row is None or row[0] not in ('closed', 'settled') or row[1:] != (revision, 0):
         raise DataflowError('FENCED', 'GC scope is not at its original closed revision')
     if (not db.execute('SELECT 1 FROM runtime_artifact_scope_members WHERE scope_id=? AND store_id=? '
                        'AND digest=? AND charge_id=?', (scope_id, store_id, digest, charge_id)).fetchone()
@@ -68,7 +68,7 @@ def require_candidate(db, *, scope_id, revision, store_id, digest, charge_id):
                           'USING(reservation_id) WHERE s.allocation_scope_id=? AND d.reservation_id IS NULL LIMIT 1',
                           (scope_id,)).fetchone()
             or db.execute('SELECT 1 FROM runtime_artifact_scope_members m JOIN runtime_artifact_scopes s '
-                "ON s.scope_id=m.scope_id WHERE m.store_id=? AND m.digest=? AND s.status!='closed' LIMIT 1",
+                "ON s.scope_id=m.scope_id WHERE m.store_id=? AND m.digest=? AND s.status NOT IN ('closed','settled') LIMIT 1",
                 (store_id, digest)).fetchone()):
         raise DataflowError('FENCED', 'GC scope retains a producer or unfinished responsibility')
     require_unowned(db, store_id, digest)

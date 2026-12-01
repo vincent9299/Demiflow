@@ -1689,7 +1689,7 @@ def gc_object_page(journal, *, after, mode='run_exclusive', action_id=None):
                 'FROM runtime_dataflow_objects o JOIN runtime_artifact_scope_members m '
                 'ON m.store_id=o.store_id AND m.digest=o.digest AND m.charge_id=o.charge_id '
                 'JOIN runtime_artifact_scopes s ON s.scope_id=m.scope_id '
-                "WHERE s.action_id=? AND s.status='closed' AND s.unused_bytes=0 "
+                "WHERE s.action_id=? AND s.status IN ('closed','settled') AND s.unused_bytes=0 "
                 'AND (o.store_id,o.digest)>(?,?) '
                 "AND NOT EXISTS (SELECT 1 FROM runtime_artifact_scope_producers p WHERE p.scope_id=s.scope_id AND p.status!='retired') "
                 'AND NOT EXISTS (SELECT 1 FROM artifact_owner a WHERE a.store_id=o.store_id AND a.digest=o.digest) '
