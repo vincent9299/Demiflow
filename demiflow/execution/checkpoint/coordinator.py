@@ -356,7 +356,7 @@ class DataflowCheckpointCoordinator:
             return result
 
     def drained_plans(self, cut_id):
-        """Select only complete actual memory windows within this registered cut."""
+        """Select only complete actual windows within this registered cut."""
         from .chunk_projection import project_candidate
         from .drained import members, confirmed_work
         with self._lock:
@@ -371,8 +371,7 @@ class DataflowCheckpointCoordinator:
                 pending.chunk_projection = project_candidate(self, pending, store=pending.publication_store)
             projection, result = pending.chunk_projection, []
             for domain, frontier in projection.request.chunk_frontiers.items():
-                if (self._physical.chunk_policies[domain].handoff_mode != 'memory_incremental'
-                        or frontier.ready_work or frontier.completed or frontier.building_chunks
+                if (frontier.ready_work or frontier.completed or frontier.building_chunks
                         or not frontier.retained_deliveries):
                     continue
                 if any(work.chunk is not None and work.chunk.domain_id == domain and key not in projection.completions
@@ -1267,6 +1266,11 @@ class DataflowCheckpointCoordinator:
                     drained_outputs=pending.drained_outputs)
                 verify_ranges(image, boundaries=projection.boundaries, completions=projection.completions,
                     physical=self._physical, store=self._store, bounds=self._physical.bounds)
+                from .chunk_consumed import compact
+                projection, digests = compact(self, pending, projection)
+                request, contributions = projection.request, projection.contributions
+                boundary_proof = boundary_proof_for(projection, physical=self._physical,
+                    action_id=self._action.action_id, digests=digests)
             else:
                 image = RecoveryImage(commit_id="0" * 64, cut=request, contributions=contributions,
                                       confirmed_sinks={}, source_vector=source_vector)

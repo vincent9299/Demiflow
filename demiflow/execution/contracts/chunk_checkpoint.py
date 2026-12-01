@@ -72,7 +72,20 @@ def freeze_cut(cut):
         object.__setattr__(cut, name, MappingProxyType(value))
 
 
-def material_dependencies(cut, frontiers, drained):
+def consumed_work_ids(cut, drained, evidence):
+    """Select structurally covered completion identities; 13 proves consumption."""
+    domains = {value.domain_id for value in drained}
+    refs = set(evidence)
+    return frozenset(key for key, work in cut.work_specs.items()
+        if work.chunk is not None and work.chunk.domain_id in domains
+        and cut.handoff_completions.get(key) in refs
+        and cut.chunk_frontiers[work.chunk.domain_id].released_position
+            <= (work.chunk.split_ordinal, work.chunk.chunk_ordinal)
+            < (cut.chunk_frontiers[work.chunk.domain_id].next_split_ordinal,
+               cut.chunk_frontiers[work.chunk.domain_id].next_chunk_ordinal))
+
+
+def material_dependencies(cut, frontiers, drained, *, evidence=()):
     """Enumerate typed reliable roots; a live carrier is never a durable root."""
     from .dataflow import ArtifactRef, WORK_COMPLETION_MEDIA
     roots, completed = set(), {}
@@ -106,8 +119,10 @@ def material_dependencies(cut, frontiers, drained):
             _fail('Chunk recovery repeats a work with different completion evidence')
         completed[key] = ref
 
-    for value in cut.work_specs.values():
-        work(value)
+    consumed = consumed_work_ids(cut, drained, evidence)
+    for key, value in cut.work_specs.items():
+        if key not in consumed:
+            work(value)
     for key, ref in cut.handoff_completions.items():
         done(key, ref)
     for frontier in frontiers.values():
@@ -155,7 +170,7 @@ def freeze_image(image):
             _fail('Drained output has no frozen original domain')
         previous = key
     material, evidence = canonical_recovery_roots(image.material_roots, image.evidence_refs)
-    roots, finished = material_dependencies(image.cut, frontiers, image.drained_outputs)
+    roots, finished = material_dependencies(image.cut, frontiers, image.drained_outputs, evidence=evidence)
     seen, participants, resumable, whole_finished = set(), set(), set(), {}
     for item in image.contributions:
         if item.schema != CONTRIBUTION_SCHEMA or item.cut_id != image.cut.cut_id:
@@ -186,7 +201,8 @@ def freeze_image(image):
     if not set(finished.values()) <= set(material) | set(evidence) or not set(evidence) <= set(finished.values()):
         _fail('Chunk image completed evidence has missing or unrelated artifact roles')
     roots.update(recovery_material_lower_bound(image.cut, image.contributions,
-                                              image.source_vector, image.confirmed_sinks))
+        image.source_vector, image.confirmed_sinks,
+        consumed_work_ids=consumed_work_ids(image.cut, image.drained_outputs, evidence)))
     if not roots <= set(material):
         _fail('Chunk image is missing required reliable material roots')
     object.__setattr__(image, 'chunk_frontiers', MappingProxyType(frontiers))

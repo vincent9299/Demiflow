@@ -94,6 +94,7 @@ class ChunkProjection:
     boundaries: object
     original_request: object
     original_contributions: tuple
+    consumed_domains: frozenset = frozenset()
 
 
 def project_candidate(coordinator, pending, *, store):
@@ -302,24 +303,29 @@ def project_candidate(coordinator, pending, *, store):
 
 def make_image(projection, *, commit_id, source_vector, confirmed, model_bindings, bounds, drained_outputs=()):
     """The one finalized image carries both original provenance and reliable roots."""
-    from demiflow.execution.contracts.chunk_checkpoint import IMAGE_SCHEMA, material_dependencies
+    from demiflow.execution.contracts.chunk_checkpoint import IMAGE_SCHEMA, material_dependencies, consumed_work_ids
     from demiflow.execution.contracts.dataflow import RecoveryImage, recovery_material_lower_bound
     from demiflow.execution.contracts.local_boundary import local_boundary_roots
     cut, values = projection.request, projection.contributions
-    roots, completions = material_dependencies(cut, cut.chunk_frontiers, drained_outputs)
-    roots.update(completions.values())
-    roots.update(recovery_material_lower_bound(cut, values, source_vector, confirmed))
-    for value in projection.boundaries.values():
-        roots.update(local_boundary_roots(value, bounds=bounds))
+    evidence = {cut.handoff_completions[key] for key, value in projection.completions.items()
+                if value.chunk is not None and value.chunk.domain_id in projection.consumed_domains}
+    consumed = consumed_work_ids(cut, drained_outputs, evidence)
+    roots, completions = material_dependencies(cut, cut.chunk_frontiers, drained_outputs, evidence=evidence)
+    roots.update(set(completions.values()) - evidence)
+    roots.update(recovery_material_lower_bound(cut, values, source_vector, confirmed,
+                                              consumed_work_ids=consumed))
+    for key, value in projection.boundaries.items():
+        if key not in consumed:
+            roots.update(local_boundary_roots(value, bounds=bounds))
     whole = {value.work_id: value.completion_ref for value in values
              if value.chunk is None and value.completion_ref is not None}
     return RecoveryImage(commit_id, cut, values, confirmed, source_vector, model_bindings,
         schema=IMAGE_SCHEMA, completed_work=whole, chunk_frontiers=cut.chunk_frontiers,
         resume_work_ids=tuple(sorted(value.work_id for value in values if value.completion_ref is None)),
-        material_roots=tuple(roots), evidence_refs=(), drained_outputs=drained_outputs)
+        material_roots=tuple(roots), evidence_refs=tuple(evidence), drained_outputs=drained_outputs)
 
 
-def verify_ranges(image, *, boundaries, completions, physical, store, bounds):
+def verify_ranges(image, *, boundaries, completions, physical, store, bounds, consumed_domains=()):
     """Recheck source coverage and each actual adjacent handoff in this image."""
     material = _Material(store, bounds)
     sources = {}
@@ -337,6 +343,14 @@ def verify_ranges(image, *, boundaries, completions, physical, store, bounds):
                     _fail('source range changed its actual saved body')
                 sources[key] = chunk
     vector = {cursor.split_id: cursor for cursor in image.source_vector}
+    # 13 proved these complete drained ranges before publication. Their source
+    # identities remain evidence; their retired audit bodies are not reopened.
+    for value in completions.values():
+        if value.chunk is not None and value.chunk.domain_id in consumed_domains:
+            key = _position(value.chunk)
+            if key in sources and sources[key] != value.chunk:
+                _fail('consumed evidence changed its original source range')
+            sources[key] = value.chunk
     for domain, frontier in image.chunk_frontiers.items():
         policy = physical.chunk_policies[domain]
         if {cursor.split_id: cursor for cursor in frontier.source_cursors} != {
@@ -377,6 +391,10 @@ def verify_ranges(image, *, boundaries, completions, physical, store, bounds):
             continue
         if sources.get(_position(work.chunk)) != work.chunk:
             _fail('work source lineage differs from its original saved range')
+        if work.chunk.domain_id in consumed_domains:
+            if work.work_id not in completions:
+                _fail('consumed evidence cannot replace active computation')
+            continue
         edges = [edge for edge in physical.exchanges if work.partition_id in edge.consumer_partitions
                  and edge.chunk_domain_id == work.chunk.domain_id]
         if len(edges) != 1 or len(work.input_refs) != 1:
@@ -460,6 +478,11 @@ def verify_confirmed_image(coordinator, image):
                     or completion.attempt > carrier['attempt'] or completion.operator_states or completion.effects):
                 _fail('completion changed its original ACKed work or physical birth', 'FENCED')
             completed[value.work_id] = completion
+            if ref in image.evidence_refs:
+                # The original complete drained range is checked below. Its
+                # completed boundary and input are audit edges, not resumable
+                # material; reading them would resurrect a settled scope.
+                continue
         boundary, digest = read_confirmed_chunk_boundary(value, image=image,
             graph=graph, physical=coordinator._physical,
             store=coordinator._store, bounds=bounds, completion=completed.get(value.work_id))
@@ -482,8 +505,11 @@ def verify_confirmed_image(coordinator, image):
                 _fail('confirmed frontier lost its exact current-window handoff')
     from .chunk_inheritance import validate_roles
     validate_roles(image.cut, completed)
+    from .chunk_consumed import confirmed_domains
+    consumed = confirmed_domains(coordinator, image, completed)
     verify_ranges(image, boundaries=boundaries, completions=completed,
-        physical=coordinator._physical, store=coordinator._store, bounds=bounds)
+        physical=coordinator._physical, store=coordinator._store, bounds=bounds,
+        consumed_domains=consumed)
     from .drained import validate
     for output in image.drained_outputs:
         validate(coordinator, output, image.cut, completed, store=coordinator._store, confirmed=True)

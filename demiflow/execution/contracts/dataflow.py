@@ -1974,19 +1974,22 @@ def canonical_recovery_roots(material, evidence):
     return tuple(sorted(material, key=_recovery_root_key)), tuple(sorted(evidence, key=_recovery_root_key))
 
 
-def recovery_material_lower_bound(cut, contributions, source_vector, confirmed_sinks):
+def recovery_material_lower_bound(cut, contributions, source_vector, confirmed_sinks, *, consumed_work_ids=()):
     """Direct typed dependencies the whole-work recovery image must hold."""
     roots = set(confirmed_sinks.values())
-    for work in cut.work_specs.values():
-        roots.update(work.input_refs)
+    for key, work in cut.work_specs.items():
+        if key not in consumed_work_ids:
+            roots.update(work.input_refs)
     for contribution in contributions:
-        if contribution.local_boundary_ref is not None:
+        consumed = contribution.work_id in consumed_work_ids
+        if contribution.local_boundary_ref is not None and not consumed:
             roots.add(contribution.local_boundary_ref)
-        roots.update(contribution.operator_states.values())
+        if not consumed:
+            roots.update(contribution.operator_states.values())
         roots.update(contribution.buffers)
         roots.update(contribution.effects)
         roots.update(contribution.sinks.values())
-        for ref in contribution.channels.values():
+        for ref in (() if consumed else contribution.channels.values()):
             if set(ref) != {'digest', 'size_bytes', 'store_id', 'key', 'media_type'}:
                 raise _err('RecoveryImage channel must use a durable typed reference')
             roots.add(ArtifactRef(**ref))
