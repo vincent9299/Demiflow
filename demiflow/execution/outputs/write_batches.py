@@ -47,7 +47,7 @@ class GraphWriteBatches:
 
         self.service, self.node, self.stage, self.edge = service, node, stage, edge
         self.run, self.action = service.run, service.action
-        self.store, self.bounds = service.store, service.bounds
+        self.store, self.bounds = service.store, service.bounds_for(node)
         self.producer_eoi = set()
         self.material = None
         if node.kernel.configuration['target_kind'] == 'material_batch':

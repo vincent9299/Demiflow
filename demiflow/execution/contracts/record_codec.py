@@ -2051,12 +2051,44 @@ def cast_allocation(table, schema):
     from demiflow.execution.contracts.recovery_contract import RecoveryContractError
     def aligned(size):
         return ((size + 63) // 64) * 64
+    def null_bound(target, n, depth):
+        # An all-null source creates no variable payload, but Arrow may still
+        # allocate validity, offsets and every nested fixed-width child buffer.
+        # This proof reads types/counts only; it never constructs a null array.
+        if depth > 16:
+            raise RecoveryContractError('Arrow cast type depth exceeds admission budget')
+        if pa.types.is_null(target):
+            return 0
+        if pa.types.is_dictionary(target) or isinstance(target, pa.ExtensionType):
+            raise RecoveryContractError('Arrow null cast needs a bounded allocation contract for ' + str(target))
+        validity = aligned((n + 7) // 8)
+        try:
+            bits = target.bit_width
+        except (ValueError, AttributeError):
+            bits = None
+        if bits is not None:
+            return validity + aligned((n * bits + 7) // 8)
+        if pa.types.is_struct(target):
+            return validity + sum(null_bound(field.type, n, depth + 1) for field in target)
+        if pa.types.is_fixed_size_list(target):
+            return validity + null_bound(target.value_type, n * target.list_size, depth + 1)
+        if pa.types.is_list(target) or pa.types.is_large_list(target):
+            width = 8 if pa.types.is_large_list(target) else 4
+            return validity + aligned((n + 1) * width) + null_bound(target.value_type, 0, depth + 1)
+        if any(check(target) for check in (pa.types.is_string, pa.types.is_large_string,
+                                           pa.types.is_binary, pa.types.is_large_binary)):
+            width = 8 if pa.types.is_large_string(target) or pa.types.is_large_binary(target) else 4
+            return validity + aligned((n + 1) * width)
+        raise RecoveryContractError('Arrow null cast needs a bounded allocation contract for ' + str(target))
+
     def bound(array, target, depth=0):
         if array.type == target:
             return 0
         if depth > 16:
             raise RecoveryContractError('Arrow cast type depth exceeds admission budget')
         n = len(array)
+        if pa.types.is_null(array.type):
+            return null_bound(target, n, depth)
         validity = aligned((n + 7) // 8)
         if pa.types.is_null(target):
             return 0
@@ -2069,10 +2101,14 @@ def cast_allocation(table, schema):
                           if pa.types.is_dictionary(array.type) else 0)
             return validity + aligned((n * bits + 7) // 8) + dictionary
         if pa.types.is_struct(target) and pa.types.is_struct(array.type):
-            if array.type.names != target.names:
+            if (len(set(array.type.names)) != len(array.type.names)
+                    or len(set(target.names)) != len(target.names)):
                 raise RecoveryContractError('Arrow cast field mapping has no bounded allocation contract')
-            return validity + sum(bound(array.field(i), f.type, depth + 1)
-                                  for i, f in enumerate(target))
+            # Arrow matches struct children by name. A missing nullable child
+            # is a typed all-null array; reorder/drop shares only source fields.
+            return validity + sum(bound(array.field(field.name), field.type, depth + 1)
+                if field.name in array.type.names else null_bound(field.type, n, depth + 1)
+                for field in target)
         if (pa.types.is_list(target) or pa.types.is_large_list(target)) and (
                 pa.types.is_list(array.type) or pa.types.is_large_list(array.type)):
             width = 8 if pa.types.is_large_list(target) else 4
