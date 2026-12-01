@@ -258,7 +258,7 @@ class CheckedExecution:
             node = self.nodes[identity]
             parents = self.parents[identity]
             if type(op) is ops.PredictOp:
-                selection = node['normalized_parameters']['self']
+                selection = node['normalized_parameters'].get('model_selection', node['normalized_parameters'].get('self'))
                 if len(parents) != 1:
                     raise RuntimeContractError('Prediction requires one checked holdout')
                 op = replace(op, fit=self._checked_fit(op.fit, selection['fit_node'], depth+1))

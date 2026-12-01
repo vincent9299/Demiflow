@@ -38,7 +38,7 @@ def recipe(**kwargs):
 
 
 def capture(ds):
-    request = ActionRequest("count", ds._source, ds._plan, {}, None, (), "local",
+    request = ActionRequest("run", ds._source, ds._plan, {}, None, (), "local",
                             type("Action", (), {"action_id": "test"})())
     return capture_graph(request, bounds=resolve_runtime_policy({}, {}, provider="local")[1])
 
@@ -59,7 +59,7 @@ def test_training_ports_and_finite_predict_branches(direct):
     source = LanceSource(LanceScanSpec("/sample", version=2)) if direct else ItemsSource(({"x": "s"},))
     training = Dataset(source, LogicalPlan(), owner)
     holdout = Dataset(ItemsSource(({"x": "test"},)), LogicalPlan(), owner)
-    scores = training.fit(recipe=recipe()).checkpoints.select(steps=[4, 2]).predict(on=holdout)
+    scores = (holdout).map_batches(training.fit(recipe=recipe()).select(steps=[4, 2]))
     # A model dependency and its fit job belong to graph capture. The ordinary
     # kernel compiler cannot represent that dependency in a standalone KernelSpec.
     with pytest.raises(DataflowError, match='prediction requires graph capture'):
@@ -122,11 +122,11 @@ def test_static_flow_resolves_training_and_selection_without_executing(tmp_path)
         'base_model_digest=digest,environment_digest=digest,model_format="m",budget={"optimizer_updates":4},'
         'save_steps=[2,4],topology={"nodes":1})\n'
         '    fitted = ds.fit(recipe=recipe)\n'
-        '    return fitted.checkpoints.select(steps=[4,2]).predict(on=ds).count()\n')
+        '    return ds.map_batches(fitted.select(steps=[4,2])).count().take_all(max_rows=1,max_bytes=65536)\n')
     catalog = discover_catalog(["demiflow.data"])
     report = FlowChecker(root, catalog, {}, []).inspect("flow.py:evaluate", {"digest": "a" * 64})
     assert report["status"] == "checked", report["diagnostics"]
-    assert [n["kind"] for n in report["nodes"]] == ["range", "fit", "predict", "count"]
+    assert [n["kind"] for n in report["nodes"]] == ["range", "fit", "map_batches", "count", "take_all"]
     assert report["value_edges"] == [{"from": report["nodes"][1]["id"], "to": report["nodes"][2]["id"]}]
     assert report["nodes"][1]["analysis"]["topology"] == {"nodes":1}
     assert report["nodes"][2]["capability_fact"]["resource_declaration"]["gpu"] == 1
@@ -137,9 +137,9 @@ def test_multiple_consumers_and_continuation_share_immutable_fit_occurrences():
     from demiflow.execution.journal.program_materials import build_logical_plan_view
     port = object()
     ds = Dataset(ItemsSource(({"x": "s"},)), LogicalPlan(), port)
-    first = ds.fit(recipe=recipe()).checkpoints.select(steps=[2])
-    second = ds.fit(recipe=recipe(), resume_from=first).checkpoints.select(steps=[4])
-    result = first.predict(on=ds).union(second.predict(on=ds))
+    first = ds.fit(recipe=recipe()).select(steps=[2])
+    second = ds.fit(recipe=recipe(), resume_from=first).select(steps=[4])
+    result = (ds).map_batches(first).union((ds).map_batches(second))
     compiled = capture(result)
     graph = compiled.graph
     assert len(graph.jobs) == 2
@@ -163,7 +163,7 @@ def test_known_schema_rejects_missing_predict_input_and_mismatched_struct():
 def test_v4_seal_rejects_a_forged_fit_identity():
     from demiflow.execution.seal.plan import verify_fit_membership, SEAL_SCHEMA, TRAINING_SEAL_SCHEMA
     ds = Dataset(ItemsSource(({"x": "s"},)), LogicalPlan(), object())
-    graph = capture(ds.fit(recipe=recipe()).select(steps=[2]).predict(on=ds)).graph
+    graph = capture((ds).map_batches(ds.fit(recipe=recipe()).select(steps=[2]))).graph
     for marker in ({"schema": SEAL_SCHEMA}, {"schema": TRAINING_SEAL_SCHEMA, "fit_occurrences": [graph.sources[0]]}):
         with pytest.raises(DataflowError, match="seal"):
             verify_fit_membership(marker, graph)
@@ -178,13 +178,13 @@ def test_predictor_input_aliases_keep_all_type_constraints():
     assert dict(compatible.inputs) == duplicate
     with pytest.raises(ValueError, match='Conflicting predictor types for column x'):
         replace(compatible, input_schema={'left':'int64', 'right':'string'})
-    valid = replace(compatible, inputs={'left':'id', 'right':'x'},
+    valid = replace(compatible, output_cardinality='one_to_one', inputs={'left':'id', 'right':'x'},
                     input_schema={'left':'int64', 'right':'string'})
     owner = object()
     rows = Dataset(ItemsSource(({'x':'yes','id':1},)), LogicalPlan(), owner)
-    selection = rows.fit(recipe=replace(recipe(), predictor=valid)).checkpoints.select(steps=[2])
+    selection = rows.fit(recipe=replace(recipe(), predictor=valid)).select(steps=[2])
     with pytest.raises(ValueError, match='Conflicting predictor types for column x'):
-        selection.predict(on=rows, inputs={'left':'x'})
+        (rows).map(selection, inputs={'left':'x'})
 
 def test_native_view_projects_fit_topology_and_predictor_gpu_without_running(tmp_path):
     from dataclasses import replace
@@ -198,8 +198,9 @@ def test_native_view_projects_fit_topology_and_predictor_gpu_without_running(tmp
     def entry():
         rows = data.from_items([{'x':'text'}])
         fitted = rows.fit(recipe=config)
-        return fitted.checkpoints.select(steps=[2,4]).predict(on=rows).write_lance(
-            str(tmp_path / 'scores.lance'), schema=pa.schema([('score',pa.float64())]), mode='create')
+        from demiflow.lance.model import LanceWriteSpec
+        return rows.map_batches(fitted.select(steps=[2,4])).write(
+            LanceWriteSpec(str(tmp_path / 'scores.lance'), mode='create', schema=pa.schema([('score',pa.float64())])), mode='create').run()
     captured = capture_managed_pipeline(entry, {}, limits=DEFAULT_LIMITS)
     nodes = native_submission_view(captured)['nodes']
     job, = (n for n in nodes if n['kind'] == 'fit')

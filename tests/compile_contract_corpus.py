@@ -331,7 +331,7 @@ def _fit_predict(c):
                                  budget={'optimizer_updates': 2}, save_steps=(1, 2),
                                  topology={'nodes': 1, 'world_size': 1, 'gpus_per_node': 0})
     fitted = c.lance(version=1).fit(recipe=recipe)
-    return case(fitted.checkpoints.select(steps=[1, 2]).predict(on=c.rows()))
+    return case((c.rows()).map_batches(fitted.select(steps=[1, 2])))
 
 
 CASES = {

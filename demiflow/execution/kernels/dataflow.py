@@ -568,7 +568,11 @@ def invoke_batch(
         raise _err('INVALID_CONTRACT', 'one business batch cannot mix declared schemas')
     output_ref = [None]
     expected = cfg.get("predict_output_schema")
-    keyed = expected is not None and cfg.get('batch_size', 1) > 1
+    # Legacy sealed prediction images used the original strict correspondence.
+    # New declarations explicitly state arbitrary or one_to_one; a small batch
+    # never constitutes a proof that the algorithm preserves input cardinality.
+    one_to_one = expected is not None and cfg.get('predict_output_cardinality', 'one_to_one') == 'one_to_one'
+    keyed = one_to_one and cfg.get('batch_size', 1) > 1
     occurrence = spec.configuration.get("occurrence_id")
 
     def binding(index):
@@ -660,7 +664,7 @@ def invoke_batch(
     try:
         for index, out_row in enumerate(out_rows):
             _check_stop(services)
-            if expected is not None:
+            if one_to_one:
                 validate_prediction_row(out_row, index, len(records),
                     identities=prediction_ids if keyed else None)
                 count += 1
@@ -671,7 +675,7 @@ def invoke_batch(
                                  schema_ref=output_ref[0], retained=retained, material_refs=inherited_materials)
             budget.charge(out)
             yield out
-        if expected is not None:
+        if one_to_one:
             validate_prediction_count(count, len(records))
     finally:
         close = getattr(out_rows, 'close', None)

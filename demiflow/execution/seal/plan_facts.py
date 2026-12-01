@@ -101,7 +101,7 @@ def operation_capability(operation):
         kind = "unknown"
     native = getattr(operation, "native_options", None) if type(operation) in kinds else None
     if type(operation) is ops.PredictOp:
-        native = operation.fit.recipe.predictor.native_options
+        native = operation.native_options or operation.fit.recipe.predictor.native_options
     stream = operation.stream_options if type(operation) in {ops.MapOp, ops.BoundMapOp} else None
     fact = {"kind": kind, "driver": "stream" if kind in {"async_map", "batch_map"} or stream is not None else "pull",
             "native_options": native is not None, "stream_options": stream is not None,
@@ -192,7 +192,9 @@ def operation_facts(operation):
         arguments["names"] = operation.names
     elif kind == "predict":
         arguments.update(steps=list(operation.steps), inputs=_thaw_json(operation.inputs),
-                         parameters=_thaw_json(operation.parameters), model_format=operation.fit.recipe.model_format)
+                         parameters=_thaw_json(operation.parameters), model_format=operation.fit.recipe.model_format,
+                         concurrency=operation.concurrency, node_concurrency=operation.node_concurrency,
+                         concurrency_group=operation.concurrency_group)
     elif kind == "map_batches":
         arguments.update(batch_size=operation.batch_size, batch_format=operation.batch_format,
                          zero_copy_batch=operation.zero_copy_batch)

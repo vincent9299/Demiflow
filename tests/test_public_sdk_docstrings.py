@@ -127,7 +127,8 @@ def test_training_contract_docstrings_and_api_source_excerpt():
         'demiflow.data:FitRef',
         'demiflow.data:FitRef.select',
         'demiflow.data:ModelSelection',
-        'demiflow.data:ModelSelection.predict',
+        'demiflow.data:Dataset.map',
+        'demiflow.data:Dataset.map_batches',
     ):
         rows = select_apis(reference, api=symbol)
         assert len(rows) == 1

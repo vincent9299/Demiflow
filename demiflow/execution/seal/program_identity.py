@@ -397,7 +397,10 @@ def operation_identity(operation):
             return {"inputs": {name: plan_identity("input", source, plan) for name, source, plan in decl.inputs},
                     "recipe": describe(decl.recipe), "retrain_id": decl.retrain_id, "parent": describe(parent)}
         return {"prediction": {"fit": fit_identity(operation.fit, set()), "steps": list(operation.steps),
-                               "inputs": describe(operation.inputs), "parameters": describe(operation.parameters)}}
+                               "inputs": describe(operation.inputs), "parameters": describe(operation.parameters),
+                               "native_options": describe(operation.native_options),
+                               "concurrency": operation.concurrency, "node_concurrency": operation.node_concurrency,
+                               "concurrency_group": operation.concurrency_group}}
     from demiflow.execution.seal.plan_facts import operation_facts
     specialized = type(operation) in {ops.EmbeddingMapOp, ops.VectorSearchOp,
         ops.StreamGroupBatchesOp, ops.DeduplicateOp, ops.StreamPrependOp}

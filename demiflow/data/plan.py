@@ -446,6 +446,14 @@ class PredictOp(LogicalOp):
     steps: tuple[int, ...]
     inputs: Mapping[str, str]
     parameters: Mapping[str, Any]
+    native_options: NativeOptions | None = field(default=None, kw_only=True)
+    concurrency: int = field(default=1, kw_only=True)
+    node_concurrency: int | None = field(default=None, kw_only=True)
+    concurrency_group: str | None = field(default=None, kw_only=True)
+    _execution_token: str | None = field(default=None, repr=False, compare=False, kw_only=True)
+
+    def __post_init__(self):
+        _initialize_execution_control(self)
 
 
 @dataclass(frozen=True)

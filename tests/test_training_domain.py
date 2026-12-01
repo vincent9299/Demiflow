@@ -528,8 +528,8 @@ def _concurrent_dataset_driver(root, run_name):
         def inspect(self, job, *, deadline):
             return 'succeeded' if (root/'release-service').exists() else 'running'
     with RunContext.start(root/run_name, training=TrainingDeployment('project',binding,SharedTransport())):
-        prediction = data.read_lance(str(root/'inputs.lance'),version=1).fit(
-            recipe=recipe()).checkpoints.select(steps=[1,3]).predict(on=data.from_items([{'x':1}]))
+        prediction = (data.from_items([{'x':1}])).map_batches(data.read_lance(str(root/'inputs.lance'),version=1).fit(
+            recipe=recipe()).select(steps=[1,3]))
         assert prediction.count() == 2
 
 
@@ -804,7 +804,7 @@ def _quota_lance_action(root, resume):
         context = RunContext.start(directory,training=deployment)
     with context:
         model = data.read_lance(str(root/'input.lance'),version=1).fit(recipe=replace(recipe(),trainer=waiting_trainer))
-        model.checkpoints.select(steps=[1,3]).predict(on=data.from_items([{'x':7}])).write_lance(
+        (data.from_items([{'x':7}])).map_batches(model.select(steps=[1,3])).write_lance(
             str(root/'scored.lance'),mode='create')
 
 
@@ -902,7 +902,7 @@ def _score_after_reference_quota_failure(tmp_path):
     def score(directory, binding):
         with RunContext.start(directory,training=DeploymentWithHooks('project',binding,provider)):
             fitted = data.read_lance(source,version=1).fit(recipe=recipe())
-            fitted.checkpoints.select(steps=[1]).predict(on=data.from_items([{'x':2}])).write_lance(
+            (data.from_items([{'x':2}])).map_batches(fitted.select(steps=[1])).write_lance(
                 scores,mode='create')
     with pytest.raises(FitConflict,match='reference quota'):
         score(tmp_path/'limited',original)

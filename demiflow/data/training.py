@@ -71,6 +71,9 @@ def _parameters(arguments):
 
 
 def predictor_values(arguments):
+    cardinality = arguments.get('output_cardinality', 'arbitrary')
+    if cardinality not in ('one_to_one', 'arbitrary'):
+        raise ValueError('predictor output_cardinality must be one_to_one or arbitrary')
     if type(arguments["batch_size"]) is not int or arguments["batch_size"] < 1:
         raise ValueError("batch_size must be positive")
     fields = _schema(arguments["input_schema"], "predictor input schema")
@@ -85,7 +88,7 @@ def predictor_values(arguments):
     if options is not None:
         options = _mapping(options, "native_options")
         validate_stream_native_options(parse_native_options(training_json(options), family="batch_transform"))
-    return {**_parameters(arguments), "input_schema": fields, "model_formats": formats, "inputs": inputs,
+    return {**_parameters(arguments), "output_cardinality": cardinality, "input_schema": fields, "model_formats": formats, "inputs": inputs,
             "output_schema": _schema(arguments["output_schema"], "predictor outputs"),
             "batch_format": normalize_batch_format(arguments["batch_format"]), "native_options": options}
 
@@ -164,7 +167,7 @@ def analyze_prediction(arguments, *, inputs, callables, resources):
 @flow_api("predictor_spec", role="value")
 @dataclass(frozen=True, kw_only=True)
 class PredictorSpec:
-    """Declarative batch actor specification used by ``ModelSelection.predict``.
+    """Declarative model processor used by Dataset.map and Dataset.map_batches.
 
     The worker instantiates ``factory(model=..., inputs=..., parameters=...)`` with its
     sealed model binding and runs batched inference over the target Dataset.
@@ -184,6 +187,9 @@ class PredictorSpec:
         batch_size: Positive integer inference batch size (default ``1``).
         batch_format: Batch payload format passed to the actor (default ``"default"``).
         native_options: Optional stream ``batch_transform`` execution options.
+        output_cardinality: ``arbitrary`` allows N-to-M batches. ``one_to_one``
+            requires exactly one result in original order for each input and
+            permits the Dataset.map row interface; actual results are checked.
     """
     factory: type
     inputs: Mapping[str, str]
@@ -195,6 +201,7 @@ class PredictorSpec:
     batch_size: int = 1
     batch_format: str = "default"
     native_options: Mapping[str, Any] | None = None
+    output_cardinality: str = "arbitrary"
 
     def __post_init__(self):
         if not inspect.isclass(self.factory):
@@ -261,52 +268,95 @@ class TrainingRecipe:
 class FitRef:
     """Handle returned by ``Dataset.fit`` referencing a declared managed training job.
 
-    Use ``fit_ref.select(steps=...)`` (or ``fit_ref.checkpoints.select(steps=...)``)
-    to bind one or more saved optimizer steps into a ``ModelSelection``.
+    Use ``fit_ref.select(steps=...)`` to bind one or more saved optimizer steps
+    into a ``ModelSelection`` for Dataset.map/map_batches or training resume.
     """
     declaration: FitDeclaration
-
-    @property
-    def checkpoints(self):
-        """Return this FitRef as a checkpoint collection for step selection."""
-        return self
 
     @flow_api("select_model", role="value")
     def select(self, *, steps):
         """Select 1..1024 unique positive saved optimizer steps and return a ``ModelSelection``."""
-        return ModelSelection(self.declaration, training_steps(steps))
+        selected = training_steps(steps)
+        if not set(selected) <= set(self.declaration.recipe.save_steps):
+            raise ValueError('selected steps must be declared in recipe.save_steps')
+        return ModelSelection(self.declaration, selected)
 
 
 @dataclass(frozen=True)
 class ModelSelection:
     """One or more selected checkpoint steps from a ``FitRef`` ready for inference or resume.
 
-    Call ``.predict(on=dataset, inputs=..., parameters=...)`` to apply the recipe's
-    ``PredictorSpec`` over a Dataset, or pass a single-step selection to ``Dataset.fit(resume_from=...)``.
+    Pass this value to Dataset.map (explicit one_to_one capability required)
+    or Dataset.map_batches, or use a single step with Dataset.fit(resume_from=...).
+    This is a passive version selection; it never loads or invokes a model.
     """
     declaration: FitDeclaration
     steps: tuple[int, ...]
 
-    @flow_api("predict", datasets=("on",), analyze=analyze_prediction)
-    def predict(self, *, on, inputs=None, parameters=None):
-        """Apply the recipe's ``PredictorSpec`` to ``on`` Dataset using the selected checkpoint steps.
 
-        Args:
-            on: Target ``Dataset`` sharing the training execution port.
-            inputs: Optional mapping overriding predictor input port column bindings.
-            parameters: Optional finite JSON overrides merged over ``PredictorSpec.parameters``
-                and validated against ``PredictorSpec.parameter_schema``.
+def model_transform_arguments(spec, steps, *, scalar, inputs=None, parameters=None,
+                              batch_size=None, batch_format='default'):
+    """Validate the same passive model contract for runtime and source inspection."""
+    if scalar and (len(steps) != 1 or spec.get('output_cardinality', 'arbitrary') != 'one_to_one'):
+        raise ValueError('map(ModelSelection) requires one selected step and explicit one_to_one output_cardinality')
+    if inputs is not None and not isinstance(inputs, Mapping):
+        raise TypeError('ModelSelection inputs must map predictor names to Dataset columns')
+    if batch_size is not None and (type(batch_size) is not int or batch_size != spec['batch_size']):
+        raise ValueError('ModelSelection batch_size must match its sealed PredictorSpec')
+    if batch_format not in ('default', spec['batch_format']):
+        raise ValueError('ModelSelection batch_format must match its sealed PredictorSpec')
+    return prediction_arguments(spec, inputs, parameters)
 
-        Returns:
-            A new ``Dataset`` with the columns declared in ``PredictorSpec.output_schema``.
-        """
-        from .dataset import Dataset
-        if not isinstance(on, Dataset) or not _same_scope(on._executor, self.declaration.executor):
-            raise ValueError("predict requires a Dataset on the training execution port")
-        spec = self.declaration.recipe.predictor
-        bindings, effective = prediction_arguments(vars(spec), inputs, parameters)
-        op = PredictOp(self.declaration, self.steps, _freeze(bindings), _freeze(effective))
-        return on.replace_plan(on._source, on._plan.append(op))
+
+def validate_model_call_options(arguments, *, scalar):
+    """Check model binding and execution options before source normalization."""
+    from .plan import _validate_execution_limits
+    concurrency = 1 if arguments.get('concurrency') is None else arguments['concurrency']
+    _validate_execution_limits(concurrency, arguments.get('node_concurrency'), arguments.get('concurrency_group'))
+    forbidden = ('output', 'outputs', 'fn_args', 'fn_constructor_args', 'fn_constructor_kwargs',
+                 'cache', 'queue_depth', 'execution', 'catch', 'label', 'callable_scope', 'hard_timeout') if scalar else (
+                 'fn_args', 'fn_constructor_args', 'fn_constructor_kwargs')
+    defaults = {'queue_depth': concurrency, 'execution': 'inline', 'callable_scope': 'stage'}
+    if any(arguments.get(name) is not None and arguments[name] != defaults.get(name)
+           for name in forbidden) or not scalar and arguments.get('zero_copy_batch'):
+        raise ValueError('ModelSelection retains its recipe binding and result schema')
+
+
+def analyze_managed_transform(arguments, *, scalar, inputs):
+    """Describe the original training value dependency without running the model."""
+    selection = arguments['model_selection']
+    spec = selection['recipe']['predictor']
+    validate_model_call_options(arguments, scalar=scalar)
+    bound, parameters = model_transform_arguments(spec, selection['steps'], scalar=scalar,
+        inputs=arguments.get('inputs'), parameters=arguments.get('fn_kwargs'),
+        batch_size=arguments.get('batch_size'), batch_format=arguments.get('batch_format', 'default'))
+    result = analyze_prediction({'self': selection, 'inputs': bound, 'parameters': parameters},
+                               inputs=inputs, callables=[], resources={})
+    result.update(kind='predict', cardinality='one' if scalar else 'zero_or_more', input_driver='either')
+    result['stream_arguments'].update(concurrency=arguments.get('concurrency') or 1,
+        node_concurrency=arguments.get('node_concurrency'), concurrency_group=arguments.get('concurrency_group'))
+    return result
+
+
+def managed_transform(dataset, selection, *, scalar, inputs=None, parameters=None,
+                      batch_size=None, batch_format="default", native_options=None,
+                      concurrency=1, node_concurrency=None, concurrency_group=None):
+    """Bind a model declaration to the original training value edge, without I/O."""
+    from .dataset import Dataset
+    from .plan import _validate_execution_limits
+    if not isinstance(selection, ModelSelection) or not _same_scope(dataset._executor, selection.declaration.executor):
+        raise ValueError('ModelSelection requires the same training execution scope')
+    spec = selection.declaration.recipe.predictor
+    _validate_execution_limits(concurrency, node_concurrency, concurrency_group)
+    bound, effective = model_transform_arguments(vars(spec), selection.steps, scalar=scalar,
+        inputs=inputs, parameters=parameters, batch_size=batch_size, batch_format=batch_format)
+    options = spec.native_options if native_options is None else native_options
+    options = parse_native_options(training_json(options), family='batch_transform')
+    validate_stream_native_options(options)
+    operation = PredictOp(selection.declaration, selection.steps, _freeze(bound), _freeze(effective),
+        native_options=options, concurrency=concurrency, node_concurrency=node_concurrency,
+        concurrency_group=concurrency_group)
+    return Dataset(dataset._source, dataset._plan.append(operation), dataset._executor, dataset._stages)
 
 
 def declare_fit(dataset, recipe, monitors, retrain_id, resume_from):

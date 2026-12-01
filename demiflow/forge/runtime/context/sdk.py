@@ -62,10 +62,10 @@ _RELATED_CONTRACT_SEEDS: dict[str, tuple[str, ...]] = {
         'FixedDatasetRef', 'ProjectObject', 'CheckpointSpec',
         'TrainingRecipe', 'PredictorSpec', 'FitRef', 'ModelSelection',
     ),
-    'ModelSelection.predict': (
+    **{name: (
         'PredictorSpec', 'PredictorContext', 'ModelSnapshot',
         'TrainingSnapshotRef', 'ProjectObject', 'ModelSelection', 'FitRef',
-    ),
+    ) for name in ('Dataset.map', 'Dataset.map_batches', 'MaterializedDataset.map', 'MaterializedDataset.map_batches')},
     'Dataset.reduce_by_key': (
         'ReducerContext', 'ReduceSpec', 'AggregateFnV2',
     ),
@@ -95,7 +95,8 @@ _RELATED_CONTRACT_SEEDS: dict[str, tuple[str, ...]] = {
 _RELATED_PUBLIC_DOMAIN_MODULES: dict[str, tuple[str, ...]] = {
     'Dataset.fit': ('demiflow.training',),
     'MaterializedDataset.fit': ('demiflow.training',),
-    'ModelSelection.predict': ('demiflow.training',),
+    **{name: ('demiflow.training',) for name in ('Dataset.map', 'Dataset.map_batches',
+        'MaterializedDataset.map', 'MaterializedDataset.map_batches')},
 }
 
 _CALLBACK_PORT_HINTS: dict[tuple[str, str], str] = {

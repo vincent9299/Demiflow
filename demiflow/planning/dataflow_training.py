@@ -79,7 +79,9 @@ def capture_predict(capture, operation, holdout, path):
     spec = CallableSpec.create(predictor.factory)
     identity = _callable_code_identity(spec)
     batch = MapBatchesOp(spec, predictor.batch_size, predictor.batch_format, False,
-                         parse_native_options(_plain(predictor.native_options), family="batch_transform"))
+                         operation.native_options or parse_native_options(_plain(predictor.native_options), family="batch_transform"),
+                         concurrency=operation.concurrency, node_concurrency=operation.node_concurrency,
+                         concurrency_group=operation.concurrency_group, _execution_token=operation._execution_token)
     kernel = compile_kernel_spec(batch, program_ref=None, bounds=capture.bounds)
     if len(operation.steps) > capture.bounds.max_partitions:
         raise DataflowError("BUDGET_EXCEEDED", "selected model count exceeds partition bound")
@@ -89,9 +91,14 @@ def capture_predict(capture, operation, holdout, path):
                  "predict_parameters": _plain(operation.parameters),
                  "predict_input_schema": prediction_columns(operation.inputs, predictor.input_schema),
                  "predict_model_format": recipe.model_format,
-                 "predict_output_schema": _plain(predictor.output_schema)}
+                 "predict_output_schema": _plain(predictor.output_schema),
+                 "predict_output_cardinality": predictor.output_cardinality}
         member = replace(kernel, configuration={**_plain(kernel.configuration), **facts}, mergeable=False)
         index = capture._add_node("transform", member, _plain(member.configuration), {}, identity, None)
+        if operation._execution_token is not None:
+            # All selected steps belong to the same public declaration. The
+            # original binder supplies one shared node cap across its branches.
+            capture.control_tokens[index] = operation._execution_token
         capture._remember_codec_window(index, batch)
         occurrence = capture.nodes[index].occurrence_id
         capture.declarations.append((index, ProgramDeclaration(occurrence, spec, None, None, identity)))

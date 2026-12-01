@@ -127,8 +127,8 @@ def _execute(root, mode):
         train = data.read_lance(str(root / 'train.lance'), version=1)
         holdout = data.range(100).rename_columns({'id':'x'})
         models = train.fit(recipe=replace(recipe(), trainer=managed_trainer, predictor=predictor,
-                            budget={'optimizer_updates':800}, save_steps=(400,800))).checkpoints.select(steps=[400,800])
-        models.predict(on=holdout).write_lance(str(root / 'scores.lance'), mode='create')
+                            budget={'optimizer_updates':800}, save_steps=(400,800))).select(steps=[400,800])
+        (holdout).map_batches(models).write_lance(str(root / 'scores.lance'), mode='create')
 
 
 def test_two_checkpoint_predictions_recover_original_partial_model_frontier(tmp_path):

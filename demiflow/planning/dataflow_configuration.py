@@ -142,6 +142,7 @@ PREDICTION_KEYS = {key.name: key for key in (
     _key('predict_parameters', 'lowering', _mapping, 'effective predictor parameters'),
     _key('predict_input_schema', 'lowering', _mapping, 'required holdout columns and types'),
     _key('predict_output_schema', 'lowering', _mapping, 'the columns and types emitted by the predictor'),
+    _key('predict_output_cardinality', 'lowering', lambda v: v in ('one_to_one', 'arbitrary'), 'sealed model row correspondence capability'),
     _key('predict_model_format', 'lowering', _text, 'model format accepted by the predictor'),
 )}
 

@@ -59,7 +59,7 @@ def run(*, digest, target):
         topology={'nodes':1,'world_size':1,'gpus_per_node':0})
     fitted = data.from_items([{'x':1}]).fit(recipe=recipe)
     holdout = data.from_items([{'x':5},{'x':7}])
-    scores = fitted.checkpoints.select(steps=[400,800]).predict(on=holdout)
+    scores = holdout.map_batches(fitted.select(steps=[400,800]))
     return scores.write_lance(target['uri'], mode='create', return_receipt=True)
 '''
     if gpu:

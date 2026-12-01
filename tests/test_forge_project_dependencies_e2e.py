@@ -850,7 +850,7 @@ def run(*, digest, target):
     )
     fitted = data.from_items([{'x': 1}]).fit(recipe=recipe)
     holdout = data.from_items([{'x': 5}])
-    scores = fitted.checkpoints.select(steps=[100, 200]).predict(on=holdout)
+    scores = holdout.map_batches(fitted.select(steps=[100, 200]))
     return scores.write_lance(target, mode='create', schema=pa.schema([('x', pa.int64()), ('decoded', pa.int64())]), return_receipt=True)
 ''', encoding='utf-8')
 

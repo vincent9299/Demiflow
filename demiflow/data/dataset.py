@@ -15,7 +15,7 @@ from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 from .aggregate import AggregateFnV2
 from .flow_contract import flow_api as _flow_api
-from .training import analyze_fit as _analyze_fit
+from .training import analyze_fit as _analyze_fit, ModelSelection
 from . import flow_grouping as _flow_grouping
 from ..embeddings import authoring as _embedding_authoring
 from ..operator_llm.flow_contract import normalize_prompt as _normalize_prompt, prompt_resources as _prompt_resources, analyze_prompt as _analyze_prompt
@@ -112,7 +112,7 @@ class Dataset:
     def fit(self, *, recipe, monitors=None, retrain_id=None, resume_from=None):
         """Declare a managed training job on this Dataset and return a FitRef.
 
-        A downstream Dataset action (for example ``fit_ref.select(steps=...).predict(on=...).write_lance(...)``)
+        A downstream Dataset action (for example ``dataset.map_batches(fit_ref.select(steps=...)).run()``)
         submits the captured training job and binds its sealed model checkpoints.
 
         Args:
@@ -280,7 +280,7 @@ class Dataset:
     @_flow_api("map", datasets=("self",), callable="fn")
     def map(
         self,
-        fn: Callable[..., Any],
+        fn: Callable[..., Any] | ModelSelection,
         *,
         inputs: Optional[Mapping[str, str] | Sequence[str]] = None,
         output: Optional[str] = None,
@@ -313,6 +313,11 @@ class Dataset:
         ``cache`` declares a bounded result cache with required ``cache_dir``
         and ``version``. It stores the raw callable result; both a cache hit and
         a new result use the same input validation and output projection.
+        A ModelSelection is a passive managed model binding. It requires one
+        selected step and explicit PredictorSpec.output_cardinality='one_to_one'.
+        Its recipe owns batching, model loading and output schema; ``inputs``
+        remaps model input names and ``fn_kwargs`` overrides model parameters.
+        No ordinary constructor arguments or output patch is applied to models.
         Demiflow plans worker resources and parallelism at action time.
 
         Local and Ray Core use the same dataflow runtime for lazy iteration and
@@ -340,6 +345,17 @@ class Dataset:
         ``node_concurrency`` caps this declaration across its replicas in the
         run; ``concurrency_group`` shares the run's named execution cap.
         """
+        from .training import managed_transform, validate_model_call_options
+        if isinstance(fn, ModelSelection):
+            validate_model_call_options({'output': output, 'outputs': outputs, 'fn_args': fn_args,
+                'fn_constructor_args': fn_constructor_args, 'fn_constructor_kwargs': fn_constructor_kwargs,
+                'cache': cache, 'queue_depth': queue_depth, 'execution': execution, 'catch': catch,
+                'label': label, 'callable_scope': callable_scope, 'hard_timeout': hard_timeout,
+                'concurrency': concurrency, 'node_concurrency': node_concurrency,
+                'concurrency_group': concurrency_group}, scalar=True)
+            return managed_transform(self, fn, scalar=True, inputs=inputs, parameters=fn_kwargs,
+                native_options=backend_options, concurrency=1 if concurrency is None else concurrency,
+                node_concurrency=node_concurrency, concurrency_group=concurrency_group)
         from .result_cache import normalize_cache_configuration
         cache = normalize_cache_configuration(cache)
         spec = CallableSpec.create(
@@ -926,8 +942,9 @@ class Dataset:
             cancellation, stall_timeout, stop_file))
 
 
+    @_flow_api("map_batches", datasets=("self",), callable="fn")
     def map_batches(
-        self, fn: Callable[..., Any], *, batch_size: Optional[int] = None,
+        self, fn: Callable[..., Any] | ModelSelection, *, batch_size: Optional[int] = None,
         batch_format: Optional[str] = "default", zero_copy_batch: bool = False,
         fn_args: Optional[Sequence[Any]] = None,
         fn_kwargs: Optional[Mapping[str, Any]] = None,
@@ -940,11 +957,25 @@ class Dataset:
     ) -> "Dataset":
         """Append a lazy fixed-batch transform in the requested batch format.
 
+        A ModelSelection keeps its original training dependency, manifest and
+        selected steps. Its recipe provides batch format, size and output
+        schema; ``fn_kwargs`` overrides model parameters. Arbitrary models may
+        emit N-to-M rows, including zero; explicit one_to_one capability is
+        checked against actual output count and original row correspondence.
         Each actual batch call counts once against ``concurrency`` per replica,
         optional ``node_concurrency`` and the run's named ``concurrency_group``.
         """
-        if batch_size is not None and int(batch_size) <= 0:
-            raise ValueError("map_batches batch_size must be positive or None")
+        from .training import managed_transform, validate_model_call_options
+        if isinstance(fn, ModelSelection):
+            validate_model_call_options({'fn_args': fn_args, 'fn_constructor_args': fn_constructor_args,
+                'fn_constructor_kwargs': fn_constructor_kwargs, 'zero_copy_batch': zero_copy_batch,
+                'concurrency': concurrency, 'node_concurrency': node_concurrency,
+                'concurrency_group': concurrency_group}, scalar=False)
+            return managed_transform(self, fn, scalar=False, parameters=fn_kwargs,
+                batch_size=batch_size, batch_format=_batch_format(batch_format), native_options=backend_options,
+                concurrency=concurrency, node_concurrency=node_concurrency, concurrency_group=concurrency_group)
+        if batch_size is not None and (type(batch_size) is not int or batch_size <= 0):
+            raise ValueError("map_batches batch_size must be a positive integer or None")
         operation = MapBatchesOp(
             CallableSpec.create(
                 fn, fn_args=fn_args, fn_kwargs=fn_kwargs,

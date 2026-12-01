@@ -41,9 +41,8 @@ def execute(root, resume, stopped_at):
     else:
         ctx = RunContext.start(location, training=deployment)
     with ctx:
-        scores = data.read_lance(str(root / 'train.lance'), version=1).fit(
-            recipe=replace(recipe(), trainer=waiting_trainer)).checkpoints.select(steps=[3]).predict(
-            on=data.from_items([{'x': 19}]))
+        scores = (data.from_items([{'x': 19}])).map_batches(data.read_lance(str(root / 'train.lance'), version=1).fit(
+            recipe=replace(recipe(), trainer=waiting_trainer)).select(steps=[3]))
         scores.write_lance(str(root / 'scores.lance'), mode='create')
 
 

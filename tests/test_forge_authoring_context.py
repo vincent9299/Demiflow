@@ -262,7 +262,7 @@ def test_sdk_topic_dynamically_discovers_flow_apis_and_expands_project_used_symb
         'def run(ds):\n'
         '    recipe = data.TrainingRecipe\n'
         '    pred = data.PredictorSpec\n'
-        '    return ds.fit(recipe=recipe).select(steps=(1,)).predict(on=ds)\n',
+        '    return ds.map_batches(ds.fit(recipe=recipe).select(steps=(1,)))\n',
         encoding='utf-8',
     )
     (proj / 'flows/embed.py').write_text(
