@@ -236,7 +236,10 @@ def test_finite_join_after_source_eoi_naturally_checkpoints_and_resumes(tmp_path
         delta = max((rows - driver._last_checkpoint_outputs.get(occ, 0)
                      for occ, rows in outputs.items()), default=0)
         if sources == driver._last_checkpoint_rows and delta >= driver._policy.checkpoint_rows:
-            observed.append({'outputs': delta, 'acks': driver._exchange.snapshot_acks()[0],
+            _, edge_acks = driver._exchange.snapshot_acks()
+            finite_acks = sum(edge_acks.get(edge.edge_id, 0) for edge in driver._physical.exchanges
+                              if edge.mode == 'finite_sealed')
+            observed.append({'outputs': delta, 'finite_acks': finite_acks,
                              'source_eoi': driver._checkpoint.sources_exhausted()})
         return original_request(driver)
 
@@ -278,7 +281,7 @@ def test_finite_join_after_source_eoi_naturally_checkpoints_and_resumes(tmp_path
     assert 0 < boundary['emitted'] < 1000
     # The two finite-source handoffs may have real ACKs. They are below the
     # unchanged row threshold and cannot be the cause of this output-driven cut.
-    assert observed and any(item['acks'] < 64 and item['source_eoi'] for item in observed)
+    assert observed and any(item['finite_acks'] < 64 and item['source_eoi'] for item in observed)
     with RunContext.resume(run_ref) as run, _local_execution(workers=4):
         assert pipeline().count().take_all(max_rows=1, max_bytes=4096) == [{'count': 1000}]
         assert any(fact['commit_id'] == boundary['commit_id'] and fact['status'] == 'acked'
