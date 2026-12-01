@@ -352,6 +352,30 @@ def _split_scoped_reads_around_denied_dirs(read_paths: list[Path], denied_paths:
     return out
 
 
+def development_write_scope(root, *, writes=(), kind='pipeline', phase='implementation', readonly=False):
+    """Where a developer session may write in its project: ``(write_policy, paths)``.
+
+    The one derivation behind the OS write scope a development sandbox enforces, the scope its runtime
+    configuration reports inside the sandbox, the warm-session compatibility of that sandbox and the write scope a
+    turn's grant notice describes. A pipeline implementation grant writes the whole project root (``project_root``;
+    protected entries stay read-only). Any other grant writes the granted paths that exist when the sandbox starts
+    (``scoped``), never ``packages/`` or ``.forge/`` directly. A read-only session writes nothing in the project.
+    """
+    root_path = Path(root).absolute()
+    if readonly:
+        return 'scoped', []
+    if kind == 'pipeline' and phase == 'implementation':
+        return 'project_root', [root_path]
+    paths = []
+    for name in writes:
+        if Path(name).parts[:1] in FORBIDDEN_DIRECT_WRITE_ROOTS:
+            continue
+        target = root_path / name
+        if target.exists():
+            paths.append(target)
+    return 'scoped', paths
+
+
 def build_development_sandbox_spec(
     root: str | Path,
     *,
@@ -399,22 +423,9 @@ def build_development_sandbox_spec(
                 active_cred = cred_path
                 read.append(cred_path)
 
-    project_root_write = (
-        not readonly
-        and kind == 'pipeline'
-        and phase == 'implementation'
-    )
-    write_list: list[Path] = []
-    if not readonly:
-        if project_root_write:
-            write_list.append(root_path)
-        else:
-            for name in writes:
-                if Path(name).parts[:1] in FORBIDDEN_DIRECT_WRITE_ROOTS:
-                    continue
-                target = root_path / name
-                if target.exists():
-                    write_list.append(target)
+    write_policy, write_list = development_write_scope(
+        root_path, writes=writes, kind=kind, phase=phase, readonly=readonly)
+    project_root_write = write_policy == 'project_root'
 
     protected_list: list[Path] = [*(root_path / name for name in PROTECTED_PROJECT_NAMES)]
     proj_prot, private_files = _project_private_entries(root_path)

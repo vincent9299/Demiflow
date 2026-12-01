@@ -16,8 +16,10 @@ from demiflow.forge.runtime.agents import (
 from demiflow.forge.runtime.sandbox.backends import select_backend
 from demiflow.forge.runtime.sandbox.model_channel import capabilities as _model_channel_capabilities
 from demiflow.forge.runtime.sandbox.policy import (
+    PROTECTED_PROJECT_NAMES as _PROTECTED_PROJECT_NAMES,
     default_private_read_paths as _host_private_read_paths,
     development_read_scope as _development_read_scope,
+    development_write_scope as _development_write_scope,
 )
 from demiflow.forge.runtime.sandbox.sandbox import link_resolves_inside as _link_resolves_inside
 from .contracts import (
@@ -104,6 +106,40 @@ def session_read_scope(root, *, read_roots=(), denied_paths=()) -> tuple[str, ..
     return _development_read_scope(root, read_roots=read_roots, denied_paths=denied_paths)
 
 
+def session_write_scope(root, *, mode, writes=(), kind='pipeline', phase='implementation', protected=()) -> dict[str, Any]:
+    """What a developer session's grant lets it change in `root`, as plain facts a host can describe.
+
+    Restricted mode: the OS write scope its sandbox enforces (``runtime.sandbox.policy.development_write_scope``).
+    Trusted local mode has no OS isolation; the development loop enforces the same policy when the turn ends, and
+    there a scoped grant covers each granted path whether it exists yet or not. ``paths`` lists a scoped grant's
+    writable project-relative paths; ``protected`` the project entries that stay read-only (``.env*`` files too).
+    """
+    root_path = Path(root).absolute()
+    if mode == 'restricted':
+        policy, targets = _development_write_scope(root_path, writes=writes, kind=kind, phase=phase)
+        paths = [] if policy == 'project_root' else [target.relative_to(root_path).as_posix() for target in targets]
+    else:
+        policy = 'project_root' if kind == 'pipeline' and phase == 'implementation' else 'scoped'
+        paths = [] if policy == 'project_root' else [str(name) for name in writes]
+    return dict(
+        root=str(root_path), mode=mode, kind=kind, phase=phase, write_policy=policy, paths=sorted(dict.fromkeys(paths)),
+        protected=[*_PROTECTED_PROJECT_NAMES, *(str(name) for name in protected if name not in _PROTECTED_PROJECT_NAMES)],
+    )
+
+
+def session_write_scope_enforced(session: ManagedSession, scope: dict[str, Any]) -> bool:
+    """Whether `session`'s sandbox enforces the write scope `scope` (``session_write_scope``) describes."""
+    spec = session.sandbox_spec
+    if spec is None:
+        return scope['mode'] != 'restricted'
+    if spec.role != 'developer' or spec.write_policy != scope['write_policy']:
+        return False
+    if spec.write_policy == 'project_root':
+        return True
+    root = Path(spec.cwd)
+    return sorted(Path(path).relative_to(root).as_posix() for path in spec.write_paths) == scope['paths']
+
+
 def host_private_read_paths() -> tuple[Path, ...]:
     """Host-private paths every session denies unless explicitly granted."""
     return tuple(_host_private_read_paths())
@@ -160,5 +196,7 @@ __all__ = [
     'session_agent_runtime_paths',
     'session_agent_settings',
     'session_read_scope',
+    'session_write_scope',
+    'session_write_scope_enforced',
     'validate_session_agent',
 ]
