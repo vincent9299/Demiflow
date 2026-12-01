@@ -250,6 +250,7 @@ def test_absent_source_access_and_insufficient_original_disk_keep_whole(tmp_path
                   options={'default_partitions': 1}) as execution:
         original = execution._physical
         declared = source_facts(execution)
+        missing = tuple(replace(host, source_domains=()) for host in execution.services.hosts)
         assert _compile_chunk_candidate(execution._graph, original,
-            **dict(declared, hosts=execution._services.hosts)) is original
+            **dict(declared, hosts=missing)) is original
         assert _compile_chunk_candidate(execution._graph, original, **declared) is original

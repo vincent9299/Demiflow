@@ -20,7 +20,8 @@ def test_real_range_facts_produce_candidate_without_declaring_host_capabilities(
         assert set(domains) == set(graph.sources)
         assert all(split.required_domain == domains[split.source_id] for split in physical.splits)
         assert all(set(domains.values()) <= set(host.source_domains) for host in execution.services.hosts)
-        assert all(not host.online_reclamation_domains for host in execution.services.hosts)
+        assert all(host.online_reclamation_domains == (physical.policy.store_id,)
+                   for host in execution.services.hosts)
         candidate = _compile_chunk_candidate(graph, physical, hosts=execution.services.hosts,
                                             source_domains=domains)
         assert candidate is not physical and not physical.chunk_policies
@@ -60,7 +61,7 @@ def test_literal_access_requires_probed_artifact_domain_but_does_not_run_reader(
                   options={'default_partitions': 1}) as execution:
         physical = execution._physical
         assert execution._source_access_domains
-        hosts = tuple(replace(host, store_domains=(), source_domains=()) for host in execution.services.hosts)
+        hosts = tuple(replace(host, store_domains=(), source_domains=(), online_reclamation_domains=()) for host in execution.services.hosts)
         with pytest.raises(DataflowError, match='No original host'):
             source_access_domains(hosts, physical.sources, store=execution.services.store,
                                   bounds=physical.bounds, deadline_ms=1000)

@@ -142,9 +142,30 @@ def driver_hosts(action: "RunAction", policy: RuntimePolicy, store: RunArtifactS
     challenge_bytes = identity({"run_id": run.ref.run_id, "store_id": policy.store_id}).encode()
     challenge = store.put(iter([challenge_bytes]), max_bytes=len(challenge_bytes),
                           media_type="application/octet-stream")
+    verified = []
     for host in hosts:
-        verify_host_domain(host, store=store, challenge=challenge, bounds=bounds)
-    return hosts
+        proof = verify_host_domain(host, store=store, challenge=challenge, bounds=bounds)
+        if host.provider == 'local':
+            from dataclasses import replace
+            from demiflow.execution.hosts.reclamation import local_reclamation_proof
+            from demiflow.execution.contracts.dataflow import thaw_json
+            from demiflow.execution.contracts.errors import ExecutionBudgetExceeded
+            try:
+                binding = local_reclamation_proof(action, host, store=store, bounds=bounds,
+                    deadline_ms=min(bounds.timeout_ms, policy.control_timeout_ms))
+            except ExecutionBudgetExceeded:
+                binding = None  # Optional capability never borrows more than the original allowance.
+            except DataflowError as error:
+                if error.code not in ('UNSUPPORTED_CAPABILITY', 'BUDGET_EXCEEDED'):
+                    raise
+                binding = None
+            if binding is not None:
+                proof = replace(proof, online_reclamation=True, **thaw_json(binding))
+                run.journal.bind_source(run.fence, identity(['artifact-reclamation-binding-v1', store.store_id]),
+                                        thaw_json(binding))
+                host = replace(host, online_reclamation_domains=(store.store_id,))
+        verified.append(host)
+    return tuple(verified)
 
 def _ray_hosts(policy: RuntimePolicy, revision: str, *, provider=None) -> tuple[HostDescriptor, ...]:
     from demiflow.execution.hosts.ray_endpoints import require_ray_core

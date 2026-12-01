@@ -31,6 +31,17 @@ def make_driver_services(action: "RunAction", *, policy: RuntimePolicy, bounds: 
             policy = replace(policy, worker_mode=physical.policy.worker_mode)
         resources, job_resources, job_gpu = driver_resources(action, policy, store=store, bounds=bounds)
         hosts = driver_hosts(action, policy, store, bounds, provider=resources.provider)
+        if hosts and all(store.store_id in host.online_reclamation_domains for host in hosts):
+            from demiflow.execution.contracts.recovery_contract import identity
+            binding = run.journal.source_binding(identity(['artifact-reclamation-binding-v1', store.store_id]))
+            if binding is None:
+                raise DataflowError('FENCED', 'Verified reclamation hosts lack their original capability binding')
+            # Preparation owns this idle bootstrap writer; all challenge I/O
+            # has ended. Reopen through the original constructor so the physical
+            # root and read-only capability property are bound together.
+            store.close()
+            store = RunArtifactStore(root=run.directory / '.dataflow-store', store_id=policy.store_id,
+                                     journal=port, bounds=bounds, reclamation_binding=binding)
         journal_service = DriverJournalService(action, store=store, bounds=bounds,
                                                request_shares=getattr(run, 'request_shares', None))
         return DriverServices(action=action, journal_service=journal_service, store=store,
