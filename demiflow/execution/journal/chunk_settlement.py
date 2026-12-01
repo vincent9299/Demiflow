@@ -75,6 +75,19 @@ def reconcile(journal, fence, action_id, *, limit=64, deadline):
     publication.update(output.data_ref for output in image.drained_outputs)
     publication.update(ref for value in image.contributions for ref in value.sinks.values()
                        if value.chunk is not None and value.chunk.domain_id in domains)
+    from demiflow.execution.storage.objects import readonly_run_store
+    from demiflow.execution.contracts.dataflow_codec import decode_wire
+    remaining = bounds.max_control_bytes
+    for domain in domains:
+        for key, ref in image.chunk_frontiers[domain].retained_deliveries.items():
+            if ref not in evidence or ref.size_bytes > remaining:
+                raise RecoveryContractError('Publication takeover lacks its bounded original terminal evidence')
+            store = readonly_run_store(journal.directory, store_id=ref.store_id, bounds=bounds)
+            value = decode_wire(b''.join(store.read(ref, max_bytes=remaining)), type_name='WorkCompletion', bounds=bounds)
+            remaining -= ref.size_bytes
+            if value.work_id != key or value.action_id != action_id or value.chunk.domain_id != domain:
+                raise RecoveryContractError('Publication takeover changed original terminal membership')
+            publication.update(value.sinks.values())
     operations = []
     for role, refs in (('material', publication), ('evidence', evidence)):
         owner = identity(['recovery-role-v1', action_id, commit, role])
