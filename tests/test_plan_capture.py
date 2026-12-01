@@ -256,7 +256,8 @@ def test_stops_at_first_result_dependent_action(no_execution):
 
 def test_prerequisite_failure_and_no_action_are_not_success(no_execution):
     def entry():
-        data.require(False, 'real prerequisite')
+        if not (False):
+            raise ValueError('real prerequisite')
         return data.range(1).count().take_all(max_rows=1_000_000, max_bytes=1024**3)
 
     with pytest.raises(ValueError, match='real prerequisite'):

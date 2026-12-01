@@ -44,6 +44,9 @@ def checkpoint_business_minimum(*, bounds):
 def check_action(kind, arguments=None):
     """Shared declaration/runtime gate; no alternate checkpoint execution path."""
     arguments = arguments or {}
+    if kind == 'require':
+        return {'version': VERSION, 'supported': False,
+                'reason': 'require is retired; use ordinary Python validation in the original run'}
     retired = kind in {'open_checkpoint', 'read_checkpoint', 'checkpoint',
                        'checkpoint_async', 'checkpoint_lance', 'checkpoint_lance_async',
                        'stream_checkpoint', 'operator_checkpoint',

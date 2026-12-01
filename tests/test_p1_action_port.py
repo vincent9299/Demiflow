@@ -323,10 +323,12 @@ def test_capture_skips_registration_callback_and_propagates_baseexception(bounda
     assert dataset_runtime._BINDING.get() is None
 
 
-def test_guard_has_no_host_and_only_registers_success(boundary):
-    dataset_runtime.execute_guard(True, 'ok')
-    assert boundary.checks[0] == ('require', None, None, None, {'condition': True, 'message': 'ok'})
-    assert boundary.requests == []
-    with pytest.raises(ValueError, match='failed'):
-        dataset_runtime.execute_guard(False, 'failed')
-    assert [event for event in boundary.events if event[0] == 'value'] == [('value', None)]
+def test_retired_guard_has_no_public_or_hidden_action_entry(boundary):
+    from demiflow import data
+    from demiflow.execution.compiler_support.capabilities import require_action
+    from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+    assert not hasattr(data, 'require')
+    assert not hasattr(dataset_runtime, 'execute_guard')
+    with pytest.raises(RecoveryContractError, match='require is retired'):
+        require_action('require', {'condition': True, 'message': 'not an action'})
+    assert boundary.requests == [] and boundary.events == [] and boundary.checks == []

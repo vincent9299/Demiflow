@@ -198,19 +198,6 @@ def _batch_row_count(batch: Any) -> int:
         return 0
 
 
-def execute_guard(condition: bool, message: str) -> None:
-    """Execute the public prerequisite without selecting a Dataset host."""
-    from demiflow.data.flow_contract import normalize_guard
-    from demiflow.execution.pipeline.checked import action
-    arguments = normalize_guard({'condition': condition, 'message': message})
-    if type(condition) is not bool:
-        raise TypeError('require condition must be a bool')
-    with action('require', None, None, arguments=arguments) as checked:
-        if not condition:
-            raise ValueError(message)
-        checked.value(None)
-
-
 _BINDING = ContextVar('demiflow_internal_action_declaration_binding', default=None)
 
 

@@ -784,9 +784,11 @@ def test_u043():
 def test_u044():
     _bind()
     dataset = data.from_arrow(pa.table({'x': [1]}))
-    data.require('x' in dataset.schema().names, 'Missing x')
+    if not ('x' in dataset.schema().names):
+        raise ValueError('Missing x')
     with pytest.raises(ValueError, match='Missing field'):
-        data.require('missing' in dataset.schema().names, 'Missing field')
+        if not ('missing' in dataset.schema().names):
+            raise ValueError('Missing field')
     assert not hasattr(dataset, 'require_columns') and RECORD.requests == []
 
 

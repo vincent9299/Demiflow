@@ -164,22 +164,6 @@ def no_resources(arguments):
     return []
 
 
-def normalize_guard(arguments):
-    values = dict(arguments)
-    condition, message = values['condition'], values['message']
-    if type(condition) is not bool and not (type(condition) is dict and
-            set(condition) in ({'runtime_value'}, {'value_expression', 'arguments'})):
-        raise ValueError('Guard requires a boolean native value')
-    if type(message) is not str or not 1 <= len(message.encode('utf-8')) <= 2048:
-        raise ValueError('Guard message must contain 1..2048 UTF-8 bytes')
-    return values
-
-
-def analyze_guard(arguments, *, inputs, callables, resources):
-    return {'fields': {}, 'driver': 'pull', 'value_type': scalar('none'),
-            'cardinality': 'none', 'order': 'preserved'}
-
-
 def normalize_stream_parameters(arguments, *, batch=False, effective=True):
     """Native scalar coercions; effective facts also resolve queue defaults."""
     result = dict(arguments)

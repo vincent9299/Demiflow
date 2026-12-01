@@ -116,7 +116,6 @@ class NativeExecution(CheckedExecution):
         if contract.get('format') != FORMAT:
             raise ValueError('Unknown managed native contract')
         self.contract = contract
-        self.guard_count = 0
         super().__init__(**kwargs)
 
     @contextmanager
@@ -125,14 +124,6 @@ class NativeExecution(CheckedExecution):
         if kind == 'from_items':
             # Literal construction is not an action, reservation or execution.
             yield CheckedAction(None, None, source, plan)
-            return
-        if kind == 'require' and source is None and plan is None:
-            # Business prerequisites/result assertions use the original native
-            # action journal, without consuming the compiled Dataset action ID.
-            self.guard_count += 1
-            if self.guard_count > 32:
-                raise DataflowError('INVALID_CONTRACT', 'Native prerequisite count exceeds 32')
-            yield CheckedAction(None, 'guard-' + str(self.guard_count), None, None)
             return
         if self.active is not None or self.position != 0 or kind != self.contract['kind']:
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Flow reached an action outside its sealed native submission')

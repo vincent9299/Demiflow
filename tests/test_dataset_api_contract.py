@@ -27,7 +27,7 @@ DATA_EXPORTS = {
     'Dataset',
     'MaterializedDataset', 'BlockMetadata', 'Datasource', 'ReadTask', 'Datasink', 'FileWriteTarget',
     'WriteResult', 'AbsMax', 'AggregateFnV2', 'Count', 'Max', 'Mean', 'Min',
-    'Std', 'Sum', 'require', 'schema',
+    'Std', 'Sum', 'schema',
     'FitRef', 'ModelSelection', 'TrainingRecipe', 'PredictorSpec',
 }
 PIPELINE_EXPORTS = {

@@ -2,7 +2,6 @@
 from importlib import import_module as _import_module
 
 __all__ = [
-    'require',
     'schema',
     'from_items',
     'from_iter',
@@ -51,7 +50,6 @@ _EXPORTS = {
     **{name: (".aggregate", name) for name in (
         "AbsMax", "AggregateFnV2", "Count", "Max", "Mean", "Min", "Std", "Sum",
     )},
-    "require": (".guards", "require"),
     "schema": ("..lance.schema", "schema"),
     **{name: (".read_api", name) for name in (
         "from_items", "from_iter", "read_records", "range",

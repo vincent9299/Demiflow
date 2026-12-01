@@ -349,6 +349,10 @@ class FlowChecker:
                     self.parameter_scopes[-1][target.id] = self._parameter_origin(node.value)
             elif isinstance(node, ast.If):
                 test = self._expr(node.test, env, module)
+                if isinstance(test, RuntimeValue) and test.type == scalar('bool') and self._terminal_validation(node, env, module):
+                    # Python executes the check. It may terminate, never choose
+                    # another graph or introduce a second action authority.
+                    continue
                 if isinstance(test, (RuntimeValue, DatasetPort, Action)):
                     self.fail(
                         "FL-07",
@@ -431,9 +435,8 @@ class FlowChecker:
                     exc_label = node.exc.id
                 self.fail(
                     "FL-06",
-                    f"Flow wiring raised {exc_label}{detail} for the bound configuration "
-                    "(for runtime execution gates that must still pass static DAG checks when false, "
-                    "use demiflow.data.require(condition, message) instead of raising during wiring)",
+                    f"Flow wiring raised {exc_label}{detail} for the bound configuration; "
+                    "ordinary Python validation rejected it before execution",
                     node,
                     module,
                 )
@@ -446,6 +449,40 @@ class FlowChecker:
                     incomplete=True,
                 )
         return False, None
+
+    def _terminal_validation(self, node, env, module):
+        """Recognize a pure runtime check whose only branch effect is raising."""
+        def empty(body):
+            return not body or all(isinstance(item, ast.Pass) for item in body)
+
+        if len(node.body) == 1 and isinstance(node.body[0], ast.Raise) and empty(node.orelse):
+            statement = node.body[0]
+        elif empty(node.body) and len(node.orelse) == 1 and isinstance(node.orelse[0], ast.Raise):
+            statement = node.orelse[0]
+        else:
+            return False
+        error = statement.exc
+        if (statement.cause is not None
+                and not (isinstance(statement.cause, ast.Constant) and statement.cause.value is None)):
+            return False
+        if not isinstance(error, ast.Call) or error.keywords or len(error.args) > 1:
+            return False
+        # Resolve only a name; never inspect a call/attribute chain that could
+        # introduce an action as part of exception construction.
+        if not isinstance(error.func, ast.Name):
+            return False
+        target = self._expr(error.func, env, module)
+        if not isinstance(target, Symbol) or target.name not in {
+                'builtins.ValueError', 'builtins.TypeError', 'builtins.RuntimeError', 'builtins.Exception'}:
+            return False
+        if error.args:
+            argument = error.args[0]
+            if not isinstance(argument, (ast.Constant, ast.Name)):
+                return False
+            message = self._expr(argument, env, module)
+            if type(message) is not str or len(message.encode('utf-8')) > 2048:
+                return False
+        return True
 
     def _expr(self, node, env, module):
         self.tree.guard()
@@ -990,11 +1027,8 @@ class FlowChecker:
             self.fail('FL-06', 'Embedding model must come from the native EmbeddingModel value', node, module)
         # Value provenance is established by this interpreter, never by accepting
         # a user-written JSON marker or a caller-supplied action identity.
-        if kind == 'require' and not (type(values.get('condition')) is bool or
-                isinstance(values.get('condition'), RuntimeValue) and values['condition'].type == scalar('bool')):
-            self.fail('FL-06', 'Guard requires a boolean expression from checked native values', node, module)
         runtime_values = self._runtime_values(values)
-        consumers = {'require': {'condition'}, 'read_table': {'version'}, 'from_items': {'items'},
+        consumers = {'read_table': {'version'}, 'from_items': {'items'},
                      'map': {'fn_kwargs'}, 'filter': {'fn_kwargs'}, 'flat_map': {'fn_kwargs'}, 'batch_map': {'fn_kwargs'}, 'map_batches': {'fn_kwargs'}}
         if runtime_values and self._runtime_values({k: v for k, v in values.items() if k not in consumers.get(kind, set())}):
             self.fail('FL-07', 'This native parameter has no runtime value consumer contract', node, module)
