@@ -614,12 +614,13 @@ def _wire_fields(type_name, payload):
     original = _WIRE_TYPES[type_name][1]
     if type_name == "TerminalResult" and "write_receipts" in payload:
         return (*original, ("write_receipts", _JMM))
-    if type_name == 'WorkerAssignment' and payload.get('schema') in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7'):
+    if type_name == 'WorkerAssignment' and payload.get('schema') in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8'):
         fields = (('schema', ('lit', payload['schema'])), *original[1:],
                 ('model_bindings', _OJM), ('exchange_shared_min_bytes', _i(1)), ('chunk_policies', _OJM))
         return fields + ((('diagnostics', _J), ('diagnostic_buffer_bytes', _i()))
-                         if payload['schema'] in ('demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7') else ()) + (
-                             (('capture_cohort', _STRS),) if payload['schema'] == 'demiflow.dataflow_assignment.v7' else ())
+                         if payload['schema'] in ('demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8') else ()) + (
+                             (('capture_cohort', _STRS),) if payload['schema'] in ('demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8') else ()) + (
+                             (('track_input_progress', _B),) if payload['schema'] == 'demiflow.dataflow_assignment.v8' else ())
     if type_name == 'ResidencyPlan' and (payload.get('execution_progress') or payload.get('execution_group_progress')):
         return (*original, ('execution_progress', _JMM), ('execution_group_progress', _JMM))
     if type_name == 'PhysicalDataflow' and payload.get('schema') in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6'):
@@ -664,7 +665,7 @@ def _frame_schema(type_name, payload):
     if type_name == "RunResult" or type_name == "TerminalResult" and "write_receipts" in payload:
         return "demiflow.runtime_wire.v5"
     if type_name in {'TransportEndpoint', 'TransferBlock'} or (type_name == 'WorkerAssignment'
-            and payload.get('schema') in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7')):
+            and payload.get('schema') in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8')):
         return 'demiflow.runtime_wire.v5'
     if (type_name == 'ResidencyPlan' and (payload.get('execution_progress') or payload.get('execution_group_progress'))
             or type_name == 'PhysicalDataflow' and payload.get('schema') in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6')):
@@ -753,17 +754,17 @@ def _cross_transferblock(payload):
 
 
 def _cross_transport_assignment(payload):
-    if payload.get('schema') == 'demiflow.dataflow_assignment.v7':
+    if payload.get('schema') in ('demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8'):
         cohort = payload['capture_cohort']
         if cohort != sorted(set(cohort)) or len(cohort) > payload['bounds']['max_partitions']:
             raise _err('capture cohort must be bounded unique canonical partitions')
-    if payload.get('schema') in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7'):
+    if payload.get('schema') in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8'):
         from .dataflow import _int
         _int(payload['exchange_shared_min_bytes'], 'WorkerAssignment.exchange_shared_min_bytes',
              minimum=1, maximum=2**63 - 1)
         if payload['chunk_policies']:
             raise _err('nonempty assignment chunk policies require D14 implementation')
-        if payload['schema'] in ('demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7'):
+        if payload['schema'] in ('demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8'):
             from .diagnostics import diagnostic_selection
             try:
                 value = payload['diagnostics']
@@ -1367,11 +1368,13 @@ def _identity_project(value):
             and not (isinstance(value, WorkerAssignment) and field.name == "native_limits"
                      and value.native_limits is None)
             and not (isinstance(value, WorkerAssignment) and field.name in {'exchange_shared_min_bytes', 'chunk_policies'}
-                     and value.schema not in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7'))
+                     and value.schema not in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8'))
             and not (isinstance(value, WorkerAssignment) and field.name in {'diagnostics', 'diagnostic_buffer_bytes'}
-                     and value.schema not in ('demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7'))
+                     and value.schema not in ('demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8'))
             and not (isinstance(value, WorkerAssignment) and field.name == 'capture_cohort'
-                     and value.schema != 'demiflow.dataflow_assignment.v7')
+                     and value.schema not in ('demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8'))
+            and not (isinstance(value, WorkerAssignment) and field.name == 'track_input_progress'
+                     and value.schema != 'demiflow.dataflow_assignment.v8')
             and not (isinstance(value, (WorkerAssignment, RecoveryImage)) and field.name == "model_bindings"
                      and value.model_bindings is None)
             and not (isinstance(value, (PhysicalDataflow, DataflowGraph)) and field.name in {"jobs", "value_edges"}

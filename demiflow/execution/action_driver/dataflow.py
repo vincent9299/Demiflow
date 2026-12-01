@@ -402,7 +402,8 @@ class DataflowExecution:
                                                      if s.source_id == source_id)
                        if stage.partitions[index % len(stage.partitions)] in lease.partition_ids)
         return WorkerAssignment(
-            schema="demiflow.dataflow_assignment.v7", capture_cohort=self._phase_capture_cohort,
+            schema="demiflow.dataflow_assignment.v8", capture_cohort=self._phase_capture_cohort,
+            track_input_progress=getattr(self._action, '_track_input_progress', False),
             diagnostics=self.services.diagnostics, diagnostic_buffer_bytes=self.services.diagnostic_buffer_bytes,
             model_bindings=({o: self._fit.bindings[o] for o in stage.occurrences if o in self._fit.bindings}
                             if self._fit else None), run_id=self._run_id(),
@@ -1695,15 +1696,18 @@ class DataflowExecution:
                 raise DataflowError("FENCED", "node observation is outside assigned stage")
             from demiflow.execution.journal.dataflow_operator_observations import validated_node_counters
             metrics = validated_node_counters(payload['metrics'])
-            old = self._node_metrics.get((occ, partition), {'rows_input': 0, 'rows_output': 0})
-            if any(metrics[k] < old[k] for k in metrics):
+            if (metrics['rows_input'] is not None) != endpoint._assignment.track_input_progress:
+                raise DataflowError('FENCED', 'input progress differs from its original deployment')
+            old = self._node_metrics.get((occ, partition), {'rows_input': None, 'rows_output': 0})
+            if any(metrics[k] < old[k] for k in metrics if metrics[k] is not None and old[k] is not None):
                 raise DataflowError("FENCED", "node counters moved backwards within a worker boot")
             self._node_metrics[(occ, partition)] = metrics
             from ..journal.run_telemetry import observe_graph_progress
             observe_graph_progress(self._graph_finished, self._graph, self._bounds, payload)
             key = self._report_keys.get(occ)
             if key is not None:
-                self._checked.progress(key, **{k: metrics[k] - old[k] for k in metrics})
+                self._checked.progress(key, **{k: metrics[k] - (old[k] or 0)
+                                              for k in metrics if metrics[k] is not None})
                 self._checked.flush_observations()
             observer = getattr(self, '_observe_progress', None)
             if observer is not None:

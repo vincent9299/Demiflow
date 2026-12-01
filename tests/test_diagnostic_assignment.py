@@ -41,4 +41,4 @@ def test_current_job_config_reaches_real_worker_without_changing_durable_identit
     assert config.durable_value() == base.durable_value()
     with RunContext.start(tmp_path / 'run', execution=config):
         assert data.range(2).take_all(max_rows=2, max_bytes=65536) == [{'id': 0}, {'id': 1}]
-    assert seen and all(item == (config.diagnostics, 65536, 'demiflow.dataflow_assignment.v7') for item in seen)
+    assert seen and all(item == (config.diagnostics, 65536, 'demiflow.dataflow_assignment.v8') for item in seen)

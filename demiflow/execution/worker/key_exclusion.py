@@ -67,10 +67,10 @@ class FixedKeyExclusion:
             if new is not None:
                 self.keys.append('lkeys' if source == self.left else 'rkeys', *new)
             runner._metrics[source]['rows_output'] += count
-            runner._metrics[self.exclude]['rows_input'] += count
+            runner._note_input(self.exclude, count)
             runner._dirty_metrics.update((source, self.exclude))
             if source == self.right:
-                runner._metrics[self.project]['rows_input'] += count
+                runner._note_input(self.project, count)
                 runner._metrics[self.project]['rows_output'] += count
                 runner._dirty_metrics.add(self.project)
             runner._unconfirmed_rows += count

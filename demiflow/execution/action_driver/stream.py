@@ -36,6 +36,8 @@ def run_stream_action(request, *, on_progress=None, on_drain=None, log_every=0,
     tick = time.monotonic()
     previous, reported = 0, 0
     request.action._observation_rows = log_every if on_progress is not None else 0
+    request.action._track_input_progress = bool(on_progress is not None or on_drain is not None
+                                               or stall_timeout is not None)
 
     def observe():
         if handle is None:
@@ -49,7 +51,7 @@ def run_stream_action(request, *, on_progress=None, on_drain=None, log_every=0,
         # Use the actual first business input frontier, not the sum of every
         # physical edge. Worker progress events preserve intermediate samples.
         frontier = next(iter(stats.stages.values()), {'in': 0})['in']
-        if on_progress is not None and log_every and frontier - reported >= log_every:
+        if on_progress is not None and log_every and frontier is not None and frontier - reported >= log_every:
             callbacks.resolve(on_progress(stats))
             reported = frontier
 
@@ -82,7 +84,7 @@ def run_stream_action(request, *, on_progress=None, on_drain=None, log_every=0,
             elif stall_timeout is not None and time.monotonic() - tick >= stall_timeout:
                 from demiflow.errors import StallError
                 frontier = next(iter(stats.stages.values()), {'in': 0})['in']
-                raise StallError('unified stream made no observed progress for %gs; %d input rows observed before it stalled'
+                raise StallError('unified stream made no observed progress for %gs; %s input rows observed before it stalled'
                                  % (stall_timeout, frontier))
             if on_progress is not None and log_every == 0:
                 callbacks.resolve(on_progress(stats))
@@ -108,6 +110,7 @@ def run_stream_action(request, *, on_progress=None, on_drain=None, log_every=0,
         if handle is not None:
             handle._execution._observe_progress = None
         request.action._observation_rows = 0
+        request.action._track_input_progress = False
         def cleanup(operation, *args):
             nonlocal failure
             try:

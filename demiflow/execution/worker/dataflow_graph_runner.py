@@ -78,7 +78,9 @@ class WorkerGraphRunner:
         self._idle_sent = False
         self._done_sent = False
         self._finished = set()
-        self._metrics = {occ: {'rows_input': 0, 'rows_output': 0} for occ in executor._node_specs}
+        self._track_input_progress = getattr(executor.assignment, 'track_input_progress', False)
+        self._metrics = {occ: {'rows_input': 0 if self._track_input_progress else None, 'rows_output': 0}
+                         for occ in executor._node_specs}
         self._dirty_metrics = set()
         self._metrics_at = time.monotonic()
         self._observation_rows = 0
@@ -508,7 +510,7 @@ class WorkerGraphRunner:
                 if set(metrics) != set(self._metrics):
                     raise DataflowError('FENCED', 'restored metric ownership differs')
                 # Input progress belongs to this attempt; only output identity resumes.
-                self._metrics = {occ: {'rows_input': 0, 'rows_output': value['rows_output']}
+                self._metrics = {occ: {'rows_input': 0 if self._track_input_progress else None, 'rows_output': value['rows_output']}
                                  for occ, value in metrics.items()}
             with self.e._control_lock:
                 self.e._event_sequence = max(self.e._event_sequence, frontier.get('event_sequence', 0))
@@ -1161,7 +1163,7 @@ class WorkerGraphRunner:
                     raise DataflowError('BUDGET_EXCEEDED', 'join probe exceeds unconfirmed source bytes')
                 self._output(source, record)
             self._metrics[source]['rows_output'] += count-len(matched)
-            self._metrics[join]['rows_input'] += count-len(matched)
+            self._note_input(join, count-len(matched))
             self._dirty_metrics.update((source, join))
             self._source_rows_since_cut += count
             self._unconfirmed_rows += count
@@ -1197,7 +1199,7 @@ class WorkerGraphRunner:
         self._terminal_rows, self._terminal_bytes = self._terminal_blocks.rows, self._terminal_blocks.bytes
         count = batch.num_rows
         self._metrics[source]['rows_output'] += count
-        self._metrics[terminal]['rows_input'] += count
+        self._note_input(terminal, count)
         self._metrics[terminal]['rows_output'] += count
         self._dirty_metrics.update((source, terminal))
         self._source_rows_since_cut += count
@@ -1260,7 +1262,7 @@ class WorkerGraphRunner:
                 'result_batch': _artifact_json(ref), 'rows': count, 'sequence': first,
                 'schema_ref': _artifact_json(self._terminal_schema_ref)})
             self._terminal_delivery_sequence = first + count
-            self._metrics[terminal_occurrence]['rows_input'] += count
+            self._note_input(terminal_occurrence, count)
             self._metrics[terminal_occurrence]['rows_output'] += count
             self._dirty_metrics.add(terminal_occurrence)
             start += count
@@ -2295,10 +2297,14 @@ class WorkerGraphRunner:
         finally:
             self._leave_node(previous)
 
+    def _note_input(self, occurrence, count):
+        if self._track_input_progress:
+            self._metrics[occurrence]['rows_input'] += count
+
     def _push_node(self, occ, port, record):
-        self._metrics[occ]['rows_input'] += 1
+        self._note_input(occ, 1)
         self._dirty_metrics.add(occ)
-        if (self._observation_rows and self.e._node_specs[occ].kind == 'transform'
+        if (self._track_input_progress and self._observation_rows and self.e._node_specs[occ].kind == 'transform'
                 and self._metrics[occ]['rows_input'] % self._observation_rows == 0):
             self._send('progress', self._metrics_payload(occ))
         if self.e._node_specs[occ].kind == 'terminal':
@@ -2430,11 +2436,13 @@ class WorkerGraphRunner:
         # callback waits for another co-resident node's timer or output.
 
     def _region_member_inputs(self, occurrence, inputs):
-        self._metrics[occurrence]['rows_input'] = inputs
+        if self._track_input_progress:
+            self._metrics[occurrence]['rows_input'] = inputs
         self._dirty_metrics.add(occurrence)
 
     def _region_member_completed(self, occurrence, outputs, inputs):
-        self._metrics[occurrence]['rows_input'] = inputs
+        if self._track_input_progress:
+            self._metrics[occurrence]['rows_input'] = inputs
         self._metrics[occurrence]['rows_output'] = outputs
         self._dirty_metrics.add(occurrence)
         # A reference relation has actually been calculated, including its
@@ -2680,7 +2688,7 @@ class WorkerGraphRunner:
                     continue
                 if edge.consumer not in self._finished:
                     kernel.adopt_finite_reference(edge.input_port, entry)
-                    self._metrics[edge.consumer]['rows_input'] += entry['rows']
+                    # Adopting finite references is not processing their rows.
                     self._dirty_metrics.add(edge.consumer)
                 self._edge_eoi(spec.edge_id, entry['producer'])
             self.e._finite_services.check_stop()

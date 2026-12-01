@@ -128,9 +128,11 @@ def operator_metrics(execution, labels):
             for (occurrence, partition), (_, value) in getattr(execution, '_operator_metrics', {}).items()]
 
 
-def validated_node_counters(metrics):
+def validated_node_counters(metrics, *, allow_missing_input=True):
     if (type(metrics) is not dict or set(metrics) != {'rows_input', 'rows_output'}
-            or any(type(v) is not int or v < 0 for v in metrics.values())):
+            or type(metrics.get('rows_output')) is not int or metrics['rows_output'] < 0
+            or not (allow_missing_input and metrics['rows_input'] is None)
+            and (type(metrics['rows_input']) is not int or metrics['rows_input'] < 0)):
         raise DataflowError('INVALID_CONTRACT', 'node counters must be nonnegative integers')
     return dict(metrics)
 
@@ -172,8 +174,9 @@ def restore_node_metrics(execution, image):
         for occurrence in assigned:
             original = metrics.get(occurrence, {'rows_output': 0})
             if frontier['schema'] == 'demiflow.worker-frontier.v3' and occurrence in metrics:
-                validated_node_counters(original)  # Preserve the original legacy shape check.
-            value = validated_node_counters({'rows_input': 0, 'rows_output': original['rows_output']})
+                validated_node_counters(original, allow_missing_input=False)
+            tracking = getattr(execution._action, '_track_input_progress', False)
+            value = validated_node_counters({'rows_input': 0 if tracking else None, 'rows_output': original['rows_output']})
             key = (occurrence, partition)
             if key in restored and restored[key] != value:
                 raise DataflowError('FENCED', 'conflicting restored node counters')
@@ -228,12 +231,18 @@ def stream_observations(execution, stats):
         if occurrence in labels:
             counters = [v for (o, _), v in execution._node_metrics.items() if o == occurrence]
             stages[labels[occurrence]] = {
-                'in': sum(v['rows_input'] for v in counters),
+                'in': (sum(v['rows_input'] for v in counters)
+                       if counters and all(v['rows_input'] is not None for v in counters) else None),
+                'input_scope': ('attempt' if counters and all(v['rows_input'] is not None for v in counters)
+                                else 'unavailable'),
                 'emitted': sum(v['rows_output'] for v in counters)}
     if not stages:
         terminals = set(execution._graph.terminals)
-        stages['output'] = {'in': 0, 'emitted': sum(
-            v['rows_input'] for (o, _), v in execution._node_metrics.items() if o in terminals)}
+        counts = [v for (o, _), v in execution._node_metrics.items() if o in terminals]
+        stages['output'] = {'in': (sum(v['rows_input'] for v in counts)
+            if counts and all(v['rows_input'] is not None for v in counts) else None),
+            'input_scope': 'attempt' if counts and all(v['rows_input'] is not None for v in counts) else 'unavailable',
+            'emitted': sum(v['rows_output'] for v in counts)}
     stats.stages = stages
     for occurrence, node in nodes.items():
         name = labels.get(occurrence, occurrence)

@@ -630,7 +630,7 @@ def observe_stream_progress(execution, stats):
                     if occ == node.occurrence_id]
         if not counters:
             continue
-        rows_in = sum(value['rows_input'] for value in counters)
+        rows_in = sum(value['rows_input'] for value in counters if value['rows_input'] is not None)
         rows_out = sum(value['rows_output'] for value in counters)
         total += rows_in + rows_out
     return total
