@@ -3,6 +3,7 @@
 These tests certify compilation and sealing, not a successful hosted run.
 All run state is isolated beneath pytest's /tmp/demiflow-* basetemp.
 """
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from contextlib import contextmanager
 from dataclasses import replace
 import math
@@ -320,12 +321,12 @@ def test_real_native_cut_commit_and_recovery_with_typed_sink_record(tmp_path, mo
         if point == 'after_prepared':
             raise RuntimeError('original prepared reply lost')
     with pytest.raises(RuntimeError, match='original prepared reply lost'):
-        with RunContext.start(tmp_path / 'typed-native') as run, data.local_execution():
+        with RunContext.start(tmp_path / 'typed-native') as run, _local_execution():
             reference = run.ref
             with monkeypatch.context() as fault:
                 fault.setattr(native, 'fault_point', lose_reply)
                 collect()
-    with RunContext.resume(reference) as run, data.local_execution():
+    with RunContext.resume(reference) as run, _local_execution():
         before, = run.journal.execution_commits('action-1')
         assert before['status'] == 'prepared'
         rows = collect()

@@ -1,4 +1,5 @@
 """Actual model sends use original quota without requiring optional record I/O."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import os
 import pytest
 from demiflow import data
@@ -27,7 +28,7 @@ def _reject_record_store(monkeypatch):
 @pytest.mark.parametrize('mode', ['thread', 'process'])
 def test_default_prompt_sends_and_returns_without_record_store(tmp_path, native_server, monkeypatch, mode):
     _reject_record_store(monkeypatch)
-    with RunContext.start(tmp_path/'run', limits={'max_requests': 2}) as run, data.local_execution(worker_mode=mode):
+    with RunContext.start(tmp_path/'run', limits={'max_requests': 2}) as run, _local_execution(worker_mode=mode):
         rows = data.from_items([{'item': 'a'}, {'item': 'b'}]).map_prompt('enrich',
             config=parse_prompt_pack(PACK), inputs={'payload': 'item'}, output='answer', max_requests=2,
             options={'trust_env': False, 'max_response_bytes': 65536, 'max_event_bytes': 65536},
@@ -43,7 +44,7 @@ def test_default_embedding_member_fact_does_not_require_record_store(tmp_path, n
     _reject_record_store(monkeypatch)
     from demiflow.embeddings import EmbeddingModel
     model = EmbeddingModel('fixture', 'v1', 3, os.environ['DF_V3_NATIVE_TEST_URL'])
-    with RunContext.start(tmp_path/'run', limits={'max_requests': 2}) as run, data.local_execution(worker_mode=mode):
+    with RunContext.start(tmp_path/'run', limits={'max_requests': 2}) as run, _local_execution(worker_mode=mode):
         rows = data.from_items([{'text':'a'}, {'text':'b'}]).map_embeddings(model=model,
             inputs={'text':'text'}, batch_size=2, concurrency=1, max_requests=1,
             options={'max_response_bytes':65536}).take_all(max_rows=10, max_bytes=1024**2)
@@ -55,7 +56,7 @@ def test_default_embedding_member_fact_does_not_require_record_store(tmp_path, n
 def test_native_complete_http_error_retry_has_new_original_charges_without_records(tmp_path, retry_server, monkeypatch):
     from test_map_prompt_async import PACK as RETRY_PACK
     _reject_record_store(monkeypatch)
-    with RunContext.start(tmp_path/'run', limits={'max_requests': 3}) as run, data.local_execution():
+    with RunContext.start(tmp_path/'run', limits={'max_requests': 3}) as run, _local_execution():
         rows = data.from_items([{'item':'a'}]).map_prompt('enrich', config=parse_prompt_pack(RETRY_PACK),
             inputs={'payload':'item'}, output='answer', max_requests=3, concurrency=1,
             options={'trust_env':False, 'stream':True, 'gateway':'litellm',
@@ -88,7 +89,7 @@ def test_live_retry_proof_is_request_local_single_use_and_not_public_metadata():
 @pytest.mark.parametrize('scope', ['run', 'node'])
 def test_native_budget_refusal_keeps_original_charge_without_record_store(tmp_path, native_server, monkeypatch, scope):
     _reject_record_store(monkeypatch)
-    with RunContext.start(tmp_path/'run', limits={'max_requests':1 if scope == 'run' else 3}) as run, data.local_execution():
+    with RunContext.start(tmp_path/'run', limits={'max_requests':1 if scope == 'run' else 3}) as run, _local_execution():
         rows = data.from_items([{'item':'a'}, {'item':'b'}]).map_prompt('enrich', config=parse_prompt_pack(PACK),
             inputs={'payload':'item'}, output='answer', max_requests=1 if scope == 'node' else 3,
             concurrency=1, error_output='error', options={'trust_env':False, 'max_response_bytes':65536,
@@ -102,7 +103,7 @@ def test_native_budget_refusal_keeps_original_charge_without_record_store(tmp_pa
 def test_unknown_http_response_is_not_live_retry_or_zero_charge(tmp_path, native_server, monkeypatch):
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     _reject_record_store(monkeypatch)
-    with pytest.raises(DataflowError, match='RemoteProtocolError|response'), RunContext.start(tmp_path/'run') as run, data.local_execution():
+    with pytest.raises(DataflowError, match='RemoteProtocolError|response'), RunContext.start(tmp_path/'run') as run, _local_execution():
         data.from_items([{'item':'__drop_response__'}]).map_prompt('enrich', config=parse_prompt_pack(PACK),
             inputs={'payload':'item'}, output='answer', max_requests=3, concurrency=1,
             options={'trust_env':False, 'max_response_bytes':65536,'max_event_bytes':65536,
@@ -128,7 +129,7 @@ def test_agent_budget_facts_are_sealed_without_constructing_factory(tmp_path, na
         m.setattr(PromptFactory, '__new__', forbidden)
         spec = compile_kernel_spec(ds._plan.operations[-1], program_ref=None,bounds=PREFLIGHT_BOUNDS)
     assert spec.configuration['request_budgets'][0]['max_requests'] == 2
-    with RunContext.start(tmp_path/'run') as run, data.local_execution():
+    with RunContext.start(tmp_path/'run') as run, _local_execution():
         assert ds.take_all(max_rows=10,max_bytes=1024**2) == [{'item':'one','answer':'agent-ok'}]
         _no_records(run,1)
 
@@ -138,7 +139,7 @@ def test_routed_native_original_three_budget_layers_without_records(tmp_path, ro
                                                                    total, route_limit, run_limit, expected):
     from test_runtime_v3_routed_prompt import _pipeline
     _reject_record_store(monkeypatch)
-    with RunContext.start(tmp_path/'run',limits={'max_requests':run_limit}) as run, data.local_execution():
+    with RunContext.start(tmp_path/'run',limits={'max_requests':run_limit}) as run, _local_execution():
         result = _pipeline([{'item':i,'route':name} for i,name in enumerate(['a','a','b'])],total=total,
             routes={'a':{'concurrency':1,'max_requests':route_limit},'b':{'concurrency':1,'max_requests':3}},
             concurrency=1).take_all(max_rows=10,max_bytes=1024**2)
@@ -174,7 +175,7 @@ def test_explicit_offline_pending_and_confirmed_input_never_create_native_log(tm
     options = ({storage:str(tmp_path/'external')} if storage == 'offline_dir' else
                {storage:{'path':str(tmp_path/'external.sqlite')}})
     def execute(index):
-        with RunContext.start(tmp_path/f'run-{index}') as run, data.local_execution():
+        with RunContext.start(tmp_path/f'run-{index}') as run, _local_execution():
             rows = DataAPI().from_items([{'item':'question'}]).map_prompt('enrich',
                 config=parse_prompt_pack(PACK), inputs={'payload':'item'}, output='answer',
                 call_output='call', error_output='error', max_requests=0, options=options
@@ -201,7 +202,7 @@ def test_explicit_offline_pending_and_confirmed_input_never_create_native_log(tm
 def test_codex_session_actual_child_closes_without_optional_record_store(tmp_path, app_server, resource, monkeypatch):
     from test_codex_agent import stream, events, assert_stopped
     _reject_record_store(monkeypatch)
-    with RunContext.start(tmp_path/'run') as run, data.local_execution():
+    with RunContext.start(tmp_path/'run') as run, _local_execution():
         rows = stream(app_server,resource,tmp_path,journal=False,limit=1).take_all(max_rows=10,max_bytes=1024**2)
         row, = rows
         assert 'error' not in row, row
