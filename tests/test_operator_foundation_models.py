@@ -35,7 +35,7 @@ def selected(row: Row) -> bool:
     (root / 'flows/model.py').write_text('''from demiflow import data
 from operators.predicate import selected
 def run(*, source, target):
-    result = data.read_lance(source, version=1).map_prompt_async('enrich', config='flows/prompt.yaml',
+    result = data.read_lance(source, version=1).map_prompt('enrich', config='flows/prompt.yaml',
         inputs={'payload': 'item'}, output='answer', when=selected, call_output='call', error_output='error',
         max_requests=2, options={'trust_env': False, 'collect_journal_totals': False,
             'timeout_s': 2, 'max_request_bytes': 1048576, 'max_response_bytes': 1048576}).materialize()
@@ -150,7 +150,7 @@ def test_native_model_mutation_rejected_before_requests(server, tmp_path, monkey
     load(monkeypatch, 'operators.predicate', tmp_path/'operators/predicate.py')
     flow = load(monkeypatch, 'flows.model', tmp_path/'flows/model.py')
     monkeypatch.chdir(tmp_path)
-    original = data.Dataset.map_prompt_async
+    original = data.Dataset.map_prompt
     def changed(self, *args, **kwargs):
         dataset = original(self, *args, **kwargs)
         actor = dataset._stages[-1]
@@ -168,7 +168,7 @@ def test_native_model_mutation_rejected_before_requests(server, tmp_path, monkey
             operation = replace(dataset._plan.operations[-1], callable=CallableSpec(ordinary))
             dataset = data.Dataset(dataset._source, replace(dataset._plan, operations=(operation,)), dataset._executor)
         return dataset
-    monkeypatch.setattr(data.Dataset, 'map_prompt_async', changed)
+    monkeypatch.setattr(data.Dataset, 'map_prompt', changed)
     context = CheckedExecution(nodes=report['nodes'], edges=report['edges'], actions=report['actions'],
         operators=report['operators'], source_root=tmp_path, limits=DEFAULT_LIMITS,
         record=lambda *a: None, check_stop=lambda: None)

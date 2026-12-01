@@ -26,7 +26,7 @@ def current_prompt(root, server):
     flow = """from operators.custom import payload
 def run(*,source,target):
     source_rows=data.read_lance(source['uri'],version=source['version'],columns=['case_id']).limit(2).map(payload).materialize()
-    result=source_rows.map_prompt_async('enrich',config='flows/prompt.yaml',inputs={'payload':'payload'},output='answer',
+    result=source_rows.map_prompt('enrich',config='flows/prompt.yaml',inputs={'payload':'payload'},output='answer',
         concurrency=1,queue_depth=1,max_requests=2,options={'trust_env':False,'timeout_s':5,
         'max_request_bytes':1048576,'max_response_bytes':1048576}).materialize()
     return result.write_lance(target['uri'],mode='create',return_receipt=True)

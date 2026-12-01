@@ -71,7 +71,7 @@ def review(ctx, journal=None):
     options = {'trust_env': False}
     if journal is not None:
         options['journal_dir'] = str(journal)
-    return ctx.from_items([{'item': {'concept_name': '剪刀', 'text': '剪刀是双刃工具。'}}]).map_prompt_async(
+    return ctx.from_items([{'item': {'concept_name': '剪刀', 'text': '剪刀是双刃工具。'}}]).map_prompt(
         'match', config=parse_prompt_pack(PACK), options=options,
         inputs={'payload': 'item'}, output='answer',
     )
@@ -99,7 +99,7 @@ def review_image(ctx, journal=None):
         options['journal_dir'] = str(journal)
     pack = PACK.replace('{{ payload | json }}', '{{ payload | json }}\n      {{ image | image }}')
     row = {'item': {'concept_name': '剪刀'}, 'image': 'data:image/png;base64,aW1hZ2U='}
-    return ctx.from_items([row]).map_prompt_async(
+    return ctx.from_items([row]).map_prompt(
         'match', config=parse_prompt_pack(pack), options=options,
         inputs={'payload': 'item', 'image': 'image'}, output='answer',
     )
@@ -120,7 +120,7 @@ def test_systemone_rejects_non_data_image_uri(server, tmp_path):
     pack = PACK.replace('{{ payload | json }}', '{{ payload | json }}\n      {{ image | image }}')
     rows = DataAPI().from_items([{'item': {'concept_name': '剪刀'}, 'image': 'https://example.com/image.png'}])
     with pytest.raises(ValueError, match='image data URLs'):
-        rows.map_prompt_async('match', config=parse_prompt_pack(pack),
+        rows.map_prompt('match', config=parse_prompt_pack(pack),
             inputs={'payload': 'item', 'image': 'image'}, output='answer',
         ).checkpoint(tmp_path / 'invalid-image.jsonl', version='v1').take_all(max_rows=1_000_000, max_bytes=1024**3)
 

@@ -25,12 +25,12 @@ def test_prompt_failure_type_and_message_survive_the_worker_boundary(kind):
 
 
 def prompt_node(api, method):
-    kwargs = {'concurrency': 1} if method == 'map_prompt_async' else {}
+    kwargs = {'concurrency': 1} if method == 'map_prompt' else {}
     return getattr(api.from_items([{'item': 1}]), method)(
         'enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'item'}, output='answer', **kwargs)
 
 
-@pytest.mark.parametrize('method', ['map_prompt', 'map_prompt_async'])
+@pytest.mark.parametrize('method', ['map_prompt'])
 def test_provider_http_error_reaches_the_caller_as_a_prompt_error_without_retry(server, method):
     server['status'] = 503
     api = DataAPI()
@@ -40,7 +40,7 @@ def test_provider_http_error_reaches_the_caller_as_a_prompt_error_without_retry(
     assert api.prompt_usage()['provider_requests_failed'] == 1
 
 
-@pytest.mark.parametrize('method', ['map_prompt', 'map_prompt_async'])
+@pytest.mark.parametrize('method', ['map_prompt'])
 def test_missing_provider_environment_reaches_the_caller_as_provider_unavailable(server, monkeypatch, method):
     monkeypatch.delenv('TEST_PROMPT_URL')
     with pytest.raises(PromptProviderUnavailableError, match='TEST_PROMPT_URL'):

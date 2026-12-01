@@ -283,7 +283,7 @@ def _one_business(root, base, calls, model_calls, *, explicit=False, recover=Fal
         history = data.read_queue_records(channel.config, pool='p', through=snapshot, results=True)
         config = AgentConfig(parse_prompt_pack(PACK), OperatorEnvironment(resources='resources'), {}, 12)
         transformed = (history.flat_map(_expand_history, fn_kwargs={'directory': str(root/'documents')})
-            .agentmap_async('review', config=config, inputs={'payload': 'item'}, output='answer',
+            .map_agent('review', config=config, inputs={'payload': 'item'}, output='answer',
                 call_output='call', error_output='error', concurrency=1, queue_depth=1)
             .map(_model_result))
         target = root/'reviewed.lance'

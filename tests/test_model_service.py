@@ -65,7 +65,7 @@ prompts:
                         'poll_interval_s': .01, 'shutdown_timeout_s': .1},
                        root=tmp_path, log_path=tmp_path / 'service.log', log=logs.append)
     def node(rows=None, **kwargs):
-        return data.from_items(rows if rows is not None else [{'value': i} for i in range(8)]).map_prompt_async(
+        return data.from_items(rows if rows is not None else [{'value': i} for i in range(8)]).map_prompt(
             'test', config=pack, inputs={'value': 'value'}, output='result',
             service=spec, concurrency=4, **kwargs)
     yield spec, node, processes, logs, port, pack

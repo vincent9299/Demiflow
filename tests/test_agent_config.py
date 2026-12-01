@@ -32,7 +32,7 @@ def entries(tmp_path, *, codex=None, operators=()):
 
 
 def node(path, **kw):
-    return data.from_items([{'item': 'q', 'resources': kw.pop('resources', {})}]).agentmap_async(
+    return data.from_items([{'item': 'q', 'resources': kw.pop('resources', {})}]).map_agent(
         'enrich', config=path, inputs={'payload': 'item'}, output='answer', error_output='error',
         call_output='call', **kw)
 

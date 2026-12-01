@@ -75,9 +75,9 @@ def test_serial_native_model_completes_under_smaller_checkpoint_budget(tmp_path,
         'memory_bytes': 80*1024**2, 'max_state_bytes': 1024**2, 'max_row_bytes': 16*1024**2,
         'max_batch_bytes': 32*1024**2, 'checkpoint_timeout_s': 2,
         'checkpoint_interval_ms': 100, 'timeout_s': 60}), data.local_execution(worker_mode='thread'):
-        rows = data.from_items([{'task': 'one', 'images': []}]).map_prompt_async(
+        rows = data.from_items([{'task': 'one', 'images': []}]).map_prompt(
             'author', config=pack, inputs=['task', 'images'], output='answer',
-            max_requests=1, options=options, concurrency=1, queue_depth=1).map_prompt_async(
+            max_requests=1, options=options, concurrency=1, queue_depth=1).map_prompt(
             'author', config=pack, inputs=['task', 'images'], output='second',
             max_requests=1, options=options, concurrency=1, queue_depth=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(rows) == 1 and rows[0]['task'] == 'one'

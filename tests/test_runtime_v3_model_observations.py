@@ -135,7 +135,7 @@ def test_real_routed_prompts_keep_named_child_call_metrics(prompt_server):
               for name in ('a', 'b')}
     routes['a']['request_policy'] = {'initial_concurrency': 1, 'max_concurrency': 1}
     with data.local_execution(workers=4):
-        stats = data.from_items([{'item': i, 'route': name} for i, name in enumerate(('a', 'a', 'b'))]).map_prompt_async(
+        stats = data.from_items([{'item': i, 'route': name} for i, name in enumerate(('a', 'a', 'b'))]).map_prompt(
             'enrich', config=config, inputs={'payload': 'item'}, output='answer',
             routes=routes, route='route', concurrency=2).run_stream()
     values = {value['route']: value for value in stats.metrics['models'].values()}

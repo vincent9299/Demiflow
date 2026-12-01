@@ -21,7 +21,7 @@ def test_prompt_long_enum_preserves_historical_native_bytes(size):
     import json
     text = TEXT.replace('result: {type: string}',
                         'result: {type: string, enum: ' + json.dumps([str(i) for i in range(size)]) + '}')
-    ds = data.from_items([{'item': 'one'}]).map_prompt_async('enrich',
+    ds = data.from_items([{'item': 'one'}]).map_prompt('enrich',
         config=parse_prompt_pack(text), inputs={'payload': 'item'}, output='answer')
     op = ds._plan.operations[-1]
     native = operation_facts(op)['native']

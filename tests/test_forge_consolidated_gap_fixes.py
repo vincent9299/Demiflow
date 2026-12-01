@@ -201,7 +201,7 @@ def test_deepseek_invalid_json_report_keeps_redacted_excerpt(tmp_path, monkeypat
 
 def test_prompt_docstrings_document_temperature_and_cli():
     from demiflow.data.dataset import Dataset
-    for name in ('map_prompt', 'map_prompt_async'):
+    for name in ('map_prompt'):
         doc = getattr(Dataset, name).__doc__
         assert '``temperature``' in doc and "options={'cli'" in doc, name
-    assert '{output_file}' in Dataset.map_prompt_async.__doc__
+    assert '{output_file}' in Dataset.map_prompt.__doc__

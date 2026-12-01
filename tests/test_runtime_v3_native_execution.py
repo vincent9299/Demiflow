@@ -80,7 +80,7 @@ def native_server(monkeypatch):
 def test_prompt_worker_native_journal_and_replay(tmp_path, native_server, asynchronous):
     def pipeline():
         dataset = data.from_items([{'item': 'a'}, {'item': 'b'}])
-        method = dataset.map_prompt_async if asynchronous else dataset.map_prompt
+        method = dataset.map_prompt if asynchronous else dataset.map_prompt
         options = {'concurrency': 1, 'request_policy': {'initial_concurrency': 1, 'max_concurrency': 1}} if asynchronous else {}
         return method('enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'item'},
                       output='answer', max_requests=2, **options)
@@ -137,7 +137,7 @@ def test_prompt_partial_checkpoint_resume_does_not_resend(tmp_path, native_serve
     class Interrupted(Exception):
         pass
     def pipeline():
-        return data.from_items([{'item': str(i)} for i in range(8)]).map_prompt_async(
+        return data.from_items([{'item': str(i)} for i in range(8)]).map_prompt(
             'enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'item'},
             output='answer', concurrency=1, max_requests=8,
             options={'max_response_bytes': 65536, 'max_event_bytes': 65536})
@@ -173,7 +173,7 @@ def test_unknown_model_request_blocks_resume_before_new_http(tmp_path, native_se
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     from demiflow.operator_llm.journal import UncertainPromptCall
     def pipeline():
-        return data.from_items([{'item': 'a'}, {'item': '__drop_response__'}]).map_prompt_async(
+        return data.from_items([{'item': 'a'}, {'item': '__drop_response__'}]).map_prompt(
             'enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'item'},
             output='answer', concurrency=1, max_requests=2,
             options={'max_response_bytes': 65536, 'max_event_bytes': 65536})
@@ -211,7 +211,7 @@ def test_shared_union_preserves_native_invocation_multiplicity(tmp_path, native_
 def test_native_prompt_requests_overlap_with_one_budget_authority(tmp_path, native_server):
     native_server.barrier = threading.Barrier(3)
     with RunContext.start(tmp_path / 'concurrent', limits={'max_requests': 6}) as run, data.local_execution():
-        rows = data.from_items([{'item': str(i)} for i in range(6)]).map_prompt_async(
+        rows = data.from_items([{'item': str(i)} for i in range(6)]).map_prompt(
             'enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'item'},
             output='answer', max_requests=6, concurrency=3).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(rows) == 6 and sorted(r['item'] for r in rows) == [str(i) for i in range(6)]
@@ -226,7 +226,7 @@ def test_native_agent_final_turn_runs_in_same_journal(tmp_path, native_server):
     native_server.response = {'api_calls': [], 'response': {'result': 'agent-ok'}}
     config = AgentConfig(parse_prompt_pack(PACK), OperatorEnvironment(operators=()), {}, 2)
     with RunContext.start(tmp_path / 'agent') as run, data.local_execution():
-        ds = data.from_items([{'item': 'one'}]).agentmap_async('enrich', config=config,
+        ds = data.from_items([{'item': 'one'}]).map_agent('enrich', config=config,
             inputs={'payload': 'item'}, output='answer')
         with pytest.raises(ValueError, match='copies differ'):
             prompt_facts(ds._stages[-1])

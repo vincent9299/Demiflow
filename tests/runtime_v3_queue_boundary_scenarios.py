@@ -88,7 +88,7 @@ def run_boundaries(root, base, calls):
                 if kind=='lance': stream.write_lance(str(case/'forbidden.lance'),mode='create')
                 elif kind=='model':
                     config=AgentConfig(parse_prompt_pack(PACK),OperatorEnvironment(resources='resources'),{},2)
-                    stream.agentmap_async('review',config=config,inputs={'payload':'item'},output='answer',
+                    stream.map_agent('review',config=config,inputs={'payload':'item'},output='answer',
                         concurrency=1,queue_depth=1).write_datasink(QueueResultSink(channel.config,pool='p'))
                 else: stream.flat_map(_messages).write_datasink(QueueResultSink(channel.config,pool='p'))
         assert dict(calls)==before and channel.state('p')['counts']=={'pending':1}

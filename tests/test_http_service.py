@@ -31,7 +31,7 @@ def test_generic_service_native_prompt_cache_and_cleanup(managed):
         + script.read_text())
     options={'sqlite_journal':{'path':str(spec.root/'calls.sqlite')}}
     for _ in range(2):
-        result=data.from_items([{'x':i} for i in range(8)]).map_prompt_async(
+        result=data.from_items([{'x':i} for i in range(8)]).map_prompt(
             'test',config=pack,inputs={'value':'x'},output='result',concurrency=4,
             service=spec,options=options).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert [row['result'] for row in result]==['ok']*8

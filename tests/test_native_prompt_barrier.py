@@ -29,10 +29,10 @@ def test_nondeterministic_text_expansion_preserves_known_image_identity(tmp_path
     text = parse_prompt_pack(json.dumps(json_definition(fixture_http['base'])))
     image = parse_prompt_pack(json.dumps(definition(images['base'], template='{{ instruction }}')))
     def graph():
-        return data.from_items([{'instruction': 'make a plan'}]).map_prompt_async(
+        return data.from_items([{'instruction': 'make a plan'}]).map_prompt(
             'answer', config=text, inputs=['instruction'], output='plan', max_requests=1,
             options={'trust_env': False, 'max_request_bytes': 8192, 'max_response_bytes': 8192, 'max_event_bytes': 8192}
-        ).flat_map(planned_children).map_prompt_async(
+        ).flat_map(planned_children).map_prompt(
             'generate', config=image, inputs=['instruction'], output='image', call_output='call',
             error_output='error', max_requests=2,
             options={'object_store': str(tmp_path/'assets'), 'image_encoding': 'preserve',
@@ -110,7 +110,7 @@ def test_control_capacity_rejection_precedes_provider_dispatch(tmp_path, fixture
     config = parse_prompt_pack(json.dumps(json_definition(fixture_http['base'])))
     with pytest.raises(RecoveryContractError, match='before dispatch'):
         with RunContext.start(tmp_path/'run', limits={'max_control_bytes': 1024**2}):
-            data.from_items([{'instruction': 'bounded'}]).map_prompt_async(
+            data.from_items([{'instruction': 'bounded'}]).map_prompt(
                 'answer', config=config, inputs=['instruction'], output='answer', max_requests=1,
                 options={'trust_env': False, 'max_response_bytes': 960*1024,
                          'max_request_bytes': 8192, 'max_event_bytes': 8192}

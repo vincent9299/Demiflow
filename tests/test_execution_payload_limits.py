@@ -76,7 +76,7 @@ def test_borrowed_arrow_offset_counts_parent_against_memory_not_logical_batch(tm
 def test_small_row_budget_rejects_before_http_and_cannot_be_raised_on_resume(tmp_path, server):
     def graph():
         return (data.from_items([{'payload': 'x' * 4096}])
-                .map_prompt_async('enrich', config=parse_prompt_pack(PACK), inputs=['payload'],
+                .map_prompt('enrich', config=parse_prompt_pack(PACK), inputs=['payload'],
                                   output='answer', concurrency=1, queue_depth=1, max_requests=1).materialize())
     small = dict(max_row_bytes=1024, max_batch_bytes=2048)
     from demiflow.execution.contracts.dataflow_errors import DataflowError
@@ -100,7 +100,7 @@ def test_small_row_budget_rejects_before_http_and_cannot_be_raised_on_resume(tmp
 def wide_graph(directory):
     payload = b'wide\x00original' * 750000
     result = (data.from_items([{'id': 1, 'payload': payload}])
-              .map_prompt_async('enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'id'},
+              .map_prompt('enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'id'},
                                 output='answer', concurrency=1, queue_depth=1, max_requests=1).materialize())
     return result.write_lance(str(directory / 'wide.lance'), mode='create', return_receipt=True,
         schema=pa.schema([('id', pa.int64()), ('payload', pa.large_binary()), ('answer', pa.string())]))

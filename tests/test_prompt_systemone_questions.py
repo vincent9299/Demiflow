@@ -63,7 +63,7 @@ def server(monkeypatch):
 
 
 def execute(tmp_path, items=ITEMS, *, definition=DEFINITION, image='data:image/png;base64,aW1hZ2U=', revision='v1'):
-    return DataAPI().from_items([{'candidates': items, 'image': image}]).map_prompt_async(
+    return DataAPI().from_items([{'candidates': items, 'image': image}]).map_prompt(
         'match', config=parse_prompt_pack(yaml.safe_dump(definition, sort_keys=False)),
         inputs={'candidates': 'candidates', 'image': 'image'}, output='answer',
         options={'trust_env': False, 'journal_dir': str(tmp_path / 'calls'), 'model_revision': revision},

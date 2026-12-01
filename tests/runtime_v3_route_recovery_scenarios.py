@@ -325,7 +325,7 @@ def public_shared_models(fx):
     def build():
         source=data.from_items([{'i':i,'route':'a' if i%2==0 else 'b'} for i in range(12)]).map(
             _shared,fn_kwargs={'directory':str(directory)})
-        routed=source.map_prompt_async('enrich',config=parse_prompt_pack(PACK),
+        routed=source.map_prompt('enrich',config=parse_prompt_pack(PACK),
             inputs={'payload':'i'},output='answer',concurrency=1,queue_depth=1,max_requests=12,
             routes={name:{'config':parse_prompt_pack(PACK.replace('local-fixture','route-'+name)),
                           'concurrency':1,'max_requests':6} for name in ('a','b')},route='route',

@@ -492,7 +492,7 @@ def test_native_inflight_cut_allows_free_slots_past_slow_call(tmp_path, monkeypa
     with NativeSlowFixture() as fixture:
         config = fixture.config()
         def pipeline():
-            return data.from_items([{'id': i} for i in range(12)]).map_prompt_async(
+            return data.from_items([{'id': i} for i in range(12)]).map_prompt(
                 'answer', config=config, inputs={'item': 'id'}, output='answer',
                 concurrency=3, max_requests=12,
                 request_policy={'initial_concurrency': 3, 'max_concurrency': 3},

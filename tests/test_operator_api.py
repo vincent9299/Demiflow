@@ -48,7 +48,7 @@ def declaration(APIs, runtime, **kw):
 
 
 def node(environment, options=None, storage=None):
-    return data.from_items([{'q': 'author'}]).agentmap_async('enrich',
+    return data.from_items([{'q': 'author'}]).map_agent('enrich',
         config=configured_agent(PACK, environment, options, max_requests=4),
         inputs={'payload': 'q'}, output='answer', error_output='error', call_output='call', options=storage)
 
@@ -207,7 +207,7 @@ def test_single_agent_yaml_exposes_functions_without_registration(APIs, tmp_path
     server['respond'] = lambda body, index: ({'api_calls': [{'method': 'fixture_scale', 'arguments': {'value': 4}}],
         'response': None} if not index else {'api_calls': [], 'response': {'result': 'done'}})
     cfg = load_agent_config(path)
-    row = collect(data.from_items([{'q': 'test'}]).agentmap_async('enrich', config=cfg,
+    row = collect(data.from_items([{'q': 'test'}]).map_agent('enrich', config=cfg,
         inputs={'payload': 'q'}, output='answer', call_output='call'))[0]
     assert row['answer'] == 'done' and row['call']['environment']['observations'][0]['result'] == [12]
 
@@ -364,7 +364,7 @@ def test_yaml_actor_runs_and_closes_through_real_runtime(APIs, tmp_path, server,
     monkeypatch.setenv('DF_TEST_CODEX_CALLS', json.dumps(calls))
     server['respond'] = lambda body, index: ({'api_calls': calls, 'response': None} if index == 0
         else {'api_calls': [], 'response': {'result': 'done'}})
-    ds = data.from_items([{'q': 'one'}]).agentmap_async('enrich', config=cfg,
+    ds = data.from_items([{'q': 'one'}]).map_agent('enrich', config=cfg,
         inputs={'payload': 'q'}, output='answer', error_output='error', call_output='call',
         options={'sqlite_journal': {'path': str(tmp_path / 'actor.sqlite')}})
     row = collect(ds)[0]

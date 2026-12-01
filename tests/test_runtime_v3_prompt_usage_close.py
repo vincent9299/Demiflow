@@ -19,7 +19,7 @@ def suppress_periodic_progress(monkeypatch):
     return threads
 
 
-@pytest.mark.parametrize('method', ['map_prompt', 'map_prompt_async'])
+@pytest.mark.parametrize('method', ['map_prompt'])
 @pytest.mark.parametrize('exhausted', [False, True])
 @pytest.mark.parametrize('action', ['materialize', 'run_stream'])
 def test_final_prompt_usage_does_not_depend_on_progress_delivery(server, monkeypatch, method, exhausted, action):
@@ -28,7 +28,7 @@ def test_final_prompt_usage_does_not_depend_on_progress_delivery(server, monkeyp
     progress_threads = suppress_periodic_progress(monkeypatch)
     api = DataAPI(LocalDatasetExecutor(workers=4, block_size=1,
                   local_kernel=LocalKernelOptions(workers=4, worker_mode='thread')))
-    kwargs = {'concurrency': 4} if method == 'map_prompt_async' else {}
+    kwargs = {'concurrency': 4} if method == 'map_prompt' else {}
     ds = getattr(api.from_items([{'item': n} for n in range(8 if exhausted else 2)]), method)(
         'enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'item'}, output='answer',
         max_requests=2, **kwargs)
@@ -52,7 +52,7 @@ def test_final_prompt_usage_does_not_depend_on_progress_delivery(server, monkeyp
     assert api.prompt_usage() == usage
 
 
-@pytest.mark.parametrize('method', ['map_prompt', 'map_prompt_async'])
+@pytest.mark.parametrize('method', ['map_prompt'])
 @pytest.mark.parametrize('request_failed', [False, True])
 @pytest.mark.parametrize('metadata_failed', [False, True])
 def test_final_prompt_usage_survives_client_close_failure(server, monkeypatch, method, request_failed, metadata_failed):
@@ -81,7 +81,7 @@ def test_final_prompt_usage_survives_client_close_failure(server, monkeypatch, m
     # Python processes would import a fresh, unpatched client class.
     api = DataAPI(LocalDatasetExecutor(workers=1, block_size=1,
                   local_kernel=LocalKernelOptions(workers=1, worker_mode='thread')))
-    kwargs = {'concurrency': 1} if method == 'map_prompt_async' else {}
+    kwargs = {'concurrency': 1} if method == 'map_prompt' else {}
     ds = getattr(api.from_items([{'item': 1}]), method)(
         'enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'item'}, output='answer',
         max_requests=1, **kwargs)

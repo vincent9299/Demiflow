@@ -315,7 +315,7 @@ def _graph(c, routing, **options):
 
 
 def _routed_prompt(c, **options):
-    return c.rows([{'item': {'x': 1}, 'which': 'first'}]).map_prompt_async(
+    return c.rows([{'item': {'x': 1}, 'which': 'first'}]).map_prompt(
         'enrich', config=c.pack, inputs={'payload': 'item'}, output='answer',
         routes={'first': {'concurrency': 1}, 'second': {'concurrency': 1}}, route='which', **options)
 
@@ -405,17 +405,17 @@ CASES = {
         'enrich', config=c.pack, inputs={'payload': 'item'}, output='answer',
         backend_options=_resources(memory_bytes=32 * 1024**2, cpu=0.25))),
     'map_prompt_async': lambda c: case(
-        c.rows().map_prompt_async('enrich', config=c.pack, inputs={'payload': 'item'}, output='answer')),
-    'map_prompt_async_options': lambda c: case(c.rows().map_prompt_async(
+        c.rows().map_prompt('enrich', config=c.pack, inputs={'payload': 'item'}, output='answer')),
+    'map_prompt_async_options': lambda c: case(c.rows().map_prompt(
         'enrich', config=c.pack, inputs={'payload': 'item'}, output='answer', concurrency=2, catch=(ValueError,),
         call_output='call', error_output='error', label='named')),
-    'map_prompt_service': lambda c: case(c.rows().map_prompt_async(
+    'map_prompt_service': lambda c: case(c.rows().map_prompt(
         'enrich', config=c.service_pack(), inputs={'payload': 'item'}, output='answer', service=c.service('mock-model'), concurrency=4,
         options={'trust_env': False, 'timeout_s': 5, 'max_response_bytes': 65536, 'max_request_bytes': 65536,
                  'max_event_bytes': 65536}, error_output='error', call_output='call')),
     'map_prompt_routed': lambda c: case(_routed_prompt(c)),
     'map_prompt_routed_isolated': lambda c: case(_routed_prompt(c, isolate_route_failures=True)),
-    'agentmap_async': lambda c: case(c.rows().agentmap_async('enrich', config=c.agent(), inputs={'payload': 'item'},
+    'agentmap_async': lambda c: case(c.rows().map_agent('enrich', config=c.agent(), inputs={'payload': 'item'},
                                                              output='answer')),
     'map_embeddings': lambda c: case(c.rows().map_embeddings(model=c.model, inputs={'text': 'text'})),
     'map_embeddings_options': lambda c: case(c.rows().map_embeddings(
@@ -576,7 +576,7 @@ _BUDGET_PLANS = {
     'groups': lambda c: case(c.rows().group_batches('k', max_rows=2), 'take_all', {'max_rows': 1000, 'max_bytes': 65536}),
     'prompt': lambda c: case(c.rows().map_prompt('enrich', config=c.pack, inputs={'payload': 'item'}, output='answer'),
                              'take_all', {'max_rows': 1000, 'max_bytes': 65536}),
-    'prompt_async': lambda c: case(c.rows().map_prompt_async('enrich', config=c.pack, inputs={'payload': 'item'},
+    'prompt_async': lambda c: case(c.rows().map_prompt('enrich', config=c.pack, inputs={'payload': 'item'},
                                                              output='answer', concurrency=2), 'take_all', {'max_rows': 1000, 'max_bytes': 65536}),
     'embeddings': lambda c: case(c.rows().map_embeddings(model=c.model, inputs={'text': 'text'}), 'take_all', {'max_rows': 1000, 'max_bytes': 65536}),
     'map_fetch': lambda c: case(c.fetch(), 'take_all', {'max_rows': 1000, 'max_bytes': 65536}),
@@ -633,7 +633,7 @@ CAPTURED = {
     'random_shuffle': lambda c: c.rows().random_shuffle(seed=1).take(2),
     'task_chain': lambda c: c.rows().map(identity).select_columns(['x']).filter(keep).take(2),
     'map_prompt': lambda c: c.rows().map_prompt('enrich', config=c.pack, inputs={'payload': 'item'}, output='answer').take(2),
-    'map_prompt_async': lambda c: c.rows().map_prompt_async('enrich', config=c.pack, inputs={'payload': 'item'},
+    'map_prompt_async': lambda c: c.rows().map_prompt('enrich', config=c.pack, inputs={'payload': 'item'},
                                                             output='answer').run_stream(),
     'map_embeddings': lambda c: c.rows().map_embeddings(model=c.model, inputs={'text': 'text'}).take(2),
     'join': lambda c: c.rows().join(c.rows(), on='k').take(2),

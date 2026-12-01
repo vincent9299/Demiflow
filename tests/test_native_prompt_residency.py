@@ -23,7 +23,7 @@ _ROWS = 64
 
 def _prompt(*, items=_ROWS, source=None, input_column='item', options=None, **kwargs):
     rows = source if source is not None else data.from_items([{'item': str(i)} for i in range(items)])
-    return rows.map_prompt_async(
+    return rows.map_prompt(
         'enrich', config=parse_prompt_pack(PACK), inputs={'payload': input_column}, output='answer',
         concurrency=1, max_requests=items, options={'trust_env': False, **(options or {})}, **kwargs)
 

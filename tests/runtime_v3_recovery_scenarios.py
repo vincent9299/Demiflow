@@ -330,7 +330,7 @@ def _model_pipeline(kind, *, remote=False):
     if remote:
         ds = ds.map(_probe_worker)
     if kind == 'prompt':
-        return ds.map_prompt_async('enrich', config=parse_prompt_pack(PACK),
+        return ds.map_prompt('enrich', config=parse_prompt_pack(PACK),
             inputs={'payload': 'item'}, output='answer', concurrency=1, max_requests=1,
             options={'max_response_bytes': 65536, 'max_event_bytes': 65536})
     if kind == 'embedding':
@@ -341,7 +341,7 @@ def _model_pipeline(kind, *, remote=False):
         from demiflow.agent import AgentConfig
         from demiflow.environment import OperatorEnvironment
         config = AgentConfig(parse_prompt_pack(PACK), OperatorEnvironment(operators=()), {}, 2)
-        return ds.agentmap_async('enrich', config=config, inputs={'payload': 'item'}, output='answer')
+        return ds.map_agent('enrich', config=config, inputs={'payload': 'item'}, output='answer')
     raise ValueError(kind)
 
 

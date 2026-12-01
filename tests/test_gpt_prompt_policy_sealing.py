@@ -22,7 +22,7 @@ TEXT = PACK.replace('base_url_env: TEST_PROMPT_URL', 'base_url: http://127.0.0.1
 
 
 def build(**kwargs):
-    return data.from_items([{'item':'one'}]).map_prompt_async('enrich',
+    return data.from_items([{'item':'one'}]).map_prompt('enrich',
         config=parse_prompt_pack(TEXT), inputs={'payload':'item'}, output='answer',
         concurrency=4, queue_depth=8, max_requests=64, options=OPTIONS, **kwargs)
 
@@ -31,7 +31,7 @@ def test_policy_facts_match_static_contract_and_survive_serialization():
     ds = build(request_policy=POLICY)
     actor = ds._stages[-1]
     actual = operation_facts(ds._plan.operations[-1])['native']
-    args = inspect.signature(Dataset.map_prompt_async).bind(None, 'enrich',
+    args = inspect.signature(Dataset.map_prompt).bind(None, 'enrich',
         config='prompt.yaml', inputs={'payload':'item'}, output='answer',
         concurrency=4, queue_depth=8, max_requests=64, options=OPTIONS, request_policy=POLICY)
     args.apply_defaults()

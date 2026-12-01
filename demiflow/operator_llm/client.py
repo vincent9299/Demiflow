@@ -854,7 +854,7 @@ def create_async_operator_llm_client(model: PromptModel, options=None, max_reque
     from .http_options import validate_prompt_options
     validate_prompt_options(options)
     if options and 'codex_agent' in options:
-        raise ValueError('codex_agent transport requires agentmap_async with runtime=codex')
+        raise ValueError('codex_agent transport requires map_agent with runtime=codex')
     if options and 'cli' in options:
         from .cli_exec import create_cli_prompt_client
         return create_cli_prompt_client(model, options, max_requests, native_journal=native_journal)

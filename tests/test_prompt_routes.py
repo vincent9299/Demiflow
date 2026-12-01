@@ -42,7 +42,7 @@ def test_routes_overlap_and_isolate_failed_provider(tmp_path, monkeypatch):
         'sqlite_journal': {'path': str(tmp_path/'calls.sqlite'), 'max_requests': 5}}}
         for name in ['slow', 'broken', 'fast']}
     try:
-        graph = data.from_items(rows).map_prompt_async('enrich', config=parse_prompt_pack(PACK),
+        graph = data.from_items(rows).map_prompt('enrich', config=parse_prompt_pack(PACK),
             routes=routes, route='route', isolate_route_failures=True, concurrency=5, queue_depth=1,
             inputs={'payload': 'item'}, output='answer', call_output='call', error_output='error')
         # The explicit checkpoint facade was already retired in 267b914.
@@ -65,7 +65,7 @@ def test_unlimited_journal_keeps_old_calls_and_only_sends_missing_rows(server, t
     import sqlite3
     path = tmp_path/'calls.sqlite'
     def graph(items, limit):
-        return data.from_items([{'item': v} for v in items]).map_prompt_async('enrich',
+        return data.from_items([{'item': v} for v in items]).map_prompt('enrich',
             config=parse_prompt_pack(PACK), inputs={'payload':'item'}, output='answer',
             error_output='error', options={'trust_env':False,
                 'sqlite_journal': {'path':str(path), 'max_requests':limit}})
@@ -84,9 +84,9 @@ def test_two_service_total_capacity_keeps_each_route_bounded(server):
     kwargs = dict(config=pack, routes=routes, route='route', concurrency=311,
                   queue_depth=2, inputs={'payload': 'item'}, output='answer',
                   options={'trust_env': False}, max_requests=2)
-    saved = graph.map_prompt_async('enrich', **kwargs).run_stream()
+    saved = graph.map_prompt('enrich', **kwargs).run_stream()
     assert len(server['requests']) == 2
     with pytest.raises(ValueError, match='1..512'):
-        graph.map_prompt_async('enrich', **{**kwargs, 'concurrency': 513})
+        graph.map_prompt('enrich', **{**kwargs, 'concurrency': 513})
     with pytest.raises(ValueError, match='1..256'):
-        graph.map_prompt_async('enrich', **{**kwargs, 'routes': {'first': {'concurrency': 257}}})
+        graph.map_prompt('enrich', **{**kwargs, 'routes': {'first': {'concurrency': 257}}})

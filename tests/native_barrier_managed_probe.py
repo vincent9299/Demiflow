@@ -146,11 +146,11 @@ try:
                 text_pack = parse_prompt_pack(json.dumps(json_definition(base)))
                 image_pack = definition(base, template='{{ instruction }}')
                 image_pack['prompts']['generate']['model']['timeout_s'] = 10
-                graph = data.from_items([{'id': i} for i in range(ROOTS)]).flat_map(expand).map_prompt_async(
+                graph = data.from_items([{'id': i} for i in range(ROOTS)]).flat_map(expand).map_prompt(
                     'answer', config=text_pack, inputs={'instruction': 'instruction'}, output='planned',
                     concurrency=4, max_requests=ROOTS*CHILDREN,
                     options={'trust_env': False, 'timeout_s': 10, 'max_request_bytes': 8192,
-                             'max_response_bytes': 8192, 'max_event_bytes': 8192}).map_prompt_async(
+                             'max_response_bytes': 8192, 'max_event_bytes': 8192}).map_prompt(
                     'generate', config=parse_prompt_pack(json.dumps(image_pack)), inputs={'instruction': 'planned'},
                     output='image', call_output='image_call', error_output='image_error', concurrency=4, max_requests=ROOTS*CHILDREN,
                     options={'object_store': str(ROOT/'assets'), 'image_encoding': 'preserve',

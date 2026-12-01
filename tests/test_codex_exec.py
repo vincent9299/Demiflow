@@ -94,7 +94,7 @@ def evaluate(tmp_path, cli, *, effort='low', model='fixture-model', limit=1, tas
                'sqlite_journal': {'path': str(tmp_path / 'calls.sqlite')}, 'timeout_s': timeout_s}
     options['codex_exec'].update(codex_settings or {})
     return (data.from_items([{'task': task, 'images': list(images)}])
-            .map_prompt_async('author', config=pack, options=options, max_requests=limit,
+            .map_prompt('author', config=pack, options=options, max_requests=limit,
                               inputs=['task', 'images'], output='answer', call_output='call', error_output='error')
             .materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)[0])
 

@@ -35,7 +35,7 @@ elif window=='after_acked':
         if name=='after_acked' and fact['intent']['sinks']==['materialize']:os._exit(73)
     protocol.fault_point=kill
 with scope:
-    result=data.from_items([{'instruction':'paint'}]).map_prompt_async('generate',config=str(root/'pack.json'),
+    result=data.from_items([{'instruction':'paint'}]).map_prompt('generate',config=str(root/'pack.json'),
         inputs={'instruction':'instruction'},output='image',call_output='call',error_output='error',max_requests=2,
         options={'object_store':str(root/'assets'),'image_encoding':'preserve','io_workers':1,'prepare_workers':1,
             'response_workers':1,'limits':{'max_images':2,'max_image_bytes':4096,'max_text_bytes':1024,

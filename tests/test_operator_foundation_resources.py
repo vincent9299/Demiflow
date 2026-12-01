@@ -41,7 +41,7 @@ def test_prompt_zero_queue_is_not_default(server, tmp_path):
     from demiflow.data.dataset import Dataset
     from demiflow.data.callable_contract import bind_native_parameters, signature_parameters, default_value
     from demiflow.operator_llm.flow_contract import normalize_prompt
-    signature = inspect.signature(Dataset.map_prompt_async)
+    signature = inspect.signature(Dataset.map_prompt)
     parameters = signature_parameters(signature)
     for parameter in parameters:
         parameter['default_value'] = default_value(signature.parameters[parameter['name']].default)

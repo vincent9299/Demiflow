@@ -1,4 +1,4 @@
-"""Real socket lifecycle and bounded SSE failures through Dataset.map_prompt_async."""
+"""Real socket lifecycle and bounded SSE failures through Dataset.map_prompt."""
 import asyncio
 import json
 import sqlite3

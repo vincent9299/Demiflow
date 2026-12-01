@@ -34,7 +34,7 @@ prompts:
 
 def evaluate(ctx, tmp_path, images=()):
     rows = (ctx.from_items([{'task': 'original context', 'images': list(images)}])
-        .map_prompt_async('author', config=parse_prompt_pack(PACK), options={'offline_dir':str(tmp_path)}, max_requests=0, inputs=['task', 'images'],
+        .map_prompt('author', config=parse_prompt_pack(PACK), options={'offline_dir':str(tmp_path)}, max_requests=0, inputs=['task', 'images'],
                           output='answer', call_output='call', error_output='error')
         .map(lambda row: {**row, 'applied': True})
         .map_async(lambda row: row).take_all(max_rows=1_000_000, max_bytes=1024**3))

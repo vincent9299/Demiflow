@@ -15,7 +15,7 @@ from test_runtime_v3_native_execution import PACK
 
 
 def pipeline():
-    return data.from_items([{'item':'test','route':'a'}]).map_prompt_async('enrich',config=parse_prompt_pack(PACK),
+    return data.from_items([{'item':'test','route':'a'}]).map_prompt('enrich',config=parse_prompt_pack(PACK),
         inputs={'payload':'item'},output='answer',concurrency=1,max_requests=1,route='route',
         routes={name:{'config':parse_prompt_pack(PACK.replace('DF_V3_NATIVE_TEST_URL','ROUTE_'+name.upper()+'_URL')
             .replace('DF_V3_NATIVE_TEST_KEY','ROUTE_'+name.upper()+'_KEY')),'concurrency':1,'max_requests':1}

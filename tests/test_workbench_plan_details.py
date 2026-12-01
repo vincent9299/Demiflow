@@ -33,7 +33,7 @@ def test_function_material_is_the_compiled_function_and_file_digest():
 
 def test_prompt_material_is_selected_compiled_template_not_reopened_path():
     pack = parse_prompt_pack(PACK)
-    compiled = capture_pipeline(lambda: data.from_items([{'item': 'x'}]).map_prompt_async(
+    compiled = capture_pipeline(lambda: data.from_items([{'item': 'x'}]).map_prompt(
         'enrich', config=pack, inputs={'payload': 'item'}, output='answer', max_requests=1).take_all(max_rows=1_000_000, max_bytes=1024**3), {}).compiled
     details = build_plan_details(compiled, sources={}, root=Path('/nonexistent'))
     node = next(n for n in compiled.graph.nodes if n.kernel.kind == 'prompt')
@@ -58,7 +58,7 @@ def prompt_condition(row) -> bool:
 
 def test_prompt_node_retains_its_explicit_business_predicate_definition():
     pack = parse_prompt_pack(PACK)
-    compiled = capture_pipeline(lambda: data.from_items([{'item': 'x'}]).map_prompt_async(
+    compiled = capture_pipeline(lambda: data.from_items([{'item': 'x'}]).map_prompt(
         'enrich', config=pack, inputs={'payload': 'item'}, output='answer', when=prompt_condition,
         max_requests=1).take_all(max_rows=1_000_000, max_bytes=1024**3), {}).compiled
     path = Path(__file__)
@@ -96,7 +96,7 @@ def test_legal_deep_prompt_schema_degrades_material_without_discarding_graph():
             'base_url': 'http://127.0.0.1:1/v1', 'api_key_env': 'UNUSED_FIXTURE_KEY'},
         'template': '{{ value }}', 'response_schema': {'type': 'object', 'properties': {'result': schema},
             'required': ['result'], 'additionalProperties': False}}}}))
-    compiled = capture_pipeline(lambda: data.from_items([{'value': 'x'}]).map_prompt_async(
+    compiled = capture_pipeline(lambda: data.from_items([{'value': 'x'}]).map_prompt(
         'p', config=pack, inputs=['value'], output='answer', max_requests=1).take_all(max_rows=1_000_000, max_bytes=1024**3), {}).compiled
     details = build_plan_details(compiled, sources={}, root=Path('/nonexistent'))
     assert len(details) == len(compiled.graph.nodes) == 3

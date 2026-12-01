@@ -158,7 +158,7 @@ def test_prompt_configuration_is_compiled_without_model_lifecycle(no_execution, 
     pack = parse_prompt_pack(PACK)
 
     def entry():
-        return data.from_items([{'item': 'declared'}]).map_prompt_async(
+        return data.from_items([{'item': 'declared'}]).map_prompt(
             'enrich', config=pack, inputs={'payload': 'item'}, output='answer',
             max_requests=1, concurrency=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
 

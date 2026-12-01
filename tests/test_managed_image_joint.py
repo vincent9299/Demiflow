@@ -152,13 +152,13 @@ def bundle(row: Input) -> Output:
         code += 'from operators.bundle import bundle\n'
     code += 'def run(*, '+('source, ' if fixed_input else '')+'target):\n'
     source = "data.read_lance(source['uri'],version=source['version'],columns=['instruction'])" if fixed_input else 'data.from_items('+repr(items)+')'
-    code += '    result = '+source+".map_prompt_async('generate',config='flows/image.json',inputs={'instruction':'instruction'},output='image',call_output='call',error_output='error',max_requests="+repr(max_requests or count)+',concurrency='+str(concurrency)+',queue_depth=2,options='+repr(options)+')'
+    code += '    result = '+source+".map_prompt('generate',config='flows/image.json',inputs={'instruction':'instruction'},output='image',call_output='call',error_output='error',max_requests="+repr(max_requests or count)+',concurrency='+str(concurrency)+',queue_depth=2,options='+repr(options)+')'
     code += ".read_object(reference='image',output='pixels',root="+repr(str(root/'data'))+",layout='sha256_prefix2',max_bytes=4096)"
     columns = ['instruction','image','pixels','error']
     if chain:
         score_options = dict(trust_env=False,timeout_s=2,max_request_bytes=8192,max_response_bytes=8192,max_event_bytes=8192,model_revision='fixture-r1',input_limits=dict(max_images=1,max_image_bytes=4096,max_total_image_bytes=4096))
-        code += ".map_prompt_async('score',config='flows/image.json',inputs={'pixels':'pixels'},output='score',max_requests="+str(count)+',concurrency=2,queue_depth=2,options='+repr(score_options)+')'
-        code += ".map(bundle).map_prompt_async('edit',config='flows/image.json',inputs={'instruction':'instruction','refs':'refs'},output='edited',call_output='edit_call',error_output='edit_error',max_requests="+str(count)+',concurrency=2,queue_depth=2,options='+repr(options)+')'
+        code += ".map_prompt('score',config='flows/image.json',inputs={'pixels':'pixels'},output='score',max_requests="+str(count)+',concurrency=2,queue_depth=2,options='+repr(score_options)+')'
+        code += ".map(bundle).map_prompt('edit',config='flows/image.json',inputs={'instruction':'instruction','refs':'refs'},output='edited',call_output='edit_call',error_output='edit_error',max_requests="+str(count)+',concurrency=2,queue_depth=2,options='+repr(options)+')'
         code += ".read_object(reference='edited',output='edited_pixels',root="+repr(str(root/'data'))+",layout='sha256_prefix2',max_bytes=4096)"
         columns = ['instruction','original','score','edited','edited_pixels']
     if materialize:code += '.materialize()'
@@ -391,7 +391,7 @@ def test_native_run_request_ceiling_fails_before_second_http_and_cannot_reset(tm
     pack=definition(joint_http['base'],template='{{ instruction }}')
     pack['prompts']['generate']['model']['timeout_s']=5
     def dataset():
-        return data.from_items([{'instruction':'global-0'},{'instruction':'global-1'}]).map_prompt_async('generate',
+        return data.from_items([{'instruction':'global-0'},{'instruction':'global-1'}]).map_prompt('generate',
             config=parse_prompt_pack(json.dumps(pack)),inputs={'instruction':'instruction'},output='image',call_output='call',error_output='error',max_requests=2,
             concurrency=1,queue_depth=1,options={'object_store':str(tmp_path/'assets'),'image_encoding':'preserve','io_workers':1,'prepare_workers':1,'response_workers':1,
             'limits':{'max_images':2,'max_image_bytes':4096,'max_text_bytes':1024,'max_pixels':64,'max_total_pixels':128,'max_request_bytes':8192,'max_response_bytes':8192}})
@@ -418,7 +418,7 @@ def test_native_image_delivery_remains_explicitly_nonresumable(tmp_path,joint_ht
     pack = definition(joint_http['base'],template='{{ instruction }}')
     pack['prompts']['generate']['model']['timeout_s']=2
     def dataset():
-        return data.from_items([{'instruction':'delivery'}]).map_prompt_async('generate',config=parse_prompt_pack(json.dumps(pack)),
+        return data.from_items([{'instruction':'delivery'}]).map_prompt('generate',config=parse_prompt_pack(json.dumps(pack)),
             inputs={'instruction':'instruction'},output='image',call_output='call',error_output='error',max_requests=1,
             options={'object_store':str(tmp_path/'assets'),'image_encoding':'preserve','io_workers':1,'prepare_workers':1,'response_workers':1,
                 'limits':{'max_images':2,'max_image_bytes':4096,'max_text_bytes':1024,'max_pixels':64,'max_total_pixels':128,'max_request_bytes':8192,'max_response_bytes':8192}})

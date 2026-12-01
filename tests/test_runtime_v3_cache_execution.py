@@ -30,13 +30,13 @@ def test_native_result_cache_rejects_before_any_request_or_charge(tmp_path, nati
         with RunContext.start(tmp_path / 'run') as run, data.local_execution():
             source = data.from_items([{'item': 'one'}])
             if kind == 'prompt':
-                actor = source.map_prompt_async('enrich', config=parse_prompt_pack(PACK),
+                actor = source.map_prompt('enrich', config=parse_prompt_pack(PACK),
                     inputs={'payload': 'item'}, output='answer', max_requests=1)._stages[-1]
             else:
                 from demiflow.agent import AgentConfig
                 from demiflow.environment import OperatorEnvironment
                 config = AgentConfig(parse_prompt_pack(PACK), OperatorEnvironment(operators=()), {}, 1)
-                actor = source.agentmap_async('enrich', config=config,
+                actor = source.map_agent('enrich', config=config,
                     inputs={'payload': 'item'}, output='answer')._stages[-1]
             source.map(actor, cache={'cache_dir': tmp_path / 'cache', 'version': 'v1'}).take_all(
                 max_rows=10, max_bytes=65536)

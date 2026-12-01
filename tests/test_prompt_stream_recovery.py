@@ -68,7 +68,7 @@ def finish(row: Input) -> Output:
     (root/'flows/recovery.py').write_text('''from demiflow import data
 from operators.capture import finish
 def run(*, source, target):
-    rows = data.read_lance(source, version=1).map_prompt_async('enrich', config='flows/prompt.yaml',
+    rows = data.read_lance(source, version=1).map_prompt('enrich', config='flows/prompt.yaml',
         inputs={'payload':'item'}, output='answer', concurrency=CONCURRENCY, queue_depth=16,
         max_requests=2048, options={'trust_env':False, 'timeout_s':5,
             'max_request_bytes':1048576, 'max_response_bytes':1048576}).map(finish).materialize()

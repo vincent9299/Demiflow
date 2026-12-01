@@ -21,7 +21,7 @@ def _routes(tmp_path, storage):
 def _pipeline(routes):
     # Both routes intentionally use the same model and request content. Only
     # their originally declared external input store is different.
-    return data.from_items([{'item': 'same-question', 'route': name} for name in ('left', 'right')]).map_prompt_async(
+    return data.from_items([{'item': 'same-question', 'route': name} for name in ('left', 'right')]).map_prompt(
         'enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'item'}, output='answer',
         call_output='call', error_output='error', routes=routes, route='route',
         concurrency=2, max_requests=0)

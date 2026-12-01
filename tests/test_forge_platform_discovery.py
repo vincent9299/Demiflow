@@ -126,7 +126,7 @@ def test_real_catalog_and_native_parsers_are_available():
     catalog = discover_catalog()
     assert catalog["inspection_complete"], catalog["diagnostics"]
     ids = {item["id"] for item in catalog["objects"]}
-    assert {"demiflow.data:Dataset.map_prompt_async", "demiflow.data:Dataset.agentmap_async",
+    assert {"demiflow.data:Dataset.map_prompt", "demiflow.data:Dataset.map_agent",
             "demiflow.agent:load_agent_config", "demiflow.services:DeploymentService"} <= ids
     assert any("load_prompt" in item for item in ids)
 

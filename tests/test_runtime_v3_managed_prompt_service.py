@@ -35,7 +35,7 @@ def dataset(value, root, *, cached=True, maximum=None):
                'max_request_bytes': 65536, 'max_event_bytes': 65536}
     if cached:
         options['sqlite_journal'] = {'path': str(root/'cache.sqlite')}
-    return data.from_items([{'item': i} for i in range(8)]).map_prompt_async(
+    return data.from_items([{'item': i} for i in range(8)]).map_prompt(
         'enrich', config=value['pack'], inputs={'payload': 'item'}, output='answer',
         service=value['service'], concurrency=4, options=options, max_requests=maximum,
         error_output='error', call_output='call')

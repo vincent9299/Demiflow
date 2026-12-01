@@ -112,9 +112,9 @@ class OperatorLLMRuntime:
 
     def call(self, prompt_name: str, values: Mapping[str, Any]) -> dict[str, Any]:
         if resolve_prompt(self.config, prompt_name).response_format == 'image':
-            raise ValueError('Image output requires Dataset.map_prompt_async')
+            raise ValueError('Image output requires Dataset.map_prompt')
         if resolve_prompt(self.config, prompt_name).model.deployment is not None:
-            raise ValueError('Managed model deployment requires map_prompt_async or the async agent runtime')
+            raise ValueError('Managed model deployment requires map_prompt or the async agent runtime')
         if self.options is not None:
             # The synchronous worker uses the same option-aware transport,
             # including offline responses and journals, and closes it per call.

@@ -115,7 +115,8 @@ def test_restore_rejects_changed_limit_and_missing_replay_member():
 
 def test_schema_only_checks_declaration_but_allocates_no_id_or_binding():
     ds = data.range(2).map(never_called, node_concurrency=1)
-    result = lower_action(_request(ds), bounds=BOUNDS, _configuration_purpose=_SCHEMA_ONLY)
+    result = lower_action(None, bounds=BOUNDS, source=ds._source, plan=ds._plan, inputs=CompileInputs(),
+                          _configuration_purpose=_SCHEMA_ONLY)
     assert not result.control_bindings and not _controlled(result)
 
 
@@ -167,7 +168,7 @@ def test_agent_shared_fields_reach_its_original_prompt_declaration():
     from demiflow.operator_llm.parser import parse_prompt_pack
     from compile_contract_corpus import PACK
     config = AgentConfig(parse_prompt_pack(PACK), OperatorEnvironment(resources='resources'), {}, 1000)
-    ds = data.from_items([]).agentmap_async('enrich', config=config, inputs={'payload': 'item'},
+    ds = data.from_items([]).map_agent('enrich', config=config, inputs={'payload': 'item'},
         output='answer', node_concurrency=2, concurrency_group='models')
     compiled = lower_action(_request(ds), bounds=BOUNDS, inputs=CompileInputs(node_groups={'models': 2}))
     [(_, node)] = _controlled(compiled)
@@ -216,15 +217,20 @@ def test_actual_staged_prompt_program_contains_no_build_token(tmp_path):
             store.close()
 
 
-def test_embedding_prefetch_never_expands_effective_callback_limit():
+def test_embedding_prefetch_expands_preparation_slots_but_not_http_gate():
     from demiflow.embeddings import EmbeddingModel
     model = EmbeddingModel('fixture', 'fixed-revision', 3, 'http://127.0.0.1:1/v1')
     ds = data.from_items([]).map_embeddings(model=model, inputs={'text': 'text'},
         concurrency=2, prefetch_batches=2, node_concurrency=3)
-    assert ds._plan.operations[-1].concurrency == 2
+    assert ds._plan.operations[-1].concurrency == 4
+    assert ds._plan.operations[-1].node_concurrency == 3
+    assert ds._stages[-1].concurrency == 2
+    assert ds._stages[-1].request_gate.concurrency == 2
     compiled = lower_action(_request(ds), bounds=BOUNDS)
     [(_, node)] = _controlled(compiled)
-    assert node.kernel.configuration['concurrency'] == 2
+    assert node.kernel.configuration['concurrency'] == 4
+    declaration = next(item for item in compiled.declarations if item.occurrence_id == node.occurrence_id)
+    assert declaration.callable_spec.constructor_args[0]['concurrency'] == 2
 
 
 def _physical(dataset, *, group_limit):

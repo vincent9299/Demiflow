@@ -67,7 +67,7 @@ def test_public_pool_rejected_before_business_and_allocation(
             source = data.from_items([{'item': 'a'}])
             mapped = getattr(source, method)(_record, fn_kwargs={'marker': str(marker)},
                 backend_options={'ray': {'compute': compute}})
-            result = mapped.map_prompt_async('enrich', config=parse_prompt_pack(PACK),
+            result = mapped.map_prompt('enrich', config=parse_prompt_pack(PACK),
                 inputs={'payload': 'item'}, output='answer', concurrency=1,
                 max_requests=1,
                 request_policy={'initial_concurrency': 1, 'max_concurrency': 1})

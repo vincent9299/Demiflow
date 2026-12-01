@@ -15,7 +15,7 @@ def test_native_codex_response_and_replay_have_one_budget_authority(tmp_path, fa
     pack = parse_prompt_pack(PACK)
 
     def pipeline():
-        return data.from_items([{'task': 'one', 'images': []}]).map_prompt_async(
+        return data.from_items([{'task': 'one', 'images': []}]).map_prompt(
             'author', config=pack, inputs=['task', 'images'], output='answer',
             call_output='call', error_output='error', max_requests=1,
             options={'codex_exec': {'bin': str(cli)}, 'timeout_s': 10})

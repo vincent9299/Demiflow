@@ -75,10 +75,10 @@ def test_driver_module_readers_use_selected_executor_and_reset_after_failure(tmp
 
 def test_module_prompt_chain_binds_independent_node_configuration(server):
     rows = (data.from_items([{'item': 1}])
-        .map_prompt_async('enrich', config=parse_prompt_pack(PACK),
+        .map_prompt('enrich', config=parse_prompt_pack(PACK),
             options={'request_options': {'max_tokens': 11}}, max_requests=1,
             inputs={'payload': 'item'}, output='first')
-        .map_prompt_async('enrich', config=parse_prompt_pack(PACK),
+        .map_prompt('enrich', config=parse_prompt_pack(PACK),
             options={'request_options': {'max_tokens': 22}}, max_requests=1,
             inputs={'payload': 'first'}, output='second')
         .materialize().take_all(max_rows=1_000_000, max_bytes=1024**3))

@@ -28,7 +28,7 @@ def history():
 
 
 def node(messages, **kwargs):
-    return DataAPI().from_items([{'messages': messages}]).map_prompt_async(
+    return DataAPI().from_items([{'messages': messages}]).map_prompt(
         'enrich', config=pack(), inputs={'messages': 'messages'}, output='answer',
         call_output='call', error_output='error', **kwargs)
 
@@ -116,4 +116,4 @@ def test_bad_row_never_calls_provider_and_counter_covers_history(server):
 
 def test_messages_binding_excludes_template_variables():
     with pytest.raises(ValueError):
-        DataAPI().from_items([]).map_prompt_async('enrich', config=pack(), inputs={'payload': 'x'}, output='out')
+        DataAPI().from_items([]).map_prompt('enrich', config=pack(), inputs={'payload': 'x'}, output='out')

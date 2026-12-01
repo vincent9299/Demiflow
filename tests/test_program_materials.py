@@ -21,7 +21,7 @@ def predicate(row):
 
 
 def prompt_capture(**kwargs):
-    return capture_pipeline(lambda: data.from_items([{'item': 'x', 'which': 'first'}]).map_prompt_async(
+    return capture_pipeline(lambda: data.from_items([{'item': 'x', 'which': 'first'}]).map_prompt(
         'enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'item'}, output='answer',
         max_requests=2, when=predicate, **kwargs).take_all(max_rows=1_000_000, max_bytes=1024**3), {})
 
@@ -66,7 +66,7 @@ def test_cache_wraps_the_same_prompt_and_keeps_original_binding_shape(no_executi
 def test_real_cached_prompt_is_rejected_without_constructing_or_requesting(tmp_path, no_execution, monkeypatch):
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     source = data.from_items([{'item': 'x'}])
-    prompt = source.map_prompt_async('enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'item'},
+    prompt = source.map_prompt('enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'item'},
         output='answer', when=predicate, max_requests=2)
     cached = source.map(prompt._plan.operations[-1].callable.target,
         cache={'cache_dir': str(tmp_path / 'unused-cache'), 'version': 'fixture'})

@@ -24,7 +24,7 @@ def test_offline_worker_uses_driver_store_and_never_reserves_provider(tmp_path, 
                {storage: {'path': str(tmp_path / 'external.sqlite')}})
     def run(index):
         with RunContext.start(tmp_path / f'run-{index}') as scope:
-            rows = ctx.from_items([{'item': 'question'}]).map_prompt_async(
+            rows = ctx.from_items([{'item': 'question'}]).map_prompt(
                 'enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'item'},
                 output='answer', call_output='call', error_output='error',
                 max_requests=0, options=options).take_all(max_rows=1_000_000, max_bytes=1024**3)
@@ -57,7 +57,7 @@ def test_public_usage_reads_actual_worker_and_is_cumulative(tmp_path, native_ser
     assert ctx.prompt_usage()['provider_requests_started'] == 0
     for index in range(2):
         with RunContext.start(tmp_path / f'run-{index}'):
-            rows = ctx.from_items([{'item': str(index)}]).map_prompt_async(
+            rows = ctx.from_items([{'item': str(index)}]).map_prompt(
                 'enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'item'},
                 output='answer', max_requests=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows[0]['answer'] == 'ok'

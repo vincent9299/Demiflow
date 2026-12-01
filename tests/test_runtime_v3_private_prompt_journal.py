@@ -20,7 +20,7 @@ from test_runtime_v3_routed_prompt import routed_server
 
 def _pipeline(path, *, asynchronous=True, items=('a', 'b'), private_limit=None, maximum=None, error_output=None, read_only=False):
     ds = data.from_items([{'item': value} for value in items])
-    method = ds.map_prompt_async if asynchronous else ds.map_prompt
+    method = ds.map_prompt if asynchronous else ds.map_prompt
     extra = {'concurrency': 1, 'call_output': 'call', 'error_output': error_output} if asynchronous else {}
     return method('enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'item'}, output='answer',
         options={'trust_env': False, 'max_response_bytes': 65536, 'max_event_bytes': 65536,
@@ -218,7 +218,7 @@ def test_private_prompt_original_retry_history_and_finite_charges(tmp_path, retr
     from demiflow.operator_llm.call_ref import journal_totals, read_call
     path = tmp_path/'private.sqlite'
     def pipeline():
-        return data.from_items([{'item': 'a'}, {'item': 'b'}]).map_prompt_async(
+        return data.from_items([{'item': 'a'}, {'item': 'b'}]).map_prompt(
             'enrich', config=parse_prompt_pack(RETRY_PACK), inputs={'payload': 'item'},
             output='answer', call_output='call', concurrency=1, max_requests=4,
             options=options(path, limit=4))

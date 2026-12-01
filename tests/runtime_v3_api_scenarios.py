@@ -490,12 +490,12 @@ def _extra_cases(source):
     pos('vector-per-row','Dataset.search_vectors',lambda r:_vectors(source,True))
     neg('vector-zero-k','vector_search_lance',lambda r:data.vector_search_lance(str(source/'vectors.lance'),[1.,0.],vector_column='vector',top_k=0),'top_k')
     neg('vector-row-zero-k','Dataset.search_vectors',lambda r:_ds().search_vectors(query='v',output='hits',uri=str(source/'vectors.lance'),vector_column='vector',columns=['id'],top_k=0),'top_k')
-    for kind,api in [('prompt','Dataset.map_prompt'),('async','Dataset.map_prompt_async'),('embedding','Dataset.map_embeddings'),('agent','Dataset.agentmap_async')]:
+    for kind,api in [('prompt','Dataset.map_prompt'),('async','Dataset.map_prompt'),('embedding','Dataset.map_embeddings'),('agent','Dataset.map_agent')]:
         pos('model-'+kind,api,lambda r,k=kind:_model_case(r,k),group='models')
     neg('prompt-missing-definition','Dataset.map_prompt',lambda r:_ds().map_prompt('missing',config=parse_prompt_pack(PACK),inputs={'payload':'id'},output='answer'),'missing|prompt',group='models')
-    neg('async-zero-concurrency','Dataset.map_prompt_async',lambda r:_ds().map_prompt_async('enrich',config=parse_prompt_pack(PACK),inputs={'payload':'id'},output='answer',concurrency=0),'concurrency',group='models')
+    neg('async-zero-concurrency','Dataset.map_prompt',lambda r:_ds().map_prompt('enrich',config=parse_prompt_pack(PACK),inputs={'payload':'id'},output='answer',concurrency=0),'concurrency',group='models')
     neg('embedding-zero-batch','Dataset.map_embeddings',lambda r:_embedding_bad(),'batch_size',group='models')
-    neg('agent-missing-config','Dataset.agentmap_async',lambda r:_ds().agentmap_async('enrich',config=None,inputs={'payload':'id'},output='answer'),'config|AgentConfig',group='models')
+    neg('agent-missing-config','Dataset.map_agent',lambda r:_ds().map_agent('enrich',config=None,inputs={'payload':'id'},output='answer'),'config|AgentConfig',group='models')
     pos('receipt-source','read_document_receipts',_receipts)
     neg('receipt-wrong-sha','read_document_receipts',lambda r:_receipts(r,bad=True),'SHA256')
     pos('wiki-native','Dataset.parse_wikitext',_wiki)

@@ -122,7 +122,7 @@ def test_native_input_prefetch_respects_concurrency_without_changing_durable_win
     from test_map_prompt_async import PACK
 
     source = data.from_items([{'item': 'text'}])
-    operation = source.map_prompt if concurrency is None else source.map_prompt_async
+    operation = source.map_prompt if concurrency is None else source.map_prompt
     options = {} if concurrency is None else {'concurrency': concurrency}
     dataset = operation('enrich', config=parse_prompt_pack(PACK),
         inputs={'payload': 'item'}, output='answer', max_requests=3, **options)

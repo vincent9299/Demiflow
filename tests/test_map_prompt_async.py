@@ -59,7 +59,7 @@ def server(monkeypatch):
     srv.shutdown();srv.server_close();worker.join()
 
 
-def prompt(ds, *, pack=PACK, **kw):return ds.map_prompt_async('enrich',config=parse_prompt_pack(pack),inputs={'payload':'item'},output='answer',**kw)
+def prompt(ds, *, pack=PACK, **kw):return ds.map_prompt('enrich',config=parse_prompt_pack(pack),inputs={'payload':'item'},output='answer',**kw)
 
 
 def test_schema_retry_shared_usage_and_feedback(server):
@@ -74,8 +74,8 @@ def test_schema_retry_shared_usage_and_feedback(server):
 
 def test_invalid_bindings_rejected_without_request(server):
     ds=DataAPI().from_items([{'item':1}])
-    with pytest.raises(PromptResponseContractError):ds.map_prompt_async('enrich',config=parse_prompt_pack(PACK),inputs=['bad'],output='x')
-    with pytest.raises(PromptResponseContractError):ds.map_prompt_async('enrich',config=parse_prompt_pack(PACK),inputs={'payload':'item'},outputs={'bad':'x'})
+    with pytest.raises(PromptResponseContractError):ds.map_prompt('enrich',config=parse_prompt_pack(PACK),inputs=['bad'],output='x')
+    with pytest.raises(PromptResponseContractError):ds.map_prompt('enrich',config=parse_prompt_pack(PACK),inputs={'payload':'item'},outputs={'bad':'x'})
     with pytest.raises(KeyError):prompt(DataAPI().from_items([{}])).run_stream()
     assert not server['requests']
 
@@ -114,7 +114,7 @@ def test_schema_retry_cannot_exceed_budget(server):
     assert ctx.prompt_usage()['provider_requests_failed']==1
 
 
-@pytest.mark.parametrize('method', ['map_prompt_async', 'agentmap_async'])
+@pytest.mark.parametrize('method', ['map_prompt', 'map_agent'])
 def test_bundle_discovers_async_prompt_configuration(tmp_path,monkeypatch,method):
     from types import SimpleNamespace
     import demiflow.pipeline
@@ -124,7 +124,7 @@ def test_bundle_discovers_async_prompt_configuration(tmp_path,monkeypatch,method
     source=pipeline/'main.py'
     source.write_text(f'data.{method}("enrich", config="p.yaml", inputs=["payload"], output="answer")')
     (pipeline/'p.yaml').write_text(PACK)
-    if method == 'agentmap_async':
+    if method == 'map_agent':
         from test_agent_config import entries
         agent_path, _, _ = entries(pipeline)
         (pipeline/'p.yaml').write_text(agent_path.read_text())
@@ -143,7 +143,7 @@ def test_explicit_sqlite_lifetime_budget_survives_new_node(server,tmp_path):
     assert len(server['requests'])==1
 
 
-@pytest.mark.parametrize('method', ['map_prompt', 'map_prompt_async'])
+@pytest.mark.parametrize('method', ['map_prompt'])
 def test_nodes_bind_separate_models_options_and_budgets(server, method):
     """同一链的两次模型调用各有配置和上限；后来修改 options 不改变已声明节点。"""
     data = DataAPI()
@@ -164,10 +164,10 @@ def test_nodes_bind_separate_models_options_and_budgets(server, method):
     ]
 
 
-@pytest.mark.parametrize('method', ['map_prompt', 'map_prompt_async'])
+@pytest.mark.parametrize('method', ['map_prompt'])
 def test_node_budget_covers_all_concurrent_workers(server, method):
     data = DataAPI(workers=4, block_size=1)
-    kwargs = {'concurrency': 4} if method == 'map_prompt_async' else {}
+    kwargs = {'concurrency': 4} if method == 'map_prompt' else {}
     ds = getattr(data.from_items([{'item': n} for n in range(8)]), method)(
         'enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'item'}, output='answer',
         max_requests=2, **kwargs,
@@ -202,7 +202,7 @@ def test_numbered_images_reach_the_request_in_order(server):
     assert parsed.prompt_definitions['enrich'].input_modalities==('text','image')
     pictures=['data:image/png;base64,AAAA','data:image/png;base64,BBBB']
     rows=(DataAPI().from_items([{'item':{'task':'compare'},'pixels':pictures}])
-          .map_prompt_async('enrich',config=parsed,inputs={'payload':'item','pictures':'pixels'},output='answer')
+          .map_prompt('enrich',config=parsed,inputs={'payload':'item','pictures':'pixels'},output='answer')
           .take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert rows[0]['answer']=='ok' and len(server['requests'])==1
     content=server['requests'][0]['body']['messages'][1]['content']
@@ -220,7 +220,7 @@ def test_images_and_multiple_outputs_map_onto_the_original_row(server):
           .replace('{{ payload | json }}','{{ payload | json }}\n      {{ picture | image }}'))
     server['respond']=lambda b,i:{'result':'ok','n':2}
     rows=(DataAPI().from_items([{'item':1,'image':'https://example.org/a.png','keep':True}])
-          .map_prompt_async('enrich',config=parse_prompt_pack(pack),inputs={'payload':'item','picture':'image'},
+          .map_prompt('enrich',config=parse_prompt_pack(pack),inputs={'payload':'item','picture':'image'},
                             outputs={'result':'answer','n':'count'})
           .take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert rows==[{'item':1,'image':'https://example.org/a.png','keep':True,'answer':'ok','count':2}]

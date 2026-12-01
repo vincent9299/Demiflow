@@ -181,7 +181,7 @@ def test_services_cli_reads_the_same_complete_prompt_configuration(tmp_path,monk
     from demiflow.operator_llm.runtime import OperatorLLMRuntime,InProcessOperatorLLMCoordinator
     from demiflow.operator_llm.parser import parse_prompt_pack
     runtime=OperatorLLMRuntime(parse_prompt_pack(path.read_text()),InProcessOperatorLLMCoordinator())
-    with pytest.raises(ValueError,match='map_prompt_async'):
+    with pytest.raises(ValueError,match='map_prompt'):
         runtime.call('match',{'payload':'no per-row model loading'})
 
 

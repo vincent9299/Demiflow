@@ -303,7 +303,7 @@ def test_u010(pack):
 # ---------------------------------------------------------------------------
 def test_u011(pack):
     _bind()
-    result = _ds().map_prompt_async("enrich", config=pack, inputs={"payload": "item"}, output="answer")
+    result = _ds().map_prompt("enrich", config=pack, inputs={"payload": "item"}, output="answer")
     assert _op_names(result)[-1] == "AsyncMapOp"
     assert "prompt" in RECORD.native_kinds()
     assert result._stages  # config-only prompt actor staged, no driver request
@@ -316,7 +316,7 @@ def test_u012(pack):
     _bind()
     env = OperatorEnvironment(resources="resources")
     config = AgentConfig(pack, env, {}, 1000)
-    result = _ds().agentmap_async("enrich", config=config, inputs={"payload": "item"}, output="answer")
+    result = _ds().map_agent("enrich", config=config, inputs={"payload": "item"}, output="answer")
     assert _op_names(result)[-1] == "AgentMapOp"
     assert RECORD.native_kinds()[-1] == "agent"
     assert RECORD.native[-1].bindings == {"prompt": "enrich"}

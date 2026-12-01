@@ -79,18 +79,18 @@ def bundle(row: Input) -> Output:
     code="from demiflow import data\n"
     if edit:code+='from operators.bundle import bundle\n'
     code+='def run(*, target):\n'
-    code+="    result = data.from_items([{'instruction':'paint'}]).map_prompt_async('generate', config='flows/image.json', inputs={'instruction':'instruction'}, output='image', call_output='call', error_output='error', max_requests=2, options="+repr(settings)+")"
+    code+="    result = data.from_items([{'instruction':'paint'}]).map_prompt('generate', config='flows/image.json', inputs={'instruction':'instruction'}, output='image', call_output='call', error_output='error', max_requests=2, options="+repr(settings)+")"
     code+=".read_object(reference='image', output='pixels', root="+repr(str(root/'data'))+", layout='sha256_prefix2', max_bytes=4096)"
     columns=['image','pixels']
     if edit:
-        code+=".map(bundle).map_prompt_async('edit', config='flows/image.json', inputs={'instruction':'instruction','refs':'refs'}, output='edited', call_output='edit_call', error_output='edit_error', max_requests=2, options="+repr(settings)+")"
+        code+=".map(bundle).map_prompt('edit', config='flows/image.json', inputs={'instruction':'instruction','refs':'refs'}, output='edited', call_output='edit_call', error_output='edit_error', max_requests=2, options="+repr(settings)+")"
         code+=".read_object(reference='edited', output='edited_pixels', root="+repr(str(root/'data'))+", layout='sha256_prefix2', max_bytes=4096)"
         columns=['original','edited','edited_pixels']
     if vision:
         score_options={'trust_env':False,'timeout_s':10,'max_request_bytes':8192,'max_response_bytes':8192,
             'max_event_bytes':8192,'model_revision':'fixture-r1',
             'input_limits':{'max_images':1,'max_image_bytes':4096,'max_total_image_bytes':4096}}
-        code+=".map_prompt_async('score', config='flows/image.json', inputs={'pixels':'pixels'}, output='score', max_requests=2, options="+repr(score_options)+")"
+        code+=".map_prompt('score', config='flows/image.json', inputs={'pixels':'pixels'}, output='score', max_requests=2, options="+repr(score_options)+")"
         columns.append('score')
     if not direct:code+='.materialize()'
     code+='\n'
@@ -171,7 +171,7 @@ def test_same_graph_generation_read_object_and_vision_scoring(tmp_path,fixture_h
 def native_dataset(root,server,count=8,*,concurrency=1):
     pack=definition(server['base'],template='{{ instruction }}')
     pack['prompts']['generate']['model']['timeout_s']=10
-    result=data.from_items([{'id':i,'instruction':'paint '+str(i)} for i in range(count)]).map_prompt_async('generate',
+    result=data.from_items([{'id':i,'instruction':'paint '+str(i)} for i in range(count)]).map_prompt('generate',
         config=parse_prompt_pack(json.dumps(pack)),inputs={'instruction':'instruction'},
         output='image',call_output='call',error_output='error',max_requests=count,concurrency=concurrency,
         options={'object_store':str(root),'image_encoding':'preserve','io_workers':1,'prepare_workers':1,'response_workers':1,

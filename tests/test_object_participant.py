@@ -207,7 +207,7 @@ def test_changed_shared_code_keeps_json_and_native_lance_budget_consistent(tmp_p
     with RunContext.start(tmp_path/'run',limits={'max_output_bytes':1024**2,
             'memory_bytes':160*1024**2,'max_row_bytes':65536,'max_batch_bytes':262144}) as run:
         sink,fact,rows=commit_fixture(run)
-        result=data.from_items([{'instruction':'x'}]).map_prompt_async('answer',
+        result=data.from_items([{'instruction':'x'}]).map_prompt('answer',
             config=parse_prompt_pack(json.dumps(json_definition(fixture_http['base']))),
             inputs={'instruction':'instruction'},output='answer',call_output='call',error_output='error',
             max_requests=1,options={'trust_env':False,'timeout_s':2,
