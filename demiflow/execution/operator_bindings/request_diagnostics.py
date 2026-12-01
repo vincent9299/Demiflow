@@ -70,3 +70,7 @@ def bind_model_diagnostics(actor, *, services, node_id):
             target._diagnostics = observations
         elif is_native_prompt_actor(target):
             target._runtime._diagnostics = observations
+            # Output requirements belong to the sealed actor, not to reporting.
+            # Binding/rebinding happens before a work can create any clients.
+            target._runtime._retain_call_output = bool(
+                target.call_output or target.error_output or target.environment is not None)

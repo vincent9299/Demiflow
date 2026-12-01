@@ -109,6 +109,8 @@ class OperatorLLMRuntime:
         self.coordinator = coordinator
         self.options = options
         self._local = threading.local()
+        self._diagnostics = None
+        self._retain_call_output = True
 
     def call(self, prompt_name: str, values: Mapping[str, Any]) -> dict[str, Any]:
         if resolve_prompt(self.config, prompt_name).response_format == 'image':
@@ -121,6 +123,8 @@ class OperatorLLMRuntime:
             import asyncio
             async def execute():
                 runtime = AsyncOperatorLLMRuntime(self.config, self.coordinator, self.options)
+                runtime._diagnostics = self._diagnostics
+                runtime._retain_call_output = self._retain_call_output
                 try:
                     return await runtime.call(prompt_name, values)
                 finally:
@@ -135,7 +139,7 @@ class OperatorLLMRuntime:
             self._local.clients = clients
         client = clients.get(prompt.model)
         if client is None:
-            client = create_operator_llm_client(prompt.model)
+            client = create_operator_llm_client(prompt.model, retain_call_output=self._retain_call_output)
             clients[prompt.model] = client
         from .systemone import render_questions
         exchange = self._exchange(prompt, parts, messages=messages,
@@ -350,9 +354,11 @@ class AsyncOperatorLLMRuntime(OperatorLLMRuntime):
                     journal = getattr(recovery, 'journal', None)
                     if inherits_bound_port(journal, PromptJournalPort):
                         native_journal = journal
-                # Standalone transports retain their original factory call
-                # shape; only an actual native journal requires this binding.
-                native_options = {} if native_journal is None else {'native_journal': native_journal}
+                # Set business retention before an owned HTTP client builds
+                # its options and request identity; overrides remain untouched.
+                native_options = {'retain_call_output': self._retain_call_output}
+                if native_journal is not None:
+                    native_options['native_journal'] = native_journal
                 client = (create_async_operator_llm_client(prompt.model,self.options,**native_options)
                           if self.options else create_async_operator_llm_client(prompt.model,**native_options))
                 if recovery is not None:
@@ -373,12 +379,12 @@ class AsyncOperatorLLMRuntime(OperatorLLMRuntime):
                     self.request_gate.result(fatal=f'model client configuration failed: {type(exc).__name__}: {exc}')
                 raise
             self._clients[prompt.model] = client
-        traces=[]
+        traces = [] if self._retain_call_output else None
         from .systemone import render_questions
         exchange = self._exchange(prompt, parts, client, traces, response_parser=response_parser, messages=messages,
                                   systemone=render_questions(prompt.systemone, values))
         try:request = next(exchange)
-        except StopIteration as done:return done.value, {**(traces[-1] if traces else {}),"attempts":traces}
+        except StopIteration as done:return done.value, ({**(traces[-1] if traces else {}), "attempts": traces} if traces is not None else {})
         while True:
             try:
                 if isinstance(request, _Lookup):
@@ -408,26 +414,29 @@ class AsyncOperatorLLMRuntime(OperatorLLMRuntime):
                         import httpx
                         async with self.request_gate.enter():
                             import time
-                            request_started=time.monotonic()
+                            from demiflow.services.adaptive_requests import AdaptiveRequestGate
+                            request_started = time.monotonic() if isinstance(self.request_gate, AdaptiveRequestGate) else None
+                            def feedback_elapsed():
+                                return None if request_started is None else time.monotonic() - request_started
                             try:
                                 response = await execute(request)
                             except (httpx.TransportError, TimeoutError):
-                                self.request_gate.result(transient=True,elapsed_s=time.monotonic()-request_started)
+                                self.request_gate.result(transient=True,elapsed_s=feedback_elapsed())
                                 raise
                             except Exception as exc:
                                 from .errors import PromptStreamError
                                 code = getattr(exc, 'http_status', None)
                                 self.request_gate.result(transient=isinstance(exc, PromptStreamError) or code in {408,429} or (code is not None and code >= 500),
-                                    elapsed_s=time.monotonic()-request_started,
+                                    elapsed_s=feedback_elapsed(),
                                     backpressure=code == 429 or (code is not None and code >= 500))
                                 raise
                             else:
-                                self.request_gate.result(success=True,elapsed_s=time.monotonic()-request_started)
+                                self.request_gate.result(success=True,elapsed_s=feedback_elapsed())
             except BaseException as exc:
                 try:
                     request = exchange.throw(exc)  # a declared HTTP retry can continue this exchange
                 except StopIteration as done:
-                    return done.value, {**(traces[-1] if traces else {}), 'attempts': traces}
+                    return done.value, ({**(traces[-1] if traces else {}), 'attempts': traces} if traces is not None else {})
                 except BaseException as terminal:
                     if traces and not getattr(terminal, 'call', None):
                         terminal.call = {'attempts': list(traces)}
@@ -447,7 +456,7 @@ class AsyncOperatorLLMRuntime(OperatorLLMRuntime):
             try:
                 request = exchange.send(response)
             except StopIteration as done:
-                return done.value, {**(traces[-1] if traces else {}),"attempts":traces}
+                return done.value, ({**(traces[-1] if traces else {}), "attempts": traces} if traces is not None else {})
             except Exception as exc:
                 if traces:
                     exc.call = {**traces[-1], **(getattr(exc, 'call', None) or {}), 'attempts': traces}

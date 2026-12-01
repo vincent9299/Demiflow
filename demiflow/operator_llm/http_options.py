@@ -174,13 +174,13 @@ def validate_prompt_options(options):
         validate_http_options(options)
 
 
-def request_options(options):
+def request_options(options, *, retain_call_output=True):
     result = dict(options.get('request_options', {}))
     if 'temperature' in result and result['temperature'] is None:
         result.pop('temperature')
     if options.get('stream', False):
         result['stream'] = True
-        if options.get('stream_include_usage', True):
+        if options.get('stream_include_usage', retain_call_output):
             result['stream_options'] = {'include_usage': True}
     if options.get('gateway') == 'litellm':
         # Explicit adapter: never send gateway-specific fields to arbitrary providers.

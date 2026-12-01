@@ -60,14 +60,25 @@ def required_environment(
     return {name: str(source[name]) for name in names}
 
 
+_CONTROL_METADATA = frozenset({'http_status', 'provider_error_code', 'request_sent',
+    'batch_cancelled_before_dispatch', 'stream_complete', 'timeout_phase'})
+
+
+def _checked_retention(value):
+    if type(value) is not bool:
+        raise TypeError('retain_call_output must be a boolean')
+    return value
+
+
 class OpenAICompatibleOperatorLLMClient:
-    def __init__(self, model: PromptModel, *, temperature=None) -> None:
+    def __init__(self, model: PromptModel, *, temperature=None, retain_call_output=True) -> None:
         if model.transport != "openai_compatible":
             raise PromptProviderUnavailableError(
                 f"unsupported Operator LLM transport: {model.transport}"
             )
         from .http_options import validate_temperature
         self.temperature = validate_temperature(temperature)
+        self._retain_call_output = _checked_retention(retain_call_output)
         names = tuple(name for name in (model.base_url_env, model.api_key_env) if name)
         values = required_environment(names)
         self.base_url = (model.base_url or values[model.base_url_env]).rstrip("/")
@@ -106,7 +117,7 @@ class OpenAICompatibleOperatorLLMClient:
                     time.sleep(min(0.1 * (2 ** attempt), 1.0))
             assert response is not None
             value = response.json()
-            usage = OperatorLLMRequestUsage.from_value(value.get("usage"))
+            usage = OperatorLLMRequestUsage.from_value(value.get("usage")) if self._retain_call_output else None
             return OperatorLLMResponse(
                 value["choices"][0]["message"]["content"], usage,
                 endpoint=str(response.url),
@@ -116,13 +127,14 @@ class OpenAICompatibleOperatorLLMClient:
 
 
 class AzureOpenAIOperatorLLMClient:
-    def __init__(self, model: PromptModel, *, temperature=None) -> None:
+    def __init__(self, model: PromptModel, *, temperature=None, retain_call_output=True) -> None:
         if model.transport != "azure_openai":
             raise PromptProviderUnavailableError(
                 f"unsupported Operator LLM transport: {model.transport}"
             )
         from .http_options import validate_temperature
         self.temperature = validate_temperature(temperature)
+        self._retain_call_output = _checked_retention(retain_call_output)
         names = tuple(name for name in (model.base_url_env, model.api_key_env) if name)
         values = required_environment(names)
         self.model = model
@@ -161,7 +173,7 @@ class AzureOpenAIOperatorLLMClient:
             choices = getattr(response, "choices", ()) or ()
             if not choices or getattr(choices[0], "message", None) is None:
                 raise ValueError("Azure OpenAI response has no message")
-            usage = OperatorLLMRequestUsage.from_value(getattr(response, "usage", None))
+            usage = OperatorLLMRequestUsage.from_value(getattr(response, "usage", None)) if self._retain_call_output else None
             return OperatorLLMResponse(
                 getattr(choices[0].message, "content", "") or "", usage,
                 endpoint=self.base_url,
@@ -230,19 +242,21 @@ def request_messages(request: OperatorLLMRequest) -> list[dict[str, Any]]:
             {"role": "user", "content": _request_content(request)}]
 
 
-def create_operator_llm_client(model: PromptModel):
+def create_operator_llm_client(model: PromptModel, *, retain_call_output=True):
     if model.transport == "azure_openai":
-        return AzureOpenAIOperatorLLMClient(model)
-    return OpenAICompatibleOperatorLLMClient(model)
+        return AzureOpenAIOperatorLLMClient(model, retain_call_output=retain_call_output)
+    return OpenAICompatibleOperatorLLMClient(model, retain_call_output=retain_call_output)
 
 
 class AsyncOperatorLLMClient:
     """Async HTTP with optional durable request/response journaling."""
-    def __init__(self, model: PromptModel, options=None, max_requests=None, *, native_journal=None) -> None:
+    def __init__(self, model: PromptModel, options=None, max_requests=None, *, native_journal=None,
+                 retain_call_output: bool = True) -> None:
         import httpx
         from urllib.parse import quote
         from .journal import PromptJournal
         from .http_options import validate_http_options, request_options, gateway_credentials
+        self._retain_call_output = _checked_retention(retain_call_output)
         self.options=validate_http_options(options);self.model=model;self.checked=False
         self.transport_context = None
         self._batch_transport = None
@@ -279,7 +293,7 @@ class AsyncOperatorLLMClient:
         verification = self.options.get('verify_model', False)
         if verification is not True and verification is not False and verification != 'listed':
             raise ValueError('verify_model must be true, false, or listed')
-        self.request_options=request_options(self.options)
+        self.request_options=request_options(self.options, retain_call_output=self._retain_call_output)
         from demiflow.execution.contracts.dataflow import PrivatePromptJournalPort, inherits_bound_port
         private_remote = inherits_bound_port(native_journal, PrivatePromptJournalPort)
         if private_remote:
@@ -472,9 +486,17 @@ class AsyncOperatorLLMClient:
         metadata={'request_path':str(paths['request']) if paths else None,
                   'response_path':str(paths['response']) if paths else None,'reused':reused,
                   'http_status':record['status_code'],
-                  'elapsed_s':record['elapsed_s'],'model':body.get('model',self.model.name) if isinstance(body,dict) else self.model.name,
-                  'usage':body.get('usage',{}) if isinstance(body,dict) else {},
-                  **record.get('transport_metadata', {})}
+                  'model':body.get('model',self.model.name) if isinstance(body,dict) else self.model.name}
+        transport_metadata = record.get('transport_metadata', {})
+        if self._retain_call_output:
+            metadata.update(transport_metadata)
+            if 'elapsed_s' in record:
+                metadata['elapsed_s'] = record['elapsed_s']
+            if isinstance(body, dict) and 'usage' in body:
+                metadata['usage'] = body['usage']
+        else:
+            metadata.update((key, transport_metadata[key]) for key in _CONTROL_METADATA
+                            if key in transport_metadata)
         metadata['reused'] = reused
         error = body.get('error') if isinstance(body, dict) else None
         code = error.get('code') if isinstance(error, dict) else None
@@ -489,11 +511,12 @@ class AsyncOperatorLLMClient:
             if self.model.transport == 'systemone':
                 from .systemone import response_result
                 return OperatorLLMResponse(response_result(request, body),
-                    OperatorLLMRequestUsage.from_value(body.get('usage')), endpoint=self.url, metadata=metadata)
+                    OperatorLLMRequestUsage.from_value(body.get('usage')) if self._retain_call_output else None,
+                    endpoint=self.url, metadata=metadata)
             choice=body['choices'][0]
             message = choice['message']
             reasoning = message.get('reasoning_content') or message.get('reasoning')
-            if isinstance(reasoning, str):
+            if self._retain_call_output and isinstance(reasoning, str):
                 metadata['reasoning'] = reasoning
             if self.options.get('require_finish_reason_stop') and choice.get('finish_reason')!='stop':
                 raise PromptResponseContractError('Incomplete/truncated model output; full response saved')
@@ -504,9 +527,10 @@ class AsyncOperatorLLMClient:
             if (source.get('response_format') == 'text' and self.request_options.get('chat_template_kwargs', {}).get('enable_thinking')
                     and isinstance(content, str) and '</think>' in content):
                 reasoning, content = content.rsplit('</think>', 1)
-                metadata['reasoning_chars'] = len(reasoning)
+                if self._retain_call_output:
+                    metadata['reasoning_chars'] = len(reasoning)
                 content = content.lstrip()
-            return OperatorLLMResponse(content,OperatorLLMRequestUsage.from_value(body.get('usage')),
+            return OperatorLLMResponse(content,OperatorLLMRequestUsage.from_value(body.get('usage')) if self._retain_call_output else None,
                                        endpoint=self.url,metadata=metadata)
         except Exception as exc:
             exc.call=metadata
@@ -573,7 +597,8 @@ class AsyncOperatorLLMClient:
         from .http_stream import ChatCompletionStream
         from .errors import PromptStreamError
         started=time.monotonic()
-        assembler = ChatCompletionStream(self.options) if self.options.get('stream') else None
+        assembler = ChatCompletionStream(self.options, sampled=self._retain_call_output,
+            retain_call_output=self._retain_call_output) if self.options.get('stream') else None
         metadata = {'transport': 'sse' if assembler else 'json'}
         raw_log_path = None
         try:
@@ -630,8 +655,13 @@ class AsyncOperatorLLMClient:
                 if self.model.provider and self._native is None:
                     response.raise_for_status()
                     body = await self._materialize_media(body)
-            record={'status_code':response.status_code,'body':body,'elapsed_s':time.monotonic()-started,
-                    'transport_metadata': metadata}
+            if (not self._retain_call_output and not self.model.provider
+                    and self.model.transport in {'openai_compatible', 'azure_openai'} and isinstance(body, dict)):
+                # Own HTTP envelope only: never prune an arbitrary provider's business result.
+                body.pop('usage', None)
+            record={'status_code':response.status_code,'body':body,'transport_metadata': metadata}
+            if self._retain_call_output or self.model.provider:
+                record['elapsed_s'] = time.monotonic() - started
             if input_ref is not None:
                 record['input_ref'] = input_ref
         except BaseException as exc:
@@ -664,7 +694,9 @@ class AsyncOperatorLLMClient:
         if not self.journal:
             try:response.raise_for_status()
             except httpx.HTTPStatusError as exc:
-                exc.call = {**metadata, 'elapsed_s':record['elapsed_s'], 'reused':False}
+                exc.call = {**metadata, 'reused':False}
+                if 'elapsed_s' in record:
+                    exc.call['elapsed_s'] = record['elapsed_s']
                 exc.http_status = response.status_code
                 raise
         return await self._response_pool.run(self.decode, request, record, False, refs)
@@ -788,10 +820,11 @@ class AsyncOperatorLLMClient:
                 if self.model.provider and response.headers.get('content-encoding','identity').lower() not in {'','identity'}:
                     raise PromptStreamError('Compressed image response is not supported by the bounded image contract')
                 metadata['http_status'] = response.status_code
-                metadata['headers_received_s'] = time.monotonic() - started
-                metadata['response_headers'] = {key: value for key, value in response.headers.items()
-                    if key.lower() in {'content-type', 'content-encoding', 'cf-ray', 'x-request-id', 'request-id',
-                        'x-litellm-call-id', 'x-litellm-attempted-retries', 'x-litellm-attempted-fallbacks', 'x-litellm-timeout'}}
+                if self._retain_call_output:
+                    metadata['headers_received_s'] = time.monotonic() - started
+                    metadata['response_headers'] = {key: value for key, value in response.headers.items()
+                        if key.lower() in {'content-type', 'content-encoding', 'cf-ray', 'x-request-id', 'request-id',
+                            'x-litellm-call-id', 'x-litellm-attempted-retries', 'x-litellm-attempted-fallbacks', 'x-litellm-timeout'}}
                 is_sse = (assembler is not None and response.status_code == 200
                           and response.headers.get('content-type', '').split(';')[0].strip().lower() == 'text/event-stream')
                 chunks = bytearray()
@@ -805,7 +838,7 @@ class AsyncOperatorLLMClient:
                                 with raw_log_path.open('ab') as log:
                                     log.write(data)
                             await self._journal_pool.run(append_log, chunk[:max(0, remaining)])
-                        assembler.feed(chunk, time.monotonic() - started)
+                        assembler.feed(chunk, time.monotonic() - started if assembler.sampled else None)
                     else:
                         if len(chunks) + len(chunk) > self.options.get('max_response_bytes', 8 * 1024 * 1024):
                             metadata['partial_body'] = bytes(chunks).decode('utf-8', errors='replace')
@@ -850,7 +883,8 @@ class AsyncOperatorLLMClient:
                     await pool.aclose()
 
 
-def create_async_operator_llm_client(model: PromptModel, options=None, max_requests=None, *, native_journal=None):
+def create_async_operator_llm_client(model: PromptModel, options=None, max_requests=None, *, native_journal=None,
+                                     retain_call_output: bool = True):
     from .http_options import validate_prompt_options
     validate_prompt_options(options)
     if options and 'codex_agent' in options:
@@ -873,4 +907,5 @@ def create_async_operator_llm_client(model: PromptModel, options=None, max_reque
             return RemoteOfflinePromptClient(model, options, native_journal)
         from .offline import OfflinePromptClient
         return OfflinePromptClient(model, options)
-    return AsyncOperatorLLMClient(model,options,max_requests, native_journal=native_journal)
+    return AsyncOperatorLLMClient(model,options,max_requests, native_journal=native_journal,
+                                  retain_call_output=retain_call_output)
