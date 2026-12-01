@@ -63,9 +63,39 @@ def analyze_packing(a, *, inputs, callables, resources):
 
 
 class PackPromptInputs:
-    def __init__(self, pack, **arguments):
-        self.arguments = normalize_packing(arguments)
+    """Measure contiguous prompt-input ranges as an ordinary row callback.
+
+    ``pack`` is an already loaded PromptPack; ``prompt`` selects its template.
+    Inputs map template arguments to row fields, and item_argument names the
+    list to partition. Output holds ordered start/stop/error ranges. Max_items,
+    max_input_chars, max_request_bytes and max_expansion_bytes are independent
+    bounds; max_input_items and max_measure_bytes bound measurement work.
+    Oversized items retain explicit error ranges. No model or HTTP is called.
+    Schedule the callback through Dataset.map; expand ranges with flat_map only
+    when the consumer needs separate requests. Config labels the sealed pack
+    identity; this callback does not read a config path or own scheduling.
+    """
+    def __init__(self, pack, *, prompt, inputs, item_argument, output, max_items,
+                 max_input_chars, max_request_bytes, max_expansion_bytes,
+                 max_input_items=10000, max_measure_bytes=256 * 1024**2,
+                 config='<loaded-prompt-pack>', concurrency=1, queue_depth=None,
+                 label='pack_prompt_inputs'):
+        self.arguments = normalize_packing(dict(prompt=prompt, config=config, inputs=inputs,
+            item_argument=item_argument, output=output, max_items=max_items,
+            max_input_chars=max_input_chars, max_request_bytes=max_request_bytes,
+            max_expansion_bytes=max_expansion_bytes, max_input_items=max_input_items,
+            max_measure_bytes=max_measure_bytes, concurrency=concurrency,
+            queue_depth=queue_depth, label=label))
         self.prompt = _prompt(pack, self.arguments)
+
+    def snapshot_state(self):
+        """Return no mutable state: each call owns its measurement and ranges."""
+        return {}
+
+    def restore_state(self, state):
+        """Accept only the empty image; the sealed pack supplies configuration."""
+        if state != {}:
+            raise ValueError('Prompt packing has no mutable semantic state')
 
     def __call__(self, row):
         from ..data.runtime_contract import check_size

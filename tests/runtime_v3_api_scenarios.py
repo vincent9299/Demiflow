@@ -4,6 +4,7 @@ Every entry is classified. A missing positive, missing error-boundary example,
 or environmental prerequisite is an explicit gap, never a counted pass.
 """
 from __future__ import annotations
+from demiflow.operator_llm.packing import PackPromptInputs
 from demiflow.collect.documents import DecodeDocument
 from demiflow.collect.image_resize import EncodeImage
 from demiflow.collect.wiki_syntax import ParseWikitext
@@ -666,11 +667,11 @@ def _integration_cases(source):
     neg('read-invalid-context','Dataset.read_documents','documents',lambda r:_ds().read_documents(request='r',output='out',context=None),'PromptContext')
     pos('document-embeddings','Dataset.map_embeddings','documents',_document_embeddings)
     neg('document-embedding-invalid-batch','Dataset.map_embeddings','documents',lambda r:_ds().map_embeddings(inputs={'document': 'document_input'}, model=None,batch_size=0),'batch_size|model')
-    pos('prompt-packing','Dataset.pack_prompt_inputs','documents',_packing)
+    pos('prompt-packing','Dataset.map','documents',_packing)
     def bad_pack(root):
         args=arguments(max_items=0);prompt=args.pop('prompt');config=root/'prompt.yaml';config.write_text(definition());args['config']=str(config)
-        return _ds().pack_prompt_inputs(prompt,**args)
-    neg('pack-invalid-size','Dataset.pack_prompt_inputs','documents',bad_pack,'max_items')
+        return _ds().map(PackPromptInputs(parse_prompt_pack(config.read_text()), prompt=prompt, **args), execution='thread')
+    neg('pack-invalid-size','Dataset.map','documents',bad_pack,'max_items')
     pos('native-search-http','Dataset.search_web','acquisition',_search)
     neg('search-empty-binding','Dataset.search_web','acquisition',lambda r:_ds().search_web(requests='',output='found',session=None),'nonempty|session')
     for explicit in (False,True):
@@ -748,7 +749,7 @@ def _packing(root):
     from test_prompt_packing_contract import definition,arguments,row
     args=arguments();prompt=args.pop('prompt');config=root/'prompt.yaml';config.write_text(definition());args['config']=str(config)
     original=row()
-    out=data.from_items([original]).pack_prompt_inputs(prompt,**args).take_all(max_rows=1_000_000, max_bytes=1024**3)
+    out=data.from_items([original]).map(PackPromptInputs(parse_prompt_pack(config.read_text()), prompt=prompt, **args), execution='thread').take_all(max_rows=1_000_000, max_bytes=1024**3)
     expected=[{'start':0,'stop':2,'error':None},{'start':2,'stop':4,'error':None},{'start':4,'stop':5,'error':None}]
     _same({**original,'ranges':expected},out[0])
     return {'ranges':out[0]['ranges']}

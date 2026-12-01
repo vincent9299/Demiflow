@@ -256,6 +256,10 @@ def collect_fixed_residency(operation, *, concurrency):
         call = (options['io_buffer_size'] + options['max_result_bytes']
                 + options['max_python_result_bytes'] + 8 * options['max_query_dimensions'])
         return operator_instance_resident_bytes(operation) + concurrency * call
+    from demiflow.operator_llm.packing import PackPromptInputs, packing_facts
+    if type(actor) is PackPromptInputs:
+        facts = packing_facts(actor)
+        return facts['reserved_bytes'] // actor.arguments['concurrency'] * concurrency
     from demiflow.objects import ReadLocalObject
     from demiflow.collect.documents import DecodeDocument
     from demiflow.collect.image_resize import EncodeImage

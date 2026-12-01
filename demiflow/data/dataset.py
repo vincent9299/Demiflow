@@ -23,7 +23,6 @@ from ..operator_llm.flow_contract import normalize_prompt as _normalize_prompt, 
 from ..operators.lookup_contract import normalize_lookup as _normalize_lookup, lookup_resources as _lookup_resources, analyze_lookup as _analyze_lookup
 from ..lance.flow_contract import normalize_vector_search as _normalize_vector_search, vector_search_resources as _vector_search_resources, analyze_vector_search as _analyze_vector_search
 from ..collect import flow_contract as _collect_contract
-from ..operator_llm import packing as _prompt_packing
 from .datasink import Datasink
 from .plan import (
     AggregateOp,
@@ -987,30 +986,6 @@ class Dataset:
             bindings=dict(typed.inputs))
         return Dataset(self._source, self._plan.append(typed), self._executor,
                        self._stages + (actor,))
-
-    @_flow_api('pack_prompt_inputs', datasets=('self',), execution='stream',
-               normalize=_prompt_packing.normalize_packing, resource_references=_prompt_packing.packing_resources,
-               analyze=_prompt_packing.analyze_packing)
-    def pack_prompt_inputs(self, prompt, *, config, inputs, item_argument, output, max_items,
-                           max_input_chars, max_request_bytes, max_expansion_bytes,
-                           max_input_items=10000, max_measure_bytes=256 * 1024**2,
-                           concurrency=1, queue_depth=None, label='pack_prompt_inputs'):
-        """Measure greedy contiguous input ranges with the native Prompt renderer.
-
-        Returns start/stop/error ranges in original order. Oversized individual
-        items retain their own error range; none are truncated or silently lost.
-        No model calls, business IDs or acceptance decisions. Work/count and wire
-        budgets are explicit; character counts make no token-capacity claim.
-        """
-        if type(config) is not str:
-            raise TypeError('Prompt packing requires a declared configuration path')
-        pack = load_prompt_pack(Path(getattr(self._executor, 'resource_root', Path.cwd())) / config)
-        actor = _prompt_packing.PackPromptInputs(pack, prompt=prompt, config=config, inputs=inputs,
-            item_argument=item_argument, output=output, max_items=max_items, max_input_chars=max_input_chars,
-            max_request_bytes=max_request_bytes, max_expansion_bytes=max_expansion_bytes,
-            max_input_items=max_input_items, max_measure_bytes=max_measure_bytes,
-            concurrency=concurrency, queue_depth=queue_depth, label=label)
-        return self.map(actor, concurrency=concurrency, queue_depth=queue_depth, label=label, execution='thread')
 
     @_flow_api('prompt', datasets=('self',), execution='stream', effects=('network',),
                callable_ports=({'name': 'when', 'role': 'predicate', 'optional': True},),
