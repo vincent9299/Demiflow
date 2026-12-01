@@ -38,6 +38,25 @@ class DriverHistoryDeclaration:
 
 
 @dataclass(frozen=True, slots=True)
+class DriverRecordDeclaration:
+    """Opaque optional-document scope and finite original-store ceilings."""
+    declaration_id: str
+    occurrence_id: str
+    max_record_bytes: int
+    max_records: int
+    storage_bytes: int
+
+    def __post_init__(self):
+        identifier(self.declaration_id)
+        identifier(self.occurrence_id)
+        if any(type(value) is not int or not 0 < value < 2**63 for value in
+               (self.max_record_bytes, self.max_records, self.storage_bytes)):
+            raise ValueError('Optional documents require finite positive ceilings')
+        if self.max_record_bytes > self.storage_bytes or self.max_records > 4096:
+            raise ValueError('Optional document declarations exceed their finite bounds')
+
+
+@dataclass(frozen=True, slots=True)
 class DriverOperatorPorts:
     """Explicit original-owner operations, with no service/db/store escape hatch."""
     bind_histories: Callable
@@ -49,6 +68,8 @@ class DriverOperatorPorts:
     stage_json: Callable
     control_memory: Callable
     restrict_recovery: Callable
+    read_record: Callable
+    store_record: Callable
 
     def __post_init__(self):
         if any(not callable(getattr(self, item.name)) for item in fields(self)):

@@ -6,6 +6,7 @@ not a second model loop. Only declared Dataset operators are dispatched here.
 from __future__ import annotations
 
 from .journal import records_enabled
+from .response_records import record_response, record_failure, drain_records
 import asyncio
 from functools import partial
 import json
@@ -48,7 +49,9 @@ DEFAULTS = {
 
 
 def validate_options(options):
-    if set(options) - {'codex_agent', 'sqlite_journal', 'timeout_s'}:
+    from .response_records import response_record_policy
+    response_record_policy(options)
+    if set(options) - {'codex_agent', 'sqlite_journal', 'timeout_s', 'response_records'}:
         raise ValueError('Codex agent accepts codex_agent, sqlite_journal and timeout_s only')
     settings = options.get('codex_agent', {})
     if not isinstance(settings, dict) or set(settings) - set(DEFAULTS) - {
@@ -573,7 +576,7 @@ class CodexAgentClient:
             self.recorded.update(elapsed_s=time.monotonic() - started,
                                  observations=self.observations)
             if records_enabled(self.journal):
-                await _journal_io(self.journal.response, self.source, self.recorded)
+                await record_response(self.journal, self.source, self.recorded, _journal_io)
             response_saved = True
             return self.decode(self.recorded)
         except BaseException as exc:
@@ -586,7 +589,7 @@ class CodexAgentClient:
             # potentially paid agent on resume. Preserve bounded diagnostic data.
             if records_enabled(self.journal):
                 exc.call['partial_response'] = self.recorded
-                await _journal_io(self.journal.failed, self.source, exc, self.recorded['elapsed_s'])
+                await record_failure(self.journal, self.source, exc, self.recorded['elapsed_s'], _journal_io)
                 exc.call.pop('partial_response', None)
             raise
 

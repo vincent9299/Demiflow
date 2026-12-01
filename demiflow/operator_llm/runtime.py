@@ -471,10 +471,13 @@ class AsyncOperatorLLMRuntime(OperatorLLMRuntime):
                 raise
 
     async def aclose(self):
+        from .response_records import drain_records
+        recovery = getattr(self, 'native_recovery', None)
+        record_failure = await drain_records(recovery.journal if recovery is not None else None)
         clients, self._clients = self._clients, {}
         owner, self._service_owner = self._service_owner, None
         owners, self._service_owners = self._service_owners, {}
-        errors = []
+        errors = [] if record_failure is None else [record_failure]
         for client in clients.values():
             try:
                 await client.aclose()

@@ -23,11 +23,12 @@ from .model import OperatorLLMResponse, OperatorLLMRequestUsage
 
 
 from .journal import records_enabled
+from .response_records import record_response, record_failure, drain_records
 
 
 class CodexExecPromptClient:
     def __init__(self, model, options, max_requests=None, *, native_journal=None):
-        if set(options) - {'codex_exec', 'sqlite_journal', 'timeout_s'}:
+        if set(options) - {'codex_exec', 'sqlite_journal', 'timeout_s', 'response_records'}:
             raise ValueError('Unknown Codex execution options')
         if native_journal is not None:
             from demiflow.execution.contracts.dataflow import (
@@ -304,12 +305,15 @@ class CodexExecPromptClient:
             record['stderr'] += '\n' + type(error).__name__ + ': ' + str(error)
         record['elapsed_s'] = time.monotonic() - started
         if records_enabled(self.journal):
-            await _journal_io(self.journal.response, source, record)
+            await record_response(self.journal, source, record, _journal_io)
         if cancelled is not None:
             raise cancelled
         return self.decode(request, record)
 
     async def aclose(self):
+        record_failure = await drain_records(self.journal)
         await asyncio.gather(*(self._stop(process) for process in tuple(self.processes)))
         if self.journal:
             await _journal_io(self.journal.close)
+        if record_failure is not None:
+            raise record_failure

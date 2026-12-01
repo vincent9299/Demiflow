@@ -10,6 +10,7 @@ from test_prompt_http_retry import retry_server
 
 
 def _no_records(run, count):
+    assert not (run.directory / 'state' / 'optional-materials.sqlite').exists()
     with run.journal._connection() as db:
         assert db.execute("SELECT 1 FROM sqlite_master WHERE name='calls'").fetchone() is None
         assert db.execute("SELECT consumed FROM runtime_budgets WHERE name='requests'").fetchone()[0] == count

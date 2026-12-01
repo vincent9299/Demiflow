@@ -21,6 +21,7 @@ from .config import embedding_options as runtime_options
 
 
 from demiflow.operator_llm.journal import records_enabled
+from demiflow.operator_llm.response_records import record_response, record_failure, drain_records
 
 
 class EmbeddingActor:
@@ -227,7 +228,7 @@ class EmbeddingActor:
             import httpx
             elapsed = time.monotonic() - started
             if records_enabled(journal):
-                await self._io(journal.failed, request, error, elapsed)
+                await record_failure(journal, request, error, elapsed, self._io)
             status = getattr(getattr(error, 'response', None), 'status_code', None)
             self.request_gate.result(
                 transient=isinstance(error, (httpx.TransportError, TimeoutError))
@@ -240,7 +241,7 @@ class EmbeddingActor:
         # Preserve the complete provider response before interpreting vectors.
         references = None
         if records_enabled(journal):
-            references = await self._io(journal.response, request, record)
+            references = await record_response(journal, request, record, self._io)
         self.request_gate.result(success=200 <= status < 300,
             transient=status in {408, 429} or status >= 500,
             fatal=f'embedding_http_{status}' if status in {400, 401, 403, 404} else '',
@@ -317,7 +318,8 @@ class EmbeddingActor:
         return output
 
     async def aclose(self):
-        errors = []
+        record_failure = await drain_records(self._journal)
+        errors = [] if record_failure is None else [record_failure]
         if self._native_recovery is not None:
             # Drain in-flight native effects first. A timeout propagates without
             # closing the still-used client/journal or clearing inflight.

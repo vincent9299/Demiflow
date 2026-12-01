@@ -3,7 +3,7 @@ import json
 import threading
 
 from demiflow.execution.contracts.dataflow_errors import DataflowError
-from demiflow.execution.contracts.driver_operators import DriverHistoryDeclaration, DriverOperatorPorts
+from demiflow.execution.contracts.driver_operators import DriverHistoryDeclaration, DriverRecordDeclaration, DriverOperatorPorts
 from demiflow.execution.contracts.recovery_contract import document, identifier, identity
 from .request_history import RequestHistory
 
@@ -22,10 +22,14 @@ def _current(service, occurrence=None):
 
 def operator_ports(service):
     """Create one closed set of capabilities; no owner object crosses the port."""
-    def bind_histories(declarations, *, facts, namespaces):
+    def bind_histories(declarations, *, facts, namespaces, records=()):
         if (type(declarations) is not tuple or len(declarations) > service._bounds.max_nodes
                 or any(type(item) is not DriverHistoryDeclaration for item in declarations)):
             raise DataflowError('INVALID_CONTRACT', 'History declarations must be sealed and bounded')
+        if (type(records) is not tuple or len(records) > 32 * service._bounds.max_nodes
+                or any(type(item) is not DriverRecordDeclaration for item in records)
+                or len({item.declaration_id for item in records}) != len(records)):
+            raise DataflowError('INVALID_CONTRACT', 'Optional document declarations must be sealed and bounded')
         bound = {item.declaration_id: item for item in declarations}
         if len(bound) != len(declarations):
             raise DataflowError('INVALID_CONTRACT', 'History declarations have duplicate identities')
@@ -48,6 +52,7 @@ def operator_ports(service):
             service._request_budget_workspace = None
             service._operator_history_declarations = bound
             service._operator_histories = {}
+            service._operator_record_declarations = {item.declaration_id: item for item in records}
             service._operator_history_lock = threading.Lock()
             service._operator_fact_slots = frozenset(facts)
             service._operator_fact_namespaces = frozenset(namespaces)
@@ -117,6 +122,33 @@ def operator_ports(service):
         return service._store.put(iter((encoded,)), max_bytes=service._bounds.max_control_bytes,
                                   media_type='application/json')
 
+    def record_declaration(declaration_id, key):
+        identifier(key)
+        declaration = getattr(service, '_operator_record_declarations', {}).get(declaration_id)
+        if declaration is None:
+            raise DataflowError('FENCED', 'Optional document has no sealed original declaration')
+        _current(service, declaration.occurrence_id)
+        return declaration
+
+    def record_connection(*, write):
+        from demiflow.execution.storage.optional_index import optional_index
+        declarations = service._operator_record_declarations.values()
+        # Four coexisting page copies (main/rollback/SQLite write workspace)
+        # and fixed headers, all charged to the existing artifact byte ledger.
+        capacity = 65536 + 4 * sum(item.storage_bytes + 1024 * item.max_records + 16384 for item in declarations)
+        return optional_index(service._journal, service._fence, service._store,
+                              capacity=capacity, write=write, memory=service.control_memory_port())
+
+    def read_record(declaration_id, key):
+        from .run_records import read_record as read
+        return read(record_connection, record_declaration(declaration_id, key), key,
+                    memory=service.control_memory_port())
+
+    def store_record(declaration_id, key, request, value, *, failed=False):
+        from .run_records import store_record as store
+        return store(record_connection, record_declaration(declaration_id, key),
+                     key, request, value, failed=failed)
+
     def restrict_recovery(occurrence):
         if service._leases or service._closed:
             raise DataflowError('FENCED', 'Cold operator restriction must precede worker admission')
@@ -125,7 +157,7 @@ def operator_ports(service):
         return service._restrict_recovery(occurrence)
 
     return DriverOperatorPorts(bind_histories, open_history, reserve_private, bind_fact,
-        read_fact, read_json, stage_json, service.control_memory_port, restrict_recovery)
+        read_fact, read_json, stage_json, service.control_memory_port, restrict_recovery, read_record, store_record)
 
 
 def bind_operator_bindings(service, bindings):
@@ -157,7 +189,9 @@ def binding_retained_bytes(service):
                            for key, item in declarations.items())
     own = (service._request_budget_scope, service._request_budget_declarations,
            history_values, getattr(service, '_operator_fact_slots', frozenset()),
-           getattr(service, '_operator_fact_namespaces', frozenset()))
+           getattr(service, '_operator_fact_namespaces', frozenset()),
+           tuple(tuple(getattr(item, field.name) for field in fields(item))
+                 for item in getattr(service, '_operator_record_declarations', {}).values()))
     # Per-history map slots, wrapper, lock and path reservation indexes remain
     # bounded by the original sealed declarations, even before first lookup.
     size = 2048 + 2048 * len(declarations) + owned_control_memory(own, maximum=2**63 - 1)

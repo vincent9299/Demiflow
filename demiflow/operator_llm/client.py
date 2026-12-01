@@ -28,15 +28,27 @@ async def _journal_io(fn, *args):
     try:
         return await asyncio.shield(future)
     except asyncio.CancelledError:
-        # A thread cannot be cancelled mid-commit. Drain it before the actor
-        # closes its journal; never return a response before durable storage.
-        try:
-            await future
-        finally:
-            raise
+        # A running thread still owns its buffers/SQLite operation. Repeated
+        # cancellation must not cancel the Future and pretend it has exited.
+        while not future.done():
+            try:
+                await asyncio.shield(future)
+            except asyncio.CancelledError:
+                continue
+            except BaseException:
+                break
+        if not future.cancelled():
+            future.exception()
+        raise
+
+
+# Same existing CLI executor, with one worker retained for necessary calls.
+from threading import BoundedSemaphore
+_journal_io.optional_record_slot = BoundedSemaphore(3)
 
 
 from .journal import records_enabled
+from .response_records import record_response, record_failure, drain_records, optional_records
 
 
 @dataclass(frozen=True)
@@ -699,10 +711,11 @@ class AsyncOperatorLLMClient:
             if records_enabled(self.journal) and hasattr(self.journal, 'references'):
                 from .call_ref import PromptRecordRef
                 metadata.update(await self._journal_pool.run(self.journal.references, source))
-                metadata['error_ref'] = {**metadata['request_ref'], 'kind':'error'}
+                if 'request_ref' in metadata:
+                    metadata['error_ref'] = {**metadata['request_ref'], 'kind':'error'}
             exc.call = metadata
             exc.http_status = metadata.get('http_status')
-            if records_enabled(self.journal):await self._journal_pool.run(self.journal.failed,source,exc,elapsed)
+            await record_failure(self.journal, source, exc, elapsed, self._journal_pool.run)
             if self.journal:
                 # Large failure evidence lives in the native journal, not in every Dataset row.
                 exc.call = {key: value for key, value in metadata.items()
@@ -710,7 +723,7 @@ class AsyncOperatorLLMClient:
             raise
         # A cancellation during this shielded commit must not overwrite a saved
         # response with an uncertain error or attempt a second journal commit.
-        refs = await self._journal_pool.run(self.journal.response,source,record) if records_enabled(self.journal) else None
+        refs = await record_response(self.journal, source, record, self._journal_pool.run)
         # Without a journal preserve the public HTTP error type/catch contract.
         if not self.journal:
             try:response.raise_for_status()
@@ -723,7 +736,7 @@ class AsyncOperatorLLMClient:
         try:
             return await self._response_pool.run(self.decode, request, record, False, refs)
         except Exception as error:
-            if self.journal is not None and not records_enabled(self.journal):
+            if self.journal is not None and (not records_enabled(self.journal) or optional_records(self.journal)):
                 # Only this completed HTTP exchange, after actual stream close,
                 # grants a live retry. Timeout/partial-body paths never reach here.
                 from .http_retry import bind_completed_http_error
@@ -779,18 +792,19 @@ class AsyncOperatorLLMClient:
                     metadata['elapsed_s'] = elapsed
                 if records_enabled(self.journal) and hasattr(self.journal, 'references'):
                     metadata.update(await self._journal_pool.run(self.journal.references, source))
-                    metadata['error_ref'] = {**metadata['request_ref'], 'kind': 'error'}
+                    if 'request_ref' in metadata:
+                        metadata['error_ref'] = {**metadata['request_ref'], 'kind': 'error'}
                 error.call = metadata
                 error.http_status = metadata.get('http_status')
                 if records_enabled(self.journal):
-                    await self._journal_pool.run(self.journal.failed, source, error, elapsed)
+                    await record_failure(self.journal, source, error, elapsed, self._journal_pool.run)
                 raise error
             response, body, metadata = result
             record = {'status_code': response.status_code, 'body': body,
                       'transport_metadata': {**metadata, 'request_sent': True}}
             if started is not None:
                 record['elapsed_s'] = time.monotonic() - started
-            refs = await self._journal_pool.run(self.journal.response, source, record) if records_enabled(self.journal) else None
+            refs = await record_response(self.journal, source, record, self._journal_pool.run)
             if not self.journal:
                 response.raise_for_status()
             return record, refs
@@ -1015,6 +1029,7 @@ class AsyncOperatorLLMClient:
         return response, body
 
     async def aclose(self):
+        record_failure = await drain_records(self.journal)
         pools = (self._prepare_pool, self._journal_pool, self._response_pool)
         try:
             if self._batch_transport is not None:
@@ -1032,12 +1047,17 @@ class AsyncOperatorLLMClient:
             finally:
                 for pool in pools:
                     await pool.aclose()
+        if record_failure is not None:
+            raise record_failure
 
 
 def create_async_operator_llm_client(model: PromptModel, options=None, max_requests=None, *, native_journal=None,
                                      retain_call_output: bool = True):
     from .http_options import validate_prompt_options
     validate_prompt_options(options)
+    from .response_records import response_record_policy
+    if response_record_policy(options) is not None and native_journal is None:
+        raise ValueError('response_records requires the original native run binding')
     if options and 'codex_agent' in options:
         raise ValueError('codex_agent transport requires map_agent with runtime=codex')
     if options and 'cli' in options:

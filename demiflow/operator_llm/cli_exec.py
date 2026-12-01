@@ -86,7 +86,9 @@ def _extract_json_content(text: str) -> str:
 
 def validate_cli_options(options):
     """Validate options['cli'] eagerly at declaration time (no subprocess or journal I/O)."""
-    if set(options) - {'cli', 'sqlite_journal', 'timeout_s'}:
+    from .response_records import response_record_policy
+    response_record_policy(options)
+    if set(options) - {'cli', 'sqlite_journal', 'timeout_s', 'response_records'}:
         raise ValueError('Unknown CLI execution options')
     if 'timeout_s' in options:
         timeout = options['timeout_s']
@@ -127,6 +129,7 @@ def create_cli_prompt_client(model, options, max_requests=None, *, native_journa
 
 
 from .journal import records_enabled
+from .response_records import record_response, record_failure, drain_records
 
 
 class CliExecPromptClient:
@@ -435,12 +438,15 @@ class CliExecPromptClient:
             record['stderr'] += '\n' + type(error).__name__ + ': ' + str(error)
         record['elapsed_s'] = time.monotonic() - started
         if records_enabled(self.journal):
-            await _journal_io(self.journal.response, source, record)
+            await record_response(self.journal, source, record, _journal_io)
         if cancelled is not None:
             raise cancelled
         return self.decode(request, record)
 
     async def aclose(self):
+        record_failure = await drain_records(self.journal)
         await asyncio.gather(*(self._stop(process) for process in tuple(self.processes)))
         if self.journal:
             await _journal_io(self.journal.close)
+        if record_failure is not None:
+            raise record_failure

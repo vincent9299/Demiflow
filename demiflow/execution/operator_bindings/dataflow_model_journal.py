@@ -62,6 +62,7 @@ class RemotePromptJournal(PromptJournalPort):
     """
 
     records_enabled = False
+    optional_records = None
 
     def __init__(self, *, port: WorkerJournalPort, action: NativeActionView, bounds: Bounds) -> None:
         if not isinstance(action, NativeActionView):
@@ -92,7 +93,21 @@ class RemotePromptJournal(PromptJournalPort):
         self._node_id = node_id
         self._store = store
 
+    def configure_records(self, options, *, create_task):
+        from demiflow.operator_llm.response_records import response_record_policy, OptionalResponseRecords
+        policy = response_record_policy(options)
+        if policy is not None:
+            self.records_enabled = True
+            io_workers = 4 if any(name in (options or {}) for name in ('cli', 'codex_exec', 'codex_agent')) else (options or {}).get('io_workers', 2)
+            self.optional_records = OptionalResponseRecords(policy, create_task=create_task, io_workers=io_workers)
+
+    def _save_optional(self, operation, request, record):
+        value_ref = self._stage(record)
+        return self._rpc(self._command(operation, request, value_ref=value_ref))
+
     def _check_open(self):
+        if self.optional_records is not None:
+            self.optional_records.check()
         if self._closed:
             raise DataflowError('CANCELLED', 'Remote prompt journal is closed')
         if self._node_id is None or self._store is None:
@@ -152,18 +167,37 @@ class RemotePromptJournal(PromptJournalPort):
 
     # -- the nine narrow methods ----------------------------------------------
     def lookup(self, request: Mapping) -> Mapping | None:
-        if not self.records_enabled:
+        if not self.records_enabled or (self.optional_records is not None
+                and not self.optional_records.policy['reuse']):
             return None
-        # Explicit confirmed results reuse; pending/unknown never become cache misses.
-        return self._rpc(self._command('lookup', request))
+        return self._lookup(request)
 
     def lookup_with_references(self, request: Mapping):
-        if not self.records_enabled:
+        if not self.records_enabled or (self.optional_records is not None
+                and not self.optional_records.policy['reuse']):
             return None, None
-        value = self._rpc(self._command('lookup', request, options={'with_references': True}))
+        value = self._lookup(request, references=True)
         if value is None:
             return None, None
         return value['response'], value['references']
+
+    def _lookup(self, request, *, references=False):
+        from demiflow.operator_llm.response_records import _record_shape, ordinary_record_failure
+        if self.optional_records is not None:
+            self.optional_records.check()
+            try:
+                size, _ = _record_shape(request, self.optional_records.policy['buffer_bytes'])
+                if size > self.optional_records.policy['max_record_bytes']:
+                    return None
+            except OverflowError:
+                return None
+        try:
+            return self._rpc(self._command('lookup', request,
+                options={'with_references': True} if references else None))
+        except BaseException as error:
+            if self.optional_records is not None and ordinary_record_failure(error):
+                return None
+            raise
 
     def reserve(self, request: Mapping) -> bool:
         reservation = CALL_RESERVATION.get()
@@ -203,6 +237,8 @@ class RemotePromptJournal(PromptJournalPort):
             raise PromptBudgetExceededError('Operator LLM request budget exhausted') from error
 
     def response(self, request: Mapping, record: Mapping) -> Mapping | None:
+        if self.optional_records is not None:
+            raise DataflowError('INVALID_CONTRACT', 'Optional records require the original asynchronous record_response offer')
         if not self.records_enabled:
             return None
         # Bounded result is staged to an artifact first, then the original
@@ -211,6 +247,8 @@ class RemotePromptJournal(PromptJournalPort):
         return self._rpc(self._command('response', request, value_ref=value_ref))
 
     def failed(self, request: Mapping, error: BaseException, elapsed: float | None) -> None:
+        if self.optional_records is not None:
+            raise DataflowError('INVALID_CONTRACT', 'Optional records require the original asynchronous record_failure offer')
         if not self.records_enabled:
             return
         if elapsed is not None and (type(elapsed) not in (int, float) or not math.isfinite(elapsed) or elapsed < 0):
@@ -224,7 +262,7 @@ class RemotePromptJournal(PromptJournalPort):
         self._rpc(self._command('failed', request, value_ref=value_ref))
 
     def references(self, request: Mapping) -> Mapping:
-        if not self.records_enabled:
+        if not self.records_enabled or self.optional_records is not None:
             return {}
         return self._rpc(self._command('references', request))
 
@@ -285,6 +323,13 @@ class _BorrowedJournal:
     """Clients drain their I/O pools; only the run closes the shared writer."""
     def __init__(self, journal):
         self.journal = journal
+
+    @property
+    def optional_records(self):
+        return self.journal.optional_records
+
+    def _save_optional(self, operation, request, record):
+        return self.journal._save_optional(operation, request, record)
 
     @property
     def records_enabled(self):
@@ -454,6 +499,8 @@ class RemotePromptRecovery(_PromptRecoveryMethods):
         self.actor, self.action, self.node_id = actor, action, node_id
         journal = RemotePromptJournal(port=services.journal, action=action, bounds=services.bounds)
         journal._bind(node_id, services.store)
+        journal.configure_records(actor._runtime.options,
+            create_task=lambda coroutine: actor._runtime._create_service_task(coroutine))
         self.journal = journal
         # native_image_effects is fixed when the view is constructed (M024); the
         # frozen view is read-only here, never mutated.
@@ -492,6 +539,8 @@ class RemoteEmbeddingRecovery(_EmbeddingRecoveryMethods):
             raise RecoveryContractError('Native embedding recovery cannot coexist with a private SQLite journal')
         journal = RemotePromptJournal(port=services.journal, action=action, bounds=services.bounds)
         journal._bind(node_id, services.store)
+        journal.configure_records(actor.options,
+            create_task=lambda coroutine: actor._create_service_task(coroutine))
         bound = actor.options['max_response_bytes'] + 64 * 1024
         self.journal = journal
         self.semantic_owners = ()

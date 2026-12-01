@@ -425,11 +425,13 @@ def describe_operator(operation, *, bounds=None, projection='execution', describ
     from demiflow.execution.operator_bindings.request_budgets import declaration_budgets
     from demiflow.execution.operator_bindings.driver_model_records import offline_driver_configuration
     from demiflow.execution.operator_bindings.dataflow_model_media import declaration_driver_workspace
+    from demiflow.operator_llm.response_records import declaration_record_facts
     return dict(declaration=declaration, model=model, variant=variant, state=state, ownership=ownership,
                 prompt_residency=prompt_residency_declared(declaration),
                 request_budgets=declaration_budgets(declaration),
                 driver_model_configuration=offline_driver_configuration(declaration),
-                driver_workspace_bytes=declaration_driver_workspace(declaration, bounds))
+                driver_workspace_bytes=declaration_driver_workspace(declaration, bounds),
+                response_record_facts=declaration_record_facts(declaration))
 
 
 def _effect(spec, operation, ordinary_fetch, verified_read=False):
@@ -538,7 +540,12 @@ def operator_execution_fields(spec, *, operation=None, facts=None):
         fields['request_budgets'] = facts['request_budgets']
     if facts.get('driver_model_configuration') is not None:
         fields.update(facts['driver_model_configuration'])
-    instance_bytes = operator_instance_resident_bytes(operation)
+    record_bytes, record_options = facts.get('response_record_facts', (0, None))
+    if record_options is not None:
+        from demiflow.execution.contracts.dataflow_codec import _json_config
+        fields['options'] = {**_json_config(spec.configuration.get('options', {})),
+                             'response_records': record_options}
+    instance_bytes = operator_instance_resident_bytes(operation) + record_bytes
     if instance_bytes:
         fields['instance_resident_bytes'] = instance_bytes
     fetch_declaration = _ordinary_fetch_declaration(operation)

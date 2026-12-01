@@ -115,6 +115,7 @@ def bind_model_service_tasks(target, *, create_task):
     from demiflow.data.result_cache import CacheCall
     from demiflow.operator_llm.native_actor import is_native_prompt_actor
     from demiflow.operator_llm.routed import RoutedPromptActor
+    from demiflow.embeddings.runtime import EmbeddingActor
 
     if type(target) is CacheCall:
         target = target.fn
@@ -125,3 +126,7 @@ def bind_model_service_tasks(target, *, create_task):
             if runtime._create_service_task not in (None, create_task):
                 raise DataflowError('FENCED', 'Model service already has an original task owner')
             runtime._create_service_task = create_task
+        elif type(actor) is EmbeddingActor:
+            if getattr(actor, '_create_service_task', None) not in (None, create_task):
+                raise DataflowError('FENCED', 'Embedding service already has an original task owner')
+            actor._create_service_task = create_task

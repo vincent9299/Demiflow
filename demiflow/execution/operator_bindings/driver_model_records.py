@@ -6,7 +6,7 @@ import threading
 
 from demiflow.execution.contracts.dataflow import NativeJournalReply, thaw_record_value
 from demiflow.execution.contracts.dataflow_errors import DataflowError
-from demiflow.execution.contracts.driver_operators import DriverHistoryDeclaration, DriverOperatorBindings
+from demiflow.execution.contracts.driver_operators import DriverHistoryDeclaration, DriverRecordDeclaration, DriverOperatorBindings
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError, identity
 from demiflow.execution.contracts.dataflow_codec import private_prompt_rpc_id as _rpc_id
 from demiflow.operator_llm.journal import RequestRecord
@@ -38,6 +38,7 @@ class DriverModelRecords:
         self.action_id, self.bounds, self.limits, self.ports = action_id, bounds, limits, ports
         self.image_handler = image_handler
         self.offline_declarations = {}
+        self.response_records = {}
         self.object_reference_name = object_reference_name
         self._stopped = False
         self.prompt_nodes, self.embedding_nodes, self.native_routes = {}, {}, set()
@@ -46,6 +47,13 @@ class DriverModelRecords:
             if node.kernel.kind not in {'prompt', 'embedding', 'agent'}:
                 continue
             config = thaw_record_value(node.kernel.configuration)
+            from demiflow.operator_llm.response_records import response_record_policy
+            for route, child in (config['routes'].items() if 'routes' in config else ((None, config),)):
+                policy = response_record_policy(child.get('options'))
+                if policy is not None:
+                    scope = identity(['optional-response-record-v1', action_id, node.occurrence_id,
+                                      route, node.program_ref.digest])
+                    self.response_records[(node.occurrence_id, route)] = (scope, policy)
             if node.kernel.kind == 'embedding' and config.get('private_journal') is not None:
                 self.embedding_nodes[node.occurrence_id] = _private_configuration(config, embedding=True)
             if node.kernel.kind not in {'prompt', 'agent'}:
@@ -97,7 +105,11 @@ class DriverModelRecords:
                 'schema': 'demiflow.private_embedding_delivery.v1', 'recovery': 'attempt_only',
                 'request_authority': 'declared_private_sqlite', 'admission': 'run_before_private',
                 'nodes': sorted(self.embedding_nodes)}
-        ports.bind_histories(tuple(declarations), facts=facts, namespaces=('embedding-request-membership',))
+        records = tuple(DriverRecordDeclaration(scope, node, policy['max_record_bytes'],
+                        policy['max_records'], policy['storage_bytes'])
+                        for (node, route), (scope, policy) in self.response_records.items())
+        ports.bind_histories(tuple(declarations), facts=facts,
+                             namespaces=('embedding-request-membership',), records=records)
         for node in {*(node for node, _ in self.prompt_nodes), *self.embedding_nodes}:
             ports.restrict_recovery(node)
 
@@ -141,7 +153,45 @@ class DriverModelRecords:
             return private_embedding_request(self, command, record, value)
         if is_private_prompt_request(self, command, record):
             return private_prompt_request(self, command, record, value)
+        if (command.node_id, command.options.get('route')) in self.response_records:
+            return self.optional_request(command, record, value)
         raise DataflowError('INVALID_CONTRACT', 'Action declares no request-record writer for this command')
+
+    def optional_request(self, command, request, value):
+        import json
+        from demiflow.operator_llm.journal import canonical
+        scope, policy = self.response_records[(command.node_id, command.options.get('route'))]
+        options = dict(command.options)
+        options.pop('route', None)
+        expected = {'with_references'} if command.operation == 'lookup' and options else set()
+        if (command.operation not in {'lookup', 'response', 'failed', 'references'}
+                or command.reservation is not None or set(options) != expected
+                or 'with_references' in options and type(options['with_references']) is not bool
+                or type(request.get('native_occurrence')) is not str
+                or len(request['native_occurrence']) != 64
+                or command.operation in {'lookup', 'references'} and command.value_ref is not None):
+            raise DataflowError('INVALID_CONTRACT', 'Optional response record differs from its sealed member scope')
+        if command.operation == 'lookup':
+            saved = self.ports.read_record(scope, command.request_key) if policy['reuse'] else None
+            response = None
+            if saved is not None:
+                original, encoded = saved
+                memory = self.ports.control_memory()
+                decode = json.loads if memory is None else memory.decode
+                if decode(original) != dict(request):
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Stored response request identity differs')
+                response = decode(encoded)
+            if response is not None and options.get('with_references'):
+                response = {'response': response, 'references': None}
+            return NativeJournalReply(command.operation_id, response, None)
+        if command.operation == 'references':
+            return NativeJournalReply(command.operation_id, {}, None)
+        if type(value) is not dict or command.value_ref is None:
+            raise DataflowError('INVALID_CONTRACT', 'Response record must have its original bounded artifact')
+        failed = command.operation == 'failed' or ('status_code' in value and not 200 <= value['status_code'] < 300)
+        key = identity(['optional-failure', command.request_key]) if failed else command.request_key
+        result = self.ports.store_record(scope, key, canonical(request), canonical(value), failed=failed)
+        return NativeJournalReply(command.operation_id, result, None)
 
     def media_references(self, command, record):
         from pathlib import Path
@@ -216,6 +266,7 @@ class DriverModelRecords:
         self.embedding_nodes.clear()
         self.native_routes.clear()
         self.offline_declarations.clear()
+        self.response_records.clear()
         self.image_handler = None
         self._stopped = True
 
@@ -230,7 +281,7 @@ class DriverModelRecords:
         offline = tuple((key, options, tuple(getattr(model, field.name) for field in fields(model)))
                         for key, (options, model) in self.offline_declarations.items())
         retained = owned_control_memory((self.action_id, self.limits, self.prompt_nodes,
-            self.embedding_nodes, self.native_routes, offline), maximum=2**63 - 1)
+            self.embedding_nodes, self.native_routes, offline, self.response_records), maximum=2**63 - 1)
         # Fixed owner/lock/capability shells plus every lazily opened semantic
         # journal wrapper. Actual history storage belongs to the original port.
         retained += 4096 + 2048 * (len(self.prompt_nodes) + len(self.embedding_nodes))

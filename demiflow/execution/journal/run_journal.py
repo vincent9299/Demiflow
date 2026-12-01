@@ -2699,6 +2699,35 @@ class RunJournal:
             RunJournal._storage_usage(db)
         return totals
 
+    def bind_optional_material_index(self, fence, capacity):
+        """Retain one auxiliary index family in the original artifact budget.
+
+        Two fixed protected artifact names survive attempts. Their reservation
+        is not a response/charge/commit record and never grows per material.
+        File deletion is not performed here; no physical bytes are refunded.
+        """
+        from demiflow.execution.storage.optional_index import INDEX_NAME
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        if type(capacity) is not int or not 65536 < capacity < 2**63:
+            raise DataflowError('INVALID_CONTRACT', 'Optional index needs a finite file-family ceiling')
+        with self.execution_guard(fence) as db:
+            names = (INDEX_NAME, INDEX_NAME + '-journal')
+            for name in names:
+                self._artifact_path(db, name)
+            limits = json.loads(db.execute('SELECT document FROM runtime_identity').fetchone()[0])['limits']
+            existing = db.execute('SELECT bytes FROM runtime_artifacts WHERE path=?', (INDEX_NAME,)).fetchone()
+            if existing is not None:
+                capacity = max(capacity, existing[0])
+            missing = sum(db.execute('SELECT 1 FROM runtime_artifacts WHERE path=?', (name,)).fetchone() is None
+                          for name in names)
+            if db.execute('SELECT items FROM runtime_storage WHERE singleton=1').fetchone()[0] + missing > limits['max_artifacts']:
+                raise ExecutionBudgetExceeded('max_artifacts')
+            for name in names:
+                db.execute('INSERT OR IGNORE INTO runtime_artifacts(path,protected,bytes) VALUES(?,1,0)', (name,))
+            db.execute('UPDATE runtime_artifacts SET bytes=?,protected=1 WHERE path=?', (capacity, INDEX_NAME))
+            self._storage_usage(db)
+            return capacity
+
     def allocate_artifact(self, fence, path, *, commit_id=None, size=0, atomic=True, checkpoint=None):
         """Record ownership before allocation, including the atomic staging file."""
         from demiflow.execution.contracts.recovery_contract import RecoveryContractError

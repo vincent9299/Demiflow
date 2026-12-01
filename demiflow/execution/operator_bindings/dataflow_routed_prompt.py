@@ -34,6 +34,9 @@ class _RoutedPromptJournal(RemotePromptJournal):
             # equal source request digests. Keep their RPC waiters distinct.
             command = replace(command, options={'route': self._route},
                 operation_id=identity(['routed-offline-input-v1', command.operation_id, self._route]))
+        if self.optional_records is not None and operation in {'lookup', 'response', 'failed', 'references'}:
+            command = replace(command, options={**dict(command.options), 'route': self._route},
+                operation_id=identity(['routed-response-record-v1', command.operation_id, self._route]))
         return command
 
 
@@ -76,6 +79,8 @@ def bind_routed_prompt(actor, *, services, node_id, configuration):
             group_limit=(action.context.limits['max_requests'] if actor.max_requests is None
                          else actor.max_requests))
         journal._bind(node_id, services.store)
+        journal.configure_records(child._runtime.options,
+            create_task=lambda coroutine, child=child: child._runtime._create_service_task(coroutine))
         recovery.journal = journal
         # RemotePromptJournal retains node_id for the original lease check.
         # Only the native request and budget namespace is route-specific.
