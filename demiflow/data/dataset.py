@@ -22,7 +22,6 @@ from ..embeddings import authoring as _embedding_authoring
 from ..operator_llm.flow_contract import normalize_prompt as _normalize_prompt, prompt_resources as _prompt_resources, analyze_prompt as _analyze_prompt
 from ..operators.lookup_contract import normalize_lookup as _normalize_lookup, lookup_resources as _lookup_resources, analyze_lookup as _analyze_lookup
 from ..lance.flow_contract import normalize_vector_search as _normalize_vector_search, vector_search_resources as _vector_search_resources, analyze_vector_search as _analyze_vector_search
-from ..collect import flow_contract as _collect_contract
 from .datasink import Datasink
 from .plan import (
     AggregateOp,
@@ -508,28 +507,6 @@ class Dataset:
         return self._native_web_node(actor, SearchWebOp,
             dict(requests=requests, output=output, request_policy=request_policy),
             concurrency, queue_depth, label, node_concurrency=node_concurrency, concurrency_group=concurrency_group)
-
-    @_flow_api('read_object', datasets=('self',), execution='stream', effects=('objects',),
-               normalize=_collect_contract.normalize_object, resource_references=_collect_contract.object_resources,
-               analyze=_collect_contract.analyze_object)
-    def read_object(self, *, reference, output, root, relocations=(), layout='path', max_bytes=8 * 1024**2,
-                    error_output=None, concurrency=1, queue_depth=None, label='read_object'):
-        """Read SHA256-verified bytes under an explicit root, with no search/network.
-
-        A null reference propagates null without I/O. Explicit relocations map
-        complete directory roots; ambiguous roots and symlinks are rejected.
-        error_output retains bounded row errors; otherwise errors stop the action.
-        """
-        from ..objects import ReadLocalObject
-        actor = ReadLocalObject(reference=reference, output=output, root=root, relocations=relocations,
-            layout=layout, max_bytes=max_bytes, error_output=error_output,
-            concurrency=concurrency, queue_depth=queue_depth, label=label)
-        from ..planning.dataflow_declaration import validate_native_operation
-        validate_native_operation("read_object",
-            configuration={"reference": reference, "output": output, "root": str(root),
-                           "layout": layout, "max_bytes": max_bytes, "label": label},
-            bindings={"reference": reference})
-        return self.map(actor, concurrency=concurrency, queue_depth=queue_depth, label=label, execution='thread')
 
     @_flow_api('map_fetch', datasets=('self',), execution='stream', effects=('network',))
     def map_fetch(self, *, request='request', output='result', policy=None,

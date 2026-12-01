@@ -2,6 +2,7 @@
 
 All HTTP is bounded loopback synthetic PNG/JSON. No provider or GPU is used.
 """
+from _local_fetch_fixture import fetched_body, PROJECTION_SOURCE
 from demiflow.forge.project import initialize_project
 from _forge_project_fixtures import declare_existing_flow
 import base64
@@ -121,7 +122,7 @@ def make_run(root, server, *, count=2, chain=False, materialize=False, limits=No
         schema=pa.schema([pa.field('instruction',pa.string(),nullable=False)])
         lance.write_dataset(pa.Table.from_pylist(items,schema=schema),str(root/'data/input.lance'))
         project_ops.attach_table(root,'input',relative_uri='input.lance',version=1,dataset_id='input',schema_name='input',schema_version='1')
-    code = 'from demiflow import data\n'
+    code = 'from demiflow import data\nfrom demiflow.collect import FetchPolicy, LocalSource\n' + PROJECTION_SOURCE + '\n'
     if chain:
         score = json_definition(server['base'])['prompts']['answer'];score['template'] = 'Score {{ pixels | image }}'
         pack['prompts']['score'] = score
@@ -153,13 +154,13 @@ def bundle(row: Input) -> Output:
     code += 'def run(*, '+('source, ' if fixed_input else '')+'target):\n'
     source = "data.read_lance(source['uri'],version=source['version'],columns=['instruction'])" if fixed_input else 'data.from_items('+repr(items)+')'
     code += '    result = '+source+".map_prompt('generate',config='flows/image.json',inputs={'instruction':'instruction'},output='image',call_output='call',error_output='error',max_requests="+repr(max_requests or count)+',concurrency='+str(concurrency)+',queue_depth=2,options='+repr(options)+')'
-    code += ".read_object(reference='image',output='pixels',root="+repr(str(root/'data'))+",layout='sha256_prefix2',max_bytes=4096)"
+    code += ".map_fetch(request='image', output='__local_fetch', policy=FetchPolicy(local=LocalSource("+repr(str(root/'data'))+", path_layout='sha256_prefix2')), layout='bytes', max_bytes=4096, concurrency=1).map(fetched_body, fn_kwargs={'output': 'pixels'})"
     columns = ['instruction','image','pixels','error']
     if chain:
         score_options = dict(trust_env=False,timeout_s=2,max_request_bytes=8192,max_response_bytes=8192,max_event_bytes=8192,model_revision='fixture-r1',input_limits=dict(max_images=1,max_image_bytes=4096,max_total_image_bytes=4096))
         code += ".map_prompt('score',config='flows/image.json',inputs={'pixels':'pixels'},output='score',max_requests="+str(count)+',concurrency=2,queue_depth=2,options='+repr(score_options)+')'
         code += ".map(bundle).map_prompt('edit',config='flows/image.json',inputs={'instruction':'instruction','refs':'refs'},output='edited',call_output='edit_call',error_output='edit_error',max_requests="+str(count)+',concurrency=2,queue_depth=2,options='+repr(options)+')'
-        code += ".read_object(reference='edited',output='edited_pixels',root="+repr(str(root/'data'))+",layout='sha256_prefix2',max_bytes=4096)"
+        code += ".map_fetch(request='edited', output='__local_fetch', policy=FetchPolicy(local=LocalSource("+repr(str(root/'data'))+", path_layout='sha256_prefix2')), layout='bytes', max_bytes=4096, concurrency=1).map(fetched_body, fn_kwargs={'output': 'edited_pixels'})"
         columns = ['instruction','original','score','edited','edited_pixels']
     if materialize:code += '.materialize()'
     code += '\n    return result.select_columns('+repr(columns)+").write_lance(target['uri'],mode='create',return_receipt=True)\n"

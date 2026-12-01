@@ -1,4 +1,5 @@
 """R5/R6: native built-ins and fixed batches on the one commit protocol."""
+from _local_fetch_fixture import fetched_body, PROJECTION_SOURCE
 from demiflow.collect.documents import DecodeDocument
 from demiflow.collect.image_resize import EncodeImage
 from demiflow.collect.wiki_syntax import ParseWikitext
@@ -16,6 +17,7 @@ import pyarrow as pa
 import pytest
 
 from demiflow import data
+from demiflow.collect import FetchPolicy, LocalSource
 from demiflow.execution import RunContext, RecoveryContractError
 from demiflow.execution.contracts.recovery_contract import RunRef
 from demiflow.execution.journal.run_journal import RunJournal
@@ -49,14 +51,7 @@ def collect_graph(root, family):
         )
     raw = (root / "object").read_bytes()
     ref = {"uri": (root / "object").as_uri(), "sha256": hashlib.sha256(raw).hexdigest()}
-    graph = data.from_items([{"id": i, "ref": ref} for i in range(5)]).read_object(
-        reference="ref",
-        output="raw",
-        root=str(root),
-        max_bytes=65536,
-        concurrency=1,
-        queue_depth=1,
-    )
+    graph = data.from_items([{"id": i, "ref": ref} for i in range(5)]).map_fetch(request="ref", output='__local_fetch', policy=FetchPolicy(local=LocalSource(str(root))), layout='bytes', concurrency=1, max_bytes=65536, queue_depth=1).map(fetched_body, fn_kwargs={'output': "raw"})
     if family == "document":
         return graph.map(DecodeDocument(column='raw', output='document', max_bytes=65536, concurrency=1, queue_depth=1), execution='thread', concurrency=1, queue_depth=1)
     return graph.map(EncodeImage(column='raw', output='image', max_side=17, profile='oriented_white_bicubic_v1', max_bytes=65536, memory_bytes=268435456, timeout_s=5, concurrency=1, queue_depth=1), execution='thread', concurrency=1, queue_depth=1)

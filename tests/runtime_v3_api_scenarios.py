@@ -4,6 +4,8 @@ Every entry is classified. A missing positive, missing error-boundary example,
 or environmental prerequisite is an explicit gap, never a counted pass.
 """
 from __future__ import annotations
+from demiflow.collect import FetchPolicy, LocalSource
+from _local_fetch_fixture import fetched_body, PROJECTION_SOURCE
 from demiflow.operator_llm.packing import PackPromptInputs
 from demiflow.collect.documents import DecodeDocument
 from demiflow.collect.image_resize import EncodeImage
@@ -506,9 +508,9 @@ def _extra_cases(source):
     neg('receipt-wrong-sha','read_document_receipts',lambda r:_receipts(r,bad=True),'SHA256')
     pos('wiki-native','Dataset.map',_wiki)
     neg('wiki-character-bound','Dataset.map',lambda r:data.from_items([{'text': '[[A]]'}]).map(ParseWikitext(column='text', output='syntax', max_chars=1), execution='thread').take_all(max_rows=1_000_000, max_bytes=1024**3),'max_chars|character')
-    for family,apis in [('document','Dataset.read_object,Dataset.map'),('image','Dataset.read_object,Dataset.map')]:
+    for family,apis in [('document','Dataset.map_fetch,Dataset.map'),('image','Dataset.map_fetch,Dataset.map')]:
         pos('object-'+family,apis,lambda r,f=family:_object(r,f))
-    neg('object-invalid-limit','Dataset.read_object',lambda r:_ds().read_object(reference='ref',output='raw',root=str(r),max_bytes=0),'max_bytes')
+    neg('object-invalid-limit','Dataset.map_fetch',lambda r:_ds().map_fetch(request='ref', output='__local_fetch', policy=FetchPolicy(local=LocalSource(str(r))), layout='bytes', concurrency=1, max_bytes=0).map(fetched_body, fn_kwargs={'output': 'raw'}),'max_bytes')
     neg('decode-invalid-limit','Dataset.map',lambda r:_ds().map(DecodeDocument(column='raw', output='doc', max_blocks=0), execution='thread'),'max_blocks')
     neg('encode-invalid-profile','Dataset.map',lambda r:_ds().map(EncodeImage(column='raw', output='img', profile='unknown'), execution='thread'),'profile')
     return result
@@ -637,7 +639,7 @@ def _object(root,family):
     raw=picture() if family=='image' else json.dumps(document()).encode()
     path=root/'object';path.write_bytes(raw)
     ref={'uri':path.as_uri(),'sha256':hashlib.sha256(raw).hexdigest()}
-    ds=data.from_items([{'ref':ref}]).read_object(reference='ref',output='raw',root=str(root))
+    ds=data.from_items([{'ref':ref}]).map_fetch(request='ref', output='__local_fetch', policy=FetchPolicy(local=LocalSource(str(root))), layout='bytes', concurrency=1).map(fetched_body, fn_kwargs={'output': 'raw'})
     if family=='image':
         ds=ds.map(EncodeImage(column='raw', output='image', profile='oriented_white_bicubic_v1', max_side=17, memory_bytes=268435456), execution='thread')
     else: ds=ds.map(DecodeDocument(column='raw', output='document'), execution='thread')

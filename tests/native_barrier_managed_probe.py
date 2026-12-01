@@ -3,6 +3,7 @@
 Only a loopback synthetic provider is started. No model weights, GPU or paid
 endpoint are used. Request counters and result verification remain bounded.
 """
+from _local_fetch_fixture import fetched_body, PROJECTION_SOURCE
 import base64
 from collections import Counter
 import hashlib
@@ -20,6 +21,7 @@ import time
 
 from PIL import Image
 from demiflow import data
+from demiflow.collect import FetchPolicy, LocalSource
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.operator_llm import parse_prompt_pack
 from image_http_fixture import definition, json_definition
@@ -157,9 +159,7 @@ try:
                         'io_workers': 4, 'prepare_workers': 4, 'response_workers': 4,
                         'limits': {'max_images': 1, 'max_image_bytes': 4096, 'max_text_bytes': 1024,
                             'max_pixels': 64, 'max_total_pixels': 64, 'max_request_bytes': 8192,
-                            'max_response_bytes': 8192}}).read_object(
-                        reference='image', output='pixels', root=str(ROOT/'assets'),
-                        layout='sha256_prefix2', max_bytes=4096).map(score)
+                            'max_response_bytes': 8192}}).map_fetch(request='image', output='__local_fetch', policy=FetchPolicy(local=LocalSource(str(ROOT/'assets'), path_layout='sha256_prefix2')), layout='bytes', concurrency=1, max_bytes=4096).map(fetched_body, fn_kwargs={'output': 'pixels'}).map(score)
                 if MODE.startswith('direct'):
                     graph.write_lance(str(ROOT/'result.lance'), mode='create')
                     result = data.read_lance(str(ROOT/'result.lance'), version=1)

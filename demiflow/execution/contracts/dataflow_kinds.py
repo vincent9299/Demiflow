@@ -58,7 +58,7 @@ NATIVE = "native"
 # Declaration-only names are not additional runtime kernel registrations.
 NATIVE_DECLARATION_ALIASES = MappingProxyType({
     "embeddings": "embedding", "lookup": "lance_lookup",
-    "read_object": "read_local_object", "admit": "deduplicate",
+    "admit": "deduplicate",
 })
 NATIVE_DECLARATION_ONLY = frozenset({"cache"})
 
@@ -154,7 +154,6 @@ _RECORDS = (
     _kind("group_batches", NATIVE, (), (_COMPILE, _BATCH, ("main",)), ("auto_json", "pure", "cpu", False)),
     _kind("register_documents", NATIVE, (), (_COMPILE, _UNARY, ("main",)), ("adapter", "journaled", "io", False)),
     _kind("register_documents_batch", NATIVE, (), (_COMPILE, _BATCH, ("main",)), ("adapter", "journaled", "io", False)),
-    _kind("read_local_object", NATIVE, (), (_COMPILE, _UNARY, ("main",)), ("none", "pure", "io", True)),
     # -- kernel kinds that are not registered operators --------------------------
     # 'fetch' and 'document' are produced only by direct callers of the model
     # factory. The relational kinds are registered as sources and 'aggregate' as

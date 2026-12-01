@@ -1,4 +1,5 @@
 """完整参考图实验：共享输入、联合出题、参考图、作答与两路评测。"""
+from demiflow.collect import FetchPolicy, LocalSource
 from pathlib import Path
 from demiflow import data
 import refgen_operators as op
@@ -60,8 +61,9 @@ def _execute(*, sources, output_root, models, execution_kind='fixture', max_conc
     images = data.read_lance(**sources['images'], columns=['image_id', 'image'], batch_size=1)
     relations = data.read_lance(**sources['relations'], columns=['concept_id', 'image_id', 'relation_decision'], batch_size=1)
     related = relations.filter(op.relation_passes).join(images, on='image_id').join(concepts, on='concept_id')
-    quality = (related.read_object(reference='image', output='pixels', root=str(objects), max_bytes=64 * 1024,
-                                  error_output='read_error', label='读取已有图片')
+    quality = (related.map_fetch(request='image', output='__local_fetch', policy=FetchPolicy(local=LocalSource(str(objects))),
+            layout='bytes', concurrency=1, max_bytes=64 * 1024, label='读取已有图片')
+        .map(op.fetched_body, fn_kwargs={'output': 'pixels', 'error_output': 'read_error'})
         .map(op.quality_input, label='准备独立质量审核')
         .map_prompt(quality_name, config=quality_pack, inputs={'payload': 'payload', 'images': 'images'},
             output='quality_answer', call_output='quality_call', error_output='quality_error', when=op.has_images,
@@ -86,8 +88,9 @@ def _execute(*, sources, output_root, models, execution_kind='fixture', max_conc
             output='synthesized_image', call_output='synthesis_call', error_output='synthesis_error',
             max_requests=max_concepts * 2, concurrency=1, queue_depth=1, options=image_options, label='合成参考图')
         .map(op.generated_reference, label='绑定真实合成图片对象')
-        .read_object(reference='reference_image', output='pixels', root=str(objects), max_bytes=64 * 1024,
-                     error_output='read_error', label='读取实际合成像素')
+        .map_fetch(request='reference_image', output='__local_fetch', policy=FetchPolicy(local=LocalSource(str(objects))),
+            layout='bytes', concurrency=1, max_bytes=64 * 1024, label='读取实际合成像素')
+        .map(op.fetched_body, fn_kwargs={'output': 'pixels', 'error_output': 'read_error'})
         .map(op.finalize_input, label='实际图与原始三档草案')
         .map_prompt(finalize_name, config=finalize_pack, inputs={'context': 'context', 'images': 'images'},
             output='finalize_answer', call_output='finalize_call', error_output='finalize_error', when=op.finalize_ready,
@@ -98,14 +101,16 @@ def _execute(*, sources, output_root, models, execution_kind='fixture', max_conc
                     mode='append', max_batch=2, queue_depth=1, flush_interval=0.05, output_ref='delivery',
                     max_rows=8, max_row_bytes=256 * 1024, max_index_bytes=1024 * 1024))
     answers = (delivery.flat_map(op.expand_arms)
-        .read_object(reference='input_reference', output='reference_pixels', root=str(objects), max_bytes=64 * 1024,
-                     error_output='reference_read_error', label='读取有参组固定参考图')
+        .map_fetch(request='input_reference', output='__local_fetch', policy=FetchPolicy(local=LocalSource(str(objects))),
+            layout='bytes', concurrency=1, max_bytes=64 * 1024, label='读取有参组固定参考图')
+        .map(op.fetched_body, fn_kwargs={'output': 'reference_pixels', 'error_output': 'reference_read_error'})
         .map(op.boogu_input, fn_kwargs={'profile': models['boogu']}, label='相同题面与显式参考条件')
         .map_prompt(boogu_name, config=boogu_pack, inputs={'instruction': 'instruction', 'images': 'images'},
             output='generated_image', call_output='boogu_call', error_output='boogu_error', when=op.generation_ready,
             max_requests=max_concepts * 12, concurrency=1, queue_depth=1, options=image_options, label='Boogu 有参无参作答')
-        .read_object(reference='generated_image', output='generated_pixels', root=str(objects), max_bytes=64 * 1024,
-                     error_output='generated_read_error', label='读取同一份固定作答图片')
+        .map_fetch(request='generated_image', output='__local_fetch', policy=FetchPolicy(local=LocalSource(str(objects))),
+            layout='bytes', concurrency=1, max_bytes=64 * 1024, label='读取同一份固定作答图片')
+        .map(op.fetched_body, fn_kwargs={'output': 'generated_pixels', 'error_output': 'generated_read_error'})
         .map(op.scoring_input, label='两路评分共用题面与实际作答图'))
     concept_scores = (answers.map_prompt(concept_name, config=concept_pack,
             inputs={'concept': 'concept', 'description': 'description', 'instruction': 'instruction', 'generated_images': 'generated_images'},

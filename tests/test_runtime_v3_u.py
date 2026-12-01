@@ -459,10 +459,12 @@ def test_u021(tmp_path):
 # ---------------------------------------------------------------------------
 def test_u022(tmp_path):
     _bind()
-    result = _ds().read_object(reference="ref", output="o", root=str(tmp_path))
+    from demiflow.collect import FetchPolicy, LocalSource
+    result = _ds().map_fetch(request="ref", output="o", policy=FetchPolicy(local=LocalSource(str(tmp_path))), layout="bytes", concurrency=1)
     assert isinstance(result, Dataset)
-    assert RECORD.native_kinds() == ["read_object"]
-    assert RECORD.native[0].configuration["root"] == str(tmp_path)
+    assert RECORD.native_kinds() == []
+    assert type(result._plan.operations[-1]).__name__ == "MapOp"
+    assert not hasattr(Dataset, "read_object")
 
 
 # ---------------------------------------------------------------------------

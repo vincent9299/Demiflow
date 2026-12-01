@@ -1,4 +1,5 @@
 """Checked native image execution with real loopback HTTP and synthetic pixels."""
+from _local_fetch_fixture import fetched_body, PROJECTION_SOURCE
 from demiflow.forge.project import initialize_project
 import importlib.util
 import json
@@ -14,6 +15,7 @@ import lance
 import pytest
 
 from demiflow import data
+from demiflow.collect import FetchPolicy, LocalSource
 from demiflow.execution.pipeline.checked import CheckedExecution
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.forge.flow_check import FlowChecker
@@ -76,15 +78,15 @@ def bundle(row: Input) -> Output:
         'limits':{'max_images':2,'max_image_bytes':4096,'max_text_bytes':1024,
             'max_pixels':64,'max_total_pixels':128,'max_request_bytes':8192,'max_response_bytes':8192},
         'io_workers':1,'prepare_workers':1,'response_workers':1}
-    code="from demiflow import data\n"
+    code="from demiflow import data\nfrom demiflow.collect import FetchPolicy, LocalSource\n" + PROJECTION_SOURCE + "\n"
     if edit:code+='from operators.bundle import bundle\n'
     code+='def run(*, target):\n'
     code+="    result = data.from_items([{'instruction':'paint'}]).map_prompt('generate', config='flows/image.json', inputs={'instruction':'instruction'}, output='image', call_output='call', error_output='error', max_requests=2, options="+repr(settings)+")"
-    code+=".read_object(reference='image', output='pixels', root="+repr(str(root/'data'))+", layout='sha256_prefix2', max_bytes=4096)"
+    code+=".map_fetch(request='image', output='__local_fetch', policy=FetchPolicy(local=LocalSource("+repr(str(root/'data'))+", path_layout='sha256_prefix2')), layout='bytes', max_bytes=4096, concurrency=1).map(fetched_body, fn_kwargs={'output': 'pixels'})"
     columns=['image','pixels']
     if edit:
         code+=".map(bundle).map_prompt('edit', config='flows/image.json', inputs={'instruction':'instruction','refs':'refs'}, output='edited', call_output='edit_call', error_output='edit_error', max_requests=2, options="+repr(settings)+")"
-        code+=".read_object(reference='edited', output='edited_pixels', root="+repr(str(root/'data'))+", layout='sha256_prefix2', max_bytes=4096)"
+        code+=".map_fetch(request='edited', output='__local_fetch', policy=FetchPolicy(local=LocalSource("+repr(str(root/'data'))+", path_layout='sha256_prefix2')), layout='bytes', max_bytes=4096, concurrency=1).map(fetched_body, fn_kwargs={'output': 'edited_pixels'})"
         columns=['original','edited','edited_pixels']
     if vision:
         score_options={'trust_env':False,'timeout_s':10,'max_request_bytes':8192,'max_response_bytes':8192,
@@ -177,7 +179,7 @@ def native_dataset(root,server,count=8,*,concurrency=1):
         options={'object_store':str(root),'image_encoding':'preserve','io_workers':1,'prepare_workers':1,'response_workers':1,
             'limits':{'max_images':2,'max_image_bytes':4096,'max_text_bytes':1024,'max_pixels':64,
                 'max_total_pixels':128,'max_request_bytes':8192,'max_response_bytes':8192}})
-    return result.read_object(reference='image',output='pixels',root=str(root),layout='sha256_prefix2',max_bytes=4096)
+    return result.map_fetch(request='image', output='__local_fetch', policy=FetchPolicy(local=LocalSource(str(root), path_layout='sha256_prefix2')), layout='bytes', concurrency=1, max_bytes=4096).map(fetched_body, fn_kwargs={'output': 'pixels'})
 
 
 def run_limits():
