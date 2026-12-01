@@ -209,7 +209,7 @@ def build_owned_fixture(tmp_path, *, scenario, monkeypatch=None, **options):
             "    rows.filter(selected).map(normalize).write(LanceWriteSpec(target['uri'],mode='create'),mode='create').run()\n")
         (root/PARAMS).write_text(json.dumps({'format':'demiflow_forge_flow_parameters_v2',
             'arguments':{'candidates':{'kind':'table','alias':'candidates'},
-                'target':{'uri':str(root/'data/selected.lance')}}}))
+                'target':{'uri':str(root/'data/selected.lance'),'mode':'create'}}}))
         declare_existing_flow(root,ENTRY,params=PARAMS)
         return dict(scenario=scenario, root=root, entry=ENTRY, params=PARAMS, expected=expected)
 
@@ -518,7 +518,7 @@ def test_workbench_cancel_releases_resources(tmp_path, pidfds):
     (root / 'flows/slow.json').write_text(json.dumps({
         'format': 'demiflow_forge_flow_parameters_v2',
         'arguments': {'candidates': {'kind': 'table', 'alias': 'candidates'},
-                      'target': {'uri':str(root/'data/slow_out.lance')}}}))
+                      'target': {'uri':str(root/'data/slow_out.lance'),'mode':'create'}}}))
     declare_existing_flow(root, 'flows/slow.py:run', params='flows/slow.json')
     prepared = runs.prepare(root, 'flows/slow.py:run', params='flows/slow.json')
     run_id = prepared['run_id']
