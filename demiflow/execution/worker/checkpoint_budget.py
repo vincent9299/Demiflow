@@ -232,7 +232,57 @@ def checkpoint_capture_cohort(graph, physical, active_partitions):
     return tuple(sorted(required))
 
 
-def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds):
+def _chunk_stage_admission_units(graph, stages, chunk_policy, bounds):
+    """Propagate complete worst-case input cardinality through a linear domain.
+
+    max_rows counts source rows. An expanding upstream kernel increases the
+    later stage's required units; giving every stage max_rows would understate
+    an indivisible chunk. This pure count does not prove replay independence.
+    """
+    from demiflow.execution.kernels.dataflow import invocation_output_bound
+    from demiflow.execution.kernels.operator import pure_fixed_batch_image
+    nodes = {node.occurrence_id: node for node in graph.nodes}
+    owners = {occ: stage.stage_id for stage in stages for occ in stage.occurrences}
+    sources = [node for node in graph.nodes if node.kind == 'source']
+    if len(sources) != 1 or set(owners) != set(nodes):
+        return None
+    incoming, outgoing = {}, {}
+    for edge in graph.edges:
+        if edge.consumer in incoming or edge.producer in outgoing:
+            return None
+        incoming[edge.consumer], outgoing[edge.producer] = edge, edge
+    node, rows, visited, stages_seen, units = sources[0], chunk_policy.max_rows, set(), [], {}
+    while True:
+        if node.occurrence_id in visited:
+            return None
+        visited.add(node.occurrence_id)
+        owner = owners[node.occurrence_id]
+        if not stages_seen or stages_seen[-1] != owner:
+            if owner in stages_seen:
+                return None
+            stages_seen.append(owner)
+            units[owner] = rows
+        elif pure_fixed_batch_image(node.kernel):
+            # The existing partial-batch EOI entry reserves its own complete
+            # invocation. Count it beside the source/root entries, not instead.
+            units[owner] += rows
+        if node.kind == 'terminal':
+            return units if len(visited) == len(nodes) and node.occurrence_id not in outgoing else None
+        if node.kind != 'source':
+            bound = invocation_output_bound(node.kernel, bounds=bounds,
+                input_rows=node.kernel.configuration['batch_size'] if pure_fixed_batch_image(node.kernel) else 1)
+            if bound is None:
+                return None
+            rows *= bound[0]
+        if rows >= 2**63 or rows > bounds.max_pending_events:
+            return None
+        edge = outgoing.get(node.occurrence_id)
+        if edge is None:
+            return None
+        node = nodes[edge.consumer]
+
+
+def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds, chunk_policy=None):
     """Derive the same hard window from sealed facts for planning and execution.
 
     Every row entry includes its complete bounded generator and fused output
@@ -241,15 +291,32 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds)
     this returned limit must be enforced before the first callback. No live
     allocation, measured row, callback, journal, or store is consulted.
 
+    A chunk candidate instead supplies its complete max_rows: every callback
+    vector must fit in full or the query declines it. This is a passive query;
+    the original production assignment/cut gates remain the admission authority.
+
     With finite material, the returned mapping omits ordinary prefix works.
     Its suffix still needs the Driver's actual completion/seal proof before
     execution enables these limits; this query never issues that permission.
     """
     from demiflow.execution.kernels.dataflow import invocation_output_bound
     from demiflow.execution.kernels.operator import pure_fixed_batch_image
+    if chunk_policy is not None:
+        from demiflow.execution.contracts.dataflow import ChunkPolicy
+        if type(chunk_policy) is not ChunkPolicy:
+            return None
+        if (set(chunk_policy.occurrences) != {node.occurrence_id for node in graph.nodes}
+                or tuple(chunk_policy.source_split_ids) != tuple(split.split_id for split in splits)
+                or chunk_policy.max_rows > bounds.max_pending_events
+                or any(spec.mode != chunk_policy.handoff_mode for spec in exchanges)):
+            return None
     if graph.jobs or len(stages) < 2:
         return None
     nodes = {node.occurrence_id: node for node in graph.nodes}
+    chunk_units = (None if chunk_policy is None else
+                   _chunk_stage_admission_units(graph, stages, chunk_policy, bounds))
+    if chunk_policy is not None and chunk_units is None:
+        return None
     owners = {occ: stage for stage in stages for occ in stage.occurrences}
     if set(owners) != set(nodes):
         return None
@@ -358,12 +425,14 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds)
         # reduce that overlap; they never grow to satisfy this preference.
         # Partition owners divide the stage's original overlap window. Extra
         # logical partitions do not duplicate that window per physical Worker.
-        size = min(2 * policy.checkpoint_rows // len(stage.partitions),
+        requested = (2 * policy.checkpoint_rows // len(stage.partitions)
+                     if chunk_policy is None else chunk_units[stage.stage_id])
+        size = min(requested,
             64 // max(1, deliveries),
             bounds.max_pending_events // max(1, 2 * deliveries),
             bounds.max_pending_events // max(1, per_entry))
-        if size < 1:
-            return None
+        if size < 1 or chunk_policy is not None and size != requested:
+            return None  # A whole candidate chunk cannot be silently truncated.
         entries[stage.stage_id] = MappingProxyType(values)
         units[stage.stage_id], descriptors[stage.stage_id] = size, size * per_entry
     try:
@@ -493,7 +562,7 @@ class WorkSnapshotBound:
     memory: CheckpointMemory
 
 
-def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds):
+def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds, chunk_policy=None):
     """Compose original owner formats for the enforced scalar work windows.
 
     Unknown whole-call/image/material shapes return no proof. Every descriptor
@@ -511,7 +580,7 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds):
     from demiflow.execution.exchange.gap_capture import checkpoint_gap_template
     from demiflow.execution.storage.block_capture import forest_seal_storage_bound
     windows = checkpoint_work_windows(graph, stages, exchanges=exchanges,
-        splits=splits, policy=policy, bounds=bounds)
+        splits=splits, policy=policy, bounds=bounds, chunk_policy=chunk_policy)
     if windows is None:
         return None
     nodes = {node.occurrence_id: node for node in graph.nodes}
@@ -803,3 +872,101 @@ def capture_memory_bound(graph, stage, *, bounds, splits):
                  _IMAGE_WORKSPACE + 4 * _MAX_MEMBERS * _HEADER_BYTES + saved_refs,
                  metadata_bytes(frontier) + 2 * frontier_raw)
     return CheckpointMemory(captured, saving)
+
+
+@dataclass(frozen=True)
+class ChunkSnapshotOverhead:
+    """Domain-wide additions beside existing per-work capture proofs.
+
+    The frontier is one domain value, never copied into each Worker's grant.
+    Material bytes count only memory handoff needing reliable capture; durable
+    roots are already under their original owners and are not saved again.
+    """
+    frontier_bytes: int
+    material_bytes: int
+    memory: CheckpointMemory
+
+
+def chunk_snapshot_overhead(graph, stages, *, exchanges, sources, splits,
+                            policy, bounds, chunk_policy):
+    """Compose source, transport and v6 W-role formats for a candidate domain.
+
+    Unknown shapes return no proof. This query neither admits work nor creates
+    a capture registration. C1 must prove the complete independent linear domain
+    and the solver must account for these coordinator/domain bytes exactly once.
+    """
+    from demiflow.execution.contracts.chunk_bounds import chunk_metadata_bounds
+    from demiflow.execution.sources.source_readers import source_chunk_metadata_bounds
+    from demiflow.execution.exchange.gap_capture import checkpoint_transfer_metadata_bound
+    from demiflow.execution.storage.segments import finite_spool_storage_bound
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    windows = checkpoint_work_windows(graph, stages, exchanges=exchanges, splits=splits,
+                                      policy=policy, bounds=bounds, chunk_policy=chunk_policy)
+    if windows is None or set(windows) != {stage.stage_id for stage in stages}:
+        return None
+    source_map = {source.source_id: source for source in sources}
+    if set(source_map) != {node.occurrence_id for node in graph.nodes if node.kind == 'source'}:
+        return None
+    try:
+        source_bounds = [source_chunk_metadata_bounds(source_map[split.source_id], split, bounds=bounds)
+                         for split in splits]
+        if not source_bounds or any(value is None for value in source_bounds):
+            return None
+        cursor_bytes = max(value[0] for value in source_bounds)
+        if cursor_bytes > chunk_policy.source_cursor_metadata_bytes:
+            return None
+        if max(value[1] for value in source_bounds) > chunk_policy.source_record_metadata_bytes:
+            return None
+        frame, body, codec, layout = _closed_row_sizes(bounds=bounds, policy=policy,
+                                                       **_row_shape_options(graph, exchanges))
+        # Source, every actual boundary output, and terminal publication may
+        # coexist. Count complete invocation vectors, including fused expansion.
+        row_totals = [chunk_policy.max_rows]
+        for window in windows.values():
+            row_totals.append(window.admission_units * max(
+                entry.terminal_rows + sum(item.rows for item in entry.outputs)
+                for entry in window.entries.values()))
+        block_rows = max(row_totals)
+        transfer_bytes = max(checkpoint_transfer_metadata_bound(spec=spec, store_id=policy.store_id,
+            layout_bytes=block_rows * layout.encoded_bytes,
+            layout_memory=block_rows * layout.metadata_bytes, row_count=block_rows)[0]
+            for spec in exchanges)
+        owners = {occ: stage.stage_id for stage in stages for occ in stage.occurrences}
+        channel_count = max(sum(owners[edge.producer] == stage.stage_id or owners[edge.consumer] == stage.stage_id
+                                for edge in graph.edges if owners[edge.producer] != owners[edge.consumer])
+                            for stage in stages)
+        metadata = chunk_metadata_bounds(chunk_policy, source_cursor_bytes=cursor_bytes,
+            transfer_bytes=transfer_bytes, input_refs=channel_count, channels=channel_count,
+            buffers=channel_count, effects=0, sinks=1, bounds=bounds)
+        if metadata is None:
+            return None
+        if max(metadata[key] for key in ('work_chunk', 'partition_work', 'work_completion')) > chunk_policy.max_chunk_metadata_bytes:
+            return None
+        per_chunk_body = sum(row_totals) * body
+        if per_chunk_body > chunk_policy.max_chunk_resident_bytes:
+            return None
+        if chunk_policy.handoff_mode == 'durable_incremental':
+            from demiflow.execution.storage.segments import chunk_storage_bound
+            owned = chunk_storage_bound(payload_bytes=sum(row_totals) * frame,
+                record_count=sum(row_totals), bounds=bounds)
+            if owned > chunk_policy.max_chunk_spill_bytes:
+                return None
+        count = sum(row_totals) * chunk_policy.max_pending_chunks
+        if count >= 2**63:
+            return None
+        # A memory cut may preserve a nonempty window; it needs reliable source,
+        # pending and handoff bodies. Durable mode keeps only existing refs.
+        material = (finite_spool_storage_bound(count,
+                    sum(len(stage.partitions) for stage in stages), bounds)
+                    if chunk_policy.handoff_mode == 'memory_incremental' else 0)
+        # This is additional cut material under P, not a business chunk scope.
+        # The existing finite-frame format bound includes all frame/index/put
+        # scratch even when a capture needs only one of those representations.
+        if material >= 2**63 or material > bounds.max_spill_bytes:
+            return None
+        captured = metadata['resident_bytes'] + count * body
+        saving = 4 * metadata['resident_bytes'] + 2 * frame + codec
+        return ChunkSnapshotOverhead(metadata['chunk_frontier'], material,
+                                      CheckpointMemory(captured, saving))
+    except (DataflowError, ValueError, OverflowError, RecoveryContractError, KeyError):
+        return None

@@ -52,7 +52,8 @@ _MAX_PENDING_CUTS = 8
 
 
 def checkpoint_storage_bound(graph, stages, *, bounds, exchanges=(), residency=None,
-                             unconfirmed_window=None, policy=None, splits=()):
+                             unconfirmed_window=None, policy=None, splits=(),
+                             sources=(), chunk_policy=None):
     """Additional bytes for a proved local capture, or no optional proof.
 
     Every term belongs to an existing writer and format. Multi-work captures
@@ -66,12 +67,21 @@ def checkpoint_storage_bound(graph, stages, *, bounds, exchanges=(), residency=N
     from demiflow.execution.contracts.record_codec import line_limit
     from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES
     from demiflow.execution.storage.staging import staging_growth_step
+    chunk = None
+    if chunk_policy is not None:
+        from demiflow.execution.worker.checkpoint_budget import chunk_snapshot_overhead
+        if policy is None:
+            return None
+        chunk = chunk_snapshot_overhead(graph, stages, exchanges=exchanges,
+            sources=sources, splits=splits, policy=policy, bounds=bounds, chunk_policy=chunk_policy)
+        if chunk is None or chunk.memory.additional_bytes > bounds.max_resident_bytes:
+            return None
     if len(stages) > 1:
         from demiflow.execution.worker.checkpoint_budget import work_snapshot_bounds
         if policy is None:
             return None
         works = work_snapshot_bounds(graph, stages, exchanges=exchanges,
-            splits=splits, policy=policy, bounds=bounds)
+            splits=splits, policy=policy, bounds=bounds, chunk_policy=chunk_policy)
         publication = publication_storage_bound(graph, stages, bounds=bounds)
         if works is None or publication is None:
             return None
@@ -106,8 +116,15 @@ def checkpoint_storage_bound(graph, stages, *, bounds, exchanges=(), residency=N
         completion_wrappers = sum(len(stage.partitions) for stage in prefix) * min(bounds.max_control_bytes, bounds.max_state_bytes)
         if prefix:
             staging += staging_growth_step(bounds.max_spill_bytes)
-        return (states + local + channels + gaps + publication + completion_wrappers
-                + 2 * bounds.max_state_bytes + staging)
+        total = (states + local + channels + gaps + publication + completion_wrappers
+                 + 2 * bounds.max_state_bytes + staging)
+        if chunk is not None:
+            if states + local + chunk.frontier_bytes > bounds.max_state_bytes:
+                return None
+            total += chunk.material_bytes + 2 * chunk.frontier_bytes
+            if total >= 2**63 or total > bounds.max_spill_bytes:
+                return None
+        return total
     if (len(stages) != 1 or len(stages[0].partitions) != 1 or graph.jobs
             or set(stages[0].occurrences) != {node.occurrence_id for node in graph.nodes}):
         return None

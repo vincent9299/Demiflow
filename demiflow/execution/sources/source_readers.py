@@ -370,7 +370,7 @@ class ItemsReader(_BaseReader):
             row, schema = row
             self._schema_ref = self._schemas.put(schema)
         position = {"index": self._index}
-        self._index += 1
+        self._index = source_control_integer(self._index, 'Source index', advance=1)
         self._offset = {"index": self._index}
         return row, position
 
@@ -440,7 +440,7 @@ class RangeReader(_BaseReader):
             return None
         position = {"next": self._value}
         row = {"id": self._value}
-        self._value += 1
+        self._value = source_control_integer(self._value, 'Range next', advance=1)
         self._offset = {"next": self._value}
         return row, position
 
@@ -744,7 +744,7 @@ class FileReader(_BaseReader):
             row = next(self._iter, None)
             if row is not None:
                 position = {"file_index": self._file_index, "record_index": self._record_index}
-                self._record_index += 1
+                self._record_index = source_control_integer(self._record_index, 'File record_index', advance=1)
                 self._offset = {"file_index": self._file_index, "record_index": self._record_index}
                 return row, position
             self._close_stream()
@@ -1021,7 +1021,7 @@ class LanceReader(_BaseReader):
             row = dict(row)
             position["row_id"] = row.pop("_rowid")
         self._fragment_id = fragment_id
-        self._row_offset = row_offset + 1
+        self._row_offset = source_control_integer(row_offset, 'Lance row_offset', advance=1)
         self._offset = {"version": self._version, "fragment_id": fragment_id,
                         "row_offset": row_offset + 1}
         from demiflow.execution.contracts.record_codec import ArrowPayload
@@ -1221,7 +1221,7 @@ class TaskReader(_BaseReader):
         if row is None:
             return None
         position = {"index": self._index}
-        self._index += 1
+        self._index = source_control_integer(self._index, 'Source index', advance=1)
         self._offset = {"index": self._index}
         return row, position
 
@@ -1246,7 +1246,7 @@ class IteratorReader(_BaseReader):
         if row is None:
             return None
         position = {"index": self._index}
-        self._index += 1
+        self._index = source_control_integer(self._index, 'Source index', advance=1)
         self._offset = {"index": self._index}
         return row, position
 

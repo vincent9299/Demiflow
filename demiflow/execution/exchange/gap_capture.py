@@ -21,7 +21,7 @@ def _fail(code, message):
     raise DataflowError(code, message)
 
 
-def checkpoint_transfer_metadata_bound(*, spec, store_id, layout_bytes=0, layout_memory=0):
+def checkpoint_transfer_metadata_bound(*, spec, store_id, layout_bytes=0, layout_memory=0, row_count=1):
     """Closed one-row transfer envelope, separate from its original body.
 
     Peer endpoint/address limits come from the existing transport decoder.
@@ -31,6 +31,8 @@ def checkpoint_transfer_metadata_bound(*, spec, store_id, layout_bytes=0, layout
     from ..contracts.recovery_contract import document
     from ..contracts.record_codec import metadata_structure_bound
     maximum = 2**63 - 1
+    if type(row_count) is not int or not 0 < row_count <= maximum:
+        raise DataflowError('INVALID_CONTRACT', 'Transfer metadata needs a complete bounded block row count')
     ref = dict(store_id=store_id, key='f' * 64, digest='f' * 64,
         size_bytes=maximum, media_type=RECORD_FRAMES_MEDIA_TYPE)
     endpoint = dict(allocation_id='\U0010ffff' * 256, controller_id=None,
@@ -48,7 +50,7 @@ def checkpoint_transfer_metadata_bound(*, spec, store_id, layout_bytes=0, layout
         route_epoch=maximum, first_route_sequence=maximum, last_route_sequence=maximum)
     def payload(artifact, locator):
         return dict(base, block=dict(schema='demiflow.transfer_block.v1', block_id='f' * 64,
-            row_count=1, encoded_bytes=maximum, artifact=artifact, peer=locator))
+            row_count=row_count, encoded_bytes=maximum, artifact=artifact, peer=locator))
     durable, memory = payload(ref, None), payload(None, peer)
     return (max(len(document(durable)), len(document(memory)) + layout_bytes),
             max(metadata_structure_bound(durable), metadata_structure_bound(memory) + layout_memory) + 256)
