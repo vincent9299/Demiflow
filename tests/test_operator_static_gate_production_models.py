@@ -305,3 +305,73 @@ def test_lambda_caller_has_exact_source_identity_phase_and_finite_arguments(repo
     assert (result['status'] == 'passed') == passed, result
     if not passed:
         assert any(v['rule'] == 'unproved_port_argument' for v in result['violations'])
+
+
+def public_identity_source():
+    parents = {'RuntimeContractError': 'TypeError', 'ServiceStopped': 'RuntimeError',
+               'ModelServiceError': 'RuntimeError', 'ModelServiceConfigurationError': 'ModelServiceError, ValueError'}
+    return '\n'.join(f'class {name}({parents[name]}):\n __module__ = {module!r}\n'
+                     for name, module in gate.production.PUBLIC_ERROR_NAMES.items())
+
+
+@pytest.mark.parametrize('change', ['original', 'other_module', 'execute', 'class_effect'])
+def test_public_pickle_identity_requires_inert_original_class(change):
+    source = public_identity_source()
+    if change == 'other_module':
+        source = source.replace("'demiflow.data.runtime_contract'", "'demiflow.services.contracts'")
+    elif change == 'execute':
+        source = source.replace("'demiflow.data.runtime_contract'", 'execute()')
+    elif change == 'class_effect':
+        source = source.replace("'demiflow.data.runtime_contract'", "'demiflow.data.runtime_contract'\n effect = execute()")
+    cert = {'metadata_symbols': set()}
+    if change == 'original':
+        gate.production._metadata_semantics('public_identity_v1', gate.production.ERROR_MODULE + ':<module>', ast.parse(source), cert)
+        assert len(cert['metadata_symbols']) == 4
+    else:
+        with pytest.raises(ValueError):
+            gate.production._metadata_semantics('public_identity_v1', gate.production.ERROR_MODULE + ':<module>', ast.parse(source), cert)
+
+
+@pytest.mark.parametrize('wrong', [False, True])
+def test_public_identity_resolves_to_same_neutral_type(wrong):
+    m = gate.production
+    cert = {'kind': 'public_identity_v1', 'valid': True}
+    originals = {module + ':' + name: {m.ERROR_MODULE + ':' + name} for name, module in m.PUBLIC_ERROR_NAMES.items()}
+    if wrong:
+        originals['demiflow.data.runtime_contract:RuntimeContractError'] = {m.ERROR_MODULE + ':ServiceStopped'}
+    errors = []
+    m.metadata_exports([cert], originals.__getitem__, lambda *e: errors.append(e))
+    assert cert['valid'] != wrong
+    assert bool(errors) == wrong
+
+
+def test_public_identity_does_not_exempt_new_consumer_or_arbitrary_literal():
+    m = gate.production
+    cert = {'kind': 'public_identity_v1', 'valid': True, 'seen_consumers': set(),
+            'metadata_symbols': {(m.ERROR_MODULE, 2, 'demiflow.data.runtime_contract')}}
+    assert not m.metadata_symbol([cert], 'demiflow.other', 2, 'demiflow.data.runtime_contract')
+    errors = []
+    m.check_consumer([cert], 'demiflow.other:read', m.ERROR_MODULE + ':RuntimeContractError.__module__', lambda *e: errors.append(e))
+    assert errors and not cert['valid']
+
+
+@pytest.mark.parametrize('expression', ['value.kernel_symbol', 'value.compiler_symbol', 'value.kernel_symbol = other'])
+def test_new_symbol_field_consumer_never_inherits_registry_proof(expression):
+    module = 'demiflow.consumer'
+    tree = ast.parse('def use(value):\n ' + expression + '\n')
+    scopes = gate._scopes(tree, 'demiflow', {module: {}}, gate.diag.Budget(), module=module)
+    cert = {'kind': 'symbolic_registry_v1', 'failed': False}
+    errors = []
+    gate.production.metadata_field_consumers([cert], {'scopes': {s.definition: s for s in scopes}}, lambda *e: errors.append(e))
+    assert cert['failed'] and errors
+
+
+def test_finite_lowering_route_never_transfers_to_new_caller_or_new_arguments():
+    m = gate.production
+    call = ast.parse('_lowering(definition.compiler_symbol)(operation, program_ref=program_ref, bounds=bounds)').body[0].value
+    caller = m.COMPILE_MODULE + ':compile_kernel_spec'
+    cert = {'valid': True, 'metadata_routes': {(caller, call.lineno, m.digest(call)): m.REGISTRY_LOWERINGS}}
+    assert m.metadata_route([cert], caller, call) == m.REGISTRY_LOWERINGS
+    assert m.metadata_route([cert], 'demiflow.other:invoke', call) is None
+    call.func.args[0] = ast.Name(id='unknown', ctx=ast.Load())
+    assert m.metadata_route([cert], caller, call) is None

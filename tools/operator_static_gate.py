@@ -1421,6 +1421,7 @@ def _collect_module(meta, tree, modules, budget, rows, exports, uses, behavior, 
     else:
         scopes = list(meta["scopes"].values())
     package, proved = meta["package"], meta["proved_lazy"]
+    metadata_proved = set()
     uses.extend((path, 1, ref, module + ":<module>", None) for ref in meta["lazy_uses"])
     prefixes = {node.value for scope in scopes for node in scope.nodes if isinstance(node, ast.Attribute)}
     for scope in scopes:
@@ -1447,13 +1448,21 @@ def _collect_module(meta, tree, modules, budget, rows, exports, uses, behavior, 
                     uses.append((path, node.lineno, ref, scope.definition, id(node)))
             called = ()
             if isinstance(node, ast.Call):
+                route = production.metadata_route(policy.get("certificates", ()), scope.definition, node)
+                passive = production.metadata_route(policy.get("certificates", ()), scope.definition, node, passive=True)
+                if passive:
+                    policy["approved_calls"].add((scope.definition, id(node.func), passive))
+                    policy["approved_imports"].add((scope.definition, passive))
+                if route:
+                    metadata_proved.add(node.lineno)
+                    uses.extend((path, node.lineno, Ref(*ref.split(":", 1)), scope.definition, id(node.func)) for ref in route)
                 called = _expression(node.func, scope, modules, package, budget)
-                if node.lineno not in proved and any(_internal(ref.module) for ref in called):
+                if node.lineno not in proved and not route and any(_internal(ref.module) for ref in called):
                     policy["alias_calls"].append((meta, node, scope, called))
                 if scope.definition in policy["port_callers"]:
                     budget.admit("rows", len(policy["calls"]) + 1)
                     policy["calls"].append((meta, node, scope))
-                if node.lineno not in proved and any(ref.text in _DYNAMIC for ref in called):
+                if node.lineno not in proved and not route and any(ref.text in _DYNAMIC for ref in called):
                     policy["dynamic_calls"].append((meta, node, scope, "import"))
                     name = _literal_import(node, package)
                     if name is None:
@@ -1461,7 +1470,7 @@ def _collect_module(meta, tree, modules, budget, rows, exports, uses, behavior, 
                                      "literal runtime import with a resolvable identity")
                     else:
                         uses.append((path, node.lineno, Ref(name), scope.definition, id(node)))
-                if node.lineno not in proved and Ref("builtins", "getattr") in called:
+                if node.lineno not in proved and not route and Ref("builtins", "getattr") in called:
                     policy["dynamic_calls"].append((meta, node, scope, "attribute"))
                     uses.extend((path, node.lineno, ref, scope.definition, id(node)) for ref in
                                 _expression(node, scope, modules, package, budget))
@@ -1469,11 +1478,11 @@ def _collect_module(meta, tree, modules, budget, rows, exports, uses, behavior, 
                         and not production.loader_site(policy.get("certificates", ()), scope.definition, node)):
                     findings.add("unresolved_dynamic", path, node.lineno, "runtime source execution",
                                  "a mechanically verified closed route, not arbitrary source execution", caller=scope.definition)
-                if not called and isinstance(node.func, (ast.Call, ast.Subscript)):
+                if not called and not route and isinstance(node.func, (ast.Call, ast.Subscript)):
                     policy["dynamic_calls"].append((meta, node, scope, "computed-call"))
             _behavior_facts(meta, node, scope, called, modules, package, policy, behavior, budget, exports)
             budget.admit("rows", len(uses) + len(behavior) + sum(map(len, rows.values())))
-    return {(path, line) for line in proved}
+    return {(path, line) for line in proved | metadata_proved}
 
 
 def _validate_policy_definitions(modules, exports, policy, findings, budget):
@@ -1955,6 +1964,8 @@ def _closed_reference(expr, scope, modules, exports, budget, depth=0, checked=No
 
 def _check_dynamic(modules, exports, policy, uses, findings, budget):
     for meta, node, scope, called in policy["alias_calls"]:
+        if production.metadata_route(policy.get("certificates", ()), scope.definition, node):
+            continue
         called = _original_refs(called, modules, exports, budget)
         if any(ref.text in _DYNAMIC for ref in called):
             policy["dynamic_calls"].append((meta, node, scope, "import"))
@@ -1965,6 +1976,8 @@ def _check_dynamic(modules, exports, policy, uses, findings, budget):
             findings.add("unresolved_dynamic", meta["path"], node.lineno, "reexported runtime source execution",
                          "a mechanically verified closed route, not arbitrary source execution", caller=scope.definition)
     for meta, node, scope, kind in policy["dynamic_calls"]:
+        if production.metadata_route(policy.get("certificates", ()), scope.definition, node):
+            continue
         try:
             if kind == "computed-call":
                 engine = _ArgumentProof(modules, exports, policy, budget)
@@ -2088,6 +2101,8 @@ def _scan(repository, fixed, policy, findings, budget):
             production.observe(policy.get("certificates", ()), meta,
                 lambda reference, path: _ownership(reference, path, policy),
                 lambda kind, detail: findings.add("invalid_production_certificate", meta["path"], 1, kind, detail))
+            production.metadata_field_consumers(policy.get("certificates", ()), meta,
+                lambda kind, detail: findings.add("invalid_production_consumer", meta["path"], 1, kind, detail))
             production.observe_optional(policy.get("optional_closure"), meta,
                 lambda reference, path: _ownership(reference, path, policy),
                 lambda kind, detail: findings.add("invalid_optional_closure", meta["path"], 1, kind, detail))
@@ -2102,6 +2117,9 @@ def _scan(repository, fixed, policy, findings, budget):
             lambda kind, detail: findings.add("invalid_production_certificate", POLICY_PATH, 1, kind, detail))
         production.finish_optional(policy.get("optional_closure"),
             lambda kind, detail: findings.add("invalid_optional_closure", POLICY_PATH, 1, kind, detail))
+        production.metadata_exports(policy.get("certificates", ()),
+            lambda reference: {target.text for target, _ in _trace(Ref(*reference.split(":", 1)), modules, exports, budget) if target is not None},
+            lambda kind, detail: findings.add("invalid_production_certificate", POLICY_PATH, 1, kind, detail))
         _validate_policy_definitions(modules, exports, policy, findings, budget)
         _validate_port_proofs(modules, exports, policy, findings, budget)
         _validate_optional_proofs(modules, exports, policy, findings, budget)
@@ -2131,6 +2149,8 @@ def _scan(repository, fixed, policy, findings, budget):
                                      "literal runtime import with a resolvable identity")
                     else:
                         if category == "symbols":
+                            if production.metadata_symbol(policy.get("certificates", ()), module, row["line"], row["raw"]):
+                                continue  # Exact original inert carrier; no executable edge is granted.
                             if (module == "demiflow.forge.platform" and policy.get("valid_catalog")
                                     and row["line"] in meta.get("public_catalog_lines", ())
                                     and row["raw"] in meta["public_catalog"]):

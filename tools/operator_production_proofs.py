@@ -239,17 +239,17 @@ def parse(value):
     if value is None:
         return []
     _fields(value, ("schema", "certificates"))
-    if value["schema"] != SCHEMA or type(value["certificates"]) is not list or len(value["certificates"]) > 4:
+    if value["schema"] != SCHEMA or type(value["certificates"]) is not list or len(value["certificates"]) > 6:
         raise ValueError("unknown or unbounded production certificate version")
     result, seen = [], set()
     for claim in value["certificates"]:
         _fields(claim, ("kind", "members", "facts", "consumers"))
         kind = claim["kind"]
-        if kind not in {"worker_work_v1", "driver_bind_v1", "sealed_loader_v1", "operator_lifecycle_v1"} or kind in seen:
+        if kind not in {"worker_work_v1", "driver_bind_v1", "sealed_loader_v1", "operator_lifecycle_v1", *METADATA_KINDS} or kind in seen:
             raise ValueError("unknown or repeated original lifecycle")
         seen.add(kind)
         members = {"worker_work_v1": WORK_MEMBERS, "sealed_loader_v1": LOADER_MEMBERS,
-                   "driver_bind_v1": DRIVER_MEMBERS, "operator_lifecycle_v1": OPERATOR_MEMBERS}[kind]
+                   "driver_bind_v1": DRIVER_MEMBERS, "operator_lifecycle_v1": OPERATOR_MEMBERS, **METADATA_KINDS}[kind]
         if type(claim["members"]) is not dict or set(claim["members"]) != set(members) or len(members) > _MAX_MEMBERS:
             raise ValueError("complete original chain is required")
         for reference, pin in claim["members"].items():
@@ -271,7 +271,7 @@ def parse(value):
             if any(type(consumer[k]) is not str or not _DIGEST.fullmatch(consumer[k])
                    for k in ("module_sha256", "ast_sha256")):
                 raise ValueError("consumer requires fixed source identity")
-        result.append({**claim, "observed": set(), "failed": False, "facts_by_site": {}, "seen_consumers": set(), "observed_facts": 0})
+        result.append({**claim, "observed": set(), "failed": False, "facts_by_site": {}, "seen_consumers": set(), "observed_facts": 0, "metadata_symbols": set(), "metadata_routes": {}, "metadata_passive": {}})
     return result
 
 
@@ -466,7 +466,9 @@ def observe(certificates, meta, owner, fail):
                 if (not actual_owner or actual_owner["module_id"] != pin["owner"]
                         or meta["source_sha256"] != pin["module_sha256"] or digest(node) != pin["ast_sha256"]):
                     raise ValueError("original chain owner or source implementation changed: " + reference)
-                if cert["kind"] == "worker_work_v1":
+                if cert["kind"] in METADATA_KINDS:
+                    _metadata_semantics(cert["kind"], reference, node, cert)
+                elif cert["kind"] == "worker_work_v1":
                     _work_semantics(reference, node)
                 elif cert["kind"] == "sealed_loader_v1":
                     _loader_semantics(reference, node)
@@ -491,7 +493,7 @@ def observe(certificates, meta, owner, fail):
                 expression = locate(node, fact["path"])
                 if digest(expression) != fact["ast_sha256"]:
                     raise ValueError("actual source expression changed")
-                if cert["kind"] == "sealed_loader_v1":
+                if cert["kind"] in {"sealed_loader_v1", *METADATA_KINDS}:
                     raise ValueError("sealed loader does not export arbitrary capability facts")
                 permitted = {
                     (WORKER + "DataflowWorkerExecutor.start", "services", "admitted_work_services", "assemble"),
@@ -528,8 +530,10 @@ def finish(certificates, fail):
             fail(cert["kind"], "incomplete original source or consumer chain")
         cert["valid"] = not cert["failed"]
     for cert in certificates:
-        if cert["kind"] == "operator_lifecycle_v1":
+        if cert["kind"] in {"operator_lifecycle_v1", "symbolic_registry_v1"}:
             required = {"worker_work_v1", "sealed_loader_v1"}
+            if cert["kind"] == "symbolic_registry_v1":
+                required.add("operator_lifecycle_v1")
             if required - {c["kind"] for c in certificates if c.get("valid")}:
                 cert["valid"] = False
                 fail(cert["kind"], "operator facts require the original authenticated work and sealed loader chains")
@@ -569,8 +573,9 @@ def check_consumer(certificates, caller, target, fail):
                  "operator_lifecycle_v1": {"demiflow.execution.kernels.operator:_resolve_instance",
                     "demiflow.execution.kernels.operator:OperatorInstancePool",
                     "demiflow.execution.kernels.async_instance:AsyncInstance"},
-                 "sealed_loader_v1": {PICKLE + "load_payload", PICKLE + "load_private_payload"}}[cert["kind"]]
-        if target in roots and (caller, target) not in cert["seen_consumers"]:
+                 "sealed_loader_v1": {PICKLE + "load_payload", PICKLE + "load_private_payload"},
+                 **{kind: _metadata_roots(kind) for kind in METADATA_KINDS}}[cert["kind"]]
+        if (target in roots or cert["kind"] == "public_identity_v1" and any(target.startswith(root + ".") for root in roots)) and (caller, target) not in cert["seen_consumers"]:
             cert["failed"] = True
             cert["valid"] = False
             fail(cert["kind"], "new or unpinned original consumer: " + caller + " -> " + target)
@@ -701,3 +706,192 @@ def optional_incoming(closure, caller, target, line):
     if not closure or not closure.get("valid") or not in_closure(closure, target):
         return True
     return dormant(closure, caller, target, line)
+
+# Two original passive carriers. Neither creates an executable capability.
+ERROR_MODULE = 'demiflow.execution.contracts.control_errors'
+PUBLIC_ERROR_NAMES = {
+    'RuntimeContractError': 'demiflow.data.runtime_contract',
+    'ServiceStopped': 'demiflow.services.request_limits',
+    'ModelServiceError': 'demiflow.services.contracts',
+    'ModelServiceConfigurationError': 'demiflow.services.contracts',
+}
+KINDS_MODULE = 'demiflow.execution.contracts.dataflow_kinds'
+REGISTRY_MODULE = 'demiflow.planning.dataflow_registry'
+COMPILE_MODULE = 'demiflow.planning.dataflow_compile'
+NATIVE_MODULE = 'demiflow.execution.compiler_support.dataflow_native'
+REGISTRY_SYMBOLS = frozenset({
+    COMPILE_MODULE + ':' + name for name in ('compile_kernel_spec', 'compile_aggregate', 'compile_write')
+} | {
+    'demiflow.planning.dataflow_models:build_model_factory',
+    'demiflow.execution.kernels.dataflow:invoke_unary',
+    'demiflow.execution.kernels.dataflow:invoke_batch',
+    'demiflow.execution.kernels.ordering:build_sort_runs',
+    'demiflow.execution.exchange.dataflow_channels:repartition_records',
+    'demiflow.execution.operator_bindings.dataflow_models:bind_model_services',
+    'demiflow.execution.kernels.aggregate:finish_aggregate',
+    'demiflow.execution.outputs.write_operator:submit_write',
+})
+DECLARED_LOWERINGS = frozenset({
+    'demiflow.planning.dataflow_models:compile_routed_prompt',
+    'demiflow.planning.dataflow_models:lower_prompt_declaration',
+})
+REGISTRY_LOWERINGS = frozenset(x for x in REGISTRY_SYMBOLS if x.startswith('demiflow.planning.'))
+IDENTITY_MEMBERS = {
+    ERROR_MODULE + ':<module>': ('16', 'declare'),
+    'demiflow.data.runtime_contract:<module>': ('02', 'declare'),
+    'demiflow.services.request_limits:<module>': ('10', 'declare'),
+    'demiflow.services.contracts:<module>': ('10', 'declare'),
+    'demiflow.execution.contracts.dataflow_failures:<module>': ('16', 'restore'),
+}
+REGISTRY_MEMBERS = {
+    KINDS_MODULE + ':<module>': ('16', 'declare'),
+    REGISTRY_MODULE + ':<module>': ('04', 'declare'),
+    COMPILE_MODULE + ':compile_kernel_spec': ('04', 'declare'),
+    COMPILE_MODULE + ':_lowering': ('04', 'declare'),
+    NATIVE_MODULE + ':<module>': ('10', 'declare'),
+    'demiflow.execution.contracts.dataflow:OperatorDefinition': ('16', 'declare'),
+    'demiflow.execution.contracts.dataflow_codec:<module>': ('16', 'declare'),
+    **{target: ('04' if target.startswith('demiflow.planning.') else
+                '11' if '.exchange.' in target else '12' if '.outputs.' in target else '10', 'declare')
+       for target in REGISTRY_SYMBOLS | DECLARED_LOWERINGS if target != COMPILE_MODULE + ':compile_kernel_spec'},
+}
+METADATA_KINDS = {'public_identity_v1': IDENTITY_MEMBERS, 'symbolic_registry_v1': REGISTRY_MEMBERS}
+
+
+def _metadata_roots(kind):
+    if kind == 'public_identity_v1':
+        return {ERROR_MODULE + ':' + name for name in PUBLIC_ERROR_NAMES}
+    return {KINDS_MODULE + ':' + name for name in ('KindRecord', '_RECORDS', '_KINDS', 'kind_records', 'operator_rows')} | {
+        REGISTRY_MODULE + ':' + name for name in ('operator_registry', '_OPERATOR_REGISTRY', '_OPERATORS')
+    } | {COMPILE_MODULE + ':_lowering'}
+
+
+def _metadata_semantics(kind, reference, node, cert):
+    if kind == 'public_identity_v1' and reference == ERROR_MODULE + ':<module>':
+        classes = {child.name: child for child in node.body if isinstance(child, ast.ClassDef)}
+        bases = {'RuntimeContractError': ['TypeError'], 'ServiceStopped': ['RuntimeError'],
+                 'ModelServiceError': ['RuntimeError'], 'ModelServiceConfigurationError': ['ModelServiceError', 'ValueError']}
+        if set(classes) != set(PUBLIC_ERROR_NAMES):
+            raise ValueError('original neutral exception vocabulary changed')
+        for name, public in PUBLIC_ERROR_NAMES.items():
+            child = classes[name]
+            body = [item for item in child.body if not (isinstance(item, ast.Expr) and isinstance(item.value, ast.Constant)
+                                                       and type(item.value.value) is str)]
+            if (child.decorator_list or child.keywords or [ast.unparse(base) for base in child.bases] != bases[name]
+                    or len(body) != 1 or not isinstance(body[0], ast.Assign)
+                    or len(body[0].targets) != 1 or not isinstance(body[0].targets[0], ast.Name)
+                    or body[0].targets[0].id != '__module__' or not isinstance(body[0].value, ast.Constant)
+                    or body[0].value.value != public):
+                raise ValueError('public pickle identity is not the original inert class literal')
+            cert['metadata_symbols'].add((ERROR_MODULE, body[0].value.lineno, public))
+    if kind != 'symbolic_registry_v1':
+        return
+    if reference == KINDS_MODULE + ':<module>':
+        if digest(node) != _ORIGINAL_KINDS_DIGEST:
+            raise ValueError('original passive registry module acquired unknown semantics')
+        symbols = {part.value for part in ast.walk(node) if isinstance(part, ast.Constant)
+                   and type(part.value) is str and part.value.startswith('demiflow.') and ':' in part.value}
+        if symbols != REGISTRY_SYMBOLS:
+            raise ValueError('original registry symbol target set changed')
+        records = next((part.value for part in node.body if isinstance(part, ast.Assign)
+                        and any(isinstance(target, ast.Name) and target.id == '_RECORDS' for target in part.targets)), None)
+        if records is None or digest(records) != _ORIGINAL_RECORDS_DIGEST:
+            raise ValueError('original immutable registry rows or order changed')
+        klass = next((part for part in node.body if isinstance(part, ast.ClassDef) and part.name == 'KindRecord'), None)
+        if klass is None or [ast.unparse(d) for d in klass.decorator_list] != ['dataclass(frozen=True)']:
+            raise ValueError('registry records must remain frozen')
+        for source in ('return MappingProxyType(table)', 'return _KINDS',
+                       'return tuple((record.name, *record.operator) for record in _RECORDS if record.operator is not None)'):
+            if not _contains(node, source):
+                raise ValueError('registry lost its original frozen projections')
+        for part in ast.walk(node):
+            if isinstance(part, ast.Constant) and type(part.value) is str and part.value in REGISTRY_SYMBOLS:
+                cert['metadata_symbols'].add((KINDS_MODULE, part.lineno, part.value))
+    elif reference == REGISTRY_MODULE + ':<module>':
+        for source in ('_OPERATORS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = operator_rows()',
+                       'for kind, compiler, kernel, inputs in _OPERATORS:\n if kind in table:\n  raise ValueError("duplicate operator kind: " + kind)\n table[kind] = OperatorDefinition(kind=kind, compiler_symbol=compiler, kernel_symbol=kernel, inputs=inputs)',
+                       'return MappingProxyType(table)', 'return _OPERATOR_REGISTRY'):
+            if not _contains(node, source):
+                raise ValueError('registry no longer freezes the original ordered symbol rows')
+    elif reference == COMPILE_MODULE + ':_lowering':
+        if digest(node) != _ORIGINAL_LOWERING_DIGEST:
+            raise ValueError('original finite lowering resolver changed')
+        for part in ast.walk(node):
+            if isinstance(part, ast.Call) and ast.unparse(part) in (
+                    'importlib.import_module(module_name)', 'getattr(importlib.import_module(module_name), name, None)'):
+                cert['metadata_routes'][(reference, part.lineno, digest(part))] = REGISTRY_LOWERINGS | DECLARED_LOWERINGS
+    elif reference == COMPILE_MODULE + ':compile_kernel_spec':
+        expected = {
+            '_lowering(declared)(operation, facts[\'declaration\'], program_ref=program_ref, bounds=bounds)': DECLARED_LOWERINGS,
+            '_lowering(definition.compiler_symbol)(operation, program_ref=program_ref, bounds=bounds)': REGISTRY_LOWERINGS,
+        }
+        calls = [part for part in ast.walk(node) if isinstance(part, ast.Call) and isinstance(part.func, ast.Name)
+                 and part.func.id == '_lowering']
+        if sorted(ast.unparse(part) for part in calls) != ['_lowering(declared)', '_lowering(definition.compiler_symbol)']:
+            raise ValueError('unknown caller argument to the registry resolver')
+        for source in ('registry = operator_registry()', 'definition = registry.get(kind)',
+                       'declared = declaration_lowering(facts["model"])',
+                       'if definition is None:\n raise _error("UNSUPPORTED_CAPABILITY", "operator kind is not registered: " + kind)',
+                       'if definition.compiler_symbol != _GENERIC_LOWERING:\n selected = _lowering(definition.compiler_symbol)(operation, program_ref=program_ref, bounds=bounds)\n return _with_operator_facts(selected, operation=operation, facts=facts)'):
+            if not _contains(node, source):
+                raise ValueError('lowering lost original registry/declaration selection')
+        seen = set()
+        for part in ast.walk(node):
+            if isinstance(part, ast.Call) and ast.unparse(part) in expected:
+                cert['metadata_routes'][(reference, part.lineno, digest(part))] = expected[ast.unparse(part)]
+                seen.add(ast.unparse(part))
+            if isinstance(part, ast.Call) and ast.unparse(part) == "declaration_lowering(facts['model'])":
+                cert['metadata_passive'][(reference, part.lineno, digest(part))] = NATIVE_MODULE + ':declaration_lowering'
+        if seen != set(expected):
+            raise ValueError('original complete lowering invocation differs')
+    elif reference == NATIVE_MODULE + ':<module>':
+        if not _contains(node, "DECLARATION_LOWERINGS: Mapping[str, str] = MappingProxyType({ROUTED_PROMPT: 'demiflow.planning.dataflow_models:compile_routed_prompt', PROMPT: 'demiflow.planning.dataflow_models:lower_prompt_declaration'})") or not _contains(node, 'return DECLARATION_LOWERINGS.get(variant)'):
+            raise ValueError('model declaration lowerings are not the original closed targets')
+
+
+def metadata_exports(certificates, resolve, fail):
+    for cert in certificates:
+        if cert['kind'] != 'public_identity_v1' or not cert.get('valid'):
+            continue
+        for name, module in PUBLIC_ERROR_NAMES.items():
+            if resolve(module + ':' + name) != {ERROR_MODULE + ':' + name}:
+                cert['valid'] = False
+                fail(cert['kind'], 'public pickle identity does not resolve to the same original16 class')
+
+
+def metadata_symbol(certificates, module, line, raw):
+    return any(cert.get('valid') and (module, line, raw) in cert.get('metadata_symbols', ()) for cert in certificates)
+
+
+def metadata_route(certificates, caller, node, *, passive=False):
+    if caller not in {COMPILE_MODULE + ":compile_kernel_spec", COMPILE_MODULE + ":_lowering"}:
+        return None
+    key = (caller, node.lineno, digest(node))
+    for cert in certificates:
+        if cert.get('valid') and key in cert.get('metadata_passive' if passive else 'metadata_routes', {}):
+            return cert['metadata_passive' if passive else 'metadata_routes'][key]
+    return None
+
+# Original finite table/resolver semantics, distinct from policy-supplied source pins.
+_ORIGINAL_RECORDS_DIGEST = '65a41ae4f011223df3d4218162b367981acaf110613b67ef24d0548a7b394543'
+_ORIGINAL_LOWERING_DIGEST = '7c341e60faabdb2a6b6e8d4636bccc7d6a8068912b5ff8e6b7cb81b4868f9207'
+
+
+def metadata_field_consumers(certificates, meta, fail):
+    """Every actual runtime field consumer is accounted for, including unused kernel metadata."""
+    cert = next((item for item in certificates if item['kind'] == 'symbolic_registry_v1'), None)
+    if cert is None:
+        return
+    allowed = {
+        (COMPILE_MODULE + ':compile_kernel_spec', 'definition.compiler_symbol'),
+        ('demiflow.execution.contracts.dataflow:OperatorDefinition.__post_init__', 'self.compiler_symbol'),
+        ('demiflow.execution.contracts.dataflow:OperatorDefinition.__post_init__', 'self.kernel_symbol'),
+    }
+    for scope in meta['scopes'].values():
+        for node in scope.nodes:
+            if isinstance(node, ast.Attribute) and node.attr in {'compiler_symbol', 'kernel_symbol'}:
+                if (scope.definition, ast.unparse(node)) not in allowed or not isinstance(node.ctx, ast.Load):
+                    cert['failed'] = True
+                    fail(cert['kind'], 'new or mutable symbol-field consumer: ' + scope.definition)
+
+_ORIGINAL_KINDS_DIGEST = '815a092b952257e93b1e33741e9a1de9130d95a3e2192b3e365a0cc2664e0853'
