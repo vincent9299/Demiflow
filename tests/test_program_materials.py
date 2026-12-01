@@ -9,7 +9,7 @@ from demiflow import data
 from demiflow.data.plan import CallableSpec
 from demiflow.execution.operator_bindings.dataflow_model_factory import CacheFactory, PromptFactory, RoutedPromptFactory
 from demiflow.execution.pipeline.managed_native import capture_pipeline
-from demiflow.execution.journal.program_materials import program_prompt_materials
+from demiflow.execution.operator_bindings.prompt_materials import program_prompt_materials
 from demiflow.operator_llm.parser import parse_prompt_pack
 from demiflow.workbench.graph.plan_details import build_plan_details
 from test_map_prompt_async import PACK
@@ -35,6 +35,9 @@ def test_exact_selected_definition_bindings_and_predicate_without_factories(no_e
     monkeypatch.setattr(CallableSpec, 'instantiate', forbidden)
     result = program_prompt_materials(declaration)
     assert result.state == 'available' and result.occurrence_id == declaration.occurrence_id
+    assert type(result).__module__ == 'demiflow.execution.operator_bindings.prompt_materials'
+    assert all(type(item).__module__ == type(result).__module__ for item in result.prompts)
+    assert result.implementation_predicates == (predicate,) * (2 if routed else 1)
     assert [p.name for p in result.prompts] == (['first/enrich', 'second/enrich'] if routed else ['enrich'])
     for item in result.prompts:
         assert item.inputs == {'payload': 'item'} and item.output == 'answer' and item.outputs is None

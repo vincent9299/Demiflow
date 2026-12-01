@@ -1,7 +1,8 @@
-"""Actual model actor observations on the existing bounded progress channel.
+"""Read-only validators for the original closed historical model summaries.
 
-Per-instance histograms stay separate; they are not billing or recovery state.
-No worker-supplied path is used to audit historical journals.
+No production report producer or response writer calls this module. Explicit
+historical inspection/tests may validate the original per-instance fields;
+these values never become current billing, recovery or authorization facts.
 """
 from __future__ import annotations
 

@@ -456,8 +456,8 @@ def test_f012(monkeypatch, tmp_path, submission, provider):
     monkeypatch.setattr(driver, 'discover_pipeline_definition', lambda root: definition)
     monkeypatch.setattr(driver.PipelineBundleRef, 'verify', lambda self: captured.update(verified=True))
     monkeypatch.setattr(driver, 'load_bundle_packages', lambda root, namespace=None: types.SimpleNamespace(pipeline_package='pkg'))
-    monkeypatch.setattr(driver, 'load_referenced_prompt_packs', lambda root: {})
-    monkeypatch.setattr(driver, 'required_environment', lambda names: None)
+    monkeypatch.setattr(driver, 'bundle_environment_names', lambda root: ())
+    monkeypatch.setattr(driver, 'select_pipeline_environment', lambda names, *, required_names: {})
     class Program:
         def run(self, *, dataset_executor):
             assert dataset_executor is executor

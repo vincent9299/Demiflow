@@ -15,7 +15,8 @@ from typing import Any, Mapping
 from demiflow._compat.error_transport import error_from_exception, validate_error
 from demiflow._compat.observability import setup_logging
 
-from demiflow.operator_llm import load_referenced_prompt_packs, required_environment
+from demiflow.execution.operator_bindings.deployment import bundle_environment_names
+from demiflow.execution.hosts.environment import select_pipeline_environment
 from demiflow.pipeline import Pipeline, discover_pipeline_definition
 from demiflow.execution.pipeline.package_loader import PipelineBundleRef
 from demiflow.planning.policy import BUILT_IN_RULE_VERSION, parse_platform_planning_policy
@@ -210,9 +211,8 @@ def execute_driver(request: PipelineDriverRequest) -> None:
             for module_name in request.platform_preflight_imports:
                 importlib.import_module(module_name)
             packages = load_bundle_packages(bundle_root, namespace=request.bundle_namespace or None)
-            prompt_packs = load_referenced_prompt_packs(bundle_root)
-            required_environment(tuple(sorted({name for pack in prompt_packs.values()
-                                               for name in pack.required_environment_names})))
+            required_names = bundle_environment_names(bundle_root)
+            select_pipeline_environment(required_names, required_names=required_names)
             pipeline = Pipeline.load(bundle_root, packages.pipeline_package)
             run.default_executor._candidate_execution = definition.execution
             pipeline.run(dataset_executor=run.default_executor)
