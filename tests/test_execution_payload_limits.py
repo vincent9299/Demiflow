@@ -17,7 +17,7 @@ from demiflow.execution.journal.run_journal import RunJournal
 from demiflow.execution.outputs.lance_sink import LanceSink
 from demiflow.execution.checkpoint.commit import CommitCoordinator
 from demiflow.execution.contracts.recovery_contract import SourcePosition
-from demiflow.lance.model import LanceWriteSpec
+from demiflow.lance.model import LanceWriteReceipt, LanceWriteSpec
 from demiflow.operator_llm.parser import parse_prompt_pack
 from test_map_prompt_async import PACK, server
 from test_forge_runs import base, root
@@ -103,8 +103,11 @@ def wide_graph(directory):
     result = (data.from_items([{'id': 1, 'payload': payload}])
               .map_prompt('enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'id'},
                                 output='answer', concurrency=1, queue_depth=1, max_requests=1).materialize())
-    return result.write_lance(str(directory / 'wide.lance'), mode='create', return_receipt=True,
+    spec = LanceWriteSpec(str(directory / 'wide.lance'), mode='create',
         schema=pa.schema([('id', pa.int64()), ('payload', pa.large_binary()), ('answer', pa.string())]))
+    completed = result.write(spec, mode='create').run()
+    receipt, = completed.write_receipts.values()
+    return LanceWriteReceipt.from_dict(receipt['data'])
 
 
 @pytest.mark.parametrize('window', ['prepared_failure', 'cancel_after_prepared', 'native_return_loss'])
