@@ -676,6 +676,15 @@ class PeerBuffers:
                 self._authorize(producer)
             elif self._receiving.get(reservation, (None,))[0] != producer.identity:
                 _fail('FENCED', 'incoming body lost its original receiving responsibility')
+            return self._install_borrow(producer, source_key=source_key, body=body,
+                format=format, layout=layout, views=views, charge=charge,
+                callback=callback, cleanup=cleanup, reservation=reservation)
+
+    def _install_borrow(self, producer, *, source_key, body, format, layout, views,
+                        charge, callback, cleanup, reservation=None):
+        # Caller already holds the original transport lock and has proved
+        # either the admitted reader or this producer's own stored object.
+        with self._lock:
             if len(self._borrows) + len(self._receiving) - (reservation is not None) >= self._bounds.max_pending_events:
                 _fail('CAPACITY_PENDING', 'peer borrow metadata window is full')
             reserved = 0 if reservation is None else self._receiving[reservation][1]
@@ -697,6 +706,37 @@ class PeerBuffers:
                 raw = pa.py_buffer(views[0])
                 value = memoryview(pa.foreign_buffer(raw.address, raw.size, base=owner))
             return BorrowedBlock(self, token, owner, value, format, charge)
+
+    def capture_published(self, locator, *, row_count, encoded_bytes):
+        """Hold this producer's exact body for its original checkpoint saver.
+
+        This is a local material hold, not a new peer or delivery permission.
+        The current publication must still accept holders. Its existing send
+        count blocks physical retirement until every extracted view exits;
+        this hold emits no consumption or release acknowledgement.
+        """
+        producer = validate_peer_locator(locator, row_count=row_count)
+        with self._lock:
+            if (self.endpoint != producer or self._stopping.is_set()
+                    or type(row_count) is not int or type(encoded_bytes) is not int):
+                _fail('FENCED', 'capture differs from its original physical producer')
+            entry = self._buffers.get(locator['key'])
+            if (entry is None or entry.retiring or (row_count, encoded_bytes) != (entry.rows, entry.encoded)
+                    or thaw_json(locator) != thaw_json(self._locator(locator['key'], entry))):
+                _fail('FENCED', 'capture differs from its original published body')
+            entry.sending += 1
+            def release_capture():
+                with self._lock:
+                    entry.sending -= 1
+                    self._lock.notify_all()
+                self._wake()
+            try:
+                return self._install_borrow(producer, source_key=locator['key'], body=entry.body,
+                    format=entry.format, layout=entry.layout, views=entry.views, charge=entry.charge,
+                    callback=None, cleanup=release_capture)
+            except BaseException:
+                release_capture()
+                raise
 
     def acquire(self, key, *, reader, deadline_ms):
         _deadline(deadline_ms)

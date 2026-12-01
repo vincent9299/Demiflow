@@ -154,6 +154,24 @@ class WorkerTransport:
                 raise DataflowError('FENCED', 'Local delivery differs from its original physical outbox owner')
             return not entry.admitted
 
+    def capture_published(self, block, *, owner):
+        """Borrow a necessary original output without reviving its old work.
+
+        The registered capture supplies the original work/epoch. This bounded
+        physical table proves that exact publication before 11 takes a local
+        material hold. Neither operation acknowledges or retires the delivery.
+        """
+        from demiflow.execution.contracts.dataflow import TransferBlock
+        with self._lock:
+            if type(block) is not TransferBlock or block.peer is None:
+                raise DataflowError('INVALID_CONTRACT', 'Publication capture requires its actual live body')
+            entry = self._published.get(block.block_id)
+            if (entry is None or entry.owner != owner or entry.key != block.peer['key']
+                    or entry.released or entry.release_requested or entry.releasing):
+                raise DataflowError('FENCED', 'Publication capture differs from its original work owner')
+            return self.peer.capture_published(block.peer, row_count=block.row_count,
+                                               encoded_bytes=block.encoded_bytes)
+
     def consumer(self, command, *, owner, rows):
         return _ConsumerRelease(self, owner=owner, delivery=command['delivery_id'],
                                 producer_partition=command['producer_partition'], rows=rows)
