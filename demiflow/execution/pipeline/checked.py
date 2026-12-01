@@ -619,6 +619,16 @@ class CheckedAction:
             self.owner.progress((self.identity, self.identity, 0), calls=1, **counters)
         self.completed = True
 
+    def consumed(self, *, rows=None):
+        """Observe successful delivery/close; this is not a checkpoint ACK."""
+        if rows is not None and (type(rows) is not int or rows < 0):
+            raise RuntimeContractError('Invalid consumed row count')
+        if self.owner is not None:
+            self.owner.record(self.identity, 'consumed', {'rows': rows})
+            counters = {} if rows is None else {'rows_output': rows}
+            self.owner.progress((self.identity, self.identity, 0), calls=1, **counters)
+        self.completed = True
+
 
 
 

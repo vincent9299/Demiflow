@@ -89,6 +89,7 @@ def _take(executor: actions.ExecutionPort, spec: actions.Take):
         request = make_action_request(executor, checked.source, checked.plan, kind="take", arguments=arguments)
         value = run_dataset_action(request)
         observer.rows = _batch_row_count(value)
+        checked.consumed(rows=observer.rows)
         if spec.format != "rows":
             observer.batches = 1
         observer.complete(limit=spec.limit, format=spec.format)
@@ -155,10 +156,16 @@ def _iter_rows(executor: actions.ExecutionPort, spec: actions.IterRows):
         with action("iter_rows", spec.source, spec.plan, arguments={}) as checked:
             request = make_action_request(executor, checked.source, checked.plan,
                                           kind="iter_rows", arguments={})
-            yield from observe_rows(
+            observed = observe_rows(
                 "iter_rows", run_dataset_action(request),
                 checked.source, checked.plan, executor,
             )
+            try:
+                yield from _checked_delivery(observed, checked, batches=False)
+            except GeneratorExit:
+                # The inner delivery has already closed and confirmed the
+                # actual prefix. Exit the checked action normally after close.
+                pass
 
     return _scoped()
 
@@ -181,11 +188,39 @@ def _iter_batches(executor: actions.ExecutionPort, spec: actions.IterBatches):
                                                      "batch_format": normalized_format,
                                                      "drop_last": drop_last})
             batches = run_dataset_action(request)
-            yield from observe_batches(
+            observed = observe_batches(
                 "iter_batches", batches, checked.source, checked.plan, executor,
             )
+            try:
+                yield from _checked_delivery(observed, checked, batches=True)
+            except GeneratorExit:
+                pass
 
     return _scoped()
+
+
+def _checked_delivery(iterator, checked, *, batches):
+    rows = 0
+    failure = None
+    try:
+        for value in iterator:
+            rows += _batch_row_count(value) if batches else 1
+            yield value
+    except GeneratorExit:
+        raise
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        try:
+            iterator.close()
+        except BaseException as cleanup:
+            if failure is None:
+                raise
+            if cleanup is not failure:
+                failure.add_note('Dataset delivery cleanup also failed: ' + str(cleanup))
+        if failure is None:
+            checked.consumed(rows=rows)
 
 
 def _schema(executor: actions.ExecutionPort, spec: actions.Schema):
