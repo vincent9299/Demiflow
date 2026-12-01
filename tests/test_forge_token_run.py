@@ -20,6 +20,7 @@ def test_sealed_local_token_resource_and_model_execution(root, server):
     # A dependency outside the bound environment cannot silently participate.
     with pytest.raises(ValueError, match='dependencies.*snapshot'):
         custom(root, text.removeprefix('from demiflow import data\n'))
+    assert server['requests'] == []
     _, workspace, _ = ws.load_workspace(root)
     ws.bind_platform(root, expected=workspace['platform']['digest'], extras=['llm', 'tokens'])
     prepared = custom(root, text.removeprefix('from demiflow import data\n'))
@@ -39,3 +40,15 @@ def test_sealed_local_token_resource_and_model_execution(root, server):
     assert result['status'] == 'succeeded', result
     assert len(server['requests']) == len(rows(root, result)) == 2
     assert all(row['answer'] == 'ok' for row in rows(root, result))
+
+
+def test_dependency_preflight_uses_consumed_passive_facts_and_bound_snapshot():
+    from demiflow.forge.runs.native_submission import _require_bound_dependencies
+    from demiflow.forge.schema import ForgeError
+    report = dict(actions=['consume'], edges=[{'from': 'operator', 'to': 'consume'}], value_edges=[],
+        nodes=[{'id': 'operator', 'analysis': {'required_distributions': ['Example_Package']}},
+               {'id': 'unused', 'analysis': {'required_distributions': ['not-in-this-run']}},
+               {'id': 'consume', 'analysis': {}}])
+    _require_bound_dependencies(report, {'dependencies': [{'name': 'example-package', 'status': 'installed'}]})
+    with pytest.raises(ForgeError, match='dependencies.*snapshot'):
+        _require_bound_dependencies(report, {'dependencies': [{'name': 'example-package', 'status': 'missing'}]})

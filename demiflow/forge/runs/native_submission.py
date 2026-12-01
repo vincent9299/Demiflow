@@ -56,6 +56,47 @@ def _read_root_bindings(root, control, contract):
     return bindings
 
 
+def _require_bound_dependencies(report, environment):
+    """Compare original passive requirements to the selected environment snapshot.
+
+    Operator declarations supply distribution names; this host does not infer
+    packages from model/vendor names or import them to discover capabilities.
+    This is the existing metadata assurance, not an installed-file attestation.
+    """
+    from packaging.utils import canonicalize_name
+    # Follow only existing consumed dependencies. Declaring an unused operator
+    # does not make its optional package part of this run's environment.
+    parents = {}
+    for edge in (*report.get('edges', ()), *report.get('value_edges', ())):
+        parents.setdefault(edge['to'], []).append(edge['from'])
+    used = set(report.get('actions', ()))
+    pending = list(used)
+    while pending:
+        for parent in parents.get(pending.pop(), ()):
+            if parent not in used:
+                used.add(parent)
+                pending.append(parent)
+    required = set()
+    for node in report.get('nodes', ()):
+        if node['id'] not in used:
+            continue
+        names = node.get('analysis', {}).get('required_distributions', ())
+        if type(names) not in (tuple, list) or len(names) > 128:
+            raise ForgeError('Operator dependency declaration exceeds its bound')
+        for name in names:
+            if type(name) is not str or not name or len(name) > 128:
+                raise ForgeError('Operator dependency name exceeds its bound')
+            required.add(canonicalize_name(name, validate=True))
+            if len(required) > 128:
+                raise ForgeError('Operator dependency declaration exceeds its bound')
+    available = {canonicalize_name(item['name']) for item in environment['dependencies']
+                 if item.get('status') == 'installed'}
+    missing = required - available
+    if missing:
+        raise ForgeError('Native operator dependencies are outside the bound environment snapshot: '
+                         + ', '.join(sorted(missing)))
+
+
 def inspect_submission(root, *, table_resolver, entry, parameters, limits, explicit_limits=None, source_modules=None, dependencies=None):
     """Fixed disposable worker: original code construction is read-only."""
     from contextlib import redirect_stdout
@@ -71,6 +112,10 @@ def inspect_submission(root, *, table_resolver, entry, parameters, limits, expli
     arguments, tables, targets, _ = resolve_arguments(root, control, parameters, table_resolver=table_resolver)
     from .sequence_permissions import inspect_permissions, pin_passive_sources, permitted_outputs
     permissions, passive = inspect_permissions(root, entry, arguments, tables, targets, control=control)
+    # Include later permitted actions before the first graph can run. This
+    # consumes original owner facts; incomplete inspection grants no new action.
+    environment = (dependencies['environment']['inventory'] if dependencies is not None else platform['environment'])
+    _require_bound_dependencies(passive, environment)
     # The historical checker is deliberately narrower than real compilation.
     # An incomplete report never grants another action. Existing single-action
     # admission remains its exact captured graph with the original runtime cap.

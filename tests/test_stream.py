@@ -17,7 +17,7 @@ from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.journal.run_journal import RunJournal
 
 
-def consume(dataset, **options):
+def _run_with_observations(dataset, **options):
     """Observe the actual driver callback while asserting the public RunResult."""
     observed = []
     result = dataset.run(on_drain=observed.append, **options)
@@ -39,7 +39,7 @@ def test_expand_none_and_set_equality():
                      concurrency=4)
           .map(lambda r: {**r, "v": r["i"] * 2}, concurrency=4,
                      label="second"))
-    stats = consume(ds, log_every=0)
+    stats = _run_with_observations(ds, log_every=0)
     assert stats.emitted == 80          # 20 认缺、40 行各展开 2
     assert stats.stage("second")["in"] == 80
     assert stats.stage("<lambda>")["in"] == 60  # 20 inputs emit no rows
@@ -52,7 +52,7 @@ def test_sync_fn_supported():
         return {**r, "v": r["i"] * 2}
 
     ds = ctx.from_items(items).map(double, concurrency=2)
-    stats = consume(ds)
+    stats = _run_with_observations(ds)
     assert stats.emitted == 10
 
 
@@ -63,7 +63,7 @@ def test_repeated_nodes_keep_distinct_counts_and_processing_times(tmp_path):
         await asyncio.sleep(.01)
         emit(observed, "call", seconds=time.monotonic() - start)
         return row
-    stats = (consume(DataAPI().from_items([{'i':i} for i in range(3)])
+    stats = (_run_with_observations(DataAPI().from_items([{'i':i} for i in range(3)])
              .map(same, concurrency=2)
              .map(same, concurrency=1)))
     assert list(stats.stages) == ['same','same#2']
@@ -93,7 +93,7 @@ def test_unordered_emission_no_head_of_line_blocking(tmp_path):
             gate.touch()
         return row
     start = time.monotonic()
-    stats = consume(ctx.from_items(items).map(op, concurrency=6).map(consume))
+    stats = _run_with_observations(ctx.from_items(items).map(op, concurrency=6).map(consume))
     emit(observed, 'elapsed', seconds=time.monotonic() - start)
     order = [e['value'] for e in events(observed) if e['event'] == 'output']
     assert sorted(order) == list(range(6)) and stats.emitted == 6
@@ -124,7 +124,7 @@ def test_bounded_backpressure(tmp_path):
     ds = (ctx.from_items(items)
           .map(mid, concurrency=4, queue_depth=4)
           .map(slow, concurrency=1))
-    consume(ds)
+    _run_with_observations(ds)
     actual = [e["current"] for e in events(observed)]
     assert len(actual) == 40 and 1 < max(actual) <= 4 + 4            # 深度+并发之外被 put 阻塞挡住
 
@@ -148,7 +148,7 @@ def test_catch_whitelist_miss_and_fatal_terminates(tmp_path):
         return r
 
     ds = ctx.from_items(items).map(flaky, concurrency=4, catch=(Soft,))
-    stats = consume(ds)
+    stats = _run_with_observations(ds)
     assert stats.emitted == 10
     assert sorted(event["row"] for event in events(misses)) == list(range(0, 20, 2))
     assert stats.stage("flaky")["in"] == 20
@@ -161,7 +161,7 @@ def test_catch_whitelist_miss_and_fatal_terminates(tmp_path):
     ds2 = ctx.from_items(items).map(bomb, concurrency=1)
     with pytest.raises(DataflowError, match='fatal') as failure:
         with RunContext.start(tmp_path / 'fatal-run'):
-            consume(ds2)
+            _run_with_observations(ds2)
     assert failure.value.code == 'INTERNAL_PROTOCOL'
     assert 'Hard' in '\n'.join(getattr(failure.value, '__notes__', ()))
     journal = RunJournal(tmp_path / 'fatal-run')
@@ -177,14 +177,14 @@ def test_filter_folding_head_and_between():
           .map(lambda r: {**r, "v": r["i"]}, concurrency=3)
           .filter(lambda r: r["v"] % 4 == 0)                 # 级间后过滤
           .map(lambda r: r, concurrency=3, label="sink"))
-    stats = consume(ds)
+    stats = _run_with_observations(ds)
     assert stats.emitted == 8                  # {0,4,8,...,28} 共 8 个
 
 
 def test_sync_ops_use_the_same_consumer():
     ctx, items = build(5)
     ds = ctx.from_items(items).map(lambda r: r)         # sync 惰性算子
-    assert consume(ds).emitted == 5
+    assert _run_with_observations(ds).emitted == 5
 
 
 def test_on_drain_runs_on_success_and_failure(tmp_path):
@@ -246,7 +246,7 @@ def test_multi_stage_sentinel_drain():
           .map(a, concurrency=5)
           .map(b, concurrency=5)
           .map(c, concurrency=5, label="last"))
-    stats = consume(ds)
+    stats = _run_with_observations(ds)
     assert stats.stage("last")["emitted"] == 100
 
 
@@ -274,7 +274,7 @@ def test_map_async_actor_policy_from_class():
     ctx = DataAPI()
     ds = (ctx.from_items([{"i": i} for i in range(5)])
           .map(Doubler()))
-    stats = consume(ds, log_every=0)
+    stats = _run_with_observations(ds, log_every=0)
     assert stats.emitted == 4
     assert stats.stage("double")["in"] - stats.emitted == 1
     assert stats.stage("double")["in"] == 5
@@ -301,7 +301,7 @@ def test_stage_bound_deps_not_deepcopied(tmp_path):
             return row
         async def aclose(self):
             emit(observed, 'close', count=self.count)
-    stats = consume(DataAPI().from_items([{'i': i} for i in range(4)]).map(Toucher))
+    stats = _run_with_observations(DataAPI().from_items([{'i': i} for i in range(4)]).map(Toucher))
     actual = events(observed)
     assert [e['event'] for e in actual].count('construct') == 1
     assert sorted(e['value'] for e in actual if e['event'] == 'call') == list(range(4))
@@ -317,13 +317,19 @@ def test_map_async_actor_sync_call_and_label_default():
         concurrency = 2
 
         def __call__(self, row):
-            return [row, row] if row["i"] % 2 else None
+            return [row, row] if row["i"] % 2 else []
 
     ctx = DataAPI()
-    ds = ctx.from_items([{"i": i} for i in range(4)]).flat_map(SyncPassthrough())
-    stats = consume(ds)
+    ds = ctx.from_items([{"i": i} for i in range(4)]).flat_map(SyncPassthrough(), concurrency=SyncPassthrough.concurrency)
+    stats = _run_with_observations(ds)
     assert stats.emitted == 4
     assert "SyncPassthrough" in stats.stages      # label 缺省取类名
+    class Single(StreamStage):
+        def __call__(self, row):
+            return row
+    assert _run_with_observations(ctx.from_items([{'i': 1}]).map(Single())).emitted == 1
+    with pytest.raises(ValueError, match='label'):
+        ctx.from_items([{'i': 1}]).map(Single(), label='')
 
 
 def test_stage_aclose_lifecycle_hook(tmp_path):
@@ -348,7 +354,7 @@ def test_stage_aclose_lifecycle_hook(tmp_path):
             return row
 
     ctx = DataAPI()
-    (consume(ctx.from_items([{"i": 1}])
+    (_run_with_observations(ctx.from_items([{"i": 1}])
      .map(Plain()).map(Resourced())))
     assert [e["owner"] for e in events(closed)] == ["res"]
 
@@ -367,7 +373,7 @@ def test_queue_factory_transport_seam(tmp_path):
     with pytest.raises(TypeError, match='queue_factory'):
         DataAPI().from_iter(source).map(lambda row: row).run(queue_factory=forbidden_factory)
     assert not factories and not events(observed)
-    stats = consume(DataAPI().from_items([{'i': i} for i in range(5)]).map(
+    stats = _run_with_observations(DataAPI().from_items([{'i': i} for i in range(5)]).map(
         lambda row: row, concurrency=2))
     assert stats.emitted == 5
     assert stats.metrics['diagnostics']['availability'] == 'disabled'
@@ -395,7 +401,7 @@ def test_map_async_plain_class_partial_fields():
             hit.append(row["i"])
             return row
 
-    stats = (consume(ctx.from_items([{"i": i} for i in range(4)])
+    stats = (_run_with_observations(ctx.from_items([{"i": i} for i in range(4)])
              .map(PlainActor())
              .map(PartialCatch())))
     assert stats.emitted == 3                     # 漏字段没有误判 fn 路径
@@ -414,7 +420,7 @@ def test_hard_timeout_counts_miss_not_fatal():
 
     ds = ctx.from_items(items).map(
         hang, concurrency=2, hard_timeout=0.1, label="hang")
-    stats = consume(ds)
+    stats = _run_with_observations(ds)
     assert stats.stage("hang")["in"] == 6
     assert stats.emitted == 0
 
@@ -427,7 +433,7 @@ def test_stall_watchdog_raises():
         await asyncio.sleep(3600)
 
     ds = ctx.from_items(items).map(hang, concurrency=2, label="hang")
-    with pytest.raises(StallError, match=r'no observed progress for 0\.6s; \d+ input rows observed'):
+    with pytest.raises(StallError, match=r'no observed progress for 0\.6s; (?:None|\d+) input rows observed'):
         ds.run(stall_timeout=0.6)
 
 
@@ -437,13 +443,14 @@ def test_batch_map_count_trigger_and_expand():
     ds = (ctx.from_items(items)
           .map_batches(lambda bs: [{"i": r["i"], "b": len(bs)} for r in bs],
                      batch_size=5, label="meta", batch_format='rows'))
-    stats = consume(ds)
+    stats = _run_with_observations(ds)
     assert stats.emitted == 20
     assert stats.stage("meta")["in"] == 20
     assert stats.stage("meta")["emitted"] == 20
 
 
-def test_batch_map_time_flush_and_tail(tmp_path):
+@pytest.mark.parametrize('flush_interval', [None, 0.05])
+def test_batch_map_time_flush_and_tail(tmp_path, flush_interval):
     """U2：时间窗触发 + EOF 尾批（20 条 max_batch=7 → 2 满批+尾 6）。"""
     ctx, items = build(20)
     observed = str(tmp_path / "batches.jsonl")
@@ -453,12 +460,16 @@ def test_batch_map_time_flush_and_tail(tmp_path):
         return bs
 
     ds = ctx.from_items(items).map_batches(
-        meta, batch_size=7, flush_interval=0.05, label="meta", batch_format='rows')
-    stats = consume(ds)
+        meta, batch_size=7, flush_interval=flush_interval, label="meta", batch_format='rows')
+    stats = _run_with_observations(ds)
     assert stats.emitted == 20
     batches = [e["count"] for e in events(observed)]
     assert sum(batches) == 20
-    assert 6 in batches          # 尾批被刷出（EOF 触发）
+    assert all(1 <= count <= 7 for count in batches)
+    if flush_interval is None:
+        assert batches == [7, 7, 6]  # finite EOF must flush the exact final remainder
+    # With the original timer enabled, earlier flushes may change the final
+    # remainder; all actual input rows must still be delivered exactly once.
 
 
 def test_batch_map_whole_batch_miss_recorded(tmp_path):
@@ -472,7 +483,7 @@ def test_batch_map_whole_batch_miss_recorded(tmp_path):
 
     ds = ctx.from_items(items).map_batches(
         boom, batch_size=5, catch=(ValueError,), label="meta", batch_format='rows')
-    stats = consume(ds)
+    stats = _run_with_observations(ds)
     assert stats.emitted == 0
     assert [event["values"] for event in events(observed)] == [list(range(5)), list(range(5, 10))]
     assert stats.metrics["diagnostics"]["availability"] == "disabled"

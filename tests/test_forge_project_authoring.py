@@ -31,17 +31,17 @@ def candidate(initialized, tmp_path):
 
 
 def test_interrupted_registration_rechecks_and_completes(candidate, monkeypatch):
-    write = project.write_control
+    write = project.publish_project_control
     def before_manifest(path, *args, **kwargs):
         if path.name == 'workspace.json':
             raise OSError('interrupted')
         return write(path, *args, **kwargs)
     with monkeypatch.context() as patch:
-        patch.setattr(development_check, 'write_control', before_manifest)
+        patch.setattr(project, 'publish_project_control', before_manifest)
         with pytest.raises(OSError, match='interrupted'):
             development_check.register_flow(candidate, 'flows/counts.py:run')
     default = candidate / 'configs/counts.json'
-    assert json.loads(default.read_bytes()) == {'format': 'demiflow_forge_flow_parameters_v2', 'arguments': {}}
+    assert json.loads(default.read_bytes()) == {}
     assert project.load_project(candidate)[1]['entries'] == {}
     assert development_check.register_flow(candidate, 'flows/counts.py:run')['status'] == 'registered'
     assert development_check.register_flow(candidate, 'flows/counts.py:run')['status'] == 'unchanged'

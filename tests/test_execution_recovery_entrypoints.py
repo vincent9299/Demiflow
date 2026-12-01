@@ -82,19 +82,25 @@ def test_lying_commit_without_inspect_proof_cannot_advance(tmp_path):
                     'data': {'written_rows': 1}}
     target = LyingSink(tmp_path / 'unproven.json')
     def execute(): return data.from_items([{'x':1}]).map(observed).write(target, mode='write').run()
-    with pytest.raises(UnresolvedCommit, match='inspect evidence') as first:
+    with pytest.raises(DataflowError, match='UNKNOWN_EFFECT') as first:
         with RunContext.start(tmp_path / 'run') as run:
             reference=run.ref
             execute()
     assert isinstance(first.value,DataflowError)
     assert first.value.code=='UNKNOWN_EFFECT' and not first.value.retryable
-    fact = RunJournal(tmp_path / 'run').execution_commits('action-1')[0]
+    journal = RunJournal(tmp_path / 'run')
+    with journal._connection() as db:
+        scope, = db.execute('SELECT scope_id FROM runtime_commit_scopes WHERE parent_action_id=?',
+                            ('action-1',)).fetchall()
+    fact, = journal.execution_commits(scope[0])
     assert fact['status'] == 'prepared' and not fact['receipts']
-    with pytest.raises(UnresolvedCommit,match='inspect evidence') as resumed:
+    assert journal.execution_action('action-1')['result'] is None
+    with pytest.raises(DataflowError, match='UNKNOWN_EFFECT') as resumed:
         with RunContext.resume(reference): execute()
     assert isinstance(resumed.value,DataflowError)
     assert resumed.value.code=='UNKNOWN_EFFECT' and not resumed.value.retryable
-    assert RunJournal(tmp_path/'run').execution_commits('action-1')[0]==fact
+    assert journal.execution_commits(scope[0]) == [fact]
+    assert journal.execution_action('action-1')['result'] is None
     assert calls.read_text().splitlines()==['commit']
     assert inputs.read_text().splitlines()==['row']
 
@@ -132,7 +138,7 @@ def test_checker_rejects_the_same_retired_checkpoint_before_execution(tmp_path):
     catalog = inspect_modules(['demiflow.data'], Path(data.__file__).resolve().parents[1], LIMITS)
     _, report, arguments = inspect_checkpoint(tmp_path, catalog)
     assert report['status'] == 'incomplete'
-    assert any('public platform API' in str(item) for item in report['diagnostics'])
+    assert any('native APIs or checked flow helpers' in str(item) for item in report['diagnostics'])
     assert not hasattr(data, 'open_checkpoint') and not hasattr(data, 'read_checkpoint')
     assert not Path(arguments['stage']).exists()
     assert not Path(arguments['target']).exists()
