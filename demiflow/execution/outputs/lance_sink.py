@@ -55,7 +55,6 @@ class LanceSink(Datasink):
         self.exact_merge_source = exact_merge_source
         self.schema_merge_disk_bytes = schema_merge_disk_bytes
         self.root = self.run.directory / "materializations" / action.action_id / "lance"
-        self.target_binding = bind_lance_target(self.run, action.action_id, spec)
 
     def write(self, blocks, context):
         raise RecoveryContractError("Lance sink requires the native commit protocol")
@@ -67,7 +66,10 @@ class LanceSink(Datasink):
             base = current.resolved_version
         except LanceResourceNotFound:
             base = None
-        if base != self.target_binding['base_version']:
+        # Only preparation can establish a missing target binding. Read-only
+        # historical inspection constructs this adapter without writing facts.
+        target_binding = bind_lance_target(self.run, self.action.action_id, self.spec)
+        if base != target_binding['base_version']:
             raise LanceWriteConflict('Lance target changed after its original admission')
         if self.spec.mode == "create" and base is not None:
             raise LanceWriteConflict("Create target already exists")
