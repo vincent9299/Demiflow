@@ -273,7 +273,14 @@ def owned_control_memory(value, *, maximum, unique=False):
 
     if type(maximum) is not int or maximum <= 0:
         raise ValueError('Control metadata requires its original byte ceiling')
-    result = visit(value, 0) + (256 if seen is not None else 0)
-    if result > maximum:
-        raise DataflowError('BUDGET_EXCEEDED', 'Control metadata exceeds original resident room')
-    return result
+    try:
+        result = visit(value, 0) + (256 if seen is not None else 0)
+        if result > maximum:
+            raise DataflowError('BUDGET_EXCEEDED', 'Control metadata exceeds original resident room')
+        return result
+    finally:
+        # Recursive closures otherwise retain their identity workspace until
+        # cyclic GC. This completed measurement has no future consumer.
+        visit = None
+        if seen is not None:
+            seen.clear()

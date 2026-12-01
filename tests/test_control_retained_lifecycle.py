@@ -102,3 +102,21 @@ def test_no_release_can_fit_current_state_and_rpc_refuses_before_dispatch(tmp_pa
             env.service._control_ingress = None
             owner.close()
         assert not any(budget.usage().values())
+
+
+def test_completed_retained_walk_drops_identity_workspace_without_cycle_gc():
+    import subprocess
+    code = '''
+import gc, tracemalloc
+from demiflow.execution.contracts.control_memory import owned_control_memory
+values = [str(index) * 20 for index in range(2000)]
+gc.disable()
+tracemalloc.start()
+for _ in range(12):
+    owned_control_memory(values, maximum=1 << 20, unique=True)
+current, peak = tracemalloc.get_traced_memory()
+assert peak > 100000, (current, peak)
+assert current < 32000, (current, peak)
+'''
+    result = subprocess.run([sys.executable, '-B', '-c', code], capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stdout + result.stderr
