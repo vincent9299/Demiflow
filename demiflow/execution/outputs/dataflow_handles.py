@@ -655,7 +655,7 @@ class StoredMaterializedHandle:
         from demiflow.execution.storage.arrow_payload import ArrowBatchCache
         from demiflow.execution.contracts.record_codec import is_arrow_record
         arrow = ArrowBatchCache(self._store, self._bounds)
-        from demiflow.execution.storage.segments import segment_refs
+        from demiflow.execution.storage.segments import segment_refs, RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA
         from demiflow.execution.contracts.record_codec import decode_frame, decode_document, line_limit, read_chunk_bytes
         from demiflow.execution.storage.streams import frame_stream
         try:
@@ -663,12 +663,12 @@ class StoredMaterializedHandle:
                         for leaf in segment_refs(self._store, block, self._bounds)):
                 stream = (frame_stream(self._store.read(ref, max_bytes=max(1, ref.size_bytes),
                     chunk_bytes=read_chunk_bytes(self._bounds)), self._bounds)
-                    if ref.media_type == "application/x-demiflow-records-v3" else
+                    if ref.media_type in (RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA) else
                     _ChunkStream(self._store.read(ref, max_bytes=max(1, ref.size_bytes))))
                 try:
                     while True:
                         try:
-                            if ref.media_type == "application/x-demiflow-records-v3":
+                            if ref.media_type in (RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA):
                                 line = stream.readline(line_limit(self._bounds))
                                 if not line:
                                     break
@@ -696,7 +696,7 @@ class StoredMaterializedHandle:
                             raise _error("CORRUPT_ARTIFACT", "materialized row count differs")
                         if with_schema:
                             schema = (schemas.read(record.schema_ref)
-                                      if ref.media_type == "application/x-demiflow-records-v3" else None)
+                                      if ref.media_type in (RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA) else None)
                             yield row, schema
                         else:
                             yield row
