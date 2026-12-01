@@ -343,7 +343,35 @@ def _predicate_owners(predicate):
     return (predicate,)
 
 
+def validate_model_pending_restore(owner, pending):
+    """Check original pending-call proof before any recovered invocation starts.
+
+    The original pending image contains input/scope/emitted metadata only. It
+    proves neither a model response nor that an external call was never sent.
+    Offline delivery can read its explicitly sealed input store; private
+    delivery keeps its existing attempt-only refusal in the ordinary binder.
+    """
+    if not pending:
+        return
+    recovery = getattr(owner, '_native_recovery', None)
+    if recovery is None:
+        recovery = getattr(getattr(owner, '_runtime', None), 'native_recovery', None)
+    if isinstance(recovery, (RemotePromptRecovery, RemoteEmbeddingRecovery)):
+        recovery.validate_pending_restore(pending)
+
+
 class _PromptRecoveryMethods:
+    def validate_pending_restore(self, pending):
+        if not pending:
+            return
+        options = getattr(getattr(self.actor, '_runtime', None), 'options', None) or {}
+        if set(options) in ({'offline_dir'}, {'offline_store'}):
+            # The driver still verifies the original sealed occurrence/model
+            # and the exact offline result before returning any value.
+            return
+        raise DataflowError('UNKNOWN_EFFECT',
+            'Original pending model invocation has no confirmed response or unsent proof. Start a new run.')
+
     def delivery_trace(self, trace):
         """Keep native call_output bound to its original provider execution.
 
@@ -408,6 +436,11 @@ class _PromptRecoveryMethods:
 
 
 class _EmbeddingRecoveryMethods:
+    def validate_pending_restore(self, pending):
+        if pending:
+            raise DataflowError('UNKNOWN_EFFECT',
+                'Original pending model invocation has no confirmed response or unsent proof. Start a new run.')
+
     def bind_actor(self):
         # A private SQLite journal is a second budget authority; refuse it
         # explicitly instead of silently dual-writing. The run owns the writer.

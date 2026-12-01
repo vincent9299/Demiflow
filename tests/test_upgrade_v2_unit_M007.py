@@ -10,7 +10,7 @@ from demiflow.execution.contracts.recovery_contract import RecoveryContractError
 from demiflow.execution.worker.row_scope import RowScope, set_row_scope
 from demiflow.embeddings.runtime import EmbeddingActor
 from demiflow.embeddings.model import EmbeddingModel
-from demiflow.execution.operator_bindings.dataflow_model_journal import NativeEmbeddingRecovery
+from driver_operator_test_support import bound_embedding, remote_embedding
 from demiflow.operator_llm.journal import RequestRecord, canonical
 
 
@@ -34,11 +34,9 @@ def _response():
                                     'model': 'm', 'usage': {}})
 
 
-def test_exchange_reserves_persists_reuses_and_tracks_inflight(tmp_path):
-    with RunContext.start(tmp_path / 'run', limits={'max_requests': 5}) as run:
-        actor = _actor()
-        action = SimpleNamespace(context=run, action_id='act-1', object_sinks={})
-        rec = actor._native_recovery = NativeEmbeddingRecovery(actor, action, 'node')
+def test_exchange_reserves_each_fresh_send_and_tracks_inflight(tmp_path):
+    actor = _actor()
+    with bound_embedding(tmp_path, actor) as (run, rec):
         sent, inflight_seen = [], []
 
         def handler(request):
@@ -52,19 +50,21 @@ def test_exchange_reserves_persists_reuses_and_tracks_inflight(tmp_path):
             set_row_scope(RowScope('occ-1'))
             try:
                 request, encoded = _request(actor)
-                record, call = await actor._exchange(request, encoded, {})
+                record, call = await actor._exchange(request, encoded)
                 assert call['reused'] is False
                 assert len(sent) == 1
                 assert run.journal.budget_consumed('requests') == 1
-                assert run.journal.budget_consumed('requests-' + identity('node')) == 1
+                assert run.journal.budget_consumed('requests-' + identity('occurrence')) == 1
                 # The real fresh Task was registered while the request ran.
                 assert len(inflight_seen[0]) == 1
                 assert rec.inflight == {}  # removed after work finished
-                # A persisted response is reused without fresh dispatch or quota.
-                record2, call2 = await actor._exchange(request, encoded, {})
-                assert call2['reused'] is True
-                assert len(sent) == 1
-                assert run.journal.budget_consumed('requests') == 1
+                # Default output is not a replay store: another send costs another reservation.
+                record2, call2 = await actor._exchange(request, encoded)
+                assert call2['reused'] is False
+                assert len(sent) == 2
+                assert run.journal.budget_consumed('requests') == 2
+                with run.journal._connection() as db:
+                    assert db.execute("SELECT 1 FROM sqlite_master WHERE name='calls'").fetchone() is None
             finally:
                 set_row_scope(None)
                 await actor.aclose()
@@ -73,10 +73,8 @@ def test_exchange_reserves_persists_reuses_and_tracks_inflight(tmp_path):
 
 
 def test_exchange_native_budget_exhaustion_blocks_fresh(tmp_path):
-    with RunContext.start(tmp_path / 'run', limits={'max_requests': 5}) as run:
-        actor = _actor(max_requests=1)
-        action = SimpleNamespace(context=run, action_id='act-1', object_sinks={})
-        actor._native_recovery = NativeEmbeddingRecovery(actor, action, 'node')
+    actor = _actor(max_requests=1)
+    with bound_embedding(tmp_path, actor) as (run, rec):
         sent = []
 
         def handler(request):
@@ -89,11 +87,11 @@ def test_exchange_native_budget_exhaustion_blocks_fresh(tmp_path):
             request, encoded = _request(actor)
             try:
                 set_row_scope(RowScope('occ-1'))
-                await actor._exchange(request, encoded, {})
+                await actor._exchange(request, encoded)
                 assert len(sent) == 1
                 set_row_scope(RowScope('occ-2'))
                 with pytest.raises(RecoveryContractError, match='Execution budget exhausted'):
-                    await actor._exchange(request, encoded, {})
+                    await actor._exchange(request, encoded)
                 assert len(sent) == 1  # second occurrence never dispatched
             finally:
                 set_row_scope(None)
@@ -106,7 +104,7 @@ def test_exchange_requires_row_scope(tmp_path):
     with RunContext.start(tmp_path / 'run', limits={'max_requests': 5}) as run:
         actor = _actor()
         action = SimpleNamespace(context=run, action_id='act-1', object_sinks={})
-        actor._native_recovery = NativeEmbeddingRecovery(actor, action, 'node')
+        actor._native_recovery = remote_embedding(actor, action, 'node')
 
         async def exercise():
             await actor.astart()
@@ -115,7 +113,7 @@ def test_exchange_requires_row_scope(tmp_path):
             set_row_scope(None)
             try:
                 with pytest.raises(RecoveryContractError, match='source occurrence'):
-                    await actor._exchange(request, encoded, {})
+                    await actor._exchange(request, encoded)
             finally:
                 await actor.aclose()
 

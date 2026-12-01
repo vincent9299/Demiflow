@@ -36,7 +36,7 @@ def interrupted_run(location, *, resume=False):
 
 
 @contextmanager
-def service(run, *, pending=4):
+def service(run, *, pending=4, prepare=None):
     from demiflow.planning.dataflow_policy import resolve_runtime_policy
     policy, bounds = resolve_runtime_policy({}, run.limits, provider='local')
     bounds = replace(bounds, max_pending_events=pending)
@@ -46,12 +46,14 @@ def service(run, *, pending=4):
     store = RunArtifactStore(root=run.directory / '.dataflow-store', store_id='native-store', journal=port, bounds=bounds)
     authority = DriverJournalService(action, store=store, bounds=bounds)
     authority.bind_recovery_policy(policy)
-    grant = store.put(iter([b'grant']), max_bytes=5, media_type='text/plain')
-    lease = WorkerLease(allocation_id=f'worker-{run.attempt}', boot_id=f'boot-{run.attempt}', stage_id='stage-1', partition_ids=('p0',),
-                        host_id='host-1', endpoint_ref='ep-1', grant_ref=grant,
-                        expires_at_ms=int(time.time()*1000)+60000)
-    authority.register_worker(lease, ('node-1',))
     try:
+        if prepare is not None:
+            prepare(authority)
+        grant = store.put(iter([b'grant']), max_bytes=5, media_type='text/plain')
+        lease = WorkerLease(allocation_id=f'worker-{run.attempt}', boot_id=f'boot-{run.attempt}', stage_id='stage-1', partition_ids=('p0',),
+                            host_id='host-1', endpoint_ref='ep-1', grant_ref=grant,
+                            expires_at_ms=int(time.time()*1000)+60000)
+        authority.register_worker(lease, ('node-1',))
         yield authority, store, lease
     finally:
         authority.close(deadline_ms=1000)
