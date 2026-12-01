@@ -73,3 +73,29 @@ def test_arrow_terminal_remains_exact_original_artifact_variant():
     exchange.terminal(value['delivery_id'],p,payload=value,work_id='a'*64,assignment_epoch=1,receiver=controller)
     exchange.acknowledge(value['delivery_id'],controller,producer_partition='p',consumed_rows=4,admitted=True,released=True)
     assert not exchange._inflight and exchange.snapshot_acks()[0]==4
+
+
+def test_restored_issued_tail_does_not_invent_eoi_or_consumption():
+    exchange = DeliveryExchange()
+    spec = SimpleNamespace(edge_id='e'*64, route_epoch=1, producer_partitions=('p',),
+                           consumer_partitions=('c', 'empty'), mode='durable_incremental')
+    exchange.restore_target_progress(spec, 'p', {'c': 3})
+    assert not exchange.edge_eoi and not exchange._target_eoi
+    assert not exchange._inflight and not exchange.satisfied_inputs
+    eoi = dict(scope='edge', edge_id=spec.edge_id, producer_partition='p',
+               target_partition='c', route_epoch=1, last_route_sequence=3)
+    for wrong in (None, 2, 4):
+        with pytest.raises(DataflowError, match='issued target'):
+            tuple(exchange.relay_edge_eoi(dict(eoi, last_route_sequence=wrong), spec, {}, parking=True))
+    assert not tuple(exchange.relay_edge_eoi(eoi, spec, {}, parking=True))
+    assert not exchange.edge_eoi  # The other original target still needs its own EOI.
+    tuple(exchange.relay_edge_eoi(dict(eoi, target_partition='empty', last_route_sequence=None),
+                                 spec, {}, parking=True))
+    assert exchange.edge_eoi == {(spec.edge_id, 'p')}
+    exchange.restore_target_progress(spec, 'p', {'c': 2})
+    assert exchange._target_last[(spec.edge_id, 'p', 'c')] == 3
+    with pytest.raises(DataflowError, match='completed tail'):
+        exchange.restore_target_progress(spec, 'p', {'c': 4})
+    for producer, tails in [('other', {'c': 3}), ('p', {'foreign': 3}), ('p', {'c': True})]:
+        with pytest.raises(DataflowError, match='original channel'):
+            exchange.restore_target_progress(spec, producer, tails)

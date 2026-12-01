@@ -636,6 +636,26 @@ class DeliveryExchange:
         for target, command in self.replay_stopped_outputs(by_partition, exchanges):
             target.send_business(command)
 
+    def restore_target_progress(self, spec, producer, tails):
+        """Restore issued ordinals from a verified original worker frontier.
+
+        A parked producer can restart after its last data block but before EOI.
+        This restores only the observed output coordinate, never consumption,
+        physical release or end of input. Older images cannot rewind a live
+        coordinate when the same owner is revisited during phase rotation.
+        """
+        if (producer not in spec.producer_partitions or type(tails) is not dict
+                or not set(tails) <= set(spec.consumer_partitions)
+                or any(type(last) is not int or not 0 <= last < 2**63 for last in tails.values())):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Restored output progress differs from its original channel')
+        for target, last in tails.items():
+            key = spec.edge_id, producer, target
+            previous = self._target_last.get(key)
+            if previous is None or last > previous:
+                if key in self._target_eoi:
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Restored progress exceeds the original completed tail')
+                self._target_last[key] = last
+
     def restore_target_eoi(self, payloads):
         """Install only already verified original per-target recovery evidence."""
         for payload in payloads:

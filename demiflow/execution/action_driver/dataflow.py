@@ -2020,6 +2020,11 @@ class DataflowExecution:
             frontier = read_worker_frontier(contribution, partition, self._store,
                 self._bounds, image=image, physical=self._physical)
             self._exchange.observe_finished_ports(partition, frontier)
+            for edge_id, tails in frontier.get('transport_tails', {}).items():
+                spec = edges.get(edge_id)
+                if spec is None or spec.mode == 'finite_sealed':
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Recovered output progress lacks its original exchange')
+                self._exchange.restore_target_progress(spec, partition, tails)
             for edge_id in frontier.get('emitted_eoi', ()):
                 spec = edges.get(edge_id)
                 if spec is not None and spec.mode != 'finite_sealed' and partition in spec.producer_partitions:
