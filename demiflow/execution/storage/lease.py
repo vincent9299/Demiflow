@@ -12,12 +12,125 @@ import secrets
 import stat
 import threading
 import time
+from collections.abc import Mapping
+from types import MappingProxyType
 
 from ..contracts.dataflow_errors import DataflowError
 
 _LOCAL = threading.local()
 NAME = '.published-objects.lock'
 HEADER = '.published-objects.v1'
+
+
+def validate_reclamation_binding(binding, *, store_id):
+    """Freeze a closed provider claim; this does not attest its capabilities."""
+    from ..contracts.recovery_contract import identifier, identity, document, RecoveryContractError
+    if binding is None:
+        return None
+    try:
+        identifier(store_id)
+        if not isinstance(binding, Mapping) or set(binding) != {
+                'reclamation_protocol', 'root_identity', 'capability_digest'}:
+            raise ValueError('binding fields')
+        protocol, root = binding['reclamation_protocol'], binding['root_identity']
+        if protocol != 'shared-posix-object-lease-v1' or not isinstance(root, Mapping) or set(root) != {
+                'schema', 'provider_id', 'store_id', 'host_ids', 'root_v2', 'object_identity', 'semantics'}:
+            raise ValueError('provider protocol or root fields')
+        if (root['schema'] != 'demiflow.shared_posix_reclamation.v1' or root['store_id'] != store_id
+                or root['object_identity'] != 'root_nonce_inode_digest_v1'):
+            raise ValueError('root binding')
+        identifier(root['provider_id'])
+        hosts = root['host_ids']
+        if type(hosts) not in (list, tuple) or not 0 < len(hosts) <= 1024:
+            raise ValueError('host count')
+        for host in hosts:
+            identifier(host)
+        if list(hosts) != sorted(set(hosts)):
+            raise ValueError('hosts must be ordered and unique')
+        original = validate_identity(root['root_v2'])
+        if len(original) != 5:
+            raise ValueError('root protocol must be v2')
+        semantics = root['semantics']
+        if not isinstance(semantics, Mapping) or set(semantics) != {
+                'stable_cross_host_identifiers', 'coherent_flock', 'atomic_link', 'atomic_rename', 'durable_fsync'}:
+            raise ValueError('provider semantics fields')
+        if any(value is not True for value in semantics.values()):
+            raise ValueError('provider must declare every required semantic')
+        root = {**root, 'host_ids': list(hosts), 'root_v2': list(original), 'semantics': dict(semantics)}
+        plain = dict(reclamation_protocol=protocol, root_identity=root,
+                     capability_digest=binding['capability_digest'])
+        document(plain, maximum=65536)  # Closed shape has depth at most four.
+        if plain['capability_digest'] != identity([protocol, root]):
+            raise ValueError('capability digest')
+        root.update(host_ids=tuple(hosts), root_v2=original, semantics=MappingProxyType(dict(semantics)))
+        return MappingProxyType({**plain, 'root_identity': MappingProxyType(root)})
+    except (KeyError, TypeError, ValueError, RecoveryContractError) as exc:
+        raise DataflowError('INVALID_CONTRACT', 'Invalid artifact reclamation binding') from exc
+
+
+class ObjectFileLease:
+    """Lock the actual content descriptor, independent of the run-wide lease.
+
+    EX is a physical observation only. The original journal must separately
+    authorize reclamation; owning this descriptor never permits a refund.
+    """
+    def __init__(self, *, path, expected_size, exclusive=False, expected_inode=None,
+                 expected_object_version=None):
+        from .objects import _no_symlink
+        self.fd = None
+        if type(expected_size) is not int or expected_size < 0 or type(exclusive) is not bool:
+            raise DataflowError('INVALID_CONTRACT', 'Invalid artifact object lease extent')
+        if expected_inode is not None and (type(expected_inode) is not tuple or len(expected_inode) != 2
+                or any(type(value) is not int or value < 0 for value in expected_inode)):
+            raise DataflowError('INVALID_CONTRACT', 'Invalid artifact object inode witness')
+        # Cross-host deletion is enabled only after the provider's version
+        # proof is wired through the original journal. Never accept an opaque
+        # claimed version as though a local flock had verified it.
+        if expected_object_version is not None:
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Artifact object version proof is not bound')
+        self.path, self.size, self.exclusive = Path(path), expected_size, exclusive
+        _no_symlink(self.path)
+        fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            held = os.fstat(fd)
+            if not stat.S_ISREG(held.st_mode):
+                raise DataflowError('INVALID_CONTRACT', 'Artifact object is not a regular file')
+            try:
+                fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise DataflowError('CAPACITY_PENDING', 'Artifact object has a live physical lease', retryable=True) from exc
+            self.fd, self.inode = fd, (held.st_dev, held.st_ino)
+            if expected_inode is not None and self.inode != expected_inode:
+                raise DataflowError('FENCED', 'Artifact object inode differs from its original witness')
+            self.check()
+        except BaseException:
+            self.fd = None
+            os.close(fd)
+            raise
+
+    def check(self, *, path=None, require_visible=True):
+        if self.fd is None:
+            raise DataflowError('FENCED', 'Artifact object lease is closed')
+        held = os.fstat(self.fd)
+        if not stat.S_ISREG(held.st_mode) or (held.st_dev, held.st_ino) != self.inode:
+            raise DataflowError('FENCED', 'Artifact object lease inode changed')
+        if held.st_size != self.size:
+            raise DataflowError('INVALID_CONTRACT', 'artifact size differs from its reference')
+        if require_visible:
+            try:
+                visible = (self.path if path is None else Path(path)).lstat()
+            except FileNotFoundError as exc:
+                raise DataflowError('FENCED', 'Artifact object lease path disappeared') from exc
+            if not stat.S_ISREG(visible.st_mode) or (visible.st_dev, visible.st_ino) != self.inode:
+                raise DataflowError('FENCED', 'Artifact object lease path changed')
+
+    def close(self):
+        if self.fd is not None:
+            fd, self.fd = self.fd, None
+            os.close(fd)
+
+    def __del__(self):
+        self.close()
 
 
 def validate_identity(value):

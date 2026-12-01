@@ -74,7 +74,14 @@ def _sync_directory(path):
 
 
 class RunArtifactStore:
-    def __init__(self, *, root: Path, store_id: str, journal: "ArtifactAuthorityPort", bounds: "Bounds", readonly: bool = False):
+    def __init__(self, *, root: Path, store_id: str, journal: "ArtifactAuthorityPort", bounds: "Bounds", readonly: bool = False,
+                 reclamation_binding=None):
+        from .lease import validate_reclamation_binding
+        self._reclamation_binding = validate_reclamation_binding(reclamation_binding, store_id=store_id)
+        if self._reclamation_binding is not None:
+            from ..contracts.recovery_contract import document
+            from ..contracts.dataflow_codec import _thaw_json
+            document(_thaw_json(self._reclamation_binding), maximum=bounds.max_control_bytes)
         self._bounds = bounds
         self._io_gate = StoreIOGate()
         self._resumed_storage_facts = None
@@ -89,6 +96,10 @@ class RunArtifactStore:
         try:
             self._initialize(root=root, store_id=store_id, journal=journal,
                              bounds=bounds, readonly=readonly)
+            if (self._reclamation_binding is not None and
+                    self._reclamation_binding['root_identity']['root_v2'] != self._lease_identity):
+                self.close()
+                raise DataflowError('FENCED', 'Artifact reclamation claim differs from the original root')
         except BaseException:
             _release_files(self._file_state,initial_slots,initial_limit)
             raise
@@ -408,6 +419,32 @@ class RunArtifactStore:
     def root(self) -> Path:
         return self._root
 
+    @property
+    def reclamation_binding(self):
+        return self._reclamation_binding
+
+    @contextmanager
+    def _object_access(self, ref, *, object_lease=None):
+        """Borrow a verified content descriptor within the caller's FD window."""
+        from .lease import ObjectFileLease, protocol_identity
+        path = self._object_path(ref)
+        if object_lease is not None:
+            if type(object_lease) is not ObjectFileLease or object_lease.size != ref.size_bytes:
+                raise DataflowError('INVALID_CONTRACT', 'Artifact read has a different object lease')
+            object_lease.check(path=path)
+            yield object_lease
+            return
+        # Read the actual header under the surrounding root SH. A readonly
+        # view created before capability binding must not bypass v2 locks.
+        if len(protocol_identity(self._root) or ()) != 5:
+            yield None  # v1 retains its original quiescent root protocol.
+            return
+        lease = ObjectFileLease(path=path, expected_size=ref.size_bytes)
+        try:
+            yield lease
+        finally:
+            lease.close()
+
     def _object_path(self, ref: ArtifactRef) -> Path:
         identifier(ref.digest)
         identifier(ref.store_id)
@@ -578,7 +615,7 @@ class RunArtifactStore:
             for _ in self._read(ref, max_bytes=max(1, ref.size_bytes), destination=destination):
                 pass
 
-    def _read(self, ref, *, max_bytes, chunk_bytes=None, destination=None):
+    def _read(self, ref, *, max_bytes, chunk_bytes=None, destination=None, object_lease=None):
         if type(max_bytes) is not int or max_bytes <= 0:
             raise DataflowError("INVALID_CONTRACT", "max_bytes must be a positive int")
         if ref.size_bytes > max_bytes:
@@ -590,40 +627,49 @@ class RunArtifactStore:
         elif type(chunk_bytes) is not int or not 1 <= chunk_bytes <= maximum_chunk:
             raise DataflowError('INVALID_CONTRACT', 'read chunk_bytes must be within the original chunk bound')
         try:
-            stat = path.stat()
-        except FileNotFoundError:
-            raise DataflowError("UNKNOWN_EFFECT", "artifact is definitely absent")
+            with self._object_access(ref, object_lease=object_lease) as lease:
+                fd = lease.fd if lease is not None else os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+                try:
+                    held = os.fstat(fd)
+                    if not stat.S_ISREG(held.st_mode):
+                        raise DataflowError('INVALID_CONTRACT', 'Artifact object is not a regular file')
+                    if held.st_size != ref.size_bytes:
+                        raise DataflowError('INVALID_CONTRACT', 'artifact size differs from its reference')
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    target = memoryview(destination) if destination is not None else None
+                    try:
+                        with os.fdopen(fd, 'rb', buffering=0, closefd=False) as stream:
+                            digest, total = hashlib.sha256(), 0
+                            while True:
+                                remaining = ref.size_bytes - total
+                                count = min(chunk_bytes, remaining) if remaining else 1
+                                if target is None or not remaining:
+                                    chunk = stream.read(count)
+                                else:
+                                    part = target[total:total + count]
+                                    chunk = part[:stream.readinto(part)]
+                                if not chunk:
+                                    break
+                                total += len(chunk)
+                                if total > ref.size_bytes:
+                                    raise DataflowError('INVALID_CONTRACT', 'artifact grew beyond its reference')
+                                digest.update(chunk)
+                                yield chunk
+                                del chunk
+                            if total != ref.size_bytes or digest.hexdigest() != ref.digest:
+                                raise DataflowError('INVALID_CONTRACT', 'artifact bytes do not match its reference')
+                            if lease is not None:
+                                lease.check()
+                    finally:
+                        if target is not None:
+                            target.release()
+                finally:
+                    if lease is None:
+                        os.close(fd)
+        except FileNotFoundError as exc:
+            raise DataflowError('UNKNOWN_EFFECT', 'artifact is definitely absent') from exc
         except OSError as exc:
-            raise DataflowError("UNKNOWN_EFFECT", "artifact cannot be inspected: " + type(exc).__name__)
-        if stat.st_size != ref.size_bytes:
-            raise DataflowError("INVALID_CONTRACT", "artifact size differs from its reference")
-        target = memoryview(destination) if destination is not None else None
-        stream = open(path, "rb", buffering=0 if target is not None else -1)
-        try:
-            digest = hashlib.sha256()
-            total = 0
-            while True:
-                # Never allocate a full read window for a smaller sealed
-                # extent. The one-byte EOF probe still detects growth.
-                remaining = ref.size_bytes - total
-                count = min(chunk_bytes, remaining) if remaining else 1
-                if target is None or not remaining:
-                    chunk = stream.read(count)
-                else:
-                    part = target[total:total + count]
-                    chunk = part[:stream.readinto(part)]
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > ref.size_bytes:
-                    raise DataflowError("INVALID_CONTRACT", "artifact grew beyond its reference")
-                digest.update(chunk)
-                yield chunk
-                del chunk
-            if total != ref.size_bytes or digest.hexdigest() != ref.digest:
-                raise DataflowError("INVALID_CONTRACT", "artifact bytes do not match its reference")
-        finally:
-            stream.close()
+            raise DataflowError('UNKNOWN_EFFECT', 'artifact cannot be inspected: ' + type(exc).__name__) from exc
 
     @store_operation
     def inspect(self, ref: ArtifactRef) -> bool:
@@ -631,27 +677,31 @@ class RunArtifactStore:
         with self.file_slots(self.READ_FILES), shared_access(self._root, self._lease_identity, require_protocol=self._protocol_required):
             return self._inspect(ref)
 
-    def _inspect(self, ref):
+    def _inspect(self, ref, *, object_lease=None):
         path = self._object_path(ref)
         try:
-            stat = path.stat()
+            with self._object_access(ref, object_lease=object_lease) as lease:
+                if path.stat().st_size != ref.size_bytes:
+                    raise DataflowError('INVALID_CONTRACT', 'artifact size differs from its reference')
+                if _file_digest(path, max_bytes=ref.size_bytes, object_lease=lease) != ref.digest:
+                    raise DataflowError('INVALID_CONTRACT', 'artifact bytes do not match its reference')
         except FileNotFoundError:
             return False
         except OSError as exc:
             raise DataflowError("UNKNOWN_EFFECT", "artifact cannot be inspected: " + type(exc).__name__)
-        if stat.st_size != ref.size_bytes:
-            raise DataflowError("INVALID_CONTRACT", "artifact size differs from its reference")
-        if _file_digest(path, max_bytes=ref.size_bytes) != ref.digest:
-            raise DataflowError("INVALID_CONTRACT", "artifact bytes do not match its reference")
         return True
 
     @store_operation
     def retain(self, ref: ArtifactRef, *, owner: str) -> None:
         from .lease import shared_access
         with self.file_slots(self.READ_FILES), shared_access(self._root, self._lease_identity, require_protocol=self._protocol_required):
-            if not self._inspect(ref):
-                raise DataflowError('UNKNOWN_EFFECT', 'Cannot pin an absent artifact')
-            self._retain(ref, owner=owner)
+            try:
+                with self._object_access(ref) as lease:
+                    if not self._inspect(ref, object_lease=lease):
+                        raise DataflowError('UNKNOWN_EFFECT', 'Cannot pin an absent artifact')
+                    self._retain(ref, owner=owner)
+            except FileNotFoundError as exc:
+                raise DataflowError('UNKNOWN_EFFECT', 'Cannot pin an absent artifact') from exc
 
     @store_operation
     def object_signature(self, ref):
@@ -685,24 +735,27 @@ class RunArtifactStore:
     def retain_observed(self, ref, *, owner, observe, chunk_bytes):
         """Share the existing pin's checksum pass with a bounded content observer."""
         from .lease import shared_access
-        with self.file_slots(self.READ_FILES), shared_access(self._root, self._lease_identity,
-                                                            require_protocol=self._protocol_required):
-            verified = False
-            def verified_chunks():
-                nonlocal verified
-                yield from self._read(ref, max_bytes=max(1, ref.size_bytes), chunk_bytes=chunk_bytes)
-                verified = True
-            chunks = verified_chunks()
-            try:
-                observe(chunk for chunk in chunks)
-                # A reader may decline its optional proof, but a pin always verifies every byte.
-                for _ in chunks:
-                    pass
-            finally:
-                chunks.close()
-            if not verified:
-                raise DataflowError('INVALID_CONTRACT', 'Cannot pin an unverified artifact')
-            self._retain(ref, owner=owner)
+        try:
+            with self.file_slots(self.READ_FILES), shared_access(self._root, self._lease_identity,
+                    require_protocol=self._protocol_required), self._object_access(ref) as lease:
+                verified = False
+                def verified_chunks():
+                    nonlocal verified
+                    yield from self._read(ref, max_bytes=max(1, ref.size_bytes), chunk_bytes=chunk_bytes, object_lease=lease)
+                    verified = True
+                chunks = verified_chunks()
+                try:
+                    observe(chunk for chunk in chunks)
+                    # A reader may decline its optional proof, but a pin always verifies every byte.
+                    for _ in chunks:
+                        pass
+                finally:
+                    chunks.close()
+                if not verified:
+                    raise DataflowError('INVALID_CONTRACT', 'Cannot pin an unverified artifact')
+                self._retain(ref, owner=owner)
+        except FileNotFoundError as exc:
+            raise DataflowError('UNKNOWN_EFFECT', 'Cannot pin an absent artifact') from exc
 
     def _retain(self, ref, *, owner):
         if self._readonly:
@@ -790,12 +843,16 @@ def _pin_identity(ref: ArtifactRef, owner: str) -> str:
     return identity({"digest": ref.digest, "store_id": ref.store_id, "key": ref.key, "owner": owner})
 
 
-def _file_digest(path: Path, *, max_bytes: int) -> str:
+def _file_digest(path: Path, *, max_bytes: int, object_lease=None) -> str:
+    from .lease import ObjectFileLease
     digest, total = hashlib.sha256(), 0
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    own = object_lease is None
+    if own:
+        object_lease = ObjectFileLease(path=path, expected_size=path.lstat().st_size)
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise DataflowError('INVALID_CONTRACT', 'Artifact object is not a regular file')
+        object_lease.check(path=path)
+        fd = object_lease.fd
+        os.lseek(fd, 0, os.SEEK_SET)
         with os.fdopen(fd, 'rb', closefd=False) as stream:
             while True:
                 chunk = stream.read(min(_MAX_CHUNK_BYTES, max_bytes - total + 1))
@@ -805,8 +862,10 @@ def _file_digest(path: Path, *, max_bytes: int) -> str:
                 if total > max_bytes:
                     raise DataflowError('INVALID_CONTRACT', 'Artifact grew beyond its reference')
                 digest.update(chunk)
+        object_lease.check(path=path)
     finally:
-        os.close(fd)
+        if own:
+            object_lease.close()
     return digest.hexdigest()
 
 
