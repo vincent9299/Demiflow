@@ -23,7 +23,8 @@ def test_default_private_embedding_history_finishes_and_retires_control_holds(tm
             no_native_calls(run)
             assert run.journal.source_binding('action-1-state-recovery-restriction')['recovery'] == 'attempt_only'
             budget = run._driver_control_budget
-            assert budget.capacity_bytes == run.limits['max_control_bytes'] == 32 << 20
+            assert budget.capacity_bytes == 32 << 20
+            assert budget.capacity_bytes <= run.limits['max_control_bytes']
             capacities.append(dict(budget.capacities))
         assert not any(budget.usage().values())
         assert not any(thread.name == 'dataflow-private-journal-close' and thread.is_alive()

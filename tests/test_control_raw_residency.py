@@ -244,3 +244,30 @@ def test_one_way_failure_keeps_all_decode_copies_without_reserving_an_rpc_reply(
             reader._buffer.clear()
             receiver.close();sender.close();owner.close()
         assert not any(budget.usage().values())
+
+
+@pytest.mark.parametrize('kind', ['failure', 'reserve'])
+def test_direct_carrier_event_uses_same_actual_reply_contract_as_socket(tmp_path, kind):
+    from dataclasses import replace
+    from demiflow.execution.contracts.dataflow_failures import failure_payload
+    from demiflow.execution.contracts.dataflow_codec import encode_wire,decode_wire
+    from demiflow.execution.contracts.control_memory import SMALL_REPLY_BYTES,control_frame_memory
+    from test_runtime_v3_journal_wakeup import service_env,event
+    with service_env(tmp_path) as env:
+        budget=bind_run_control(env.run,capacity_bytes=1<<20,raw_window_bytes=65536)
+        execution=SimpleNamespace(_action=env.action,_polled_events=deque(),**{field:{} for field in _RETAINED_FIELDS})
+        owner=DriverControlResidency(execution,budget)
+        original=event(env,1)
+        if kind=='failure':original=replace(original,kind=kind,payload=failure_payload(ValueError('original failure')))
+        raw=encode_wire(original,type_name='WorkerEvent',bounds=env.bounds)
+        try:
+            received=owner.frame_admission(object()).decode_event(raw,
+                lambda value:decode_wire(value,type_name='WorkerEvent',bounds=env.bounds))
+            hold=owner._events[id(received)]
+            assert received==original
+            assert hold.size==3*control_frame_memory(raw)+(SMALL_REPLY_BYTES if kind=='reserve' else 0)
+            assert not owner._auxiliary and not hold.released
+            owner.discard_event(received)
+            assert hold.released
+        finally:owner.close()
+        assert not any(budget.usage().values())

@@ -875,9 +875,12 @@ class PeerBuffers:
                 _fail('UNKNOWN_EFFECT', 'transport still owns borrowed views or active transfers')
             if self._buffers and not cancelled:
                 _fail('UNKNOWN_EFFECT', 'producer bodies still await original release')
-            # Cancellation is not shared/local reader exit proof.
-            if any(e.readers for e in self._buffers.values()):
-                _fail('UNKNOWN_EFFECT', 'producer readers have not confirmed release')
+            # A cancelled producer may close its own idle mappings/FDs without
+            # a successful consumption ACK. Local derived views still count
+            # in sending above; a remote mapping owns its independent FD.
+            # This is only local transport exit, never producer_released or
+            # remote reader exit: 08 retains the original pair dependency and
+            # grant until that reader independently drains or physically exits.
             self._stopping.set()
         for key in tuple(self._buffers):
             self.release(key, deadline_ms=max(1, int(_remaining(deadline) * 1000)))

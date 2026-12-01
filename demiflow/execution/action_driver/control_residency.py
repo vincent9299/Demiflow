@@ -77,15 +77,19 @@ class DriverControlResidency:
             if not self.admit_event(event):
                 raise DataflowError('BUDGET_EXCEEDED', 'Original event has no retained control room')
         else:
-            self._events[id(event)] = hold
-            self._received_values[id(hold)] = event
-            # The actual decoded event now proves whether it is an RPC. A
-            # one-way progress/failure/ACK has no journal reply to construct;
-            # retain every admitted parse/DTO/handler copy, not an unused reply.
-            if not _reply_workspace(event.kind):
-                hold.shrink_to(hold.size - SMALL_REPLY_BYTES)
-        self._route_event(self._events[id(event)], event.kind, event.payload)
+            self.accept_decoded_event(event, hold)
         return event
+
+    def accept_decoded_event(self, event, hold):
+        """Adopt the carrier's admitted decode hold after its actual DTO exists."""
+        self._events[id(event)] = hold
+        self._received_values[id(hold)] = event
+        # Socket and native/Ray decoders share this same handoff. A one-way
+        # event has no journal reply to construct; every admitted parse/DTO/
+        # handler copy remains charged, without an unused reply workspace.
+        if not _reply_workspace(event.kind):
+            hold.shrink_to(hold.size - SMALL_REPLY_BYTES)
+        self._route_event(hold, event.kind, event.payload)
 
     def _route_event(self, hold, kind, payload):
         lane = 'completion' if control_completion(kind, payload) else 'control'
@@ -308,9 +312,7 @@ class _FrameAdmission:
             raise DataflowError('BUDGET_EXCEEDED', 'Original worker event has no decode room')
         self.owner._auxiliary[id(hold)] = hold
         event = decode(raw)
-        self.owner._events[id(event)] = hold
-        self.owner._received_values[id(hold)] = event
-        self.owner._route_event(hold, event.kind, event.payload)
+        self.owner.accept_decoded_event(event, hold)
         del self.owner._auxiliary[id(hold)]
         return event
 
