@@ -40,19 +40,22 @@ class ControlBudget:
     Unknown demand is not represented by zero or by a current queue size.
     """
 
-    def __init__(self, *, capacity_bytes, completion_bytes, optional_bytes=0, failure_bytes=0, ingress_bytes=0):
-        values = (capacity_bytes, completion_bytes, optional_bytes, failure_bytes, ingress_bytes)
+    def __init__(self, *, capacity_bytes, completion_bytes, optional_bytes=0, failure_bytes=0, ingress_bytes=0,
+                 operation_bytes=0):
+        values = (capacity_bytes, completion_bytes, optional_bytes, failure_bytes, ingress_bytes, operation_bytes)
         if (any(type(v) is not int or not 0 <= v < 2**63 for v in values)
                 or not 0 < completion_bytes < capacity_bytes
-                or completion_bytes + optional_bytes + failure_bytes + ingress_bytes >= capacity_bytes):
+                or completion_bytes + optional_bytes + failure_bytes + ingress_bytes + operation_bytes >= capacity_bytes):
             raise ValueError('Control lanes must fit the original reservation')
         self.capacity_bytes = capacity_bytes
-        lanes = {'control': capacity_bytes - completion_bytes - optional_bytes - failure_bytes - ingress_bytes,
+        lanes = {'control': capacity_bytes - completion_bytes - optional_bytes - failure_bytes - ingress_bytes - operation_bytes,
                  'completion': completion_bytes, 'optional': optional_bytes}
         if failure_bytes:
             lanes['failure'] = failure_bytes
         if ingress_bytes:
             lanes['ingress'] = ingress_bytes
+        if operation_bytes:
+            lanes['operation'] = operation_bytes
         self.capacities = MappingProxyType(lanes)
         self._used = dict.fromkeys(self.capacities, 0)
         self._holds = {}
@@ -81,7 +84,7 @@ class ControlBudget:
                 if (previous.lane, previous.size) != (lane, size):
                     raise DataflowError('FENCED', 'Original control hold changed its byte demand')
                 return previous
-            if (lane == 'failure' and self._used[lane]
+            if (lane in {'failure', 'operation'} and self._used[lane]
                     or self._used[lane] + size > self.capacities[lane]):
                 return None
             hold = ControlHold(self, key, lane, size)
@@ -138,10 +141,12 @@ class ControlBudget:
             self._used[retained.lane] += size
             self._changed.notify_all()
 
-    def rebind(self, *, capacity_bytes, completion_bytes, optional_bytes, failure_bytes, ingress_bytes):
+    def rebind(self, *, capacity_bytes, completion_bytes, optional_bytes, failure_bytes, ingress_bytes,
+               operation_bytes=0):
         """Reuse this run's account between actions, preserving its optional owner."""
         replacement = ControlBudget(capacity_bytes=capacity_bytes, completion_bytes=completion_bytes,
-            optional_bytes=optional_bytes, failure_bytes=failure_bytes, ingress_bytes=ingress_bytes)
+            optional_bytes=optional_bytes, failure_bytes=failure_bytes, ingress_bytes=ingress_bytes,
+            operation_bytes=operation_bytes)
         with self._lock:
             if any(value for lane, value in self._used.items() if lane != 'optional'):
                 raise DataflowError('CAPACITY_PENDING', 'Previous control consumers have not actually retired')

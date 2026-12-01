@@ -7,7 +7,7 @@ from .control_budget import ControlBudget
 OPTIONAL_TAIL_BYTES = 64 << 10
 
 
-def bind_run_control(run, *, capacity_bytes, raw_window_bytes):
+def bind_run_control(run, *, capacity_bytes, raw_window_bytes, operation_bytes=0):
     """Keep one run account, including an optional owner still actually exiting.
 
     The carrier supplies its original indivisible raw receive window. Original
@@ -17,20 +17,22 @@ def bind_run_control(run, *, capacity_bytes, raw_window_bytes):
     or every maximum-size object fits. All partitions are identical on/off.
     """
     if (type(capacity_bytes) is not int or capacity_bytes <= 0
-            or type(raw_window_bytes) is not int or raw_window_bytes < 0):
+            or type(raw_window_bytes) is not int or raw_window_bytes < 0
+            or type(operation_bytes) is not int or not 0 <= operation_bytes < 2**63):
         raise ValueError('Original control capacity and raw window must be finite bytes')
     control = 2 * SMALL_REPLY_BYTES + 16384
     completion = 2 * SMALL_REPLY_BYTES
     failure = SMALL_REPLY_BYTES
     ingress = 4096 + 3 * raw_window_bytes + 2 * SMALL_REPLY_BYTES
-    minimum = control + completion + failure + ingress + OPTIONAL_TAIL_BYTES
+    minimum = control + completion + failure + ingress + OPTIONAL_TAIL_BYTES + operation_bytes
     if capacity_bytes < minimum:
         raise DataflowError('RESOURCE_INFEASIBLE', 'Original control reservation cannot hold this carrier and independent reply workspaces')
     spare = capacity_bytes - minimum
     arguments = dict(capacity_bytes=capacity_bytes,
         completion_bytes=completion + spare // 8,
         failure_bytes=min(FAILURE_REPLY_BYTES, failure + spare // 4),
-        ingress_bytes=ingress + spare // 3, optional_bytes=OPTIONAL_TAIL_BYTES)
+        ingress_bytes=ingress + spare // 3, optional_bytes=OPTIONAL_TAIL_BYTES,
+        operation_bytes=operation_bytes)
     with run._object_resource_lock:
         original = run._driver_control_budget
         if original is None:

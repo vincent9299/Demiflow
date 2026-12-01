@@ -925,7 +925,8 @@ class DataflowExecution:
         from .control_residency import DriverControlResidency
         from ..hosts.configuration import driver_control_raw_window
         control_budget = bind_run_control(self._action.context, capacity_bytes=publication_reservation.base,
-                                          raw_window_bytes=driver_control_raw_window(live_policy))
+                                          raw_window_bytes=driver_control_raw_window(live_policy),
+                                          operation_bytes=publication_reservation.operation_bytes)
         self._control_residency = DriverControlResidency(self, control_budget)
         self._services.journal_service.bind_control_budget(control_budget)
         self._services.journal_service._control_ingress = self._control_residency

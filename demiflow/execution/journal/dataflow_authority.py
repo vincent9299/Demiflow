@@ -1088,6 +1088,42 @@ class DriverJournalService:
         """Borrow only this original dispatch's raw/JSON admission operations."""
         return getattr(self._control_local, 'decode', None)
 
+    @contextmanager
+    def driver_operation_workspace(self, size):
+        """Borrow the serial operation grant of this authenticated dispatch.
+
+        Only finite byte capacity crosses the operator boundary. Service
+        workers may wait for the previous real borrower; a driver cleanup
+        caller never blocks its control pump. A stopped borrower retains its
+        hold until the body actually returns (including child-process exit).
+        """
+        current = getattr(self._control_local, 'authorized_dispatch', None)
+        budget = self._control_budget
+        if current is None or budget is None or 'operation' not in budget.capacities:
+            raise DataflowError('FENCED', 'Driver operation has no original dispatch and sealed workspace')
+        if type(size) is not int or not 0 < size < 2**63:
+            raise DataflowError('INVALID_CONTRACT', 'Driver operation requires a finite peak before allocation')
+        event, lease = current
+        key = ('driver-operation', event.operation_id)
+        if getattr(self._control_local, 'operation_hold', None) is not None:
+            raise DataflowError('FENCED', 'Driver operation cannot borrow its own live workspace twice')
+        service_worker = threading.current_thread() in self._workers
+        hold = None
+        while hold is None:
+            if self._stop.is_set() or _now_ms() >= lease.expires_at_ms:
+                raise DataflowError('FENCED', 'Driver operation stopped before acquiring its original workspace')
+            hold = budget.acquire(key, size, lane='operation')
+            if hold is None:
+                if not service_worker:
+                    raise DataflowError('CAPACITY_PENDING', 'Original driver operation is still physically active', retryable=True)
+                self._stop.wait(.05)
+        self._control_local.operation_hold = hold
+        try:
+            yield hold.size
+        finally:
+            self._control_local.operation_hold = None
+            hold.release()
+
     def acknowledge_inline_reply(self, event):
         """Retire a K3 inline response only after its actual transport send."""
         with self._lock:
@@ -1246,8 +1282,10 @@ class DriverJournalService:
             raise DataflowError("INVALID_CONTRACT", "event kind is not a journal command")
         from demiflow.execution.contracts.dataflow import thaw_record_value
         payload = thaw_record_value(event.payload) if event.payload is not None else {}
+        previous_dispatch = getattr(self._control_local, 'authorized_dispatch', None)
         try:
             lease, authorization = self._authorize_worker_rpc(event, payload)
+            self._control_local.authorized_dispatch = (event, lease)
             inner_id = event.operation_id if event.work_id is None else payload.get('operation_id')
             if event.kind in REQUEST_SHARE_EVENTS:
                 value = self._dispatch_worker_request_share(event, payload)
@@ -1290,6 +1328,8 @@ class DriverJournalService:
                 value = {"operation_id": inner_id}
         except DataflowError as exc:
             return self._failure_reply(event, exc)
+        finally:
+            self._control_local.authorized_dispatch = previous_dispatch
         return ControlReply(operation_id=event.operation_id, status="ok", payload=value,
                             payload_ref=None, error_code=None)
 
