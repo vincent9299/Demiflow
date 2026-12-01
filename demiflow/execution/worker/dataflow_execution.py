@@ -1547,9 +1547,11 @@ class DataflowWorkerExecutor:
             current = (work.work_id, epoch) if work is not None else (None, None)
             usable = (current == (command['producer_work_id'], command['producer_assignment_epoch'])
                       and self._state == 'started' and runner is not None
-                      and not runner._paused and runner._sealed_cut is None
-                      and not runner._inputs_sealed and not self._cancel_event.is_set())
+                      and not self._cancel_event.is_set())
         if usable:
+            # A business pause cannot let this body overtake an earlier local
+            # delivery already queued on the same original producer. Its
+            # runner advances published transport even while business stops.
             runner.receive(command)
             return
         self._deliver_local(command, direct=False)

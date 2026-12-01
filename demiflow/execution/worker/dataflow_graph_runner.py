@@ -1352,9 +1352,15 @@ class WorkerGraphRunner:
     def _step_owned(self, *, max_records, deadline_ms):
         if max_records <= 0 or deadline_ms <= 0:
             raise DataflowError('INVALID_CONTRACT', 'step budgets must be positive')
+        # These bodies were published before the pause. Keep their producer
+        # FIFO moving without executing a receiver callback or new input. A
+        # later control-thread fallback must not overtake this original queue.
+        processed = int(self._advance_local_delivery(material_only=True))
         if self._storage_pause_id is not None:
-            return self._drain_storage_pause(max_records=max_records, deadline_ms=deadline_ms)
-        processed = int(self.e._capture_checkpoint_at_boundary(self))
+            drained = self._drain_storage_pause(max_records=max_records, deadline_ms=deadline_ms)
+            return WorkerStep(processed + drained.processed, drained.blocked and not processed,
+                              drained.end_of_input, drained.events)
+        processed += int(self.e._capture_checkpoint_at_boundary(self))
         # Once idle was reported, freeze the observed output frontier until
         # receipt/resume. Native futures may complete, but their input remains
         # in the cut and no unobserved output may cross it.
@@ -1382,7 +1388,6 @@ class WorkerGraphRunner:
         # advancement. This lets a fixed gap save complete while UDF admission
         # is stopped at the hard checkpoint window.
         if self._checkpoint_window is not None and self._sealed_cut is None:
-            processed += self._advance_local_delivery(material_only=True)
             processed += self._stage_checkpoint_ingress()
         reservation = None
         with self._condition:
