@@ -89,8 +89,26 @@ def _fixed_batch_image_template():
     return image
 
 
+def _pending_image_template(spec):
+    from demiflow.execution.operator_bindings.checkpoint import pending_image_capability
+    fact = pending_image_capability(spec)
+    if fact is None:
+        return None
+    image = _fixed_batch_image_template()
+    count = fact['concurrent_calls']
+    image['call_slots'] = list(range(count))
+    image['inflight_calls'] = [dict(slot=slot, scope='f' * 64, emitted=2**63 - 1,
+                                  input=()) for slot in range(count)]
+    image['batch_remaining_ms'] = 2**63 - 1
+    return image, fact['input_rows'] * (count + 1)
+
+
 def kernel_image_bound(spec: KernelSpec, *, bounds, buffered_record_bytes=None) -> int:
     """The actual format limit, without constructing or inspecting a callable."""
+    pending = _pending_image_template(spec)
+    if pending is not None and buffered_record_bytes is not None:
+        image, members = pending
+        return len(state_codec.dumps(image, max_bytes=bounds.max_control_bytes)) + members * (buffered_record_bytes + 1)
     if spec.kind == 'union':
         image = _fixed_batch_image_template()
         image['ports'] = {port.name: dict(refs=[], pending=[], eoi=False, count=0, bytes=0)
@@ -111,6 +129,12 @@ def kernel_image_bound(spec: KernelSpec, *, bounds, buffered_record_bytes=None) 
 
 def kernel_capture_workspace_bound(spec, *, bounds, buffered_record_bytes, buffered_record_memory_bytes):
     """Original partial-batch v3 encoding peak, including the complete input owners."""
+    pending = _pending_image_template(spec)
+    if pending is not None:
+        image, members = pending
+        return state_codec.embedded_records_workspace_bound(image, max_bytes=bounds.max_control_bytes,
+            record_count=members, record_bytes=buffered_record_bytes,
+            record_memory_bytes=buffered_record_memory_bytes)
     if not pure_fixed_batch_image(spec):
         return 0
     return state_codec.embedded_records_workspace_bound(_fixed_batch_image_template(),
@@ -791,11 +815,13 @@ class OperatorKernel:
                         # one call in its minimum; earlier plans kept one per slot.
                         grant = self._spec.profile.requests['memory_bytes']
                         byte_limit = credit + (reserve or 0) + grant - minimum
+                    from demiflow.execution.operator_bindings.checkpoint import pending_image_capability
                     self._calls = ConcurrentCalls(self._concurrency, check_stop=self._services.check_stop,
                                                   byte_limit=byte_limit, output_reserve=reserve or 0,
                                                   execution_slots=execution_slots,
                                                   occurrence_id=self._occurrence,
-                                                  ordered=self._spec.configuration.get('ordered_output', False))
+                                                  ordered=self._spec.configuration.get('ordered_output', False),
+                                                  snapshot_pending=bool((pending_image_capability(self._spec) or {}).get('snapshot_pending')))
             from demiflow.execution.contracts.dataflow_kinds import NATIVE_BATCH_KINDS as KINDS
             from demiflow.execution.kernels.batch_membership import NativeBatchMembership
             if self._spec.kind in KINDS or self._fixed_write_batch:
@@ -994,6 +1020,11 @@ class OperatorKernel:
     @property
     def pending_calls(self):
         return self._calls is not None and self._calls.pending
+
+    @property
+    def physical_calls_pending(self):
+        """Real admitted callbacks still own resources, excluding unstarted restore inputs."""
+        return self._calls is not None and bool(self._calls.jobs)
 
     @property
     def can_snapshot_pending(self):
@@ -1620,15 +1651,15 @@ class OperatorKernel:
                 self.observations.release_output()
 
     # -- K020 snapshot ------------------------------------------------------
-    def snapshot(self) -> bytes:
+    def snapshot(self, *, capture_bytes=None, capture_workspace=None, capture_admit=None) -> bytes:
         """Fix semantic state at the caller's safe point; perform no storage I/O.
 
         The Worker owns the returned immutable bytes. Persistence may outlive
         this work and must never invoke the live kernel a second time.
         """
-        return self._snapshot_bytes()
+        return self._snapshot_bytes(capture_bytes=capture_bytes, capture_workspace=capture_workspace, capture_admit=capture_admit)
 
-    def _snapshot_bytes(self):
+    def _snapshot_bytes(self, *, capture_bytes=None, capture_workspace=None, capture_admit=None):
         self._require_started()
         if not self.checkpoint_ready:
             raise _err('INVALID_CONTRACT', 'Checkpoint requires drained non-native invocations')
@@ -1662,6 +1693,19 @@ class OperatorKernel:
                                      occurrence=self._occurrence)
         if self._measured_task:
             self._task_state_bytes(copy=True)
+        if capture_bytes is not None:
+            # The fixed tuple/list/dict descriptors are new allocations even
+            # though their Record bodies stay under the original call owners.
+            # Reject excessive topology before constructing that snapshot.
+            calls = self._calls
+            deferred = (() if calls is None or calls._deferred_restore is None
+                        else calls._deferred_restore[0])
+            descriptors = (len(self._batch) + len(self._groups) + len(self._group_base)
+                + sum(len(group) for group in self._groups.values())
+                + len(self._instances) + len(self._ports)
+                + (0 if calls is None else len(calls.jobs)) + len(deferred))
+            if 1024 * (descriptors + 1) > capture_workspace:
+                raise _err('CAPACITY_PENDING', 'Original snapshot topology exceeds its encoding subwindow')
         worker_states = [self._snapshot_state(instance) if instance is not None else None for instance in self._instances] if self._worker_scope else None
         completed_task = bool(self._shared_actor is None and self._task_rows and self._task_origin and self._task_frontier and self._task_frontier % self._task_rows == 0)
         image = {
@@ -1708,8 +1752,20 @@ class OperatorKernel:
             retained = self._task_state_bytes() + metadata_bytes(image)
             def admit(workspace):
                 self._admit_task_workspace(retained + workspace)
+        if capture_bytes is not None:
+            try:
+                state_codec.measure(image, max_bytes=capture_bytes, workspace_bytes=capture_workspace)
+            except Exception as exc:
+                if getattr(exc, 'code', None) == 'BUDGET_EXCEEDED':
+                    raise _err('CAPACITY_PENDING', 'Original stable image exceeds its reserved capture subwindow') from exc
+                raise
+            def admit(size):
+                if size > capture_workspace:
+                    raise _err('CAPACITY_PENDING', 'Original stable image exceeds its reserved encoding subwindow')
+                if capture_admit is not None:
+                    capture_admit(size)
         return state_codec.dumps(image, max_bytes=min(self._services.bounds.max_state_bytes,
-            kernel_image_bound(self._spec, bounds=self._services.bounds)),
+            capture_bytes if capture_bytes is not None else kernel_image_bound(self._spec, bounds=self._services.bounds)),
                                  occurrence=self._occurrence, admit=admit)
 
     def _state_owner(self, instance=None, *, retain_partial=False):
@@ -1945,7 +2001,9 @@ class OperatorKernel:
                 invoke = invoke_batch if type(input) is tuple else invoke_unary
                 options = {'observe': self.observations.callback(len(input) if type(input) is tuple else 1)}
                 return invoke(self._spec, input, instance=instance, services=self._services, schemas=self._schemas, **options)
-            self._calls.restore(inflight, slots=image.get('call_slots'), compute=compute)
+            from demiflow.execution.operator_bindings.checkpoint import pending_image_capability
+            self._calls.restore(inflight, slots=image.get('call_slots'), compute=compute,
+                                defer=pending_image_capability(self._spec) is not None)
         elif inflight:
             raise _err('INCOMPATIBLE_HISTORY', 'Pending calls have no invocation slots')
         self._image = None

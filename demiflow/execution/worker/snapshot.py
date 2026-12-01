@@ -35,6 +35,21 @@ def _check_deadline(deadline):
         raise DataflowError('DEADLINE_EXCEEDED', 'Original checkpoint capture save deadline')
 
 
+def _bind_gap_admission(handle):
+    # A gap belongs to the handle. Its accounting callback must not retain
+    # that same handle and all stable images after their actual release.
+    from functools import partial
+    import weakref
+    owner = weakref.ref(handle)
+    def admit(index, size):
+        actual = owner()
+        if actual is None:
+            raise DataflowError('FENCED', 'Gap lost its original capture memory owner')
+        actual.admit_gap_metadata(index, size)
+    for index, gap in enumerate(handle.gaps):
+        gap.bind_capture_admission(partial(admit, index))
+
+
 @dataclass(frozen=True)
 class SnapshotHandle:
     """In-process immutable boundary; never a serialized runner or authority."""
@@ -73,6 +88,7 @@ class SnapshotHandle:
     completion_refs: dict = field(default_factory=dict, compare=False)
     completion_lock: object = field(default_factory=threading.Lock, compare=False)
     saved: dict = field(default_factory=dict, compare=False)  # Single saver-owned persistence progress.
+    growth_holds: dict = field(default_factory=dict, compare=False)
 
     @property
     def work_binding(self):
@@ -97,7 +113,8 @@ class SnapshotHandle:
             if charge > self.services.bounds.max_control_bytes:
                 raise DataflowError('CAPACITY_PENDING', 'Completed frontier metadata exceeds its original bound')
             if self.workspace is not None:
-                self.workspace.hold_capture(self.command.capture_id, self.retained_bytes + charge)
+                self.workspace.hold_capture(self.command.capture_id,
+                    self.retained_bytes + charge + sum(self.growth_holds.values()))
             self.completion_refs[ref] = False
         return True
 
@@ -105,7 +122,34 @@ class SnapshotHandle:
     def retained_control_bytes(self):
         from demiflow.execution.contracts.record_codec import metadata_bytes
         with self.completion_lock:
-            return metadata_bytes(tuple(self.completion_refs)) if self.completion_refs else 0
+            return ((metadata_bytes(tuple(self.completion_refs)) if self.completion_refs else 0)
+                    + sum(self.growth_holds.values()))
+
+    def admit_gap_metadata(self, key, size):
+        """Retain a bounded high-water claim until this actual handle exits.
+
+        This only claims bytes in the original physical allocation; it never
+        enlarges its grant or assumes that an outstanding business call exited.
+        Failure leaves the old claim and all original body owners intact.
+        """
+        from demiflow.execution.contracts.record_codec import metadata_bytes
+        with self.completion_lock:
+            charge = max(size, self.growth_holds.get(key, 0))
+            total = (self.retained_bytes + sum(self.growth_holds.values())
+                     - self.growth_holds.get(key, 0) + charge
+                     + (metadata_bytes(tuple(self.completion_refs)) if self.completion_refs else 0))
+            if self.workspace is not None:
+                try:
+                    self.workspace.hold_capture(self.command.capture_id, total)
+                except DataflowError as error:
+                    if error.code != 'CAPACITY_PENDING':
+                        raise
+                    # This envelope cannot be retried by dropping its real
+                    # delivery owner. Fail the candidate within its existing
+                    # resource boundary, preserving the last acknowledged cut.
+                    raise DataflowError('BUDGET_EXCEEDED',
+                        'Late checkpoint metadata cannot fit its original allocation') from error
+            self.growth_holds[key] = charge
 
     def check_deadline(self):
         if time.monotonic() >= self.deadline:
@@ -180,16 +224,34 @@ def _capture_snapshot(runner, command, *, deadline, captures):
     if any(not kernel.checkpoint_ready for kernel in e._kernels.values()):
         raise DataflowError('CAPACITY_PENDING', 'Capture awaits original kernel semantic safe point')
     window = getattr(runner, '_checkpoint_window', None)
-    if window is not None and window.active:
-        raise DataflowError('CAPACITY_PENDING', 'Capture awaits admitted invocation output owners')
+    if window is not None and not window.snapshot_ready:
+        raise DataflowError('CAPACITY_PENDING', 'Capture awaits original non-snapshot output owner')
+    if window is not None and window._restore_cut_id is not None and window._restore_sequence is None:
+        raise DataflowError('CAPACITY_PENDING', 'Capture awaits original restored output occupancy')
     if runner._checkpoint_finishes:
         raise DataflowError('CAPACITY_PENDING', 'Capture awaits original finite invocation safe point')
-    terminal = capture_record_blocks(runner._terminal_blocks, bounds=bounds)
+    dynamic = None if window is None else window.spec.capture_limits
+    if dynamic is not None:
+        # Admit the complete metadata construction/freeze peak before making
+        # any new list/channel/forest/image tree. The caller holds the same
+        # business step lock until this peak becomes an immutable capture hold.
+        from demiflow.execution.worker.checkpoint_budget import work_snapshot_bounds
+        physical = e._physical
+        proofs = work_snapshot_bounds(e._graph, physical.stages,
+            exchanges=physical.exchanges, splits=physical.splits,
+            policy=physical.policy, bounds=physical.bounds)
+        proof = None if proofs is None else proofs.get(work.stage_id)
+        if proof is None:
+            raise DataflowError('INVALID_CONTRACT', 'Capture lost its sealed complete workspace proof')
+        runner._frame_call(admit_workspace,
+            proof.memory.additional_bytes, bounds, _frame_optional_capture=True)
+    forest_limit = None if dynamic is None else dynamic['forest']
+    terminal = capture_record_blocks(runner._terminal_blocks, bounds=bounds, capture_limit=forest_limit)
     captures.append(terminal)
     finite = []
     for spec in e._output_specs:
         if spec.channel_id in runner._finite:
-            frozen = capture_record_blocks(runner._finite[spec.channel_id], bounds=bounds)
+            frozen = capture_record_blocks(runner._finite[spec.channel_id], bounds=bounds, capture_limit=forest_limit)
             captures.append(frozen)
             finite.append((spec, frozen))
     finite = tuple(finite)
@@ -204,13 +266,25 @@ def _capture_snapshot(runner, command, *, deadline, captures):
         physical = e._physical
         stage = next(value for value in physical.stages if value.stage_id == work.stage_id)
         image_bounds = checkpoint_kernel_image_bounds(e._graph, stage, exchanges=physical.exchanges,
-            policy=physical.policy, bounds=bounds)
+            policy=physical.policy, bounds=physical.bounds, stages=physical.stages)
         encoding_workspace = checkpoint_kernel_capture_workspace(e._graph, stage,
-            exchanges=physical.exchanges, policy=physical.policy, bounds=bounds)
+            exchanges=physical.exchanges, policy=physical.policy, bounds=physical.bounds, stages=physical.stages)
     maximum = sum(image_bounds.values()) + encoding_workspace
     maximum += terminal.retained_bytes + sum(value.retained_bytes for _, value in finite)
-    runner._frame_call(admit_workspace, maximum, bounds)
-    images = {key[0]: kernel.snapshot() for key, kernel in e._kernels.items()}
+    if dynamic is None:
+        runner._frame_call(admit_workspace, maximum, bounds)
+    images = {}
+    def admit_image(workspace):
+        # A byte ceiling is not a claim that this actual image needs its
+        # maximum codec. Measure first, then atomically admit the full actual
+        # peak beside all images and forest roots already fixed in this step.
+        fixed = terminal.retained_bytes + sum(value.retained_bytes for _, value in finite)
+        fixed += sum(len(raw) for raw in images.values())
+        runner._frame_call(admit_workspace, workspace + fixed, bounds, _frame_optional_capture=True)
+    for key, kernel in e._kernels.items():
+        images[key[0]] = (kernel.snapshot(capture_bytes=image_bounds[key[0]],
+            capture_workspace=encoding_workspace, capture_admit=admit_image)
+            if dynamic is not None else kernel.snapshot())
     if any(len(image) > image_bounds[occurrence] for occurrence, image in images.items()):
         raise DataflowError('INVALID_CONTRACT', 'Kernel image exceeds its original passive format proof')
     for reader in e._readers.values():
@@ -381,6 +455,7 @@ def _capture_snapshot(runner, command, *, deadline, captures):
         finite_gaps=tuple(_freeze(value) for value in finite_gaps), graph=e._graph,
         chunk_input=chunk_input, chunk_output=chunk_output, chunk_retained=chunk_retained, chunk_progress=_freeze(chunk_progress))
     from functools import partial
+    _bind_gap_admission(handle)
     object.__setattr__(captured_services, 'check_stop', partial(_check_deadline, deadline))
     return handle
 
@@ -456,8 +531,12 @@ def _apply_completed_frontiers(handle):
         def call(function, *args, retained=0, **kwargs):
             return handle.frame_call(function, *args,
                 retained=completion_workspace + retained, **kwargs)
+        streams = tuple(gap.stream for gap in handle.gaps
+                        if gap.stream['producer_partition'] == completion.partition_id)
+        if not streams:
+            raise DataflowError('FENCED', 'Completed frontier has no original receiver input stream')
         projected = project_completed_streams(completion, physical=handle.physical,
-            store=handle.services.store, bounds=bounds, frame_call=call)
+            store=handle.services.store, bounds=bounds, frame_call=call, output_streams=streams)
         matched = [gap for gap in handle.gaps if any(item['stream'] == gap.stream
                                                     for item in projected['outputs'])]
         if not matched:

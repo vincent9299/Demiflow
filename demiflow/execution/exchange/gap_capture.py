@@ -171,6 +171,25 @@ class GapCapture:
         self._retained_metadata = self._frontier_metadata = 0
         self._saving = self._closed = False
         self._owner = None
+        self._capture_admission = None
+
+    def bind_capture_admission(self, admit):
+        """Bind the original handle's memory claim before any later growth."""
+        if self._capture_admission is not None or not callable(admit):
+            _fail('FENCED', 'Gap already has its original physical capture owner')
+        self._capture_admission = admit
+
+    def _admit_metadata_copy(self, value):
+        # A future producer frontier/body envelope can arrive after the fixed
+        # image. Admit all validation/thaw/freeze copies BEFORE constructing
+        # them. Payload bodies themselves remain in the original transport U.
+        if self._capture_admission is not None:
+            from ..contracts.record_codec import metadata_structure_bound
+            size = 4 * metadata_structure_bound(value) + 1024
+            with self._lock:
+                held = (self._retained_metadata + self._frontier_metadata
+                        + metadata_bytes(self._saved))
+            self._capture_admission(held + size)
 
     @property
     def retained_bytes(self):
@@ -249,6 +268,7 @@ class GapCapture:
         route ordinal arithmetic. The bounded window applies before adoption.
         """
         self._open()
+        self._admit_metadata_copy(payload)
         block = validate_transfer_payload(payload)
         payload = thaw_json(payload)
         if any(payload[name] != self.stream[name] for name in
@@ -311,6 +331,7 @@ class GapCapture:
 
     def set_frontier(self, output_frontier):
         """Fix the original producer's authenticated captured output descriptors."""
+        self._admit_metadata_copy(output_frontier)
         frontier = contract.decode_logical_output_frontier(output_frontier, bounds=self._bounds)
         expected = {}
         for output in frontier['outputs']:
@@ -337,6 +358,7 @@ class GapCapture:
         fabricated for a finished producer. No I/O or business callback runs in
         this method. Finite manifest positions use their independent variant.
         """
+        self._admit_metadata_copy(projected_coverage)
         from .completion_coverage import decode_completion_coverage
         coverage = decode_completion_coverage(projected_coverage, bounds=self._bounds)
         matches = [item for item in coverage['outputs'] if item['stream'] == self.stream]
@@ -537,6 +559,7 @@ class GapCapture:
             if self._closed:
                 return
             self._closed = True
+            self._capture_admission = None
             self._retained_metadata = self._frontier_metadata = 0
             self._frontier = self._expected = None
             self._saved = {}

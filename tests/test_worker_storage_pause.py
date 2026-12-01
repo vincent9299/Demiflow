@@ -95,7 +95,7 @@ def test_original_service_waits_for_actual_writer_and_resumes_original_lease(tmp
 def test_early_resume_observes_real_gate_and_keeps_last_released_work(tmp_path, monkeypatch, gate_started):
     with store_fixture(tmp_path) as (_, store, _):
         worker, events = executor(store)
-        work = NS(work_id=identity('old work'))
+        work = NS(work_id=identity('old work'), chunk=None)
         worker._last_released_work = work
         worker._last_released = ((work.work_id, 4, None), None)
         pause = command(work.work_id, 4)
@@ -118,7 +118,7 @@ def test_early_resume_observes_real_gate_and_keeps_last_released_work(tmp_path, 
         worker.receive(dict(pause, kind='checkpoint_storage_resume'))
         with service(worker):
             wait_for(lambda: bool(events))
-            assert [event.kind for event in events] == ['checkpoint_storage_resumed']
+            assert [event.kind for event in events] == ['checkpoint_storage_resumed'], events
             assert (events[0].work_id, events[0].assignment_epoch) == (work.work_id, 4)
             assert methods == ['pause', 'resume']
             assert worker._work_binding is None  # Cleanup never restored old business.
@@ -189,6 +189,9 @@ def test_pause_keeps_control_live_while_original_callback_finishes_its_real_writ
             @property
             def pending_calls(self):
                 return calls.pending
+            @property
+            def physical_calls_pending(self):
+                return bool(calls.jobs)
             def poll(self):
                 return calls.poll(wait_for=False)
         worker._kernels = {('operator', 'partition'): Kernel()}
@@ -199,6 +202,8 @@ def test_pause_keeps_control_live_while_original_callback_finishes_its_real_writ
         runner._storage_pause_ready = runner._storage_pause_candidate = runner._storage_run_exited = False
         runner._sealed_cut, runner._paused, runner._idle_sent = None, False, False
         runner._active_finishes, runner._read_batch, runner._checkpoint_replay = {}, None, None
+        from collections import deque
+        runner._queue = deque()
         runner._finite_input = NS(close=lambda: None)
         runner._wake_generation = 0
         runner._enter_node, runner._leave_node = lambda occurrence: None, lambda previous: None

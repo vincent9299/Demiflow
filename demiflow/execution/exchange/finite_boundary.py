@@ -279,18 +279,33 @@ def project_finite_completion_coverage(*, spec, partition, channel_state,
     return validate_completion_coverage(result, spec=spec, partition=partition, bounds=bounds)
 
 
-def project_completed_streams(completion, *, physical, store, bounds, frame_call=None):
+def project_completed_streams(completion, *, physical, store, bounds, frame_call=None, output_streams=None):
     """Read exact completed channel ranges for gap consumers; never fake capture.
 
     Finite ranges come from actual successful manifests/seals, not the routing
     ordinal. Incremental ranges require the original v3 exact completion form.
     13 still validates/owns the WorkCompletion and confirmation authority.
+    An existing gap receiver can select its exact original output streams;
+    unrelated finite inputs are then neither projected nor scanned. Selection
+    grants no authority and never substitutes for the completion owner checks.
     """
     from .dataflow_channels import read_completion_frontiers, channel_producer_completions, read_finite_seal_members
     from .completion_coverage import decode_completion_coverage
     from .streams import exchange_stream_producers
     result = dict(inputs=[],outputs=[],prefix=dict(inputs=[],outputs=[],output_positions=[]))
     specs = {spec.channel_id:spec for spec in physical.exchanges}
+    selected = None
+    if output_streams is not None:
+        selected = tuple(contract.decode_checkpoint_stream(value, bounds=bounds) for value in output_streams)
+        if (not selected or len(selected) > bounds.max_pending_events
+                or any(value['kind'] != 'edge' or value['producer_partition'] != completion.partition_id
+                       for value in selected)):
+            _fail('selected outputs differ from the original completed producer', 'FENCED')
+        for stream in selected:
+            spec = next((value for value in physical.exchanges if value.edge_id == stream['edge_id']), None)
+            if (spec is None or stream['route_epoch'] != spec.route_epoch
+                    or stream['target_partition'] not in exchange_stream_targets(spec, completion.partition_id)):
+                _fail('selected output lacks its original sealed stream', 'FENCED')
     docs = read_completion_frontiers(completion,physical=physical,store=store,bounds=bounds,frame_call=frame_call)
     def call(function, *args, retained=0, **kwargs):
         from ..contracts.record_codec import metadata_bytes
@@ -298,12 +313,16 @@ def project_completed_streams(completion, *, physical, store, bounds, frame_call
     actual_call = call if frame_call is not None else None
     for channel,doc in docs.items():
         spec = specs[channel]
+        if selected is not None and not any(stream['edge_id'] == spec.edge_id for stream in selected):
+            continue
         if spec.mode != 'finite_sealed':
             if doc['schema'] != 'demiflow.channel_completion.v3':
                 _fail('older completion lacks exact stream ranges','UNSUPPORTED_CAPABILITY')
-            for direction in ('inputs','outputs'):
-                result[direction].extend(doc['exact_coverage'][direction])
-                result['prefix'][direction].extend(doc['exact_coverage']['prefix'][direction])
+            for direction in (('inputs','outputs') if selected is None else ('outputs',)):
+                result[direction].extend(item for item in doc['exact_coverage'][direction]
+                    if selected is None or item['stream'] in selected)
+                result['prefix'][direction].extend(item for item in doc['exact_coverage']['prefix'][direction]
+                    if selected is None or item['stream'] in selected)
             continue
         state = doc['channel_state']
         members = {}
@@ -312,7 +331,7 @@ def project_completed_streams(completion, *, physical, store, bounds, frame_call
             own, = channel_producer_completions(state)
             members[own.partition_id] = own
             directions['outputs'] = [(own.partition_id,target) for target in exchange_stream_targets(spec,own.partition_id)]
-        if completion.partition_id in spec.consumer_partitions:
+        if selected is None and completion.partition_id in spec.consumer_partitions:
             if state['seal_ref'] is None: _fail('completed finite input lacks its original seal','CAPACITY_PENDING')
             sealed = read_finite_seal_members(ArtifactRef(**state['seal_ref']),spec=spec,store=store,bounds=bounds,frame_call=actual_call)
             for member in sealed:
@@ -325,9 +344,15 @@ def project_completed_streams(completion, *, physical, store, bounds, frame_call
         for direction,pairs in directions.items():
             for producer,target in pairs:
                 member = members[producer]; total = member.last_sequence + 1
-                result[direction].append(dict(stream=dict(kind='edge',edge_id=spec.edge_id,
-                    producer_partition=producer,target_partition=target,route_epoch=spec.route_epoch),
+                stream = dict(kind='edge',edge_id=spec.edge_id,
+                    producer_partition=producer,target_partition=target,route_epoch=spec.route_epoch)
+                if selected is not None and stream not in selected:
+                    continue
+                result[direction].append(dict(stream=stream,
                     coverage=dict(kind='finite',manifest_ref=asdict(member.manifest_ref),ranges=[[0,total]] if total else [])))
+    if selected is not None and any(not any(item['stream'] == stream for item in result['outputs'])
+                                    for stream in selected):
+        _fail('completion omits a selected original output stream', 'FENCED')
     if actual_call is not None:
         from ..contracts.record_codec import json_copy_workspace
         actual_call(admit_workspace, 2 * json_copy_workspace(result), bounds)

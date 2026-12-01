@@ -155,8 +155,9 @@ class ConcurrentCalls:
     waits for earlier calls to finish; the window always holds one call on its own.
     """
     def __init__(self, count, *, check_stop, byte_limit=None, output_reserve=0,
-                 execution_slots=None, occurrence_id=None, ordered=False):
+                 execution_slots=None, occurrence_id=None, ordered=False, snapshot_pending=False):
         self.count = count
+        self.snapshot_pending = snapshot_pending
         self.check_stop = check_stop
         self.byte_limit = byte_limit
         self.output_reserve = output_reserve
@@ -169,6 +170,7 @@ class ConcurrentCalls:
         self._call_states = {}
         self._call_lock = threading.RLock()
         self._restoring = False
+        self._deferred_restore = None
         self.slots = deque(range(count))
         self.jobs = deque()
         self.stop = threading.Event()
@@ -176,7 +178,7 @@ class ConcurrentCalls:
 
     @property
     def pending(self):
-        return bool(self.jobs)
+        return bool(self.jobs) or self._deferred_restore is not None
 
     def _charge(self, input):
         return input.encoded_bytes + self.output_reserve if self.byte_limit is not None else 0
@@ -197,7 +199,7 @@ class ConcurrentCalls:
     def _launch(self, slot, compute, *, input, scope, emitted):
         growth = GROWTH_RESERVATION.get()
         if growth is not None:
-            self._growth_jobs[slot] = (growth, growth.hold())
+            self._growth_jobs[slot] = (growth, growth.hold(snapshot_safe=self.snapshot_pending))
         if self.execution_slots is not None:
             self._queue_controlled(slot, compute, input=input, scope=scope, emitted=emitted)
             return
@@ -323,7 +325,7 @@ class ConcurrentCalls:
             if growth_finished is not None:
                 growth_finished()
         growth = self._growth_jobs.get(slot, (None, None))[0]
-        growth_finished = None if growth is None else growth.hold()
+        growth_finished = None if growth is None else growth.hold(snapshot_safe=self.snapshot_pending)
         completion = _InvocationCompletion(self.execution_slots, permit, on_finished=finished)
         scope_token = INVOCATION_SCOPE.set(metadata['scope'])
         growth_token = GROWTH_RESERVATION.set(growth)
@@ -369,9 +371,10 @@ class ConcurrentCalls:
     def snapshot(self):
         # Only the business thread changes membership/delivery counters. Futures
         # may finish concurrently, but their unconsumed results stay in queues.
-        return [{'slot': slot, **metadata} for slot, _, _, metadata in self.jobs]
+        saved = [{'slot': slot, **metadata} for slot, _, _, metadata in self.jobs]
+        return saved + ([] if self._deferred_restore is None else self._deferred_restore[0])
 
-    def restore(self, images, *, slots, compute):
+    def restore(self, images, *, slots, compute, defer=False):
         from ..contracts.dataflow import Record
         if self.jobs or not isinstance(images, list) or not isinstance(slots, list):
             raise DataflowError('INCOMPATIBLE_HISTORY', 'Invalid invocation snapshot')
@@ -394,6 +397,9 @@ class ConcurrentCalls:
                 or sum(self._charge(item['input']) for item in images) > self.byte_limit):
             raise DataflowError('CORRUPT_ARTIFACT', 'pending call inputs exceed their sealed worker window')
         self.slots = deque(slots)
+        if defer and images:
+            self._deferred_restore = (list(images), compute)
+            return
         self._restoring = True
         try:
             for item in images:
@@ -402,6 +408,26 @@ class ConcurrentCalls:
         finally:
             self._restoring = False
         self._activate_controlled()
+
+    def activate_restored(self, reserve=None):
+        if self._deferred_restore is None:
+            return True
+        images, compute = self._deferred_restore
+        while images:
+            item = images[0]
+            growth = None if reserve is None else reserve()
+            if reserve is not None and growth is None:
+                return False
+            try:
+                with growth_scope(growth):
+                    self._launch(item['slot'], lambda slot, input=item['input']: compute(slot, input),
+                                 input=item['input'], scope=item['scope'], emitted=item['emitted'])
+            finally:
+                if growth is not None:
+                    growth.release()
+            images.pop(0)
+        self._deferred_restore = None
+        return True
 
     def poll(self, *, wait_for=False, max_records=1):
         emitted = 0
@@ -496,6 +522,7 @@ class ConcurrentCalls:
             self.jobs.clear()
             self._call_states.clear()
             self._charges.clear()
+            self._deferred_restore = None
         for _, release in growth:
             release()
         self.bytes_in_flight = 0

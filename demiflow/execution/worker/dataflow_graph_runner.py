@@ -152,7 +152,7 @@ class WorkerGraphRunner:
         from demiflow.execution.worker.checkpoint_budget import checkpoint_work_windows
         from demiflow.execution.worker.checkpoint_window import CheckpointWindow
         windows = (checkpoint_work_windows(executor._graph, physical.stages,
-            exchanges=physical.exchanges, splits=physical.splits, policy=physical.policy, bounds=self.bounds)
+            exchanges=physical.exchanges, splits=physical.splits, policy=physical.policy, bounds=physical.bounds)
             if physical.checkpoint_storage_bytes is not None else None)
         if windows is not None and work.stage_id in windows and work.partition_id in cohort:
             self._checkpoint_window = CheckpointWindow(windows[work.stage_id], wake=self.wake,
@@ -1096,7 +1096,7 @@ class WorkerGraphRunner:
         if not self._storage_run_exited or not self._step_lock.acquire(blocking=False):
             return False
         try:
-            if self._active_finishes or any(kernel.pending_calls for kernel in self.e._kernels.values()):
+            if self._active_finishes or any(kernel.physical_calls_pending for kernel in self.e._kernels.values()):
                 return False
             self._suspend_storage_readers()
             self._storage_pause_ready = self._storage_pause_id is not None
@@ -1109,7 +1109,7 @@ class WorkerGraphRunner:
             return WorkerStep(processed=0, blocked=True, end_of_input=False, events=())
         processed = 0
         if ((self._sealed_cut is not None or self._paused and self._idle_sent)
-                and (self._active_finishes or any(kernel.pending_calls for kernel in self.e._kernels.values()))):
+                and (self._active_finishes or any(kernel.physical_calls_pending for kernel in self.e._kernels.values()))):
             # A storage request does not reopen a previously sealed business
             # frontier. Its driver can cancel this pause and resume the same
             # physical lease if that frontier cannot yet drain.
@@ -1128,7 +1128,7 @@ class WorkerGraphRunner:
             processed += self._advance_input_completions(max_records=max_records,
                                                         deadline_ms=deadline_ms, drain_only=True)
         if (not self._active_finishes and self._read_batch is None
-                and not any(kernel.pending_calls for kernel in self.e._kernels.values())):
+                and not any(kernel.physical_calls_pending for kernel in self.e._kernels.values())):
             self._suspend_storage_readers()
             self._storage_pause_candidate = True
         return WorkerStep(processed=processed, blocked=not bool(processed), end_of_input=False, events=())
@@ -1380,6 +1380,13 @@ class WorkerGraphRunner:
             drained = self._drain_storage_pause(max_records=max_records, deadline_ms=deadline_ms)
             return WorkerStep(processed + drained.processed, drained.blocked and not processed,
                               drained.end_of_input, drained.events)
+        for (occurrence, _), kernel in self.e._kernels.items():
+            calls = getattr(kernel, '_calls', None)
+            if calls is not None and calls._deferred_restore is not None:
+                reserve = (None if self._checkpoint_window is None else
+                    lambda occ=occurrence, port=kernel.spec.inputs[0].name:
+                        self._reserve_checkpoint_entry((occ, port)))
+                calls.activate_restored(reserve)
         processed += int(self.e._capture_checkpoint_at_boundary(self))
         # Once idle was reported, freeze the observed output frontier until
         # receipt/resume. Native futures may complete, but their input remains
@@ -1418,7 +1425,8 @@ class WorkerGraphRunner:
         head_blocked = False
         if reserve_data:
             edge = next(edge for edge in self.e._graph.edges if edge.edge_id == head['edge_id'])
-            if head['delivery_id'] in self._checkpoint_ingress:
+            if (head['delivery_id'] in self._checkpoint_ingress
+                    or self._checkpoint_window.spec.capture_limits is not None):
                 reservation = self._reserve_checkpoint_entry((edge.consumer, edge.input_port))
             head_blocked = reservation is None
         with self._condition:
@@ -1748,7 +1756,8 @@ class WorkerGraphRunner:
                               route_sequence=route_sequence, validated_raw=raw)
 
     def _frame_call(self, function, *args, _frame_retained=0, _frame_reader_growth=False,
-                    _frame_source_reader_growth=None, _frame_check_stop=None, _frame_checkpoint_reader=None, **kwargs):
+                    _frame_source_reader_growth=None, _frame_check_stop=None, _frame_checkpoint_reader=None,
+                    _frame_optional_capture=False, **kwargs):
         """Original peer ACKs release codec room; never add another grant."""
         deadline = time.monotonic() + self.bounds.timeout_ms / 1000
         while True:
@@ -1808,6 +1817,9 @@ class WorkerGraphRunner:
                 with codec_workspace_scope(lambda peak, held, maximum: workspace.claim('business', peak, held, maximum)):
                     return function(*args, resident_bytes=stage_resident_bytes(getattr(self.services, 'assignment', None)), retained=retained, **kwargs)
             except DataflowError as exc:
+                if _frame_optional_capture and exc.code in ('BUDGET_EXCEEDED', 'CAPACITY_PENDING'):
+                    raise DataflowError('CAPACITY_PENDING',
+                        'Optional capture awaits its original physical workspace') from exc
                 peak = exc.context.get('codec_workspace_bytes')
                 limit = exc.context.get('resident_limit_bytes')
                 checkpoint_bytes = exc.context.get('checkpoint_workspace_bytes', 0)
@@ -2089,7 +2101,9 @@ class WorkerGraphRunner:
         from demiflow.execution.contracts.record_codec import metadata_bytes
         metadata = metadata_bytes(payload) + 256
         wire = block.peer['bytes'] if block.peer is not None else block.artifact.size_bytes
-        if (wire > limit.frame_bytes // limit.rows
+        dynamic = self._checkpoint_window.spec.capture_limits is not None
+        proposed_body = limit.body_bytes // limit.rows
+        if not dynamic and (wire > limit.frame_bytes // limit.rows
                 or metadata > limit.metadata_bytes // limit.rows):
             raise DataflowError('INVALID_CONTRACT', 'Original transfer exceeds its sealed material admission bound')
         if (len(originals) + 1 > limit.descriptor_limit
@@ -2097,7 +2111,7 @@ class WorkerGraphRunner:
                 or sum(item['payload']['block']['encoded_bytes'] for item in originals) + block.encoded_bytes > limit.payload_bytes
                 or sum(item['metadata_bytes'] for item in originals) + metadata > limit.metadata_bytes
                 or sum(item['wire_bytes'] for item in originals) + wire > limit.frame_bytes
-                or sum(item['body_bytes'] for item in originals) + limit.body_bytes // limit.rows > limit.body_bytes):
+                or sum(item['body_bytes'] for item in originals) + proposed_body > limit.body_bytes):
             return 0
         release = self.e._transport.consumer(command, owner=(work.work_id, epoch), rows=block.row_count)
         delivery = payload['delivery_id']
@@ -2129,7 +2143,7 @@ class WorkerGraphRunner:
             if (count, logical_bytes) != (block.row_count, block.encoded_bytes):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Material admission differs from original transfer body')
             body_bytes = borrowed.held_bytes if borrowed is not None else len(raw)
-            if body_bytes > limit.body_bytes // limit.rows:
+            if body_bytes > (proposed_body if dynamic else limit.body_bytes // limit.rows):
                 raise DataflowError('INVALID_CONTRACT', 'Original body exceeds its sealed material admission bound')
             self.e._capture_delivery_gap(payload, borrowed)
             with self._condition:
@@ -2739,9 +2753,9 @@ class WorkerGraphRunner:
                             continue
                     elif kernel is not None:
                         reservation = None
-                        from demiflow.execution.kernels.operator import pure_fixed_batch_image
+                        from demiflow.execution.operator_bindings.checkpoint import checkpoint_batch_rows
                         if (self._checkpoint_window is not None and kernel._batch
-                                and pure_fixed_batch_image(kernel.spec)):
+                                and checkpoint_batch_rows(kernel.spec) is not None):
                             reservation = self._reserve_checkpoint_entry((occurrence, edge.input_port), finishing=True)
                             if reservation is None:
                                 continue

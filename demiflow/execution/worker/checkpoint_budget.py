@@ -8,6 +8,8 @@ No live reader, kernel, writer, or resource authority is constructed here.
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 
+from demiflow.execution.operator_bindings.checkpoint import pending_image_capability, checkpoint_batch_rows
+
 from demiflow.execution.contracts.record_codec import metadata_structure_bound as metadata_bytes
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError, document
 
@@ -70,6 +72,7 @@ class WorkCheckpointWindow:
     descriptor_limit: int
     metadata_bytes: int
     ingress: object
+    capture_limits: object = None
 
 
 _SCALAR_KINDS = frozenset({'union', 'MapOp', 'BoundMapOp', 'FlatMapOp', 'FilterOp', 'SelectColumnsOp',
@@ -197,7 +200,8 @@ def _row_shape_options(graph, exchanges):
     """Metadata preserved by the admitted source/scalar/material paths."""
     return dict(block_partition=any(node.kernel.kind == 'RepartitionOp' for node in graph.nodes),
         material_refs=max((node.kernel.configuration.get('record_material_refs_max', 0)
-                           for node in graph.nodes if node.kind == 'source'), default=0),
+            if node.kind == 'source' else (pending_image_capability(node.kernel) or {}).get('material_refs', 0)
+            for node in graph.nodes), default=0),
         finite_target=max((part for spec in exchanges if spec.mode == 'finite_sealed'
                            for part in spec.consumer_partitions), key=len, default=None))
 
@@ -291,6 +295,69 @@ def _chunk_stage_admission_units(graph, stages, chunk_policy, bounds):
         node = nodes[edge.consumer]
 
 
+def pending_capture_limits(graph, stages, bounds):
+    """A sealed optional suballocation; actual fixed material must pass admission.
+
+    It is carved out before the original physical residency solve, never from
+    a live grant. All old static proofs remain unchanged without this fact.
+    The byte ceilings do NOT promise every otherwise legal row can be captured.
+    """
+    if not any(pending_image_capability(node.kernel) is not None for node in graph.nodes):
+        return None
+    participants = sum(len(stage.partitions) for stage in stages)
+    quota = min(bounds.max_state_bytes // max(1, 8 * participants),
+                bounds.max_resident_bytes // max(1, 128 * participants),
+                bounds.max_control_bytes // max(1, 8 * participants))
+    if quota < 65536:
+        return None
+    return MappingProxyType(dict(image=quota, metadata=quota, forest=quota,
+        ingress=quota, codec=16 * quota))
+
+
+def _finite_entry_counts(graph, *, bounds):
+    """Upper entry counts from sealed source extents and whole-call bounds.
+
+    This does not read a source or infer its width from a sample. Unknown
+    extents/outputs keep the original window. An EOI invocation is counted
+    separately; a partial batch still reserves its complete output vector.
+    """
+    from demiflow.execution.kernels.dataflow import invocation_output_bound
+    nodes = {node.occurrence_id: node for node in graph.nodes}
+    parents = {occ: [] for occ in nodes}
+    for edge in graph.edges:
+        parents[edge.consumer].append(edge.producer)
+    outputs, inputs, visiting = {}, {}, set()
+    def count(occ):
+        if occ in outputs:
+            return outputs[occ]
+        if occ in visiting:
+            return None
+        visiting.add(occ)
+        node = nodes[occ]
+        if node.kind == 'source':
+            cfg = node.kernel.configuration
+            value = cfg.get('row_count', cfg.get('count'))
+            if type(value) is not int or not 0 <= value < 2**63:
+                value = None
+            inputs[occ] = value
+        else:
+            counts = [count(parent) for parent in parents[occ]]
+            incoming = None if not counts or any(v is None for v in counts) else sum(counts)
+            inputs[occ] = incoming
+            bound = invocation_output_bound(node.kernel, bounds=bounds,
+                input_rows=checkpoint_batch_rows(node.kernel) or 1)
+            # One input can cause no more than one whole invocation, including
+            # batch/timer flushes. Keeping the full vector is conservative for
+            # partial batches and arbitrary bounded-many adapters alike.
+            value = None if incoming is None or bound is None else incoming * bound[0]
+        visiting.remove(occ)
+        outputs[occ] = value if value is None or value < 2**63 else None
+        return outputs[occ]
+    for occ in nodes:
+        count(occ)
+    return inputs
+
+
 def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds, chunk_policy=None):
     """Derive the same hard window from sealed facts for planning and execution.
 
@@ -321,6 +388,8 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
             return None
     if graph.jobs or len(stages) < 2:
         return None
+    dynamic = pending_capture_limits(graph, stages, bounds) if chunk_policy is None else None
+    finite_counts = _finite_entry_counts(graph, bounds=bounds) if dynamic is not None else {}
     nodes = {node.occurrence_id: node for node in graph.nodes}
     chunk_units = (None if chunk_policy is None else
                    _chunk_stage_admission_units(graph, stages, chunk_policy, bounds))
@@ -351,6 +420,14 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
                     or spec.configuration.get('keys') or spec.configuration.get('sort')
                     or spec.configuration.get('shuffle')):
                 return None
+        elif pending_image_capability(spec) is not None:
+            if chunk_policy is not None:
+                return None  # Pending independent calls do not prove chunk replay independence.
+        elif (dynamic is not None and invocation_output_bound(spec, bounds=bounds) is not None
+                and all(port.requirement == 'incremental' for port in spec.inputs)):
+            # Quiescent remains mandatory for every unproved pending owner.
+            # Capturing an attempt-only image does not authorize its recovery.
+            pass
         elif (spec.kind not in _SCALAR_KINDS and not pure_fixed_batch_image(spec)
               or spec.state != 'none' or spec.effect != 'pure'
               or (spec.configuration.get('streaming_map')
@@ -384,7 +461,7 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
         # its normal rows arrived through a fused upstream kernel. This is the
         # same business port and original invocation, not a second executor.
         roots.update((occ, nodes[occ].kernel.inputs[0].name) for occ in stage.occurrences
-                     if pure_fixed_batch_image(nodes[occ].kernel))
+                     if checkpoint_batch_rows(nodes[occ].kernel) is not None)
         values = {}
         for entry in sorted(roots, key=lambda value: (value[0], value[1] or '')):
             totals = {}
@@ -399,8 +476,7 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
                     return
                 bound = ((1, bounds.max_row_bytes) if node.kind == 'source'
                          else invocation_output_bound(node.kernel, bounds=bounds,
-                             input_rows=node.kernel.configuration['batch_size']
-                                 if pure_fixed_batch_image(node.kernel) else 1))
+                             input_rows=checkpoint_batch_rows(node.kernel) or 1))
                 if bound is None:
                     raise ValueError('whole callback output has no passive bound')
                 rows, payload = bound
@@ -445,6 +521,14 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
             64 // max(1, deliveries),
             bounds.max_pending_events // max(1, 2 * deliveries),
             bounds.max_pending_events // max(1, per_entry))
+        if dynamic is not None:
+            counts = [finite_counts.get(occ) for occ, _ in roots]
+            if all(value is not None for value in counts):
+                # Keep one real final-flush entry per batching root. This is
+                # a scheduling window only; no business batch is shortened.
+                finish_entries = sum(checkpoint_batch_rows(nodes[occ].kernel) is not None
+                                     for occ, _ in roots)
+                size = min(size, max(1, sum(counts) + finish_entries))
         if size < 1 or chunk_policy is not None and size != requested:
             return None  # A whole candidate chunk cannot be silently truncated.
         entries[stage.stage_id] = MappingProxyType(values)
@@ -471,13 +555,16 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
             # original gap coexist. This is a hard aggregate ingress cap, not
             # an allowance refreshed on each ACK. Runtime must keep old use.
             from demiflow.execution.exchange.streams import exchange_stream_producers
-            count *= 2 * max(len(exchange_stream_producers(ex[key], target))
-                             for target in stage.partitions)
+            peers = 2 * max(len(exchange_stream_producers(ex[key], target))
+                            for target in stage.partitions)
+            count *= peers
+            payload = max(sum(value.payload_bytes for value in entry.outputs if value.edge_id == key)
+                          for entry in entries[producer.stage_id].values()) * units[producer.stage_id] * peers
             descriptor = _block_description(output=False, spec=ex[key], partition=max(stage.partitions, key=len))
             from demiflow.execution.exchange.gap_capture import checkpoint_transfer_metadata_bound
             _, payload_metadata = checkpoint_transfer_metadata_bound(spec=ex[key], store_id=policy.store_id,
                 layout_bytes=layout.encoded_bytes, layout_memory=layout.metadata_bytes)
-            incoming[key] = CheckpointIngressBound(count, count * bounds.max_row_bytes,
+            incoming[key] = CheckpointIngressBound(count, payload,
                 count * max(frame, layout.encoded_bytes + layout.backing_bytes)
                     if ex[key].mode == 'memory_incremental' else count * frame,
                 count * body, count, count * (metadata_bytes(descriptor) + payload_metadata))
@@ -495,18 +582,19 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
         if metadata > bounds.max_control_bytes or sum(v.descriptor_limit for v in incoming.values()) > bounds.max_pending_events:
             return None
         result[stage.stage_id] = WorkCheckpointWindow(stage.stage_id, units[stage.stage_id],
-            entries[stage.stage_id], descriptors[stage.stage_id], metadata, MappingProxyType(incoming))
+            entries[stage.stage_id], descriptors[stage.stage_id], metadata, MappingProxyType(incoming), dynamic)
         # Partial batch membership may retain original peer roots. A batch
         # larger than the proved upstream body window needs ordinary execution;
         # a receipt cannot free those roots or grant extra publication space.
-        batches = [nodes[occ].kernel.configuration['batch_size'] for occ in stage.occurrences
-                   if pure_fixed_batch_image(nodes[occ].kernel)]
+        batches = [min(checkpoint_batch_rows(nodes[occ].kernel), finite_counts[occ])
+                   if finite_counts.get(occ) is not None else checkpoint_batch_rows(nodes[occ].kernel)
+                   for occ in stage.occurrences if checkpoint_batch_rows(nodes[occ].kernel) is not None]
         if batches and incoming and max(batches) > min(value.rows for value in incoming.values()):
             return None
     return MappingProxyType(result)
 
 
-def checkpoint_kernel_image_bounds(graph, stage, *, exchanges, policy, bounds):
+def checkpoint_kernel_image_bounds(graph, stage, *, exchanges, policy, bounds, stages=None):
     """Combine 10's original image format with the proved closed Record layout."""
     from demiflow.execution.kernels.operator import kernel_image_bound
     frame, _, _, _ = _closed_row_sizes(bounds=bounds, policy=policy,
@@ -515,13 +603,21 @@ def checkpoint_kernel_image_bounds(graph, stage, *, exchanges, policy, bounds):
     # document once. The frame's named record_id/sequence envelope is larger
     # than the fragment's positional record tag/id/sequence envelope.
     nodes = {node.occurrence_id: node for node in graph.nodes}
+    dynamic = pending_capture_limits(graph, stages or (stage,), bounds)
+    if dynamic is not None:
+        count = sum(nodes[occ].kind not in {'source', 'terminal'} for occ in stage.occurrences)
+        return {occ: dynamic['image'] // max(1, count) for occ in stage.occurrences
+                if nodes[occ].kind not in {'source', 'terminal'}}
     return {occ: kernel_image_bound(nodes[occ].kernel, bounds=bounds, buffered_record_bytes=frame)
             for occ in stage.occurrences if nodes[occ].kind not in {'source', 'terminal'}}
 
 
-def checkpoint_kernel_capture_workspace(graph, stage, *, exchanges, policy, bounds):
+def checkpoint_kernel_capture_workspace(graph, stage, *, exchanges, policy, bounds, stages=None):
     """The largest sequential original image encoding, beside all retained images."""
     from demiflow.execution.kernels.operator import kernel_capture_workspace_bound
+    dynamic = pending_capture_limits(graph, stages or (stage,), bounds)
+    if dynamic is not None:
+        return dynamic['codec']
     frame, body, codec, _ = _closed_row_sizes(bounds=bounds, policy=policy,
         **_row_shape_options(graph, exchanges))
     nodes = {node.occurrence_id: node for node in graph.nodes}
@@ -616,7 +712,7 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds, ch
             kernels = [node for node in local_nodes if node.kind not in {'source', 'terminal'}]
             state_ids = [node.occurrence_id for node in kernels]
             images = sum(checkpoint_kernel_image_bounds(graph, stage, exchanges=exchanges,
-                policy=policy, bounds=bounds).values())
+                policy=policy, bounds=bounds, stages=stages).values())
             packed = images + len(kernels) * (_HEADER_BYTES + len(_MAGIC) + 3)
             incoming = [edge for edge in cross.values() if owners[edge.consumer] == stage.stage_id]
             outgoing = [edge for edge in cross.values() if owners[edge.producer] == stage.stage_id]
@@ -752,7 +848,8 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds, ch
                 return None
             local_memory = _frozen_size(local)
             channel_memory = metadata_bytes(channels)
-            forest = bounds.max_state_bytes  # Original capture_record_blocks hard retained ceiling.
+            dynamic = window.capture_limits
+            forest = dynamic['forest'] if dynamic is not None else bounds.max_state_bytes
             # The queue's original payload and GapCapture's closed thawed copy can
             # coexist. They share physical body holds, not their metadata trees.
             ingress_memory = sum(value.body_bytes + 2 * value.metadata_bytes for value in window.ingress.values())
@@ -763,13 +860,24 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds, ch
             gap_metadata = sum(len(exchange_stream_producers(specs[edge.edge_id], partition))
                 for edge in incoming if specs[edge.edge_id].mode != 'finite_sealed') * bounds.max_control_bytes
             encoding = checkpoint_kernel_capture_workspace(graph, stage, exchanges=exchanges,
-                policy=policy, bounds=bounds)
+                policy=policy, bounds=bounds, stages=stages)
             restored_metadata = metadata_bytes(('f' * 64, maximum,
                 {edge.edge_id: [maximum, maximum, maximum] for edge in outgoing}))
+            if dynamic is not None:
+                gap_metadata = dynamic['metadata']
+                # Body roots stay in the original transport allocation. Only
+                # new fixed metadata is reserved a second time. The saver
+                # pre-admits each actual codec peak against FrameWorkspace;
+                # it can wait for real business exit, never presume a refund.
+                ingress_memory = dynamic['metadata']
+                # Encoding is temporary and pre-admitted in the existing
+                # allocation. Only stable bytes coexist for the whole save.
+                encoding = 0
             captured = (restored_metadata + images + frontier_wire + forest + source_bytes + local_memory
                         + channel_memory + ingress_memory + gap_metadata + encoding)
             index_bytes = min(bounds.max_control_bytes,
-                forest_seal_storage_bound(bounds=replace(bounds, max_partitions=1)))
+                forest_seal_storage_bound(bounds=replace(bounds, max_partitions=1,
+                    max_state_bytes=forest)))
             refs_memory = (len(state_ids) + len(inputs) + len(channels) + 2) * _frozen_size(reference)
             scratch = 2 * min(65536, max(0, (bounds.max_batch_bytes - 1) // 2)) + 512
             saving = max(2 * forest + 2 * index_bytes + scratch + refs_memory,
@@ -779,10 +887,22 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds, ch
                 metadata_bytes(frontier) + 2 * frontier_wire,
                 # Original finite-manifest verification reads one bounded frame
                 # and one bounded forest index; material bodies are never copied.
-                (bounds.max_state_bytes + codec + 2 * frame + 4 * metadata_bytes(finite_reads))
-                    if finite_reads else 0)
-            gap_bytes = sum(window.ingress[edge.edge_id].rows * frame for edge in incoming
-                            if specs[edge.edge_id].mode == 'memory_incremental')
+                0)
+            if dynamic is not None:
+                # This is the guaranteed extra save subwindow, NOT a claim
+                # that arbitrary future records encode within it. Every real
+                # operation still claims its complete peak in the unchanged
+                # physical allocation, with the original finite deadline.
+                saving = max(4 * local_memory + refs_memory,
+                    4 * channel_memory + 65536 + refs_memory,
+                    _IMAGE_WORKSPACE + 4 * _MAX_MEMBERS * _HEADER_BYTES + refs_memory)
+            # Each invocation's complete payload budget is shared by all of
+            # its rows. The existing frame grammar adds closed metadata per
+            # row; a business batch does not duplicate its byte limit per row.
+            frame_overhead = max(0, frame - 2 * bounds.max_row_bytes)
+            gap_bytes = sum(2 * window.ingress[edge.edge_id].payload_bytes
+                + window.ingress[edge.edge_id].rows * frame_overhead for edge in incoming
+                if specs[edge.edge_id].mode == 'memory_incremental')
             members[stage.stage_id, partition] = WorkSnapshotBound(packed + frontier_wire, local_wire,
                 channel_wire, gap_bytes, CheckpointMemory(captured, saving))
     result = {}

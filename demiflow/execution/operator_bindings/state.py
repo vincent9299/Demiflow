@@ -16,7 +16,9 @@ def snapshot_ready(state_owner, *, spec, pending=False):
     """
     if not pending:
         return True
-    if spec.state == 'adapter' or spec.kind not in {'prompt', 'embedding'}:
+    from .checkpoint import pending_image_capability
+    fact = pending_image_capability(spec)
+    if fact is None or not fact['snapshot_pending']:
         return False
     if state_owner is None:
         return True  # An unused slot has no live mutable semantic owner.

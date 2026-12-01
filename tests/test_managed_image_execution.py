@@ -443,7 +443,7 @@ class DelayedNativePromptFactory:
         return actor
 
 
-def test_known_inflight_model_response_crosses_barrier_and_recovers_once(tmp_path, fixture_http, monkeypatch):
+def test_known_inflight_model_response_crosses_barrier_and_recovers_once_with_proved_P(tmp_path, fixture_http, monkeypatch):
     import demiflow.execution.checkpoint.commit as protocol
     import demiflow.execution.operator_bindings.dataflow_model_factory as factories
     from demiflow.execution.journal.run_journal import RunJournal
@@ -478,7 +478,8 @@ def test_known_inflight_model_response_crosses_barrier_and_recovers_once(tmp_pat
                         state = state_codec.loads(b''.join(coordinator._store.read(ref,
                             max_bytes=coordinator._physical.bounds.max_state_bytes)),
                             max_bytes=coordinator._physical.bounds.max_state_bytes)
-                        pending.extend(state['inflight_calls'])
+                        if state.get('kind') == 'prompt':
+                            pending.extend(state['inflight_calls'])
             cuts.append(fact)
             if pending:
                 captured_pending.append((image.commit_id, image.cut.final, pending))
@@ -497,7 +498,11 @@ def test_known_inflight_model_response_crosses_barrier_and_recovers_once(tmp_pat
                 raise RuntimeError('controlled published checkpoint failure')
         return status
     monkeypatch.setattr(DataflowExecution, 'pump', stop_after_known_response)
-    limits = {**run_limits(), 'checkpoint_rows': 2, 'checkpoint_interval_ms': 60000}
+    # The complete original 4-stage P proof is 260,144,353 bytes for
+    # this grammar, including every legal 64KiB gap row and publication.
+    # Keep the original 8MiB configuration in the separate fallback negative.
+    limits = {**run_limits(), 'max_scratch_bytes': 512 * 1024**2,
+              'checkpoint_rows': 2, 'checkpoint_interval_ms': 60000}
     try:
         with pytest.raises(RuntimeError, match='controlled published checkpoint failure'):
             with RunContext.start(tmp_path/'run', limits=limits) as run:
@@ -524,3 +529,32 @@ def test_known_inflight_model_response_crosses_barrier_and_recovers_once(tmp_pat
     import pyarrow as pa
     schemas = [pa.Table.from_pylist([row]).schema for row in rows]
     assert all(schema == schemas[0] for schema in schemas)
+
+
+def test_small_spill_image_keeps_ordinary_execution_when_pending_capture_is_unproved(tmp_path, fixture_http, monkeypatch):
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
+    plans = []
+    prepare = DataflowExecution.prepare
+    def prepared(execution):
+        result = prepare(execution)
+        plans.append(execution._physical)
+        return result
+    monkeypatch.setattr(DataflowExecution, 'prepare', prepared)
+    limits = {**run_limits(), 'checkpoint_rows': 2, 'checkpoint_interval_ms': 60000}
+    assert limits['max_scratch_bytes'] == 8 * 1024**2
+    with RunContext.start(tmp_path/'run', limits=limits) as run:
+        reference = run.ref
+        expected = native_dataset(tmp_path/'assets', fixture_http, 12, concurrency=2, maximum=12).take_all(
+            max_rows=128, max_bytes=1024**2)
+        assert len(expected) == 12
+        assert run.journal.budget_consumed('requests') == len(fixture_http['requests']) == 12
+        commits = run.journal.execution_commits('action-1')
+        assert commits and all(item['status'] == 'acked' for item in commits)
+    assert all(plan.checkpoint_storage_bytes is None for plan in plans)
+    # A succeeded run has no next computation attempt. Its original facts and
+    # published material remain readable without dispatching another request.
+    from demiflow.execution.journal.run_journal import RunJournal
+    history = RunJournal(reference.directory)
+    assert history.execution_commits('action-1') == commits
+    assert history.budget_consumed('requests') == len(fixture_http['requests']) == 12
+    assert all(ObjectRef(**row['image']).read(max_bytes=4096) == row['pixels'] for row in expected)
