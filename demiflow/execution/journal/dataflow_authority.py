@@ -93,6 +93,10 @@ class DriverJournalService:
         self._inflight: dict[str, WorkerEvent] = {}
         self._completed: list[CompletedControl] = []
         self._pending_payloads: dict[str, WorkerEvent] = {}
+        self._control_budget = None
+        self._control_holds = {}
+        self._control_pending_execution = set()
+        self._control_shapes_known = True
         self._lock = threading.Lock()
         self._closed = False
         self._recovery_policy = None
@@ -118,7 +122,8 @@ class DriverJournalService:
             self._reply_reader.setblocking(False)
             self._reply_writer.setblocking(False)
             for index in range(min(_MAX_SERVICE_WORKERS, max(1, bounds.max_pending_events))):
-                worker = threading.Thread(target=self._serve, name="dataflow-journal-%d" % index, daemon=True)
+                worker = threading.Thread(target=self._serve, args=(index,),
+                                          name="dataflow-journal-%d" % index, daemon=True)
                 worker.start()
                 self._workers.append(worker)
         except BaseException:
@@ -163,6 +168,81 @@ class DriverJournalService:
     def bind_bounds(self, bounds: "Bounds") -> None:
         """Bind the effective control window before admitting workers."""
         self._bounds = bounds
+
+    def bind_control_budget(self, budget):
+        """Borrow the original driver's byte account before accepting RPCs."""
+        from demiflow.execution.scheduler.control_budget import ControlBudget
+        if type(budget) is not ControlBudget:
+            raise DataflowError('INVALID_CONTRACT', 'Journal requires the original control account')
+        if len(self._workers) < 2 or self._bounds.max_pending_events < 2:
+            raise DataflowError('BUDGET_EXCEEDED', 'Original journal window has no independent completion lane')
+        with self._lock:
+            if self._closed or self._pending_payloads or self._control_budget is not None:
+                raise DataflowError('FENCED', 'Control account must precede original request admission')
+            self._control_budget = budget
+
+    def _reserve_control_locked(self, event):
+        if self._control_budget is None:
+            return True
+        from demiflow.execution.contracts.control_memory import journal_request_memory
+        demand = journal_request_memory(event, maximum=self._control_budget.capacity_bytes)
+        if demand is None:
+            # Unsupported owner shapes do not receive a fictitious zero-cost
+            # reservation. The diagnostic caller must treat this as unavailable.
+            self._control_shapes_known = False
+            return True
+        hold = self._control_budget.acquire(
+            ('journal', self._action.action_id, event.operation_id), demand.peak_bytes,
+            lane='completion' if demand.completion else 'control')
+        if hold is None:
+            return False
+        self._control_holds[event.operation_id] = hold
+        return True
+
+    def _release_control_locked(self, operation_id):
+        if operation_id in self._control_pending_execution:
+            return  # A close-generated UNKNOWN reply is not actual thread exit.
+        hold = self._control_holds.pop(operation_id, None)
+        if hold is not None:
+            hold.release()
+
+    def _take_control_event(self, worker_index):
+        """Borrow the original single queue; keep one existing worker for returns.
+
+        This is selection within the same Queue, not a second service/queue.
+        The queue mutex covers selection and removal. Looking up the already
+        immutable hold lane requires no authority lock in the opposite order.
+        """
+        deadline = time.monotonic() + .05
+        with self._queue.not_empty:
+            while not self._stop.is_set():
+                reserved = self._control_budget is not None and worker_index == 0
+                for index, event in enumerate(self._queue.queue):
+                    hold = self._control_holds.get(event.operation_id)
+                    if not reserved or hold is not None and hold.lane == 'completion':
+                        del self._queue.queue[index]
+                        self._queue.not_full.notify()
+                        return event
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._queue.not_empty.wait(remaining)
+        raise queue.Empty
+
+    def _discard_closed_control_queue_locked(self):
+        if not self._closed or not self.physically_stopped():
+            return
+        while True:
+            try:
+                event = self._queue.get_nowait()
+            except queue.Empty:
+                return
+            operation_id = event.operation_id
+            del event
+            self._queue.task_done()
+            self._control_pending_execution.discard(operation_id)
+            if operation_id not in self._pending_payloads:
+                self._release_control_locked(operation_id)
 
     def bind_image_declarations(self, declarations):
         """Bind the sealed node image options before any worker is admitted."""
@@ -316,6 +396,7 @@ class DriverJournalService:
                 return
             if self._closed and not self.physically_stopped():
                 raise DataflowError('CAPACITY_PENDING', 'Journal still owns the original RPC work', retryable=True)
+            self._discard_closed_control_queue_locked()
             registered = self._leases.get(lease.allocation_id)
             if registered is None or registered.boot_id != lease.boot_id:
                 raise DataflowError('FENCED', 'Reply cleanup differs from this worker birth')
@@ -334,6 +415,7 @@ class DriverJournalService:
                                if (completed.allocation_id, completed.boot_id) != owner]
             for completed in replies:
                 self._pending_payloads.pop(completed.reply.operation_id, None)
+                self._release_control_locked(completed.reply.operation_id)
             if not self._completed:
                 self._drain_reply_waitable_locked()
 
@@ -621,21 +703,11 @@ class DriverJournalService:
         if self._closed:
             return False
         _lease_matches(self._action, event)
-        _payload_bytes(event, self._bounds)
         if event.kind not in JOURNAL_EVENT_KINDS:
             raise DataflowError("INVALID_CONTRACT", "event kind is not a journal command")
-        payload = None
-        if event.work_id is not None or event.kind in REQUEST_SHARE_EVENTS or event.kind == 'artifact':
-            from demiflow.execution.contracts.dataflow import thaw_record_value
-
-            payload = thaw_record_value(event.payload) if event.payload is not None else {}
         with self._lock:
             if self._closed:
                 return False
-            if payload is not None:
-                self._authorize_worker_rpc(event, payload)
-            if event.kind in REQUEST_SHARE_EVENTS:
-                self._worker_request_scope(event)
             prior = self._pending_payloads.get(event.operation_id)
             if prior is not None:
                 if prior != event:
@@ -644,12 +716,35 @@ class DriverJournalService:
             # An unread reply still consumes a slot. Never silently evict it.
             if len(self._pending_payloads) >= self._bounds.max_pending_events:
                 return False
-            try:
-                self._queue.put_nowait(event)
-            except queue.Full:
+            if not self._reserve_control_locked(event):
                 return False
+            hold = self._control_holds.get(event.operation_id)
+            if (self._control_budget is not None
+                    and (hold is None or hold.lane != 'completion')
+                    and len(self._pending_payloads) >= self._bounds.max_pending_events - 1):
+                self._release_control_locked(event.operation_id)
+                return False  # One original slot remains usable by a return.
+            try:
+                _payload_bytes(event, self._bounds)
+                if event.work_id is not None or event.kind in REQUEST_SHARE_EVENTS or event.kind == 'artifact':
+                    from demiflow.execution.contracts.dataflow import thaw_record_value
+                    payload = thaw_record_value(event.payload) if event.payload is not None else {}
+                    self._authorize_worker_rpc(event, payload)
+                if event.kind in REQUEST_SHARE_EVENTS:
+                    self._worker_request_scope(event)
+                self._queue.put_nowait(event)
+                if self._control_budget is not None:
+                    with self._queue.not_empty:
+                        self._queue.not_empty.notify_all()
+            except queue.Full:
+                self._release_control_locked(event.operation_id)
+                return False
+            except BaseException:
+                self._release_control_locked(event.operation_id)
+                raise
             self._inflight[event.operation_id] = event
             self._pending_payloads[event.operation_id] = event
+            self._control_pending_execution.add(event.operation_id)
         return True
 
     def poll_replies(self, *, max_replies: int) -> tuple[CompletedControl, ...]:
@@ -682,6 +777,7 @@ class DriverJournalService:
                 if original is completed:
                     del self._completed[index]
                     self._pending_payloads.pop(completed.reply.operation_id, None)
+                    self._release_control_locked(completed.reply.operation_id)
                     if not self._completed:
                         self._drain_reply_waitable_locked()
                     return
@@ -696,6 +792,8 @@ class DriverJournalService:
             self._closed = True
             self._close_reply_waitable_locked()
         self._stop.set()
+        with self._queue.not_empty:
+            self._queue.not_empty.notify_all()
         deadline = time.monotonic() + deadline_ms / 1000.0
         for worker in self._workers:
             remaining = max(0.0, deadline - time.monotonic())
@@ -723,21 +821,33 @@ class DriverJournalService:
                          and self._private_close_thread.is_alive())
                 and getattr(self, '_private_close_error', None) is None)
 
-    def _serve(self) -> None:
+    def _serve(self, worker_index=0) -> None:
         while not self._stop.is_set():
             try:
-                event = self._queue.get(timeout=0.05)
+                event = self._take_control_event(worker_index)
             except queue.Empty:
                 continue
-            reply = self.dispatch_reply(event)
-            completed = CompletedControl(allocation_id=event.allocation_id, boot_id=event.boot_id, reply=reply)
-            with self._lock:
-                if self._inflight.pop(event.operation_id, None) is not None:
-                    was_empty = not self._completed
-                    self._completed.append(completed)
-                    if was_empty:
-                        self._notify_reply_locked()
-            self._queue.task_done()
+            operation_id = event.operation_id
+            reply = completed = None
+            try:
+                reply = self.dispatch_reply(event)
+                completed = CompletedControl(allocation_id=event.allocation_id, boot_id=event.boot_id, reply=reply)
+                with self._lock:
+                    if self._inflight.pop(operation_id, None) is not None:
+                        was_empty = not self._completed
+                        self._completed.append(completed)
+                        if was_empty:
+                            self._notify_reply_locked()
+            finally:
+                # A sleeping service thread must not retain its last ACKed
+                # request. UNKNOWN emitted by close retains this hold until
+                # the actual dispatch drops its original local references.
+                del event, reply, completed
+                with self._lock:
+                    self._control_pending_execution.discard(operation_id)
+                    if operation_id not in self._pending_payloads:
+                        self._release_control_locked(operation_id)
+                self._queue.task_done()
 
     def dispatch_reply(self, event: WorkerEvent) -> ControlReply:
         """Same data-only RPC outcome for normal pumping and K3 cleanup.

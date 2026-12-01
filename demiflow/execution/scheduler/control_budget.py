@@ -1,0 +1,102 @@
+"""Local subdivisions of the driver's existing control reservation.
+
+These holds do not authorize execution, requests or publication. They account
+for memory while the original owner still retains it. The capacities are fixed
+before any optional diagnostic selection; diagnostics never borrow the control
+or completion lanes. No object here is serialized or written to a journal.
+"""
+from threading import Lock
+from types import MappingProxyType
+
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+
+
+class ControlHold:
+    """One original owner's retained bytes, released only by that owner."""
+
+    def __init__(self, budget, key, lane, size):
+        self._budget, self.key, self.lane, self.size = budget, key, lane, size
+        self._released = False
+
+    def release(self):
+        """Return the same hold once, after its actual consumers are gone."""
+        self._budget.release(self)
+
+    @property
+    def released(self):
+        return self._released
+
+
+class ControlBudget:
+    """A byte account inside one already reserved driver-control envelope.
+
+    ``completion_bytes`` protects replies/returns from ordinary admission.
+    ``optional_bytes`` is a fixed tail, including when diagnostics are off.
+    The caller proves both subdivisions from the original control contract.
+    Unknown demand is not represented by zero or by a current queue size.
+    """
+
+    def __init__(self, *, capacity_bytes, completion_bytes, optional_bytes=0):
+        values = (capacity_bytes, completion_bytes, optional_bytes)
+        if (any(type(v) is not int or not 0 <= v < 2**63 for v in values)
+                or not 0 < completion_bytes < capacity_bytes
+                or completion_bytes + optional_bytes >= capacity_bytes):
+            raise ValueError('Control lanes must fit the original reservation')
+        self.capacity_bytes = capacity_bytes
+        self.capacities = MappingProxyType({
+            'control': capacity_bytes - completion_bytes - optional_bytes,
+            'completion': completion_bytes, 'optional': optional_bytes})
+        self._used = dict.fromkeys(self.capacities, 0)
+        self._holds = {}
+        self._lock = Lock()
+
+    def acquire(self, key, size, *, lane='control'):
+        """Admit a known peak or return None for ordinary byte backpressure.
+
+        Repeating the same original identity returns its existing hold. A single
+        indivisible object larger than its lane is a budget error, not an
+        endlessly retried admission. This rule is independent of diagnostics.
+        """
+        if (type(key) is not tuple or not key or len(key) > 8
+                or any(type(v) not in (str, int)
+                       or type(v) is str and not 0 < len(v) <= 256
+                       or type(v) is int and not 0 <= v < 2**63 for v in key)
+                or type(size) is not int or not 0 < size < 2**63
+                or lane not in self.capacities):
+            raise ValueError('Control hold needs a finite original identity and byte demand')
+        if size > self.capacities[lane]:
+            raise DataflowError('BUDGET_EXCEEDED', 'Control object exceeds its original resident lane')
+        with self._lock:
+            previous = self._holds.get(key)
+            if previous is not None:
+                if (previous.lane, previous.size) != (lane, size):
+                    raise DataflowError('FENCED', 'Original control hold changed its byte demand')
+                return previous
+            if self._used[lane] + size > self.capacities[lane]:
+                return None
+            hold = ControlHold(self, key, lane, size)
+            self._holds[key] = hold
+            self._used[lane] += size
+            return hold
+
+    def release(self, hold):
+        """Release an exact local hold; clearing a queue does not call this."""
+        if type(hold) is not ControlHold or hold._budget is not self:
+            raise DataflowError('FENCED', 'Control hold belongs to another reservation')
+        with self._lock:
+            if hold._released:
+                return
+            if self._holds.get(hold.key) is not hold:
+                raise DataflowError('FENCED', 'Control hold is not the original owner')
+            del self._holds[hold.key]
+            self._used[hold.lane] -= hold.size
+            hold._released = True
+
+    def usage(self):
+        """Return current charged bytes, including completed but unread replies."""
+        with self._lock:
+            return dict(self._used)
+
+    def available(self, lane='control'):
+        with self._lock:
+            return self.capacities[lane] - self._used[lane]

@@ -1,0 +1,128 @@
+"""Pure memory demand for the existing bounded control representations.
+
+This is an engine-owned object/encoding bound, not a process RSS measurement.
+No arbitrary Mapping methods, serializers, user objects or business callbacks
+are invoked. Unsupported reply contracts return None rather than a guessed
+average or an allocation based on the current queue being empty.
+"""
+from dataclasses import dataclass
+import math
+from types import MappingProxyType
+
+from .dataflow import WorkerEvent
+from .dataflow_errors import DataflowError
+
+
+def json_memory(value, *, maximum):
+    """Bound retained strict JSON before thawing or encoding another copy.
+
+    256 bytes per scalar/container and 128 bytes per mapping/sequence entry
+    cover Python object/table growth; strings additionally use four bytes per
+    codepoint and integers their actual magnitude. The original 32-level,
+    65536-node control contract is preserved. Count keys as retained objects,
+    not as free metadata. The walk uses only a bounded recursion stack.
+    """
+    nodes = 0
+
+    def visit(item, depth):
+        nonlocal nodes
+        nodes += 1
+        if nodes > 65536 or depth > 32:
+            raise DataflowError('BUDGET_EXCEEDED', 'Control memory exceeds structural bound')
+        kind = type(item)
+        size = 256
+        if kind is str:
+            size += 4 * len(item)
+        elif kind is int:
+            size += 2 * ((item.bit_length() + 7) // 8)
+        elif kind is float and not math.isfinite(item):
+            raise DataflowError('INVALID_CONTRACT', 'Control memory requires finite numbers')
+        elif kind in (bool, float, type(None)):
+            pass
+        elif kind in (dict, MappingProxyType):
+            size += 128 * len(item)
+            for key, child in item.items():
+                if type(key) is not str:
+                    raise DataflowError('INVALID_CONTRACT', 'Control memory requires strict JSON keys')
+                size += 256 + 4 * len(key) + visit(child, depth + 1)
+                if size > maximum:
+                    break
+        elif kind in (tuple, list):
+            size += 128 * len(item)
+            for child in item:
+                size += visit(child, depth + 1)
+                if size > maximum:
+                    break
+        else:
+            raise DataflowError('INVALID_CONTRACT', 'Control memory requires a known JSON representation')
+        if size > maximum:
+            raise DataflowError('BUDGET_EXCEEDED', 'Control object exceeds its original resident budget')
+        return size
+
+    if type(maximum) is not int or maximum < 1:
+        raise ValueError('Control memory requires a finite positive budget')
+    return visit(value, 0)
+
+
+@dataclass(frozen=True)
+class ControlMemory:
+    """Original request, processing copies and reserved reply held through ACK."""
+    retained_bytes: int
+    workspace_bytes: int
+    reply_bytes: int
+    completion: bool = False
+
+    @property
+    def peak_bytes(self):
+        return self.retained_bytes + self.workspace_bytes + self.reply_bytes
+
+
+# Driver error replies preserve the existing 32-node/4-depth failure vocabulary.
+# Each node has at most 16 KiB path text, 8 KiB traceback, 4 KiB URL and a 2 KiB
+# message. Include UTF-32 strings, dictionary shells, frozen/thawed copies and
+# bounded JSON encoding coexistence. This is not the raw frame byte ceiling.
+FAILURE_REPLY_BYTES = 32 * (4096 + 4 * (16384 + 8000 + 4096 + 2048)) * 3
+
+
+def journal_request_memory(event, *, maximum):
+    """Query proven small-reply journal commands; None means unproven shape.
+
+    Artifact storage/content and effect results are references under these
+    contracts. Domain native commands and configuration projection need their
+    owner's distinct closed shape proof and are deliberately not guessed here.
+    The caller still performs its original authentication and validation.
+    """
+    if type(event) is not WorkerEvent or event.payload is None:
+        return None
+    payload = event.payload
+    if event.kind == 'reserve':
+        if set(payload) - {'operation_id', 'amounts'} or 'amounts' not in payload:
+            return None
+        completion = False
+    elif event.kind == 'artifact':
+        from .dataflow import _ARTIFACT_KINDS
+        from .dataflow_codec import _ARTIFACT_SCOPE_FIELDS
+        from .dataflow_kinds import ARTIFACT_CLEANUP_KINDS
+        required = {'operation_id', 'kind', 'owner'}
+        allowed = required | {'ref', 'size_bytes'}
+        if event.work_id is not None:
+            required = allowed = allowed | _ARTIFACT_SCOPE_FIELDS
+        if (not required <= payload.keys() <= allowed or type(payload['kind']) is not str
+                or payload['kind'] not in _ARTIFACT_KINDS):
+            return None
+        completion = payload['kind'] in ARTIFACT_CLEANUP_KINDS
+    elif event.kind == 'effect':
+        from .dataflow import _EFFECT_KINDS
+        required = {'operation_id', 'kind', 'effect_id', 'actor_id', 'request_digest'}
+        if (not required <= payload.keys() <= required | {'payload_ref', 'budget'}
+                or type(payload['kind']) is not str or payload['kind'] not in _EFFECT_KINDS):
+            return None
+        completion = payload['kind'] in {'confirm', 'unknown', 'release_unsent'}
+    else:
+        return None
+    body = json_memory(payload, maximum=maximum)
+    # Existing identity strings, event/queue/index shells. A request remains in
+    # pending_payloads after dispatch while its result and temporary encodings
+    # coexist. Four copies cover thaw, validation and encoding, not four queues.
+    retained = body + 8192
+    return ControlMemory(retained, 4 * body, FAILURE_REPLY_BYTES, completion)
