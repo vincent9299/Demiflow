@@ -341,8 +341,36 @@ def native_operator_declaration(operation):
     return native_model_declaration(operation)
 
 
-def describe_operator(operation, *, bounds):
-    """Return only declaration facts, without loading any business callable."""
+def describe_operator(operation, *, bounds=None, projection='execution', describe_value=None):
+    """Describe a cold operator through one closed, passive entry.
+
+    execution returns the original factory/capability facts using supplied
+    bounds. capability returns only its category, including unknown. The two
+    identity projections preserve the original operation or nested value
+    identity without constructing factories or calculating runtime budgets.
+    describe_value is only the original neutral seal recursion, never a user
+    callback. No projection starts an actor, opens a source or acquires a grant.
+    """
+    if projection not in {'execution', 'capability', 'operation_identity', 'value_identity'}:
+        raise ValueError('Unknown operator description projection')
+    if projection != 'execution':
+        if bounds is not None:
+            raise TypeError('Identity/capability projection does not accept runtime bounds')
+        from demiflow.execution.operator_bindings import passive_facts
+        if projection == 'capability':
+            if describe_value is not None:
+                raise TypeError('Capability projection does not accept identity recursion')
+            return passive_facts._operation_capability(operation)
+        from demiflow.execution.seal.program_identity import describe
+        if describe_value is not describe:
+            raise TypeError('Identity projection requires the original neutral identity recursion')
+        if projection == 'operation_identity':
+            return passive_facts._operation_facts(operation, describe_value=describe_value)
+        return passive_facts._value_identity(operation)
+    if bounds is None:
+        raise TypeError('Execution projection requires bounds')
+    if describe_value is not None:
+        raise TypeError('Execution projection does not accept identity recursion')
     from .operator_policy import classify_operator_state, function_residency_kind
 
     declaration = native_operator_declaration(operation)

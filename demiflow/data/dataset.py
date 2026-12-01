@@ -640,10 +640,9 @@ class Dataset:
         from dataclasses import replace
         typed = DeduplicateOp(**{**vars(operation), 'stream_options': replace(
             operation.stream_options, label='deduplicate_'+output)}, on=fields, key=key, output=output)
-        from demiflow.execution.seal.plan_facts import _deduplicate_arguments
-        from demiflow.execution.contracts.recovery_contract import identity
+        from demiflow.operators.admission import seal_deduplicate_declaration
         actor = operation.callable.target.__self__
-        actor._deduplicate_declaration = identity(_deduplicate_arguments(actor))
+        seal_deduplicate_declaration(actor)
         from ..planning.dataflow_declaration import validate_native_operation
         validate_native_operation("deduplicate",
             configuration={"on": list(fields), "key": key, "output": output,

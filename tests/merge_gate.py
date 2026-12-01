@@ -30,6 +30,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 # What may cross a package or module boundary, and the inventories that record it.
 GUARDS = (
+    'tests/test_passive_operator_identity.py',
     'tests/test_package_dependency_ratchet.py',
     'tests/test_package_cold_imports.py',
     'tests/test_workbench_engine_boundary.py',

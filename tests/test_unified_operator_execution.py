@@ -66,7 +66,9 @@ def test_passive_compiler_uses_known_facts_and_does_not_build_adapters(tmp_path,
     passive = _kernel(fetch)
     claim = passive.configuration['execution_contract']
     assert passive.effect == 'replayable_external'
-    assert claim['row_local'] and claim['output_cardinality'] == 'one'
+    # The original ordinary streaming-map declaration seals this conservative
+    # bound before the Fetch adapter executes its row contract.
+    assert claim['row_local'] and claim['output_cardinality'] == 'at_most_one'
     assert claim['snapshot_mode'] == 'none' and claim['replay_equivalence'] == 'unproven'
     assert passive == decode_wire(encode_wire(passive, type_name='KernelSpec', bounds=PREFLIGHT_BOUNDS),
                                   type_name='KernelSpec', bounds=PREFLIGHT_BOUNDS)
