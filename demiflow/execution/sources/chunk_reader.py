@@ -138,6 +138,10 @@ class SourceChunkReader:
             raise DataflowError('INVALID_CONTRACT', 'Chunk source window is not a bounded original range')
         if (policy.handoff_mode == 'memory_incremental') != callable(put_peer):
             raise DataflowError('INVALID_CONTRACT', 'Memory chunks require the original peer callback only')
+        if reader._chunk_setup_pending and (policy.handoff_mode != 'durable_incremental'
+                or next_chunk_ordinal - consumed_through - 1 != policy.max_pending_chunks
+                or building is not None or ready_refs):
+            raise DataflowError('FENCED', 'Deferred source setup requires the original full confirmed window')
         proof = source_chunk_metadata_bounds(reader._snapshot, split, bounds=services.bounds)
         if proof is None or proof[0] > policy.source_cursor_metadata_bytes or proof[1] > policy.source_record_metadata_bytes:
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Source lacks its sealed chunk metadata proof')
@@ -177,7 +181,7 @@ class SourceChunkReader:
                                                or value.end_cursor != _cursor(reader))):
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'Ready source ranges differ from their original cursor')
             previous = value
-        if policy.handoff_mode == 'durable_incremental':
+        if policy.handoff_mode == 'durable_incremental' and not reader._chunk_setup_pending:
             expected = compute_chunk_allocation_scope_id(services.assignment.run_id,
                 services.assignment.action_id, policy.domain_id, split_ordinal, next_chunk_ordinal)
             if getattr(reader._services.store, '_allocation_scope_id', None) != expected:
@@ -244,6 +248,7 @@ class SourceChunkReader:
                 split_ordinal=self.split_ordinal, chunk_ordinal=self.next_chunk_ordinal, start=self._start)
             self.reader.bind_chunk_services(view)
             self._view = view.store
+        self.reader.resume_chunk_setup()
         from demiflow.execution.storage.segments import RecordBlocks
         self._blocks = RecordBlocks(self._view, self.services.bounds, self.services.work.partition_id,
             assignment=self.services.assignment, check_stop=self.services.check_stop,
@@ -402,14 +407,14 @@ class SourceChunkReader:
         from demiflow.execution.contracts.record_codec import metadata_bytes, retained_record_bytes
         from demiflow.execution.contracts.dataflow_codec import _project_payload
         descriptors = tuple(_project_payload(value[0], 'WorkChunk') for value in self._ready.values())
-        return (self.reader.retained_bytes + metadata_bytes(descriptors)
+        return ((0 if self.reader._chunk_setup_pending else self.reader.retained_bytes) + metadata_bytes(descriptors)
                 + sum(retained_record_bytes(record, self.services.bounds) for record in self._records)
                 + (self._blocks.retained_bytes if self._blocks is not None else 0))
 
     @property
     def buffered_bytes(self):
         """Original source decoder buffering, never the whole chunk window."""
-        return self.reader.buffered_bytes
+        return 0 if self.reader._chunk_setup_pending else self.reader.buffered_bytes
 
     @property
     def _eoi(self):
@@ -433,7 +438,8 @@ class SourceChunkReader:
 
     def suspend_storage(self):
         """Suspend the original input decoder without sealing a new chunk."""
-        self.reader.suspend_storage()
+        if not self.reader._chunk_setup_pending:
+            self.reader.suspend_storage()
 
     def close(self):
         """Stop reading; no peer, domain-slot or unresolved staging refund."""

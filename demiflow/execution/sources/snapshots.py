@@ -682,12 +682,6 @@ def open_source_reader(
             restored_window=restored_window, restore_frontier=restore_frontier, building=building,
             cursor=cursor, store=services.store)
 
-    if (restore_frontier is not None and chunk_policy.handoff_mode == 'durable_incremental'
-            and next_chunk_ordinal - consumed_through - 1 >= chunk_policy.max_pending_chunks):
-        # Do not open a new durable building scope merely to reconstruct an
-        # occupied window. Its read-only adapter reopen is a separate owner step.
-        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Full durable source restore needs its original read-only reopen')
-
     # CSV's FileReader verifies the manifest and its assigned file once. A
     # worker opening a single split need not hash every file in the source.
     reader_kind = _canonical_kind(snapshot.kind)
@@ -708,21 +702,27 @@ def open_source_reader(
     if chunk_policy is not None:
         from .chunk_reader import SourceChunkReader, source_chunk_view
         split_ordinal = chunk_policy.source_split_ids.index(split.split_id)
-        if chunk_policy.handoff_mode == 'durable_incremental':
+        full = (restore_frontier is not None and chunk_policy.handoff_mode == 'durable_incremental'
+                and next_chunk_ordinal - consumed_through - 1 >= chunk_policy.max_pending_chunks)
+        view = None
+        if chunk_policy.handoff_mode == 'durable_incremental' and not full:
             start = (building.start_cursor if building is not None else cursor or
                 SourceCursor(split.split_id, split.start_cursor, 0, False, None, ()))
             view = source_chunk_view(services, chunk_policy, split, split_ordinal=split_ordinal,
                                      chunk_ordinal=next_chunk_ordinal, start=start)
             reader.bind_chunk_services(view)
         try:
-            reader.open(split, cursor)
+            if full:
+                reader.restore_chunk_position(split, cursor)
+            else:
+                reader.open(split, cursor)
             return SourceChunkReader(reader, split, split_ordinal=split_ordinal,
                 policy=chunk_policy, services=services, put_peer=put_peer,
                 next_chunk_ordinal=next_chunk_ordinal, consumed_through=consumed_through,
                 building=building, ready_refs=ready_refs)
         except BaseException:
             reader.close()
-            if chunk_policy.handoff_mode == 'durable_incremental':
+            if view is not None:
                 view.store.close()
             raise
     try:

@@ -128,6 +128,7 @@ class _BaseReader:
         self._lease_ref: ArtifactRef | None = None
         self._closed = False
         self._opened = False
+        self._chunk_setup_pending = False
         from demiflow.execution.storage.record_schema import RecordSchemas
         self._schemas = RecordSchemas(services)
         self._schema_ref = None
@@ -176,6 +177,38 @@ class _BaseReader:
 
     # -- lifecycle ---------------------------------------------------------
     def open(self, split: SourceSplit, cursor: SourceCursor | None) -> None:
+        self._open_position(split, cursor)
+        self._setup(split)
+        validate_source_control(self._snapshot, self._offset, self._next_sequence)
+        self._opened = True
+
+    def restore_chunk_position(self, split: SourceSplit, cursor: SourceCursor) -> None:
+        """Restore checked source coordinates without opening a decoder or writer.
+
+        The source owner calls this only after validating the original full W.
+        It grants no read: the existing admitted building scope must be bound
+        before resume_chunk_setup performs the original adapter's setup.
+        """
+        if type(cursor) is not SourceCursor:
+            raise DataflowError('FENCED', 'Deferred source reopen requires its original cursor')
+        self._open_position(split, cursor)
+        self._chunk_setup_pending = True
+        self._opened = True
+
+    def resume_chunk_setup(self) -> None:
+        """Run the original setup once, under the admitted next chunk's store."""
+        if not self._chunk_setup_pending:
+            return
+        self._check_open()
+        if not getattr(self._services.store, '_allocation_scope_id', None) or self._chunk_detached:
+            raise DataflowError('FENCED', 'Deferred source setup requires its original admitted chunk scope')
+        # If setup raises after acquiring a resource, ordinary close still runs
+        # its teardown; a failed setup never becomes a successful source pull.
+        self._chunk_setup_pending = False
+        self._setup(self._split)
+        validate_source_control(self._snapshot, self._offset, self._next_sequence)
+
+    def _open_position(self, split: SourceSplit, cursor: SourceCursor | None) -> None:
         if self._opened:
             raise DataflowError("INVALID_CONTRACT", "reader is already open")
         if split.source_id != self._snapshot.source_id:
@@ -201,13 +234,10 @@ class _BaseReader:
             self._lease_ref = None
         validate_source_control(self._snapshot, self._offset, self._next_sequence)
         self._split = split
-        self._setup(split)
-        validate_source_control(self._snapshot, self._offset, self._next_sequence)
-        self._opened = True
 
     def next_record(self) -> SourcePoll:
         self._check_open()
-        if self._chunk_detached:
+        if self._chunk_detached or self._chunk_setup_pending:
             raise DataflowError('FENCED', 'Detached source cannot pull or write pending material')
         if self._replay_pending:
             from demiflow.execution.storage.streams import read_pending_frame
@@ -316,7 +346,8 @@ class _BaseReader:
             return
         self._closed = True
         try:
-            self._teardown()
+            if not self._chunk_setup_pending:
+                self._teardown()
         finally:
             self._pending = ()
 

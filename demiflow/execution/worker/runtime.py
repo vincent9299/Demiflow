@@ -787,10 +787,10 @@ class WorkerJournalClient:
         payload = {"operation_id": command.operation_id, "kind": command.kind,
                    "ref": _ref_to_json(command.ref), "owner": command.owner, "size_bytes": command.size_bytes}
         if self._work_binding is not None:
-            from demiflow.execution.contracts.dataflow import thaw_record_value
+            from demiflow.execution.contracts.dataflow import thaw_json
 
             payload.update(allocation_scope_id=command.allocation_scope_id,
-                           scope_proposal=thaw_record_value(command.scope_proposal),
+                           scope_proposal=thaw_json(command.scope_proposal),
                            transfer_operation_id=command.transfer_operation_id, checkpoint_id=command.checkpoint_id,
                            checkpoint_capture_id=command.checkpoint_capture_id)
         value = self._request("artifact", command.operation_id, payload)
