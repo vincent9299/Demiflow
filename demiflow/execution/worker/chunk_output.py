@@ -257,5 +257,9 @@ def capture_chunk_completion(runner, *, reason):
         result = store.put(iter((raw,)), max_bytes=len(raw), media_type=WORK_COMPLETION_MEDIA)
         if store.retain_closure(result, owner=owner).present is not True:
             raise DataflowError('UNKNOWN_EFFECT', 'Chunk completion closure was not confirmed')
+    from hashlib import sha256
+    # Retain the digest of these first actual bytes. Acceptance must not
+    # re-encode an object whose field/dict ordering could have changed.
+    runner._pending_completion_digest = sha256(raw).hexdigest()
     runner._completion_owner, runner._pending_completion_ref = owner, result
     return result

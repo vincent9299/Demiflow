@@ -141,3 +141,33 @@ def decode_source_chunk_command(value, *, bounds, handoff_mode=None):
         return ref
     _inline(value['chunk_wire'], 'WorkChunk')
     return decode_wire_document(thaw_json(value['chunk_wire']), type_name='WorkChunk', bounds=bounds)
+
+
+def decode_chunk_completion_acceptance(value, *, bounds):
+    """Decode exact completed custody; a receipt never proves physical release.
+
+    Memory names the digest of the producer's first actual completion bytes.
+    Durable names its original artifact and the completed receiving closure
+    operation. Actual work/epoch, pending value and mode remain Worker checks.
+    """
+    from .dataflow import _sha256, _chunk_int, WORK_COMPLETION_MEDIA
+    from .record_codec import _json_shape
+    _fields(value, {'schema', 'kind', 'work_id', 'assignment_epoch',
+                    'completion_ref', 'transfer_operation_id'})
+    if (value['schema'] != 'demiflow.work_completion_accepted.v1'
+            or value['kind'] != 'work_completion_accepted'):
+        _bad('Chunk acceptance requires its explicit original command schema')
+    _sha256(value['work_id'], 'Accepted original work')
+    _chunk_int(value['assignment_epoch'], 'Accepted original epoch', 1)
+    _json_shape(value, bounds.max_control_bytes)
+    ref, receipt = value['completion_ref'], value['transfer_operation_id']
+    if type(ref) is str:
+        _sha256(ref, 'Accepted original completion digest')
+        if receipt is not None:
+            _bad('Memory completion cannot claim durable scope takeover')
+    else:
+        ref = _reference(ref, WORK_COMPLETION_MEDIA)
+        if ref.size_bytes > min(bounds.max_control_bytes, bounds.max_state_bytes):
+            raise DataflowError('BUDGET_EXCEEDED', 'Accepted completion exceeds its original bound')
+        _sha256(receipt, 'Completed receiving closure operation')
+    return ref, receipt

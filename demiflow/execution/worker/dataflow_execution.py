@@ -1186,7 +1186,7 @@ class DataflowWorkerExecutor:
                 if pending is None or self._storage_pause is not None:
                     self._pump_execution_control()
                     continue
-                kind, args, _ = pending
+                kind, args = pending[:2]
                 if kind == 'assign_work':
                     work, epoch, restore_ref = args
                     self.start_work(work, assignment_epoch=epoch, restore_ref=restore_ref)
@@ -1218,43 +1218,73 @@ class DataflowWorkerExecutor:
             self._state = 'waiting_accept'
 
     def _accept_work_completion(self, command):
-        from demiflow.execution.contracts.dataflow import ArtifactRef, WORK_COMPLETION_MEDIA
+        from demiflow.execution.contracts.dataflow import ArtifactRef, WorkCompletion, WORK_COMPLETION_MEDIA
 
-        if (set(command) != {'kind', 'work_id', 'assignment_epoch', 'completion_ref'}
-                or type(command['work_id']) is not str or type(command['assignment_epoch']) is not int
-                or not 0 < command['assignment_epoch'] < 2**63
-                or type(command['completion_ref']) is not dict):
-            raise _dataflow_error('INVALID_CONTRACT', 'Work completion acceptance has an unexpected shape')
-        try:
-            ref = ArtifactRef(**command['completion_ref'])
-        except (TypeError, ValueError) as exc:
-            raise _dataflow_error('INVALID_CONTRACT', 'Invalid accepted completion reference') from exc
-        if ref.media_type != WORK_COMPLETION_MEDIA:
-            raise _dataflow_error('INVALID_CONTRACT', 'Acceptance does not name a whole work completion')
+        chunk_command = 'schema' in command
+        receipt = None
+        if chunk_command:
+            from demiflow.execution.contracts.chunk_control import decode_chunk_completion_acceptance
+            ref, receipt = decode_chunk_completion_acceptance(command, bounds=self._instance_services.bounds)
+        else:
+            if (set(command) != {'kind', 'work_id', 'assignment_epoch', 'completion_ref'}
+                    or type(command['work_id']) is not str or type(command['assignment_epoch']) is not int
+                    or not 0 < command['assignment_epoch'] < 2**63
+                    or type(command['completion_ref']) is not dict):
+                raise _dataflow_error('INVALID_CONTRACT', 'Work completion acceptance has an unexpected shape')
+            try:
+                ref = ArtifactRef(**command['completion_ref'])
+            except (TypeError, ValueError) as exc:
+                raise _dataflow_error('INVALID_CONTRACT', 'Invalid accepted completion reference') from exc
+            if ref.media_type != WORK_COMPLETION_MEDIA:
+                raise _dataflow_error('INVALID_CONTRACT', 'Acceptance does not name a whole work completion')
         accepted = (command['work_id'], command['assignment_epoch'], ref)
         with self._work_condition:
             if self._last_released is not None and accepted[:2] == self._last_released[0][:2]:
-                if accepted != self._last_released[0]:
+                previous = self._last_released
+                if (accepted != previous[0] or chunk_command != (len(previous) == 3)
+                        or chunk_command and receipt != previous[2]):
                     raise _dataflow_error('INVALID_CONTRACT', 'Released work acceptance changed the original reference')
-                replay = self._last_released[1]
+                replay = previous[1]
             else:
                 work, epoch = self._work_binding or (None, None)
                 if (self._cancel_event.is_set() or work is None
                         or accepted[:2] != (work.work_id, epoch)):
                     raise _dataflow_error('FENCED', 'Completion acceptance has no current original binding')
-                pending = getattr(getattr(self, '_runner', None), '_pending_completion_ref', None)
+                if chunk_command != (work.chunk is not None):
+                    raise _dataflow_error('INVALID_CONTRACT', 'Completion acceptance changed its original work mode')
+                runner = getattr(self, '_runner', None)
+                pending = getattr(runner, '_pending_completion_ref', None)
                 if pending is None:
                     raise _dataflow_error('CAPACITY_PENDING', 'Worker has no retained completion yet')
-                if ref != pending:
+                expected = pending
+                if chunk_command:
+                    policy = self._physical.chunk_policies.get(work.chunk.domain_id)
+                    if policy is None:
+                        raise _dataflow_error('FENCED', 'Accepted chunk lacks its sealed policy')
+                    if policy.handoff_mode == 'memory_incremental':
+                        expected = getattr(runner, '_pending_completion_digest', None)
+                        if type(pending) is not WorkCompletion or type(ref) is not str or expected is None:
+                            raise _dataflow_error('INVALID_CONTRACT', 'Memory acceptance lacks original encoded completion')
+                    elif type(pending) is not ArtifactRef or type(ref) is not ArtifactRef or receipt is None:
+                        raise _dataflow_error('INVALID_CONTRACT', 'Durable acceptance lacks original completed custody')
+                if ref != expected:
                     raise _dataflow_error('INVALID_CONTRACT', 'Completion acceptance changed the original reference')
-                if self._accepted_completion is not None:
+                active = self._accepted_completion
+                if active is not None:
+                    if active[0] != accepted or chunk_command and active[2] != receipt:
+                        raise _dataflow_error('INVALID_CONTRACT', 'In-flight work acceptance changed original custody')
                     return
                 if self._state != 'waiting_accept':
                     raise _dataflow_error('CAPACITY_PENDING', 'Worker has not published the completed work')
-                if self._pending_work_command is None:
-                    self._pending_work_command = ('work_completion_accepted', accepted,
-                                                  time.monotonic() + self._timeout_ms / 1000)
+                queued = self._pending_work_command
+                if queued is None:
+                    queued = ('work_completion_accepted', accepted, time.monotonic() + self._timeout_ms / 1000)
+                    self._pending_work_command = queued + (receipt,) if chunk_command else queued
                     self._work_condition.notify_all()
+                elif (queued[:2] != ('work_completion_accepted', accepted)
+                      or chunk_command != (len(queued) == 4)
+                      or chunk_command and queued[3] != receipt):
+                    raise _dataflow_error('INVALID_CONTRACT', 'Pending work acceptance changed original custody')
                 return
         self._mailbox.send(replay)
 
@@ -1275,16 +1305,20 @@ class DataflowWorkerExecutor:
                     or pending is None or pending[:2] != ('work_completion_accepted', accepted)):
                 raise _dataflow_error('FENCED', 'Work release has no original accepted service binding')
             deadline = pending[2]
+            chunk_work = binding[0].chunk is not None
+            if chunk_work != (len(pending) == 4):
+                raise _dataflow_error('FENCED', 'Work release lacks its original versioned custody')
+            receipt = pending[3] if chunk_work else None
             self._pending_work_command = None
-            self._accepted_completion = (accepted, deadline)
+            self._accepted_completion = (accepted, deadline, receipt) if chunk_work else (accepted, deadline)
             runner = self._runner
             self._state = 'releasing'
             self._admit_open = False
         runner.await_work_release(deadline=deadline)
         if self._cancel_event.is_set():
             raise _dataflow_error('CANCELLED', 'Original work was cancelled before cleanup')
-        for receipt in runner.take_completion_receipts():
-            self.accept_receipt(receipt['commit_id'], cut_id=receipt['cut_id'])
+        for cut_receipt in runner.take_completion_receipts():
+            self.accept_receipt(cut_receipt['commit_id'], cut_id=cut_receipt['cut_id'])
         store = self._services.store
         kernels = tuple(self._kernels.items())
         for key, kernel in kernels:
@@ -1298,7 +1332,7 @@ class DataflowWorkerExecutor:
             with source_run_scope(self._source_run):
                 reader.close()
             del self._readers[split_id]
-        runner.close(cancel=False)
+        runner.close(cancel=False, deadline=deadline)
         self._peer.set_local_receiver(None)
         self._drain_transport()
         if self._channels.outstanding_leases():
@@ -1309,9 +1343,13 @@ class DataflowWorkerExecutor:
         close_channels(self._channels, reason='work finished', deadline_ms=remaining_ms)
         if self._channels.resident_bytes:
             raise _dataflow_error('CAPACITY_PENDING', 'Original channel still owns buffer resources')
-        reply = store.release_closure(completion_ref, owner=runner._completion_owner)
-        if type(reply) is not ArtifactReply or reply.present is not None or reply.charged_bytes != 0:
-            raise _dataflow_error('UNKNOWN_EFFECT', 'Original work completion release is unconfirmed')
+        if chunk_work:
+            from .chunk_completion import release_chunk_completion
+            release_chunk_completion(self, binding, runner, completion_ref, receipt)
+        else:
+            reply = store.release_closure(completion_ref, owner=runner._completion_owner)
+            if type(reply) is not ArtifactReply or reply.present is not None or reply.charged_bytes != 0:
+                raise _dataflow_error('UNKNOWN_EFFECT', 'Original work completion release is unconfirmed')
         if self._execution_slots is not None:
             self._execution_slots.close_work(binding[0], assignment_epoch=binding[1])
             self._prune_execution_ports()
@@ -1324,8 +1362,12 @@ class DataflowWorkerExecutor:
                 raise _dataflow_error('DEADLINE_EXCEEDED', 'Work release exceeded its original deadline')
             operation_id = identity(['work-released-v1', self.assignment.run_id, self.assignment.action_id,
                 self.assignment.lease.allocation_id, self.assignment.lease.boot_id, work_id,
-                assignment_epoch, completion_ref.digest])
-            event = self._event('work_released', payload={'completion_ref': artifact_reference_fields(completion_ref)},
+                assignment_epoch, completion_ref if type(completion_ref) is str else completion_ref.digest])
+            payload = ({'completion_ref': None, 'completion_digest': completion_ref}
+                       if type(completion_ref) is str else {'completion_ref': artifact_reference_fields(completion_ref)})
+            if chunk_work and type(completion_ref) is not str:
+                payload['completion_digest'] = None
+            event = self._event('work_released', payload=payload,
                                 operation_id=operation_id, work_binding=binding)
             owner = (work_id, assignment_epoch)
             outstanding = {cut: value for cut, value in self._last_work_receipts.items() if value[1] is None}
@@ -1362,7 +1404,7 @@ class DataflowWorkerExecutor:
             del self._runner, self._source_run, self._finite_services
             self._services = self._instance_services
             self._work_binding = self._accepted_completion = None
-            self._last_released = (accepted, event)
+            self._last_released = (accepted, event, receipt) if chunk_work else (accepted, event)
             self._last_released_work = binding[0]
             self._state = 'loaded'
         self._mailbox.send(event)

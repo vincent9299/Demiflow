@@ -401,6 +401,10 @@ def validate_transport_business_command(command, *, bounds):
     if state[1] > bounds.max_control_bytes:
         raise DataflowError('BUDGET_EXCEEDED', 'transport command exceeds its control bound')
     kind = command['kind']
+    if kind == 'work_completion_accepted' and 'schema' in command:
+        from .chunk_control import decode_chunk_completion_acceptance
+        decode_chunk_completion_acceptance(command, bounds=bounds)
+        return
     if kind in {'source_chunk_accepted', 'source_chunk_consumed'}:
         from .chunk_control import decode_source_chunk_command
         decode_source_chunk_command(command, bounds=bounds)
