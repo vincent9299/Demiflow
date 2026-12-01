@@ -114,6 +114,7 @@ def project_candidate(coordinator, pending, *, store):
     from demiflow.execution.exchange.local_capture import read_saved_boundary
     graph = coordinator._boundary_graph()
     material, source_chunks, original_chunks = _Material(store, bounds), {}, {}
+    source_roles = {}
     for work in cut.work_specs.values():
         if work.chunk is not None:
             key = _position(work.chunk)
@@ -165,6 +166,7 @@ def project_candidate(coordinator, pending, *, store):
                         material.adopt(original.input_ref, chunk.input_ref, rows=chunk.row_count,
                                        encoded_bytes=chunk.encoded_bytes)
                     source_chunks[key] = chunk
+                    source_roles[key] = field
         elif state['completed_digest'] is None:
             cursor = state['input_cursor']
             if tuple(state['input_origins']) != tuple(wire_digest(ref, type(ref).__name__, bounds) for ref in work.input_refs):
@@ -217,6 +219,27 @@ def project_candidate(coordinator, pending, *, store):
         if ref not in pending.owned_refs:
             pending.owned_refs[ref] = coordinator._store.retain_closure(ref, owner=cut.cut_id)
         completed[work_id], completion_refs[work_id] = value, ref
+    # Source capture may finish a real ready block or materialize its building
+    # tail after begin froze the global context. Those values grant no work:
+    # preserve them only in the original bounded source frontier.
+    def first_work(chunk):
+        from demiflow.execution.contracts.dataflow import PartitionWork
+        from demiflow.execution.contracts.dataflow_codec import compute_chunk_work_id
+        from demiflow.execution.contracts.chunk_work import validate_chunk_work
+        source, = (work for work in works.values() if chunk.start_cursor.split_id in work.source_split_ids)
+        edge, = (edge for edge in physical.exchanges if edge.chunk_domain_id == chunk.domain_id
+                  and source.partition_id in edge.producer_partitions)
+        partition = (edge.consumer_partitions[edge.producer_partitions.index(source.partition_id)]
+                     if edge.routing == 'forward' else edge.consumer_partitions[0])
+        stage, = (stage for stage in physical.stages if partition in stage.partitions)
+        value = PartitionWork('demiflow.partition_work.v1', compute_chunk_work_id(
+            coordinator._action.action_id, physical.plan_revision, stage.stage_id, partition,
+            chunk.domain_id, chunk.split_ordinal, chunk.chunk_ordinal), stage.stage_id, partition,
+            (), (chunk.input_ref,), chunk)
+        validate_chunk_work(value, action_id=coordinator._action.action_id, plan_revision=physical.plan_revision,
+            stages=physical.stages, splits=physical.splits, policies=physical.chunk_policies)
+        return value
+    vector = {cursor.split_id: cursor for value in contributions for cursor in value.sources}
     frontiers = {}
     for domain, frontier in cut.chunk_frontiers.items():
         def evidence(values):
@@ -226,9 +249,22 @@ def project_candidate(coordinator, pending, *, store):
                     _fail('frontier completion lacks same-cut original evidence', 'FENCED')
                 result[key] = completion_refs[key]
             return result
+        building = [source_chunks[_position(chunk)] for chunk in frontier.building_chunks]
+        ready = [project_work(work) for work in frontier.ready_work]
+        for key, chunk in source_chunks.items():
+            if key[0] != domain or key in original_chunks:
+                continue
+            if source_roles[key] == 'building_chunks':
+                building.append(chunk)
+            elif source_roles[key] == 'ready_chunks':
+                ready.append(first_work(chunk))
+            else:
+                _fail('source retained material has no original dispatched or ready role')
+        policy = physical.chunk_policies[domain]
         frontiers[domain] = replace(frontier,
-            building_chunks=tuple(source_chunks[_position(chunk)] for chunk in frontier.building_chunks),
-            ready_work=tuple(project_work(work) for work in frontier.ready_work),
+            source_cursors=tuple(vector[key] for key in policy.source_split_ids if key in vector),
+            building_chunks=tuple(sorted(building, key=_position)),
+            ready_work=tuple(sorted(ready, key=lambda work: _position(work.chunk))),
             completed=evidence(frontier.completed), retained_deliveries=evidence(frontier.retained_deliveries))
     projected_cut = replace(cut, work_specs=works, chunk_frontiers=frontiers,
                             handoff_completions=completion_refs)

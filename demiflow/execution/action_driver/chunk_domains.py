@@ -79,17 +79,23 @@ def _work(ex, chunk, *, previous_stage, producer_partition, root):
     return work
 
 
-def _source_accept(ex, event, entry):
+def _source_accept(ex, entry):
+    if ex._cut is not None or ex._checkpoint_requested:
+        return  # The source retains newly read descriptors until its fixed capture.
     chunk, ref = entry['chunk'], entry['source_ref']
-    endpoint = ex._endpoints[event.allocation_id]
+    work_id, (allocation, boot, epoch) = entry['source_owner']
+    endpoint = ex._endpoints[allocation]
+    if endpoint._boot_id != boot:
+        raise DataflowError('FENCED', 'Source custody changed its original physical birth')
     command = dict(schema='demiflow.source_chunk_accepted.v1', kind='source_chunk_accepted',
-        work_id=event.work_id, assignment_epoch=event.assignment_epoch,
+        work_id=work_id, assignment_epoch=epoch,
         chunk_ref=asdict(ref) if type(ref) is ArtifactRef else None,
         chunk_wire=(None if type(ref) is ArtifactRef else dict(schema='demiflow.runtime_wire.v6',
                     type='WorkChunk', payload=_project_payload(chunk, 'WorkChunk'))),
         transfer_operation_id=entry['source_transfer'])
     endpoint.send_business(command)
     endpoint.flush_business()
+    entry['source_accepted'] = True
 
 
 def accept_ready(ex, event):
@@ -113,7 +119,7 @@ def accept_ready(ex, event):
     if prior is not None:
         if (prior['chunk'], prior['source_ref'], prior['source_owner']) != (chunk, ref, (event.work_id, owner)):
             raise DataflowError('FENCED', 'Repeated source ready changed its original material')
-        _source_accept(ex, event, prior)
+        _source_accept(ex, prior)
         return prior['work']
     if (state['next_source'] != position or state['source_cursors'][chunk.start_cursor.split_id] != chunk.start_cursor
             or state['source_closed']):
@@ -139,7 +145,7 @@ def accept_ready(ex, event):
     entry = dict(position=position, chunk=chunk, work=work, source_ref=ref, source_hold=hold,
         source_transfer=None, source_owner=(event.work_id, owner),
         producer=(event.allocation_id, event.boot_id, event.work_id, event.assignment_epoch, source.partition_id),
-        handoff=None)
+        handoff=None, source_accepted=False)
     _hold(ex, entry, copies=2)
     if type(ref) is ArtifactRef:
         reply = _scope_store(ex, chunk).retain_closure(ref, owner=hold)
@@ -151,7 +157,7 @@ def accept_ready(ex, event):
     state['source_cursors'][chunk.start_cursor.split_id] = chunk.end_cursor
     state['next_source'] = ((chunk.split_ordinal + 1, 0) if chunk.last_in_split
                             else (chunk.split_ordinal, chunk.chunk_ordinal + 1))
-    _source_accept(ex, event, entry)
+    _source_accept(ex, entry)
     return work
 
 
@@ -250,6 +256,8 @@ def advance(ex, domain_id):
     if ex._cut is not None or ex._checkpoint_requested or ex._stopping:
         return
     for position, entry in sorted(tuple(state['ready'].items())):
+        if not entry['source_accepted']:
+            _source_accept(ex, entry)
         work = entry['work']
         stage = next(stage for stage in ex._physical.stages if stage.stage_id == work.stage_id)
         endpoint = next((endpoint for endpoint in ex._endpoints.values()
