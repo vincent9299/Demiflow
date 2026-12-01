@@ -75,7 +75,7 @@ class ObjectFileLease:
     authorize reclamation; owning this descriptor never permits a refund.
     """
     def __init__(self, *, path, expected_size, exclusive=False, expected_inode=None,
-                 expected_object_version=None):
+                 expected_object_version=None, content_digest=None, root_lease=None):
         from .objects import _no_symlink
         self.fd = None
         if type(expected_size) is not int or expected_size < 0 or type(exclusive) is not bool:
@@ -83,13 +83,33 @@ class ObjectFileLease:
         if expected_inode is not None and (type(expected_inode) is not tuple or len(expected_inode) != 2
                 or any(type(value) is not int or value < 0 for value in expected_inode)):
             raise DataflowError('INVALID_CONTRACT', 'Invalid artifact object inode witness')
-        # Cross-host deletion is enabled only after the provider's version
-        # proof is wired through the original journal. Never accept an opaque
-        # claimed version as though a local flock had verified it.
-        if expected_object_version is not None:
-            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Artifact object version proof is not bound')
+        if content_digest is not None and (type(content_digest) is not str or len(content_digest) != 64
+                or any(c not in '0123456789abcdef' for c in content_digest)):
+            raise DataflowError('INVALID_CONTRACT', 'Artifact object digest is not canonical')
+        if expected_object_version is not None and content_digest is None:
+            raise DataflowError('INVALID_CONTRACT', 'Artifact object version needs its original content digest')
         self.path, self.size, self.exclusive = Path(path), expected_size, exclusive
+        self.content_digest, self.object_version = content_digest, None
+        self.root_identity = self.root = self.store_id = None
+        self._root_lease = root_lease
         _no_symlink(self.path)
+        if content_digest is not None:
+            from ..contracts.recovery_contract import identifier
+            if (self.path.parent.name not in ('objects', 'gc') or
+                    self.path.parent.name == 'objects' and self.path.name != content_digest):
+                raise DataflowError('FENCED', 'Artifact object path differs from its original content')
+            self.root, self.store_id = self.path.parents[2], identifier(self.path.parents[1].name)
+            if root_lease is not None:
+                if type(root_lease) is not ObjectLease or root_lease.path.parent != self.root or root_lease.fd is None:
+                    raise DataflowError('FENCED', 'Artifact object has no matching root lease')
+                root_lease.check()
+                self.root_identity = root_lease.identity
+            else:
+                # Standalone physical probes read the bounded header before
+                # opening the content descriptor. Store reads borrow root SH.
+                self.root_identity = protocol_identity(self.root)
+            if self.root_identity is None or len(self.root_identity) != 5:
+                raise DataflowError('UNSUPPORTED_CAPABILITY', 'Artifact object version requires the original v2 root')
         fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
         try:
             held = os.fstat(fd)
@@ -102,6 +122,12 @@ class ObjectFileLease:
             self.fd, self.inode = fd, (held.st_dev, held.st_ino)
             if expected_inode is not None and self.inode != expected_inode:
                 raise DataflowError('FENCED', 'Artifact object inode differs from its original witness')
+            if content_digest is not None:
+                from ..contracts.recovery_contract import identity
+                self.object_version = identity(['artifact-object-v1', self.root_identity,
+                    self.store_id, content_digest, held.st_ino, expected_size])
+            if expected_object_version is not None and expected_object_version != self.object_version:
+                raise DataflowError('FENCED', 'Artifact object version differs from its original witness')
             self.check()
         except BaseException:
             self.fd = None
@@ -116,6 +142,16 @@ class ObjectFileLease:
             raise DataflowError('FENCED', 'Artifact object lease inode changed')
         if held.st_size != self.size:
             raise DataflowError('INVALID_CONTRACT', 'artifact size differs from its reference')
+        if self.root_identity is not None:
+            if self._root_lease is not None:
+                if self._root_lease.fd is None:
+                    raise DataflowError('FENCED', 'Artifact object original root lease closed')
+                self._root_lease.check()
+            root_stat = self.root.lstat()
+            if (not stat.S_ISDIR(root_stat.st_mode)
+                    or root_stat.st_ino != self.root_identity[2]
+                    or os.fstatvfs(self.fd).f_fsid != self.root_identity[1]):
+                raise DataflowError('FENCED', 'Artifact object shared root version changed')
         if require_visible:
             try:
                 visible = (self.path if path is None else Path(path)).lstat()
@@ -131,6 +167,57 @@ class ObjectFileLease:
 
     def __del__(self):
         self.close()
+
+
+@contextmanager
+def held_object_exclusive(lease):
+    """Expose only this thread's original, still-held content EX to 15."""
+    if (type(lease) is not ObjectFileLease or not lease.exclusive or lease.object_version is None
+            or lease._root_lease is None):
+        raise DataflowError('FENCED', 'Object reconciliation needs its original versioned EX lease')
+    lease.check()
+    key = (str(lease.root), lease.store_id, lease.content_digest)
+    old = getattr(_LOCAL, 'object_exclusive', {})
+    if key in old:
+        raise DataflowError('FENCED', 'Object reconciliation already has a physical owner')
+    _LOCAL.object_exclusive = {**old, key: lease}
+    try:
+        yield lease
+    finally:
+        _LOCAL.object_exclusive = old
+
+
+def exclusive_object_here(root, store_id, digest, object_version, *, path=None, removed=False):
+    lease = getattr(_LOCAL, 'object_exclusive', {}).get((str(Path(root)), store_id, digest))
+    if lease is None or lease.object_version != object_version:
+        return False
+    lease.check(path=path, require_visible=not removed)
+    # Hardlinks could retain physical bytes after unlink; refund only a fully
+    # unlinked inode, and take a tombstone only on an original unique object.
+    if os.fstat(lease.fd).st_nlink != (0 if removed else 1):
+        raise DataflowError('FENCED', 'Artifact object has a different physical link count')
+    return True
+
+
+def object_lease_proof(lease, *, binding, creator_host):
+    """Project actual held EX facts under an already authenticated provider claim.
+
+    The caller still verifies the bytes and 08's live domain probe. This does
+    not certify a provider, retire a scope, or replace the original GC intent.
+    """
+    from ..contracts.recovery_contract import identifier, identity
+    if type(lease) is not ObjectFileLease or lease.object_version is None:
+        raise DataflowError('FENCED', 'Object proof requires its original versioned descriptor')
+    binding = validate_reclamation_binding(binding, store_id=lease.store_id)
+    identifier(creator_host)
+    if (binding is None or binding['root_identity']['root_v2'] != lease.root_identity
+            or creator_host not in binding['root_identity']['host_ids']):
+        raise DataflowError('FENCED', 'Object proof lacks its actual authenticated host and root')
+    if not exclusive_object_here(lease.root, lease.store_id, lease.content_digest, lease.object_version):
+        raise DataflowError('FENCED', 'Object proof has no original held EX owner')
+    return dict(schema='demiflow.object_lease_proof.v1', capability_digest=binding['capability_digest'],
+        lock_domain=identity(['artifact-lock-domain-v1', binding['reclamation_protocol'], lease.root_identity]),
+        object_version=lease.object_version, creator_host=creator_host)
 
 
 def validate_identity(value):
@@ -332,7 +419,7 @@ class ObjectLease:
 def shared_access(root, expected=None, *, require_protocol=False, wait_ms=0):
     root = Path(root)
     if exclusive_here(root):
-        yield
+        yield _LOCAL.exclusive[str(root)]
         return
     physical = protocol_identity(root)
     if require_protocol and physical is None:
@@ -346,7 +433,7 @@ def shared_access(root, expected=None, *, require_protocol=False, wait_ms=0):
         if expected is not None:
             raise DataflowError('FENCED', 'Registered published object lease is missing')
         # Legacy stores remain usable, but their journal is never GC eligible.
-        yield
+        yield None
         return
     except BlockingIOError as exc:
         if wait_ms:
@@ -366,7 +453,7 @@ def shared_access(root, expected=None, *, require_protocol=False, wait_ms=0):
                                   and current == lease.identity)
             if current != physical and not first_registration:
                 raise DataflowError('FENCED', 'Published object protocol changed while waiting')
-        yield
+        yield lease
     finally:
         lease.close()
 

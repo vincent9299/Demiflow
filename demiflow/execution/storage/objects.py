@@ -424,7 +424,7 @@ class RunArtifactStore:
         return self._reclamation_binding
 
     @contextmanager
-    def _object_access(self, ref, *, object_lease=None):
+    def _object_access(self, ref, *, object_lease=None, root_lease=None):
         """Borrow a verified content descriptor within the caller's FD window."""
         from .lease import ObjectFileLease, protocol_identity
         path = self._object_path(ref)
@@ -436,10 +436,12 @@ class RunArtifactStore:
             return
         # Read the actual header under the surrounding root SH. A readonly
         # view created before capability binding must not bypass v2 locks.
-        if len(protocol_identity(self._root) or ()) != 5:
+        physical = root_lease.identity if root_lease is not None else protocol_identity(self._root)
+        if len(physical or ()) != 5:
             yield None  # v1 retains its original quiescent root protocol.
             return
-        lease = ObjectFileLease(path=path, expected_size=ref.size_bytes)
+        lease = ObjectFileLease(path=path, expected_size=ref.size_bytes,
+                                content_digest=ref.digest, root_lease=root_lease)
         try:
             yield lease
         finally:
@@ -602,8 +604,8 @@ class RunArtifactStore:
     def read(self, ref: ArtifactRef, *, max_bytes: int, chunk_bytes: int | None = None) -> Iterator[bytes]:
         from .lease import shared_access
         # This lease covers the generator's actual FD lifetime, including yield.
-        with self.file_slots(self.READ_FILES), shared_access(self._root, self._lease_identity, require_protocol=self._protocol_required):
-            yield from self._read(ref, max_bytes=max_bytes, chunk_bytes=chunk_bytes)
+        with self.file_slots(self.READ_FILES), shared_access(self._root, self._lease_identity, require_protocol=self._protocol_required) as root_lease:
+            yield from self._read(ref, max_bytes=max_bytes, chunk_bytes=chunk_bytes, root_lease=root_lease)
 
     @store_operation
     def read_into(self, ref: ArtifactRef, destination: bytearray) -> None:
@@ -611,11 +613,11 @@ class RunArtifactStore:
         from .lease import shared_access
         if type(destination) is not bytearray or len(destination) != ref.size_bytes:
             raise DataflowError("INVALID_CONTRACT", "Artifact destination must match its sealed size")
-        with self.file_slots(self.READ_FILES), shared_access(self._root, self._lease_identity, require_protocol=self._protocol_required):
-            for _ in self._read(ref, max_bytes=max(1, ref.size_bytes), destination=destination):
+        with self.file_slots(self.READ_FILES), shared_access(self._root, self._lease_identity, require_protocol=self._protocol_required) as root_lease:
+            for _ in self._read(ref, max_bytes=max(1, ref.size_bytes), destination=destination, root_lease=root_lease):
                 pass
 
-    def _read(self, ref, *, max_bytes, chunk_bytes=None, destination=None, object_lease=None):
+    def _read(self, ref, *, max_bytes, chunk_bytes=None, destination=None, object_lease=None, root_lease=None):
         if type(max_bytes) is not int or max_bytes <= 0:
             raise DataflowError("INVALID_CONTRACT", "max_bytes must be a positive int")
         if ref.size_bytes > max_bytes:
@@ -627,7 +629,7 @@ class RunArtifactStore:
         elif type(chunk_bytes) is not int or not 1 <= chunk_bytes <= maximum_chunk:
             raise DataflowError('INVALID_CONTRACT', 'read chunk_bytes must be within the original chunk bound')
         try:
-            with self._object_access(ref, object_lease=object_lease) as lease:
+            with self._object_access(ref, object_lease=object_lease, root_lease=root_lease) as lease:
                 fd = lease.fd if lease is not None else os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
                 try:
                     held = os.fstat(fd)
@@ -674,13 +676,13 @@ class RunArtifactStore:
     @store_operation
     def inspect(self, ref: ArtifactRef) -> bool:
         from .lease import shared_access
-        with self.file_slots(self.READ_FILES), shared_access(self._root, self._lease_identity, require_protocol=self._protocol_required):
-            return self._inspect(ref)
+        with self.file_slots(self.READ_FILES), shared_access(self._root, self._lease_identity, require_protocol=self._protocol_required) as root_lease:
+            return self._inspect(ref, root_lease=root_lease)
 
-    def _inspect(self, ref, *, object_lease=None):
+    def _inspect(self, ref, *, object_lease=None, root_lease=None):
         path = self._object_path(ref)
         try:
-            with self._object_access(ref, object_lease=object_lease) as lease:
+            with self._object_access(ref, object_lease=object_lease, root_lease=root_lease) as lease:
                 if path.stat().st_size != ref.size_bytes:
                     raise DataflowError('INVALID_CONTRACT', 'artifact size differs from its reference')
                 if _file_digest(path, max_bytes=ref.size_bytes, object_lease=lease) != ref.digest:
@@ -694,9 +696,9 @@ class RunArtifactStore:
     @store_operation
     def retain(self, ref: ArtifactRef, *, owner: str) -> None:
         from .lease import shared_access
-        with self.file_slots(self.READ_FILES), shared_access(self._root, self._lease_identity, require_protocol=self._protocol_required):
+        with self.file_slots(self.READ_FILES), shared_access(self._root, self._lease_identity, require_protocol=self._protocol_required) as root_lease:
             try:
-                with self._object_access(ref) as lease:
+                with self._object_access(ref, root_lease=root_lease) as lease:
                     if not self._inspect(ref, object_lease=lease):
                         raise DataflowError('UNKNOWN_EFFECT', 'Cannot pin an absent artifact')
                     self._retain(ref, owner=owner)
@@ -737,7 +739,7 @@ class RunArtifactStore:
         from .lease import shared_access
         try:
             with self.file_slots(self.READ_FILES), shared_access(self._root, self._lease_identity,
-                    require_protocol=self._protocol_required), self._object_access(ref) as lease:
+                    require_protocol=self._protocol_required) as root_lease, self._object_access(ref, root_lease=root_lease) as lease:
                 verified = False
                 def verified_chunks():
                     nonlocal verified

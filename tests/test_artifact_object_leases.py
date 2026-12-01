@@ -155,3 +155,44 @@ def test_binding_is_closed_frozen_and_bound_to_actual_root_without_granting_gc(t
         assert store.open_file_slots == before
         # This component does not turn a provider claim into enabled online GC.
         assert not hasattr(view, 'collect_retired_chunks')
+
+
+def test_versioned_ex_proof_uses_original_root_inode_and_actual_descriptor(tmp_path):
+    from demiflow.execution.storage.lease import (shared_access, held_object_exclusive,
+        exclusive_object_here, object_lease_proof)
+    with store_fixture(tmp_path) as (run, store, port):
+        ref = put(store, b'original physical object')
+        path = store._object_path(ref)
+        quarantine = path.parent.parent / 'gc' / ('a' * 64)
+        quarantine.parent.mkdir()
+        binding = _binding(store)
+        with shared_access(store.root, store._lease_identity) as root_lease:
+            lease = ObjectFileLease(path=path, expected_size=ref.size_bytes,
+                content_digest=ref.digest, exclusive=True, root_lease=root_lease)
+            version = lease.object_version
+            assert not exclusive_object_here(store.root, store.store_id, ref.digest, version)
+            try:
+                with held_object_exclusive(lease):
+                    assert exclusive_object_here(store.root, store.store_id, ref.digest, version)
+                    proof = object_lease_proof(lease, binding=binding, creator_host='test-host')
+                    assert set(proof) == {'schema', 'capability_digest', 'lock_domain', 'object_version', 'creator_host'}
+                    assert proof['object_version'] == identity(['artifact-object-v1', store._lease_identity,
+                        store.store_id, ref.digest, lease.inode[1], ref.size_bytes])
+                    with pytest.raises(DataflowError, match='actual authenticated host'):
+                        object_lease_proof(lease, binding=binding, creator_host='another-host')
+                    assert not exclusive_object_here(store.root, store.store_id, ref.digest, '0' * 64)
+                    path.rename(quarantine)
+                    assert exclusive_object_here(store.root, store.store_id, ref.digest, version, path=quarantine)
+                    with pytest.raises(DataflowError, match='link count'):
+                        exclusive_object_here(store.root, store.store_id, ref.digest, version, removed=True)
+                    quarantine.rename(path)
+            finally:
+                lease.close()
+            assert not exclusive_object_here(store.root, store.store_id, ref.digest, version)
+            with pytest.raises(DataflowError, match='version differs'):
+                ObjectFileLease(path=path, expected_size=ref.size_bytes, content_digest=ref.digest,
+                    expected_object_version='0' * 64, root_lease=root_lease)
+            replay = ObjectFileLease(path=path, expected_size=ref.size_bytes, content_digest=ref.digest,
+                expected_object_version=version, root_lease=root_lease)
+            replay.close()
+        assert consumed(run) == ref.size_bytes and _exclusive_probe(path)
