@@ -123,6 +123,31 @@ def _restore_rows(body, bounds, *, resident_bytes=None, retained=0):
     return restore_buffer_block(body.layout, body.buffers, owner=body.owner, bounds=bounds)
 
 
+def borrowed_records(hold, *, row_count, bounds, frame_call):
+    """Decode an already owned original borrow without creating another reader.
+
+    The caller keeps its real BorrowedBlock alive through iterator exit. This
+    pure body adaptation neither authorizes transport nor admits business rows.
+    """
+    from .dataflow_transport import BorrowedBlock
+    if type(hold) is not BorrowedBlock:
+        _fail('INVALID_CONTRACT', 'Material capture requires its original physical borrow')
+    if hold.format == 'records':
+        return iter(hold.body)
+    if hold.format == 'buffer_views':
+        return iter(frame_call(_restore_rows, hold.body, bounds))
+    if hold.format == 'record_frames':
+        view = hold.body
+        step = min(65536, max(1, bounds.max_row_bytes // 4))
+        def chunks():
+            for offset in range(0, len(view), step):
+                frame_call(admit_workspace, min(step, len(view) - offset), bounds)
+                yield bytes(view[offset:offset + step])
+        return iter_record_frames(chunks(), bounds, max_bytes=len(view),
+                                  max_rows=row_count, frame_call=frame_call)
+    _fail('INVALID_CONTRACT', 'Material capture holds an unsupported original body')
+
+
 class GapCapture:
     def __init__(self, *, cut_id, capture_id, work_id, assignment_epoch, stream,
                  downstream_boundary, processed, pending, bounds):
@@ -383,22 +408,8 @@ class GapCapture:
                         close()
             return iter_record_frames(chunks(), self._bounds, max_bytes=ref.size_bytes,
                                       max_rows=entry.block.row_count, frame_call=frame_call)
-        hold = entry.hold
-        if hold.format == 'records':
-            return iter(hold.body)
-        if hold.format == 'buffer_views':
-            body = hold.body
-            return iter(frame_call(_restore_rows, body, self._bounds))
-        if hold.format == 'record_frames':
-            view = hold.body
-            step = min(65536, max(1, self._bounds.max_row_bytes // 4))
-            def chunks():
-                for offset in range(0, len(view), step):
-                    frame_call(admit_workspace, min(step, len(view) - offset), self._bounds)
-                    yield bytes(view[offset:offset + step])
-            return iter_record_frames(chunks(), self._bounds, max_bytes=len(view),
-                                      max_rows=entry.block.row_count, frame_call=frame_call)
-        _fail('INVALID_CONTRACT', 'gap holds an unsupported original body')
+        return borrowed_records(entry.hold, row_count=entry.block.row_count,
+                                bounds=self._bounds, frame_call=frame_call)
 
     def persist(self, *, store, owner, frame_call):
         """Save through the original P view and physical saver workspace.

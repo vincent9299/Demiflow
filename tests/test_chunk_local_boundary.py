@@ -6,9 +6,9 @@ import json
 import pytest
 
 from demiflow.execution.contracts import local_boundary as contract
-from demiflow.execution.contracts.chunk_boundary import INPUT_SCHEMA
+from demiflow.execution.contracts.chunk_boundary import INPUT_SCHEMA, work_identity
 from demiflow.execution.contracts.dataflow import PartitionWork, ArtifactRef
-from demiflow.execution.contracts.dataflow_codec import encode_wire, compute_whole_work_id
+from demiflow.execution.contracts.dataflow_codec import encode_wire, compute_whole_work_id, wire_digest
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from test_chunk_contract import chunk, work
 from test_chunk_cut_contract import image
@@ -21,7 +21,7 @@ def wire(value):
 
 def state():
     value = work()
-    return dict(work_wire=wire(value), input_cursor=dict(schema=INPUT_SCHEMA,
+    return dict(work_identity=work_identity(value), input_origins=[wire_digest(ref, type(ref).__name__, BOUNDS) for ref in value.input_refs], input_cursor=dict(schema=INPUT_SCHEMA,
         work_id=value.work_id, input_refs=[asdict(ref) for ref in value.input_refs],
         member_index=0, frame_position=2), processed_input=dict(member_index=0, frame_position=1),
         output=None, building_chunks=[], ready_chunks=[], retained_chunks=[])
@@ -30,7 +30,7 @@ def state():
 def local(value=None):
     value = state() if value is None else value
     return boundary(schema=contract.LOCAL_BOUNDARY_SCHEMA_V3,
-        work_id=value['work_wire']['payload']['work_id'], plan_revision=0,
+        work_id=value['work_identity']['work_id'], plan_revision=0,
         prefix=dict(inputs=[], outputs=[], output_positions=[]), chunk_state=value)
 
 
@@ -55,7 +55,8 @@ def test_chunk_read_cursor_is_not_its_processed_cursor_and_material_is_explicit(
     lambda x: x['chunk_state']['input_cursor'].update(work_id='f' * 64),
     lambda x: x['chunk_state']['input_cursor'].update(input_refs=[]),
     lambda x: x['chunk_state'].update(unowned_peer={'schema': 'demiflow.peer.v2'}),
-    lambda x: x['chunk_state']['work_wire'].update(schema='demiflow.runtime_wire.v5'),
+    lambda x: x['chunk_state']['work_identity'].update(work_id='f' * 64),
+    lambda x: x['chunk_state'].update(input_origins=[]),
     lambda x: x['chunk_state'].update(ready_chunks=[wire(chunk())]),
     lambda x: x['chunk_state'].update(output={'root_ref': None, 'rows': 0, 'encoded_bytes': 0}),
 ])
@@ -71,7 +72,7 @@ def test_source_tail_ready_and_retained_roots_are_one_bounded_disjoint_window():
                            'source', 'p', ('b' * 64,), ())
     tail, ready, retained = chunk(2), chunk(1), chunk(0)
     value = state()
-    value.update(work_wire=wire(source), input_cursor=None, processed_input=None,
+    value.update(work_identity=work_identity(source), input_origins=[], input_cursor=None, processed_input=None,
                  building_chunks=[wire(tail)], ready_chunks=[wire(ready)], retained_chunks=[wire(retained)])
     decoded = contract.decode_local_boundary(contract.encode_local_boundary(local(value), bounds=BOUNDS), bounds=BOUNDS)
     assert len(decoded['chunk_state']['building_chunks']) == 1
