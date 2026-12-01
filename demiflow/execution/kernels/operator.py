@@ -1592,7 +1592,7 @@ class OperatorKernel:
                     for record in records:
                         choice = True if choices is None else next(choices)
                         yield project_record(record, selected=choice, reference=reference,
-                                             spec=self._spec, services=services)
+                                             spec=self._spec, services=services, schemas=self._schemas)
                     if choices is not None and next(choices, None) is not None:
                         raise _err('CORRUPT_ARTIFACT', 'Write selection exceeds original finite output')
                 try:

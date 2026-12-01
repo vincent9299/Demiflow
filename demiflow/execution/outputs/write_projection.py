@@ -41,9 +41,13 @@ def output_reference(reply, spec):
     return reference
 
 
-def project_record(record, *, selected, reference, spec, services):
+def project_record(record, *, selected, reference, spec, services, schemas):
     field = spec.configuration.get('output_ref')
-    if not selected or field is None or reference is None:
+    if field is None:
+        return record
+    from demiflow.execution.compiler_support.dataflow_schema import write_passthrough_schema
+    schema = write_passthrough_schema(schemas.read(record.schema_ref), field)
+    if schema is None and (not selected or reference is None):
         return record
     from demiflow.execution.storage.streams import materialize_row
     from demiflow.execution.kernels.dataflow import _output_record
@@ -51,8 +55,9 @@ def project_record(record, *, selected, reference, spec, services):
                           assignment=services.assignment)
     if not isinstance(row, Mapping) or field in row:
         raise DataflowError('INVALID_CONTRACT', 'Write output_ref would overwrite an original input field')
+    value = {**row, field: reference} if selected and reference is not None else row
     result = _output_record(record.record_id, record.source_position,
-        {**row, field: reference}, record.sequence, services, material_refs=record.material_refs)
+        value, record.sequence, services, schema_ref=schemas.put(schema), material_refs=record.material_refs)
     return replace(result, block_partition=record.block_partition)
 
 
@@ -108,7 +113,7 @@ def seal_selection(port, *, spec, instance, services):
             yield bytes(pending)
         if rows != port.count:
             raise DataflowError('CORRUPT_ARTIFACT', 'Selection changed the original whole input range')
-    bits = services.store.put(chunks(), max_bytes=(port.count + 7) // 8, media_type=BITS_MEDIA)
+    bits = services.store.put(chunks(), max_bytes=max(1, (port.count + 7) // 8), media_type=BITS_MEDIA)
     value = descriptor(port.whole_seal(), bits, rows=rows, selected=selected,
                        max_rows=services.bounds.max_output_rows)
     raw = document(value, services.bounds.max_control_bytes)

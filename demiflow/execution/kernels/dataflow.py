@@ -542,7 +542,7 @@ def invoke_batch(
         reply = submit_write_batch(spec, records, services=services, ordinal=ordinal, selected=selected)
         reference = output_reference(reply, spec) if spec.configuration.get('output_ref') else None
         for record, choice in zip(records, choices):
-            yield project_record(record, selected=choice, reference=reference, spec=spec, services=services)
+            yield project_record(record, selected=choice, reference=reference, spec=spec, services=services, schemas=schemas)
         return
     kind = spec.kind
     cfg = spec.configuration

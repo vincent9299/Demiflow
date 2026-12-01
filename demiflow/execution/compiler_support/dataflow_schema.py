@@ -7,6 +7,18 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.record_schema import KEY, encode, decode, encode_schema
 
 
+def write_passthrough_schema(schema, field):
+    """Preserve declared input structure and its optional confirmed reference."""
+    if schema is None or field is None:
+        return schema
+    if field in schema.names:
+        raise DataflowError('INVALID_CONTRACT', 'Write output_ref would overwrite an original input field')
+    import pyarrow as pa
+    return schema.append(pa.field(field, pa.struct([
+        pa.field('uri', pa.string()), pa.field('version', pa.int64()),
+    ])))
+
+
 def node_schemas(graph, physical=None, *, bounds):
     """Interpret all nodes once; None means no physical source snapshots."""
     if len(graph.nodes) > bounds.max_nodes or len(graph.edges) > bounds.max_edges:
@@ -48,6 +60,10 @@ def node_schemas(graph, physical=None, *, bounds):
                 metadata_bytes += len(cfg['arguments'][KEY])
             elif node.kind == 'terminal' or kind in preserved:
                 schema = base
+            elif kind == 'WriteOp':
+                schema = write_passthrough_schema(base, cfg.get('output_ref'))
+                if schema is not None and cfg.get('output_ref') is not None:
+                    metadata_bytes += len(encode_schema(schema, bounds=bounds))
             elif base is not None and kind in ('SelectColumnsOp', 'DropColumnsOp', 'RenameColumnsOp'):
                 if kind == 'SelectColumnsOp':
                     fields = [base.field(name) for name in cfg['columns']]

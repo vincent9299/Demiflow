@@ -7,9 +7,10 @@ from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.lance.model import LanceWriteSpec
 
 
+@pytest.mark.parametrize('scope',['batch','whole'])
 @pytest.mark.parametrize('empty',[False,True])
 @pytest.mark.parametrize('output_ref',[None,'receipt'])
-def test_typed_passthrough_and_nullable_receipt(tmp_path,empty,output_ref):
+def test_typed_passthrough_and_nullable_receipt(tmp_path,empty,output_ref,scope):
     schema=pa.schema([pa.field('id',pa.int32(),nullable=False,metadata={b'role':b'key'}),
         pa.field('text',pa.large_string()),pa.field('nested',pa.list_(pa.large_string())),
         pa.field('keep',pa.bool_())],metadata={b'application':b'typed-pass-through'})
@@ -20,9 +21,12 @@ def test_typed_passthrough_and_nullable_receipt(tmp_path,empty,output_ref):
     expected=schema if output_ref is None else schema.append(pa.field(output_ref,
         pa.struct([pa.field('uri',pa.string()),pa.field('version',pa.int64())])))
     target=LanceWriteSpec(str(tmp_path/'saved.lance'),schema=written_schema,mode='create')
+    planned=data.from_arrow(table).write(target,mode='create',commit_scope=scope,
+        when=lambda row:row['keep'],output_ref=output_ref)
+    assert planned.schema().equals(expected,check_metadata=True)
+    assert not (tmp_path/'saved.lance').exists()
     with RunContext.start(tmp_path/'run') as run,data.local_execution(batch_rows=1):
-        saved=data.from_arrow(table).write(target,mode='create',commit_scope='batch',
-            when=lambda row:row['keep'],output_ref=output_ref).materialize()
+        saved=planned.materialize()
         try:
             assert saved.schema().equals(expected,check_metadata=True)
             batch=saved.take(10,format='pyarrow')
