@@ -553,8 +553,10 @@ def test_small_spill_image_keeps_ordinary_execution_when_pending_capture_is_unpr
         commits = run.journal.execution_commits('action-1')
         assert commits and all(item['status'] == 'acked' for item in commits)
     assert all(plan.checkpoint_storage_bytes is None for plan in plans)
-    with RunContext.resume(reference) as resumed:
-        assert native_dataset(tmp_path/'assets', fixture_http, 12, concurrency=2, maximum=12).take_all(
-            max_rows=128, max_bytes=1024**2) == expected
-        assert resumed.journal.execution_commits('action-1') == commits
-        assert resumed.journal.budget_consumed('requests') == len(fixture_http['requests']) == 12
+    # A succeeded run has no next computation attempt. Its original facts and
+    # published material remain readable without dispatching another request.
+    from demiflow.execution.journal.run_journal import RunJournal
+    history = RunJournal(reference.directory)
+    assert history.execution_commits('action-1') == commits
+    assert history.budget_consumed('requests') == len(fixture_http['requests']) == 12
+    assert all(ObjectRef(**row['image']).read(max_bytes=4096) == row['pixels'] for row in expected)

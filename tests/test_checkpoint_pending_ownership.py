@@ -89,3 +89,59 @@ def test_unstarted_restore_is_logical_pending_until_real_close_without_starting_
     assert calls.snapshot() == [image] and not invoked
     calls.close(timeout=1)
     assert not kernel.pending_calls and not kernel.physical_calls_pending and not invoked
+
+
+def test_passive_pending_shape_cannot_grant_mutable_owner_snapshot_authority(tmp_path):
+    from types import SimpleNamespace
+    from compile_contract_corpus import Context
+    from test_unified_operator_execution import _kernel
+    from test_native_prompt_owners import FirstThree
+    from demiflow.execution.operator_bindings.state import snapshot_ready
+    context = Context(tmp_path)
+    def model(**options):
+        return _kernel(context.rows().map_prompt('enrich', config=context.pack,
+            inputs={'payload': 'item'}, output='answer', **options))
+    plain, mutable = model(), model(when=FirstThree())
+    plain_fact = plain.configuration['execution_contract']['pending_image']
+    mutable_fact = mutable.configuration['execution_contract']['pending_image']
+    assert plain_fact['snapshot_pending'] is True
+    assert mutable_fact['input_rows'] == plain_fact['input_rows'] == 1
+    assert mutable_fact['snapshot_pending'] is False
+    trusted = SimpleNamespace(_native_recovery=SimpleNamespace(row_local=True))
+    assert snapshot_ready(trusted, spec=plain, pending=True)
+    assert not snapshot_ready(trusted, spec=mutable, pending=True)
+    assert snapshot_ready(trusted, spec=mutable, pending=False)
+    assert not snapshot_ready(object(), spec=plain, pending=True)
+
+
+@pytest.mark.parametrize('change', [
+    {'input_rows': 2}, {'output_rows': 2}, {'concurrent_calls': 2},
+    {'material_refs': 65}, {'snapshot_pending': 1}, {'unknown_authority': True},
+])
+def test_sealed_pending_fact_rejects_invented_members_and_authority(tmp_path, change):
+    from dataclasses import replace
+    from compile_contract_corpus import Context
+    from test_unified_operator_execution import _kernel
+    from demiflow.execution.contracts.dataflow import thaw_json
+    context = Context(tmp_path)
+    spec = _kernel(context.rows().map_prompt('enrich', config=context.pack,
+        inputs={'payload': 'item'}, output='answer', concurrency=1))
+    configuration = thaw_json(spec.configuration)
+    configuration['execution_contract']['pending_image'].update(change)
+    with pytest.raises(DataflowError, match='Invalid sealed operator execution contract'):
+        replace(spec, configuration=configuration)
+
+
+def test_sealed_mutable_state_cannot_claim_pending_snapshot(tmp_path):
+    from dataclasses import replace
+    from compile_contract_corpus import Context
+    from test_unified_operator_execution import _kernel
+    from test_native_prompt_owners import FirstThree
+    from demiflow.execution.contracts.dataflow import thaw_json
+    context = Context(tmp_path)
+    spec = _kernel(context.rows().map_prompt('enrich', config=context.pack,
+        inputs={'payload': 'item'}, output='answer', when=FirstThree()))
+    configuration = thaw_json(spec.configuration)
+    configuration['execution_contract']['pending_image']['snapshot_pending'] = True
+    with pytest.raises(DataflowError, match='Invalid sealed operator execution contract'):
+        replace(spec, configuration=configuration)
