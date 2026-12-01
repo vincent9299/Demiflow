@@ -10,6 +10,7 @@ import lance
 import pyarrow as pa
 import pytest
 from demiflow import data
+from demiflow.lance.model import LanceWriteSpec
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
@@ -19,7 +20,7 @@ SCHEMA=pa.schema([('id',pa.string()),('value',pa.int64())])
 def scopes(run):
     with run.journal._connection() as db:
         return [(key,json.loads(raw)) for key,raw in db.execute('SELECT scope_id,declaration FROM runtime_commit_scopes')
-                if json.loads(raw).get('schema')=='demiflow.stream_lance.v3']
+                if json.loads(raw).get('schema')=='demiflow.write.v1']
 
 
 def test_when_and_output_ref_are_visible_only_from_original_confirmed_receipts(tmp_path):
@@ -42,49 +43,65 @@ def test_when_and_output_ref_are_visible_only_from_original_confirmed_receipts(t
     assert lance.dataset(str(target)).version==2
 
 
-@pytest.mark.parametrize('mode',['overwrite','append'])
+@pytest.mark.parametrize('mode',['create','overwrite','append'])
 def test_empty_input_gets_a_confirmed_native_table_receipt(tmp_path,mode):
     target=tmp_path/'empty.lance'
-    with RunContext.start(tmp_path/'run') as run,data.local_execution():
-        stats=data.from_arrow(pa.Table.from_pylist([],schema=SCHEMA)).save_lance(target,schema=SCHEMA,
-            key='id',stage='empty',mode=mode).run_stream()
-        assert stats.outputs['empty']=={'uri':str(target),'version':1}
-        assert lance.dataset(**stats.outputs['empty']).count_rows()==0
-        assert any(decl['request']['finish'] for _,decl in scopes(run))
+    if mode!='create':lance.write_dataset(pa.Table.from_pylist([],schema=SCHEMA),str(target),mode='create')
+    spec=LanceWriteSpec(str(target),schema=SCHEMA,mode=mode,expected_version=None if mode=='create' else 1)
+    with RunContext.start(tmp_path/'run') as run,data.local_execution(batch_rows=1):
+        result=data.from_arrow(pa.Table.from_pylist([],schema=SCHEMA)).write(spec,mode=mode,commit_scope='batch').run()
+        receipt,=result.write_receipts.values()
+        value=receipt['data']
+        if value['no_effect'] is not None:
+            reference=value['reference']
+        else:
+            native=value['native']['data']
+            reference={'uri':native['uri'],'version':native['committed_version']}
+        assert reference=={'uri':str(target),'version':2 if mode=='overwrite' else 1}
+        assert lance.dataset(**reference).count_rows()==0
+        assert any(decl['batch']['finish'] for _,decl in scopes(run))
+        assert all(run.journal.execution_commits(key)[-1]['status']=='acked' for key,_ in scopes(run))
 
 
 def test_overwrite_preparation_failure_preserves_original_table_version_and_bytes(tmp_path):
     target=tmp_path/'old.lance'
     old=lance.write_dataset(pa.Table.from_pylist([{'id':'old','value':7}],schema=SCHEMA),str(target),mode='create')
     before={str(path.relative_to(target)):path.read_bytes() for path in target.rglob('*') if path.is_file()}
-    with pytest.raises(ValueError,match='int64|convert|integer'):
-        with RunContext.start(tmp_path/'run') as run,data.local_execution():
-            data.from_items([{'id':'bad','value':'not an integer'}]).save_lance(target,schema=SCHEMA,key='id',stage='out').run_stream()
+    spec=LanceWriteSpec(str(target),schema=SCHEMA,mode='overwrite',expected_version=1)
+    with pytest.raises(DataflowError,match='int64|convert|integer'):
+        with RunContext.start(tmp_path/'run'),data.local_execution(batch_rows=1):
+            data.from_items([{'id':'bad','value':'not an integer'}]).write(spec,mode='overwrite',commit_scope='batch').run()
     assert lance.dataset(str(target)).version==old.version
     assert {str(path.relative_to(target)):path.read_bytes() for path in target.rglob('*') if path.is_file()}==before
     assert lance.dataset(str(target)).to_table().to_pylist()==[{'id':'old','value':7}]
 
 
-def test_append_identical_keys_reuse_prior_version_and_conflicts_cannot_publish(tmp_path):
+def test_ordinary_append_keeps_duplicates_without_implicit_key_deduplication(tmp_path):
+    # S-F02 intentionally removes the old writer's hidden keyed reconciliation.
+    # Explicit merge/unique-key operations retain their own strict contracts.
     target=tmp_path/'existing.lance'
-    lance.write_dataset(pa.Table.from_pylist([{'id':'a','value':1}],schema=SCHEMA),str(target),mode='create')
-    with RunContext.start(tmp_path/'run') as run,data.local_execution():
-        output=data.from_items([{'id':'a','value':1},{'id':'a','value':1},{'id':'b','value':2}]).save_lance(
-            target,schema=SCHEMA,key='id',stage='out',mode='append',max_batch=1,output_ref='ref').take_all(max_rows=1_000_000, max_bytes=1024**3)
-        assert [row['ref']['version'] for row in output]==[1,1,2]
-    with pytest.raises(ValueError,match='conflicting saved content'):
-        with RunContext.start(tmp_path/'conflict'),data.local_execution():
-            data.from_items([{'id':'a','value':9}]).save_lance(target,schema=SCHEMA,key='id',stage='out',mode='append').run_stream()
-    assert lance.dataset(str(target)).version==2
-    assert lance.dataset(str(target)).to_table().to_pylist()==[{'id':'a','value':1},{'id':'b','value':2}]
+    original=[{'id':'a','value':1}]
+    lance.write_dataset(pa.Table.from_pylist(original,schema=SCHEMA),str(target),mode='create')
+    added=[{'id':'a','value':1},{'id':'a','value':1},{'id':'b','value':2}]
+    with RunContext.start(tmp_path/'run') as run,data.local_execution(batch_rows=1):
+        spec=LanceWriteSpec(str(target),schema=SCHEMA,mode='append',expected_version=1)
+        assert data.from_items(added).write(spec,mode='append',commit_scope='batch').take_all(max_rows=3,max_bytes=65536)==added
+        assert all(run.journal.execution_commits(key)[-1]['status']=='acked' for key,_ in scopes(run))
+    assert lance.dataset(str(target)).version==4
+    assert lance.dataset(str(target)).to_table().to_pylist()==original+added
+    with RunContext.start(tmp_path/'changed'),data.local_execution(batch_rows=1):
+        spec=LanceWriteSpec(str(target),schema=SCHEMA,mode='append',expected_version=4)
+        data.from_items([{'id':'a','value':9}]).write(spec,mode='append',commit_scope='batch').run()
+    assert lance.dataset(str(target)).to_table().to_pylist()==original+added+[{'id':'a','value':9}]
 
 
 def test_later_failure_retains_visible_confirmed_microbatch(tmp_path):
     target=tmp_path/'partial.lance'
-    with pytest.raises(ValueError,match='unique'):
-        with RunContext.start(tmp_path/'run') as run,data.local_execution():
-            data.from_items([{'id':'a','value':1},{'id':'a','value':1}]).save_lance(target,schema=SCHEMA,
-                key='id',stage='out',max_batch=1).run_stream()
+    spec=LanceWriteSpec(str(target),schema=SCHEMA,mode='create')
+    with pytest.raises(DataflowError,match='int64|convert|integer'):
+        with RunContext.start(tmp_path/'run') as run,data.local_execution(batch_rows=1):
+            data.from_items([{'id':'a','value':1},{'id':'b','value':'invalid'}]).write(
+                spec,mode='create',commit_scope='batch').run()
     assert lance.dataset(str(target)).version==1
     assert lance.dataset(str(target)).to_table().to_pylist()==[{'id':'a','value':1}]
     assert sum(f['status']=='acked' for key,_ in scopes(run) for f in run.journal.execution_commits(key))==1
@@ -95,6 +112,7 @@ import json,os,sys
 from pathlib import Path
 import pyarrow as pa
 from demiflow import data
+from demiflow.lance.model import LanceWriteSpec
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.journal.run_journal import RunJournal
 from demiflow.execution.contracts.recovery_contract import RunRef
@@ -102,30 +120,38 @@ from demiflow.execution.checkpoint import commit
 root=Path(sys.argv[1]);boundary=sys.argv[2];mode=sys.argv[3]
 directory=root/'run';prior=RunJournal(directory).recovery_identity() if directory.exists() else None
 context=RunContext.resume(RunRef(str(directory),prior['run_id'])) if prior else RunContext.start(directory,limits={'timeout_s':45})
-with context as run,data.local_execution():
+with context as run,data.local_execution(batch_rows=1):
     if mode=='crash':
         def fault(name,commit_id):
             if name!=boundary:return
             fact=run.journal.execution_commit(commit_id)
             with run.journal._connection() as db:
+                if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_commit_scopes'").fetchone():return
                 own=db.execute('SELECT declaration FROM runtime_commit_scopes WHERE scope_id=?',(fact['action_id'],)).fetchone()
-            if not own or json.loads(own[0]).get('schema')!='demiflow.stream_lance.v3':return
+            if not own or json.loads(own[0]).get('schema')!='demiflow.write.v1':return
             (root/'boundary.json').write_text(json.dumps({'commit_id':commit_id,'scope':fact['action_id'],'fence':run.fence}))
             os._exit(77)
         commit.fault_point=fault
     schema=pa.schema([('id',pa.string()),('value',pa.int64())])
-    stats=data.from_items([{'id':'a','value':1},{'id':'b','value':2}]).save_lance(root/'output.lance',schema=schema,
-        key='id',stage='saved',max_batch=1).run_stream()
+    target=json.loads((root/'original-target.json').read_text())
+    spec=LanceWriteSpec(str(root/'output.lance'),schema=schema,mode=target['mode'],expected_version=target['version'])
+    stats=data.from_items([{'id':'a','value':1},{'id':'b','value':2}]).write(spec,mode=target['mode'],commit_scope='batch').run()
+    receipt,=stats.write_receipts.values()
     with run.journal._connection() as db:
         child=[(key,json.loads(d)) for key,d in db.execute('SELECT scope_id,declaration FROM runtime_commit_scopes')]
         budgets=dict(db.execute('SELECT name,consumed FROM runtime_budgets'))
-    (root/'result.json').write_text(json.dumps({'outputs':stats.outputs,'attempt':run.attempt,'fence':run.fence,
+    (root/'result.json').write_text(json.dumps({'outputs':{'saved':dict(receipt['data']['reference'])},'attempt':run.attempt,'fence':run.fence,
         'commits':[f for key,_ in child for f in run.journal.execution_commits(key)],'budgets':budgets}))
 '''
 WORKTREE=Path(__file__).resolve().parents[1]
 
 
 def child(root,boundary,mode):
+    original=root/'original-target.json'
+    if not original.exists():
+        target=root/'output.lance'
+        original.write_text(json.dumps({'mode':'overwrite' if target.exists() else 'create',
+            'version':lance.dataset(str(target)).version if target.exists() else None}))
     env=dict(os.environ,PYTHONPATH=str(WORKTREE)+':'+str(WORKTREE/'tests'),PYTHONDONTWRITEBYTECODE='1')
     return subprocess.run([sys.executable,'-B','-c',CHILD,str(root),boundary,mode],cwd=WORKTREE,env=env,
                           capture_output=True,text=True,timeout=75)
