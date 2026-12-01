@@ -997,20 +997,11 @@ class OperatorKernel:
 
     @property
     def can_snapshot_pending(self):
-        # The native journal owns request effects for these row-local actors.
-        # Arbitrary mutable UDFs/agents still drain before a state snapshot.
-        if self._spec.state == 'adapter' or self._spec.kind not in {'prompt', 'embedding'} or not self._instances:
+        from demiflow.execution.operator_bindings.state import snapshot_ready
+        if not self._instances:
             return False
-        for instance in self._instances:
-            if instance is None:
-                continue
-            owner = self._state_owner(instance)
-            recovery = getattr(owner, '_native_recovery', None)
-            if recovery is None:
-                recovery = getattr(getattr(owner, '_runtime', None), 'native_recovery', None)
-            if recovery is None or not recovery.row_local:
-                return False
-        return True
+        return all(snapshot_ready(None if instance is None else self._state_owner(instance),
+                                  spec=self._spec, pending=True) for instance in self._instances)
 
     @property
     def cooperative_finish(self):
@@ -1759,34 +1750,11 @@ class OperatorKernel:
         if instance is None or self._spec.state == "none":
             return None
         owner = self._state_owner(instance)
-        from demiflow.execution.compiler_support.operator_policy import classify_operator_state
-        from demiflow.execution.kernels.operator_state import snapshot_auto_state
-        policy = classify_operator_state(owner, phase="instance")
-        snapshot = getattr(owner, "__demiflow_snapshot__", None)
-        if snapshot is not None:
-            return {"mode": "adapter", "value": instance.resolve(snapshot())}
-        if policy.mode == "function":
-            from demiflow.execution.kernels.task_scope import snapshot_resident_function
-            target, args, kwargs = self._function_slots(instance)
-            state = snapshot_resident_function(target, call_args=args, call_kwargs=kwargs,
-                                               max_bytes=self._services.bounds.max_state_bytes, occurrence=self._occurrence)
-            if state['mode'] == 'nonrecoverable':
-                self._services.journal.restrict_recovery(self._occurrence)
-            return state
-        if policy.mode == "hooks":
-            from demiflow.data.result_cache import CacheCall
-            if isinstance(owner, CacheCall):
-                restriction = owner.validate_runtime_state()
-                if restriction is not None:
-                    self.recovery_restriction = restriction
-                    self._services.journal.restrict_recovery(self._occurrence)
-            return {"mode": "hooks", "value": instance.resolve(owner.snapshot_state())}
-        if policy.mode == "auto_json":
-            return {"mode": "plain_json", "value": snapshot_auto_state(
-                owner, max_bytes=self._services.bounds.max_state_bytes, occurrence=self._occurrence)}
-        # Runtime resources are allowed during the current attempt; the image
-        # explicitly forbids restoring a lost cross-row state. No fields vanish.
-        return {"mode": "nonrecoverable", "reason": policy.reason or "state adapter missing"}
+        from demiflow.execution.operator_bindings.state import freeze_state
+        return freeze_state(owner, max_bytes=self._services.bounds.max_state_bytes,
+            occurrence=self._occurrence, resolve=instance.resolve,
+            function_slots=lambda: self._function_slots(instance),
+            mark_restriction=self._mark_recovery_restriction)
 
     # -- K021 restore -------------------------------------------------------
     def restore(self, ref: ArtifactRef | None) -> None:
@@ -1951,14 +1919,9 @@ class OperatorKernel:
             self._finish_cursor = dict(cursor)
             self._skip = cursor['emitted']
         self.aggregate_state = image["aggregate_state"]
-        if (self._spec.kind == 'prompt' and image["state"] is None
-                and (self._emitted or image.get('call_ordinal') or image.get('inflight_calls'))):
-            owner = self._state_owner(self._instance)
-            recovery = getattr(getattr(owner, '_runtime', None), 'native_recovery', None)
-            if any(callable(getattr(predicate, 'snapshot_state', None))
-                   for predicate in getattr(recovery, 'semantic_owners', ())):
-                raise _err('INCOMPATIBLE_HISTORY',
-                           'Original checkpoint lacks prompt predicate state. Start a new run.')
+        from demiflow.execution.operator_bindings.state import validate_state_image
+        validate_state_image(self._state_owner(self._instance), image['state'], spec=self._spec,
+            progressed=bool(self._emitted or image.get('call_ordinal') or image.get('inflight_calls')))
         if not self._worker_scope:
             self._restore_state(image["state"])
         if self._worker_scope:
@@ -2005,25 +1968,10 @@ class OperatorKernel:
             fields = state['value']['fields'] if mode == 'plain_json' else state['value']
             self._admit_task_workspace(self._restore_workspace_bytes() + self._task_state_bytes()
                                        + json_copy_workspace(fields))
-        if mode == "plain_json":
-            from demiflow.execution.kernels.operator_state import restore_auto_state
-            restore_auto_state(owner, state["value"], max_bytes=self._services.bounds.max_state_bytes, occurrence=self._occurrence)
-        elif mode == 'function_slots_v1':
-            from demiflow.execution.kernels.task_scope import restore_resident_function
-            target, args, kwargs = self._function_slots(instance)
-            restore_resident_function(target, state, call_args=args, call_kwargs=kwargs,
-                                      max_bytes=self._services.bounds.max_state_bytes, occurrence=self._occurrence)
-        elif mode == 'task_function' and self._task_rows:
-            from demiflow.execution.kernels.task_scope import restore_function
-            restore_function(owner, state, max_bytes=self._services.bounds.max_state_bytes, occurrence=self._occurrence)
-        elif mode in ("adapter", "hooks", "auto_json"):
-            name = "restore_state" if mode == "hooks" else "__demiflow_restore__"
-            restore = getattr(owner, name, None)
-            if restore is None:
-                raise _err("INCOMPATIBLE_HISTORY", "actor restore adapter is absent")
-            instance.resolve(restore(state["value"]))
-        else:
-            raise _err("INCOMPATIBLE_HISTORY", "unknown actor state image mode")
+        from demiflow.execution.operator_bindings.state import restore_state
+        restore_state(owner, state, max_bytes=self._services.bounds.max_state_bytes,
+            occurrence=self._occurrence, resolve=instance.resolve,
+            function_slots=lambda: self._function_slots(instance), task_rows=self._task_rows)
 
     def request_stop(self, reason=None):
         for instance in self._instances:
