@@ -23,7 +23,8 @@ def _read(ex, values, count, *, seconds=18):
 def test_durable_consumed_ACK_cold_continues_beyond_two_windows(tmp_path, monkeypatch):
     candidate_compile(monkeypatch)
     with prepared(tmp_path, items(),
-            limits={**LIMITS, 'checkpoint_rows': 1000, 'checkpoint_interval_ms': 60000},
+            limits={**LIMITS, 'checkpoint_rows': 1000, 'checkpoint_interval_ms': 60000,
+                    'max_control_bytes': 8 * 1024**2},
             options={'max_active_workers': 1, 'default_partitions': 1, 'worker_mode': 'thread'}) as ex:
         reference = ex._action.context.ref
         policy, = ex._physical.chunk_policies.values()
@@ -54,8 +55,10 @@ def test_durable_consumed_ACK_cold_continues_beyond_two_windows(tmp_path, monkey
         values = []  # The public confirmed prefix replays exactly once in this fresh birth.
         _read(ex, values, 3 * window)
         assert ex._restore_image.commit_id != first_commit
+        assert ex._restore_image.cut.sequence <= 16
         state, = ex._chunk_domains.values()
         assert state['released_position'] >= (0, 2 * policy.max_pending_chunks)
         with ex._action.context.journal._connection() as db:
             settled = db.execute("SELECT count(*) FROM runtime_artifact_scopes WHERE status='settled'").fetchone()[0]
+            assert db.execute('PRAGMA page_count').fetchone()[0] * db.execute('PRAGMA page_size').fetchone()[0] <= 8 * 1024**2
         assert settled >= 2 * policy.max_pending_chunks
