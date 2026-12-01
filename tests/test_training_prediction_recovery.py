@@ -97,6 +97,21 @@ def _install_driver_crash(run, location):
             models.update({e.consumer:e.step for e in graph.value_edges if e.input_port == 'model'})
         rows = {step: 0 for step in models.values()}
         for worker in cut.contributions:
+            if worker.completion_ref is not None:
+                ref = worker.completion_ref
+                obj = run.directory / '.dataflow-store' / ref.store_id / 'objects' / ref.key
+                finished = decode_wire_document(json.loads(obj.read_bytes()), type_name='WorkCompletion',
+                                                bounds=plan['physical']['bounds'])
+                producers = {edge.edge_id: edge.producer for edge in plan['graph'].edges}
+                for channel in finished.channels.values():
+                    ref = channel['state_ref']
+                    obj = run.directory / '.dataflow-store' / ref.store_id / 'objects' / ref.key
+                    frontier = json.loads(obj.read_bytes())
+                    edge = frontier['channel_state']['edge_id']
+                    producer = producers[edge]
+                    if producer in models and edge in frontier['emitted_eoi']:
+                        rows[models[producer]] = max(rows[models[producer]],
+                            frontier['channel_state']['routing_ordinal'])
             for ref in worker.operator_states.values():
                 if ref.media_type != 'application/json':
                     continue
