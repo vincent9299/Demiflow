@@ -1757,7 +1757,7 @@ class DataflowWorkerExecutor:
         if self._execution_slots is not None:
             self._execution_slots.close_admission()
         if hasattr(self, '_runner'):
-            self._runner.close()
+            self._runner.close(deadline=deadline)
         if self._checkpoint_saver is not None:
             self._checkpoint_saver.stop(deadline=deadline)
             self._wake_checkpoint()
@@ -1776,7 +1776,7 @@ class DataflowWorkerExecutor:
                 phase = 'service' if hasattr(self, '_runner') else 'startup'
                 raise _dataflow_error('DEADLINE_EXCEEDED', f'Work {phase} still owns its original resources')
         if hasattr(self, "_runner"):
-            self._runner.close()
+            self._runner.close(deadline=deadline)
         handle = self._checkpoint_handle
         if handle is not None:
             handle.close_roots()

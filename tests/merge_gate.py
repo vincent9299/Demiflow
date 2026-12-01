@@ -58,6 +58,7 @@ GUARDS = (
     'tests/test_driver_diagnostics_owner.py',
     'tests/test_driver_diagnostics_production.py',
     'tests/test_control_release_progress.py',
+    'tests/test_direct_callback_close_boundary.py',
     'tests/test_artifact_object_leases.py',
     'tests/test_chunk_object_reconciliation.py',
     'tests/test_chunk_scope_accounting.py',

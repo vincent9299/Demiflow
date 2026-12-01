@@ -657,7 +657,8 @@ class WorkerGraphRunner:
             return False
         with self._condition:
             work, epoch = self._work_binding
-            if (self.e._work_binding != self._work_binding or self._paused or self._storage_pause_id is not None
+            if (getattr(self, '_closed_locally', False)
+                    or self.e._work_binding != self._work_binding or self._paused or self._storage_pause_id is not None
                     or self._sealed_cut is not None or self._inputs_sealed or self._cut_controls
                     or self.e._cancel_event.is_set() or self._queue or self._replaying_checkpoint
                     or self._direct_context is None
@@ -3045,9 +3046,11 @@ class WorkerGraphRunner:
             self._cut_controls.clear()
             return receipts
 
-    def close(self, *, cancel=True):
+    def close(self, *, cancel=True, deadline=None):
         if getattr(self, '_closed_locally', False):
             return
+        local_deadline = time.monotonic() + self.bounds.timeout_ms / 1000
+        deadline = local_deadline if deadline is None else min(deadline, local_deadline)
         if cancel:
             self.e._cancel_event.set()
             from demiflow.services.request_limits import cooperative_stop_error
@@ -3055,7 +3058,7 @@ class WorkerGraphRunner:
                 self.e._mailbox.cancel_pending()
             self.wake()
             if self._thread is not None and self._thread is not threading.current_thread():
-                self._thread.join(timeout=self.bounds.timeout_ms / 1000)
+                self._thread.join(timeout=max(0, deadline - time.monotonic()))
                 if self._thread.is_alive():
                     raise DataflowError('DEADLINE_EXCEEDED', 'Business thread still owns its scratch buffers')
         else:
@@ -3063,29 +3066,40 @@ class WorkerGraphRunner:
                 if (self._pending_completion_ref is None or self._thread is None or self._thread.is_alive()
                         or not self._inputs_sealed or self._queue or self._credits or self._credit_payloads):
                     raise DataflowError('CAPACITY_PENDING', 'Finished work still has an original runner or delivery owner')
-        for iterator in self._active_finishes.values():
-            iterator.close()
-        self._active_finishes.clear()
-        if self._fixed_key_exclusion is not None:
-            self._fixed_key_exclusion.close()
-        if self._join_probe is not None:
-            self._join_probe[3].close()
-            self._join_probe_values = self._join_probe = None
-        replay = getattr(self, '_checkpoint_replay', None)
-        if replay is not None:
-            replay.close()
-        self._finite_input.close()
-        with self._condition:
-            ingress = tuple(getattr(self, '_checkpoint_ingress', {}).values())
-        for item in ingress:
-            if item['borrowed'] is not None:
-                item['borrowed'].close()
-        with self._condition:
-            getattr(self, '_checkpoint_ingress', {}).clear()
-        self._terminal_blocks.close()
-        for stream in self._finite.values():
-            stream.close()
-        self._closed_locally = True
+        # A local producer can still be executing this receiver's callback
+        # under the same step lock after the receiver's own thread has exited.
+        # Cancellation closes direct admission; only the actual lock handoff
+        # proves those borrowed inputs and callable resources can be retired.
+        if not self._step_lock.acquire(timeout=max(0, deadline - time.monotonic())):
+            raise DataflowError('DEADLINE_EXCEEDED', 'Direct business callback still owns its original work resources')
+        try:
+            if getattr(self, '_closed_locally', False):
+                return
+            for iterator in self._active_finishes.values():
+                iterator.close()
+            self._active_finishes.clear()
+            if self._fixed_key_exclusion is not None:
+                self._fixed_key_exclusion.close()
+            if self._join_probe is not None:
+                self._join_probe[3].close()
+                self._join_probe_values = self._join_probe = None
+            replay = getattr(self, '_checkpoint_replay', None)
+            if replay is not None:
+                replay.close()
+            self._finite_input.close()
+            with self._condition:
+                ingress = tuple(getattr(self, '_checkpoint_ingress', {}).values())
+            for item in ingress:
+                if item['borrowed'] is not None:
+                    item['borrowed'].close()
+            with self._condition:
+                getattr(self, '_checkpoint_ingress', {}).clear()
+            self._terminal_blocks.close()
+            for stream in self._finite.values():
+                stream.close()
+            self._closed_locally = True
+        finally:
+            self._step_lock.release()
 
 
 def admit_checkpoint_metadata(size, bounds, **kwargs):
