@@ -113,16 +113,41 @@ def bind_work(instance, spec: KernelSpec, *, occurrence: str, services: RuntimeS
     return instance
 
 
-def bind_driver_services(nodes, *, action_id, limits, bind_request_budgets, request_workspace):
-    """Bind operator-owned driver declarations through prebound narrow ports.
+def bind_driver_services(nodes, *, action_id, limits, bind_request_budgets, request_workspace,
+                         bounds=None, ports=None, bind_operator_bindings=None,
+                         action_kind=None, replaying=False, managed=False,
+                         object_reference_name=None, read_artifact=None, temporary_bytes=None,
+                         persist_received=None, bind_object_outputs=None, reserve_storage=None,
+                         effect_watermark=None, driver_operation_workspace=None):
+    """Build the one fixed driver adapter inside its original cold reservation.
 
-    Only the original sealed nodes, finite read-only limits, and capability
-    callback cross this boundary; no RunContext, journal, database or service.
+    All callbacks are prebound capabilities. The operator never receives the
+    RunContext, journal service, database or root artifact store. The same hold
+    is adopted before leaving the workspace and retained through actual exit.
     """
     from .request_budgets import bind_request_budgets as bind, request_workspace_bound
     size = request_workspace_bound(nodes)
-    if size:
-        # This narrow context returns no account/hold/authority to the operator.
-        # The fixed binder transfers that same hold to the actual 15 owner.
-        with request_workspace(size):
-            bind(nodes, action_id=action_id, limits=limits, bind=bind_request_budgets)
+    if ports is not None:
+        from .driver_model_records import DriverModelRecords, model_binding_workspace_bound
+        size += model_binding_workspace_bound(nodes)
+        if bind_operator_bindings is None or bounds is None:
+            raise ValueError('Driver adapters require their original owner binding and bounds')
+    image_type = None
+    if read_artifact is not None:
+        from .dataflow_model_media import ImageCommandHandler, image_binding_workspace_bound
+        image_type = ImageCommandHandler
+        size += image_binding_workspace_bound(nodes, bounds)
+    if not size:
+        return
+    with request_workspace(size):
+        bind(nodes, action_id=action_id, limits=limits, bind=bind_request_budgets)
+        if ports is not None:
+            image = (image_type(nodes, bounds=bounds, limits=limits, read_artifact=read_artifact,
+                temporary_bytes=temporary_bytes, persist_received=persist_received,
+                bind_object_outputs=bind_object_outputs, reserve_storage=reserve_storage,
+                effect_watermark=effect_watermark, driver_operation_workspace=driver_operation_workspace)
+                if image_type is not None else None)
+            owner = DriverModelRecords(nodes, action_id=action_id, action_kind=action_kind,
+                replaying=replaying, managed=managed, bounds=bounds, limits=limits, ports=ports,
+                image_handler=image, object_reference_name=object_reference_name)
+            bind_operator_bindings(owner.bindings())

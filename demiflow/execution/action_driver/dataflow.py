@@ -908,8 +908,6 @@ class DataflowExecution:
                         admit_publication=lambda: self._scheduler.admit_publication())
                 else:
                     self._sinks[node.kernel.kind] = make_sink_adapter(node.kernel, services=self._services)
-        from demiflow.execution.outputs.object_sink import bind_image_sinks
-        bind_image_sinks(graph, services=self._services, sinks=self._sinks)
         self._graph = graph
         # The legacy graph declaration measures cut_rows in source ordinals.
         # Its broadcast/router/tag rows are transport copies of those inputs,
@@ -950,6 +948,36 @@ class DataflowExecution:
                 {occurrence: ResourceBudgetDeclaration(**projection)
                  for occurrence, projection in budget_projections.items()},
                 scope_id=self._scheduler.scope_id, plan_revision=physical.plan_revision)
+        from functools import partial
+        from types import MappingProxyType
+        from demiflow.execution.operator_bindings.work import bind_driver_services
+        from demiflow.execution.journal.driver_operator_ports import (
+            operator_ports, bind_operator_bindings, reserve_received_storage,
+        )
+        from demiflow.execution.outputs.object_sink import bind_object_outputs, object_reference_name
+        from demiflow.execution.storage.temporary_bytes import owned_temporary_bytes
+        from demiflow.execution.contracts.dataflow_codec import image_request_budget
+        authority = self._services.journal_service
+        bind_driver_services(graph.nodes, action_id=self._action.action_id,
+            limits=MappingProxyType({'max_requests': self._action.context.limits['max_requests']}),
+            bind_request_budgets=partial(authority.bind_request_budget_declarations,
+                scope_id=self._scheduler.scope_id, plan_revision=physical.plan_revision),
+            request_workspace=authority.request_declaration_workspace,
+            bounds=self._bounds, ports=operator_ports(authority),
+            bind_operator_bindings=partial(bind_operator_bindings, authority),
+            action_kind=self._action.declaration.get('kind'), replaying=self._action.replaying,
+            managed=self._checked is not None,
+            object_reference_name=partial(object_reference_name, self._action),
+            read_artifact=self._store.read,
+            temporary_bytes=partial(owned_temporary_bytes, self._action.context),
+            persist_received=self._action.context.persist_admitted_effect,
+            bind_object_outputs=partial(bind_object_outputs, self._action, self._sinks),
+            reserve_storage=partial(reserve_received_storage, self._action),
+            effect_watermark=partial(self._action.context.journal.budget_consumed,
+                                     image_request_budget(self._action.action_id)),
+            driver_operation_workspace=authority.driver_operation_workspace)
+        from demiflow.execution.journal.dataflow_authority import bind_batch_contracts
+        bind_batch_contracts(authority, graph, physical)
         self._checkpoint = DataflowCheckpointCoordinator(self._action, physical, store=self._store)
         if physical.checkpoint_storage_bytes is not None and self._action.record['result'] is None:
             self._action.context.journal.reserve_checkpoint_plan(self._fence(), self._action.action_id,
@@ -995,22 +1023,6 @@ class DataflowExecution:
                     expected_pin=expected_pin,
                     declaration=declarations.get(node.occurrence_id), store=self._store, bounds=self._bounds)
             self._verified_completed_image = image
-        from functools import partial
-        from types import MappingProxyType
-        from demiflow.execution.operator_bindings.work import bind_driver_services
-        bind_driver_services(graph.nodes, action_id=self._action.action_id,
-            limits=MappingProxyType({'max_requests': self._action.context.limits['max_requests']}),
-            bind_request_budgets=partial(self._services.journal_service.bind_request_budget_declarations,
-                scope_id=self._scheduler.scope_id, plan_revision=physical.plan_revision),
-            request_workspace=self._services.journal_service.request_declaration_workspace)
-        from demiflow.execution.journal.dataflow_authority import bind_batch_contracts as bind_contracts
-        bind_contracts(self._services.journal_service, graph, physical)
-        from demiflow.execution.journal.dataflow_embedding_journal import bind_private_embedding_contracts
-        bind_private_embedding_contracts(self._services.journal_service, graph)
-        from demiflow.execution.journal.dataflow_prompt_journal import bind_private_prompt_contracts
-        bind_private_prompt_contracts(self._services.journal_service, graph)
-        from demiflow.execution.journal.dataflow_authority import bind_private_storage
-        bind_private_storage(self._services.journal_service)
         self._prepared = True
         return sealed
 

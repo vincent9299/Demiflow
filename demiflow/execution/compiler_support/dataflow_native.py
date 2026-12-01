@@ -423,9 +423,11 @@ def describe_operator(operation, *, bounds=None, projection='execution', describ
     from demiflow.execution.operator_bindings.dataflow_model_factory import prompt_residency_declared
 
     from demiflow.execution.operator_bindings.request_budgets import declaration_budgets
+    from demiflow.execution.operator_bindings.dataflow_model_media import declaration_driver_workspace
     return dict(declaration=declaration, model=model, variant=variant, state=state, ownership=ownership,
                 prompt_residency=prompt_residency_declared(declaration),
-                request_budgets=declaration_budgets(declaration))
+                request_budgets=declaration_budgets(declaration),
+                driver_workspace_bytes=declaration_driver_workspace(declaration, bounds))
 
 
 def _effect(spec, operation, ordinary_fetch, verified_read=False):
@@ -524,6 +526,8 @@ def operator_execution_fields(spec, *, operation=None, facts=None):
         replay_equivalence='exact' if field_only else 'unproven')
     ordered = kind in {'SortOp', 'WriteOp'} or kind == 'union' and spec.configuration.get('ordered', False)
     fields = dict(execution_contract=contract, ordered_output=ordered, binding_adapter=adapter)
+    if facts.get('driver_workspace_bytes'):
+        fields['driver_workspace_bytes'] = facts['driver_workspace_bytes']
     if facts.get('request_budgets') is not None:
         fields['request_budgets'] = facts['request_budgets']
     instance_bytes = operator_instance_resident_bytes(operation)

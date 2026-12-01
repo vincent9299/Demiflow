@@ -10,7 +10,6 @@ from demiflow.execution.contracts.dataflow_codec import private_embedding_rpc_id
 import inspect
 import asyncio
 from demiflow.execution.worker.row_scope import current_row_scope
-from demiflow.execution.journal.prompt import RunPromptJournal
 from demiflow.execution.contracts.errors import _CapacityPending
 from demiflow.operator_llm.stream_recovery import native_delivery_trace, native_response
 import json
@@ -114,7 +113,7 @@ class RemotePromptJournal(PromptJournalPort):
         return json.loads(data)
 
     def _command(self, operation, request, *, value_ref=None, reservation=None, options=None):
-        key = request_key(request)
+        key = request['request_key'] if operation == 'bind_membership' else request_key(request)
         return NativeJournalCommand(
             operation_id=_rpc_operation_id(self._action.action_id, self._node_id, key, operation,
                 reservation_id=reservation[0] if reservation is not None else None),
@@ -287,8 +286,49 @@ class _BorrowedJournal:
     def __init__(self, journal):
         self.journal = journal
 
-    def __getattr__(self, name):
-        return getattr(self.journal, name)
+    @property
+    def records_enabled(self):
+        return self.journal.records_enabled
+
+    @property
+    def read_only(self):
+        return self.journal.read_only
+
+    @property
+    def limit(self):
+        return self.journal.limit
+
+    @property
+    def timeout_s(self):
+        return self.journal.timeout_s
+
+    @property
+    def max_record_bytes(self):
+        return self.journal.max_record_bytes
+
+    def lookup(self, request):
+        return self.journal.lookup(request)
+
+    def lookup_with_references(self, request):
+        return self.journal.lookup_with_references(request)
+
+    def reserve(self, request):
+        return self.journal.reserve(request)
+
+    def reserve_http_retry(self, request, **kwargs):
+        return self.journal.reserve_http_retry(request, **kwargs)
+
+    def response(self, request, record):
+        return self.journal.response(request, record)
+
+    def failed(self, request, error, elapsed):
+        return self.journal.failed(request, error, elapsed)
+
+    def references(self, request):
+        return self.journal.references(request)
+
+    def media_references(self, record, *, register=False):
+        return self.journal.media_references(record, register=register)
 
     def close(self):
         pass
@@ -303,22 +343,7 @@ def _predicate_owners(predicate):
     return (predicate,)
 
 
-class NativePromptRecovery:
-    def __init__(self, actor, action, node_id):
-        self.actor, self.action, self.node_id = actor, action, node_id
-        run = action.context
-        journal = getattr(run, '_native_prompt_journal', None)
-        if journal is None:
-            journal = run._native_prompt_journal = RunPromptJournal(run)
-            journal.check_recovery()
-        journal.stores.update(getattr(action, 'object_sinks', {}))
-        self.journal = journal
-        action.native_image_effects = True
-        predicate = getattr(actor, 'when', None)
-        self.semantic_owners = _predicate_owners(predicate)
-        self.row_local = not self.semantic_owners
-        self.copy_inputs = predicate is not None
-
+class _PromptRecoveryMethods:
     def delivery_trace(self, trace):
         """Keep native call_output bound to its original provider execution.
 
@@ -382,26 +407,7 @@ class NativePromptRecovery:
         self._native_delivery_bound = True
 
 
-class NativeEmbeddingRecovery:
-    def __init__(self, actor, action, node_id):
-        self.actor, self.action, self.node_id = actor, action, node_id
-        run = action.context
-        if actor.options.get('sqlite_journal') is not None:
-            raise RecoveryContractError('Native embedding recovery cannot coexist with a private SQLite journal')
-        if actor.options['max_response_bytes'] + 64 * 1024 > min(16 * 1024**2, run.limits['max_control_bytes']):
-            raise RecoveryContractError('Native response ceiling exceeds the admitted journal record budget')
-        journal = getattr(run, '_native_prompt_journal', None)
-        if journal is None:
-            journal = run._native_prompt_journal = RunPromptJournal(run)
-            journal.check_recovery()
-        journal.stores.update(getattr(action, 'object_sinks', {}))
-        self.journal = journal
-        self.semantic_owners = ()
-        self.row_local = True
-        self.copy_inputs = False
-        self.inflight = {}
-        self._response_bound = None
-
+class _EmbeddingRecoveryMethods:
     def bind_actor(self):
         # A private SQLite journal is a second budget authority; refuse it
         # explicitly instead of silently dual-writing. The run owns the writer.
@@ -418,15 +424,6 @@ class NativeEmbeddingRecovery:
         occurrence = scope.occurrence if part == 0 else identity([scope.occurrence, 'part', part])
         return RequestRecord({**request, 'native_response_bytes': self._response_bound,
             'native_occurrence': identity([self.action.action_id, self.node_id, occurrence])})
-
-    def verify_request_membership(self, request):
-        # A known batch occurrence can never silently acquire different input
-        # membership (e.g. a non-deterministic upstream or timed boundary).
-        # Bind through the existing run journal before lookup/send, not another
-        # effect ledger. Unknown history is never interpreted as a fresh request.
-        key = identity(['embedding-request-membership', request['native_occurrence']])
-        run = self.action.context
-        run.journal.bind_source(run.fence, key, {'request_key': request.request_key})
 
     async def drain(self, *, timeout_s):
         if type(timeout_s) not in (int, float) or not math.isfinite(timeout_s) or timeout_s <= 0:
@@ -446,15 +443,14 @@ class NativeEmbeddingRecovery:
                 self.inflight.pop(key, None)
 
 
-class RemotePromptRecovery(NativePromptRecovery):
+class RemotePromptRecovery(_PromptRecoveryMethods):
     """Prompt recovery backed by the driver native journal, not a local SQLite.
 
     Reuses the original ``bind_client`` record/execute/decode wrapping. The
-    constructor binds a RemotePromptJournal instead of opening RunPromptJournal.
+    constructor binds only the original remote request capability.
     """
 
     def __init__(self, actor, action: NativeActionView, node_id: str, *, services: RuntimeServices) -> None:
-        # Deliberately do not call super().__init__: it opens RunPromptJournal.
         self.actor, self.action, self.node_id = actor, action, node_id
         journal = RemotePromptJournal(port=services.journal, action=action, bounds=services.bounds)
         journal._bind(node_id, services.store)
@@ -482,7 +478,7 @@ class RemotePromptRecovery(NativePromptRecovery):
         super().bind_client(client)
 
 
-class RemoteEmbeddingRecovery(NativeEmbeddingRecovery):
+class RemoteEmbeddingRecovery(_EmbeddingRecoveryMethods):
     """Embedding recovery backed by the driver native journal.
 
     Reuses the original scope_request/bind_actor/drain. Embedding has no Prompt
@@ -491,7 +487,6 @@ class RemoteEmbeddingRecovery(NativeEmbeddingRecovery):
     """
 
     def __init__(self, actor, action: NativeActionView, node_id: str, *, services: RuntimeServices) -> None:
-        # Deliberately do not call super().__init__: it opens RunPromptJournal.
         self.actor, self.action, self.node_id = actor, action, node_id
         if actor.options.get('sqlite_journal') is not None:
             raise RecoveryContractError('Native embedding recovery cannot coexist with a private SQLite journal')
@@ -510,7 +505,8 @@ class RemoteEmbeddingRecovery(NativeEmbeddingRecovery):
         # the driver applies the original journal.bind_source. A known batch
         # occurrence can never silently acquire different input membership.
         key = identity(['embedding-request-membership', request['native_occurrence']])
-        command = self.journal._command('bind_membership', request,
+        membership = {'native_occurrence': request['native_occurrence'], 'request_key': request.request_key}
+        command = self.journal._command('bind_membership', membership,
                                         options={'membership_key': key, 'request_key': request.request_key})
         self.journal._rpc(command)
 

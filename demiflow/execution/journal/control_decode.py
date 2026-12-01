@@ -20,6 +20,12 @@ class ControlDecode:
         if not self._hold.grow(amount):
             raise DataflowError('BUDGET_EXCEEDED', 'Concurrent original control responses exhaust resident room')
 
+    def admit_value(self, value):
+        """Admit bounded JSON output copies before validation and encoding."""
+        from demiflow.execution.contracts.control_memory import json_memory
+        size = json_memory(value, maximum=self._hold._budget.capacities[self._hold.lane])
+        self._grow(3 * size)
+
     def reserve_raw(self, encoded_bytes):
         """Cover text, UTF-8 conversion and bounded shells before materializing."""
         if type(encoded_bytes) is not int or encoded_bytes < 0:

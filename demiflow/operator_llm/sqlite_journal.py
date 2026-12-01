@@ -77,6 +77,21 @@ class SQLitePromptJournal:
         self._legacy_source = legacy_source
         self._import_lock = threading.RLock()
 
+    @classmethod
+    def from_history(cls, history, *, legacy_source=None):
+        """Interpret a history already bound by the engine's original owner."""
+        if type(history) is not RequestHistory:
+            raise TypeError('Expected an original bounded request-history handle')
+        if history.read_only and legacy_source:
+            raise ValueError('A read-only journal cannot import legacy records')
+        if history.shard_count > 1 and legacy_source:
+            raise ValueError('Legacy import requires a single journal shard')
+        result = cls.__new__(cls)
+        result._history = history
+        result._legacy_source = legacy_source
+        result._import_lock = threading.RLock()
+        return result
+
     @property
     def path(self):
         """Return the bound history location; callers cannot retarget the store."""

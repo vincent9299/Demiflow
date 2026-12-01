@@ -385,3 +385,18 @@ def bind_object_outputs(action, sinks, passive_specs, effect_watermark):
 def row_preparation(sink, prepared):
     """The confirmed row artifact is inside the original composite protocol."""
     return prepared['rows'] if isinstance(sink, ObjectRowsSink) else prepared
+
+
+def object_reference_name(action, path, sha, *, register=False):
+    """Resolve one reference against the action's original bounded participants."""
+    if (not isinstance(path, Path) or type(sha) is not str or len(sha) != 64
+            or any(char not in '0123456789abcdef' for char in sha) or type(register) is not bool):
+        raise DataflowError('INVALID_CONTRACT', 'Object reference requires an exact path and digest')
+    stores = getattr(action, 'object_sinks', {})
+    if len(stores) > 64:
+        raise DataflowError('INVALID_CONTRACT', 'Object reference owners exceed their sealed bound')
+    for store in stores.values():
+        name = store.reference_name(path, sha, register=register)
+        if name is not None:
+            return name
+    return None
