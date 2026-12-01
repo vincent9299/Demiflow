@@ -70,6 +70,20 @@ TASK_KINDS = kinds_with('task')
 # Column projections never start a task group; they stay in the one they follow.
 TASK_FOLLOWERS = frozenset({'SelectColumnsOp', 'DropColumnsOp', 'RenameColumnsOp', 'RandomSampleOp'})
 TASK_KEYS = ('task_batch_rows', 'task_group', 'task_origin')
+
+
+def task_scope_eligible(kind, configuration):
+    """Serial logical input batches and overlapping stage calls are distinct.
+
+    Explicit concurrency uses the original stage-owned ConcurrentCalls path.
+    It cannot join a serial task group or rotate an owner with live calls.
+    Capture and its configuration check use this same eligibility rule.
+    """
+    concurrency = configuration.get('concurrency', 1)
+    return (kind in TASK_KINDS and not configuration.get('streaming_map')
+            and type(concurrency) is int and concurrency == 1)
+
+
 PUBLICATION_SCHEMAS = frozenset({'demiflow.native_publication_workspace.v1',
                                  'demiflow.native_publication_workspace.v2'})
 
@@ -468,7 +482,7 @@ def _node_findings(node, by_occurrence, *, stage='final'):
         return
     present = [name for name in TASK_KEYS if name in configuration]
     if 'streaming_map' not in invalid:
-        if kind in TASK_KINDS and not configuration.get('streaming_map'):
+        if task_scope_eligible(kind, configuration):
             if len(present) != len(TASK_KEYS):
                 yield finding('task_complete', 'a task-scoped kernel needs task_batch_rows, task_group and task_origin together')
         elif kind in TASK_FOLLOWERS:

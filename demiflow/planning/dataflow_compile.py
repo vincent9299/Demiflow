@@ -887,8 +887,8 @@ class _Capture:
                                       else getattr(callable_spec, 'runtime_contract', None)))
             if isinstance(operation, NativeOperation):
                 callable_spec = operation.factory
-            from demiflow.execution.contracts.dataflow_kinds import TASK_KINDS
-            if kernel.kind in TASK_KINDS and not kernel.configuration.get('streaming_map'):
+            from .dataflow_configuration import task_scope_eligible
+            if task_scope_eligible(kernel.kind, kernel.configuration):
                 task_rows = self.defaults.task_batch_rows
                 state = kernel.state
                 group = self.nodes[index].kernel.configuration.get('task_group')

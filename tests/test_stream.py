@@ -56,6 +56,71 @@ def test_sync_fn_supported():
     assert stats.emitted == 10
 
 
+@pytest.mark.parametrize('concurrency', [1, 2, 4])
+def test_flat_map_task_qualification_matches_captured_configuration(concurrency):
+    from dataclasses import replace
+    from demiflow.execution.pipeline.managed_native import capture_pipeline
+    from demiflow.planning.dataflow_configuration import configuration_findings
+    from demiflow.execution.kernels.operator import OperatorKernel
+    from test_runtime_v3_k import services
+
+    captured = capture_pipeline(lambda: DataAPI().from_items([{'i': 1}])
+        .flat_map(lambda row: [row], concurrency=concurrency).run(), {})
+    graph = captured.compiled.graph
+    node, = [node for node in graph.nodes if node.kernel.kind == 'FlatMapOp']
+    assert configuration_findings(graph) == ()
+    present = set(node.kernel.configuration) & {'task_batch_rows', 'task_group', 'task_origin'}
+    assert present == ({'task_batch_rows', 'task_group', 'task_origin'} if concurrency == 1 else set())
+    # Qualification never weakens the original Worker rejection of a forged
+    # concurrent/streaming task combination.
+    invalid = {**node.kernel.configuration, 'task_batch_rows': 3}
+    if concurrency == 1:
+        invalid['streaming_map'] = True
+    with pytest.raises(DataflowError, match='invalid logical callback task policy'):
+        OperatorKernel(replace(node.kernel, configuration=invalid), services=services(), partition_id='p0')
+
+
+def test_concurrent_flat_map_keeps_stage_owner_and_new_downstream_task_group(tmp_path):
+    from demiflow.execution.pipeline.local_kernel import local_execution
+    from test_runtime_v3_task_scope import Number
+    observed = str(tmp_path / 'flat-map-events')
+    gate = str(tmp_path / 'second-call-entered')
+
+    class Expand:
+        def __init__(self, observed, gate):
+            self.observed, self.gate, self.count = observed, gate, 0
+            emit(observed, 'construct')
+
+        def __call__(self, row):
+            self.count += 1
+            emit(self.observed, 'start', row=row['i'])
+            if row['i'] == 0:
+                deadline = time.monotonic() + 5
+                while not Path(self.gate).exists():
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('another flat_map call must enter concurrently')
+                    time.sleep(.001)
+            elif row['i'] == 1:
+                Path(self.gate).touch()
+            emit(self.observed, 'end', row=row['i'])
+            return [row, row] if row['i'] % 3 else []
+
+        def close(self):
+            emit(self.observed, 'close', count=self.count)
+
+    with local_execution(workers=4, batch_rows=3):
+        rows = (DataAPI().from_items([{'i': i} for i in range(7)])
+            .flat_map(Expand, fn_constructor_args=[observed, gate], concurrency=4)
+            .map(Number).take_all(max_rows=16, max_bytes=65536))
+    assert sorted(row['i'] for row in rows) == [1, 1, 2, 2, 4, 4, 5, 5]
+    assert [row['within_task'] for row in rows] == [1, 2, 3, 1, 2, 3, 1, 2]
+    actual = events(observed)
+    assert sum(event['event'] == 'construct' for event in actual) == 1
+    assert [event['count'] for event in actual if event['event'] == 'close'] == [7]
+    assert next(i for i, event in enumerate(actual) if event['event'] == 'start' and event['row'] == 1) < next(
+        i for i, event in enumerate(actual) if event['event'] == 'end' and event['row'] == 0)
+
+
 def test_repeated_nodes_keep_distinct_counts_and_processing_times(tmp_path):
     observed = str(tmp_path / "durations.jsonl")
     async def same(row):
