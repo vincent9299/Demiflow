@@ -99,7 +99,7 @@ def contribute(coordinator, output):
             return
     # Projection is finalized only after all original actual saver replies. The
     # immutable request still records its live provenance, never fake release.
-    if set(pending.contributions) != set(pending.request.participants):
+    if set(pending.contributions) | {c.participant_id for c in pending.inherited} != set(pending.request.participants):
         _fail('Drained output cannot precede the original complete capture')
     from .chunk_projection import project_candidate
     if pending.publication_store is None:

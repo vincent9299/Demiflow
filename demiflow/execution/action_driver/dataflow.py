@@ -1194,8 +1194,13 @@ class DataflowExecution:
                 self._exchange.restore_finite(prior['finite_seals'])
             self._durable_residency = DurableResidency(self._physical, self._graph, self._exchange,
                 bounds=self._bounds, prior=prior, image=self._restore_image,
-                restore_outputs=self._restore_completed_channels)
+                restore_outputs=None if self._chunk_domains else self._restore_completed_channels)
             self._phases = self._durable_residency.groups
+            if self._chunk_domains:
+                from .chunk_domains import next_phase
+                selected = next_phase(self)
+                if selected is not None:
+                    self._durable_residency.active_index = selected
         else:
             # An ordered union cannot consume its live input until its finite prefix
             # has reached EOI. Admit that prefix's existing finite phase first.
@@ -1318,6 +1323,8 @@ class DataflowExecution:
         self._await_work_starts(source_ready, deadline=deadline)
         self._bind_live_transport(deadline=deadline)
         self._resume_workers()
+        if self._chunk_domains:
+            return  # Chunk inputs have their original work/ref, not parked deliveries.
         if self._durable_residency is not None:
             for target in self._durable_residency.launched(self._endpoints, self._by_partition):
                 self._idle.discard(target._allocation_id)
@@ -1337,12 +1344,20 @@ class DataflowExecution:
         for target in self._exchange.deliver_finite(spec, seal, self._by_partition):
             self._idle.discard(target._allocation_id)
 
-    def _retire_phase(self, image):
+    def _retire_phase(self, image, *, chunk_next=None):
         phase_index = (self._durable_residency.active_index if self._durable_residency is not None else self._phase_index)
         # ACK is durable before any live participant disappears. The original
         # contribution keeps its original cut/boot in every subsequent carrier.
         self._scheduler.complete_phase(commit_id=image.commit_id, completed_work_ids=tuple(image.completed_work))
-        if self._durable_residency is not None:
+        if chunk_next is not None:
+            if (not self._chunk_domains or self._durable_residency is None
+                    or not self._checkpoint.is_latest_image(image)):
+                raise DataflowError('FENCED', 'Chunk phase transfer requires the original current ACK')
+            self._durable_residency.visited.update(self._durable_residency.partition_groups[phase_index])
+            self._durable_residency.active_index = chunk_next
+            next_index = chunk_next
+            next_members = set(self._durable_residency.partition_groups[next_index])
+        elif self._durable_residency is not None:
             self._durable_residency.committed(image, self._checkpoint.residency['phase_complete'],
                                               residency=self._checkpoint.residency)
             next_index = self._durable_residency.active_index
@@ -2721,6 +2736,12 @@ class DataflowExecution:
                         observe_completion(self, item)
                         item['domain_advanced'] = True
                     self._send_completion_accepted(work_id)
+                from .chunk_domains import next_phase
+                selected = next_phase(self)
+                if (selected is not None and self._durable_residency is not None
+                        and selected != self._durable_residency.active_index):
+                    self._retire_phase(image, chunk_next=selected)
+                    return
                 self._continue_after_cut()
             return
         phase_index = self._durable_residency.active_index if self._durable_residency is not None else self._phase_index

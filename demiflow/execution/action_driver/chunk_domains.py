@@ -389,7 +389,37 @@ def advance(ex, domain_id):
             and not any(state[role] for role in ('ready', 'active', 'completed'))
             and state['next_delivery'] > confirmed):
         ex.request_checkpoint()
+    selected = next_phase(ex)
+    if (selected is not None and ex._durable_residency is not None
+            and selected != ex._durable_residency.active_index):
+        ex.request_checkpoint()
     # Retained output remains in W until the original ACK and actual body exit.
+
+
+def next_phase(ex):
+    """Select an existing sealed group with actual ready input; grant nothing."""
+    residency = ex._durable_residency
+    if residency is None or any(state['active'] for state in ex._chunk_domains.values()):
+        return None
+    for domain in ex._physical.chunk_policies:
+        state = ex._chunk_domains[domain]
+        if not state['ready']:
+            continue
+        _, entry = min(state['ready'].items())
+        work = entry['work']
+        # If this same group can consume it, no stop or checkpoint is needed.
+        target = next(index for index, members in enumerate(residency.partition_groups)
+                      if work.partition_id in members)
+        if target == residency.active_index:
+            return target
+        source_live = any(endpoint._work_binding is not None
+            and endpoint._assignment.lease.stage_id == state['stages'][0]
+            for endpoint in ex._endpoints.values())
+        count = sum(len(state[role]) for role in ('ready', 'active', 'completed', 'retained'))
+        if source_live and count < ex._physical.chunk_policies[domain].max_pending_chunks and not state['source_closed']:
+            return None  # Finish filling the original bounded source admission.
+        return target
+    return None
 
 
 def _retire_confirmed_memory(ex, domain_id):
@@ -581,7 +611,8 @@ def start_capture(ex):
         return
     owners = dict(ex._phase_work_assignments)
     works = {key: ex._works[key] for key in owners}
-    completed = {key: item['completion'] for key, item in ex._pending_completions.items() if key in owners}
+    completed = {key: (item['ref'] if type(item['ref']) is ArtifactRef else item['completion'])
+                 for key, item in ex._pending_completions.items() if key in owners}
     if not owners:
         raise DataflowError('FENCED', 'Chunk capture has no original source or compute ownership')
     from .checkpoint_capture import CaptureRound

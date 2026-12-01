@@ -332,6 +332,15 @@ class DataflowCheckpointCoordinator:
             from .chunk_inheritance import select
             return select(self, works, frontiers)
 
+    def confirmed_chunk_sources(self, works, frontiers):
+        with self._lock:
+            self._check_open()
+            from .chunk_sources import select
+            values = select(self, works, frontiers)
+            image = self._last_image
+            return tuple((image.cut.work_specs[value.work_id],
+                          image.cut.work_assignments[value.work_id], value) for value in values)
+
     def confirmed_chunk_completions(self, image):
         from demiflow.execution.contracts.chunk_checkpoint import IMAGE_SCHEMA
         from .chunk_inheritance import read, validate_roles
@@ -354,7 +363,7 @@ class DataflowCheckpointCoordinator:
             pending = self._pending[cut_id]
             if pending.request.schema != 'demiflow.dataflow_cut_request.v5':
                 return ()
-            if set(pending.contributions) != set(pending.request.participants):
+            if set(pending.contributions) | {c.participant_id for c in pending.inherited} != set(pending.request.participants):
                 raise DataflowError('FENCED', 'Drained preparation precedes the original complete capture')
             if pending.publication_store is None:
                 pending.publication_store = self._store.for_checkpoint(pending.storage_key)
@@ -489,7 +498,7 @@ class DataflowCheckpointCoordinator:
     def begin(self, *, final: bool, participants=None, residency=None,
               work_specs=None, work_assignments=None, completed_work=None,
               chunk_frontiers=None, handoff_completions=None, logical_units=None,
-              checkpoint_storage_bytes=None) -> CutRequest:
+              checkpoint_storage_bytes=None, inherited_sources=()) -> CutRequest:
         """Freeze a candidate's actual work membership and original owner triples.
 
         Current callers supply every work map, including empty whole-work maps.
@@ -551,6 +560,12 @@ class DataflowCheckpointCoordinator:
             if work_fields:
                 self._validate_work_membership(request)
             pending = _PendingCut(request)
+            if inherited_sources:
+                if not chunk_cut:
+                    raise DataflowError('FENCED', 'Inherited chunk sources require their explicit cut')
+                pending.inherited = tuple(inherited_sources)
+                from .chunk_sources import validate
+                validate(self, pending)
             if work_fields and not chunk_cut:
                 pending.inherited = self._inherit_whole_participants(request, residency)
             if residency is not None:
@@ -631,6 +646,8 @@ class DataflowCheckpointCoordinator:
                 request = pending.initial_request
                 expected = {key for key, work in request.work_specs.items()
                             if (work.stage_id, work.partition_id) == logical_unit}
+                if expected & {value.work_id for value in pending.inherited}:
+                    raise DataflowError('FENCED', 'Inherited source cannot acquire new capture authority')
                 if (set(works) != expected or any(request.work_specs[key] != work
                         or request.work_assignments[key] != tuple(assignments[key])
                         for key, work in works.items())):
@@ -706,6 +723,11 @@ class DataflowCheckpointCoordinator:
             if capture_id in pending.captures:
                 return pending.captures[capture_id]
             pending.captures[capture_id] = registration
+            if global_context:
+                reliable = tuple(self.contribute_completion(cut_id, ref)
+                    for key, ref in sorted(completed.items()) if type(ref) is ArtifactRef)
+                if reliable:
+                    pending.saved_captures[capture_id] = reliable
             if not material_only and not global_context:
                 requests = [capture.request for capture in pending.captures.values() if capture.role == 'business']
                 pending.request = replace(request,
@@ -1080,6 +1102,9 @@ class DataflowCheckpointCoordinator:
             prior = pending.contributions.get(value.participant_id)
             if prior is not None:
                 return prior
+            if value.chunk is not None:
+                from .chunk_completion import contribute
+                return contribute(self, pending, value, completion_ref)
             contribution = pending.completion_contributions.get(value.participant_id)
             if contribution is not None and contribution.completion_ref != completion_ref:
                 raise DataflowError('INVALID_CONTRACT', 'Whole work completion changed while its cut was adopting it')
@@ -1191,11 +1216,12 @@ class DataflowCheckpointCoordinator:
                 if registered != required:
                     raise DataflowError('INVALID_CONTRACT', 'Cut logical scope lacks registered captures')
             request = pending.request
-            missing = [p for p in request.participants if p not in pending.contributions]
+            inherited_members = {c.participant_id for c in pending.inherited}
+            missing = [p for p in request.participants if p not in pending.contributions and p not in inherited_members]
             if missing:
                 raise DataflowError("INVALID_CONTRACT",
                                     "cut is incomplete; missing participants: " + ",".join(sorted(missing)))
-            fresh = tuple(pending.contributions[p] for p in request.participants)
+            fresh = tuple(pending.contributions[p] for p in request.participants if p not in inherited_members)
             contributions = pending.inherited + fresh
             current_work = request.work_specs is not None
             from demiflow.execution.contracts.chunk_checkpoint import CUT_SCHEMA

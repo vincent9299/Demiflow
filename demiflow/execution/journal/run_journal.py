@@ -1773,6 +1773,39 @@ class RunJournal:
             db.execute('INSERT INTO runtime_sources(action_id,document,checkpoint_cut_key) VALUES (?,?,?)',
                        (capture_key, raw, cut_key))
 
+    def verify_released_chunk_completion(self, fence, *, completion, completion_ref):
+        """Read the original released producer fact; grant no capture or work."""
+        from dataclasses import asdict
+        from demiflow.execution.contracts.dataflow import ArtifactRef, WorkCompletion
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        from demiflow.execution.contracts.recovery_contract import identity, document
+        if (type(completion) is not WorkCompletion or type(completion_ref) is not ArtifactRef
+                or completion.chunk is None or completion.fence != fence):
+            raise DataflowError('FENCED', 'Durable completion needs its original released artifact')
+        with self.execution_guard(fence) as db:
+            row = db.execute('SELECT document FROM runtime_worker_bindings WHERE allocation_id=?',
+                             (completion.allocation_id,)).fetchone()
+            binding = json.loads(row[0]) if row else {}
+            released = binding.get('last_released') or {}
+            if ((binding.get('action_id'), binding.get('boot_id'), binding.get('fence')) !=
+                    (completion.action_id, completion.boot_id, fence)
+                    or type(released.get('assignment_epoch')) is not int
+                    or released['assignment_epoch'] < completion.assignment_epoch
+                    or released['assignment_epoch'] == completion.assignment_epoch and
+                        (released.get('work_id'), released.get('completion_ref')) !=
+                        (completion.work_id, asdict(completion_ref))):
+                raise DataflowError('FENCED', 'Durable completion precedes its actual released birth')
+            owner = identity(['work-completion-owner-v1', completion.run_id, completion.action_id,
+                completion.allocation_id, completion.boot_id, completion.work_id, completion.assignment_epoch])
+            origin = json.dumps((completion.allocation_id, completion.boot_id, completion.work_id,
+                                 completion.assignment_epoch), separators=(',', ':'))
+            if not db.execute('SELECT 1 FROM runtime_artifact_scope_producers p '
+                    'JOIN runtime_artifact_scope_roots r ON p.scope_id=r.scope_id AND p.owner=r.owner '
+                    "WHERE p.owner=? AND p.worker_origin=? AND p.status='retired' "
+                    'AND p.transfer_operation_id IS NOT NULL AND r.root_document=?',
+                    (owner, origin, document(asdict(completion_ref)).decode())).fetchone():
+                raise DataflowError('FENCED', 'Durable completion lacks its exact retired producer root')
+
     def checkpoint_capture_in_transaction(self, db, fence, *, action_id, checkpoint_id,
             checkpoint_capture_id, binding, allocation_scope_id, bounds, cleanup=False):
         """Read one original purpose within the caller's transaction; never authorize business RPCs."""
