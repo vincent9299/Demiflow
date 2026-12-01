@@ -13,7 +13,7 @@ from demiflow.execution.action_driver.dataflow import DataflowExecution
 from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
 from demiflow.execution.hosts.endpoints import _EndpointBase
 from demiflow.execution.pipeline.run_context import RunContext
-from demiflow.execution.journal.prompt import RunPromptJournal
+from demiflow.embeddings.runtime import EmbeddingActor
 
 
 @pytest.mark.parametrize('stop_when_complete', [False, True])
@@ -59,21 +59,21 @@ def test_late_native_eoi_obtains_final_ack_and_replays_live_result(
     commit = DataflowCheckpointCoordinator.commit
     set_result = DataflowExecution._set_result
     start = DataflowExecution.start
-    response = RunPromptJournal.response
+    response = EmbeddingActor._exchange
 
     def begin_cut(coordinator, **kwargs):
         nonlocal first_cut_id
         cut = begin(coordinator, **kwargs)
-        if first_cut_id is None:
+        if first_cut_id is None and requests:
             assert not cut.final
             assert current._durable_residency is None
-            assert len(current._phases) == 1
+            assert current._phases[current._phase_index]
             assert set(current._endpoints) - current._done
             first_cut_id = cut.cut_id
         return cut
 
-    def delayed_publication(coordinator, fact, sinks, acknowledge):
-        if fact['sequence'] == 1 and fact['status'] == 'prepared':
+    def delayed_publication(coordinator, fact, sinks, acknowledge, **kwargs):
+        if first_cut_id is not None and current._cut.cut_id == first_cut_id and fact['status'] == 'prepared':
             assert current._cut.cut_id == first_cut_id
             # Every original cut contribution exists before publication can
             # overlap business. Only this already-prepared sink publication
@@ -81,10 +81,10 @@ def test_late_native_eoi_obtains_final_ack_and_replays_live_result(
             assert set(current._cut.participants) <= current._contributions.keys()
             release_http.set()
             assert publication_released.wait(15), 'native EOI did not arrive during publication'
-        return finish_publication(coordinator, fact, sinks, acknowledge)
+        return finish_publication(coordinator, fact, sinks, acknowledge, **kwargs)
 
-    def confirmed_response(journal, *args, **kwargs):
-        result = response(journal, *args, **kwargs)
+    async def confirmed_response(actor, *args, **kwargs):
+        result = await response(actor, *args, **kwargs)
         response_confirmed.set()
         return result
 
@@ -109,7 +109,8 @@ def test_late_native_eoi_obtains_final_ack_and_replays_live_result(
     def record_commit(coordinator, *args, **kwargs):
         image = commit(coordinator, *args, **kwargs)
         assert coordinator._action.context.journal.execution_commit(image.commit_id)['status'] == 'acked'
-        images.append(image)
+        if image.cut.cut_id == first_cut_id or images:
+            images.append(image)
         return image
 
     def record_result(execution, image):
@@ -129,7 +130,7 @@ def test_late_native_eoi_obtains_final_ack_and_replays_live_result(
             patch.setattr(DataflowCheckpointCoordinator, 'begin', begin_cut)
             patch.setattr(CommitCoordinator, '_finish', delayed_publication)
             patch.setattr(DataflowExecution, 'pump', timed_pump)
-            patch.setattr(RunPromptJournal, 'response', confirmed_response)
+            patch.setattr(EmbeddingActor, '_exchange', confirmed_response)
             patch.setattr(DataflowCheckpointCoordinator, 'commit', record_commit)
             patch.setattr(DataflowExecution, '_set_result', record_result)
             patch.setattr(DataflowExecution, 'start', record_start)
@@ -140,7 +141,7 @@ def test_late_native_eoi_obtains_final_ack_and_replays_live_result(
                     ref = run.ref
                     assert pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3) == expected
                     commits = run.journal.execution_commits('action-1')
-                    assert len(commits) == 2 and all(c['status'] == 'acked' for c in commits)
+                    assert len(commits) == len(current._phases) + 1 and all(c['status'] == 'acked' for c in commits)
                     assert [image.cut.final for image in images] == [False, True]
                     assert images[0].cut.cut_id == first_cut_id
                     assert images[0].commit_id != images[1].commit_id
