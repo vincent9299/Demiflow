@@ -102,13 +102,13 @@ def test_native_cached_forwarding_keeps_provenance_but_clears_changed_row_schema
     import time
     from demiflow.execution.contracts.dataflow import ArtifactRef
     from demiflow.execution.operator_bindings.dataflow_model_factory import CacheFactory
-    from demiflow.data.result_cache import CachedMap
     calls = tmp_path / 'calls'
-    def compute(row):
+    def compute(number):
+        assert number == 0.0
         with calls.open('a') as stream:
             stream.write('computed\n')
         return {'answer': 7, 'nested': [1, 2]}
-    dataset = data.from_items([]).map(compute, execution='inline',
+    dataset = data.from_items([]).map(compute, inputs={'number':'negative_zero'}, execution='inline',
         cache={'cache_dir':tmp_path/'cache', 'version':'original-v1'})
     original = record({'coordinates': [1, 2], 'dataflow_task': {'group': 'g', 'ordinal': 3}})
     block = BlockPartition(hashlib.sha256(b'block').hexdigest(), 0, 2)
@@ -125,6 +125,11 @@ def test_native_cached_forwarding_keeps_provenance_but_clears_changed_row_schema
             assert len(output) == 1
             return output[0]
         first = invoke(original)
+        from demiflow.execution.contracts import state_codec
+        def state():
+            return state_codec.loads(kernel.snapshot(), max_bytes=runtime.bounds.max_state_bytes,
+                                     occurrence=node.occurrence_id)['state']
+        original_state = state()
         for output in (first, invoke(original)):
             assert output.source_position == original.source_position
             assert output.block_partition == original.block_partition
@@ -134,4 +139,18 @@ def test_native_cached_forwarding_keeps_provenance_but_clears_changed_row_schema
         # Detached consumer values cannot mutate the stored raw cached answer.
         thaw_record_value(first.inline)['nested'].append(99)
         assert thaw_record_value(invoke(original).inline)['nested'] == [1, 2]
+        assert state() == original_state
     assert calls.read_text().splitlines() == ['computed']
+
+
+def test_cached_typed_row_without_json_key_selection_refuses_before_business(tmp_path):
+    calls = tmp_path / 'calls'
+    def forbidden(row):
+        calls.write_text('called')
+        return row
+    dataset = data.from_items([]).map(forbidden, execution='inline',
+        cache={'cache_dir':tmp_path/'cache', 'version':'original-v1'})
+    with compiled_kernel(tmp_path, dataset) as (kernel, runtime, node):
+        with pytest.raises(TypeError, match='bytes.*JSON serializable'):
+            list(kernel.push('main', record({'source':'original'})))
+    assert not calls.exists()

@@ -108,8 +108,8 @@ def test_real_nonfinal_ack_resume_and_stored_handle_keep_wide_typed_rows(tmp_pat
     original = DataflowCheckpointCoordinator.commit
     prefixes = []
     class Interrupted(Exception): pass
-    def stop(coordinator, cut_id, *, sinks, native_queue_state=None):
-        image = original(coordinator, cut_id, sinks=sinks, native_queue_state=native_queue_state)
+    def stop(coordinator, cut_id, *, sinks, model_bindings=None):
+        image = original(coordinator, cut_id, sinks=sinks, model_bindings=model_bindings)
         counts = [json.loads(b''.join(coordinator._store.read(ref, max_bytes=ref.size_bytes)))['manifest']['total_rows']
                   for ref in image.confirmed_sinks.values()]
         count = sum(counts)
@@ -226,8 +226,7 @@ def test_real_ray_core_near_limit_frame_preserves_original_ack_and_no_ray_data(t
         try:
             ray.init(address='local', num_cpus=2, num_gpus=0, include_dashboard=False,
                      object_store_memory=128*1024**2, _temp_dir=scratch)
-            with RunContext.start(tmp_path/'run', limits={'memory_bytes':1024*1024,
-                    'max_row_bytes':4096,'max_batch_bytes':8192,'max_state_bytes':32768}) as run:
+            with RunContext.start(tmp_path/'run', limits=record_limits(rows, provider='ray_core')) as run:
                 assert DataAPI(executor).from_items(rows).map(lambda row:row).take_all(max_rows=1_000_000, max_bytes=1024**3) == rows
                 assert load_sealed_plan(run.directory,'action-1',version='v3')['physical'].policy.provider == 'ray_core'
                 assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
@@ -280,17 +279,20 @@ def test_kernel_retained_credit_cannot_be_waited_away(tmp_path):
     from types import SimpleNamespace
     from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
     from demiflow.execution.worker.frame_workspace import FrameWorkspace
-    from demiflow.execution.exchange.dataflow_transport import PeerBuffers
-    from test_d11_transports import endpoint
+    from demiflow.execution.exchange.dataflow_transport import read_peer
+    from test_d11_transports import pair
     dataset = data.from_items([]).map_batches(lambda rows: rows, batch_size=2)
     with compiled_kernel(tmp_path, dataset) as (kernel, runtime, node):
         row = _record({'value':'held batch row'})
         assert list(kernel.push('main', row)) == []
         kernel_bytes = kernel.retained_resident_bytes
         assert kernel_bytes > 0
-        peer = PeerBuffers(bounds=runtime.bounds, endpoint=endpoint('frame-held'), serve=False)
+        peer, receiver = pair(runtime.bounds)
         locator = peer.put((row,), format='records', row_count=1, encoded_bytes=row.encoded_bytes,
-                           carriers=('local_ref',), deadline_ms=1000)
+                           carriers=('local_channel',), deadline_ms=1000)
+        released = []
+        borrowed = read_peer(locator, bounds=runtime.bounds, receiver=receiver.endpoint, transport=receiver,
+                             deadline_ms=1000, on_released=lambda:released.append(True))
         held = peer.retained_bytes
         assert held > 0
         # Even after every peer byte really exits, the actual kernel batch
@@ -310,8 +312,12 @@ def test_kernel_retained_credit_cannot_be_waited_away(tmp_path):
                 WorkerGraphRunner._frame_call(runner, blocked)
             assert observed == [held + kernel_bytes]
             assert peer.retained_bytes == held and kernel.retained_resident_bytes == kernel_bytes
-            peer.release(locator['key'])
-            assert peer.retained_bytes == 0
+            assert not peer.try_release(locator['key'])
+            assert peer.retained_bytes == held and borrowed.body[0] == row
+            assert released == []
+            borrowed.close()
+            assert receiver.drain_releases() == 1 and released == [True]
+            assert peer.try_release(locator['key']) and peer.retained_bytes == 0
             with pytest.raises(DataflowError, match='workspace'):
                 WorkerGraphRunner._frame_call(runner, blocked)
             assert observed[-1] == kernel_bytes
@@ -320,7 +326,10 @@ def test_kernel_retained_credit_cannot_be_waited_away(tmp_path):
             WorkerGraphRunner._frame_call(runner, blocked)
             assert observed[-1] == 0
         finally:
-            peer.close()
+            borrowed.close()
+            receiver.drain_releases()
+            peer.release(locator['key'])
+            receiver.close(); peer.close()
 
 
 def test_binary_preparse_charge_survives_noncanonical_field_order_and_tag_escapes():
