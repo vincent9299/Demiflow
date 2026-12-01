@@ -156,6 +156,32 @@ def test_unknown_frontier_hole_cannot_be_promoted_from_larger_tail(bounds):
     gap.close()
 
 
+@pytest.mark.parametrize('frontier_first', [False, True])
+def test_original_queued_body_survives_producer_prefix_compaction(bounds, frontier_first):
+    store = FakeStore()
+    raw = b''.join(encode_frame(record({'n': index}), bounds) for index in range(2))
+    ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=RECORD_FRAMES_MEDIA_TYPE)
+    value = payload(TransferBlock('demiflow.transfer_block.v1', '1' * 64, 2, 20, ref, None))
+    front = frontier(value)
+    front['schema'] = contract.LOGICAL_FRONTIER_SCHEMA_V2
+    front['prefix'] = dict(inputs=[], outputs=[dict(stream=stream(), through_route=3, rows=2)],
+        output_positions=[dict(occurrence_id='producer', partition_id='p', output_port='main', end_output=2)])
+    output = front['outputs'][0]
+    output.update(start_output=2, rows=0, blocks=[])
+    output['output_id'] = contract.checkpoint_output_id(output, work_id=front['work_id'], bounds=bounds)
+    gap = capture(bounds)
+    if frontier_first:
+        gap.set_frontier(front)
+    gap.adopt(value, None)
+    if not frontier_first:
+        gap.set_frontier(front)
+    assert gap.persist(store=store, owner='P', frame_call=frame_call) == 1
+    saved = gap.snapshot()
+    assert thaw_json(saved['coverage']['blocks']) == [descriptor(value)]
+    assert store.physical_writes == 1  # Keep the actual durable body, no new copy.
+    gap.close()
+
+
 def test_gap_saver_commits_real_artifact_and_keeps_hold_on_failed_put(bounds, tmp_path):
     from test_runtime_v3_artifact_accounting import store_fixture
     a, b = pair(bounds, shared=True)

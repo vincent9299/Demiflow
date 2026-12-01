@@ -30,6 +30,7 @@ class GrowthReservation:
         self._holds = 1
         self._outputs = {value.edge_id: [value.rows, value.payload_bytes, value.deliveries]
                          for value in entry.outputs}
+        self._outputs[None] = [entry.terminal_rows, entry.terminal_payload_bytes, entry.terminal_rows]
         self._finished = False
 
     def hold(self):

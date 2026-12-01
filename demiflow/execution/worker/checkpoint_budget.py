@@ -35,6 +35,8 @@ class CheckpointEntryBound:
     entry: tuple
     input_rows: int
     outputs: tuple[CheckpointOutputBound, ...]
+    terminal_rows: int = 0
+    terminal_payload_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -70,7 +72,7 @@ class WorkCheckpointWindow:
     ingress: object
 
 
-_SCALAR_KINDS = frozenset({'MapOp', 'BoundMapOp', 'FilterOp', 'SelectColumnsOp',
+_SCALAR_KINDS = frozenset({'MapOp', 'BoundMapOp', 'FlatMapOp', 'FilterOp', 'SelectColumnsOp',
                          'DropColumnsOp', 'RenameColumnsOp', 'AddColumnOp', 'RandomSampleOp'})
 
 
@@ -194,8 +196,8 @@ def _row_shape_options(graph, exchanges):
 def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds):
     """Derive the same hard window from sealed facts for planning and execution.
 
-    This first executable shape accepts independent scalar entry calls. It
-    does not infer a whole generator/batch bound from its first yielded row.
+    Every row entry includes its complete bounded generator and fused output
+    vector. A first yielded row is never a whole generator/batch proof.
     The original target checkpoint_rows selects a window; unlike the trigger,
     this returned limit must be enforced before the first callback. No live
     allocation, measured row, callback, journal, or store is consulted.
@@ -259,11 +261,14 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds)
         values = {}
         for entry in sorted(roots, key=lambda value: (value[0], value[1] or '')):
             totals = {}
+            terminal_rows = 0
             def visit(occ, active, multiplicity=1):
+                nonlocal terminal_rows
                 if occ in active:
                     raise ValueError('cycle in checkpoint entry graph')
                 node = nodes[occ]
                 if node.kind == 'terminal':
+                    terminal_rows += multiplicity
                     return
                 bound = ((1, bounds.max_row_bytes) if node.kind == 'source'
                          else invocation_output_bound(node.kernel, bounds=bounds, input_rows=1))
@@ -279,22 +284,34 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds)
                         old_rows, old_bytes = totals.get(edge.edge_id, (0, 0))
                         totals[edge.edge_id] = (old_rows + multiplicity * rows * targets,
                                                old_bytes + multiplicity * payload * targets)
-            visit(entry[0], set())
+            try:
+                visit(entry[0], set())
+            except ValueError:
+                return None
             values[entry] = CheckpointEntryBound(entry, 1, tuple(
                 CheckpointOutputBound(key, rows, payload, rows)
-                for key, (rows, payload) in sorted(totals.items())))
+                for key, (rows, payload) in sorted(totals.items())),
+                terminal_rows, terminal_rows * bounds.max_row_bytes)
         if not values:
             return None
         per_entry = max((int(entry[1] is not None) + sum(v.deliveries for v in value.outputs)
                          for entry, value in values.items()), default=0)
-        # The existing physical outbox has at most 64 outstanding entries.
-        # The same finite value also bounds this first scalar unconfirmed
-        # window; channel admitted credit does not replenish it.
+        deliveries = max(value.terminal_rows + sum(output.deliveries for output in value.outputs)
+                         for value in values.values())
+        # A real callback must finish its entire vector before the next safe
+        # point. Connection credit admits material without processing it, but
+        # the physical outbox retains both the preceding ACK's unconsumed gap
+        # and this window until their last actual body owners exit. These are
+        # the two concrete coexisting publication sets, not a generation
+        # allowance replenished by ACK. Zero capacity means no optional proof.
         # A trigger fixes one prefix while its saver runs beside later work.
         # Keep the trigger separate from this enforced capacity: an admitted
         # suffix needs a second trigger-sized window. Original hard limits may
         # reduce that overlap; they never grow to satisfy this preference.
-        size = min(2 * policy.checkpoint_rows, 64, bounds.max_pending_events // max(1, per_entry))
+        size = min(2 * policy.checkpoint_rows,
+            64 // max(1, deliveries),
+            bounds.max_pending_events // max(1, 2 * deliveries),
+            bounds.max_pending_events // max(1, per_entry))
         if size < 1:
             return None
         entries[stage.stage_id] = MappingProxyType(values)

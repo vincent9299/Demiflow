@@ -2115,6 +2115,15 @@ class DataflowExecution:
         self._send_completion_accepted(work.work_id)
 
     def _send_completion_accepted(self, work_id):
+        capture = self._capture_round
+        if (capture is not None and work_id in capture.registrations
+                and work_id not in capture.saved):
+            # Registration already bound this original physical work. Keep
+            # that binding until its actual capture/completion outcome arrives,
+            # including a downstream-first request not sent to this work yet.
+            # Accepting completion now would authorize physical work release
+            # and erase the sole endpoint that can answer the registered cut.
+            return
         from demiflow.execution.contracts.checkpoint import artifact_json
         item = self._pending_completions[work_id]
         value = item['completion']
@@ -2846,7 +2855,8 @@ class DataflowExecution:
                 cleanup_error = cleanup_error or exc
         # Finish actor aclose and reader teardown while the driver journal is
         # still reachable. Physical termination remains the final fallback.
-        for endpoint in self._endpoints.values():
+        endpoints = self._endpoint_drain_order()
+        for endpoint in endpoints:
             try:
                 if not endpoint.closed():
                     endpoint.drain(deadline_ms=deadline_ms)
@@ -2857,7 +2867,7 @@ class DataflowExecution:
                     self._drain_worker_observations(endpoint)
                 except Exception as exc:
                     cleanup_error = cleanup_error or exc
-        for endpoint in self._endpoints.values():
+        for endpoint in endpoints:
             try:
                 if not endpoint.retire_transport_readers(deadline_ms=deadline_ms):
                     raise DataflowError('UNKNOWN_EFFECT', 'Original transport pair has not actually drained')
@@ -2884,6 +2894,21 @@ class DataflowExecution:
             raise isolated
         self._close_owned_handles(physical_closed=physical_closed,
                                   cleanup_error=cleanup_error, deadline_ms=deadline_ms)
+
+    def _endpoint_drain_order(self):
+        """Original DAG readers release their real borrows before writers close.
+
+        This only orders teardown of existing endpoints. It grants no new work
+        and does not substitute an ACK for either end's physical close receipt.
+        """
+        endpoints = tuple(self._endpoints.values())
+        if self._physical is None or self._graph is None:
+            return endpoints
+        from .checkpoint_capture import downstream_stage_order
+        order = downstream_stage_order(self._graph, self._physical,
+            {stage.stage_id for stage in self._physical.stages})
+        rank = {stage: index for index, stage in enumerate(order)}
+        return tuple(sorted(endpoints, key=lambda endpoint: rank[endpoint._assignment.lease.stage_id]))
 
     def _drain_storage_pause(self):
         pause = self._storage_pause_round
@@ -2924,7 +2949,7 @@ class DataflowExecution:
                     try:
                         if self._terminal is not None:
                             self._terminal.close()
-                        for endpoint in self._endpoints.values():
+                        for endpoint in self._endpoint_drain_order():
                             try:
                                 if not endpoint.closed():
                                     endpoint.drain(deadline_ms=250)

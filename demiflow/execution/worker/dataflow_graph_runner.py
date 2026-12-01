@@ -1330,6 +1330,7 @@ class WorkerGraphRunner:
         # advancement. This lets a fixed gap save complete while UDF admission
         # is stopped at the hard checkpoint window.
         if self._checkpoint_window is not None and self._sealed_cut is None:
+            processed += self._advance_local_delivery(material_only=True)
             processed += self._stage_checkpoint_ingress()
         reservation = None
         with self._condition:
@@ -1744,12 +1745,12 @@ class WorkerGraphRunner:
 
     def _publish(self, record, *, edge=None, spec=None, target=None, delivery=None,
                  route_sequence=None, validated_raw=None):
-        if edge is not None and self._checkpoint_window is not None:
+        if self._checkpoint_window is not None:
             from demiflow.execution.worker.checkpoint_window import GROWTH_RESERVATION
             reservation = GROWTH_RESERVATION.get()
             if reservation is None or reservation.window is not self._checkpoint_window:
                 raise DataflowError('INVALID_CONTRACT', 'Output has no original whole invocation reservation')
-            reservation.output(edge.edge_id, record.encoded_bytes)
+            reservation.output(edge.edge_id if edge is not None else None, record.encoded_bytes)
         if spec is not None and spec.mode == 'finite_sealed':
             stream = self._finite_buffer(spec)
             size, chunks = self._frame_call(frame_parts, record, self.bounds,
@@ -1856,13 +1857,28 @@ class WorkerGraphRunner:
                   and not self.e._cancel_event.is_set())
         self.e._deliver_local(command, direct=active)
 
-    def _advance_local_delivery(self):
-        """The blocked business publisher advances only its already sent head."""
+    def _advance_local_delivery(self, *, material_only=False):
+        """Advance original published bodies without admitting future input.
+
+        A checkpoint window can leave an unadmitted data command at the head.
+        Its later transport requests still concern already issued output and
+        must reach the receiver's gap owner. They keep all other queue members
+        in place and use enqueue-only delivery, never a direct business call.
+        """
         with self._condition:
-            if not self._queue or self._queue[0]['kind'] != 'deliver_local':
-                return False
-            command = self._queue.popleft()
-        self._deliver_local(command)
+            if material_only:
+                command = next((item for item in self._queue if item['kind'] == 'deliver_local'), None)
+                if command is None:
+                    return False
+                self._queue.remove(command)
+            else:
+                if not self._queue or self._queue[0]['kind'] != 'deliver_local':
+                    return False
+                command = self._queue.popleft()
+        if material_only:
+            self.e._deliver_local(command, direct=False)
+        else:
+            self._deliver_local(command)
         return True
 
     def _encode_transfer_frame(self, record, raw=None):

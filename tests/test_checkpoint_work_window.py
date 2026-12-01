@@ -13,7 +13,7 @@ def identity_row(row):
 
 
 @contextmanager
-def prepared(tmp_path, dataset):
+def prepared(tmp_path, dataset, *, limits=None):
     from demiflow.execution.pipeline.run_context import RunContext
     from demiflow.execution.executors.dataflow_api import make_action_request
     from demiflow.execution.action_driver.dataflow import DataflowExecution
@@ -23,7 +23,8 @@ def prepared(tmp_path, dataset):
     with pytest.raises(PreparationOnly):
         with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 2,
                 'max_scratch_bytes': 64 * 1024**2, 'max_state_bytes': 1024**2,
-                'max_control_bytes': 1024**2, 'max_row_bytes': 4096, 'max_batch_bytes': 4096}) as run:
+                'max_control_bytes': 1024**2, 'max_row_bytes': 4096, 'max_batch_bytes': 4096,
+                **(limits or {})}) as run:
             request = make_action_request(dataset._executor, dataset._source, dataset._plan,
                 kind='take_all', arguments={'max_rows': 100, 'max_bytes': 1048576})
             policy, bounds = resolve_runtime_policy({'fusion': False, 'max_active_workers': 8},
@@ -113,3 +114,33 @@ def test_unknown_whole_generator_is_not_admitted_as_one_scalar_row(tmp_path):
         yield row
     with prepared(tmp_path, data.range(4).flat_map(expand)) as execution:
         assert query(execution) is None
+
+
+def test_generator_window_reserves_complete_output_before_first_yield(tmp_path):
+    def expand(row):
+        yield row
+    with prepared(tmp_path, data.range(4).flat_map(expand),
+                  limits={'max_output_rows': 32, 'max_row_bytes': 512}) as execution:
+        p = execution._physical
+        assert p.checkpoint_storage_bytes
+        windows = query(execution)
+        node = next(node for node in execution._graph.nodes if node.kernel.kind == 'FlatMapOp')
+        stage = next(stage for stage in p.stages if node.occurrence_id in stage.occurrences)
+        window = windows[stage.stage_id]
+        assert window.admission_units == 2  # 64 physical deliveries / all 32 yields.
+        bound, = window.entries.values()
+        output, = bound.outputs
+        assert output.rows == output.deliveries == 32
+        assert output.payload_bytes == node.kernel.output_bound_bytes
+        # An indivisible callback larger than the real outbox has no local
+        # proof. Neither its first result nor a live grant makes it fit.
+        assert query(execution, bounds=replace(p.bounds, max_output_rows=65)) is None
+
+
+def test_terminal_deliveries_use_same_whole_entry_vector(tmp_path):
+    with prepared(tmp_path, data.range(4).map(identity_row)) as execution:
+        terminal = next(node for node in execution._graph.nodes if node.kind == 'terminal')
+        stage = next(stage for stage in execution._physical.stages if terminal.occurrence_id in stage.occurrences)
+        bound, = query(execution)[stage.stage_id].entries.values()
+        assert not bound.outputs and bound.terminal_rows == 1
+        assert bound.terminal_payload_bytes == execution._physical.bounds.max_row_bytes

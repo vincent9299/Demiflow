@@ -8,6 +8,22 @@ from ..contracts.dataflow_codec import artifact_reference_fields, compute_partic
 from ..contracts.dataflow_errors import DataflowError
 
 
+def downstream_stage_order(graph, physical, stage_ids):
+    """Order original stage owners so actual readers retire before producers."""
+    stages = {occ: stage.stage_id for stage in physical.stages for occ in stage.occurrences}
+    remaining = set(stage_ids)
+    edges = {(stages[edge.producer], stages[edge.consumer]) for edge in graph.edges
+             if stages[edge.producer] != stages[edge.consumer]}
+    result = []
+    while remaining:
+        sinks = sorted(stage for stage in remaining if not any(a == stage and b in remaining for a, b in edges))
+        if not sinks:
+            raise DataflowError('INVALID_CONTRACT', 'Original owner order requires the sealed stage DAG')
+        result.extend(sinks)
+        remaining.difference_update(sinks)
+    return tuple(result)
+
+
 class CaptureRound:
     """Only volatile orchestration; 13/15 still own registration and publication."""
     def __init__(self, execution, works, owners, *, completed=None, residency=None):
@@ -41,18 +57,8 @@ class CaptureRound:
 
     def _downstream_first(self, works):
         graph, physical = self.execution._graph, self.execution._physical
-        stages = {occ: stage.stage_id for stage in physical.stages for occ in stage.occurrences}
-        remaining = {work.stage_id for work in works.values()}
-        edges = {(stages[edge.producer], stages[edge.consumer]) for edge in graph.edges
-                 if stages[edge.producer] != stages[edge.consumer]}
-        result = []
-        while remaining:
-            sinks = sorted(stage for stage in remaining if not any(a == stage and b in remaining for a, b in edges))
-            if not sinks:
-                raise DataflowError('INVALID_CONTRACT', 'Capture order requires the sealed stage DAG')
-            result.extend(sorted(key for key, work in works.items() if work.stage_id in sinks))
-            remaining.difference_update(sinks)
-        return tuple(result)
+        order = downstream_stage_order(graph, physical, {work.stage_id for work in works.values()})
+        return tuple(key for stage in order for key, work in sorted(works.items()) if work.stage_id == stage)
 
     def advance(self):
         e = self.execution
@@ -71,6 +77,7 @@ class CaptureRound:
             self.saved.add(work_id)
             self.released.add(work_id)
             self.completion_frontiers[work_id] = ref
+            e._send_completion_accepted(work_id)
             for receiver_id in self.captured:
                 self._forward(receiver_id, work_id)
         for work_id in self.work_order:

@@ -101,3 +101,19 @@ def test_actual_child_outlives_result_end_without_freeing_growth():
     finally:
         for release in child_releases: release()
         calls.close(timeout=3)
+
+
+def test_terminal_result_vector_is_charged_before_publish_without_releasing_window():
+    entry = CheckpointEntryBound(('source', None), 1, (), 2, 128)
+    w = CheckpointWindow(WorkCheckpointWindow('stage', 1, {entry.entry: entry}, 0, 0, {}), wake=lambda: None)
+    call = w.reserve(entry.entry)
+    call.output(None, 64)
+    call.output(None, 64)
+    with pytest.raises(DataflowError, match='whole invocation reservation'):
+        call.output(None, 1)
+    assert w.active == 1 and w.reserve(entry.entry) is None
+    call.release()
+    assert w.reserve(entry.entry) is None
+    w.capture('original')
+    w.acknowledge('original')
+    assert w.reserve(entry.entry) is not None
