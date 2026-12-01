@@ -187,73 +187,95 @@ def test_unknown_foreign_successor_is_never_adopted_or_overwritten(tmp_path):
 
 
 def test_changed_record_membership_cannot_reuse_confirmed_invocation(tmp_path,monkeypatch):
-    from dataclasses import replace,asdict
-    from demiflow.execution.native_queue.stream_lance import NativeStreamLanceService
+    from dataclasses import replace, asdict
+    from demiflow.execution.outputs.write_operator import GraphWriteService
+    from demiflow.execution.contracts.dataflow import ArtifactRef
+    from demiflow.execution.contracts.record_codec import decode_frame, decode_document, encode_frame
     from demiflow.execution.contracts.recovery_contract import document
     from demiflow.operator_llm.journal import request_key
-    original=NativeStreamLanceService.request
-    def corrupt(self,command,record):
-        reply=original(self,command,record)
-        if record['finish']:return reply
-        changed=dict(record);changed['records']=['f'*64]*len(record['records'])
-        body=document(changed,self.bounds.max_control_bytes)
-        ref=self.store.put(iter([body]),max_bytes=len(body),media_type='application/json')
-        altered=replace(command,request_key=request_key(changed),request_ref=ref)
-        # Re-enter the real original authority after immutable request validation;
-        # the successful first publication must not authorize another membership.
-        request=self.ex._services.journal_service._native_request(altered)
-        assert request.request_key==altered.request_key
-        return original(self,altered,request)
-    monkeypatch.setattr(NativeStreamLanceService,'request',corrupt)
-    target=tmp_path/'membership.lance'
-    with pytest.raises(DataflowError,match='changed payload or record membership'):
-        with RunContext.start(tmp_path/'run') as run,data.local_execution():
-            data.from_items([{'id':'a','value':1}]).save_lance(target,schema=SCHEMA,key='id',stage='saved').run_stream()
-    assert lance.dataset(str(target)).version==1
-    assert lance.dataset(str(target)).to_table().to_pylist()==[{'id':'a','value':1}]
-    assert sum(f['status']=='acked' for key,_ in scopes(run) for f in run.journal.execution_commits(key))==1
+    original = GraphWriteService.request
+    def corrupt(service, command, record, **kwargs):
+        reply = original(service, command, record, **kwargs)
+        manifest = ArtifactRef(**record['manifest'])
+        batch = json.loads(b''.join(service.store.read(manifest, max_bytes=service.bounds.max_control_bytes)))
+        if batch['finish']:
+            return reply
+        data_ref = ArtifactRef(**batch['data_ref'])
+        frame = b''.join(service.store.read(data_ref, max_bytes=service.bounds.max_batch_bytes))
+        raw, item = decode_frame(frame, service.bounds)
+        row = decode_document(raw, record_id=item['record_id'], sequence=item['sequence'], bounds=service.bounds)
+        altered_frame = encode_frame(replace(row, record_id='f' * 64), service.bounds)
+        altered_data = service.store.put(iter((altered_frame,)), max_bytes=len(altered_frame), media_type=data_ref.media_type)
+        altered_batch = document({**batch, 'data_ref': asdict(altered_data)}, service.bounds.max_control_bytes)
+        altered_manifest = service.store.put(iter((altered_batch,)), max_bytes=len(altered_batch), media_type=manifest.media_type)
+        changed = {**record, 'manifest': asdict(altered_manifest)}
+        body = document(changed, service.bounds.max_control_bytes)
+        ref = service.store.put(iter((body,)), max_bytes=len(body), media_type='application/json')
+        altered = replace(command, request_key=request_key(changed), request_ref=ref)
+        request = service.execution.services.journal_service._native_request(altered)
+        assert request.request_key == altered.request_key
+        return original(service, altered, request, **kwargs)
+    monkeypatch.setattr(GraphWriteService, 'request', corrupt)
+    target = tmp_path / 'membership.lance'
+    spec = LanceWriteSpec(str(target), schema=SCHEMA, mode='create')
+    with pytest.raises(DataflowError, match='original members or bytes|original scope'):
+        with RunContext.start(tmp_path / 'run') as run, data.local_execution(batch_rows=1):
+            data.from_items([{'id': 'a', 'value': 1}]).write(spec, mode='create', commit_scope='batch').run()
+    assert lance.dataset(str(target)).version == 1
+    assert lance.dataset(str(target)).to_table().to_pylist() == [{'id': 'a', 'value': 1}]
+    assert sum(f['status'] == 'acked' for key, _ in scopes(run) for f in run.journal.execution_commits(key)) == 1
 
 
-def test_cancel_preserves_only_acknowledged_microbatches_and_releases_writer_lock(tmp_path):
-    from demiflow.execution.contracts.recovery_contract import RecoveryContractError
-    from demiflow.execution.storage.artifacts import run_lock
-    target=tmp_path/'cancel.lance';ready=tmp_path/'visible'
+def test_cancel_preserves_only_acknowledged_microbatches_and_releases_workers(tmp_path):
+    from types import SimpleNamespace
+    from runtime_v3_owned_crash import assert_released
+    target, ready = tmp_path / 'cancel.lance', tmp_path / 'visible'
+    token = SimpleNamespace(requested=False)
     def source():
-        yield {'id':'a','value':1}
-        until=time.monotonic()+12
-        while not ready.exists() and time.monotonic()<until:time.sleep(.01)
+        yield {'id': 'a', 'value': 1}
+        until = time.monotonic() + 12
+        while not ready.exists() and time.monotonic() < until:
+            time.sleep(.01)
         while True:
-            yield {'id':'b','value':2}
+            yield {'id': 'b', 'value': 2}
             time.sleep(.02)
     def observe(row):
         ready.write_text(json.dumps(row['ref']))
         return row
-    with pytest.raises(RecoveryContractError,match='[Cc]ancel'):
-        with RunContext.start(tmp_path/'run',limits={'timeout_s':20}) as run,data.local_execution():
-            def cancel():
-                until=time.monotonic()+12
-                while not ready.exists() and time.monotonic()<until:time.sleep(.01)
-                RunContext.cancel(run.ref)
-            thread=threading.Thread(target=cancel);thread.start()
-            try:
-                with pytest.raises(Exception,match='[Cc]ancel'):
-                    data.from_iter(source).save_lance(target,schema=SCHEMA,key='id',stage='saved',max_batch=1,
-                        mode='append',output_ref='ref').map(observe).run_stream()
-            finally:thread.join(14)
-            assert not thread.is_alive() and ready.exists()
-            assert run.journal.execution_action('action-1')['result'] is None
-    assert lance.dataset(**json.loads(ready.read_text())).to_table().to_pylist()[0]=={'id':'a','value':1}
-    facts=[f for key,_ in scopes(run) for f in run.journal.execution_commits(key)]
-    assert any(f['status']=='acked' for f in facts)
-    assert not any(decl['request']['finish'] for _,decl in scopes(run))
-    with run_lock(target.with_suffix('.stream-writer')):pass
+    spec = LanceWriteSpec(str(target), schema=SCHEMA, mode='create')
+    with RunContext.start(tmp_path / 'run', limits={'timeout_s': 30, 'checkpoint_rows': 1,
+            'max_row_bytes': 65536, 'max_batch_bytes': 262144}) as run, \
+            data.local_execution(workers=4, worker_mode='process', batch_rows=1):
+        def cancel():
+            until = time.monotonic() + 12
+            while not ready.exists() and time.monotonic() < until:
+                time.sleep(.01)
+            token.requested = True
+        thread = threading.Thread(target=cancel)
+        thread.start()
+        try:
+            result = data.from_iter(source).write(spec, mode='create', commit_scope='batch',
+                output_ref='ref').map(observe).run(cancellation=token)
+        finally:
+            thread.join(14)
+        assert not thread.is_alive() and ready.exists()
+        assert result.completion == 'cancelled'
+    assert lance.dataset(**json.loads(ready.read_text())).to_table().to_pylist()[0] == {'id': 'a', 'value': 1}
+    facts = [f for key, _ in scopes(run) for f in run.journal.execution_commits(key)]
+    assert any(f['status'] == 'acked' for f in facts)
+    assert not any(decl['batch']['finish'] for _, decl in scopes(run))
+    assert_released(run.ref.directory)
 
 
-def test_native_arrow_conversion_rejects_coexisting_copies_before_overwrite(tmp_path):
+def test_original_publication_byte_caps_reject_before_overwrite(tmp_path):
     schema=pa.schema([('id',pa.string()),('value',pa.large_string())]);target=tmp_path/'bounded.lance'
     lance.write_dataset(pa.Table.from_pylist([{'id':'old','value':'preserved'}],schema=schema),str(target),mode='create')
-    with pytest.raises(DataflowError,match='coexistence'):
-        with RunContext.start(tmp_path/'run',limits={'max_row_bytes':12288,'max_batch_bytes':16384}),data.local_execution():
-            data.from_items([{'id':'a','value':'x'*10000}]).save_lance(target,schema=schema,key='id',stage='out',max_batch=1).run_stream()
+    # F owns conversion copies through its explicit resident grant. The original
+    # narrow caps now reject the authenticated carrier even before conversion.
+    with pytest.raises(DataflowError,match='Record carrier exceeds line bound') as failure:
+        with RunContext.start(tmp_path/'run',limits={'max_row_bytes':12288,'max_batch_bytes':16384}),data.local_execution(batch_rows=1):
+            spec=LanceWriteSpec(str(target),schema=schema,mode='overwrite',expected_version=1)
+            data.from_items([{'id':'a','value':'x'*10000}]).write(spec,mode='overwrite',commit_scope='batch').run()
+    assert failure.value.code=='BUDGET_EXCEEDED'
     assert lance.dataset(str(target)).version==1
     assert lance.dataset(str(target)).to_table().to_pylist()==[{'id':'old','value':'preserved'}]
