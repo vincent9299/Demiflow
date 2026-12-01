@@ -264,6 +264,9 @@
    "descending": [
     "execution/kernels/ordering.py"
    ],
+   "driver_workspace_bytes": [
+    "execution/scheduler/dataflow_publication_budget.py"
+   ],
    "execution": [
     "execution/kernels/operator.py",
     "execution/pipeline/run_context.py",
@@ -406,11 +409,13 @@
    ],
    "max_requests": [
     "execution/operator_bindings/dataflow_embedding_journal.py",
-    "execution/operator_bindings/dataflow_prompt_journal.py",
-    "execution/outputs/object_sink.py"
+    "execution/operator_bindings/dataflow_prompt_journal.py"
    ],
    "max_rows": [
     "execution/contracts/relational_region.py"
+   ],
+   "model": [
+    "execution/operator_bindings/driver_model_records.py"
    ],
    "monitor_schemas": [
     "planning/dataflow_training.py"
@@ -456,6 +461,9 @@
     "operators/relational_region.py",
     "planning/dataflow_place.py",
     "planning/dataflow_relational_regions.py"
+   ],
+   "options": [
+    "execution/operator_bindings/driver_model_records.py"
    ],
    "ordered": [
     "execution/action_driver/dataflow.py",
@@ -561,8 +569,7 @@
     "execution/journal/dataflow_model_observations.py",
     "execution/operator_bindings/dataflow_models.py",
     "execution/operator_bindings/dataflow_routed_prompt.py",
-    "execution/operator_bindings/model_request_sender.py",
-    "execution/seal/history.py"
+    "execution/operator_bindings/model_request_sender.py"
    ],
    "row_result": [
     "execution/kernels/operator.py",
@@ -603,6 +610,7 @@
    "sink_id": [
     "execution/action_driver/dataflow.py",
     "execution/checkpoint/coordinator.py",
+    "execution/checkpoint/drained.py",
     "execution/outputs/checkpoint_evidence.py",
     "execution/worker/dataflow_graph_runner.py",
     "execution/worker/snapshot.py",

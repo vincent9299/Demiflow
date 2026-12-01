@@ -214,7 +214,7 @@ def test_changed_shared_code_keeps_json_and_native_lance_budget_consistent(tmp_p
             max_requests=1,options={'trust_env':False,'timeout_s':2,
                 'max_request_bytes':8192,'max_response_bytes':8192,'max_event_bytes':8192}).materialize()
         result.select_columns(['answer']).write(
-            LanceWriteSpec(str(tmp_path/'json.lance'), mode='create')).run()
+            LanceWriteSpec(str(tmp_path/'json.lance'), mode='create'), mode='create').run()
         values=budgets(run.directory)
         assert values['output_bytes']==values['object_bytes']+values['row_bytes']
     assert lance.dataset(str(tmp_path/'json.lance')).to_table().to_pylist()==[{'answer':'ok'}]

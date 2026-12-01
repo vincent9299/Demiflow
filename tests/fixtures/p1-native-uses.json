@@ -183,22 +183,6 @@
           "prepare_public_items(InputSpec('public_items', items), select_executor=lambda: _select_executor(_current_executor.get()))"
         ]
       ]
-    },
-    "demiflow/data/guards.py": {
-      "imports": [
-        [
-          "require",
-          "demiflow.execution.executors.dataset_runtime",
-          "execute_guard",
-          null
-        ]
-      ],
-      "uses": [
-        [
-          "require",
-          "execute_guard(condition, message)"
-        ]
-      ]
     }
   }
 }
