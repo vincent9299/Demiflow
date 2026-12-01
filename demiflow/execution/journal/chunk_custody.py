@@ -25,8 +25,8 @@ def prepare(journal, scope_id, root, *, bounds):
                            'FROM runtime_artifact_scopes WHERE scope_id=?', (scope_id,)).fetchone()
     if scope is None:
         raise DataflowError('FENCED', 'Closure has no original admitted scope')
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
-    sealed = load_sealed_plan(journal.directory, scope[0], _max_carrier_bytes=bounds.max_control_bytes)
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
+    sealed = load_execution_plan(journal.directory, scope[0], _max_carrier_bytes=bounds.max_control_bytes)
     physical = sealed['physical']
     policy = physical.chunk_policies.get(scope[2])
     if (physical.plan_id != scope[1] or policy is None
