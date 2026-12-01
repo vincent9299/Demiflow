@@ -34,8 +34,11 @@ def record(row, ordinal=0):
                   payload_ref=None, inline=row, encoded_bytes=len(raw), sequence=ordinal)
 
 
-def fixture(store, *, routing='forward', target='c0'):
-    readers = ('c0',) if routing == 'forward' else ('c0','c1')
+def fixture(store, *, routing=None, target='c0'):
+    # The default combines both producers into one reader. Forward preserves
+    # a one-to-one layout, so only the explicit two-reader case may use it.
+    readers = ('c0',) if routing is None else ('c0','c1')
+    routing = 'rebalance' if routing is None else routing
     spec = make('ExchangeSpec', channel_id='borrow-channel', edge_id=identity('borrow-edge'),
         producer_partitions=('p0','p1'), consumer_partitions=readers, mode='finite_sealed',
         routing=routing, keys=('target',) if routing=='target' else ('key',) if routing=='hash' else (),
@@ -43,6 +46,7 @@ def fixture(store, *, routing='forward', target='c0'):
     svc = SimpleNamespace(store=store, bounds=bounds(max_row_bytes=65536,max_batch_bytes=65536,
         max_state_bytes=32768,max_control_bytes=65536,max_spill_bytes=1024*1024),
         assignment=SimpleNamespace(inputs=(spec,),lease=SimpleNamespace(partition_ids=(target,))),
+        work=SimpleNamespace(partition_id=target),
         check_stop=lambda:None)
     return svc,spec
 
@@ -56,7 +60,7 @@ def make_seal(svc,spec,*,edit=None):
             row={'part':part,'key':i,'target':'c'+str(i%2), 'value':(date(2026,11,16),
                 Decimal('1.230'),b'\x00bytes',frozenset({2,3}),-0.0)}
             rec=record(row,i)
-            for routed in route_record(rec,spec=spec,state=state):
+            for routed in route_record(rec,spec=spec,state=state,producer_partition=part):
                 item={'record_id':rec.record_id,'sequence':rec.sequence,'target':routed.reader_id,
                       'document':_encode_record_document(rec,max_bytes=svc.bounds.max_row_bytes).decode()}
                 raw_lines.append(item)
@@ -184,22 +188,26 @@ def test_reread_reauthenticates_original_bytes_and_respects_original_limits(tmp_
             list(borrowed_records(svc,entries[0]))
 
 
-def test_public_typed_sort_borrows_without_second_payload_copy(tmp_path):
+def test_public_typed_sort_borrows_without_second_payload_copy(tmp_path, monkeypatch):
+    images = []
+    finish = _SpoolPort.finish
+    def observe(port):
+        finish(port)
+        image = port.snapshot()
+        if image.get('borrowed'):
+            images.append(image)
+    monkeypatch.setattr(_SpoolPort, 'finish', observe)
+    from demiflow.execution.pipeline.execution_config import ExecutionConfig
     rows=[{'k':i,'value':(date(2026,11,16),b'bytes',Decimal('1.2'),frozenset({i}),-0.0)}
           for i in reversed(range(12))]
     with RunContext.start(tmp_path/'run',limits={'checkpoint_rows':4,
-            'max_row_bytes':8192,'max_batch_bytes':16384}) as run:
+            'max_row_bytes':8192,'max_batch_bytes':16384},
+            execution=ExecutionConfig(worker_mode='thread')) as run:
         result=data.from_items(rows).sort('k').take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert result==list(reversed(rows))
         assert all(math.copysign(1,r['value'][-1])==-1 for r in result)
-        images=[]
-        for path in (run.directory/'.dataflow-store').glob('*/objects/*'):
-            raw=path.read_bytes()
-            if raw.startswith(b'["demiflow.kernel-state.v3"'):
-                image=state_codec.loads(raw,max_bytes=2**20)
-                if isinstance(image,dict) and image.get('kind')=='SortOp':images.append(image)
-        assert images
-        borrowed=[p for image in images for p in image['ports'].values() if p.get('borrowed')]
+        # Observe the actual finite spool before confirmed-state GC retires it.
+        borrowed=images
         assert borrowed and all(not p['refs'] and not p['pending'] for p in borrowed)
         assert all(sum(x['input']['rows'] for x in p['borrowed'])==len(rows) for p in borrowed)
         assert any(c['status']=='acked' for c in run.journal.execution_commits('action-1'))
