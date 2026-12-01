@@ -478,6 +478,40 @@ def _partition_owner(stages: tuple[StageSpec, ...]) -> dict[str, StageSpec]:
     return owner
 
 
+def _prove_host_groups(ordered_components, *, hosts, source_domains):
+    # A cluster sum cannot prove that one real instance fits on any real host,
+    # nor that all fused source capabilities coexist on that host. This is a
+    # conservative deterministic packing witness, not a placement authority.
+    source_domains = {} if source_domains is None else source_domains
+    if not isinstance(source_domains, Mapping) or any(type(source) is not str or type(domain) is not str or not domain
+           for source, domain in source_domains.items()):
+        raise _error('INVALID_CONTRACT', 'Source access domains must be original source-to-domain facts')
+    for group in ordered_components:
+        available_hosts = {host.host_id: [host.logical_resources.get('cpu_millis',
+                host.logical_resources.get('cpu', 0.0) * 1000),
+                host.logical_resources.get('memory_bytes', 0.0), host.logical_resources.get('gpu', 0.0)]
+                for host in hosts}
+        demands = []
+        for stage in group:
+            required_domains = {source_domains[occ] for occ in stage.occurrences if occ in source_domains}
+            eligible = tuple(sorted(host.host_id for host in hosts
+                if required_domains <= set(host.source_domains)
+                and set(_isolation_tokens(stage.profile)) <= set(host.isolation_capabilities)))
+            need = (stage.profile.requests['cpu_millis'],
+                    max(stage.resident_bytes, stage.profile.requests['memory_bytes']), gpu_count(stage.profile))
+            count = min(len(stage.partitions), stage.replica_target) if len(group) == 1 else len(stage.partitions)
+            demands.extend((eligible, need, stage.stage_id, index, required_domains) for index in range(count))
+        for eligible, need, stage_id, _, required_domains in sorted(demands, key=lambda item: (
+                len(item[0]), -item[1][2], -item[1][1], -item[1][0], item[2], item[3])):
+            chosen = next((host_id for host_id in eligible
+                           if all(used <= capacity for used, capacity in zip(need, available_hosts[host_id]))), None)
+            if chosen is None:
+                raise _error('RESOURCE_INFEASIBLE', 'No host fits the original source/isolation and resource demand',
+                             stage_id=stage_id, required_source_domains=sorted(required_domains))
+            available_hosts[chosen] = [capacity - used for used, capacity in zip(need, available_hosts[chosen])]
+
+
+
 def solve_residency(
     stages: tuple[StageSpec, ...],
     exchanges: tuple[ExchangeSpec, ...],
@@ -634,36 +668,7 @@ def solve_residency(
     if missing:
         raise _error("RESOURCE_INFEASIBLE", "provider lacks required isolation", isolation=sorted(missing)[0])
 
-    # A cluster sum cannot prove that one real instance fits on any real host,
-    # nor that all fused source capabilities coexist on that host. This is a
-    # conservative deterministic packing witness, not a placement authority.
-    source_domains = {} if source_domains is None else source_domains
-    if not isinstance(source_domains, Mapping) or any(type(source) is not str or type(domain) is not str or not domain
-           for source, domain in source_domains.items()):
-        raise _error('INVALID_CONTRACT', 'Source access domains must be original source-to-domain facts')
-    for group in ordered_components:
-        available_hosts = {host.host_id: [host.logical_resources.get('cpu_millis',
-                host.logical_resources.get('cpu', 0.0) * 1000),
-                host.logical_resources.get('memory_bytes', 0.0), host.logical_resources.get('gpu', 0.0)]
-                for host in hosts}
-        demands = []
-        for stage in group:
-            required_domains = {source_domains[occ] for occ in stage.occurrences if occ in source_domains}
-            eligible = tuple(sorted(host.host_id for host in hosts
-                if required_domains <= set(host.source_domains)
-                and set(_isolation_tokens(stage.profile)) <= set(host.isolation_capabilities)))
-            need = (stage.profile.requests['cpu_millis'],
-                    max(stage.resident_bytes, stage.profile.requests['memory_bytes']), gpu_count(stage.profile))
-            count = min(len(stage.partitions), stage.replica_target) if len(group) == 1 else len(stage.partitions)
-            demands.extend((eligible, need, stage.stage_id, index, required_domains) for index in range(count))
-        for eligible, need, stage_id, _, required_domains in sorted(demands, key=lambda item: (
-                len(item[0]), -item[1][2], -item[1][1], -item[1][0], item[2], item[3])):
-            chosen = next((host_id for host_id in eligible
-                           if all(used <= capacity for used, capacity in zip(need, available_hosts[host_id]))), None)
-            if chosen is None:
-                raise _error('RESOURCE_INFEASIBLE', 'No host fits the original source/isolation and resource demand',
-                             stage_id=stage_id, required_source_domains=sorted(required_domains))
-            available_hosts[chosen] = [capacity - used for used, capacity in zip(need, available_hosts[chosen])]
+    _prove_host_groups(ordered_components, hosts=hosts, source_domains=source_domains)
 
     return ResidencyPlan(
         simultaneous_groups=tuple(simultaneous),
@@ -1212,6 +1217,7 @@ def compile_physical_dataflow(
     constants_ref: ArtifactRef,
     finite_spool_bound=None,
     node_groups=None,
+    source_domains=None,
 ) -> PhysicalDataflow:
     """Select the original resource layout, then prove shared-call progress.
 
@@ -1222,6 +1228,14 @@ def compile_physical_dataflow(
         raise _error('INVALID_CONTRACT', 'A static schema graph has no executable terminal')
     physical = _select_physical_dataflow(graph, snapshots, splits, policy=policy,
         hosts=hosts, bounds=bounds, constants_ref=constants_ref, finite_spool_bound=finite_spool_bound)
+    if source_domains is not None:
+        # Source access is a current deployment proof. Recheck the actual
+        # final groups after every optional fusion/parking choice; no fallback
+        # may silently place a source on a host lacking its original access.
+        stage_by_id = {stage.stage_id: stage for stage in physical.stages}
+        _prove_host_groups(tuple(tuple(stage_by_id[key] for key in group)
+                                for group in physical.residency.simultaneous_groups),
+                           hosts=hosts, source_domains=source_domains)
     return _bind_execution_progress(graph, physical, node_groups={} if node_groups is None else node_groups)
 
 

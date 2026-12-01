@@ -169,6 +169,58 @@ def _ray_hosts(policy: RuntimePolicy, revision: str, *, provider=None) -> tuple[
     return tuple(hosts)
 
 
+def source_access_domains(hosts, snapshots, *, store, bounds, deadline_ms, access_bindings=None):
+    """Prove source access separately from artifact readability on actual hosts.
+
+    Range needs the already verified runtime. Frozen literal/materialized
+    inputs use that runtime and the already probed artifact namespace; a
+    manifest, when present, must actually exist. No reader, connector factory,
+    SQL statement or business callback is executed by this declaration query.
+
+    Unsupported access proofs are explicit: callers may keep their established
+    whole path, but may not claim a chunk/source-domain proof from that fallback.
+    File/Lance and connector deployment probes must supply their full original
+    access evidence before they can enter this closed capability set.
+    """
+    from dataclasses import replace
+    from types import MappingProxyType
+    if type(deadline_ms) is not int or not 0 < deadline_ms < 2**63:
+        raise DataflowError('INVALID_CONTRACT', 'Source access needs one finite positive deadline')
+    deadline = time.monotonic() + deadline_ms / 1000
+    if (not hosts or len(hosts) > bounds.max_partitions or len(snapshots) > bounds.max_nodes
+            or len({host.host_id for host in hosts}) != len(hosts)
+            or len({snapshot.source_id for snapshot in snapshots}) != len(snapshots)):
+        raise DataflowError('INVALID_CONTRACT', 'Source access membership exceeds its original unique bounds')
+    if access_bindings:
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Connector deployment access requires its original provider probe')
+    supported = {'range', 'items', 'materialized'}
+    if any(snapshot.kind not in supported for snapshot in snapshots):
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Source access has no complete provider probe for this source kind')
+    domains = {}
+    granted = {host.host_id: set(host.source_domains) for host in hosts}
+    for snapshot in snapshots:
+        if time.monotonic() >= deadline:
+            raise DataflowError('DEADLINE_EXCEEDED', 'Source access preparation deadline expired')
+        if snapshot.kind == 'range':
+            domain = identity(['source-runtime-access-v1', 'range'])
+            permitted = tuple(host for host in hosts if host.runtime_revision)
+        else:
+            if snapshot.manifest_ref is not None:
+                if snapshot.manifest_ref.store_id != store.store_id or not store.inspect(snapshot.manifest_ref):
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Source access requires its actual frozen material')
+            domain = identity(['source-artifact-access-v1', store.store_id])
+            permitted = tuple(host for host in hosts if host.runtime_revision and store.store_id in host.store_domains)
+        if not permitted:
+            raise DataflowError('RESOURCE_INFEASIBLE', 'No original host proves this source access')
+        if time.monotonic() >= deadline:
+            raise DataflowError('DEADLINE_EXCEEDED', 'Source access preparation deadline expired')
+        domains[snapshot.source_id] = domain
+        for host in permitted:
+            granted[host.host_id].add(domain)
+    return (tuple(replace(host, source_domains=tuple(sorted(granted[host.host_id]))) for host in hosts),
+            MappingProxyType(domains))
+
+
 class NativeBudgetGuard:
     """Bounded local sampling; failures stop only this owned execution.
 

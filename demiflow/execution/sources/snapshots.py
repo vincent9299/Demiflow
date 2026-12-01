@@ -439,6 +439,7 @@ def _partition_ranges(count: int, target_partitions: int) -> list[tuple[int, int
 
 def plan_source_splits(
     snapshot: SourceSnapshot, source: SourcePlan, *, target_partitions: int, bounds: Bounds,
+    required_domain: str | None = None,
 ) -> tuple[SourceSplit, ...]:
     """Build bounded splits with stable start cursors; reads stay on the worker."""
     if isinstance(target_partitions, bool) or not isinstance(target_partitions, int) or target_partitions <= 0:
@@ -447,7 +448,9 @@ def plan_source_splits(
         raise DataflowError("BUDGET_EXCEEDED", "target_partitions exceeds partition budget")
     source_id = snapshot.source_id
     kind = _canonical_kind(snapshot.kind)
-    domain = "local"
+    domain = "local" if required_domain is None else required_domain
+    from demiflow.execution.contracts.recovery_contract import identifier
+    identifier(domain)
 
     if kind in ("items", "materialized"):
         count = snapshot.immutable_identity.get("count")

@@ -43,7 +43,7 @@ def _grant_bytes(document_value: dict) -> bytes:
 class DataflowScheduler:
     def __init__(self, physical: PhysicalDataflow, *, resources: ResourceManager, sealed=None, placements=None,
                  publication_reservation=None, hosts=(), bounds=None, policy=None, scope_id=None,
-                 action_id=None, execution_shares=None) -> None:
+                 action_id=None, execution_shares=None, source_domains=None) -> None:
         if not isinstance(physical, PhysicalDataflow):
             raise DataflowError("INVALID_CONTRACT", "scheduler requires a sealed PhysicalDataflow")
         if resources is None:
@@ -59,6 +59,7 @@ class DataflowScheduler:
         self._policy = policy if policy is not None else physical.policy
         self._bounds = bounds if bounds is not None else physical.bounds
         self._hosts = tuple(hosts)
+        self._source_domains = dict(source_domains or {})
         self._job_budget = None
         self._job_hosts = ()
         self.scope_id = scope_id or ("df-" + physical.plan_id)
@@ -161,6 +162,16 @@ class DataflowScheduler:
         self._ready_index[work.operation_id] = work
 
     # -- E011 choose ------------------------------------------------------
+    def _source_host_allowed(self, stage_id, host_id):
+        stage = self._stages.get(stage_id)
+        if stage is None:
+            return True  # FitJob placement retains its separate original contract.
+        required = {self._source_domains[occ] for occ in stage.occurrences if occ in self._source_domains}
+        if not required:
+            return True
+        host = next((host for host in self._hosts if host.host_id == host_id), None)
+        return host is not None and required <= set(host.source_domains)
+
     def place_hosts(self, pending):
         """Plan bounded per-host admission; the ResourceManager still allocates.
 
@@ -181,6 +192,8 @@ class DataflowScheduler:
             if lease is None:
                 remaining.append((stage.stage_id, stage.profile, work.operation_id, work.resident_bytes))
             else:
+                if not self._source_host_allowed(stage.stage_id, lease.host_id):
+                    raise DataflowError('FENCED', 'Original placement lost its source access proof')
                 assigned[work.operation_id] = lease.host_id
                 selected.add(lease.allocation_id)
         return {**assigned, **self._place_demands(remaining, include_live=True)}
@@ -236,6 +249,7 @@ class DataflowScheduler:
             need['gpu'] = gpu_count(profile)
             feasible = [host for host, capacity in remaining.items()
                         if all(need[key] <= capacity.get(key, 0) for key in need)
+                        and self._source_host_allowed(stage_id, host)
                         and (not need['gpu'] or not hasattr(self._resources.provider, 'device_host_feasible')
                              or self._resources.provider.device_host_feasible(host, profile))]
             if not feasible:
@@ -312,6 +326,8 @@ class DataflowScheduler:
                 raise DataflowError('FENCED', 'Work already owns a different physical placement')
             if lease.expires_at_ms <= _now_ms() or original in self._retirements:
                 raise DataflowError('FENCED', 'Work already owns an expired or retiring physical lease')
+            if not self._source_host_allowed(work.stage_id, lease.host_id):
+                raise DataflowError('FENCED', 'Work original placement lost its source access proof')
             return lease
         for lease in sorted(self.leases.values(), key=lambda item: (item.host_id, item.allocation_id)):
             allocation = lease.allocation_id
@@ -319,6 +335,8 @@ class DataflowScheduler:
                     or lease.stage_id != work.stage_id or work.partition_id not in lease.partition_ids
                     or host_id is not None and lease.host_id != host_id or lease.expires_at_ms <= _now_ms()
                     or work.resident_bytes > self._resident_by_allocation[allocation]):
+                continue
+            if not self._source_host_allowed(work.stage_id, lease.host_id):
                 continue
             if self._matches_running_worker(lease, self._observation(allocation), work_authority=True):
                 return lease

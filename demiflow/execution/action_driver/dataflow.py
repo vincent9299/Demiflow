@@ -403,6 +403,12 @@ class DataflowExecution:
                        for index, split in enumerate(s for s in self._physical.splits
                                                      if s.source_id == source_id)
                        if stage.partitions[index % len(stage.partitions)] in lease.partition_ids)
+        domains = getattr(self, '_source_access_domains', None)
+        if domains is not None:
+            host = next((host for host in self._services.hosts if host.host_id == lease.host_id), None)
+            required = {domains[split.source_id] for split in splits}
+            if host is None or not required <= set(host.source_domains):
+                raise DataflowError('FENCED', 'Source assignment lacks its actual host access proof')
         return WorkerAssignment(
             schema="demiflow.dataflow_assignment.v8", capture_cohort=self._phase_capture_cohort,
             track_input_progress=getattr(self._action, '_track_input_progress', False),
@@ -638,6 +644,31 @@ class DataflowExecution:
                 return compiled
         raise DataflowError('CAPACITY_PENDING', 'Concurrent execution declaration binding is busy', retryable=True)
 
+    def _bind_source_access(self, snapshots, *, historical_splits=None):
+        """Refresh actual deployment access without rewriting source history."""
+        from dataclasses import replace
+        from demiflow.execution.hosts.configuration import source_access_domains
+        try:
+            hosts, domains = source_access_domains(self._services.hosts, snapshots,
+                store=self._store, bounds=self._bounds,
+                deadline_ms=min(self._bounds.timeout_ms, self._policy.control_timeout_ms))
+        except DataflowError as error:
+            if error.code != 'UNSUPPORTED_CAPABILITY':
+                raise
+            # Unsupported probes preserve the established whole path. There
+            # is no new source-domain fact and therefore no chunk eligibility.
+            self._source_access_domains = None
+            return
+        if historical_splits is not None:
+            for split in historical_splits:
+                # Old plans used the literal local placeholder for every
+                # source. Keep those sealed bytes, while actual placement
+                # now consumes the freshly proved source-specific facts.
+                if split.required_domain not in ('local', domains.get(split.source_id)):
+                    raise DataflowError('SOURCE_CHANGED', 'Original source access domain changed')
+        self._source_access_domains = domains
+        self._services = replace(self._services, hosts=hosts)
+
     def prepare(self) -> SealedExecution:
         if self._prepared:
             return self._sealed
@@ -647,6 +678,7 @@ class DataflowExecution:
         normalize_native_options(self._request.arguments.get("native_options"),
                                  operation_kind=self._request.kind)
         execution_config = getattr(self._action.context, 'execution', None)
+        self._source_access_domains = None
         existing = self._action.context.journal.source_binding(self._action.action_id + "-dataflow-sealed")
         completed_live_nodes = []
         # A native caller may seal a fully validated plan before starting the
@@ -657,6 +689,7 @@ class DataflowExecution:
             from ..seal.plan import load_dataflow, verify_action_programs
             graph, physical, sealed = load_dataflow(self._action.context.directory,
                 self._action.action_id, store=self._store, bounds=self._bounds)
+            self._bind_source_access(physical.sources, historical_splits=physical.splits)
             replay_compiled = self._compile_execution_controls(graph)
             if self._action.record['result'] is None:
                 _check_request_transport(graph, execution_config)
@@ -679,16 +712,21 @@ class DataflowExecution:
                 compiled = checked.admit_compiled(self._request, compiled, bounds=self._bounds)
             graph = stage_dataflow_programs(compiled, action=self._action, store=self._store,
                                             bounds=self._bounds, worker_mode=self._policy.worker_mode)
-            snapshots, splits = [], []
+            snapshots, splits, source_declarations = [], [], []
             for declaration in compiled.declarations:
                 if declaration.source_spec is None:
                     continue
                 snapshot = snapshot_source(declaration.source_spec, action=self._action,
                                            store=self._store, bounds=self._bounds,
                                            source_id=declaration.occurrence_id)
-                source_splits = plan_source_splits(snapshot, declaration.source_spec,
-                    target_partitions=self._policy.default_partitions, bounds=self._bounds)
                 snapshots.append(snapshot)
+                source_declarations.append(declaration)
+            self._bind_source_access(tuple(snapshots))
+            for snapshot, declaration in zip(snapshots, source_declarations):
+                source_splits = plan_source_splits(snapshot, declaration.source_spec,
+                    target_partitions=self._policy.default_partitions, bounds=self._bounds,
+                    required_domain=(None if self._source_access_domains is None
+                                     else self._source_access_domains[snapshot.source_id]))
                 splits.extend(source_splits)
             pinned_batch = (len(splits) == 1 and self._policy.fusion and any(
                 node.kind == 'terminal' and node.kernel.configuration.get('input_carrier') == FIXED_SCAN_BATCHES
@@ -720,6 +758,7 @@ class DataflowExecution:
                 graph, tuple(snapshots), tuple(splits), policy=self._policy, hosts=self._services.hosts,
                 bounds=self._bounds, constants_ref=constants_ref,
                 finite_spool_bound=finite_spool_storage_bound,
+                source_domains=self._source_access_domains,
                 node_groups=execution_config.node_groups if execution_config is not None else {})
             from ..contracts.relational_region import JOIN_PROBE_SUFFIX, KEY_BATCH_ARROW_SUFFIX
             context = self._action.context
@@ -734,6 +773,7 @@ class DataflowExecution:
                 physical = compile_physical_dataflow(graph, tuple(snapshots), tuple(splits), policy=self._policy,
                     hosts=self._services.hosts, bounds=self._bounds, constants_ref=constants_ref,
                     finite_spool_bound=finite_spool_storage_bound,
+                    source_domains=self._source_access_domains,
                     node_groups=execution_config.node_groups if execution_config is not None else {})
             from demiflow.execution.pipeline.checked import current
             from demiflow.execution.seal.identity_bridge import build_identity_bridge
@@ -824,6 +864,7 @@ class DataflowExecution:
         self._scheduler = DataflowScheduler(physical, resources=self._services.resources, sealed=sealed,
             placements=placements, publication_reservation=publication_reservation,
             hosts=self._services.hosts, bounds=self._bounds, policy=live_policy,
+            source_domains=self._source_access_domains,
             scope_id=runtime_scope_id(physical.plan_id, self._attempt()), action_id=self._action.action_id,
             execution_shares=self._services.execution_shares)
         budget_projections = {node.occurrence_id: node.kernel.configuration['resource_budget']
