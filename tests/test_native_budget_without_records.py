@@ -174,11 +174,14 @@ def test_fixed_prechange_request_keys_and_canonical_body_are_unchanged():
 
 
 @pytest.mark.parametrize('storage', ['offline_dir', 'offline_store'])
-def test_explicit_offline_pending_and_confirmed_input_never_create_native_log(tmp_path, monkeypatch, storage):
+@pytest.mark.parametrize('disabled_records', [False, True])
+def test_explicit_offline_pending_and_confirmed_input_never_create_native_log(tmp_path, monkeypatch, storage, disabled_records):
     from demiflow.data.api import DataAPI
     _reject_record_store(monkeypatch)
     options = ({storage:str(tmp_path/'external')} if storage == 'offline_dir' else
                {storage:{'path':str(tmp_path/'external.sqlite')}})
+    if disabled_records:
+        options['response_records'] = None
     def execute(index):
         with RunContext.start(tmp_path/f'run-{index}') as run, _local_execution():
             rows = DataAPI().from_items([{'item':'question'}]).map_prompt('enrich',

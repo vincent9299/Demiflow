@@ -53,20 +53,6 @@ def test_optional_records_keep_original_send_charge_and_actual_exit(tmp_path, na
         assert json.loads(saved[0][1])['status_code'] == 200
 
 
-def test_optional_reliable_same_member_reuse_does_not_send_or_charge(tmp_path, native_server, monkeypatch):
-    from demiflow.operator_llm.client import AsyncOperatorLLMClient
-    execute = AsyncOperatorLLMClient._execute
-    async def twice(self, request, *args, **kwargs):
-        first = await execute(self, request, *args, **kwargs)
-        await self.journal.optional_records.drain()
-        second = await execute(self, request, *args, **kwargs)
-        assert first.content == second.content
-        return second
-    monkeypatch.setattr(AsyncOperatorLLMClient, '_execute', twice)
-    with RunContext.start(tmp_path / 'run', limits={'max_requests': 2}) as run, local_execution():
-        assert _prompt({'reuse': True}).take_all(max_rows=2, max_bytes=1024**2)[0]['answer'] == 'ok'
-        assert len(native_server) == run.journal.budget_consumed('requests') == 1
-        assert len(_saved(run)) == 1
 
 
 @pytest.mark.parametrize('policy', [True, {'unknown': 1}, {'reuse': 1}, {'max_pending': True},
@@ -176,6 +162,8 @@ def test_record_policy_is_sealed_and_instance_buffer_is_admitted(native_server):
     spec = compile_kernel_spec(a, program_ref=None, bounds=PREFLIGHT_BOUNDS)
     assert spec.configuration['options']['response_records'] == {}
     assert spec.configuration['instance_resident_bytes'] >= 1024**2
+    disabled = compile_kernel_spec(_prompt(None)._plan.operations[-1], program_ref=None, bounds=PREFLIGHT_BOUNDS)
+    assert spec.profile.requests['memory_bytes'] - disabled.profile.requests['memory_bytes'] == 1024**2 + 4096
     assert describe(a) != describe(b)
 
 
@@ -278,32 +266,6 @@ from test_codex_agent import app_server
 from test_agentmap_async import resource
 
 
-def test_optional_file_missing_is_miss_and_keeps_original_cost_and_reservation(tmp_path, native_server, monkeypatch):
-    import asyncio
-    from demiflow.operator_llm.client import AsyncOperatorLLMClient
-    execute = AsyncOperatorLLMClient._execute
-    async def lose_then_repeat(self, request, *args, **kwargs):
-        first = await execute(self, request, *args, **kwargs)
-        owner = self.journal.optional_records
-        if owner.pending:
-            await asyncio.gather(*tuple(owner.pending))
-        path = tmp_path / 'run' / 'state' / 'optional-materials.sqlite'
-        assert path.exists()
-        # The original I/O has exited. Losing optional storage never refunds
-        # necessary cost, and never converts absence into a claimed cache hit.
-        path.unlink()
-        assert await self._journal_pool.run(self.journal.lookup, self.record(request)) is None
-        return first
-    monkeypatch.setattr(AsyncOperatorLLMClient, '_execute', lose_then_repeat)
-    with RunContext.start(tmp_path / 'run', limits={'max_requests': 2}) as run, local_execution():
-        assert _prompt({'reuse': True}).take_all(max_rows=2, max_bytes=1024**2)[0]['answer'] == 'ok'
-        # A fresh real public action owns its next paid attempt. Re-entering
-        # client._execute within the old CALL_RESERVATION would fake a retry.
-        assert _prompt({'reuse': True}).take_all(max_rows=2, max_bytes=1024**2)[0]['answer'] == 'ok'
-        assert len(native_server) == run.journal.budget_consumed('requests') == 2
-        with run.journal._connection() as db:
-            assert db.execute("SELECT bytes FROM runtime_artifacts WHERE path='state/optional-materials.sqlite'").fetchone()[0] > 0
-        assert _saved(run) == []
 
 
 def test_optional_record_count_full_drops_only_record_and_keeps_outputs(tmp_path, native_server):
@@ -322,10 +284,14 @@ def test_optional_record_count_full_drops_only_record_and_keeps_outputs(tmp_path
 
 def test_record_policy_drift_is_rejected_before_any_new_http(tmp_path, native_server):
     from demiflow.execution.contracts.recovery_contract import RecoveryContractError
-    with RunContext.start(tmp_path / 'run', limits={'max_requests': 2}) as run, local_execution():
-        ref = run.ref
-        assert _prompt({}).take_all(max_rows=2, max_bytes=1024**2)[0]['answer'] == 'ok'
-    with pytest.raises(RecoveryContractError, match='different|differs|signature|declaration|completed|resume'):
+    class StopAfterAction(Exception):
+        pass
+    with pytest.raises(StopAfterAction):
+        with RunContext.start(tmp_path / 'run', limits={'max_requests': 2}) as run, local_execution():
+            ref = run.ref
+            assert _prompt({}).take_all(max_rows=2, max_bytes=1024**2)[0]['answer'] == 'ok'
+            raise StopAfterAction
+    with pytest.raises(RecoveryContractError, match='different|differs|signature|declaration'):
         with RunContext.resume(ref) as resumed, local_execution():
             _prompt({'reuse': True}).take_all(max_rows=2, max_bytes=1024**2)
     assert len(native_server) == 1
@@ -356,7 +322,8 @@ def test_dropped_image_record_does_not_own_business_output_material(tmp_path, fi
     from demiflow.objects import ObjectRef
     from test_prompt_image import node, settings
     from test_managed_image_execution import run_limits
-    options = {**settings(tmp_path / 'assets'), 'response_records': {'max_record_bytes': 64}}
+    options = {**settings(tmp_path / 'assets'), 'io_workers': 2,
+               'response_records': {'max_record_bytes': 64}}
     with RunContext.start(tmp_path / 'run', limits=run_limits()) as run, local_execution():
         row, = node(tmp_path / 'assets', fixture_http, [{'instruction': 'paint', 'refs': []}],
                     options=options).take(1)
@@ -367,3 +334,142 @@ def test_dropped_image_record_does_not_own_business_output_material(tmp_path, fi
     assert ObjectRef(**row['image']).read(max_bytes=4096) == fixture_http['raw']
 
 from image_http_fixture import fixture_http
+
+
+
+@pytest.mark.parametrize('lose_file', [False, True])
+def test_real_resume_optional_hit_or_missing_preserves_original_budget(tmp_path, native_server, monkeypatch, lose_file):
+    from demiflow.execution.journal import run_records
+    from demiflow.execution.operator_bindings.driver_model_records import DriverModelRecords
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
+    original_store, original_handle = run_records.store_record, DriverModelRecords.optional_request
+    original_advance = DataflowExecution._advance_after_publication
+    original_resume = DataflowExecution._resume_workers
+    class PacedProvider:
+        def wait(self, timeout):
+            __import__('time').sleep(.2)
+    native_server.barrier = PacedProvider()
+    def keep_paused(execution, *, publishing=False):
+        if not publishing:
+            original_resume(execution)
+    hits, acknowledged, injected = [], [], []
+    def store(*args, **kwargs):
+        saved = original_store(*args, **kwargs)
+        if saved and acknowledged and not injected:
+            injected.append(args[3])
+            # The record is actually committed after a prior acknowledged cut.
+            # Fault before the next admission/cut; the paid result is outside
+            # the original confirmation boundary and may be reused or redone.
+            raise PermissionError('injected after actual optional save and prior ACK')
+        return saved
+    def handle(self, command, request, value):
+        reply = original_handle(self, command, request, value)
+        if command.operation == 'optional_document' and command.options['method'] == 'read':
+            hits.append((command.request_key, reply.value is not None))
+        return reply
+    def advance(execution, image):
+        if not image.cut.final:
+            acknowledged.append(image.cut.cut_id)
+        return original_advance(execution, image)
+    monkeypatch.setattr(DriverModelRecords, 'optional_request', handle)
+    def pipeline():
+        return data.from_items([{'item': str(i)} for i in range(8)]).map_prompt('enrich',
+            config=parse_prompt_pack(PACK), inputs={'payload': 'item'}, output='answer',
+            concurrency=1, max_requests=20, options={'trust_env': False,
+            'max_response_bytes': 65536, 'max_event_bytes': 65536,
+            'response_records': {'reuse': True}})
+    with pytest.raises(PermissionError, match='injected after actual optional save'):
+        with RunContext.start(tmp_path / 'run', limits={'max_requests': 20, 'checkpoint_rows': 2}) as run, local_execution():
+            ref = run.ref
+            with monkeypatch.context() as patch:
+                patch.setattr(run_records, 'store_record', store)
+                patch.setattr(DataflowExecution, '_advance_after_publication', advance)
+                patch.setattr(DataflowExecution, '_resume_workers', keep_paused)
+                pipeline().take_all(max_rows=10, max_bytes=1024**2)
+    native_server.barrier = None
+    assert acknowledged and len(injected) == 1 and len(_saved(run)) >= 3
+    assert run.journal.budget_consumed('requests') == len(native_server)
+    if lose_file:
+        (run.directory / 'state' / 'optional-materials.sqlite').unlink()
+        assert _saved(run) == []
+    resumed_hits = len(hits)
+    saved_request = json.loads(injected[0])
+    from demiflow.operator_llm.journal import request_key
+    saved_key = request_key(saved_request)
+    paid_before = len(native_server)
+    with RunContext.resume(ref) as resumed, local_execution():
+        assert pipeline().take_all(max_rows=10, max_bytes=1024**2) == [
+            {'item': str(i), 'answer': 'ok'} for i in range(8)]
+        assert len(native_server) == resumed.journal.budget_consumed('requests')
+        assert paid_before <= len(native_server) <= paid_before + 8
+    # Other genuinely unrecorded in-flight calls may be paid again under D14.
+    # This exact saved original request must not be sent again on a hit.
+    assert native_server.count(saved_request['payload']) == (2 if lose_file else 1)
+    assert (saved_key, not lose_file) in hits[resumed_hits:]
+    if lose_file:
+        assert not any(hit for _, hit in hits[resumed_hits:])
+
+
+def test_optional_routed_records_keep_route_scopes_and_original_three_budget_layers(tmp_path, routed_server, monkeypatch):
+    from test_runtime_v3_routed_prompt import _pipeline
+    from demiflow.execution.operator_bindings.driver_model_records import DriverModelRecords
+    original = DriverModelRecords.optional_request
+    offers = []
+    def handle(self, command, request, value):
+        reply = original(self, command, request, value)
+        if command.options['method'] == 'store':
+            offers.append((command.options['arguments']['route'], reply.value))
+        return reply
+    monkeypatch.setattr(DriverModelRecords, 'optional_request', handle)
+    options = {'max_response_bytes': 65536, 'max_event_bytes': 65536, 'trust_env': False,
+               'response_records': {'reuse': True}}
+    routes = {name: {'concurrency': 1, 'max_requests': 2, 'options': options} for name in ('a', 'b')}
+    with RunContext.start(tmp_path / 'run', limits={'max_requests': 2}) as run, local_execution():
+        rows = _pipeline([{'item': 0, 'route': 'a'}, {'item': 0, 'route': 'b'}],
+                         total=2, routes=routes, concurrency=2).take_all(max_rows=3, max_bytes=1024**2)
+        assert [row['answer'] for row in rows] == ['a', 'b']
+        assert len(routed_server.calls) == run.journal.budget_consumed('requests') == 2
+        assert {route for route, saved in offers} == {'a', 'b'}
+        assert len(_saved(run)) == sum(bool(saved) for route, saved in offers)
+        assert _saved(run)  # Concurrent optional file lock contention may drop one offer.
+        with run.journal._connection() as db:
+            assert db.execute("SELECT sum(consumed) FROM runtime_budgets WHERE name LIKE 'requests%'"
+                              ).fetchone()[0] == 6
+
+from test_runtime_v3_routed_prompt import routed_server
+
+
+@pytest.mark.asyncio
+async def test_lookup_and_offer_share_one_original_instance_buffer():
+    import asyncio
+    import threading
+    from demiflow.operator_llm.response_records import OptionalResponseRecords, response_record_policy
+    from demiflow.execution.operator_bindings.dataflow_model_journal import RemotePromptJournal
+    entered, release = threading.Event(), threading.Event()
+    owner = OptionalResponseRecords(response_record_policy({'response_records': {'reuse': True}}),
+                                   create_task=asyncio.create_task, io_workers=2)
+    class LookupPort:
+        optional_records = owner
+        _optional_wire_bytes = 65536
+        def _check_open(self):
+            pass
+        def _optional_command(self, *args, **kwargs):
+            assert owner.bytes == owner.policy['buffer_bytes']
+            entered.set()
+            assert release.wait(5)
+            return None
+        def _rpc(self, command):
+            return None
+    async def forbidden_io(*args):
+        pytest.fail('Lookup and offer cannot allocate two optional copy windows')
+    lookup = asyncio.create_task(asyncio.to_thread(RemotePromptJournal._lookup, LookupPort(), {'input': 1}))
+    try:
+        while not entered.is_set():
+            await asyncio.sleep(.01)
+        owner.offer(None, 'response', {'input': 1}, {'value': 1}, forbidden_io)
+        assert owner.dropped == 1 and not owner.pending
+        assert owner.bytes == owner.policy['buffer_bytes']
+    finally:
+        release.set()
+    await lookup
+    assert owner.bytes == 0

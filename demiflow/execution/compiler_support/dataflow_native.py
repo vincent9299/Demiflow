@@ -426,12 +426,13 @@ def describe_operator(operation, *, bounds=None, projection='execution', describ
     from demiflow.execution.operator_bindings.driver_model_records import offline_driver_configuration
     from demiflow.execution.operator_bindings.dataflow_model_media import declaration_driver_workspace
     from demiflow.operator_llm.response_records import declaration_record_facts
+    record_facts = declaration_record_facts(declaration)
     return dict(declaration=declaration, model=model, variant=variant, state=state, ownership=ownership,
                 prompt_residency=prompt_residency_declared(declaration),
                 request_budgets=declaration_budgets(declaration),
                 driver_model_configuration=offline_driver_configuration(declaration),
                 driver_workspace_bytes=declaration_driver_workspace(declaration, bounds),
-                response_record_facts=declaration_record_facts(declaration))
+                response_record_facts=record_facts, additional_instance_bytes=record_facts[0])
 
 
 def _effect(spec, operation, ordinary_fetch, verified_read=False):

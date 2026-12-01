@@ -87,7 +87,9 @@ def media_limits(options):
 
 def execution_options(prompt, options, max_requests):
     options = dict(options or {})
-    allowed = {'object_store', 'image_encoding', 'limits',
+    from .response_records import response_record_policy
+    response_record_policy(options)
+    allowed = {'object_store', 'image_encoding', 'limits', 'response_records',
                'io_workers', 'prepare_workers', 'response_workers', 'collect_journal_totals',
                'keepalive_expiry_s', 'max_connections', 'max_keepalive_connections',
                'timeout_s', 'max_request_bytes', 'max_response_bytes', 'max_event_bytes', 'trust_env'}

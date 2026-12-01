@@ -34,10 +34,13 @@ class _RoutedPromptJournal(RemotePromptJournal):
             # equal source request digests. Keep their RPC waiters distinct.
             command = replace(command, options={'route': self._route},
                 operation_id=identity(['routed-offline-input-v1', command.operation_id, self._route]))
-        if self.optional_records is not None and operation in {'lookup', 'response', 'failed', 'references'}:
-            command = replace(command, options={**dict(command.options), 'route': self._route},
-                operation_id=identity(['routed-response-record-v1', command.operation_id, self._route]))
         return command
+
+    def _optional_command(self, operation, request, *, record=None, references=False):
+        command = super()._optional_command(operation, request, record=record, references=references)
+        return replace(command, options={**dict(command.options),
+            'arguments': {**dict(command.options['arguments']), 'route': self._route}},
+            operation_id=identity(['routed-response-record-v1', command.operation_id, self._route]))
 
 
 def routed_declaration(actor, target):

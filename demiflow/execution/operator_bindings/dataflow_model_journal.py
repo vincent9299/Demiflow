@@ -81,6 +81,9 @@ class RemotePromptJournal(PromptJournalPort):
         self.read_only = False
         self.limit = ceiling
         self.max_record_bytes = min(_MAX_RECORD_BYTES, bounds.max_control_bytes)
+        # JSON documents become strings inside the original control envelope.
+        # Bound their escaping and envelope before any optional clone/encoding.
+        self._optional_wire_bytes = max(0, (bounds.max_control_bytes - 8192) // 8)
         timeout_s = bounds.timeout_ms / 1000.0
         if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise DataflowError('INVALID_CONTRACT', 'Native journal requires a positive finite RPC deadline')
@@ -99,11 +102,28 @@ class RemotePromptJournal(PromptJournalPort):
         if policy is not None:
             self.records_enabled = True
             io_workers = 4 if any(name in (options or {}) for name in ('cli', 'codex_exec', 'codex_agent')) else (options or {}).get('io_workers', 2)
-            self.optional_records = OptionalResponseRecords(policy, create_task=create_task, io_workers=io_workers)
+            self.optional_records = OptionalResponseRecords(policy, create_task=create_task, io_workers=io_workers,
+                wire_record_bytes=self._optional_wire_bytes)
 
     def _save_optional(self, operation, request, record):
-        value_ref = self._stage(record)
-        return self._rpc(self._command(operation, request, value_ref=value_ref))
+        return self._rpc(self._optional_command(operation, request, record=record))
+
+    def _optional_command(self, operation, request, *, record=None, references=False):
+        if operation not in {'lookup', 'response', 'failed'}:
+            raise DataflowError('INVALID_CONTRACT', 'Unknown optional record operation')
+        key = request_key(request)
+        arguments = ({'with_references': references} if operation == 'lookup'
+                     else {'failed': operation == 'failed'})
+        return NativeJournalCommand(
+            operation_id=_rpc_operation_id(self._action.action_id, self._node_id, key,
+                                            'optional_document_' + operation),
+            operation='optional_document', action_id=self._action.action_id,
+            node_id=self._node_id, request_key=key, request_ref=None, value_ref=None,
+            reservation=None, options={'schema': 'demiflow.optional_document.v1',
+                'method': 'read' if operation == 'lookup' else 'store',
+                'input_document': canonical(request),
+                'value_document': None if record is None else canonical(record),
+                'arguments': arguments})
 
     def _check_open(self):
         if self.optional_records is not None:
@@ -183,21 +203,29 @@ class RemotePromptJournal(PromptJournalPort):
 
     def _lookup(self, request, *, references=False):
         from demiflow.operator_llm.response_records import _record_shape, ordinary_record_failure
-        if self.optional_records is not None:
-            self.optional_records.check()
-            try:
-                size, _ = _record_shape(request, self.optional_records.policy['buffer_bytes'])
-                if size > self.optional_records.policy['max_record_bytes']:
-                    return None
-            except OverflowError:
+        owner = self.optional_records
+        if owner is not None:
+            self._check_open()
+            if not owner.reserve_lookup():
                 return None
         try:
+            if owner is not None:
+                try:
+                    size, _ = _record_shape(request, owner.policy['buffer_bytes'])
+                    if size > min(owner.policy['max_record_bytes'], self._optional_wire_bytes):
+                        return None
+                except OverflowError:
+                    return None
+                return self._rpc(self._optional_command('lookup', request, references=references))
             return self._rpc(self._command('lookup', request,
                 options={'with_references': True} if references else None))
         except BaseException as error:
-            if self.optional_records is not None and ordinary_record_failure(error):
+            if owner is not None and ordinary_record_failure(error):
                 return None
             raise
+        finally:
+            if owner is not None:
+                owner.release_lookup()
 
     def reserve(self, request: Mapping) -> bool:
         reservation = CALL_RESERVATION.get()

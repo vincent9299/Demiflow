@@ -755,7 +755,7 @@ def _wire_fields(type_name, payload, *, wire_schema=None):
         if payload['work'] is None:
             return (("work", ("lit", None)), *original)
         return (("work", _dto('PartitionWork')), ("resident_bytes", _i()))
-    if type_name == "NativeJournalCommand" and (payload.get("operation") == "resource_budget"
+    if type_name == "NativeJournalCommand" and (payload.get("operation") in {"resource_budget", "optional_document"}
             or payload.get('reservation') is not None):
         return tuple((name, ("lit", None) if name == "request_ref" else spec) for name, spec in original)
     from .chunk_checkpoint import CUT_SCHEMA, CONTRIBUTION_SCHEMA, IMAGE_SCHEMA

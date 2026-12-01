@@ -1488,6 +1488,11 @@ class DriverJournalService:
             return NativeJournalReply(operation_id=command.operation_id, value=result, value_ref=None)
         if command.operation in {'reserve', 'reserve_http_retry'}:
             self._check_model_admission()
+        if command.operation == 'optional_document':
+            bindings = getattr(self, '_operator_bindings', None)
+            if bindings is None or getattr(self._control_local, 'authorized_dispatch', None) is None:
+                raise DataflowError('FENCED', 'Optional documents require the original bound worker dispatch')
+            return bindings.handle(command, None, None)
         request = self._native_request(command)
         if command.operation in {'batch_membership', 'write'}:
             import hashlib

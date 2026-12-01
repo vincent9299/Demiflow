@@ -1058,6 +1058,9 @@ def create_async_operator_llm_client(model: PromptModel, options=None, max_reque
     from .response_records import response_record_policy
     if response_record_policy(options) is not None and native_journal is None:
         raise ValueError('response_records requires the original native run binding')
+    if options and options.get('response_records', False) is None:
+        # Explicit disabled is identical to absence for each original transport.
+        options = {key: value for key, value in options.items() if key != 'response_records'}
     if options and 'codex_agent' in options:
         raise ValueError('codex_agent transport requires map_agent with runtime=codex')
     if options and 'cli' in options:

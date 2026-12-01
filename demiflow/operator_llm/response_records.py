@@ -131,8 +131,11 @@ class OptionalResponseRecords:
     No task/pool exists until the first accepted offer. Bytes remain owned until
     the existing blocking I/O actually completes, even under cancellation.
     """
-    def __init__(self, policy, *, create_task, io_workers):
+    def __init__(self, policy, *, create_task, io_workers, wire_record_bytes=None):
+        import threading
+        self._bytes_lock = threading.Lock()
         self.policy, self._create_task = policy, create_task
+        self.record_bytes = min(policy['max_record_bytes'], wire_record_bytes) if wire_record_bytes is not None else policy['max_record_bytes']
         self.capacity = min(policy['max_pending'], max(0, io_workers - 1))
         self.pending, self.bytes = set(), 0
         self.closed, self.failure = False, None
@@ -141,6 +144,29 @@ class OptionalResponseRecords:
     def check(self):
         if self.failure is not None:
             raise self.failure
+
+    def _reserve_bytes(self, amount):
+        with self._bytes_lock:
+            if self.bytes + amount > self.policy['buffer_bytes']:
+                return False
+            self.bytes += amount
+            return True
+
+    def _release_bytes(self, amount):
+        with self._bytes_lock:
+            self.bytes -= amount
+
+    def reserve_lookup(self):
+        """Borrow the same complete buffer before request/reply conversion.
+
+        Lookup runs in the original I/O thread. A busy optional buffer is a
+        miss, so it never competes with an already retained offer or creates
+        a second unaccounted copy window.
+        """
+        return self._reserve_bytes(self.policy['buffer_bytes'])
+
+    def release_lookup(self):
+        self._release_bytes(self.policy['buffer_bytes'])
 
     def offer(self, journal, operation, request, record, io):
         self.check()
@@ -153,11 +179,11 @@ class OptionalResponseRecords:
             self.dropped += 1
             return
         try:
-            encoded, charge = _record_shape((request, record), self.policy['buffer_bytes'] - self.bytes)
+            encoded, charge = _record_shape((request, record), self.policy['buffer_bytes'])
         except OverflowError:
             self.dropped += 1
             return
-        if encoded > self.policy['max_record_bytes']:
+        if encoded > self.record_bytes:
             self.dropped += 1
             return
         # The original CLI journal executor has one shared optional admission
@@ -168,7 +194,11 @@ class OptionalResponseRecords:
             return
         # The original kernel profile already owns buffer_bytes. Reserve its
         # slot before copying, scheduling or encoding any optional body.
-        self.bytes += charge
+        if not self._reserve_bytes(charge):
+            if shared_slot is not None:
+                shared_slot.release()
+            self.dropped += 1
+            return
         try:
             owned_request, owned_record = _clone(request), _clone(record)
             async def save():
@@ -180,7 +210,7 @@ class OptionalResponseRecords:
                     if isinstance(error, asyncio.CancelledError) or not ordinary_record_failure(error):
                         self.failure = error.with_traceback(None)
                 finally:
-                    self.bytes -= charge
+                    self._release_bytes(charge)
                     if shared_slot is not None:
                         shared_slot.release()
             coroutine = save()
@@ -193,7 +223,7 @@ class OptionalResponseRecords:
             task.add_done_callback(self.pending.discard)
             self.accepted += 1
         except BaseException:
-            self.bytes -= charge
+            self._release_bytes(charge)
             if shared_slot is not None:
                 shared_slot.release()
             raise

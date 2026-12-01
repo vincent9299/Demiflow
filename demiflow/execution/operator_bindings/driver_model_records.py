@@ -127,6 +127,8 @@ class DriverModelRecords:
             return self.journals[key]
 
     def handle(self, command, request, value):
+        if command.operation == 'optional_document':
+            return self.optional_request(command, None, None)
         if command.operation == 'bind_membership':
             if (type(request) is not dict or set(request) != {'native_occurrence', 'request_key'}
                     or request['request_key'] != command.request_key):
@@ -153,44 +155,48 @@ class DriverModelRecords:
             return private_embedding_request(self, command, record, value)
         if is_private_prompt_request(self, command, record):
             return private_prompt_request(self, command, record, value)
-        if (command.node_id, command.options.get('route')) in self.response_records:
-            return self.optional_request(command, record, value)
         raise DataflowError('INVALID_CONTRACT', 'Action declares no request-record writer for this command')
 
     def optional_request(self, command, request, value):
         import json
-        from demiflow.operator_llm.journal import canonical
-        scope, policy = self.response_records[(command.node_id, command.options.get('route'))]
-        options = dict(command.options)
-        options.pop('route', None)
-        expected = {'with_references'} if command.operation == 'lookup' and options else set()
-        if (command.operation not in {'lookup', 'response', 'failed', 'references'}
-                or command.reservation is not None or set(options) != expected
-                or 'with_references' in options and type(options['with_references']) is not bool
+        arguments = dict(command.options['arguments'])
+        route = arguments.pop('route', None)
+        entry = self.response_records.get((command.node_id, route))
+        if entry is None:
+            raise DataflowError('FENCED', 'Node has no sealed optional response record declaration')
+        scope, policy = entry
+        reading = command.options['method'] == 'read'
+        expected = 'with_references' if reading else 'failed'
+        if set(arguments) != {expected} or type(arguments[expected]) is not bool:
+            raise DataflowError('INVALID_CONTRACT', 'Optional record arguments differ from the sealed protocol')
+        original = command.options['input_document']
+        encoded = command.options['value_document']
+        if len(original) + (len(encoded) if encoded is not None else 0) > policy['max_record_bytes']:
+            return NativeJournalReply(command.operation_id, None if reading else False, None)
+        memory = self.ports.control_memory()
+        decode = json.loads if memory is None else memory.decode
+        request = RequestRecord(decode(original))
+        if (request.request_key != command.request_key
                 or type(request.get('native_occurrence')) is not str
-                or len(request['native_occurrence']) != 64
-                or command.operation in {'lookup', 'references'} and command.value_ref is not None):
-            raise DataflowError('INVALID_CONTRACT', 'Optional response record differs from its sealed member scope')
-        if command.operation == 'lookup':
+                or not re.fullmatch('[0-9a-f]{64}', request['native_occurrence'])):
+            raise DataflowError('INVALID_CONTRACT', 'Optional response record differs from its original request/member')
+        if reading:
             saved = self.ports.read_record(scope, command.request_key) if policy['reuse'] else None
             response = None
             if saved is not None:
-                original, encoded = saved
-                memory = self.ports.control_memory()
-                decode = json.loads if memory is None else memory.decode
-                if decode(original) != dict(request):
+                stored_request, stored_value = saved
+                if decode(stored_request) != dict(request):
                     raise DataflowError('CORRUPT_ARTIFACT', 'Stored response request identity differs')
-                response = decode(encoded)
-            if response is not None and options.get('with_references'):
+                response = decode(stored_value)
+            if response is not None and arguments['with_references']:
                 response = {'response': response, 'references': None}
             return NativeJournalReply(command.operation_id, response, None)
-        if command.operation == 'references':
-            return NativeJournalReply(command.operation_id, {}, None)
-        if type(value) is not dict or command.value_ref is None:
-            raise DataflowError('INVALID_CONTRACT', 'Response record must have its original bounded artifact')
-        failed = command.operation == 'failed' or ('status_code' in value and not 200 <= value['status_code'] < 300)
+        value = decode(encoded)
+        if type(value) is not dict:
+            raise DataflowError('INVALID_CONTRACT', 'Optional response record requires a bounded document')
+        failed = arguments['failed'] or ('status_code' in value and not 200 <= value['status_code'] < 300)
         key = identity(['optional-failure', command.request_key]) if failed else command.request_key
-        result = self.ports.store_record(scope, key, canonical(request), canonical(value), failed=failed)
+        result = self.ports.store_record(scope, key, original, encoded, failed=failed)
         return NativeJournalReply(command.operation_id, result, None)
 
     def media_references(self, command, record):
@@ -430,6 +436,8 @@ def offline_declaration(configuration):
     """Interpret only the original strict JSON KernelSpec offline declaration."""
     from demiflow.operator_llm.model import PromptModel
     options, model = configuration.get('options'), configuration.get('model')
+    if type(options) is dict and options.get('response_records', False) is None:
+        options = {key: value for key, value in options.items() if key != 'response_records'}
     fields = {'name', 'transport', 'base_url_env', 'api_key_env', 'base_url', 'api_version', 'provider', 'deployment'}
     if type(options) is not dict or set(options) not in ({'offline_dir'}, {'offline_store'}):
         raise DataflowError('INVALID_CONTRACT', 'Occurrence declares no exact offline input store')

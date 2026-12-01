@@ -108,7 +108,7 @@ _SCOPE_CONDITIONS = frozenset({"input_eoi", "terminal_limit"})
 NATIVE_JOURNAL_OPERATIONS = frozenset({
     "lookup", "reserve", "reserve_http_retry", "response", "failed",
     "references", "media_references", "bind_membership", "stage_image", "offline_lookup", "batch_membership", "write",
-    "resource_budget",
+    "resource_budget", "optional_document",
 })
 _PROGRAM_KINDS = frozenset({"source", "callable", "aggregate", "sink", "native"})
 _ACTION_PROGRAM_KINDS = frozenset({"aggregate", "sink"})
@@ -2859,10 +2859,28 @@ def _resource_budget_options(command, options):
         _sha256(options["stage_id"], "resource_budget.stage_id")
 
 
+def _optional_document_options(options):
+    # Only this explicitly versioned, finite document variant may omit refs.
+    # The operator owns the meaning of the opaque documents and arguments.
+    if (set(options) != {'schema', 'method', 'input_document', 'value_document', 'arguments'}
+            or options['schema'] != 'demiflow.optional_document.v1'
+            or options['method'] not in {'read', 'store'}
+            or not isinstance(options['arguments'], Mapping) or len(options['arguments']) > 4):
+        raise _err('Optional document fields are not closed')
+    _text(options['input_document'], 'Optional document input', max_len=16 * 1024**2)
+    if options['method'] == 'read':
+        if options['value_document'] is not None:
+            raise _err('Optional document read cannot carry a value')
+    else:
+        _text(options['value_document'], 'Optional document value', max_len=16 * 1024**2)
+        if len(options['input_document']) + len(options['value_document']) > 16 * 1024**2:
+            raise _err('Optional documents exceed their finite wire maximum')
+
+
 @dataclass(frozen=True)
 class NativeJournalCommand:
     operation_id: str
-    operation: Literal["lookup", "reserve", "reserve_http_retry", "response", "failed", "references", "media_references", "bind_membership", "stage_image", "offline_lookup", "batch_membership", "write", "resource_budget"]
+    operation: Literal["lookup", "reserve", "reserve_http_retry", "response", "failed", "references", "media_references", "bind_membership", "stage_image", "offline_lookup", "batch_membership", "write", "resource_budget", "optional_document"]
     action_id: str
     node_id: str
     request_key: str
@@ -2877,16 +2895,18 @@ class NativeJournalCommand:
         _ident(self.action_id, "NativeJournalCommand.action_id")
         _ident(self.node_id, "NativeJournalCommand.node_id")
         _text(self.request_key, "NativeJournalCommand.request_key", max_len=512)
-        if self.operation == "resource_budget":
+        if self.operation in {"resource_budget", "optional_document"}:
             if self.request_ref is not None or self.value_ref is not None or self.reservation is not None:
-                raise _err("resource_budget carries only its closed options")
+                raise _err(self.operation + " carries only its closed options")
         elif self.reservation is None:
             _ref(self.request_ref, "NativeJournalCommand.request_ref")
         _opt_ref(self.value_ref, "NativeJournalCommand.value_ref")
         if self.reservation is not None:
             object.__setattr__(self, "reservation", _freeze_reservation(self.reservation))
         object.__setattr__(self, "options", _json_map(self.options, "NativeJournalCommand.options"))
-        if self.operation == "resource_budget":
+        if self.operation == "optional_document":
+            _optional_document_options(self.options)
+        elif self.operation == "resource_budget":
             _resource_budget_options(self, self.options)
         elif self.reservation is not None:
             from .request_budget import validate_budget_command

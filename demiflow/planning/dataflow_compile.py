@@ -312,7 +312,14 @@ def _with_operator_facts(kernel, *, operation=None, facts=None):
                                  concurrency_group=limits.group)
         elif 'concurrency' in configuration:
             configuration['concurrency'] = limits.replica
-    return replace(kernel, configuration=configuration, effect=effect)
+    profile = kernel.profile
+    additional = (facts or {}).get('additional_instance_bytes', 0)
+    if type(additional) is not int or additional < 0:
+        raise _error('INVALID_CONTRACT', 'Additional instance bytes must be a finite nonnegative fact')
+    if additional:
+        profile = replace(profile, requests={**profile.requests,
+                          'memory_bytes': profile.requests['memory_bytes'] + additional})
+    return replace(kernel, configuration=configuration, effect=effect, profile=profile)
 
 
 def compile_kernel_spec(
