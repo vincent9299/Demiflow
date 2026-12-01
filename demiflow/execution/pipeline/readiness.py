@@ -13,11 +13,20 @@ from demiflow.execution.seal.requirements import read_candidate_requirements
 from demiflow.execution.hosts.python_environment import inspect_local_environment_cache, uses_embedded_current_runtime
 from demiflow.pipeline import discover_pipeline_definition
 
-def inspect_pipeline_run_readiness(bundle: PipelineBundleRef, execution_environment: PipelineExecutionEnvironment, target: PipelineExecutionTarget, *, environment: Mapping[str, str] | None = None) -> PipelineRunReadiness:
+def inspect_pipeline_run_readiness(bundle: PipelineBundleRef, execution_environment: PipelineExecutionEnvironment, target: PipelineExecutionTarget, *, environment: Mapping[str, str] | None = None, execution=None) -> PipelineRunReadiness:
     root = bundle.verify()
     definition = discover_pipeline_definition(root)
     requirements = read_candidate_requirements(root)
     issues=[]
+    from demiflow.execution.hosts.pipeline_deployment import select_pipeline_worker, validate_pipeline_affinity
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    try:
+        binding, configuration = select_pipeline_worker(execution_environment, execution)
+        validate_pipeline_affinity(definition, binding)
+        if target.backend == 'ray' and (binding.provider != 'local' or configuration.worker_host_ref is not None):
+            issues.append('worker_deployment_not_installed_at_submission_site')
+    except (ValueError, TypeError, DataflowError):
+        issues.append('worker_deployment_unavailable')
     try: execution_environment.verify_artifacts()
     except (OSError, ValueError): issues.append("platform_runtime_unavailable")
     required=prompt_environment_names(root)

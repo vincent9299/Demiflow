@@ -16,6 +16,7 @@ from demiflow.pipeline import discover_pipeline_definition
 from demiflow.execution.pipeline.package_loader import PipelineBundleRef
 from demiflow.execution.contracts import PipelineRunObservation, PipelineRunRequest, PipelineRunResult
 from demiflow.execution.pipeline.driver import PipelineDriverRequest
+from demiflow.execution.pipeline.execution_config import ExecutionConfig
 from demiflow.execution.seal.requirements import PLATFORM_WHEEL_BUNDLE_DIRECTORY, file_sha256, platform_wheel_paths, read_candidate_requirements, read_platform_requirements, render_effective_requirements, resolved_wheel_paths, write_effective_requirements
 from demiflow.execution.contracts.pipeline import FrozenRequirements
 from demiflow.execution.journal.observation import emit_observation, parse_pipeline_log_observation
@@ -47,6 +48,7 @@ class RayPipelineBackend:
         timeout_seconds=None,
         cancellation=None,
         observer=None,
+        execution=None,
     ) -> PipelineRunResult:
         started = time.monotonic()
         try:
@@ -54,7 +56,7 @@ class RayPipelineBackend:
                 request,
                 timeout_seconds=timeout_seconds,
                 cancellation=cancellation,
-                observer=observer,
+                observer=observer, execution=execution,
             )
         except PipelineRunCancelled:
             status = "CANCELLED"
@@ -89,6 +91,7 @@ class RayPipelineBackend:
         timeout_seconds=None,
         cancellation=None,
         observer=None,
+        execution=None,
     ) -> PipelineRunResult:
         started = time.monotonic()
         emit_observation(
@@ -96,7 +99,13 @@ class RayPipelineBackend:
         )
         request.bundle.verify()
         definition = discover_pipeline_definition(Path(request.bundle.root))
-        execution = definition.execution
+        from .pipeline_deployment import select_pipeline_worker, validate_pipeline_affinity
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        binding, execution = select_pipeline_worker(self.execution_environment, execution)
+        validate_pipeline_affinity(definition, binding)
+        if binding.provider != 'local' or execution.worker_host_ref is not None:
+            raise DataflowError('UNSUPPORTED_CAPABILITY',
+                'Ray Jobs requires a deployment-side installed Worker binding for nondefault workers')
         if request.target.backend != self.TYPE:
             raise ValueError("PipelineExecutionTarget is not Ray")
         if (
@@ -104,8 +113,6 @@ class RayPipelineBackend:
             or self.namespace != request.target.namespace
         ):
             raise ValueError("Ray backend does not match PipelineExecutionTarget")
-        if execution.backend_affinity and execution.backend_affinity != self.TYPE:
-            raise ValueError("Pipeline native affinity is incompatible with Ray target")
         operator_environment = select_pipeline_environment(
             pipeline_environment_names(request.bundle.root),
             required_names=prompt_environment_names(request.bundle.root),
@@ -123,7 +130,7 @@ class RayPipelineBackend:
                 bundle_dir,
                 self.namespace,
                 self.execution_environment.runtime.platform_preflight_imports,
-                self.execution_environment.planning_policy,
+                self.execution_environment.planning_policy, execution=execution,
             )
             (bundle_dir / "driver.json").write_text(
                 json.dumps(driver.to_dict()),
@@ -343,24 +350,26 @@ def _materialize_ray_platform_wheels(
 
 
 def _prepare_bundle(
-    request, bundle_dir, namespace, platform_preflight_imports, planning_policy
+    request, bundle_dir, namespace, platform_preflight_imports, planning_policy, *, execution=None
 ):
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    if execution is not None and execution.worker_host_ref is not None:
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Ray Jobs has no installed nondefault Worker binding')
     package = bundle_dir / "_demiurge_pipelines"
-    package.mkdir()
-    (package / "__init__.py").write_text("", encoding="utf-8")
     bundle_root = package / request.bundle.module_key
-    shutil.copytree(request.bundle.root, bundle_root)
     relative_root = str(bundle_root.relative_to(bundle_dir))
     bundled = PipelineBundleRef(
         relative_root,
         request.bundle.content_digest,
         request.bundle.runtime_abi,
     )
-    return PipelineDriverRequest(
+    driver = PipelineDriverRequest(
         run_id=request.run_id,
         bundle=bundled,
         bundle_root=relative_root,
-        backend="ray",
+        submission_backend="ray",
+        execution=execution or ExecutionConfig(),
+        worker_host_ref=execution.worker_host_ref if execution is not None else None,
         namespace=namespace,
         bundle_namespace=f"_demiurge_pipelines.{request.bundle.module_key}",
         platform_preflight_imports=tuple(platform_preflight_imports),
@@ -368,6 +377,10 @@ def _prepare_bundle(
         planning_policy_digest=planning_policy.digest,
         planning_rule_version=BUILT_IN_RULE_VERSION,
     )
+    package.mkdir()
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    shutil.copytree(request.bundle.root, bundle_root)
+    return driver
 
 
 def _wait_for_job(

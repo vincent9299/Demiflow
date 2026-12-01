@@ -463,10 +463,16 @@ class RunContext:
         if current_dataset_executor() is not None:
             raise RecoveryContractError('Execution configuration cannot replace an already-bound Dataset executor')
         planning = parse_platform_planning_policy(execution.planning)
-        self.default_executor = LocalDatasetExecutor(
-            workers=execution.workers or min(4, planning.max_parallelism), block_size=execution.block_size,
-            resource_root=execution.resource_root, diagnostics_root=execution.diagnostics_root,
-            planning_policy=planning)
+        if getattr(self, '_worker_host_provider', None) == 'ray_core':
+            from demiflow.execution.executors.ray import RayDatasetExecutor
+            self.default_executor = RayDatasetExecutor(
+                workers=execution.workers or min(4, planning.max_parallelism),
+                resource_root=execution.resource_root, planning_policy=planning)
+        else:
+            self.default_executor = LocalDatasetExecutor(
+                workers=execution.workers or min(4, planning.max_parallelism), block_size=execution.block_size,
+                resource_root=execution.resource_root, diagnostics_root=execution.diagnostics_root,
+                planning_policy=planning)
         self.default_executor.bind_declaration_scope(self.ref)
         self._journal_connections.callback(self.default_executor.close)
         scope = dataset_executor_scope(self.default_executor)
@@ -633,8 +639,8 @@ class RunContext:
                     configuration['worker_host_ref'] = self.worker_host_ref
                     configuration['native_host_admission'] = 'journal-origin-v1'
             if self.worker_host_ref is not None:
-                from demiflow.execution.hosts.native_deployment import resolve_native_deployment
-                self._native_worker_deployment = resolve_native_deployment(self.worker_host_ref)
+                from demiflow.execution.hosts.pipeline_deployment import resolve_run_worker
+                self._worker_host_provider, self._native_worker_deployment = resolve_run_worker(self.worker_host_ref)
                 self._native_host_admission = configuration.get('native_host_admission')
             self.ref = RunRef(str(self.directory), configuration["run_id"])
             if self.resuming and self.ref.run_id != self.expected_run_id:

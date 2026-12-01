@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+import os
 from types import MappingProxyType
 from typing import Any, Literal
 
@@ -17,6 +18,8 @@ from demiflow.planning.dataflow_policy import PREFLIGHT_BOUNDS, parse_native_res
 from demiflow.planning.policy import parse_platform_planning_policy
 
 _SCHEMA = 'demiflow.execution-config.v1'
+_DEPLOYMENT_SCHEMA = 'demiflow.execution-config.deployment.v1'
+_DEPLOYMENT_ONLY = frozenset(('diagnostics', 'diagnostics_root', 'diagnostic_buffer_bytes', 'exchange_shared_min_bytes'))
 _DURABLE_FIELDS = frozenset(('schema', 'worker_host_ref', 'workers', 'partitions', 'worker_mode', 'batch_rows',
                              'memory_bytes', 'native_resources', 'resource_root', 'block_size', 'planning',
                              'node_groups', 'requests'))
@@ -44,7 +47,9 @@ def _path(name, value):
         raise TypeError(f'{name} must be a path')
     if not str(value) or '\x00' in str(value):
         raise ValueError(f'{name} must be a nonempty path')
-    path = Path(value).resolve()
+    # Normalize the declaration without inspecting symlinks or the host.
+    # Actual path access remains with the original resource/host owner.
+    path = Path(os.path.abspath(value))
     if len(str(path).encode('utf-8')) > 4096:
         raise ValueError(f'{name} exceeds the path byte bound')
     return path
@@ -214,6 +219,50 @@ class ExecutionConfig:
             raise RecoveryContractError('Stored execution configuration is invalid') from exc
         if result.durable_value() != value:
             raise RecoveryContractError('Stored execution configuration is not canonical')
+        return result
+
+    def deployment_value(self):
+        """Encode complete job settings for the bounded 01 deployment boundary.
+
+        This includes attempt-local diagnostics and the transport threshold,
+        unlike ``durable_value``. No grant, secret, or live executor is encoded.
+        """
+        return {**self.durable_value(), 'schema': _DEPLOYMENT_SCHEMA,
+                'diagnostics': [list(item) for item in self.diagnostics],
+                'diagnostics_root': str(self.diagnostics_root) if self.diagnostics_root is not None else None,
+                'diagnostic_buffer_bytes': self.diagnostic_buffer_bytes,
+                'exchange_shared_min_bytes': self.exchange_shared_min_bytes}
+
+    @classmethod
+    def from_deployment_value(cls, value):
+        """Decode the closed complete configuration without host access or grants.
+
+        The enclosing Pipeline request supplies the 64 KiB transport limit.
+        Compute fields retain their original validation and recovery identity.
+        """
+        from demiflow.execution.contracts.recovery_contract import document
+        document(value, 65536)
+        if (type(value) is not dict or set(value) != _DURABLE_FIELDS | _DEPLOYMENT_ONLY
+                or value['schema'] != _DEPLOYMENT_SCHEMA):
+            raise ValueError('Unsupported deployment execution configuration')
+        for name in ('resource_root', 'diagnostics_root'):
+            path = value[name]
+            if path is not None and (type(path) is not str or not os.path.isabs(path)
+                                     or os.path.abspath(path) != path):
+                raise ValueError('Deployment execution paths must be canonical absolute paths')
+        diagnostics = value['diagnostics']
+        if (type(diagnostics) is not list or len(diagnostics) > 2
+                or any(type(item) is not list or len(item) != 2 for item in diagnostics)):
+            raise ValueError('Invalid deployment diagnostic selection')
+        compute = {key: item for key, item in value.items() if key not in _DEPLOYMENT_ONLY}
+        compute['schema'] = _SCHEMA
+        original = cls.from_durable_value(compute, bounds=PREFLIGHT_BOUNDS)
+        result = replace(original, diagnostics=tuple(tuple(item) for item in diagnostics),
+                         diagnostics_root=value['diagnostics_root'],
+                         diagnostic_buffer_bytes=value['diagnostic_buffer_bytes'],
+                         exchange_shared_min_bytes=value['exchange_shared_min_bytes'])
+        if result.deployment_value() != value:
+            raise ValueError('Deployment execution configuration is not canonical')
         return result
 
     def validate_run_ceiling(self, limits, bounds):

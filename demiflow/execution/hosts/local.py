@@ -32,13 +32,13 @@ class LocalPipelineBackend:
 
     def run(
         self, request: PipelineRunRequest, *, timeout_seconds=None,
-        cancellation=None, observer=None,
+        cancellation=None, observer=None, execution=None,
     ) -> PipelineRunResult:
         started = time.monotonic()
         try:
             result = self._run_impl(
                 request, timeout_seconds=timeout_seconds,
-                cancellation=cancellation, observer=observer,
+                cancellation=cancellation, observer=observer, execution=execution,
             )
         except PipelineRunCancelled:
             status = "CANCELLED"
@@ -61,16 +61,29 @@ class LocalPipelineBackend:
 
     def _run_impl(
         self, request: PipelineRunRequest, *, timeout_seconds=None,
-        cancellation=None, observer=None,
+        cancellation=None, observer=None, execution=None,
     ) -> PipelineRunResult:
         started = time.monotonic()
         request.bundle.verify()
         definition = discover_pipeline_definition(Path(request.bundle.root))
-        execution = definition.execution
+        from .pipeline_deployment import select_pipeline_worker, validate_pipeline_affinity
+        binding, execution = select_pipeline_worker(self.execution_environment, execution)
+        validate_pipeline_affinity(definition, binding)
         if request.target.backend != self.TYPE:
             raise ValueError("PipelineExecutionTarget is not local")
-        if execution.backend_affinity and execution.backend_affinity != self.TYPE:
-            raise ValueError("Pipeline native affinity is incompatible with local target")
+        driver = PipelineDriverRequest(
+            run_id=request.run_id,
+            bundle=request.bundle,
+            bundle_root=request.bundle.root,
+            submission_backend=self.TYPE,
+            worker_host_ref=execution.worker_host_ref, execution=execution,
+            platform_preflight_imports=(
+                self.execution_environment.runtime.platform_preflight_imports
+            ),
+            planning_policy=self.execution_environment.planning_policy.to_dict(),
+            planning_policy_digest=self.execution_environment.planning_policy.digest,
+            planning_rule_version=BUILT_IN_RULE_VERSION,
+        )
         operator_environment = select_pipeline_environment(
             pipeline_environment_names(request.bundle.root),
             required_names=prompt_environment_names(request.bundle.root),
@@ -101,18 +114,6 @@ class LocalPipelineBackend:
             deadline_at=setup_deadline, cancellation=cancellation,
             resolution=resolution,
         )
-        driver = PipelineDriverRequest(
-            run_id=request.run_id,
-            bundle=request.bundle,
-            bundle_root=request.bundle.root,
-            backend=self.TYPE,
-            platform_preflight_imports=(
-                self.execution_environment.runtime.platform_preflight_imports
-            ),
-            planning_policy=self.execution_environment.planning_policy.to_dict(),
-            planning_policy_digest=self.execution_environment.planning_policy.digest,
-            planning_rule_version=BUILT_IN_RULE_VERSION,
-        )
         remaining = math.ceil(deadline_at - time.monotonic())
         if remaining <= 0:
             raise PipelineRunTimeout("pipeline run timed out during environment setup")
@@ -121,7 +122,7 @@ class LocalPipelineBackend:
             timeout_seconds=remaining,
             cancellation=cancellation,
             operator_environment=operator_environment,
-            python_executable=str(python), observer=observer,
+            python_executable=str(python), observer=observer, worker_binding=binding,
         )
         entrypoint = definition.entrypoint
         return PipelineRunResult(
@@ -141,9 +142,12 @@ def _run_isolated(
     cancellation: Any = None, operator_environment: Mapping[str, str] | None = None,
     termination_grace_seconds: int = 2,
     output_limit_bytes: int = 1_000_000,
-    python_executable: str | None = None, observer=None,
+    python_executable: str | None = None, observer=None, worker_binding=None,
 ) -> dict[str, Any]:
-    payload = json.dumps(dict(request), ensure_ascii=False, default=str).encode("utf-8")
+    from demiflow.execution.contracts.recovery_contract import document
+    from .pipeline_deployment import worker_admission_fd, _LOCAL
+    payload = document(dict(request), 65536)
+    PipelineDriverRequest.from_dict(dict(request))
     command = (python_executable or sys.executable, "-m", 'demiflow.execution.pipeline.driver')
     started = time.monotonic()
     with tempfile.TemporaryFile() as stdout_file:
@@ -162,11 +166,13 @@ def _run_isolated(
         emit_observation(observer, PipelineRunObservation(
             "phase", "submitting_driver", round((time.monotonic()-started)*1000),
         ))
-        process = subprocess.Popen(
-            command, cwd=bundle_root,
-            stdin=subprocess.PIPE, stdout=stdout_file,
-            stderr=subprocess.PIPE, start_new_session=True, env=child_environment,
-        )
+        with worker_admission_fd(dict(request), worker_binding or _LOCAL) as admission_fd:
+            process = subprocess.Popen(
+                (*command, '--worker-admission-fd', str(admission_fd)), cwd=bundle_root,
+                stdin=subprocess.PIPE, stdout=stdout_file,
+                stderr=subprocess.PIPE, start_new_session=True, env=child_environment,
+                pass_fds=(admission_fd,),
+            )
         stderr_chunks: list[bytes] = []
         stderr_size = [0]
         thread = threading.Thread(

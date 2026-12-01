@@ -99,8 +99,10 @@ class Pipeline:
         try:
             with execution_scope() as run, dataset_executor_scope(dataset_executor):
                 dataset_executor._run_ref = run.ref
+                configured_root = getattr(getattr(run, 'execution', None), 'resource_root', None)
                 value = self.program.run(ProgramContext(
-                    dataset_executor=dataset_executor, resource_root=self.resource_root,
+                    dataset_executor=dataset_executor,
+                    resource_root=configured_root if configured_root is not None else self.resource_root,
                 ))
                 if value is not None:
                     raise TypeError("PipelineProgram.run must return None")

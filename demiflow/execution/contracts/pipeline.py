@@ -13,6 +13,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Protocol
 
 
+if TYPE_CHECKING:
+    from demiflow.execution.pipeline.execution_config import ExecutionConfig
+
+
 PIPELINE_RUNTIME_ABI = "demiflow-pipeline-v12"
 
 
@@ -79,7 +83,7 @@ class PlatformRuntimeIdentity:
             environment_policy=str(value["environment_policy"]),
         )
         if (
-            result.distribution != "demiurge"
+            result.distribution != "demiflow"
             or result.pipeline_runtime_abi != PIPELINE_RUNTIME_ABI
             or not result.version
             or not result.wheel_filename.endswith(".whl")
@@ -180,6 +184,7 @@ class PipelineBackend(Protocol):
         timeout_seconds: int | None = None,
         cancellation: Any = None,
         observer: PipelineRunObserver | None = None,
+        execution: "ExecutionConfig | None" = None,
     ) -> PipelineRunResult: ...
 
 

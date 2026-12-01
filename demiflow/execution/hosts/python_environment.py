@@ -7,8 +7,10 @@ import json
 import platform
 import sys
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TYPE_CHECKING
 from demiflow.execution.contracts.pipeline import PlatformRuntimeIdentity
+if TYPE_CHECKING:
+    from demiflow.execution.pipeline.execution_config import ExecutionConfig
 
 import fcntl
 import os
@@ -305,6 +307,9 @@ class PipelineExecutionEnvironment:
     ray_job_enabled: bool = True
     candidate_wheelhouse: Path | None = None
     platform_wheel_directory: Path | None = None
+    worker_deployments: tuple = ()
+    default_worker_host_ref: str | None = None
+    execution: "ExecutionConfig | None" = None
 
     def verify_artifacts(self) -> None:
         values = (

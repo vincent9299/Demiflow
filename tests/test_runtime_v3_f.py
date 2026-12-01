@@ -419,85 +419,67 @@ def test_f011(tmp_path):
 # ---------------------------------------------------------------------------
 # F012 driver
 # ---------------------------------------------------------------------------
-@pytest.mark.parametrize("backend", ["local", "ray"])
-def test_f012(monkeypatch, tmp_path, backend):
+@pytest.mark.parametrize("submission,provider", [("local", "local"), ("ray", "local"),
+                                                   ("local", "ray_core"), ("ray", "ray_core")])
+def test_f012(monkeypatch, tmp_path, submission, provider):
     _binding_assertion()
-    import demiflow.execution.pipeline.driver as driver
-
-    captured = {}
-
-    class _Exec:
-        NAME = backend
-        def __init__(self, **kw):
-            captured["init"] = kw
-        def close(self):
-            captured["closed"] = True
-
-    monkeypatch.setattr(driver, "LocalDatasetExecutor", _Exec)
-    from demiflow.execution.executors import ray as ray_executor
+    import contextlib
+    from demiflow.execution.pipeline import driver, run_context as rc
+    from demiflow.execution.pipeline.execution_config import ExecutionConfig
     from demiflow.execution.hosts import ray_connection
-    from contextlib import contextmanager
-    monkeypatch.setattr(ray_executor, 'RayDatasetExecutor', _Exec)
-    @contextmanager
+    from demiflow.execution.hosts.pipeline_deployment import PipelineWorkerDeployment, pipeline_worker_binding
+    from demiflow.planning.policy import parse_platform_planning_policy, BUILT_IN_RULE_VERSION
+    captured = {}
+    binding = PipelineWorkerDeployment('selected-v1', 'v1', provider,
+                                      namespace='worker-space' if provider == 'ray_core' else '')
+
+    @contextlib.contextmanager
     def connect(*, namespace):
         captured['connection'] = namespace
         try:
             yield
         finally:
-            assert captured.get('closed')
+            assert captured['closed']
             captured['connection_closed'] = True
     monkeypatch.setattr(ray_connection, 'connect_ray_core', connect)
 
-    class _Pipeline:
+    executor = types.SimpleNamespace(_candidate_execution=None)
+    @contextlib.contextmanager
+    def start(directory=None, *, entry_identity, execution):
+        captured.update(identity=entry_identity, execution=execution)
+        try:
+            yield types.SimpleNamespace(default_executor=executor)
+        finally:
+            captured['closed'] = True
+    monkeypatch.setattr(rc, 'RunContext', types.SimpleNamespace(start=start))
+    definition = types.SimpleNamespace(execution=types.SimpleNamespace(backend_affinity=''), entrypoint='program:Main')
+    monkeypatch.setattr(driver, 'discover_pipeline_definition', lambda root: definition)
+    monkeypatch.setattr(driver.PipelineBundleRef, 'verify', lambda self: captured.update(verified=True))
+    monkeypatch.setattr(driver, 'load_bundle_packages', lambda root, namespace=None: types.SimpleNamespace(pipeline_package='pkg'))
+    monkeypatch.setattr(driver, 'load_referenced_prompt_packs', lambda root: {})
+    monkeypatch.setattr(driver, 'required_environment', lambda names: None)
+    class Program:
         def run(self, *, dataset_executor):
-            captured["executor"] = dataset_executor
-
-    class _Def:
-        class execution:
-            backend_affinity = None
-        entrypoint = "ep"
-
-    monkeypatch.setattr(driver, "discover_pipeline_definition", lambda root: _Def())
-    monkeypatch.setattr(driver, "Pipeline", types.SimpleNamespace(load=lambda root, pkg: _Pipeline()))
-    monkeypatch.setattr(driver, "load_bundle_packages", lambda root, namespace=None: types.SimpleNamespace(pipeline_package="pkg"))
-    monkeypatch.setattr(driver, "load_referenced_prompt_packs", lambda root: {})
-    monkeypatch.setattr(driver, "required_environment", lambda names: None)
-    monkeypatch.setattr(driver, "parse_platform_planning_policy", lambda policy: types.SimpleNamespace(digest="d", max_parallelism=2))
-    monkeypatch.setattr(driver, "BUILT_IN_RULE_VERSION", "v1")
-
-    class _Bundle:
-        content_digest = "digest"
-        runtime_abi = "abi"
-        def __init__(self, **kw):
-            pass
-        def verify(self):
-            captured["verified"] = True
-
-    monkeypatch.setattr(driver, "PipelineBundleRef", _Bundle)
-
-    import demiflow.execution.pipeline.run_context as rc
-    class _Ctx:
-        @staticmethod
-        def start(entry_identity):
-            captured["identity"] = entry_identity
-            import contextlib
-            return contextlib.nullcontext()
-    monkeypatch.setattr(rc, "RunContext", _Ctx)
-
-    request = driver.PipelineDriverRequest(
-        run_id="r", bundle=driver.PipelineBundleRef(root=str(tmp_path), content_digest="digest", runtime_abi="abi"),
-        bundle_root=str(tmp_path), backend=backend, namespace="test-deployment" if backend == "ray" else "", platform_preflight_imports=("os",),
-        planning_policy={}, planning_policy_digest="d", planning_rule_version="v1")
-    driver.execute_driver(request)
-    assert len(STATE.policy_calls) == 1
-    assert STATE.policy_calls[0]["provider"] == ("local" if backend == "local" else "ray_core")
-    ex = captured["executor"]
-    assert ex.run_dataset_action is not None
-    assert ex.runtime_policy.provider == ("local" if backend == "local" else "ray_core")
-
-
-    if backend == 'ray':
-        assert captured['connection'] == 'test-deployment' and captured['connection_closed']
+            assert dataset_executor is executor
+            captured['ran'] = True
+    monkeypatch.setattr(driver, 'Pipeline', types.SimpleNamespace(load=lambda *a: Program()))
+    policy = parse_platform_planning_policy(None)
+    value = driver.PipelineDriverRequest(run_id='launch',
+        bundle=driver.PipelineBundleRef(str(tmp_path), 'sha256:'+'a'*64), bundle_root=str(tmp_path),
+        submission_backend=submission, namespace='job-space' if submission=='ray' else '',
+        platform_preflight_imports=('os',), planning_policy=policy.to_dict(),
+        planning_policy_digest=policy.digest, planning_rule_version=BUILT_IN_RULE_VERSION,
+        worker_host_ref=binding.reference, execution=ExecutionConfig(workers=1, partitions=2))
+    with pipeline_worker_binding(binding):
+        driver.execute_driver(value)
+    assert captured['verified'] and captured['ran'] and captured['closed']
+    assert captured['execution'].workers == 1 and captured['execution'].partitions == 2
+    assert captured['execution'].worker_host_ref == binding.reference
+    assert captured['identity']['submission_backend'] == submission
+    assert captured['identity']['worker_deployment_digest'] == binding.digest
+    assert STATE.policy_calls == []  # 03 intersects the real run ceiling, never empty driver bounds.
+    if provider == 'ray_core':
+        assert captured['connection'] == 'worker-space' and captured['connection_closed']
     else:
         assert 'connection' not in captured
 

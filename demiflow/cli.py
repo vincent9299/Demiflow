@@ -33,7 +33,11 @@ def _environment(config_path):
         if str(config_path or "")
         else Path(sys.prefix).resolve() / "share" / "demiflow" / "demiflow.yaml"
     )
-    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    with path.open('rb') as stream:
+        encoded = stream.read(1024 * 1024 + 1)
+    if len(encoded) > 1024 * 1024:
+        raise ValueError('Trusted execution configuration exceeds its byte bound')
+    raw = yaml.safe_load(encoded)
     value = parse_demiflow_config(raw, component_path=path)
     cache = Path(tempfile.gettempdir()).resolve() / "demiflow-python-envs"
     return replace(value, local_environment_cache=cache)

@@ -174,9 +174,11 @@ def make_action_request(executor: "DatasetExecutor", source: SourcePlan, plan: L
             action = created
     execution = action_execution_inputs(executor, action.context)
     if execution.worker_host_ref is not None:
-        if provider != 'local':
+        admitted = getattr(action.context, '_worker_host_provider', 'native_remote')
+        expected = 'ray_core' if admitted == 'ray_core' else 'local'
+        if provider != expected or admitted not in {'local', 'native_remote', 'ray_core'}:
             raise DataflowError('INVALID_CONTRACT', 'executor conflicts with the run Worker deployment')
-        provider = 'native_remote'
+        provider = admitted
     return ActionRequest(kind=kind, source=source, plan=plan, arguments=args, sink=sink,
                          programs=tuple(programs), provider=provider, action=action,
                          execution=execution,
