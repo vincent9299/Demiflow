@@ -28,7 +28,9 @@ def test_retired_entry_rejects_before_input_files_or_worker(entry, cached, tmp_p
     monkeypatch.setattr(asyncio, 'to_thread', unexpected)
     import demiflow.lance.checkpoint as legacy_lance
     monkeypatch.setattr(legacy_lance, 'read_checkpoint_record', unexpected)
-    with pytest.raises(RecoveryContractError, match='Explicit checkpoint orchestration is retired'):
+    error = RecoveryContractError if entry == 'native_lance' else AttributeError
+    message = 'Explicit checkpoint orchestration is retired' if entry == 'native_lance' else entry
+    with pytest.raises(error, match=message):
         if entry == 'native_lance':
             legacy_lance.checkpoint_lance(rows, str(target), schema=None, fingerprint='v1')
         else:
@@ -51,8 +53,9 @@ def test_checked_flow_never_admits_retired_dataset_facades(entry, tmp_path):
             "    rows = data.read_lance(source, version=1)\n"
             f"    return rows.{entry}(stage, {arguments})\n")
     _, report, paths = inspect(tmp_path, catalog, body)
-    assert report['status'] == 'invalid', report['diagnostics']
-    assert any(entry in str(item) for item in report['diagnostics'])
+    assert report['status'] == 'incomplete', report['diagnostics']
+    assert any(item['rule'] == 'FL-02' and 'public platform API' in item['detail']
+               for item in report['diagnostics'])
     assert not Path(paths['stage']).exists()
     assert not Path(paths['target']).exists()
 
@@ -66,7 +69,9 @@ def test_legacy_ledger_controls_cannot_allocate_or_recover(entry, cached, tmp_pa
         target.write_bytes(b'old-run-evidence-must-remain-untouched')
     async def convert(row):
         pytest.fail('retired checkpoint must reject before calling the operator')
-    with pytest.raises(RecoveryContractError, match='Explicit checkpoint orchestration is retired'):
+    error = ImportError if entry == 'stream_checkpoint' else RecoveryContractError
+    message = 'StreamCheckpoint' if entry == 'stream_checkpoint' else 'Explicit checkpoint orchestration is retired'
+    with pytest.raises(error, match=message):
         if entry == 'stream_checkpoint':
             from demiflow import StreamCheckpoint
             StreamCheckpoint(target, identity={'source': 1})

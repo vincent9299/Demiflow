@@ -4,8 +4,6 @@ from importlib import import_module as _import_module
 __all__ = [
     'require',
     'schema',
-    'open_checkpoint',
-    'read_checkpoint',
     'add_lance_columns',
     'ensure_lance_vector_index',
     'local_execution',
@@ -60,7 +58,6 @@ _EXPORTS = {
     )},
     "require": (".guards", "require"),
     "schema": ("..lance.schema", "schema"),
-    **{name: ('demiflow.execution.executors.stream_checkpoint', name) for name in ("open_checkpoint", "read_checkpoint")},
     "local_execution": ('demiflow.execution.pipeline.local_kernel', "local_execution"),
     **{name: ("..lance", name) for name in ("add_lance_columns", "ensure_lance_vector_index")},
     **{name: (".read_api", name) for name in (

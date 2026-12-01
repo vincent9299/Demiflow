@@ -177,7 +177,7 @@ def test_legacy_checkpoint_cannot_supply_declared_resource_read(tmp_path):
     path = tmp_path / 'old.json'
     path.write_text(json.dumps({'format': 1, 'identity': 'historical', 'outputs': {}}))
     before = path.read_bytes()
-    with pytest.raises(ValueError, match='declared native checkpoint'):
+    with pytest.raises(AttributeError, match='read_checkpoint'):
         data.read_checkpoint(SimpleNamespace(path=path, state=json.loads(before)), 'out')
     assert path.read_bytes() == before
 

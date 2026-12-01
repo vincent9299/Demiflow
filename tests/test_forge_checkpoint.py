@@ -1,4 +1,4 @@
-"""A fixed Python Flow checks and executes native checkpoint/sink resources."""
+"""Retired checkpoint programs cannot enter public Flow resource admission."""
 import importlib.util
 
 import lance
@@ -50,6 +50,9 @@ def inspect(tmp_path, catalog, body=BODY):
     ("run_stream(checkpoint=checkpoint)", "run_stream()"),
     ("'schema': schema", "'schema': {'schema_declaration': {'fields': []}}"),
 ])
-def test_checkpoint_contract_rejects_forged_or_unowned_resources(tmp_path, catalog, before, after):
+def test_retired_checkpoint_program_never_enters_resource_admission(tmp_path, catalog, before, after):
     _, report, _ = inspect(tmp_path, catalog, BODY.replace(before, after))
-    assert report['status'] == 'invalid', report['diagnostics']
+    assert report['status'] == 'incomplete', report['diagnostics']
+    assert any(d['rule'] == 'FL-02' and d['line'] == 4
+               and 'resolve to native APIs' in d['detail']
+               for d in report['diagnostics'])

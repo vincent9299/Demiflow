@@ -6,7 +6,6 @@ __all__ = [
     "Pipeline",
     "PipelineProgram",
     "ResourceAPI",
-    "StreamCheckpoint",
     "AdmissionQuotaReader",
     "data",
     "Dataset",
@@ -39,7 +38,6 @@ __all__ = [
 # resolved from their original modules and cached, preserving object identity.
 _EXPORTS = {
     **{name: (".pipeline", name) for name in ("Pipeline", "PipelineProgram", "ResourceAPI")},
-    "StreamCheckpoint": ('demiflow.execution.executors.stream_checkpoint', "StreamCheckpoint"),
     "AdmissionQuotaReader": ('demiflow.operators.admission', "AdmissionQuotaReader"),
     "data": (".data", None),
     **{name: (".data", name) for name in (

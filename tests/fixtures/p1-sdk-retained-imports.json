@@ -1,44 +1,9 @@
 {
   "demiflow/data/dataset.py": [
     [
-      "",
-      "demiflow.execution.executors",
-      "queue_flow"
-    ],
-    [
-      "Dataset.ack_queue",
-      "demiflow.execution.native_queue.queue_ack",
-      "QueueAcknowledge"
-    ],
-    [
       "Dataset.batch_map",
       "demiflow.execution.compiler_support.capabilities",
       "require_action"
-    ],
-    [
-      "Dataset.checkpoint",
-      "demiflow.execution.compiler_support.capabilities",
-      "require_action"
-    ],
-    [
-      "Dataset.checkpoint_async",
-      "demiflow.execution.compiler_support.capabilities",
-      "require_action"
-    ],
-    [
-      "Dataset.checkpoint_lance",
-      "demiflow.execution.compiler_support.capabilities",
-      "require_action"
-    ],
-    [
-      "Dataset.checkpoint_lance_async",
-      "demiflow.execution.compiler_support.capabilities",
-      "require_action"
-    ],
-    [
-      "Dataset.deduplicate",
-      "demiflow.execution.seal.plan_facts",
-      "_deduplicate_arguments"
     ],
     [
       "Dataset.deduplicate",
@@ -46,52 +11,22 @@
       "identity"
     ],
     [
-      "Dataset.enqueue",
-      "demiflow.execution.native_queue.queue_producer",
-      "QueueProducer"
-    ],
-    [
-      "Dataset.fetch",
-      "demiflow.execution.native_queue.raw_fetch",
-      "RawFetch"
+      "Dataset.deduplicate",
+      "demiflow.execution.seal.plan_facts",
+      "_deduplicate_arguments"
     ],
     [
       "Dataset.map_async",
       "demiflow.execution.compiler_support.capabilities",
       "require_action"
-    ],
-    [
-      "Dataset.map_prompt_async",
-      "demiflow.execution.dataflow_managed_http",
-      "managed_http_digest"
-    ],
-    [
-      "Dataset.map_prompt_async",
-      "demiflow.execution.dataflow_prompt_journal",
-      "private_prompt_declaration"
-    ],
-    [
-      "Dataset.run_stream",
-      "demiflow.planning.dataflow_compile",
-      "validate_stream_plan"
-    ],
-    [
-      "Dataset.run_stream",
-      "demiflow.execution.contracts.recovery_contract",
-      "RecoveryContractError"
-    ],
-    [
-      "Dataset.save_lance",
-      "demiflow.execution.native_queue.stream_lance",
-      "StreamLanceSink"
-    ],
-    [
-      "Dataset.write_datasink",
-      "demiflow.execution.contracts.recovery_contract",
-      "RecoveryContractError"
     ]
   ],
   "demiflow/data/result_cache.py": [
+    [
+      "CacheCall._check_generation",
+      "demiflow.execution.contracts.dataflow_errors",
+      "DataflowError"
+    ],
     [
       "CacheCall._requires_state_replay",
       "demiflow.execution.contracts.dataflow_errors",
@@ -99,6 +34,11 @@
     ],
     [
       "CacheCall.cached",
+      "demiflow.execution.contracts.dataflow_errors",
+      "DataflowError"
+    ],
+    [
+      "CacheCall.prepare",
       "demiflow.execution.contracts.dataflow_errors",
       "DataflowError"
     ],
@@ -118,16 +58,6 @@
       "DataflowError"
     ],
     [
-      "CacheCall.validate_runtime_state",
-      "demiflow.execution.compiler_support.operator_policy",
-      "_resident_slots"
-    ],
-    [
-      "CacheCall.validate_runtime_state",
-      "demiflow.execution.contracts.recovery_contract",
-      "RecoveryContractError"
-    ],
-    [
       "_state_policy",
       "demiflow.execution.compiler_support.operator_policy",
       "_resident_slots"
@@ -141,6 +71,16 @@
       "_state_policy",
       "demiflow.execution.compiler_support.operator_policy",
       "function_residency_kind"
+    ],
+    [
+      "cache_state_restriction",
+      "demiflow.execution.compiler_support.operator_policy",
+      "_resident_slots"
+    ],
+    [
+      "cache_state_restriction",
+      "demiflow.execution.contracts.recovery_contract",
+      "RecoveryContractError"
     ]
   ]
 }

@@ -522,8 +522,7 @@ def _prepare(root, entry, *, params, outputs=None, new_outputs=True, limits=None
             if set(operator['hooks']) - {'astart', 'astop', 'aclose'}:
                 raise ForgeError('Actor resource lifecycle must use the native astart/astop/aclose protocol')
         ledgers = [r for r in report['binding'].get('resources', {}).values() if r['kind'] == 'ledger']
-        checkpoint_bytes = sum(n['parameters']['max_bytes'] for n in report['nodes'] if n['kind'] == 'open_checkpoint')
-        if sum(r['max_bytes'] for r in ledgers) + checkpoint_bytes > limits['max_evidence_bytes']:
+        if sum(r['max_bytes'] for r in ledgers) > limits['max_evidence_bytes']:
             raise ForgeError('Persistent evidence reservation exceeds run budget')
         if sum(n['parameters']['max_index_bytes'] for n in report['nodes'] if n['kind'] == 'save_lance') > limits['max_scratch_bytes']:
             raise ForgeError('Stream key index reservation exceeds scratch budget')
@@ -567,13 +566,7 @@ def _prepare(root, entry, *, params, outputs=None, new_outputs=True, limits=None
                 output.update(publication='native_stage_v3', stage=sink['parameters']['stage'],
                               schema_identity=sink['normalized_parameters']['schema']['identity'])
             if output['mode'] == 'checkpoint':
-                sink = by_id[output['action_id']]
-                owners = [n for n in report['nodes'] if n['kind'] == 'open_checkpoint'
-                          and any(o['uri'] == output['uri'] for o in n['normalized_parameters']['outputs'].values())]
-                if sink['kind'] != 'save_lance' or len(owners) != 1:
-                    raise ForgeError('Stage output requires a unique checkpoint-owned sink')
-                output.update(stage=sink['parameters']['stage'], checkpoint_node=owners[0]['id'],
-                              schema_identity=sink['normalized_parameters']['schema']['identity'])
+                raise ForgeError('Explicit checkpoint output ownership is retired')
         if sum(t['row_count'] for t in report['binding']['tables'].values()) > limits['max_input_rows']:
             raise ForgeError('Input row admission budget exceeded')
     from demiflow.forge.runs.domain import MANAGEMENT_RESERVE, SEALED_BYTES

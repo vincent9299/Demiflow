@@ -2,8 +2,6 @@
   "all": [
     "require",
     "schema",
-    "open_checkpoint",
-    "read_checkpoint",
     "add_lance_columns",
     "ensure_lance_vector_index",
     "local_execution",
@@ -54,14 +52,6 @@
     "schema": [
       "demiflow.lance.schema",
       "schema"
-    ],
-    "open_checkpoint": [
-      "demiflow.execution.executors.stream_checkpoint",
-      "open_checkpoint"
-    ],
-    "read_checkpoint": [
-      "demiflow.execution.executors.stream_checkpoint",
-      "read_checkpoint"
     ],
     "add_lance_columns": [
       "demiflow.lance",

@@ -42,21 +42,14 @@ def test_sdk_retained_runtime_dependencies_do_not_expand():
     assert not (ROOT / 'demiflow/execution/native_authoring.py').exists()
 
 
-def test_execution_rebinding_and_checkpoint_core_do_not_construct_sdk_objects():
-    for filename in ['demiflow/execution/pipeline/checked.py', 'demiflow/execution/executors/stream_checkpoint.py',
-                     'demiflow/execution/sources/checkpoint_read.py',
+def test_execution_rebinding_does_not_construct_sdk_objects():
+    for filename in ['demiflow/execution/pipeline/checked.py',
                      'demiflow/data/relational_declaration.py']:
         found = imports(ROOT / filename)
-        core = {entry for entry in found if not (filename.endswith('/executors/stream_checkpoint.py') and entry[0] == 'read_checkpoint')}
-        assert not {entry for entry in core if entry[1] in {'demiflow.data.api', 'demiflow.data.dataset'}}, core
-    # The canonical public checkpoint function is the sole assembly exception.
-    assembly = {entry for entry in imports(ROOT / 'demiflow/execution/executors/stream_checkpoint.py')
-                if entry[1] in {'demiflow.data.api', 'demiflow.data.dataset'}}
-    assert assembly <= {
-        ('read_checkpoint', 'demiflow.data.api', '_select_executor'),
-        ('read_checkpoint', 'demiflow.data.dataset', 'Dataset'),
-        ('read_checkpoint', 'demiflow.data.dataset', 'MaterializedDataset'),
-    }, assembly
+        assert not {entry for entry in found if entry[1] in {'demiflow.data.api', 'demiflow.data.dataset'}}, found
+    for filename in ['demiflow/execution/executors/stream_checkpoint.py',
+                     'demiflow/execution/sources/checkpoint_read.py']:
+        assert not (ROOT / filename).exists()
 
 
 def test_single_executor_context_and_no_reverse_assembly_import_for_context():

@@ -11,7 +11,7 @@ from demiflow.data import dataset as dataset_module
 
 
 ROOT_EXPORTS = {
-    'Pipeline', 'PipelineProgram', 'ResourceAPI', 'StreamCheckpoint',
+    'Pipeline', 'PipelineProgram', 'ResourceAPI',
     'AdmissionQuotaReader', 'data', 'Dataset', 'MaterializedDataset',
     'Datasource', 'Datasink', 'ReadTask', 'BlockMetadata', 'WriteResult',
     'AggregateFnV2', 'AbsMax', 'Count', 'Max', 'Mean', 'Min', 'Std', 'Sum',
@@ -20,15 +20,15 @@ ROOT_EXPORTS = {
     'PipelineRunResult', 'PipelineExecutionTarget', 'PlatformRuntimeIdentity',
 }
 DATA_EXPORTS = {
-    'read_queue', 'read_queue_records', 'read_legacy_queue_records', 'add_lance_columns',
+    'add_lance_columns',
     'ensure_lance_vector_index', 'local_execution', 'from_items', 'from_iter',
     'read_records', 'range', 'from_arrow', 'from_numpy', 'from_pandas',
     'read_parquet', 'read_json', 'read_csv', 'read_text', 'read_binary_files',
     'read_images', 'read_sql', 'read_datasource', 'read_lance',
     'read_document_receipts', 'vector_search_lance', 'Dataset',
-    'MaterializedDataset', 'BlockMetadata', 'Datasource', 'ReadTask', 'Datasink',
+    'MaterializedDataset', 'BlockMetadata', 'Datasource', 'ReadTask', 'Datasink', 'FileWriteTarget',
     'WriteResult', 'AbsMax', 'AggregateFnV2', 'Count', 'Max', 'Mean', 'Min',
-    'Std', 'Sum', 'require', 'schema', 'open_checkpoint', 'read_checkpoint',
+    'Std', 'Sum', 'require', 'schema',
     'FitRef', 'ModelSelection', 'TrainingRecipe', 'PredictorSpec',
 }
 PIPELINE_EXPORTS = {
@@ -157,7 +157,7 @@ def _take_all_events(caplog):
             if record.getMessage() in ("demiflow.dataset.action_completed", "demiflow.dataset.action_failed")]
 
 
-@pytest.mark.parametrize("limit", [None, 3, 5])
+@pytest.mark.parametrize("limit", [3, 5])
 def test_take_all_logs_one_completion_and_no_failure(caplog, limit):
     caplog.set_level(logging.INFO, logger="demiflow")
     assert len(data.from_items([{"x": 1}, {"x": 2}, {"x": 3}]).take_all(max_rows=limit, max_bytes=1024**3)) == 3
@@ -169,3 +169,11 @@ def test_take_all_over_its_limit_logs_one_failure_and_no_completion(caplog):
     with pytest.raises(ValueError, match="more than the take_all limit"):
         data.from_items([{"x": 1}, {"x": 2}]).take_all(max_rows=1, max_bytes=1024**3)
     assert _take_all_events(caplog) == ["demiflow.dataset.action_failed"]
+
+
+def test_take_all_rejects_unbounded_row_limit_before_source_execution():
+    def source():
+        pytest.fail('Invalid collection bounds must reject before source execution')
+        yield {}
+    with pytest.raises(ValueError, match='max_rows'):
+        data.from_iter(source).take_all(max_rows=None, max_bytes=1024**3)

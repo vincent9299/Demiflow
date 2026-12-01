@@ -31,7 +31,7 @@ class PublicIntegrationTests(unittest.TestCase):
 
     def test_all_public_exports_keep_original_identity_and_discoverability(self):
         import demiflow
-        expected = ["Pipeline", "PipelineProgram", "ResourceAPI", "StreamCheckpoint", "AdmissionQuotaReader",
+        expected = ["Pipeline", "PipelineProgram", "ResourceAPI", "AdmissionQuotaReader",
                     "data", "Dataset", "MaterializedDataset", "Datasource", "Datasink", "ReadTask",
                     "BlockMetadata", "WriteResult", "AggregateFnV2", "AbsMax", "Count", "Max", "Mean", "Min",
                     "Std", "Sum", "PipelineBackend", "PipelineBundleRef", "PipelineExecutionEnvironment",
@@ -43,8 +43,6 @@ class PublicIntegrationTests(unittest.TestCase):
         for name in expected:
             if name in {"Pipeline", "PipelineProgram", "ResourceAPI"}:
                 module = importlib.import_module("demiflow.pipeline")
-            elif name == "StreamCheckpoint":
-                module = importlib.import_module('demiflow.execution.executors.stream_checkpoint')
             elif name == "AdmissionQuotaReader":
                 module = importlib.import_module('demiflow.operators.admission')
             elif name.startswith("Pipeline") or name == "PlatformRuntimeIdentity":

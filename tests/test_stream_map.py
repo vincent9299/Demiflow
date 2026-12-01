@@ -427,13 +427,13 @@ def test_retired_checkpoint_is_rejected_and_native_run_replays_without_calls(dat
 
 
 def test_stream_native_recovery_preserves_sealed_policy_and_new_run_can_append(data, tmp_path):
-    from demiflow.execution.executors.stream_checkpoint import StreamCheckpoint
     from demiflow.execution.pipeline.run_context import RunContext
     from demiflow.execution.contracts.recovery_contract import RecoveryContractError
     from _worker_event_fixtures import emit, events
     import lance
-    with pytest.raises(RecoveryContractError, match='retired'):
-        StreamCheckpoint(tmp_path / 'checkpoint.json', identity={'input': 'fixed'})
+    with pytest.raises(ImportError, match='StreamCheckpoint'):
+        from demiflow import StreamCheckpoint
+    assert not (tmp_path / 'checkpoint.json').exists()
     schema = pa.schema([('i', pa.int64())])
     path = str(tmp_path / 'calls.jsonl')
     def transform(row):

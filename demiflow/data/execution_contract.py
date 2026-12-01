@@ -8,7 +8,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable, Literal, Mapping, Protocol, TYPE_CHECKING, Iterator, TypeAlias, overload
+from typing import Any, Callable, Iterable, Literal, Protocol, TYPE_CHECKING, Iterator, TypeAlias, overload
 
 if TYPE_CHECKING:
     from .aggregate import AggregateFnV2
@@ -153,12 +153,6 @@ class PlanView(Protocol):
 
     def replace_plan(self, source: SourcePlan, plan: LogicalPlan) -> PlanView: ...
 
-
-@dataclass(frozen=True)
-class CheckpointReadBinding:
-    source: SourcePlan
-    plan: LogicalPlan
-    reference: Mapping[str, str | int] | None
 
 # One context slot shared by SDK assembly and Pipeline drivers. No default host
 # is constructed here: selection remains the existing public assembly's job.

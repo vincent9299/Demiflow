@@ -105,8 +105,6 @@ class FlowChecker:
         self.resource_bindings = {}
         self.resource_count = 0
         self.value_edges = []
-        self.checkpoint_targets = set()
-        self.used_checkpoints = set()
 
     def fail(self, rule, detail, node, module, *, incomplete=False, cause=None):
         self.tree.fail(rule, detail, node, module, incomplete=incomplete,cause=cause)
@@ -997,7 +995,6 @@ class FlowChecker:
             self.fail('FL-06', 'Guard requires a boolean expression from checked native values', node, module)
         runtime_values = self._runtime_values(values)
         consumers = {'require': {'condition'}, 'read_table': {'version'}, 'from_items': {'items'},
-                     'read_checkpoint': {'checkpoint'}, 'run_stream': {'checkpoint'},
                      'map': {'fn_kwargs'}, 'filter': {'fn_kwargs'}, 'flat_map': {'fn_kwargs'}, 'batch_map': {'fn_kwargs'}, 'map_batches': {'fn_kwargs'}}
         if runtime_values and self._runtime_values({k: v for k, v in values.items() if k not in consumers.get(kind, set())}):
             self.fail('FL-07', 'This native parameter has no runtime value consumer contract', node, module)
@@ -1010,7 +1007,7 @@ class FlowChecker:
                 incomplete=True,
             )
         if (
-            values.get("checkpoint") is not None and kind not in {'run_stream', 'read_checkpoint'}
+            values.get("checkpoint") is not None
             or values.get("checkpoint_operator") is not None
         ):
             self.fail(
@@ -1087,77 +1084,6 @@ class FlowChecker:
         description = None
         callbacks, callable_facts = {}, []
         resources = {}
-        if kind in {'read_checkpoint', 'run_stream'} and values.get('checkpoint') is not None:
-            checkpoint = values['checkpoint']
-            if not isinstance(checkpoint, RuntimeValue) or checkpoint.type['kind'] != 'checkpoint':
-                self.fail('FL-07', 'Checkpoint must come from the native run-owned checkpoint action', node, module)
-            resources['checkpoint'] = checkpoint.type
-        if kind == 'read_checkpoint' and 'checkpoint' not in resources:
-            self.fail('FL-07', 'Checkpoint read requires a declared checkpoint', node, module)
-        if kind == 'open_checkpoint':
-            from pathlib import PurePosixPath
-            path = values['path']
-            if type(path) is not str or PurePosixPath(path).is_absolute() or '..' in PurePosixPath(path).parts or PurePosixPath(path).parts[:1] != ('checkpoints',):
-                self.fail('FL-07', 'Checkpoint path must be relative to checkpoints/ in the run', node, module)
-            outputs = values['outputs']
-            if type(outputs) is not dict or not outputs:
-                self.fail('FL-09', 'Checkpoint requires declared outputs', node, module)
-            for output in outputs.values():
-                if type(output) is not dict or set(output) != {'uri', 'schema'}:
-                    self.fail('FL-09', 'Checkpoint output requires uri and schema', node, module)
-                if output['uri'] not in self.targets or isinstance(self.targets, dict) and self.targets[output['uri']] != {'mode': 'checkpoint', 'expected_version': None}:
-                    self.fail('FL-09', 'Checkpoint target requires explicit checkpoint ownership permission', node, module)
-                if output['uri'] in self.checkpoint_targets:
-                    self.fail('FL-09', 'One target cannot be owned by two checkpoints', node, module)
-                declared = output['schema']
-                if not isinstance(declared, DeclaredValue) or declared.type != scalar('schema'):
-                    self.fail('FL-06', 'Checkpoint schema must use the native schema declaration', node, module)
-                self.checkpoint_targets.add(output['uri'])
-        if kind == 'save_lance':
-            from ..lance.schema import build_schema
-            from ..data.flow_contract import arrow_fields
-            declared = values['schema']
-            if not isinstance(declared, DeclaredValue) or declared.type != scalar('schema'):
-                self.fail('FL-06', 'Stream sink requires a native schema declaration', node, module)
-            uri = values['uri']
-            grant = self.targets.get(uri) if isinstance(self.targets, dict) else None
-            legacy = uri in self.checkpoint_targets and values['mode'] == 'append'
-            native = (grant is not None and values['mode'] == 'overwrite'
-                      and (grant == {'mode': 'create', 'expected_version': None}
-                           or grant.get('mode') == 'overwrite'
-                           and type(grant.get('expected_version')) is int and grant['expected_version'] > 0))
-            overlap = any(t['uri'] == uri for t in self.tables.values())
-            if (uri in self.writes or not (legacy or native)
-                    or overlap and (grant is None or grant.get('mode') != 'overwrite')):
-                self.fail('FL-09', 'Stream sink requires one declared create or fixed-baseline overwrite target', node, module)
-            resources['schema_fields'] = arrow_fields(build_schema(declared.value['schema_declaration']))
-            self.writes.add(values['uri'])
-        if kind == 'run_stream':
-            if 'checkpoint' in resources:
-                origin = values['checkpoint'].expression['runtime_value']['node']
-                if origin in self.used_checkpoints:
-                    self.fail('FL-07', 'One checkpoint belongs to one stream action per attempt', node, module)
-                self.used_checkpoints.add(origin)
-            pending, seen, sinks = [ds.node for ds in inputs], set(), {}
-            while pending:
-                child = pending.pop()
-                if child in seen:
-                    continue
-                seen.add(child)
-                current_node = self.node_index[child]
-                if current_node['kind'] == 'save_lance':
-                    p = current_node['normalized_parameters']
-                    if p['stage'] in sinks:
-                        self.fail('FL-09', 'Duplicate checkpoint stage in stream', node, module)
-                    sinks[p['stage']] = {'uri': p['uri'], 'schema_identity': p['schema']['identity']}
-                if current_node['role'] != 'bridge':
-                    pending.extend(self.parent_index[child])
-            expected = {k: {name: v[name] for name in ('uri', 'schema_identity')}
-                        for k, v in resources.get('checkpoint', {}).get('outputs', {}).items()}
-            if 'checkpoint' in resources and sinks != expected:
-                self.fail('FL-09', 'Stream sinks must match the exact declared checkpoint stages and schemas', node, module)
-            if 'checkpoint' not in resources and any(v['uri'] in self.checkpoint_targets for v in sinks.values()):
-                self.fail('FL-09', 'Legacy checkpoint targets require their original checkpoint owner', node, module)
         if kind == 'from_items':
             items = values['items']
             if not isinstance(items, RuntimeValue) and (type(items) is not list or not 1 <= len(items) <= 128):

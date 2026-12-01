@@ -63,8 +63,6 @@ class CheckedExecution:
         self.actor_bindings, self.actor_states = {}, {}
         self.node_actors = {}
         self.values = {}
-        self.checkpoints = {}
-        self.checkpoint_sources = {}
 
     @property
     def limits(self):
@@ -287,12 +285,6 @@ class CheckedExecution:
         p, kind, parents = node['parameters'], node['kind'], self.parents[identity]
         fact = source_facts(source)
         from demiflow.execution.pipeline.values import resolve
-        if kind == 'read_checkpoint':
-            bound = self.checkpoint_sources.get(id(source))
-            if bound is None or bound[0] is not source or bound[1] != identity:
-                raise RuntimeContractError('Checkpoint read source is not from the checked bridge')
-            _equal(fact, bound[2], identity + '.checkpoint_source')
-            fact = {'kind': 'read_checkpoint', 'arguments': {}}
         if type(source) is MaterializedSource and kind == 'from_items' and self.handles.get(id(source.handle)) == identity:
             fact = {'kind': 'from_items', 'arguments': {}}
         _equal(fact['kind'], kind, identity + '.source')
@@ -354,38 +346,13 @@ class CheckedExecution:
                 self.source_bindings[id(source)] = observation
             return source, plan
         if type(source) is MaterializedSource:
-            if kind != 'read_checkpoint' and self.handles.get(id(source.handle)) != identity:
+            if self.handles.get(id(source.handle)) != identity:
                 raise RuntimeContractError('Materialized handle is not from the checked action')
             source = replace(source)
             if observation is not None:
                 self.source_bindings[id(source)] = observation
             return source, plan
         raise RuntimeContractError('Native source differs at ' + identity)
-
-    def checkpoint_facts(self, checkpoint):
-        from demiflow.execution.executors.stream_checkpoint import StreamCheckpoint, normalize_checkpoint
-        if type(checkpoint) is not StreamCheckpoint or id(checkpoint) not in self.checkpoints:
-            raise RuntimeContractError('Checkpoint is not a resource from the checked action')
-        actual, identity, path = self.checkpoints[id(checkpoint)]
-        if actual is not checkpoint or checkpoint.path != path:
-            raise RuntimeContractError('Checkpoint resource identity changed')
-        facts = normalize_checkpoint({**checkpoint.contract_arguments, 'outputs': checkpoint.declared_outputs})
-        _equal(facts, self.values[identity], identity + '.checkpoint')
-        return facts
-
-    def checkpoint_commits(self, checkpoint):
-        """Publish native stage references, never fabricate an aggregate receipt."""
-        facts = self.checkpoint_facts(checkpoint)
-        _, origin, _ = self.checkpoints[id(checkpoint)]
-        for stage, ref in checkpoint.state['outputs'].items():
-            matches = [node for node in self.nodes.values() if node['kind'] == 'save_lance'
-                       and node['parameters']['stage'] == stage and node['parameters']['uri'] == ref['uri']]
-            if len(matches) != 1:
-                raise RuntimeContractError('Checkpoint output has no unique checked sink')
-            self.record(matches[0]['id'], 'stage_commit', {'reference': ref, 'checkpoint_node': origin,
-                        'revision': checkpoint.state['revision'], 'schema_identity': facts['outputs'][stage]['schema_identity']})
-
-
 
     def dependency_identity(self, identity):
         """Bind a completed write to its actual fixed sources and native values."""
@@ -398,8 +365,6 @@ class CheckedExecution:
             visited.add(child)
             node = self.nodes[child]
             value = {'parameters': resolve(node['normalized_parameters'], self.values), 'contract': node['contract']}
-            if node['kind'] == 'read_checkpoint':
-                value['reference'] = self.values[child]['reference']
             digest = hashlib.sha256()
             for chunk in json.JSONEncoder(sort_keys=True, allow_nan=False).iterencode(value):
                 digest.update(chunk.encode())
@@ -475,12 +440,12 @@ class CheckedExecution:
         if arguments is not None:
             from demiflow.execution.pipeline.values import resolve
             expected_arguments = resolve(node['normalized_parameters'], self.values)
-            if kind in {'run_stream', 'run'}:
+            if kind == 'run':
                 # The native action records executable parameters; unused
                 # optional callback/retired-resource defaults are declaration
                 # facts only. Never discard a non-null declared value.
                 expected_arguments = {key: value for key, value in expected_arguments.items()
-                    if not (key in {'on_progress', 'on_drain', 'cancellation', 'queue_factory', 'checkpoint'}
+                    if not (key in {'on_progress', 'on_drain', 'cancellation'}
                             and value is None and key not in arguments)}
             _equal(arguments, expected_arguments, identity + '.arguments')
         parents = self.parents[identity]
@@ -570,21 +535,6 @@ class CheckedAction:
             self.owner.record(self.identity, 'value', {'value': value})
             self.owner.values[self.identity] = value
             self.owner.progress((self.identity, self.identity, 0), calls=1)
-        self.completed = True
-
-    def checkpoint(self, checkpoint):
-        if self.owner is not None:
-            facts = json.loads(json.dumps(checkpoint.contract_arguments))
-            self.owner.record(self.identity, 'checkpoint', facts)
-            self.owner.values[self.identity] = facts
-            self.owner.checkpoints[id(checkpoint)] = (checkpoint, self.identity, checkpoint.path)
-        self.completed = True
-
-    def checkpoint_read(self, source, reference):
-        if self.owner is not None:
-            self.owner.checkpoint_sources[id(source)] = (source, self.identity, source_facts(source))
-            self.owner.record(self.identity, 'checkpoint_read', {'reference': reference})
-            self.owner.values[self.identity] = {'reference': reference}
         self.completed = True
 
     def receipt(self, receipt):
