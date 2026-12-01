@@ -378,6 +378,11 @@ class GraphWriteBatches:
                 or not any(c.participant_id == participant and c.work_id == work_id
                            and c.completion_ref == completion for c in image.contributions)):
             raise DataflowError('CORRUPT_ARTIFACT', 'Completed write lacks its original ACKed work proof')
+        verified_completion = self.service.writer_completion(image, self.stage)
+        if verified_completion is not None and verified_completion.completion_reason == 'terminal_satisfied':
+            # Downstream satisfaction does not create a whole-input finish, nor
+            # does it authorize replay of an unresolved later write scope.
+            return self.service.verify_completed(image, occurrence=occurrence)
         restored_ordinal = 0
         ref = next((cut.operator_states.get(occurrence) for cut in image.contributions
                     if cut.participant_id == participant), None) if image else None

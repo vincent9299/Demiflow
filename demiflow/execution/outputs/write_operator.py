@@ -275,16 +275,46 @@ class GraphWriteService:
             original = batch.verify_recovery(image) or original
         return original
 
-    def verify_completed(self, image):
+    def writer_completion(self, image, stage):
+        """Read the original writer's completion through 13's authenticated reader."""
+        if image is None:
+            return None
+        from demiflow.execution.contracts.dataflow import WORK_COMPLETION_MEDIA
+        from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
+        partition, = stage.partitions
+        physical = self.execution._physical
+        work = compute_whole_work_id(self.action.action_id, physical.plan_revision,
+                                     stage.stage_id, partition)
+        ref = image.completed_work.get(work)
+        if ref is None:
+            return None
+        fact = self.run.journal.execution_commit(image.commit_id)
+        origins = [item for item in image.contributions
+                   if item.work_id == work and item.completion_ref == ref]
+        if (fact is None or fact['status'] != 'acked' or fact['action_id'] != self.action.action_id
+                or image.cut.plan_revision != physical.plan_revision or len(origins) != 1
+                or ref not in image.material_roots or ref.media_type != WORK_COMPLETION_MEDIA):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Writer completion lacks its original acknowledged boundary')
+        value = self.execution._checkpoint._read_boundary_completion(origins[0])
+        if (value.work_id, value.stage_id, value.partition_id) != (work, stage.stage_id, partition):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Writer completion belongs to another original work')
+        return value
+
+    def verify_completed(self, image, *, occurrence=None):
         """Inspect the original ACKed prefix without publishing or repairing it."""
         from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
         from demiflow.execution.journal.dataflow_stage_facts import stream_scopes
 
+        requested = occurrence
+        found = False
         for occurrence, (node, stage, spec, _) in self._targets.items():
+            if requested is not None and occurrence != requested:
+                continue
             partition, = stage.partitions
             work = compute_whole_work_id(self.action.action_id,
                 self.execution._physical.plan_revision, stage.stage_id, partition)
-            completed = work in image.completed_work
+            completion = self.writer_completion(image, stage)
+            completed = completion is not None and completion.completion_reason == 'source_exhausted'
             kind = node.kernel.configuration['commit_scope']
             previous = None
             next_ordinal, finished, pending = 0, False, False
@@ -304,6 +334,7 @@ class GraphWriteService:
                             raise DataflowError('CORRUPT_ARTIFACT', 'Completed writer has an unconfirmed original scope')
                         pending = True
                         continue
+                    found = True
                     if kind == 'batch':
                         previous = self._batches[occurrence]._verify_finished_scope(scope_id,
                             declaration, fact, work_id=work, partition=partition, previous=previous)
@@ -319,6 +350,7 @@ class GraphWriteService:
                 raise DataflowError('CORRUPT_ARTIFACT', 'Confirmed write scope has invalid original evidence') from exc
             finally:
                 entries.close()
+        return found
 
     def _inspect_whole(self, scope_id, declaration, fact, node, stage):
         from demiflow.execution.checkpoint.commit import CommitCoordinator
