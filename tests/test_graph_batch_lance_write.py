@@ -329,6 +329,7 @@ def test_failed_next_batch_reuses_original_publication_and_rejects_foreign_effec
 def test_cold_resume_keeps_an_acknowledged_finished_write_while_other_work_continues(
         tmp_path, monkeypatch, damage):
     from demiflow.execution.action_driver.dataflow import DataflowExecution
+    from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
     from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     from demiflow.execution.outputs.lance_sink import _BatchSink
@@ -345,6 +346,15 @@ def test_cold_resume_keeps_an_acknowledged_finished_write_while_other_work_conti
     accepted = DataflowExecution._accept_work_completion
     finished = DataflowExecution._finish_publication
     prepares = DataflowExecution._prepare_launch
+    complete_inputs = WorkerGraphRunner._advance_input_completions
+
+    def hold_terminal_finish(runner, **kwargs):
+        # Keep a real downstream work unfinished until this attempt's cut.
+        # Without this scheduling barrier the six-row graph may finish all
+        # workers before the requested checkpoint, yielding only a final cut.
+        if runner.e._node_specs and all(node.kind == 'terminal' for node in runner.e._node_specs.values()):
+            return 0
+        return complete_inputs(runner, **kwargs)
 
     def pipeline():
         return data.range(6).write(target, mode='create', commit_scope='batch').map(
@@ -381,6 +391,7 @@ def test_cold_resume_keeps_an_acknowledged_finished_write_while_other_work_conti
         with monkeypatch.context() as patch:
             patch.setattr(DataflowExecution, '_accept_work_completion', observe_completion)
             patch.setattr(DataflowExecution, '_finish_publication', interrupt_after_write)
+            patch.setattr(WorkerGraphRunner, '_advance_input_completions', hold_terminal_finish)
             pipeline().take_all(max_rows=128, max_bytes=256 * 1024)
     original = _commit_scopes(run)
     assert len(first) == 1
