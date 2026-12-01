@@ -204,3 +204,20 @@ def test_restored_output_control_rejects_unknown_fields_and_bad_counts():
             {**value, 'outputs': {'b'*64: {'rows': 1, 'deliveries': 2}}}):
         with pytest.raises(DataflowError):
             decode_restored_output_holds(changed, bounds=bounds())
+
+
+def test_failed_restored_output_projection_leaves_all_original_accounting_unchanged():
+    from copy import deepcopy
+    entry = CheckpointEntryBound(('source', None), 1, (
+        CheckpointOutputBound('first', 1, 64, 1), CheckpointOutputBound('second', 1, 64, 1)))
+    w = CheckpointWindow(WorkCheckpointWindow('stage', 2, {entry.entry: entry}, 4, 10000, {}),
+        wake=lambda: None, restore_cut_id='a'*64, max_row_bytes=64)
+    # A bad overlap discovered on the second edge must not install occupancy
+    # on the first edge. This models a corrupt restored owner counter, not a
+    # new business admission bypassing the original reserve guard.
+    w._output_held['second'] = [3, 192, 3]
+    original = deepcopy((w._output_held, w._restored_outputs, w._restore_sequence))
+    with pytest.raises(DataflowError, match='one original window'):
+        w.restore_outputs({'restore_cut_id': 'a'*64, 'sequence': 1, 'outputs': {
+            'first': {'rows': 2, 'deliveries': 2}, 'second': {'rows': 2, 'deliveries': 2}}})
+    assert (w._output_held, w._restored_outputs, w._restore_sequence) == original

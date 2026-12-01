@@ -160,13 +160,17 @@ class CheckpointWindow:
                     raise DataflowError('FENCED', 'Restored output occupancy cannot increase or rewind')
             elif self._next or self._active:
                 raise DataflowError('FENCED', 'Recovery occupancy must precede new business admission')
+            updated = {edge: list(held) for edge, held in self._output_held.items()}
             for edge in projected:
                 previous = self._restored_outputs.get(edge, [0, 0, 0])
-                held = self._output_held[edge]
+                held = updated[edge]
                 for i in range(3):
                     held[i] += projected[edge][i] - previous[i]
                     if not 0 <= held[i] <= self._output_limits[edge][i]:
                         raise DataflowError('INVALID_CONTRACT', 'Restored and live output exceed one original window')
+            if sum(held[2] for held in updated.values()) > self._delivery_limit:
+                raise DataflowError('INVALID_CONTRACT', 'Restored and live deliveries exceed one original window')
+            self._output_held = updated
             self._restored_outputs, self._restore_sequence = projected, sequence
         self._wake()
 
