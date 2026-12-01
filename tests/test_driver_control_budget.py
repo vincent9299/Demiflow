@@ -245,3 +245,27 @@ def test_reserved_slot_rejection_keeps_original_ingress_owner(tmp_path):
         env.service.acknowledge_reply(reply)
         env.service._control_ingress = None
         assert not any(budget.usage().values())
+
+
+def test_original_one_mib_carrier_coexists_with_driver_metadata_and_one_rpc():
+    from threading import Lock
+    from types import SimpleNamespace
+    from demiflow.execution.scheduler.driver_control import bind_run_control
+    from demiflow.execution.hosts.configuration import driver_control_raw_window
+    run = SimpleNamespace(_object_resource_lock=Lock(), _driver_control_budget=None)
+    policy = SimpleNamespace(provider='local', worker_mode='process')
+    raw = driver_control_raw_window(policy)
+    budget = bind_run_control(run, capacity_bytes=1 << 20, raw_window_bytes=raw)
+    assert sum(budget.capacities.values()) == 1 << 20
+    # Real original metadata and artifact-RPC peaks from the small-budget
+    # integration failure. This checks coexistence, not a larger run budget.
+    metadata = budget.acquire(('driver', 'metadata'), 112708)
+    receive = budget.acquire(('driver', 'raw'), 4096 + 3 * raw, lane='ingress')
+    rpc = budget.acquire(('driver', 'rpc'), 133354, lane='ingress')
+    assert metadata is not None and receive is not None and rpc is not None
+    assert budget.transfer(rpc, lane='control', size=132048)
+    reply = budget.acquire(('driver', 'return'), 65536, lane='completion')
+    assert reply is not None
+    for held in (metadata, receive, rpc, reply):
+        held.release()
+    assert not any(budget.usage().values())

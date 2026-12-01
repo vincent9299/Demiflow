@@ -31,7 +31,12 @@ def bind_run_control(run, *, capacity_bytes, raw_window_bytes, operation_bytes=0
     arguments = dict(capacity_bytes=capacity_bytes,
         completion_bytes=completion + spare // 8,
         failure_bytes=min(FAILURE_REPLY_BYTES, failure + spare // 4),
-        ingress_bytes=ingress + spare // 3, optional_bytes=OPTIONAL_TAIL_BYTES,
+        # Ingress already protects the complete carrier raw window and two
+        # small replies. Most remaining room must cover persistent driver
+        # metadata together with one actual journal request/reply. Keeping a
+        # third of spare room idle in ingress can strand an admitted request
+        # even when no service operation is executing.
+        ingress_bytes=ingress + spare // 8, optional_bytes=OPTIONAL_TAIL_BYTES,
         operation_bytes=operation_bytes)
     with run._object_resource_lock:
         original = run._driver_control_budget
