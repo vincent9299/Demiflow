@@ -37,13 +37,7 @@ def initialize(ex):
 
 def _restore_domains(ex, image):
     """Restore bounded positions from 13's exact ACK, without old physical owners."""
-    completed = {}
-    for key, ref in image.cut.handoff_completions.items():
-        value = decode_wire(b''.join(ex._store.read(ref, max_bytes=ex._bounds.max_control_bytes)),
-                            type_name='WorkCompletion', bounds=ex._bounds)
-        if value.work_id != key:
-            raise DataflowError('FENCED', 'Restored completion differs from its confirmed member')
-        completed[key] = value
+    completed = ex._checkpoint.confirmed_chunk_completions(image)
     for domain, frontier in image.chunk_frontiers.items():
         state = ex._chunk_domains[domain]
         state.update(source_cursors={cursor.split_id: cursor for cursor in frontier.source_cursors},
@@ -52,6 +46,9 @@ def _restore_domains(ex, image):
             source_closed=all(cursor.end_of_input for cursor in frontier.source_cursors), finished=frontier.finished)
         works = [work for work in image.cut.work_specs.values() if work.chunk is not None and work.chunk.domain_id == domain]
         works.extend(work for work in frontier.ready_work if work.chunk.domain_id == domain)
+        from demiflow.execution.checkpoint.chunk_inheritance import identity_work
+        works.extend(identity_work(completed[key]) for key in (*frontier.completed, *frontier.retained_deliveries)
+                     if key not in image.cut.work_specs)
         positions = {}
         for work in works:
             position = work.chunk.split_ordinal, work.chunk.chunk_ordinal
@@ -70,6 +67,7 @@ def _restore_domains(ex, image):
                 if work.stage_id == state['stages'][-1]:
                     entry['completion'] = value
                     role = 'retained' if work.work_id in frontier.retained_deliveries else 'completed'
+                    entry['restored_consumed'] = role == 'retained'
                     state[role][position] = entry
                 else:
                     channel, = value.channels.values()
@@ -361,7 +359,7 @@ def advance(ex, domain_id):
         state['next_delivery'] = ((chunk.split_ordinal + 1, 0) if chunk.last_in_split
                                   else (chunk.split_ordinal, chunk.chunk_ordinal + 1))
         state['head_output_rows'] = 0
-    if ex._terminal.publication_progress() is None:
+    if (ex._terminal.publication_progress() is None or ex._terminal.continuation_pending()) and not ex._terminal.replay_pending:
         entry = state['completed'].get(state['next_delivery'])
         if entry is not None:
             value = entry['completion']
@@ -463,8 +461,9 @@ def _retire_confirmed_memory(ex, domain_id):
             state['last_ready'] = None
         state['released_position'] = ((chunk.split_ordinal + 1, 0) if chunk.last_in_split else
                                       (chunk.split_ordinal, chunk.chunk_ordinal + 1))
-        ex._terminal.acknowledge_publication_range(entry['completion'].work_id,
-                                                  end_row=entry['terminal_rows'])
+        if not entry.get('restored_consumed', False):
+            ex._terminal.acknowledge_publication_range(entry['completion'].work_id,
+                                                      end_row=entry['terminal_rows'])
 
 
 def release_source_custody(ex):

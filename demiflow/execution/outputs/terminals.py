@@ -423,6 +423,16 @@ class TerminalSubscription:
         self._replay = PublishedRecordReader(publication, store=store, bounds=self._bounds)
         self._replay_work = work_ranges
 
+    @property
+    def replay_pending(self):
+        """Existing result reader must finish before new publication attaches."""
+        return self._replay is not None or bool(self._replay_work)
+
+    def continuation_pending(self):
+        current = self._publication
+        return (current is not None and current.get('complete') is False and current['eof']
+                and current['read'] == current['consumed'] == current['total'] and not self.replay_pending)
+
     def _require_empty_reader(self):
         if self.closed:
             raise DataflowError('CANCELLED', 'Terminal subscription is closed')
@@ -434,9 +444,20 @@ class TerminalSubscription:
     def append_publication(self, publication, *, work, action_id, sink_id, start_row=0):
         """Install one authenticated consecutive work; prefetch is not consumption."""
         from .replay import PublishedRecordReader, work_publication
-        self._require_empty_reader()
         publication, total = work_publication(publication, work=work, action_id=action_id,
                                               sink_id=sink_id, bounds=self._bounds)
+        if self.continuation_pending():
+            prior = self._publication
+            if prior['work_id'] != work.work_id or start_row != prior['total']:
+                raise DataflowError('FENCED', 'Terminal continuation changed its original active work prefix')
+            from .ranges import verify_prefix
+            before, after = prior['manifest']['partitions'], publication['manifest']['partitions']
+            if len(before) != 1 or len(after) != 1 or before[0]['partition_id'] != after[0]['partition_id']:
+                raise DataflowError('FENCED', 'Terminal continuation changed its original output partition')
+            verify_prefix(before[0], after[0], store=self._store, bounds=self._bounds,
+                          schema_ref=publication['manifest']['schema_ref'])
+            self._publication = None
+        self._require_empty_reader()
         work_id = work.work_id
         if type(start_row) is not int or not 0 <= start_row <= total:
             raise DataflowError('INVALID_CONTRACT', 'Terminal start row exceeds its original work output')

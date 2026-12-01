@@ -48,10 +48,13 @@ class CaptureRound:
                 self.downstream[producer_id].update(key for key, work in works.items()
                     if key != producer_id and work.partition_id in targets)
         from ..contracts.chunk_checkpoint import participant
+        handoffs = dict(completed)
+        if self.chunk:
+            handoffs.update(execution._checkpoint.confirmed_chunk_handoffs(works, chunk_frontiers))
         self.cut = execution._checkpoint.begin(final=False, residency=residency,
             participants=tuple(participant(w) for w in works.values()),
             work_specs=works, work_assignments=owners, completed_work={},
-            chunk_frontiers=chunk_frontiers or {}, handoff_completions=completed if self.chunk else {},
+            chunk_frontiers=chunk_frontiers or {}, handoff_completions=handoffs if self.chunk else {},
             logical_units=tuple(dict.fromkeys((w.stage_id, w.partition_id) for w in works.values())),
             checkpoint_storage_bytes=execution._physical.checkpoint_storage_bytes)
         for work_id in self.work_order:

@@ -1548,7 +1548,7 @@ def recovery_image_roots(image, *, bounds: Bounds) -> tuple[tuple[ArtifactRef, .
     return image.material_roots, image.evidence_refs
 
 
-def decode_wire(raw: bytes, *, type_name: str, bounds: Bounds) -> object:
+def decode_wire(raw: bytes, *, type_name: str, bounds: Bounds, resident_bytes=None, retained=0) -> object:
     _check_type_name(type_name)
     _check_bounds(bounds)
     if type(raw) is not bytes:
@@ -1556,8 +1556,30 @@ def decode_wire(raw: bytes, *, type_name: str, bounds: Bounds) -> object:
     if len(raw) > bounds.max_control_bytes:
         raise _budget_err("wire frame exceeds control byte budget")
     _scan_depth(raw, bounds.max_depth)
+    measured = resident_bytes is not None or retained != 0
+    if measured:
+        from .record_codec import _admit, raw_workspace, resident_limit
+        if type(retained) is not int or retained < 0 or (resident_bytes is not None
+                and (type(resident_bytes) is not int or resident_bytes < 1)):
+            raise _err('Wire workspace requires original nonnegative retained bytes and positive capacity')
+        maximum = resident_limit(bounds, resident_bytes)
+        # The strict duplicate-key hook temporarily owns a list of (key,value)
+        # pairs alongside each dict: 56-byte pair + two list-pointer slots,
+        # and one 64-byte list shell. Tokens inside strings only overcount.
+        hooks = 72 * raw.count(b':') + 64 * raw.count(b'{')
+        _admit(retained + raw_workspace(raw, typed=False) + hooks, maximum, retained=retained)
     text = raw.decode("utf-8")
     frame = json.loads(text, parse_constant=_reject_constant, object_pairs_hook=_no_duplicate_keys)
+    if measured:
+        import sys
+        from .control_memory import json_memory
+        # Parsed JSON, constructor kwargs/maps, DTO/frozen containers, and the
+        # temporary freeze builders may coexist. Each uses the same closed
+        # structural ceiling (including independently counted leaves); two
+        # encoded identity buffers cover constructors' canonical validations.
+        tree = json_memory(frame, maximum=maximum)
+        _admit(retained + 3 * len(raw) + sys.getsizeof(text) + 4 * tree,
+               maximum, retained=retained)
     payload = _frame_payload(frame, type_name)
     if type_name == 'PhysicalDataflow' and frame['schema'] in (WIRE_SCHEMA, 'demiflow.runtime_wire.v4'):
         raise DataflowError('INCOMPATIBLE_HISTORY', 'Historical physical plans are read-only projections')
