@@ -28,8 +28,32 @@ def source_chunk_options(executor, source, split):
         if runner is None or runner._work_binding != executor._work_binding:
             raise DataflowError('FENCED', 'Source publication lacks its original active runner')
         return put_chunk_records(runner, records, **kwargs)
-    return dict(chunk_policy=policy,
-                put_peer=put if policy.handoff_mode == 'memory_incremental' else None)
+    options = dict(chunk_policy=policy,
+                   put_peer=put if policy.handoff_mode == 'memory_incremental' else None)
+    frontier = getattr(executor, '_restored_source_frontier', None)
+    if frontier is not None:
+        from demiflow.execution.contracts.dataflow_codec import decode_wire_document
+        boundary = executor._restored_boundary
+        if boundary is None or boundary['schema'] != 'demiflow.local_boundary.v3':
+            raise DataflowError('FENCED', 'Restored source window lacks its original material boundary')
+        state = thaw_json(boundary['chunk_state'])
+        roles = {name: tuple(decode_wire_document(value, type_name='WorkChunk', bounds=executor._services.bounds)
+                            for value in state[name])
+                 for name in ('building_chunks', 'ready_chunks', 'retained_chunks')}
+        if (frontier.domain_id != policy.domain_id or len(roles['building_chunks']) > 1
+                or tuple(frontier.building_chunks) != roles['building_chunks']):
+            raise DataflowError('FENCED', 'Source restore changed its original building role or domain')
+        closed = tuple(sorted((*roles['ready_chunks'], *roles['retained_chunks']), key=lambda c: c.chunk_ordinal))
+        building = next(iter(roles['building_chunks']), None)
+        released = frontier.released_position
+        ordinal = policy.source_split_ids.index(split.split_id)
+        if released[0] != ordinal:
+            raise DataflowError('FENCED', 'Restored source release is outside its original split')
+        next_ordinal = building.chunk_ordinal if building is not None else (
+            closed[-1].chunk_ordinal + 1 if closed else released[1])
+        options.update(next_chunk_ordinal=next_ordinal, consumed_through=released[1] - 1,
+            building=building, restored_window=closed, restore_frontier=frontier)
+    return options
 
 
 def receive_source_chunk(runner, command):

@@ -30,6 +30,68 @@ def initialize(ex):
             next_source=(0, 0), source_cursors={split.split_id: SourceCursor(split.split_id, split.start_cursor, 0, False, None, ())},
             next_delivery=(0, 0), released_position=(0, 0), ready={}, active={}, completed={},
             retained={}, source_closed=False, head_output_rows=0, finished=False, last_ready=None)
+    image = ex._restore_image
+    if image is not None and image.schema == 'demiflow.dataflow_recovery_image.v6':
+        _restore_domains(ex, image)
+
+
+def _restore_domains(ex, image):
+    """Restore bounded positions from 13's exact ACK, without old physical owners."""
+    completed = {}
+    for key, ref in image.cut.handoff_completions.items():
+        value = decode_wire(b''.join(ex._store.read(ref, max_bytes=ex._bounds.max_control_bytes)),
+                            type_name='WorkCompletion', bounds=ex._bounds)
+        if value.work_id != key:
+            raise DataflowError('FENCED', 'Restored completion differs from its confirmed member')
+        completed[key] = value
+    for domain, frontier in image.chunk_frontiers.items():
+        state = ex._chunk_domains[domain]
+        state.update(source_cursors={cursor.split_id: cursor for cursor in frontier.source_cursors},
+            next_delivery=(frontier.next_split_ordinal, frontier.next_chunk_ordinal),
+            released_position=frontier.released_position, head_output_rows=frontier.head_output_rows,
+            source_closed=all(cursor.end_of_input for cursor in frontier.source_cursors), finished=frontier.finished)
+        works = [work for work in image.cut.work_specs.values() if work.chunk is not None and work.chunk.domain_id == domain]
+        works.extend(work for work in frontier.ready_work if work.chunk.domain_id == domain)
+        positions = {}
+        for work in works:
+            position = work.chunk.split_ordinal, work.chunk.chunk_ordinal
+            if position < frontier.released_position:
+                raise DataflowError('FENCED', 'Released chunk appeared in the confirmed live window')
+            old = positions.get(position)
+            if old is None or state['stages'].index(work.stage_id) > state['stages'].index(old.stage_id):
+                positions[position] = work
+        for position, work in sorted(positions.items()):
+            chunk = work.chunk
+            entry = dict(position=position, chunk=chunk, work=work, source_ref=None, source_hold=None,
+                source_transfer=None, source_owner=None, source_accepted=True, producer=None, handoff=None)
+            value = completed.get(work.work_id)
+            if value is not None:
+                entry['handoff'] = image.cut.handoff_completions[work.work_id]
+                if work.stage_id == state['stages'][-1]:
+                    entry['completion'] = value
+                    role = 'retained' if work.work_id in frontier.retained_deliveries else 'completed'
+                    state[role][position] = entry
+                else:
+                    channel, = value.channels.values()
+                    entry['work'] = _work(ex, chunk, previous_stage=work.stage_id,
+                        producer_partition=work.partition_id, root=channel['root_ref'])
+                    state['ready'][position] = entry
+            else:
+                # Original active work resumes its saved cursor; never-started
+                # ready work opens its reliable root at zero through the same slot.
+                state['ready'][position] = entry
+            _hold(ex, entry, copies=2)
+        ranges = [work.chunk for work in positions.values()]
+        if frontier.building_chunks:
+            last = frontier.building_chunks[-1]
+            state['next_source'] = (last.split_ordinal, last.chunk_ordinal)
+            state['restored_building'] = last
+        elif ranges:
+            last = max(ranges, key=lambda chunk: (chunk.split_ordinal, chunk.chunk_ordinal))
+            state['next_source'] = ((last.split_ordinal + 1, 0) if last.last_in_split else
+                                    (last.split_ordinal, last.chunk_ordinal + 1))
+        else:
+            state['next_source'] = frontier.released_position
 
 
 def _hold(ex, value, *, copies=1):
@@ -121,7 +183,11 @@ def accept_ready(ex, event):
             raise DataflowError('FENCED', 'Repeated source ready changed its original material')
         _source_accept(ex, prior)
         return prior['work']
-    if (state['next_source'] != position or state['source_cursors'][chunk.start_cursor.split_id] != chunk.start_cursor
+    building = state.get('restored_building')
+    expected_start = (building.start_cursor if building is not None and
+        (building.split_ordinal, building.chunk_ordinal) == position else state['source_cursors'][chunk.start_cursor.split_id])
+    if (state['next_source'] != position or expected_start != chunk.start_cursor
+            or building is not None and chunk.end_cursor.next_sequence < building.end_cursor.next_sequence
             or state['source_closed']):
         raise DataflowError('FENCED', 'Source ready crossed its original continuous cursor')
     occupied = set(state['ready']) | set(state['active']) | set(state['completed']) | set(state['retained'])
@@ -154,6 +220,7 @@ def accept_ready(ex, event):
         entry['source_transfer'] = reply.operation_id
     state['ready'][position] = entry
     state['last_ready'] = entry
+    state.pop('restored_building', None)
     state['source_cursors'][chunk.start_cursor.split_id] = chunk.end_cursor
     state['next_source'] = ((chunk.split_ordinal + 1, 0) if chunk.last_in_split
                             else (chunk.split_ordinal, chunk.chunk_ordinal + 1))
@@ -165,7 +232,7 @@ def register_input(ex, work, lease, epoch):
     """07/15 reserved identity enters 11 before the original 08 assign command."""
     from demiflow.execution.contracts.transport import transfer_document
     policy = ex._physical.chunk_policies[work.chunk.domain_id]
-    if policy.handoff_mode != 'memory_incremental':
+    if policy.handoff_mode != 'memory_incremental' or all(type(ref) is ArtifactRef for ref in work.input_refs):
         return
     position = work.chunk.split_ordinal, work.chunk.chunk_ordinal
     entry = ex._chunk_domains[work.chunk.domain_id]['ready'][position]
@@ -194,7 +261,8 @@ def bind_input(ex, work, lease, epoch):
     entry = state['active'][position]
     if entry['work'] != work:
         raise DataflowError('FENCED', 'Chunk input lost its original ready work')
-    if ex._physical.chunk_policies[work.chunk.domain_id].handoff_mode != 'memory_incremental':
+    if (ex._physical.chunk_policies[work.chunk.domain_id].handoff_mode != 'memory_incremental'
+            or all(type(ref) is ArtifactRef for ref in work.input_refs)):
         return
     allocation, boot, producer_work, producer_epoch, partition = entry['producer']
     producer, receiver = ex._endpoints[allocation], ex._endpoints[lease.allocation_id]

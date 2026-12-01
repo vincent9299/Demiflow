@@ -127,8 +127,9 @@ class WorkerGraphRunner:
             getattr(executor.assignment, 'capture_cohort', ()))
         self._checkpoint_exact = (boundary is not None or
             work.partition_id in cohort and self._restore_contribution is None)
-        self._restored_finite_boundary = boundary
-        if boundary is not None:
+        chunk_boundary = boundary if boundary is not None and boundary['schema'] == 'demiflow.local_boundary.v3' else None
+        self._restored_finite_boundary = boundary if chunk_boundary is None else None
+        if boundary is not None and chunk_boundary is None:
             from demiflow.execution.exchange.boundary_prefix import next_boundary_prefix
             for item in boundary['inputs']:
                 if item['coverage']['kind'] == 'edge':
@@ -155,7 +156,7 @@ class WorkerGraphRunner:
             if physical.checkpoint_storage_bytes is not None else None)
         if windows is not None and work.stage_id in windows and work.partition_id in cohort:
             self._checkpoint_window = CheckpointWindow(windows[work.stage_id], wake=self.wake,
-                restore_cut_id=self._restore_contribution.cut_id if boundary is not None else None,
+                restore_cut_id=self._restore_contribution.cut_id if boundary is not None and chunk_boundary is None else None,
                 max_row_bytes=self.bounds.max_row_bytes)
         from demiflow.planning.dataflow_place import batch_carrier
         carrier = batch_carrier(executor._graph, physical)
@@ -276,10 +277,19 @@ class WorkerGraphRunner:
         self._chunk_output = None
         self._chunk_closed_ports = set()
         if work.chunk is not None:
-            self._finite_input.adopt_chunk(work)
+            cursor = None if chunk_boundary is None else chunk_boundary['chunk_state']['input_cursor']
+            # Kernel state owns any admitted pending members; read position
+            # must not be reset to processed position and invoke them twice.
+            self._finite_input.adopt_chunk(work,
+                restored_member=0 if cursor is None else cursor['member_index'],
+                restored_position=0 if cursor is None else cursor['frame_position'])
             if executor._output_specs:
                 from .chunk_output import ChunkOutput
                 self._chunk_output = ChunkOutput(self)
+                if chunk_boundary is not None:
+                    self._chunk_output.restore(chunk_boundary['chunk_state']['output'])
+        if chunk_boundary is not None:
+            executor._restored_boundary = None
 
     def _restore_terminal(self):
         contribution = self._restore_contribution

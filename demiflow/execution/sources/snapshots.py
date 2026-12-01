@@ -666,6 +666,7 @@ def open_source_reader(
     snapshot: SourceSnapshot, split: SourceSplit, *, cursor: SourceCursor | None,
     services: RuntimeServices, chunk_policy=None, put_peer=None,
     next_chunk_ordinal=0, consumed_through=-1, building=None, ready_refs=(),
+    restored_window=(), restore_frontier=None,
 ) -> SourceReader:
     """Assemble the frozen reader from the single source registry, verified by domain."""
     from demiflow.planning.dataflow_registry import source_registry
@@ -677,7 +678,15 @@ def open_source_reader(
     if chunk_policy is not None:
         from .chunk_reader import validate_chunk_source_open
         validate_chunk_source_open(snapshot, split, chunk_policy, bounds=services.bounds,
-            next_chunk_ordinal=next_chunk_ordinal, consumed_through=consumed_through, put_peer=put_peer)
+            next_chunk_ordinal=next_chunk_ordinal, consumed_through=consumed_through, put_peer=put_peer,
+            restored_window=restored_window, restore_frontier=restore_frontier, building=building,
+            cursor=cursor, store=services.store)
+
+    if (restore_frontier is not None and chunk_policy.handoff_mode == 'durable_incremental'
+            and next_chunk_ordinal - consumed_through - 1 >= chunk_policy.max_pending_chunks):
+        # Do not open a new durable building scope merely to reconstruct an
+        # occupied window. Its read-only adapter reopen is a separate owner step.
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Full durable source restore needs its original read-only reopen')
 
     # CSV's FileReader verifies the manifest and its assigned file once. A
     # worker opening a single split need not hash every file in the source.

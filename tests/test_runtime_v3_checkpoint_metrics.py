@@ -25,9 +25,9 @@ def test_original_frontier_counters_restore_owned_checkpoint_delta_once(tmp_path
     with interrupted_run(tmp_path/'run') as run, service(run) as (_,store,lease):
         raw=document({'schema':'demiflow.worker-frontier.v3','metrics':metrics})
         ref=store.put(iter([raw]),max_bytes=len(raw),media_type='application/json')
-        image=NS(contributions=tuple(NS(participant_id=compute_participant_id(stage.stage_id,'p0'),
+        image=NS(schema='demiflow.dataflow_recovery_image.v5',contributions=tuple(NS(participant_id=compute_participant_id(stage.stage_id,'p0'),
             operator_states={identity(['worker-frontier','p0']):ref}) for stage in stages))
-        execution=NS(_physical=NS(stages=stages),_store=store,_bounds=NS(max_state_bytes=4096),
+        execution=NS(_action=NS(_track_input_progress=True),_physical=NS(stages=stages),_store=store,_bounds=NS(max_state_bytes=4096),
             _graph=NS(sources=(source,)),_checkpoint_source_rows_only=False,
             _exchange=DeliveryExchange(),_last_edge_acks={},_policy=NS(checkpoint_rows=128))
         reads=[];original=store.read
