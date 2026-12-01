@@ -249,8 +249,8 @@ def normalize_arguments(kind, execution, arguments):
         if execution == "stream":
             result = normalize_stream_parameters(result, batch=kind == 'batch_map')
             result['execution'] = result.get('execution') or 'inline'
-        elif any(result.get(key) is not None for key in (
-                "concurrency", "queue_depth", "execution", "catch", "label", "callable_scope", "hard_timeout")):
+        elif kind == 'map':
+            result['row_result'] = 'mapping'
             result["concurrency"] = result.get("concurrency") or 1
             result["queue_depth"] = result.get("queue_depth") or result["concurrency"]
             result["execution"] = result.get("execution") or "inline"
@@ -320,7 +320,7 @@ def analyze_fields(kind, execution, arguments, *, inputs, callables, resources):
         if not all(json_type(f['type']) for f in schema.values()):
             raise ValueError('Forge value collection requires JSON scalar/list/record fields')
         return {'fields': {}, 'value_type': {**scalar('list'), 'item': {**scalar('record'), 'fields': schema}},
-                'driver': 'pull', 'input_driver': 'pull', 'cardinality': 'bounded', 'order': 'preserved'}
+                'driver': 'pull', 'input_driver': 'either', 'cardinality': 'bounded', 'order': 'preserved'}
     if kind == 'range':
         return {'fields': {'id': field(scalar('int'))}, 'driver': 'pull',
                 'cardinality': 'bounded', 'order': 'preserved'}
@@ -330,8 +330,7 @@ def analyze_fields(kind, execution, arguments, *, inputs, callables, resources):
             raise ValueError('Managed from_items requires a bounded row list')
         return {'fields': row_fields(declared['item']), 'driver': 'pull', 'cardinality': 'bounded', 'order': 'preserved'}
     returns = callables[0]["returns"] if callables else None
-    stream = (execution == "stream" or kind == "map" and
-              (arguments.get("execution") is not None or callables and callables[0].get('async')))
+    stream = execution == "stream" or kind == "map"
     if kind == "read_table":
         schema = resources["fields"]
         if arguments.get("columns"):

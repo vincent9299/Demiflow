@@ -1272,7 +1272,7 @@ class FlowChecker:
                         "callable_scope",
                     )
                 )
-                if lifecycle and not (streaming_options or kind == 'map' and description['async']):
+                if lifecycle and not (streaming_options or kind == 'map'):
                     self.fail(
                         "OP-07",
                         "Lifecycle hooks require the native streaming actor protocol",
