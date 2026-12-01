@@ -20,15 +20,14 @@ ROOT_EXPORTS = {
     'PipelineRunResult', 'PipelineExecutionTarget', 'PlatformRuntimeIdentity',
 }
 DATA_EXPORTS = {
-    'add_lance_columns',
-    'ensure_lance_vector_index', 'local_execution', 'from_items', 'from_iter',
+    'from_items', 'from_iter',
     'read_records', 'range', 'from_arrow', 'from_numpy', 'from_pandas',
     'read_parquet', 'read_json', 'read_csv', 'read_text', 'read_binary_files',
     'read_images', 'read_sql', 'read_datasource', 'read_lance',
-    'read_document_receipts', 'Dataset',
+    'Dataset',
     'MaterializedDataset', 'BlockMetadata', 'Datasource', 'ReadTask', 'Datasink', 'FileWriteTarget',
     'WriteResult', 'AbsMax', 'AggregateFnV2', 'Count', 'Max', 'Mean', 'Min',
-    'Std', 'Sum', 'require', 'schema',
+    'Std', 'Sum', 'schema',
     'FitRef', 'ModelSelection', 'TrainingRecipe', 'PredictorSpec',
 }
 PIPELINE_EXPORTS = {

@@ -1,4 +1,5 @@
-"""Generic import/index/history integrity; transport is Dataset.fetch."""
+"""Document import/index/history integrity through the ordinary write contract."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import asyncio
 from dataclasses import replace
 from pathlib import Path
@@ -11,8 +12,15 @@ from demiflow import data
 from demiflow.collect.contracts import DOCUMENT_RESULT
 from demiflow.collect.document_library import DocumentLibrary
 from demiflow.collect.documents import DocumentError,read_document,store_document
-from _row_capture import run_stream_rows as capture
+from _document_write_fixtures import LIMITS, document_rows
+from demiflow.execution import RunContext
 URL='https://source.example/page'
+
+@pytest.fixture(autouse=True)
+def execution(tmp_path):
+    with RunContext.start(tmp_path/'run', limits=LIMITS), _local_execution(workers=4, worker_mode='thread'):
+        yield
+
 
 @pytest.fixture
 def library(tmp_path):
@@ -29,11 +37,12 @@ def test_native_registration_copies_objects_and_fetch_uses_them(tmp_path,library
     ref=existing(tmp_path)
     alias='https://source.example/alternate'
     schema=pa.schema([('id',pa.string()),('registered',DOCUMENT_RESULT)])
-    stream=(data.from_items([{'id':'a','request':{'document_ref':ref,'aliases':[alias],
-                                              'source_id':'page:42','revision':'17'}}])
-        .register_documents(request='request',output='registered',library=library)
-        .save_lance(tmp_path/'registered.lance',schema=schema,key='id',stage='registered'))
-    rows,stats=capture(stream)
+    from demiflow.lance import LanceWriteSpec
+    stream = document_rows(data.from_items([{'id':'a','request':{'document_ref':ref,'aliases':[alias],
+        'source_id':'page:42','revision':'17'}}]), library, output='registered')
+    rows = (stream.select_columns(['id', 'registered']).write(
+        LanceWriteSpec(str(tmp_path/'registered.lance'), mode='create', schema=schema), mode='create')
+        .take_all(max_rows=1, max_bytes=256*1024))
     receipt=rows[0]['registered']
     assert receipt['document_ref']['uri'].startswith(Path(library.object_directory).as_uri())
     assert receipt['acquisition']['revision']=='17' and receipt['acquisition']['origin']=='import'
@@ -62,8 +71,8 @@ def test_old_import_freshness_exact_aliases_and_parser_identity(tmp_path,library
 
 def test_import_failure_no_index_and_limits_are_not_silently_relaxed(tmp_path,library):
     ref=existing(tmp_path)
-    rows,_=capture(data.from_items([{'request':{'document_ref':ref}}])
-        .register_documents(request='request',output='out',library=library,max_bytes=1))
+    rows = document_rows(data.from_items([{'request':{'document_ref':ref}}]), library,
+        output='out', max_bytes=1).take_all(max_rows=1, max_bytes=256*1024)
     assert rows[0]['out']['status']=='invalid_document'
     assert not Path(library.index_path).exists()
     receipt=library.register({'document_ref':ref},max_bytes=1000,max_document_bytes=10000)
@@ -133,9 +142,11 @@ def test_index_publish_waits_for_writer_and_honors_timeout(tmp_path, library):
 
 
 def test_lazy_declaration_and_strict_configuration(tmp_path,library):
-    graph=data.from_items([]).register_documents(request='request',output='out',library=library)
-    from demiflow.data.plan import RegisterDocumentsOp
-    assert isinstance(graph._plan.operations[-1],RegisterDocumentsOp)
+    from demiflow.collect import DocumentLibraryTarget
+    from demiflow.data.plan import WriteOp
+    graph = data.from_items([]).write(DocumentLibraryTarget(library, 'request'),
+        mode='write', commit_scope='batch', output_ref='out')
+    assert type(graph._plan.operations[-1]) is WriteOp
     assert not Path(library.index_path).parent.exists()
     for kw in ({'policy':'guess'},{'max_age_s':0},{'lock_timeout_s':float('inf')},{'parser_versions':[]}):
         with pytest.raises(ValueError):replace(library,**kw)

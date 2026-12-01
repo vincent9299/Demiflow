@@ -205,10 +205,17 @@ def _run_dataset_action(request: ActionRequest, *, after_prepare=None) -> object
     from demiflow.execution.action_driver.services import resolve_action_runtime
     from demiflow.execution.journal.run_telemetry import record_execution_metadata
     policy, bounds = resolve_action_runtime(request)
-    if after_prepare is None:
-        handle = execute_action(request, policy=policy, bounds=bounds)
-    else:
-        handle = execute_action(request, policy=policy, bounds=bounds, after_prepare=after_prepare)
+    try:
+        if after_prepare is None:
+            handle = execute_action(request, policy=policy, bounds=bounds)
+        else:
+            handle = execute_action(request, policy=policy, bounds=bounds, after_prepare=after_prepare)
+    except BaseException as error:
+        from demiflow.execution.operator_bindings.failures import restore_operator_failure
+        restored = restore_operator_failure(error)
+        if restored is error:
+            raise
+        raise restored from None
     from demiflow.execution.outputs.terminals import deliver_action_result
     from demiflow.execution.contracts.dataflow import DELIVERY_LIMIT
     def observed(iterator):

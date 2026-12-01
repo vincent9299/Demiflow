@@ -1,4 +1,5 @@
 """Real HTTPS streaming with an independent COS signature verifier; no cloud I/O."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from contextlib import contextmanager
 import datetime
 import hashlib
@@ -125,7 +126,7 @@ def test_tls_failed_connection_close_does_not_close_another_live_request(tmp_pat
             await original_close(stream)
             if port==tls_port:closed.set()
         monkeypatch.setattr(AnyIOStream,'aclose',observe)
-        with RunContext.start(tmp_path/'run') as run,data.local_execution(workers=1,partitions=1,worker_mode='thread'):
+        with RunContext.start(tmp_path/'run') as run,_local_execution(workers=1,partitions=1,worker_mode='thread'):
             rows=data.from_items([{'request':{'uri':uri}} for uri in (url+'/body','cos://fixture-bucket/item')]).map_fetch(
                 policy=policy(endpoint,cert,monkeypatch),concurrency=2).take_all(max_rows=2,max_bytes=65536)
             by_uri={row['request']['uri']:row['result'] for row in rows}
@@ -150,7 +151,7 @@ def test_tls_close_without_confirmation_keeps_original_unknown_attempt(tmp_path,
     with cos_origin(tmp_path,expired=True) as (endpoint,cert,_,seen):
         monkeypatch.setattr(AnyIOStream,'aclose',lose_confirmation)
         with pytest.raises(DataflowError,match='no confirmed transport drain'):
-            with RunContext.start(tmp_path/'run') as run,data.local_execution(workers=1,partitions=1,worker_mode='thread'):
+            with RunContext.start(tmp_path/'run') as run,_local_execution(workers=1,partitions=1,worker_mode='thread'):
                 try:
                     data.from_items([{'request':{'uri':'cos://fixture-bucket/item'}}]).map_fetch(
                         concurrency=1,policy=policy(endpoint,cert,monkeypatch)).take_all(max_rows=1,max_bytes=65536)

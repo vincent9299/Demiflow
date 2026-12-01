@@ -1,3 +1,4 @@
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from types import SimpleNamespace
 import weakref
 
@@ -202,7 +203,7 @@ def test_public_fixed_lance_exclusion_needs_no_datafusion(tmp_path, monkeypatch)
     memory = 64 << 20
     with RunContext.start(tmp_path / 'run', limits={
             'memory_bytes': memory, 'max_row_bytes': 65536, 'max_batch_bytes': 2 << 20,
-    }) as run, data.local_execution(workers=2, partitions=1, worker_mode='thread', memory_bytes=memory):
+    }) as run, _local_execution(workers=2, partitions=1, worker_mode='thread', memory_bytes=memory):
         dataset = data.read_lance(left, version=1).exclude_keys(data.read_lance(right, version=1), on='k')
         assert list(dataset.iter_rows()) == expected
         physical = load_sealed_plan(run.directory, 'action-1', version='v3')['physical']

@@ -23,7 +23,7 @@ class _Discard:
 
 
 def _match_declared_targets(outputs, targets):
-    """An explicit output grant must match exactly one compiled Lance WriteOp."""
+    """Explicit output permissions match one passive or compiled native target."""
     if not targets:
         return
     actual={output['uri']:output for output in outputs}
@@ -69,6 +69,16 @@ def inspect_submission(root, *, table_resolver, entry, parameters, limits, expli
     sources = PythonSources(root, shared_imports=shared.importer)
     module = sources.entry_module(target)
     arguments, tables, targets, _ = resolve_arguments(root, control, parameters, table_resolver=table_resolver)
+    from .sequence_permissions import inspect_permissions, pin_passive_sources, permitted_outputs
+    permissions, passive = inspect_permissions(root, entry, arguments, tables, targets, control=control)
+    # The historical checker is deliberately narrower than real compilation.
+    # An incomplete report never grants another action. Existing single-action
+    # admission remains its exact captured graph with the original runtime cap.
+    sequence = permissions is not None and len(permissions['actions']) > 1
+    if sequence:
+        pin_passive_sources(sources, passive)
+        permitted = permitted_outputs(permissions)
+        _match_declared_targets(permitted, targets)
     reads = set()
     managed_paths = set(shared.paths.values())
     tracking = [False]
@@ -112,8 +122,27 @@ def inspect_submission(root, *, table_resolver, entry, parameters, limits, expli
     finally:
         tracking[0] = False
     sources.verify()
-    _match_declared_targets(captured.submission['outputs'], targets)
+    contract = captured.submission
+    if sequence:
+        from demiflow.execution.host.inspection import NATIVE_SEQUENCE_SUBMISSION_FORMAT
+        if permissions['actions'][0]['kind'] != contract['kind']:
+            raise ForgeError('First compiled consumption differs from its passive permission')
+        expected = [row for row in permitted if row['parent_action_id'] == contract['action_id']]
+        actual = [{key: value for key, value in row.items() if key not in {'node_id', 'occurrence_id'}}
+                  for row in contract['outputs']]
+        expected = [{key: value for key, value in row.items() if key != 'permission_ref'} for row in expected]
+        if actual != expected:
+            raise ForgeError('First compiled write differs from its passive target permission')
+        contract = {**contract, 'format': NATIVE_SEQUENCE_SUBMISSION_FORMAT, 'permissions': permissions}
+    else:
+        _match_declared_targets(contract['outputs'], targets)
     resources = _read_root_bindings(root, control, captured.submission)
+    if sequence:
+        for name, resource in passive['binding']['resources'].items():
+            if name in resources and resources[name] != resource:
+                raise ForgeError('Passive and captured resource bindings differ')
+            resources[name] = resource
+        reads.update(root / name for name in passive['binding']['sources'] if not name.endswith('.py'))
     for path in sorted(reads):
         name = path.relative_to(root).as_posix()
         if name in sources.digests or not path.is_file():
@@ -126,10 +155,11 @@ def inspect_submission(root, *, table_resolver, entry, parameters, limits, expli
         resources['objects-' + str(index)] = dict(kind='objects', root=path, access='write')
     result = dict(format=FORMAT, status='compiled', entry=entry,
         **{k: view[k] for k in ('nodes', 'edges', 'value_edges', 'actions', 'operators') if k in view},
-        native_contract=captured.submission, native_dag=view['dag'], native_details=details,
+        native_contract=contract, native_dag=view['dag'], native_details=details,
         pipeline_detail=pipeline,
         observation_instances=view['observations'], diagnostics=[],
-        coverage=dict(execution='not_run', scope='first_action'),
+        coverage=dict(execution='not_run', scope='first_action',
+                      **({'remaining_actions': 'passive_permissions_only'} if sequence else {})),
         binding=dict(entry=entry, source_root=str(root),
             source_entry=target.relative_to(root).as_posix() + ':' + symbol,
             sources=sources.digests, resources=resources, arguments=arguments,
@@ -157,15 +187,20 @@ def prepare(root, entry, *, parameters, limits, metadata, declared_outputs=None,
     declared_by_uri={value['uri']:(name,value) for name,value in declared_outputs.items()}
     if len(declared_by_uri)!=len(declared_outputs):
         raise ForgeError('Each output target must have one declaration')
-    _match_declared_targets(report['native_contract']['outputs'],
+    from demiflow.execution.host.inspection import NATIVE_SEQUENCE_SUBMISSION_FORMAT
+    from .sequence_permissions import permitted_outputs
+    contract = report['native_contract']
+    sequence = contract['format'] == NATIVE_SEQUENCE_SUBMISSION_FORMAT
+    target_outputs = permitted_outputs(contract['permissions']) if sequence else contract['outputs']
+    _match_declared_targets(target_outputs,
         {uri:value for uri,(_,value) in declared_by_uri.items()})
     outputs = {}
-    for index, output in enumerate(report['native_contract']['outputs']):
+    for index, output in enumerate(target_outputs):
         uri = ws.no_symlinks(Path(output['uri']))
         from demiflow.execution.host.inspection import prepare_write_target
         grant = prepare_write_target(output)
-        # The compiled occurrence owns the target and grant. Explicit names,
-        # catalog metadata and allowed location remain the host's presentation.
+        # A v3 target permission has no compiled occurrence yet. Explicit
+        # names, catalog metadata and allowed location remain host facts.
         declared=declared_by_uri.get(str(uri))
         if declared is not None:
             name,spec=declared
@@ -190,9 +225,10 @@ def prepare(root, entry, *, parameters, limits, metadata, declared_outputs=None,
         info.update(supplied)
         if any(type(v) is not str or not v or v!=v.strip() or len(v)>128 for v in info.values()):
             raise ForgeError('Invalid native output metadata')
-        outputs[name] = {**info, **output, **location, 'action_id': output['node_id'],
+        outputs[name] = {**info, **output, **location,
+            'action_id': output['permission_ref'] if sequence else output['node_id'],
             'allocation_root': str(uri if uri.parent.exists() else uri.parent),
-            'publication': 'graph_write_v1'}
+            'publication': 'graph_write_permission_v1' if sequence else 'graph_write_v1'}
         report['binding']['targets'][str(uri)] = grant
     if metadata.keys() - outputs.keys():
         raise ForgeError('Unknown native output metadata')

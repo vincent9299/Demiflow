@@ -1,4 +1,5 @@
 """Optional asynchronous capture cannot make a valid ordinary SDK run fail."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import pytest
 
 from demiflow import data
@@ -29,7 +30,7 @@ def observe_plan(monkeypatch):
 @pytest.mark.parametrize('rows', [2, 8])
 def test_default_small_range_keeps_ordinary_execution_when_capture_proof_cannot_fit(tmp_path, monkeypatch, rows):
     plans = observe_plan(monkeypatch)
-    with RunContext.start(tmp_path / 'run'), data.local_execution(worker_mode='thread'):
+    with RunContext.start(tmp_path / 'run'), _local_execution(worker_mode='thread'):
         assert data.range(rows).take_all(max_rows=rows, max_bytes=65536) == [{'id': i} for i in range(rows)]
     assert plans and all(plan.checkpoint_storage_bytes is None for plan in plans)
     assert all(stage.resident_bytes <= plan.bounds.max_resident_bytes for plan in plans for stage in plan.stages)
@@ -48,7 +49,7 @@ def test_small_row_controlled_scalar_still_has_real_async_window(tmp_path, monke
         graphs.append(execution._graph)
         return result
     monkeypatch.setattr(DataflowExecution, 'prepare', inspect)
-    with RunContext.start(tmp_path / 'run', limits=limits), data.local_execution(workers=8, partitions=1, worker_mode='thread'):
+    with RunContext.start(tmp_path / 'run', limits=limits), _local_execution(workers=8, partitions=1, worker_mode='thread'):
         rows = data.range(8).map(identity_row, concurrency=1, node_concurrency=1).take_all(max_rows=8, max_bytes=65536)
     assert rows == [{'id': i} for i in range(8)]
     assert plans and all(plan.checkpoint_storage_bytes is not None for plan in plans)
@@ -61,7 +62,7 @@ def test_small_row_controlled_scalar_still_has_real_async_window(tmp_path, monke
 def test_optional_budget_fallback_does_not_weaken_actual_single_row_limit(tmp_path):
     limits = dict(max_row_bytes=4096, max_batch_bytes=4096)
     with pytest.raises(DataflowError) as failure:
-        with RunContext.start(tmp_path / 'run', limits=limits), data.local_execution(worker_mode='thread'):
+        with RunContext.start(tmp_path / 'run', limits=limits), _local_execution(worker_mode='thread'):
             data.range(1).map(too_wide_row, concurrency=1, node_concurrency=1).take_all(max_rows=1, max_bytes=65536)
     assert failure.value.code == 'BUDGET_EXCEEDED'
 
@@ -79,7 +80,7 @@ def test_optional_capture_cohort_that_exceeds_memory_keeps_original_whole_plan(t
     limits = dict(checkpoint_rows=2, max_scratch_bytes=64 * 1024**2,
                   max_state_bytes=1024**2, max_control_bytes=1024**2,
                   max_row_bytes=4096, max_batch_bytes=4096)
-    with RunContext.start(tmp_path / 'run', limits=limits), data.local_execution(
+    with RunContext.start(tmp_path / 'run', limits=limits), _local_execution(
             workers=8, partitions=1, worker_mode='thread', memory_bytes=70 * 1024**2):
         rows = data.range(8).map(identity_row, concurrency=1, node_concurrency=1).take_all(max_rows=8, max_bytes=65536)
     assert rows == [{'id': i} for i in range(8)]

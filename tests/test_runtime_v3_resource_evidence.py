@@ -1,4 +1,5 @@
 """Provider exit proofs stay resolvable inside deep real workspace paths."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 from pathlib import Path
 import pytest
@@ -27,7 +28,7 @@ def test_real_deep_run_confirms_cleanup_with_bounded_resolvable_evidence(tmp_pat
     monkeypatch.setattr(provider_class,'ensure_absent',capture)
     root=tmp_path/('project-'+'x'*90)/('workspace-'+'y'*90)/'.forge'/'runs'/'run'
     assert len(str(root))>256
-    with RunContext.start(root), data.local_execution(workers=1,worker_mode=mode):
+    with RunContext.start(root), _local_execution(workers=1,worker_mode=mode):
         assert data.from_items([{'n':0},{'n':1}]).map(lambda row:row).take_all(max_rows=1_000_000, max_bytes=1024**3)==[{'n':0},{'n':1}]
     assert proofs
     for provider,exact,proof in tuple(proofs):

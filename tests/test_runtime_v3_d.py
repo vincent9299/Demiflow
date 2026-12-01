@@ -1,15 +1,10 @@
-"""Lane D unit contract tests (C08/C12, gate G-D).
+"""Lane D contracts through the current production modules.
 
-These exercise the REAL lane-D symbols (dataflow_checkpoint / dataflow_sinks /
-dataflow_seal) over the REAL native RunJournal / CommitCoordinator / RunContext /
-StateArtifacts / chain.plan_code_pin / identity_bridge. Cross-lane dependencies that
-have not landed in this worktree (lane C DTOs/codec/errors, lane W history, lane H
-store) are provided as strict spec-bound test-domain fakes installed into
-sys.modules before the production imports; production code carries no fallback.
-
-IL012: every test process asserts demiflow and the loaded submodules resolve to
-this worktree. V018: the D004 crash matrix truly kills a child process at native
-fault points and reconciles in a fresh process. No GPU/multi-host/PostgreSQL claims.
+Checkpoint/output cases use the original RunJournal, CommitCoordinator,
+RunArtifactStore, sealed plans, authenticated work and completion wire. Bounded
+component stores remain explicit fixtures; a missing production import fails.
+D004 kills real child processes at native publication fault points and recovers
+in fresh processes. Every process verifies its fixed worktree import identity.
 """
 from __future__ import annotations
 from demiflow.execution.checkpoint.coordinator import ack_source_claims
@@ -20,7 +15,7 @@ import os
 import subprocess
 import sys
 import types
-from dataclasses import asdict, dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -32,518 +27,8 @@ import demiflow  # noqa: E402
 assert Path(demiflow.__file__).resolve().is_relative_to(WORKTREE), demiflow.__file__
 
 
-def _real_module_available(name):
-    import importlib
-    try:
-        importlib.import_module(name)
-    except ImportError:
-        return False
-    return True
-
-
-def _install_fakes():
-    """Install spec-bound cross-lane fakes only where the real module is absent."""
-    if _real_module_available("demiflow.execution.contracts.dataflow"):
-        return
-    import demiflow.execution.contracts as contracts_pkg
-    from demiflow.execution.contracts.recovery_contract import identity
-
-    dto = types.ModuleType("demiflow.execution.contracts.dataflow")
-
-    def dc(cls):
-        return dataclass(frozen=True)(cls)
-
-    @dc
-    class ArtifactRef:
-        digest: str
-        size_bytes: int
-        store_id: str
-        key: str
-        media_type: str
-
-    @dc
-    class Bounds:
-        max_nodes: int
-        max_edges: int
-        max_partitions: int
-        max_depth: int
-        max_control_bytes: int
-        max_row_bytes: int
-        max_batch_bytes: int
-        max_resident_bytes: int
-        max_spill_bytes: int
-        max_state_bytes: int
-        max_pending_events: int
-        max_open_files: int
-        max_output_rows: int
-        timeout_ms: int
-
-    @dc
-    class InputPort:
-        name: str
-        requirement: str
-        ordering: str
-        schema_ref: object
-
-    @dc
-    class KernelSpec:
-        kind: str
-        implementation_ref: object
-        configuration: object
-        inputs: tuple
-        state: str
-        effect: str
-        resource_role: str
-        profile: object
-        output_bound_bytes: int
-        mergeable: bool
-
-    @dc
-    class GraphNode:
-        occurrence_id: str
-        semantic_id: str
-        kind: str
-        kernel: object
-        program_ref: object
-        shared_token: str
-
-    @dc
-    class GraphEdge:
-        edge_id: str
-        producer: str
-        output_port: str
-        consumer: str
-        input_port: str
-
-    @dc
-    class DataflowGraph:
-        schema: str
-        action_id: str
-        dag_id: str
-        nodes: tuple
-        edges: tuple
-        terminals: tuple
-        sources: tuple
-
-    @dc
-    class SourceSnapshot:
-        source_id: str
-        kind: str
-        immutable_identity: object
-        finite: bool
-        replay: str
-        manifest_ref: object
-
-    @dc
-    class SourceSplit:
-        split_id: str
-        source_id: str
-        locator: object
-        start_cursor: object
-        estimated_bytes: object
-        required_domain: str
-
-    @dc
-    class SourceCursor:
-        split_id: str
-        offset: object
-        next_sequence: int
-        end_of_input: bool
-        lease_ref: object
-        pending_refs: tuple
-
-    @dc
-    class Record:
-        record_id: str
-        source_position: object
-        payload_ref: object
-        inline: object
-        encoded_bytes: int
-        sequence: int
-
-    @dc
-    class StageSpec:
-        stage_id: str
-        occurrences: tuple
-        partitions: tuple
-        profile: object
-        replica_min: int
-        replica_target: int
-        replica_max: int
-        resident_bytes: int
-        output_bytes: int
-        state_bytes: int
-        kernel_refs: tuple
-
-    @dc
-    class ExchangeSpec:
-        channel_id: str
-        edge_id: str
-        producer_partitions: tuple
-        consumer_partitions: tuple
-        mode: str
-        routing: str
-        keys: tuple
-        scope_id: object
-        route_epoch: int
-        credit_rows: int
-        credit_bytes: int
-        storage_bytes: int
-        read_domain: str
-        reason: str
-
-    @dc
-    class RuntimePolicy:
-        provider: str
-        durability: str
-        default_partitions: int
-        max_replicas: int
-        fusion: bool
-        checkpoint_rows: int
-        checkpoint_interval_ms: int
-        fairness_quantum_bytes: int
-        control_timeout_ms: int
-        store_id: str
-        required_recovery: str
-
-    @dc
-    class ResidencyPlan:
-        simultaneous_groups: tuple
-        control_reserved_bytes: int
-        consumer_reserved_slots: int
-        required_spill_bytes: int
-
-    @dc
-    class FiniteScope:
-        scope_id: str
-        generation: int
-        membership: tuple
-        completion_condition: str
-
-    @dc
-    class PhysicalDataflow:
-        schema: str
-        dag_id: str
-        plan_id: str
-        plan_revision: int
-        stages: tuple
-        exchanges: tuple
-        residency: object
-        scopes: tuple
-        sources: tuple
-        splits: tuple
-        policy: object
-        bounds: object
-        recovery: str
-        limitations: tuple
-        constants_ref: object
-
-    @dc
-    class SealedExecution:
-        logical_ref: object
-        physical_ref: object
-        programs: tuple
-        code_pin_ref: object
-        identity_bridge_ref: object
-        source_refs: tuple
-        constants_ref: object
-
-    @dc
-    class CutRequest:
-        cut_id: str
-        sequence: int
-        plan_revision: int
-        route_epoch: int
-        participants: tuple
-        final: bool
-
-    @dc
-    class CutContribution:
-        cut_id: str
-        participant_id: str
-        boot_id: str
-        sources: tuple
-        operator_states: object
-        channels: object
-        buffers: tuple
-        effects: tuple
-        sinks: object
-        final: bool
-
-    @dc
-    class RecoveryImage:
-        commit_id: str
-        cut: object
-        contributions: tuple
-        confirmed_sinks: object
-        source_vector: tuple
-
-    @dc
-    class ProgramDeclaration:
-        occurrence_id: str
-        callable_spec: object
-        source_spec: object
-        action_program: object
-        code_identity: object
-
-    @dc
-    class CompiledDataflow:
-        graph: object
-        declarations: tuple
-
-    @dc
-    class LoadedProgram:
-        kind: str
-        value: object
-        digest: str
-
-    @dc
-    class ActionProgram:
-        name: str
-        kind: str
-        value: object
-
-    @dc
-    class WorkerLease:
-        allocation_id: str
-        boot_id: str
-        stage_id: str
-        partition_ids: tuple
-        host_id: str
-        endpoint_ref: str
-        grant_ref: object
-        expires_at_ms: int
-
-    @dc
-    class WorkerAssignment:
-        schema: str
-        run_id: str
-        action_id: str
-        attempt: int
-        fence: str
-        plan_id: str
-        plan_revision: int
-        lease: object
-        sealed: object
-        stages: tuple
-        inputs: tuple
-        outputs: tuple
-        source_splits: tuple
-        restore_refs: tuple
-        bounds: object
-
-    @dc
-    class DriverServices:
-        action: object
-        journal_service: object
-        store: object
-        resources: object
-        policy: object
-        bounds: object
-        hosts: tuple
-        clock_ms: object
-
-    @dc
-    class RuntimeServices:
-        store: object
-        journal: object
-        bounds: object
-        assignment: object
-        clock_ms: object
-        check_stop: object
-        constants: object
-        programs: object
-
-    @dc
-    class CapabilityReport:
-        supported: bool
-        reasons: tuple
-        recovery: str
-        required_domains: tuple
-        required_profiles: tuple
-
-    @dc
-    class HistoricalBinding:
-        schema_version: str
-        original_plan_ref: object
-        original_code_pin_ref: object
-        compatible: bool
-        reason: object
-        restore_image: object
-
-    for name, obj in list(locals().items()):
-        if isinstance(obj, type) and obj.__module__ == dto.__name__:
-            setattr(dto, name, obj)
-    # The dataclass decorator rebinds __module__ to this test module; fix it so
-    # the registry above also catches them via explicit export below.
-    for name in ["ArtifactRef", "Bounds", "InputPort", "KernelSpec", "GraphNode",
-                 "GraphEdge", "DataflowGraph", "SourceSnapshot", "SourceSplit",
-                 "SourceCursor", "Record", "StageSpec", "ExchangeSpec",
-                 "RuntimePolicy", "ResidencyPlan", "FiniteScope", "PhysicalDataflow",
-                 "SealedExecution", "CutRequest", "CutContribution", "RecoveryImage",
-                 "ProgramDeclaration", "CompiledDataflow", "LoadedProgram",
-                 "ActionProgram", "WorkerLease", "WorkerAssignment", "DriverServices",
-                 "RuntimeServices", "CapabilityReport", "HistoricalBinding"]:
-        setattr(dto, name, locals()[name])
-    sys.modules[dto.__name__] = dto
-    setattr(contracts_pkg, "dataflow", dto)
-
-    # -- codec (C001/C002/C004/C005) --
-    codec = types.ModuleType("demiflow.execution.contracts.dataflow_codec")
-
-    def _ref(x):
-        return ArtifactRef(**x) if x is not None else None
-
-    def _logical_proj(obj):
-        if isinstance(obj, dict):
-            if set(obj) == {"digest", "size_bytes", "store_id", "key", "media_type"}:
-                return {"digest": obj["digest"], "size_bytes": obj["size_bytes"],
-                        "media_type": obj["media_type"]}
-            return {k: _logical_proj(v) for k, v in obj.items()}
-        if isinstance(obj, list):
-            return [_logical_proj(v) for v in obj]
-        return obj
-
-    def compute_graph_digest(graph):
-        return identity(["dataflow-dag-v3", graph.action_id,
-                         [[n.occurrence_id, n.semantic_id, n.kind, n.shared_token] for n in graph.nodes],
-                         [[e.edge_id, e.producer, e.output_port, e.consumer, e.input_port] for e in graph.edges],
-                         list(graph.terminals), list(graph.sources)])
-
-    def compute_physical_digest(physical):
-        proj = _logical_proj(asdict(physical))
-        proj.pop("plan_id", None)
-        return identity(["dataflow-physical-v3", proj])
-
-    def _graph_from_dict(d):
-        nodes = []
-        for n in d["nodes"]:
-            k = n["kernel"]
-            kernel = KernelSpec(kind=k["kind"], implementation_ref=_ref(k["implementation_ref"]),
-                                configuration=k["configuration"],
-                                inputs=tuple(InputPort(name=i["name"], requirement=i["requirement"],
-                                                       ordering=i["ordering"], schema_ref=_ref(i["schema_ref"]))
-                                             for i in k["inputs"]),
-                                state=k["state"], effect=k["effect"], resource_role=k["resource_role"],
-                                profile=k["profile"], output_bound_bytes=k["output_bound_bytes"],
-                                mergeable=k["mergeable"])
-            nodes.append(GraphNode(occurrence_id=n["occurrence_id"], semantic_id=n["semantic_id"],
-                                   kind=n["kind"], kernel=kernel, program_ref=_ref(n["program_ref"]),
-                                   shared_token=n["shared_token"]))
-        return DataflowGraph(schema=d["schema"], action_id=d["action_id"], dag_id=d["dag_id"],
-                             nodes=tuple(nodes), edges=tuple(GraphEdge(**e) for e in d["edges"]),
-                             terminals=tuple(d["terminals"]), sources=tuple(d["sources"]))
-
-    def _physical_from_dict(d):
-        stages = tuple(StageSpec(stage_id=s["stage_id"], occurrences=tuple(s["occurrences"]),
-                                 partitions=tuple(s["partitions"]), profile=s["profile"],
-                                 replica_min=s["replica_min"], replica_target=s["replica_target"],
-                                 replica_max=s["replica_max"], resident_bytes=s["resident_bytes"],
-                                 output_bytes=s["output_bytes"], state_bytes=s["state_bytes"],
-                                 kernel_refs=tuple(_ref(r) for r in s["kernel_refs"])) for s in d["stages"])
-        exchanges = tuple(ExchangeSpec(**e) for e in d["exchanges"])
-        sources = tuple(SourceSnapshot(source_id=s["source_id"], kind=s["kind"],
-                                       immutable_identity=s["immutable_identity"], finite=s["finite"],
-                                       replay=s["replay"], manifest_ref=_ref(s["manifest_ref"]))
-                        for s in d["sources"])
-        splits = tuple(SourceSplit(**s) for s in d["splits"])
-        policy = RuntimePolicy(**d["policy"])
-        bounds = Bounds(**d["bounds"])
-        residency = ResidencyPlan(simultaneous_groups=tuple(tuple(g) for g in d["residency"]["simultaneous_groups"]),
-                                  control_reserved_bytes=d["residency"]["control_reserved_bytes"],
-                                  consumer_reserved_slots=d["residency"]["consumer_reserved_slots"],
-                                  required_spill_bytes=d["residency"]["required_spill_bytes"])
-        scopes = tuple(FiniteScope(scope_id=s["scope_id"], generation=s["generation"],
-                                   membership=tuple(s["membership"]), completion_condition=s["completion_condition"])
-                       for s in d["scopes"])
-        return PhysicalDataflow(schema=d["schema"], dag_id=d["dag_id"], plan_id=d["plan_id"],
-                                plan_revision=d["plan_revision"], stages=stages, exchanges=exchanges,
-                                residency=residency, scopes=scopes, sources=sources, splits=splits,
-                                policy=policy, bounds=bounds, recovery=d["recovery"],
-                                limitations=tuple(d["limitations"]), constants_ref=_ref(d["constants_ref"]))
-
-    def encode_wire(value, *, type_name, bounds):
-        if type_name == "DataflowGraph":
-            assert isinstance(value, DataflowGraph)
-            proj = asdict(value)
-        elif type_name == "PhysicalDataflow":
-            assert isinstance(value, PhysicalDataflow)
-            proj = asdict(value)
-        else:
-            raise AssertionError("unsupported wire type " + type_name)
-        raw = json.dumps(proj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        if len(raw) > bounds.max_control_bytes:
-            raise AssertionError("wire exceeds budget")
-        return raw
-
-    def decode_wire(raw, *, type_name, bounds):
-        if len(raw) > bounds.max_control_bytes:
-            raise AssertionError("wire exceeds budget")
-        d = json.loads(raw)
-        if type_name == "DataflowGraph":
-            return _graph_from_dict(d)
-        if type_name == "PhysicalDataflow":
-            return _physical_from_dict(d)
-        raise AssertionError("unsupported wire type " + type_name)
-
-    codec.encode_wire = encode_wire
-    codec.decode_wire = decode_wire
-    codec.compute_graph_digest = compute_graph_digest
-    codec.compute_physical_digest = compute_physical_digest
-    sys.modules[codec.__name__] = codec
-    setattr(contracts_pkg, "dataflow_codec", codec)
-
-    # -- errors (C006) --
-    errors = types.ModuleType("demiflow.execution.contracts.dataflow_errors")
-
-    class DataflowError(Exception):
-        def __init__(self, code, message, *, retryable=False, context=None):
-            self.code = code
-            self.message = message
-            self.retryable = retryable
-            self.context = dict(context or {})
-            super().__init__(message)
-
-    errors.DataflowError = DataflowError
-    sys.modules[errors.__name__] = errors
-    setattr(contracts_pkg, "dataflow_errors", errors)
-
-    # -- history (W001/W002/W003) --
-    history = types.ModuleType("demiflow.execution.journal.dataflow_history")
-    history.state = {"binding": None, "supported": True, "image": None}
-
-    def load_execution_version(directory, action_id, *, max_bytes):
-        b = history.state["binding"]
-        if b is None:
-            b = HistoricalBinding(schema_version="v2", original_plan_ref=None,
-                                  original_code_pin_ref=None, compatible=False,
-                                  reason="legacy", restore_image=None)
-        return b
-
-    def validate_resume_compatibility(binding, *, current_runtime, store):
-        return CapabilityReport(supported=history.state["supported"],
-                                reasons=() if history.state["supported"] else ("legacy incompatible",),
-                                recovery="checkpoint", required_domains=(), required_profiles=())
-
-    def translate_native_checkpoint(binding, *, store, bounds):
-        if history.state["image"] is None:
-            raise DataflowError("INCOMPATIBLE_HISTORY", "no historical image")
-        return history.state["image"]
-
-    history.load_execution_version = load_execution_version
-    history.validate_resume_compatibility = validate_resume_compatibility
-    history.translate_native_checkpoint = translate_native_checkpoint
-    sys.modules[history.__name__] = history
-    recovery_history = types.ModuleType("demiflow.execution.checkpoint.history")
-    recovery_history.validate_resume_compatibility = validate_resume_compatibility
-    recovery_history.translate_native_checkpoint = translate_native_checkpoint
-    sys.modules[recovery_history.__name__] = recovery_history
-
-
-_install_fakes()
-
 from demiflow.execution.contracts.dataflow import (  # noqa: E402
-    ArtifactRef, Bounds, CompiledDataflow, CutContribution, DataflowGraph, DriverServices,
+    ArtifactRef, Bounds, CompiledDataflow, DataflowGraph, DriverServices,
     ExchangeSpec, GraphEdge, GraphNode, KernelSpec, LoadedProgram, PhysicalDataflow,
     ProgramDeclaration, Record, RecoveryImage, ResidencyPlan, RuntimePolicy, RuntimeServices,
     SourceCursor, SourceSnapshot, SourceSplit, StageSpec, WorkerAssignment, WorkerLease,
@@ -556,10 +41,10 @@ from demiflow.execution.checkpoint import coordinator as ckpt  # noqa: E402
 from demiflow.execution.outputs import sinks  # noqa: E402
 from demiflow.execution.seal import plan as seal  # noqa: E402
 from demiflow.execution.checkpoint import commit as commit_module  # noqa: E402
-from demiflow.execution.contracts.recovery_contract import RunRef, SourcePosition, document, identifier, identity
+from demiflow.execution.contracts.recovery_contract import RunRef, SourcePosition, document, identity
 from demiflow.execution.pipeline.run_context import RunAction, RunContext  # noqa: E402
 from demiflow.execution.journal.run_journal import RunJournal  # noqa: E402
-from demiflow.data.datasink import Datasink, WriteContext  # noqa: E402
+from demiflow.data.datasink import Datasink  # noqa: E402
 from demiflow.data.plan import CallableSpec  # noqa: E402
 
 ACTION = "action-d"
@@ -679,8 +164,8 @@ def make_graph(action_id=ACTION, *, kinds=("source", "transform", "terminal"), s
 
 
 def make_physical(action_id, graph, store, *, partitions=("p0", "p1"), with_sources=False,
-                  plan_revision=1, route_epoch=0):
-    bounds = make_bounds()
+                  plan_revision=1, route_epoch=0, bounds=None):
+    bounds = make_bounds() if bounds is None else bounds
     constants_raw = document({"schema": "demiflow.dataflow_constants.v3", "constants": {}})
     constants_ref = store.put(iter([constants_raw]), max_bytes=bounds.max_state_bytes,
                               media_type=seal.CONSTANTS_MEDIA)
@@ -762,17 +247,15 @@ def make_adapter(action, physical, store):
 
 
 def prepare_partition(action, physical, store, partition_id, rows):
-    spec = make_kernel(configuration={"sink_id": SINK_ID, "partition_id": partition_id})
-    services = runtime_services(action, physical, store)
-    records = [make_record(i, row, physical.bounds) for i, row in enumerate(rows)]
-    return sinks.prepare_sink_partition(iter(records), spec=spec, services=services)
+    from output_v4_fixtures import whole_work, write_rows
+    stages = [stage for stage in physical.stages if partition_id in stage.partitions]
+    assert len(stages) == 1, 'The test must supply one original sealed work'
+    work = whole_work(action.action_id, partition=partition_id, stage=stages[0].stage_id,
+                      revision=physical.plan_revision)
+    return write_rows(rows, action_id=action.action_id, sink_id=SINK_ID, work=work,
+                      store=store, bounds=physical.bounds)
 
 
-def contribution(cut, participant_id, *, sink_ref=None, sources=(), boot_id="boot-0", buffers=()):
-    return CutContribution(cut_id=cut.cut_id, participant_id=participant_id, boot_id=boot_id,
-                           sources=tuple(sources), operator_states={}, channels={},
-                           buffers=tuple(buffers), effects=(),
-                           sinks={SINK_ID: sink_ref} if sink_ref is not None else {}, final=cut.final)
 
 
 @pytest.fixture
@@ -799,6 +282,39 @@ def _code_error(fn, code):
     assert exc.value.code == code, (exc.value.code, str(exc.value))
 
 
+@pytest.fixture
+def output_env(tmp_path):
+    from output_v4_fixtures import checkpoint_fixture
+    from test_runtime_v3_real_seams import PreparationOnly
+    with pytest.raises(PreparationOnly):
+        with RunContext.start(tmp_path / 'current-output-run') as run:
+            declaration = {'kind': 'dataflow', 'source': {'source_id': 'fixed'}}
+            run.journal.bind_execution_action(run.fence, ACTION, declaration)
+            action = RunAction(run, ACTION, declaration)
+            current = checkpoint_fixture(run, action)
+            try:
+                yield current
+            finally:
+                current.coord.close()
+                current.store.close()
+            raise PreparationOnly()
+
+
+def _output_sinks(env):
+    return {SINK_ID: make_adapter(env.action, env.physical, env.store)}
+
+
+def _complete_outputs(env, cut, values=None):
+    from output_v4_fixtures import completed_output
+    if values is None:
+        values = ([{'x': 1}], [{'x': 2}])
+    assert len(values) == len(env.works)
+    for work, rows in zip(env.works, values):
+        _, ref = completed_output(env, work, rows)
+        env.coord.contribute_completion(cut.cut_id, ref)
+    return env.coord.commit(cut.cut_id, sinks=_output_sinks(env))
+
+
 # --- D001 -------------------------------------------------------------------
 def test_d001(env):
     graph = make_graph()
@@ -820,117 +336,92 @@ def test_d001(env):
 
 
 # --- D002 -------------------------------------------------------------------
-def test_d002(env):
-    graph = make_graph()
-    physical = make_physical(ACTION, graph, env.store, with_sources=True)
-    coord = ckpt.DataflowCheckpointCoordinator(env.action, physical, store=env.store)
-    try:
-        # final without EOI evidence is refused
-        _code_error(lambda: coord.begin(final=True), "INVALID_CONTRACT")
-        cut1 = coord.begin(final=False)
-        assert cut1.sequence == 1 and cut1.participants == (compute_participant_id("stage-0", "p0"), compute_participant_id("stage-0", "p1"))
-        assert cut1.cut_id == identity(["dataflow-cut-v3", ACTION, physical.plan_revision, 0, 1])
-        # concurrent begin never reuses a sequence with different members
-        cut2 = coord.begin(final=False)
-        assert cut2.sequence == 2 and cut2.cut_id != cut1.cut_id
-        assert cut2.participants == cut1.participants
-        # record EOI through a non-final commit, then final is admitted
-        ref0 = prepare_partition(env.action, physical, env.store, "p0", [{"x": 1}])
-        ref1 = prepare_partition(env.action, physical, env.store, "p1", [{"x": 2}])
-        eoi = tuple(SourceCursor(split_id=s.split_id, offset={"row": 1}, next_sequence=1,
-                                 end_of_input=True, lease_ref=None, pending_refs=())
-                    for s in physical.splits)
-        coord.contribute(contribution(cut1, compute_participant_id("stage-0", "p0"), sink_ref=ref0, sources=eoi))
-        coord.contribute(contribution(cut1, compute_participant_id("stage-0", "p1"), sink_ref=ref1, sources=eoi))
-        coord.commit(cut1.cut_id, sinks={SINK_ID: make_adapter(env.action, physical, env.store)})
-        final = coord.begin(final=True)
-        # begin sequences are monotonic per call (cut_id uniqueness); this is the
-        # third begin. Native commit sequences stay contiguous in begin order.
-        assert final.final and final.sequence == 3
-    finally:
-        coord.close()
+def test_d002(tmp_path):
+    from output_v4_fixtures import checkpoint_fixture, begin, completed_output
+    from test_runtime_v3_real_seams import PreparationOnly
+    with pytest.raises(PreparationOnly):
+        with RunContext.start(tmp_path / 'eoi') as run:
+            declaration = {'kind': 'dataflow', 'source': {'source_id': 'fixed'}}
+            run.journal.bind_execution_action(run.fence, ACTION, declaration)
+            env = checkpoint_fixture(run, RunAction(run, ACTION, declaration), with_sources=True)
+            try:
+                _code_error(lambda: begin(env, final=True), 'INVALID_CONTRACT')
+                cut = begin(env)
+                assert cut.sequence == 1
+                _code_error(lambda: begin(env), 'CAPACITY_PENDING')
+                eoi = tuple(SourceCursor(split.split_id, {'row': 1}, 1, True, None, ())
+                            for split in env.physical.splits)
+                for work in env.works:
+                    _, ref = completed_output(env, work, [{'x': 1}],
+                        sources=tuple(cursor for cursor in eoi if cursor.split_id in work.source_split_ids))
+                    env.coord.contribute_completion(cut.cut_id, ref)
+                env.coord.commit(cut.cut_id, sinks=_output_sinks(env))
+                final = begin(env, final=True, works=[])
+                assert final.final and final.sequence == 2 and final.cut_id != cut.cut_id
+                env.coord.commit(final.cut_id, sinks=_output_sinks(env))
+            finally:
+                env.coord.close()
+                env.store.close()
+            raise PreparationOnly()
 
 
 # --- D003 -------------------------------------------------------------------
-def test_d003(env):
-    graph = make_graph()
-    physical = make_physical(ACTION, graph, env.store)
-    coord = ckpt.DataflowCheckpointCoordinator(env.action, physical, store=env.store)
-    try:
-        cut = coord.begin(final=False)
-        ref0 = prepare_partition(env.action, physical, env.store, "p0", [{"x": 1}])
-        coord.contribute(contribution(cut, compute_participant_id("stage-0", "p0"), sink_ref=ref0))
-        # first worker ready does NOT complete the cut: second still missing
-        _code_error(lambda: coord.commit(cut.cut_id, sinks={SINK_ID: make_adapter(env.action, physical, env.store)}),
-                    "INVALID_CONTRACT")
-        # same content idempotent; conflicting content rejected
-        coord.contribute(contribution(cut, compute_participant_id("stage-0", "p0"), sink_ref=ref0))
-        ref_other = prepare_partition(env.action, physical, env.store, "p0", [{"x": 999}])
-        _code_error(lambda: coord.contribute(contribution(cut, compute_participant_id("stage-0", "p0"), sink_ref=ref_other)),
-                    "INVALID_CONTRACT")
-        # non-participant refused
-        _code_error(lambda: coord.contribute(contribution(cut, "stage-9:p9", sink_ref=ref0)),
-                    "INVALID_CONTRACT")
-        ref1 = prepare_partition(env.action, physical, env.store, "p1", [{"x": 2}])
-        coord.contribute(contribution(cut, compute_participant_id("stage-0", "p1"), sink_ref=ref1))
-        image = coord.commit(cut.cut_id, sinks={SINK_ID: make_adapter(env.action, physical, env.store)})
-        assert set(image.confirmed_sinks) == {SINK_ID}
-    finally:
-        coord.close()
+def test_d003(output_env):
+    from output_v4_fixtures import begin, completed_output
+    env = output_env
+    cut = begin(env)
+    _, first = completed_output(env, env.works[0], [{'x': 1}])
+    accepted = env.coord.contribute_completion(cut.cut_id, first)
+    _code_error(lambda: env.coord.commit(cut.cut_id, sinks=_output_sinks(env)), 'INVALID_CONTRACT')
+    assert env.coord.contribute_completion(cut.cut_id, first) is accepted
+    conflict_output, conflict = completed_output(env, env.works[0], [{'x': 999}])
+    changed = replace(accepted, sinks={SINK_ID: conflict_output}, completion_ref=None)
+    _code_error(lambda: env.coord.contribute(changed), 'INVALID_CONTRACT')
+    # The original earlier cut boundary wins over a later completion.
+    assert env.coord.contribute_completion(cut.cut_id, conflict) is accepted
+    foreign = replace(accepted, participant_id='stage-9:p9', completion_ref=None)
+    _code_error(lambda: env.coord.contribute(foreign), 'INVALID_CONTRACT')
+    _, second = completed_output(env, env.works[1], [{'x': 2}])
+    env.coord.contribute_completion(cut.cut_id, second)
+    image = env.coord.commit(cut.cut_id, sinks=_output_sinks(env))
+    assert set(image.confirmed_sinks) == {SINK_ID}
 
 
 # --- D004 (incl. V018 real process-kill crash matrix) ------------------------
-def _scenario_commit(run_dir, action_id):
-    """Deterministic commit scenario shared by the crash child and recover child."""
-    store = FakeStore(Path(run_dir) / "fake-store")
-    graph = make_graph(action_id)
-    physical = make_physical(action_id, graph, store)
-    return store, graph, physical
-
-
 def _commit_child(run_dir, action_id, fault):
-    store, graph, physical = _scenario_commit(run_dir, action_id)
+    from output_v4_fixtures import checkpoint_fixture, begin
     with RunContext.start(Path(run_dir)) as run:
-        declaration = {"kind": "dataflow", "source": {"source_id": "fixed"}}
+        declaration = {'kind': 'dataflow', 'source': {'source_id': 'fixed'}}
         run.journal.bind_execution_action(run.fence, action_id, declaration)
-        action = RunAction(run, action_id, declaration)
-        coord = ckpt.DataflowCheckpointCoordinator(action, physical, store=store)
-        cut = coord.begin(final=True)
-        ref0 = prepare_partition(action, physical, store, "p0", [{"x": 1}, {"x": 2}])
-        ref1 = prepare_partition(action, physical, store, "p1", [{"x": 3}])
-        coord.contribute(contribution(cut, compute_participant_id("stage-0", "p0"), sink_ref=ref0))
-        coord.contribute(contribution(cut, compute_participant_id("stage-0", "p1"), sink_ref=ref1))
-        adapter = make_adapter(action, physical, store)
-
+        env = checkpoint_fixture(run, RunAction(run, action_id, declaration))
+        cut = begin(env, final=True)
         def crash(name, commit_id):
             if name == fault:
                 sys.stdout.flush()
                 os._exit(137)
         commit_module.fault_point = crash
-        coord.commit(cut.cut_id, sinks={SINK_ID: adapter})
-        print(json.dumps({"completed": True}))
+        _complete_outputs(env, cut, ([{'x': 1}, {'x': 2}], [{'x': 3}]))
+        print(json.dumps({'completed': True}))
 
 
 def _recover_child(run_dir, action_id):
-    store, graph, physical = _scenario_commit(run_dir, action_id)
+    from output_v4_fixtures import checkpoint_fixture
     journal = RunJournal(Path(run_dir))
-    run_id = journal.recovery_identity()["run_id"]
+    run_id = journal.recovery_identity()['run_id']
     with RunContext.resume(RunRef(str(run_dir), run_id)) as run:
-        action = RunAction(run, action_id, {"kind": "dataflow", "source": {"source_id": "fixed"}})
-        coord = ckpt.DataflowCheckpointCoordinator(action, physical, store=store)
-        adapter = make_adapter(action, physical, store)
-        image = coord.recover(sinks={SINK_ID: adapter})
-        coord.close()
-        run.journal.complete_execution_action(run.fence, action_id, {"kind": "test-complete"})
+        action = RunAction(run, action_id, {'kind': 'dataflow', 'source': {'source_id': 'fixed'}})
+        env = checkpoint_fixture(run, action, seal=False)
+        adapter = make_adapter(action, env.physical, env.store)
+        image = env.coord.recover(sinks={SINK_ID: adapter})
+        env.coord.close()
+        env.store.close()
+        run.journal.complete_execution_action(run.fence, action_id, {'kind': 'test-complete'})
         facts = run.journal.execution_commits(action_id)
         marker = adapter._marker(types.SimpleNamespace(commit_id=image.commit_id))
-        print(json.dumps({"commit_id": image.commit_id,
-                          "statuses": [f["status"] for f in facts],
-                          "n_facts": len(facts),
-                          "rows": image.confirmed_sinks and adapter.inspect(
-                              facts[0]["prepared"]["sinks"][SINK_ID],
-                              commit_module.CommitCoordinator(action)._context(image.commit_id))["data"]["rows"],
-                          "marker_exists": marker.is_file()}))
+        print(json.dumps({'commit_id': image.commit_id, 'statuses': [f['status'] for f in facts],
+            'n_facts': len(facts), 'rows': adapter.inspect(facts[0]['prepared']['sinks'][SINK_ID],
+                commit_module.CommitCoordinator(action)._context(image.commit_id))['data']['rows'],
+            'marker_exists': marker.is_file()}))
 
 
 CHILD_SRC = """
@@ -946,24 +437,14 @@ else:
 """
 
 
-def test_d004(env, tmp_path):
-    # in-process happy path: ACK follows every sink receipt; image is complete
-    graph = make_graph()
-    physical = make_physical(ACTION, graph, env.store)
-    coord = ckpt.DataflowCheckpointCoordinator(env.action, physical, store=env.store)
-    try:
-        cut = coord.begin(final=True)
-        ref0 = prepare_partition(env.action, physical, env.store, "p0", [{"x": 1}])
-        ref1 = prepare_partition(env.action, physical, env.store, "p1", [{"x": 2}])
-        coord.contribute(contribution(cut, compute_participant_id("stage-0", "p0"), sink_ref=ref0))
-        coord.contribute(contribution(cut, compute_participant_id("stage-0", "p1"), sink_ref=ref1))
-        image = coord.commit(cut.cut_id, sinks={SINK_ID: make_adapter(env.action, physical, env.store)})
-        fact = env.run.journal.execution_commit(image.commit_id)
-        assert fact["status"] == "acked"
-        assert SINK_ID in fact["receipts"]
-        assert image.commit_id and image.cut.sequence == 1
-    finally:
-        coord.close()
+def test_d004(output_env, tmp_path):
+    from output_v4_fixtures import begin
+    env = output_env
+    cut = begin(env, final=True)
+    image = _complete_outputs(env, cut)
+    fact = env.run.journal.execution_commit(image.commit_id)
+    assert fact['status'] == 'acked' and SINK_ID in fact['receipts']
+    assert image.commit_id and image.cut.sequence == 1
 
     # V018: truly kill a child at native fault points, reconcile in a fresh process
     child = tmp_path / "crash_child.py"
@@ -990,61 +471,38 @@ def test_d004(env, tmp_path):
 
 
 # --- D005 -------------------------------------------------------------------
-def test_d005(env):
-    graph = make_graph()
-    physical = make_physical(ACTION, graph, env.store)
-    # seal so recover takes the v3 path
-    staged = _stage_graph(env.action, graph, env.store)
-    seal.seal_dataflow(env.action, staged, physical, store=env.store)
-    coord = ckpt.DataflowCheckpointCoordinator(env.action, physical, store=env.store)
-    try:
-        # files without journal proof are not a recovery authority
-        _code_error(lambda: coord.recover(sinks={SINK_ID: make_adapter(env.action, physical, env.store)}),
-                    "INCOMPATIBLE_HISTORY")
-        cut = coord.begin(final=True)
-        ref0 = prepare_partition(env.action, physical, env.store, "p0", [{"x": 1}])
-        ref1 = prepare_partition(env.action, physical, env.store, "p1", [{"x": 2}])
-        coord.contribute(contribution(cut, compute_participant_id("stage-0", "p0"), sink_ref=ref0))
-        coord.contribute(contribution(cut, compute_participant_id("stage-0", "p1"), sink_ref=ref1))
-        image = coord.commit(cut.cut_id, sinks={SINK_ID: make_adapter(env.action, physical, env.store)})
-        # recover returns the complete image, cross-checking the source vector
-        again = coord.recover(sinks={SINK_ID: make_adapter(env.action, physical, env.store)})
-        assert again.commit_id == image.commit_id
-        assert again.cut.cut_id == cut.cut_id
-        assert again.source_vector == image.source_vector
-    finally:
-        coord.close()
-    # unknown sink (no native receipt) must not be ACKed
-    bad = RecoveryImage(commit_id=image.commit_id, cut=image.cut, contributions=image.contributions,
-                        confirmed_sinks={"ghost": image.confirmed_sinks[SINK_ID]},
-                        source_vector=image.source_vector)
-    _code_error(lambda: ack_source_claims(bad, action=env.action), "UNKNOWN_EFFECT")
+def test_d005(output_env):
+    from output_v4_fixtures import begin
+    env = output_env
+    _code_error(lambda: env.coord.recover(sinks=_output_sinks(env)), 'INCOMPATIBLE_HISTORY')
+    cut = begin(env, final=True)
+    image = _complete_outputs(env, cut)
+    again = env.coord.recover(sinks=_output_sinks(env))
+    assert again.commit_id == image.commit_id and again.cut.cut_id == cut.cut_id
+    assert again.source_vector == image.source_vector
+    bad = replace(image, confirmed_sinks={'ghost': image.confirmed_sinks[SINK_ID]})
+    _code_error(lambda: ack_source_claims(bad, action=env.action), 'UNKNOWN_EFFECT')
 
 
 # --- D006 -------------------------------------------------------------------
-def test_d006(env):
-    graph = make_graph()
-    physical = make_physical(ACTION, graph, env.store)
-    coord = ckpt.DataflowCheckpointCoordinator(env.action, physical, store=env.store)
-    try:
-        cut = coord.begin(final=False)
-        ref0 = prepare_partition(env.action, physical, env.store, "p0", [{"x": 1}])
-        # a published output artifact retained under the commit owner
-        published = env.store.put(iter([b"published-output"]), max_bytes=1024, media_type="application/x-test")
-        env.store.retain(published, owner="commit-owner")
-        # unpublished staging retained under this cut
-        staging = env.store.put(iter([b"staging"]), max_bytes=1024, media_type="application/x-test")
-        env.store.retain(staging, owner=cut.cut_id)
-        coord.contribute(contribution(cut, compute_participant_id("stage-0", "p0"), sink_ref=ref0, buffers=(staging,)))
-        coord.abort(cut.cut_id, reason="cancel")
-        assert not env.store.inspect(staging)      # own staging released
-        assert env.store.inspect(published)        # published output preserved
-        # aborted cut cannot be committed; stale cut not owned is refused
-        _code_error(lambda: coord.commit(cut.cut_id, sinks={SINK_ID: make_adapter(env.action, physical, env.store)}),
-                    "INVALID_CONTRACT")
-        _code_error(lambda: coord.abort("not-owned-cut", reason="x"), "INVALID_CONTRACT")
-    finally:
-        coord.close()
+def test_d006(output_env):
+    from output_v4_fixtures import begin, completed_output
+    from test_runtime_v3_artifact_accounting import consumed
+    env = output_env
+    cut = begin(env)
+    _, ref = completed_output(env, env.works[0], [{'x': 1}])
+    env.coord.contribute_completion(cut.cut_id, ref)
+    published = env.store.put(iter((b'published-output',)), max_bytes=1024, media_type='application/octet-stream')
+    env.store.retain_closure(published, owner='commit-owner')
+    before = consumed(env.run)
+    env.coord.abort(cut.cut_id, reason='test abort')
+    _code_error(lambda: env.coord.abort(cut.cut_id, reason='stale abort'), 'INVALID_CONTRACT')
+    assert env.store.inspect(published) and env.store.inspect(ref)
+    assert consumed(env.run) == before  # logical release does not refund physical capacity
+    assert env.run.journal.recoverable_driver_closure(published, owner='commit-owner')
+    assert not env.run.journal.recoverable_driver_closure(ref, owner=cut.cut_id)
+    _code_error(lambda: env.coord.commit(cut.cut_id, sinks=_output_sinks(env)), 'INVALID_CONTRACT')
+    assert not env.run.journal.execution_commits(env.action.action_id)
 
 
 # --- D007 -------------------------------------------------------------------
@@ -1100,18 +558,20 @@ def test_d008(env):
     assert isinstance(adapter, Datasink)
     for method in ("prepare", "commit", "inspect", "abort"):
         assert getattr(type(adapter), method) is not getattr(Datasink, method)
-    # a real durable custom sink is preserved as-is
+    # The current graph WriteOp owns write selection; no retired action kind.
+    from demiflow import data
+    from demiflow.planning.dataflow_compile import compile_kernel_spec
     durable = _DurableSink()
-    from demiflow.execution.contracts.dataflow import ActionRequest
-    from demiflow.data.plan import LogicalPlan
-    from demiflow.data.sources import ItemsSource
-    request = ActionRequest('write_datasink', ItemsSource(()), LogicalPlan(), {},
-                            durable, (), 'local', env.action)
-    spec = make_kernel(kind='write_datasink')
-    assert sinks.make_native_terminal_sink(spec, request=request, services=services).native is durable
-    # The same native entry rejects a legacy write-only sink before prepare.
-    _code_error(lambda: sinks.make_native_terminal_sink(spec,
-        request=replace(request, sink=_LegacyWriteSink()), services=services), 'INVALID_CONTRACT')
+    operation = data.from_items([]).write(durable, mode='write')._plan.operations[-1]
+    spec = compile_kernel_spec(operation, program_ref=None, bounds=physical.bounds)
+    assert spec.kind == 'WriteOp' and spec.effect == 'committing'
+    options = {'mode': 'write', 'commit_scope': 'whole'}
+    assert sinks.resolve_native_target(env.action, durable, write_options=options) is durable
+    capabilities = sinks.describe_target(durable, **options)
+    assert capabilities['commit_lookup'] == 'limited'
+    assert not capabilities['durable_prepare']  # methods cannot prove backend guarantees
+    _code_error(lambda: sinks.resolve_native_target(env.action, _LegacyWriteSink(),
+        write_options=options), 'INVALID_CONTRACT')
     # legacy write callback cannot impersonate a recoverable sink
     _code_error(lambda: sinks.make_sink_adapter(make_kernel(configuration={"sink": _LegacyWriteSink()}),
                                                 services=services), "INVALID_CONTRACT")
@@ -1123,79 +583,64 @@ def test_d008(env):
 
 
 # --- D009 -------------------------------------------------------------------
-def test_d009(env):
-    graph = make_graph()
-    physical = make_physical(ACTION, graph, env.store)
-    bounds = physical.bounds
-    ref = prepare_partition(env.action, physical, env.store, "p0", [{"x": 1}, {"x": 2}])
-    manifest = json.loads(b"".join(env.store.read(ref, max_bytes=bounds.max_control_bytes)))
-    assert manifest["rows"] == 2 and manifest["partition_id"] == "p0"
-    assert manifest["columns"] == ["x"]
-    assert manifest["bytes"] > 0
-    # staged data is a reconcilable owned artifact
-    data_ref = sinks._artifact_from_json(manifest["data_ref"])
-    assert env.store.inspect(data_ref)
-    # row count drift is refused
-    bad = make_record(0, {"x": 1}, bounds)
+def test_d009(output_env):
+    from output_v4_fixtures import write_records, write_rows, combine
+    env = output_env
+    bounds, work = env.physical.bounds, env.works[0]
+    ref = prepare_partition(env.action, env.physical, env.store, 'p0', [{'x': 1}, {'x': 2}])
+    manifest = json.loads(b''.join(env.store.read(ref, max_bytes=bounds.max_control_bytes)))
+    assert manifest['rows'] == 2 and manifest['partition_id'] == 'p0'
+    assert manifest['columns'] == ['x'] and manifest['bytes'] > 0
+    assert env.store.inspect(sinks._artifact_from_json(manifest['partitions'][0]['data_ref']))
+    bad = make_record(0, {'x': 1}, bounds)
     bad = replace(bad, encoded_bytes=bad.encoded_bytes + 1)
-    spec = make_kernel(configuration={"sink_id": SINK_ID, "partition_id": "p0"})
-    services = runtime_services(env.action, physical, env.store)
-    _code_error(lambda: sinks.prepare_sink_partition(iter([bad]), spec=spec, services=services),
-                "INVALID_CONTRACT")
-    # output row budget enforced
-    many = [make_record(i, {"x": i}, bounds) for i in range(bounds.max_output_rows + 1)]
-    _code_error(lambda: sinks.prepare_sink_partition(iter(many), spec=spec, services=services),
-                "BUDGET_EXCEEDED")
+    _code_error(lambda: write_records([bad], action_id=env.action.action_id, sink_id=SINK_ID,
+        work=work, store=env.store, bounds=bounds), 'INVALID_CONTRACT')
+    tiny = replace(bounds, max_output_rows=1)
+    _code_error(lambda: combine([ref], [work], sink_id=SINK_ID, store=env.store, bounds=tiny), 'BUDGET_EXCEEDED')
+    assert not env.run.journal.execution_commits(env.action.action_id)
 
 
 # --- D010 -------------------------------------------------------------------
-def test_d010(env):
-    graph = make_graph()
-    physical = make_physical(ACTION, graph, env.store)
-    services = driver_services(env.action, physical, env.store)
-    ref0 = prepare_partition(env.action, physical, env.store, "p0", [{"x": 1}])
-    ref1 = prepare_partition(env.action, physical, env.store, "p1", [{"x": 2}])
-    combined = sinks.combine_prepared_sinks((ref0, ref1), sink_id=SINK_ID, store=services.store, bounds=services.bounds)
-    assert combined["total_rows"] == 2
-    assert [p["partition_id"] for p in combined["partitions"]] == ["p0", "p1"]
-    # two workers submitting one partition is refused
-    dup = prepare_partition(env.action, physical, env.store, "p0", [{"x": 3}])
-    _code_error(lambda: sinks.combine_prepared_sinks((ref0, dup), sink_id=SINK_ID, store=services.store, bounds=services.bounds),
-                "INVALID_CONTRACT")
-    # schema drift refused
-    drift = prepare_partition(env.action, physical, env.store, "p1", [{"y": 2}])
-    _code_error(lambda: sinks.combine_prepared_sinks((ref0, drift), sink_id=SINK_ID, store=services.store, bounds=services.bounds),
-                "SOURCE_CHANGED")
-    # empty partition still records completion
-    empty = prepare_partition(env.action, physical, env.store, "p1", [])
-    combined2 = sinks.combine_prepared_sinks((ref0, empty), sink_id=SINK_ID, store=services.store, bounds=services.bounds)
-    assert combined2["total_rows"] == 1
-    assert any(p["partition_id"] == "p1" and p["rows"] == 0 for p in combined2["partitions"])
+def test_d010(output_env):
+    import pyarrow as pa
+    from output_v4_fixtures import write_rows, combine, read_rows
+    env = output_env
+    def stage(work, rows, schema=None):
+        return write_rows(rows, action_id=env.action.action_id, sink_id=SINK_ID, work=work,
+                          store=env.store, bounds=env.physical.bounds, schema=schema)
+    def merged(refs, works=None):
+        return combine(refs, env.works if works is None else works, sink_id=SINK_ID,
+                       store=env.store, bounds=env.physical.bounds)
+    first = stage(env.works[0], [{'x': 1}], pa.schema([('x', pa.int64())]))
+    second = stage(env.works[1], [{'x': 2}], pa.schema([('x', pa.int64())]))
+    value = merged([second, first])
+    assert value['total_rows'] == 2 and [p['partition_id'] for p in value['partitions']] == ['p0', 'p1']
+    assert read_rows(value, store=env.store, bounds=env.physical.bounds) == [{'x': 1}, {'x': 2}]
+    duplicate = stage(env.works[0], [{'x': 3}])
+    _code_error(lambda: merged([first, duplicate], env.works[:1]), 'INVALID_CONTRACT')
+    assert merged([first, first], env.works[:1])['total_rows'] == 1
+    conflict = stage(env.works[1], [{'x': 'changed'}], pa.schema([('x', pa.string())]))
+    _code_error(lambda: merged([first, conflict]), 'SOURCE_CHANGED')
+    addition = stage(env.works[1], [{'y': 2}], pa.schema([('y', pa.int64())]))
+    assert merged([first, addition])['columns'] == ['x', 'y']
+    empty = stage(env.works[1], [])
+    value = merged([first, empty])
+    assert value['total_rows'] == 1
+    assert any(p['partition_id'] == 'p1' and p['rows'] == 0 for p in value['partitions'])
+    _code_error(lambda: merged([first]), 'INVALID_CONTRACT')
 
 
 # --- D011 -------------------------------------------------------------------
-def test_d011(env):
-    graph = make_graph()
-    physical = make_physical(ACTION, graph, env.store)
-    coord = ckpt.DataflowCheckpointCoordinator(env.action, physical, store=env.store)
-    try:
-        cut = coord.begin(final=True)
-        ref0 = prepare_partition(env.action, physical, env.store, "p0", [{"x": 1}])
-        ref1 = prepare_partition(env.action, physical, env.store, "p1", [{"x": 2}])
-        coord.contribute(contribution(cut, compute_participant_id("stage-0", "p0"), sink_ref=ref0))
-        coord.contribute(contribution(cut, compute_participant_id("stage-0", "p1"), sink_ref=ref1))
-        image = coord.commit(cut.cut_id, sinks={SINK_ID: make_adapter(env.action, physical, env.store)})
-        # response-lost retry is idempotent (verify-only, no second ACK)
-        ack_source_claims(image, action=env.action)
-        ack_source_claims(image, action=env.action)
-        fact = env.run.journal.execution_commit(image.commit_id)
-        assert fact["status"] == "acked"
-        # an image whose commit is not acked cannot advance the frontier
-        pending = RecoveryImage(commit_id=identity(["no-commit"]), cut=cut, contributions=(),
-                                confirmed_sinks={}, source_vector=image.source_vector)
-        _code_error(lambda: ack_source_claims(pending, action=env.action), "INVALID_CONTRACT")
-    finally:
-        coord.close()
+def test_d011(output_env):
+    from output_v4_fixtures import begin
+    env = output_env
+    image = _complete_outputs(env, begin(env, final=True))
+    ack_source_claims(image, action=env.action)
+    ack_source_claims(image, action=env.action)
+    assert env.run.journal.execution_commit(image.commit_id)['status'] == 'acked'
+    pending = replace(image, commit_id=identity(['no-commit']))
+    _code_error(lambda: ack_source_claims(pending, action=env.action), 'INVALID_CONTRACT')
 
 
 # --- program staging helpers (D012/D015/D016) -------------------------------
@@ -1203,13 +648,35 @@ def _double(row):
     return {"x": row["x"] * 2}
 
 
-def _stage_graph(action, graph, store):
-    declarations = tuple(ProgramDeclaration(occurrence_id=n.occurrence_id,
-                                            callable_spec=CallableSpec.create(_double),
-                                            source_spec=None, action_program=None, code_identity={})
-                         for n in graph.nodes)
-    compiled = CompiledDataflow(graph=graph, declarations=declarations)
-    return seal.stage_dataflow_programs(compiled, action=action, store=store, bounds=make_bounds())
+def _fixture_rows():
+    yield {'x': 1}
+
+
+def current_program_bounds(action):
+    from demiflow.planning.dataflow_policy import resolve_runtime_policy
+    _, bounds = resolve_runtime_policy({}, action.context.limits, provider='local')
+    return bounds
+
+
+def compile_programs(action, *, specs=None, bounds=None, batch_rows=None):
+    from demiflow import data
+    from demiflow.data.plan import MapOp, LogicalPlan
+    from demiflow.execution.contracts.dataflow import ActionRequest, ActionExecutionInputs
+    from demiflow.planning.dataflow_compile import lower_action
+    bounds = make_bounds() if bounds is None else bounds
+    specs = (CallableSpec.create(_double),) if specs is None else tuple(specs)
+    # Current typed task operators go through the real compiler's owner facts;
+    # this unit intentionally tests private task programs, not streaming map.
+    source = data.from_iter(_fixture_rows)._source
+    request = ActionRequest('take', source, LogicalPlan(tuple(MapOp(spec) for spec in specs)),
+        {'limit': 1}, None, (), 'local', action, ActionExecutionInputs(batch_rows=batch_rows))
+    return lower_action(request, bounds=bounds)
+
+
+def _stage_graph(action, compiled, store, *, bounds=None):
+    assert isinstance(compiled, CompiledDataflow)
+    return seal.stage_dataflow_programs(compiled, action=action, store=store,
+                                       bounds=make_bounds() if bounds is None else bounds)
 
 
 def _program_manifest(store, ref, bounds):
@@ -1218,9 +685,10 @@ def _program_manifest(store, ref, bounds):
 
 # --- D012 -------------------------------------------------------------------
 def test_d012(env):
-    graph = make_graph()
+    compiled = compile_programs(env.action)
+    graph = compiled.graph
     physical = make_physical(ACTION, graph, env.store)
-    staged = _stage_graph(env.action, graph, env.store)
+    staged = _stage_graph(env.action, compiled, env.store)
     sealed = seal.seal_dataflow(env.action, staged, physical, store=env.store)
     assert isinstance(sealed, seal.SealedExecution)
     binding = env.run.journal.source_binding(ACTION + "-dataflow-sealed")
@@ -1233,9 +701,10 @@ def test_d012(env):
     # a failed seal (missing program artifact) never writes the plan fact
     env.run.journal.bind_execution_action(env.run.fence, "action-fail", {"kind": "dataflow"})
     action2 = RunAction(env.run, "action-fail", {"kind": "dataflow"})
-    graph2 = make_graph("action-fail")
+    compiled2 = compile_programs(action2)
+    graph2 = compiled2.graph
     physical2 = make_physical("action-fail", graph2, env.store)
-    staged2 = _stage_graph(action2, graph2, env.store)
+    staged2 = _stage_graph(action2, compiled2, env.store)
     missing_ref = ArtifactRef(digest="0" * 64, size_bytes=1, store_id="test", key="0" * 64,
                               media_type=seal.PROGRAM_MEDIA)
     bad_graph = replace(staged2, nodes=(replace(staged2.nodes[0], program_ref=missing_ref),)
@@ -1247,16 +716,28 @@ def test_d012(env):
 
 # --- D013 -------------------------------------------------------------------
 def test_d013(env):
-    graph = make_graph()
-    physical = make_physical(ACTION, graph, env.store)
-    staged = _stage_graph(env.action, graph, env.store)
+    from test_work_completion_contract import make_physical as current_physical
+    bounds = current_program_bounds(env.action)
+    compiled = compile_programs(env.action, bounds=bounds)
+    graph = compiled.graph
+    physical = current_physical(ACTION, graph, env.store, bounds=bounds)
+    staged = _stage_graph(env.action, compiled, env.store, bounds=bounds)
     sealed = seal.seal_dataflow(env.action, staged, physical, store=env.store)
-    bounds = make_bounds()
     loaded_graph, loaded_physical, loaded_sealed = seal.load_dataflow(
         env.run_dir, ACTION, store=env.store, bounds=bounds)
     assert loaded_graph.dag_id == staged.dag_id
     assert loaded_physical.plan_id == physical.plan_id
     assert loaded_sealed == sealed
+    # The old shallow unit graph budget cannot decode current compiled owner facts.
+    _code_error(lambda: seal.load_dataflow(env.run_dir, ACTION, store=env.store,
+                bounds=replace(bounds, max_depth=8)), 'BUDGET_EXCEEDED')
+    # Legacy physical carriers remain read-only; a new fixture is not permission
+    # to turn a previously sealed v3 plan back into an executable DTO.
+    legacy = make_physical(ACTION, graph, env.store, bounds=bounds)
+    from demiflow.execution.contracts.dataflow_codec import decode_wire, encode_wire
+    legacy_wire = encode_wire(legacy, type_name='PhysicalDataflow', bounds=bounds)
+    _code_error(lambda: decode_wire(legacy_wire, type_name='PhysicalDataflow', bounds=bounds),
+                'INCOMPATIBLE_HISTORY')
     # wrong action refused
     _code_error(lambda: seal.load_dataflow(env.run_dir, "action-other", store=env.store, bounds=bounds),
                 "INCOMPATIBLE_HISTORY")
@@ -1265,11 +746,12 @@ def test_d013(env):
     _code_error(lambda: seal.load_dataflow(env.run_dir, ACTION, store=env.store, bounds=bounds),
                 "CORRUPT_ARTIFACT")
     # partial files (a program artifact removed) refused — fresh action, clean seal
-    graph3 = make_graph("action-partial")
-    physical3 = make_physical("action-partial", graph3, env.store)
-    staged3 = _stage_graph(env.action, graph3, env.store)
-    env.run.journal.bind_execution_action(env.run.fence, "action-partial", {"kind": "dataflow"})
-    action3 = RunAction(env.run, "action-partial", {"kind": "dataflow"})
+    env.run.journal.bind_execution_action(env.run.fence, 'action-partial', {'kind': 'dataflow'})
+    action3 = RunAction(env.run, 'action-partial', {'kind': 'dataflow'})
+    compiled3 = compile_programs(action3, bounds=bounds)
+    graph3 = compiled3.graph
+    physical3 = current_physical('action-partial', graph3, env.store, bounds=bounds)
+    staged3 = _stage_graph(action3, compiled3, env.store, bounds=bounds)
     sealed3 = seal.seal_dataflow(action3, staged3, physical3, store=env.store)
     env.store._path(sealed3.programs[0].key).unlink()
     _code_error(lambda: seal.load_dataflow(env.run_dir, "action-partial", store=env.store, bounds=bounds),
@@ -1306,11 +788,16 @@ def test_d014(env):
 
 # --- D015 -------------------------------------------------------------------
 def test_d015(env):
-    graph = make_graph()
+    compiled = compile_programs(env.action)
+    graph = compiled.graph
     bounds = make_bounds()
-    staged = _stage_graph(env.action, graph, env.store)
+    staged = _stage_graph(env.action, compiled, env.store)
+    declared = {item.occurrence_id for item in compiled.declarations}
     for node in staged.nodes:
-        assert node.program_ref is not None and env.store.inspect(node.program_ref)
+        if node.occurrence_id in declared:
+            assert node.program_ref is not None and env.store.inspect(node.program_ref)
+        else:
+            assert node.kind == 'terminal' and node.program_ref is None
     # semantic identity is unchanged by staging (store path never enters identity)
     assert [n.semantic_id for n in staged.nodes] == [n.semantic_id for n in graph.nodes]
     assert staged.dag_id == graph.dag_id
@@ -1330,29 +817,27 @@ def test_d015(env):
 @pytest.mark.parametrize("shared", [False, True])
 def test_program_size_is_independent_of_checkpoint_state(env, shared):
     bounds = replace(make_bounds(), max_state_bytes=9661)
-    graph = make_graph(kinds=("transform", "transform"))
-    members = [node.occurrence_id for node in graph.nodes]
-    if shared:
-        binding = {"owner": members[0], "members": members, "state_owner": members[-1]}
-        graph = replace(graph, nodes=tuple(replace(node, kernel=replace(node.kernel,
-            configuration={"shared_actor": binding})) for node in graph.nodes))
-
-    lookup = b"x" * (128 * 1024)
+    lookup = b'x' * (128 * 1024)
     def transform(row):
-        return {"value": lookup[row["index"]]}
-
-    spec = CallableSpec.create(transform)
-    compiled = CompiledDataflow(graph=graph, declarations=tuple(
-        ProgramDeclaration(occurrence_id=member, callable_spec=spec, source_spec=None,
-                           action_program=None, code_identity={}) for member in members))
-    staged = seal.stage_dataflow_programs(compiled, action=env.action, store=env.store, bounds=bounds)
+        return {'value': lookup[row['index']]}
+    class Lookup:
+        def __init__(self):
+            self.lookup = lookup
+        def __call__(self, row):
+            return {'value': self.lookup[row['index']]}
+    spec = CallableSpec.create(Lookup()) if shared else CallableSpec.create(transform)
+    compiled = compile_programs(env.action, specs=(spec, spec), bounds=bounds)
+    staged = _stage_graph(env.action, compiled, env.store, bounds=bounds)
+    nodes = [node for node in staged.nodes if node.kind == 'transform']
+    assert len(nodes) == 2
+    assert all(('shared_actor' in node.kernel.configuration) is shared for node in nodes)
     cache = {}
-    for node in staged.nodes:
+    for node in nodes:
         manifest = _program_manifest(env.store, node.program_ref, bounds)
-        assert manifest["payload_ref"]["size_bytes"] > bounds.max_state_bytes
-        program = seal.verify_dataflow_program(node.program_ref, expected_pin=manifest["code_identity"],
+        assert manifest['payload_ref']['size_bytes'] > bounds.max_state_bytes
+        program = seal.verify_dataflow_program(node.program_ref, expected_pin=manifest['code_identity'],
                                                store=env.store, bounds=bounds, shared_cache=cache)
-        assert program.value.instantiate()({"index": 100_000}) == {"value": ord("x")}
+        assert program.value.instantiate()({'index': 100_000}) == {'value': ord('x')}
     assert len(cache) == int(shared)
 
 
@@ -1362,12 +847,6 @@ def test_private_task_loads_large_program_with_small_checkpoint(env, opaque):
     from demiflow.execution.kernels.operator import OperatorKernel
 
     bounds = replace(make_bounds(), max_state_bytes=9661)
-    graph = make_graph(kinds=("transform",))
-    original = graph.nodes[0]
-    key = original.occurrence_id
-    policy = spec("MapOp", {"program": key, "task_batch_rows": 2},
-                  state="adapter", inputs=[InputPort("input", "incremental")])
-    graph = replace(graph, nodes=(replace(original, kernel=policy),))
     lookup = "x" * (128 * 1024)
     count = [0]
 
@@ -1385,10 +864,10 @@ def test_private_task_loads_large_program_with_small_checkpoint(env, opaque):
             return {"count": self.count, "size": self.size}
 
     declaration = CallableSpec.create(Lookup, fn_constructor_args=[lookup]) if opaque else CallableSpec.create(lookup_row)
-    compiled = CompiledDataflow(graph=graph, declarations=(ProgramDeclaration(
-        occurrence_id=key, callable_spec=declaration, source_spec=None,
-        action_program=None, code_identity={}),))
-    node, = seal.stage_dataflow_programs(compiled, action=env.action, store=env.store, bounds=bounds).nodes
+    compiled = compile_programs(env.action, specs=(declaration,), bounds=bounds, batch_rows=2)
+    staged = _stage_graph(env.action, compiled, env.store, bounds=bounds)
+    node, = (node for node in staged.nodes if node.kind == 'transform')
+    key = node.occurrence_id
     manifest = _program_manifest(env.store, node.program_ref, bounds)
     payload = artifact_reference_from_fields(manifest["payload_ref"])
     assert payload.size_bytes > bounds.max_state_bytes
@@ -1403,7 +882,7 @@ def test_private_task_loads_large_program_with_small_checkpoint(env, opaque):
         if opaque:
             assert kernel._instance is None
         for i in range(3):
-            observed.extend(rows_of(kernel.push("input", rec({"i": i}, sequence=i))))
+            observed.extend(rows_of(kernel.push(node.kernel.inputs[0].name, rec({"i": i}, sequence=i))))
             assert len(kernel.snapshot()) <= bounds.max_state_bytes
     finally:
         kernel.close()
@@ -1423,36 +902,40 @@ def test_private_task_loads_large_program_with_small_checkpoint(env, opaque):
         assert corrupted.value.__cause__ is not None
 
 
-def test_private_payload_reuses_sealed_buffer_at_tighter_live_windows(tmp_path):
+def test_private_payload_reuses_sealed_buffer_at_tighter_live_windows(tmp_path, monkeypatch):
     from demiflow.execution.storage.objects import RunArtifactStore
-    from types import SimpleNamespace
-    import hashlib
-
-    # Verify the reader that both local and Ray workers use. Shrinking the
-    # window after sealing must only change each individual readinto extent.
+    from test_runtime_v3_artifact_accounting import store_fixture
+    # Original store, object lease and read_into entry, with no fake file port.
     data = b'x' * ((1 << 20) + 7)
-    for size in (64 << 10, (1 << 20) + 7):
-        raw = data[:size]
-        digest = hashlib.sha256(raw).hexdigest()
-        (tmp_path / digest).write_bytes(raw)
-        ref = ArtifactRef(digest, size, "test", digest, seal.PAYLOAD_MEDIA)
-        for window in (2 << 20, 64 << 10, 32 << 10):
-            bounds = replace(make_bounds(), max_row_bytes=window)
-            store = SimpleNamespace(_bounds=bounds, _object_path=lambda ref: tmp_path / ref.digest)
-            destination = bytearray(size)
-            total = 0
-            for chunk in RunArtifactStore._read(store, ref, max_bytes=size, destination=destination):
-                assert chunk.obj is destination and len(chunk) <= window
-                total += len(chunk)
-            assert total == size and destination == raw
+    with store_fixture(tmp_path) as (_, store, port):
+        for size in (64 << 10, len(data)):
+            raw = data[:size]
+            ref = store.put(iter((raw,)), max_bytes=size, media_type=seal.PAYLOAD_MEDIA)
+            for window in (2 << 20, 64 << 10, 32 << 10):
+                bounds = replace(port._bounds, max_row_bytes=window)
+                view = RunArtifactStore(root=store.root, store_id=store.store_id, journal=None,
+                                        bounds=bounds, readonly=True)
+                destination, extents = bytearray(size), []
+                original = view._read
+                def observed(ref, **kwargs):
+                    for chunk in original(ref, **kwargs):
+                        assert chunk.obj is destination and len(chunk) <= window
+                        extents.append(len(chunk))
+                        yield chunk
+                monkeypatch.setattr(view, '_read', observed)
+                try:
+                    view.read_into(ref, destination)
+                    assert sum(extents) == size and destination == raw
+                finally:
+                    view.close()
 
 
 # --- D016 -------------------------------------------------------------------
 def test_d016(env):
-    graph = make_graph(kinds=("transform",))
+    compiled = compile_programs(env.action)
     bounds = make_bounds()
-    staged = _stage_graph(env.action, graph, env.store)
-    ref = staged.nodes[0].program_ref
+    staged = _stage_graph(env.action, compiled, env.store)
+    ref = next(node.program_ref for node in staged.nodes if node.kind == 'transform')
     manifest = _program_manifest(env.store, ref, bounds)
     pin = manifest["code_identity"]
     loaded = seal.verify_dataflow_program(ref, expected_pin=pin, store=env.store, bounds=bounds)

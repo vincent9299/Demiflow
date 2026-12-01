@@ -113,6 +113,9 @@ def native_variant(operation, declaration, *, bounds=None) -> NativeVariant | No
     from demiflow.data.plan import actor_owner
     actor = actor_owner(getattr(getattr(operation, 'callable', None), 'target', None))
     from sys import modules
+    receipts = modules.get('demiflow.collect.document_receipts')
+    if receipts is not None and type(actor) is receipts.ReadDocumentReceipt:
+        return NativeVariant('verified_read', {}, 'adapter')
     reading = modules.get('demiflow.collect.reading')
     if reading is not None and type(actor) is reading.ReadDocuments:
         from demiflow.execution.operator_bindings.predicate_state import predicate_policy
@@ -327,12 +330,15 @@ def graph_write_configuration(operation):
             declaration, kind = describe(target), 'lance_schema_merge'
         else:
             declaration, kind = describe(target), 'lance_whole'
+    elif capabilities.get('reference_kind') == 'material':
+        declaration, kind = target.recovery_identity(), 'material_batch'
     elif isinstance(target, Datasink):
         declaration, kind = target.recovery_identity(), 'datasink'
     else:
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Graph write requires a supported passive target declaration')
     document(declaration)
-    return {'target_kind': kind, 'target': declaration, **options,
+    facts = {key: capabilities[key] for key in ('fixed_input_batch_rows', 'reference_kind') if key in capabilities}
+    return {'target_kind': kind, 'target': declaration, **options, **facts,
             'write_selection': operation.when is not None, 'output_ref': operation.output_ref}
 
 
@@ -341,8 +347,36 @@ def native_operator_declaration(operation):
     return native_model_declaration(operation)
 
 
-def describe_operator(operation, *, bounds):
-    """Return only declaration facts, without loading any business callable."""
+def describe_operator(operation, *, bounds=None, projection='execution', describe_value=None):
+    """Describe a cold operator through one closed, passive entry.
+
+    execution returns the original factory/capability facts using supplied
+    bounds. capability returns only its category, including unknown. The two
+    identity projections preserve the original operation or nested value
+    identity without constructing factories or calculating runtime budgets.
+    describe_value is only the original neutral seal recursion, never a user
+    callback. No projection starts an actor, opens a source or acquires a grant.
+    """
+    if projection not in {'execution', 'capability', 'operation_identity', 'value_identity'}:
+        raise ValueError('Unknown operator description projection')
+    if projection != 'execution':
+        if bounds is not None:
+            raise TypeError('Identity/capability projection does not accept runtime bounds')
+        from demiflow.execution.operator_bindings import passive_facts
+        if projection == 'capability':
+            if describe_value is not None:
+                raise TypeError('Capability projection does not accept identity recursion')
+            return passive_facts._operation_capability(operation)
+        from demiflow.execution.seal.program_identity import describe
+        if describe_value is not describe:
+            raise TypeError('Identity projection requires the original neutral identity recursion')
+        if projection == 'operation_identity':
+            return passive_facts._operation_facts(operation, describe_value=describe_value)
+        return passive_facts._value_identity(operation)
+    if bounds is None:
+        raise TypeError('Execution projection requires bounds')
+    if describe_value is not None:
+        raise TypeError('Execution projection does not accept identity recursion')
     from .operator_policy import classify_operator_state, function_residency_kind
 
     declaration = native_operator_declaration(operation)
@@ -388,8 +422,12 @@ def describe_operator(operation, *, bounds):
             state = 'adapter' if state != 'nonrecoverable' else state
     from demiflow.execution.operator_bindings.dataflow_model_factory import prompt_residency_declared
 
+    from demiflow.execution.operator_bindings.request_budgets import declaration_budgets
+    from demiflow.execution.operator_bindings.dataflow_model_media import declaration_driver_workspace
     return dict(declaration=declaration, model=model, variant=variant, state=state, ownership=ownership,
-                prompt_residency=prompt_residency_declared(declaration))
+                prompt_residency=prompt_residency_declared(declaration),
+                request_budgets=declaration_budgets(declaration),
+                driver_workspace_bytes=declaration_driver_workspace(declaration, bounds))
 
 
 def _effect(spec, operation, ordinary_fetch, verified_read=False):
@@ -401,7 +439,7 @@ def _effect(spec, operation, ordinary_fetch, verified_read=False):
         return spec.effect
     original_kind = type(operation).__name__
     if spec.kind == 'WriteOp' or original_kind in {
-            'DeduplicateOp', 'RegisterDocumentsOp', 'RegisterDocumentsBatchOp'}:
+            'DeduplicateOp'}:
         return 'committing'
     if spec.kind in {'prompt', 'embedding'} or original_kind in {
             'SearchWebOp', 'VectorSearchOp'}:
@@ -488,12 +526,23 @@ def operator_execution_fields(spec, *, operation=None, facts=None):
         replay_equivalence='exact' if field_only else 'unproven')
     ordered = kind in {'SortOp', 'WriteOp'} or kind == 'union' and spec.configuration.get('ordered', False)
     fields = dict(execution_contract=contract, ordered_output=ordered, binding_adapter=adapter)
+    if facts.get('driver_workspace_bytes'):
+        fields['driver_workspace_bytes'] = facts['driver_workspace_bytes']
+    if facts.get('request_budgets') is not None:
+        fields['request_budgets'] = facts['request_budgets']
     instance_bytes = operator_instance_resident_bytes(operation)
     if instance_bytes:
         fields['instance_resident_bytes'] = instance_bytes
     fetch_declaration = _ordinary_fetch_declaration(operation)
     if fetch_declaration is not None and fetch_declaration.policy.local is not None:
         fields['local_read_roots'] = [fetch_declaration.policy.local.root]
+    from demiflow.data.plan import actor_owner
+    from sys import modules
+    receipts = modules.get('demiflow.collect.document_receipts')
+    actor = actor_owner(getattr(getattr(operation, 'callable', None), 'target', None))
+    if receipts is not None and type(actor) is receipts.ReadDocumentReceipt and actor.run_ref is not None:
+        fields['local_read_roots'] = [actor.run_ref.directory]
+
     return fields, effect
 
 
@@ -507,3 +556,11 @@ def graph_write_state(operation):
     """Query the ordinary write predicate's passive semantic state policy."""
     from demiflow.execution.operator_bindings.write_selection import write_state
     return write_state(operation)
+
+
+def write_publication_workspace(operation, *, input_bytes):
+    """Return approved target-owned publication bytes without constructing a sink."""
+    from demiflow.collect.document_library_target import DocumentLibraryTarget, document_publication_workspace
+    if type(operation.target) is DocumentLibraryTarget:
+        return document_publication_workspace(operation.target, input_bytes=input_bytes)
+    return 0

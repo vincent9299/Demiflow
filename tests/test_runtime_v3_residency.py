@@ -1,4 +1,5 @@
 """Real Dataset finite phases: managed exits, native cuts and exact recovery."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import pytest
 from demiflow import data
 from demiflow.execution.pipeline.run_context import RunContext
@@ -34,7 +35,7 @@ def test_dataset_three_phases_release_only_after_real_exit(tmp_path, monkeypatch
         launches.append(ex._phases[ex._phase_index])
         physical.append(ex._physical)
     monkeypatch.setattr(DataflowExecution, '_launch_phase', check_launch)
-    with RunContext.start(tmp_path/'run', limits=LIMITS) as run, data.local_execution():
+    with RunContext.start(tmp_path/'run', limits=LIMITS) as run, _local_execution():
         assert dataset().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': n} for n in range(1, 5)]
         facts, states = carriers(run)
         assert len(launches) >= 3
@@ -68,7 +69,7 @@ def test_resume_after_committed_phase_skips_completed_workers(tmp_path, monkeypa
     def stop_before_retire(ex, image):
         raise Interrupted()
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path/'run', limits=LIMITS) as run, data.local_execution():
+        with RunContext.start(tmp_path/'run', limits=LIMITS) as run, _local_execution():
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, '_retire_phase', stop_before_retire)
@@ -78,7 +79,7 @@ def test_resume_after_committed_phase_skips_completed_workers(tmp_path, monkeypa
     def record(ex):
         launches.extend(ex._phases[ex._phase_index])
         return launch(ex)
-    with RunContext.resume(ref) as run, data.local_execution():
+    with RunContext.resume(ref) as run, _local_execution():
         before, old = carriers(run)
         completed = old[-1]['residency']['active_stages']
         with monkeypatch.context() as patch:
@@ -103,7 +104,7 @@ def test_memory_connected_group_rejected_before_launch(tmp_path, monkeypatch):
     launched = []
     monkeypatch.setattr(DataflowExecution, '_prepare_launch', lambda *args: launched.append(args))
     with pytest.raises(DataflowError, match='resident budget|resident capacity'):
-        with RunContext.start(tmp_path/'run', limits=LIMITS), data.local_execution():
+        with RunContext.start(tmp_path/'run', limits=LIMITS), _local_execution():
             ds = data.from_items([{'n': 1}])
             for _ in range(4):
                 ds = ds.map(lambda row: row)
@@ -145,12 +146,12 @@ def test_resume_inside_first_phase_restores_finite_spool_prefix(tmp_path, monkey
             raise Interrupted()
         return result
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path/'run', limits={**LIMITS, 'checkpoint_rows': 2}) as run, data.local_execution():
+        with RunContext.start(tmp_path/'run', limits={**LIMITS, 'checkpoint_rows': 2}) as run, _local_execution():
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, 'pump', interrupt)
                 dataset().take_all(max_rows=1_000_000, max_bytes=1024**3)
-    with RunContext.resume(ref) as run, data.local_execution():
+    with RunContext.resume(ref) as run, _local_execution():
         assert dataset().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': n} for n in range(1, 5)]
         facts, states = carriers(run)
         assert not states[0]['residency']['phase_complete']
@@ -174,12 +175,12 @@ def test_phase_recovery_keeps_logical_input_completion_distinct_from_eoi(tmp_pat
     def stop(ex, image):
         raise Interrupted()
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path/'run', limits=LIMITS) as run, data.local_execution():
+        with RunContext.start(tmp_path/'run', limits=LIMITS) as run, _local_execution():
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, '_retire_phase', stop)
                 limited_dataset().take_all(max_rows=1_000_000, max_bytes=1024**3)
-    with RunContext.resume(ref) as run, data.local_execution():
+    with RunContext.resume(ref) as run, _local_execution():
         assert limited_dataset().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': 0}, {'n': 1}]
         facts, states = carriers(run)
         assert states[0]['residency']['satisfied_source_splits']
@@ -194,13 +195,13 @@ def test_finite_phase_write_lance_commits_once_and_recovers(tmp_path, monkeypatc
         raise Interrupted()
     target = tmp_path/'output.lance'
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path/'run', limits=LIMITS) as run, data.local_execution():
+        with RunContext.start(tmp_path/'run', limits=LIMITS) as run, _local_execution():
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, '_retire_phase', stop)
                 dataset().write_lance(str(target), mode='create', return_receipt=True)
     assert not target.exists()  # An upstream phase must not publish an empty table.
-    with RunContext.resume(ref) as run, data.local_execution():
+    with RunContext.resume(ref) as run, _local_execution():
         receipt = dataset().write_lance(str(target), mode='create', return_receipt=True)
         assert receipt.status == 'committed' and receipt.written_rows == 4
         assert receipt.committed_version == 1

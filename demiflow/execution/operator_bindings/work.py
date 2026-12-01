@@ -62,7 +62,7 @@ def bind_work(instance, spec: KernelSpec, *, occurrence: str, services: RuntimeS
     """Install the original narrow services, including on a drained resident instance."""
     if rebind:
         return adapter.rebind(instance, spec=spec, services=services, node_id=occurrence)
-    if spec.kind in {'prompt', 'embedding', 'agent', 'fetch', 'document'}:
+    if spec.kind in {'prompt', 'embedding', 'agent', 'fetch'}:
         from demiflow.execution.operator_bindings.dataflow_models import bind_model_services
 
         instance = bind_model_services(instance, spec, services=services)
@@ -86,6 +86,11 @@ def bind_work(instance, spec: KernelSpec, *, occurrence: str, services: RuntimeS
     if type(instance) is WriteSelection:
         instance.bind_state(state_binding(), services.bounds.max_state_bytes)
 
+    from demiflow.collect.document_receipts import ReadDocumentReceipt
+    if type(instance) is ReadDocumentReceipt:
+        instance.bind_materials(store=services.store, bounds=services.bounds,
+                               run_id=services.assignment.run_id, check_stop=services.check_stop)
+
     from demiflow.operators.lookup import LanceLookup
     from demiflow.collect.reading import ReadDocuments
     if type(instance) in (LanceLookup, ReadDocuments):
@@ -106,3 +111,43 @@ def bind_work(instance, spec: KernelSpec, *, occurrence: str, services: RuntimeS
 
         bind_cached_model_services(instance.fn, services=services, node_id=occurrence)
     return instance
+
+
+def bind_driver_services(nodes, *, action_id, limits, bind_request_budgets, request_workspace,
+                         bounds=None, ports=None, bind_operator_bindings=None,
+                         action_kind=None, replaying=False, managed=False,
+                         object_reference_name=None, read_artifact=None, temporary_bytes=None,
+                         persist_received=None, bind_object_outputs=None, reserve_storage=None,
+                         effect_watermark=None, driver_operation_workspace=None):
+    """Build the one fixed driver adapter inside its original cold reservation.
+
+    All callbacks are prebound capabilities. The operator never receives the
+    RunContext, journal service, database or root artifact store. The same hold
+    is adopted before leaving the workspace and retained through actual exit.
+    """
+    from .request_budgets import bind_request_budgets as bind, request_workspace_bound
+    size = request_workspace_bound(nodes)
+    if ports is not None:
+        from .driver_model_records import DriverModelRecords, model_binding_workspace_bound
+        size += model_binding_workspace_bound(nodes)
+        if bind_operator_bindings is None or bounds is None:
+            raise ValueError('Driver adapters require their original owner binding and bounds')
+    image_type = None
+    if read_artifact is not None:
+        from .dataflow_model_media import ImageCommandHandler, image_binding_workspace_bound
+        image_type = ImageCommandHandler
+        size += image_binding_workspace_bound(nodes, bounds)
+    if not size:
+        return
+    with request_workspace(size):
+        bind(nodes, action_id=action_id, limits=limits, bind=bind_request_budgets)
+        if ports is not None:
+            image = (image_type(nodes, bounds=bounds, limits=limits, read_artifact=read_artifact,
+                temporary_bytes=temporary_bytes, persist_received=persist_received,
+                bind_object_outputs=bind_object_outputs, reserve_storage=reserve_storage,
+                effect_watermark=effect_watermark, driver_operation_workspace=driver_operation_workspace)
+                if image_type is not None else None)
+            owner = DriverModelRecords(nodes, action_id=action_id, action_kind=action_kind,
+                replaying=replaying, managed=managed, bounds=bounds, limits=limits, ports=ports,
+                image_handler=image, object_reference_name=object_reference_name)
+            bind_operator_bindings(owner.bindings())

@@ -186,7 +186,7 @@ class FetchPolicy:
     max_request_bytes: int = 16384
     max_receipt_bytes: int = 16384
     ephemeral_redirect_refreshes: int = 1
-    http: HttpSource = field(default_factory=HttpSource)
+    http: HttpSource = field(default_factory=HttpSource, metadata={'demiflow_flow_default': {}})
     cos: tuple = ()
     local: LocalSource | None = None
 
@@ -280,7 +280,7 @@ def validate_result(result, object_fact, domain, *, context=None):
     return result
 
 
-__all__ = ['HttpSource','CosSource','FetchPolicy']
+__all__ = ['HttpSource','CosSource','FetchPolicy','LocalSource']
 from .fetch_flow import declare_value as _declare_fetch_value
-for _value,_kind in ((HttpSource,'http_source'),(CosSource,'cos_source'),(FetchPolicy,'fetch_policy')):
+for _value,_kind in ((HttpSource,'http_source'),(CosSource,'cos_source'),(FetchPolicy,'fetch_policy'),(LocalSource,'local_source')):
     _declare_fetch_value(_value,_kind)

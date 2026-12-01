@@ -1,4 +1,5 @@
 """Real typed rows must retain their schema across the unified execution."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 
 import lance
@@ -32,7 +33,7 @@ def test_schema_survives_worker_exchange_and_materialized_reread(tmp_path, reade
     def check(batch):
         assert batch.schema.equals(schema, check_metadata=True)
         return batch
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution(batch_rows=3):
+    with RunContext.start(tmp_path / 'run') as run, _local_execution(batch_rows=3):
         source = (data.from_arrow(table) if reader == 'arrow' else
                   data.read_lance(str(tmp_path / 'input.lance'), version=1) if reader == 'lance'
                   else data.read_parquet(str(tmp_path / 'input.parquet')))
@@ -58,7 +59,7 @@ def test_exact_global_default_batch_and_native_write(tmp_path):
         result = batch.append_column('batch_n', pa.array([len(batch) * 2] * len(batch)))
         yield result.slice(0, 1).to_batches()[0]
         yield result.slice(1)
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution(batch_rows=3) as session:
+    with RunContext.start(tmp_path / 'run') as run, _local_execution(batch_rows=3) as session:
         data.read_lance(source, version=1, filter='id >= 1', limit=6, batch_size=2).map_batches(
             callback, batch_format='pyarrow').write_lance(target, mode='create', schema=output_schema)
         assert session.stats['status'] == 'complete'
@@ -70,7 +71,7 @@ def test_exact_global_default_batch_and_native_write(tmp_path):
 
 def test_projection_rename_preserves_declared_field_types(tmp_path):
     table = _table()
-    with RunContext.start(tmp_path / 'run'), data.local_execution():
+    with RunContext.start(tmp_path / 'run'), _local_execution():
         actual = data.from_arrow(table).select_columns(['items']).rename_columns({'items': 'nested'}).take(
             8, format='pyarrow')
     assert actual.schema.field('nested').type == table.schema.field('items').type

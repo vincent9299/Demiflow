@@ -1,3 +1,4 @@
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -129,7 +130,7 @@ def test_public_sort_consumes_nonrepeatable_input_only_once(tmp_path):
                 print(value, file=log)
                 yield {'k': 50-value}
 
-    with RunContext.start(tmp_path/'run'), data.local_execution(workers=1, worker_mode='thread'):
+    with RunContext.start(tmp_path/'run'), _local_execution(workers=1, worker_mode='thread'):
         actual = data.from_iter(rows).sort('k').take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert actual == [{'k': value} for value in range(1, 51)]
     assert seen.read_text().splitlines() == list(map(str, range(50)))

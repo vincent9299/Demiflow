@@ -1,5 +1,6 @@
 """Tests for Lance schema mismatch reporting, explicit temperature, and configurable CLI mode."""
 from __future__ import annotations
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 
 import base64
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -299,7 +300,7 @@ print('```')
 
     limits = {'memory_bytes': 2 * 1024**3, 'max_state_bytes': 16 * 1024**2}
     with pytest.raises(_Interrupt):
-        with RunContext.start(tmp_path / 'run', limits=limits) as run, data.local_execution(workers=4):
+        with RunContext.start(tmp_path / 'run', limits=limits) as run, _local_execution(workers=4):
             ref = run.ref
             rows1 = pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert rows1[0].get('err') is None
@@ -310,7 +311,7 @@ print('```')
             raise _Interrupt()
 
     # Second run replays from native RunContext journal without launching CLI again
-    with RunContext.resume(ref) as run, data.local_execution(workers=4):
+    with RunContext.resume(ref) as run, _local_execution(workers=4):
         rows2 = pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows2 == rows1
         assert counter.read_text() == '1'

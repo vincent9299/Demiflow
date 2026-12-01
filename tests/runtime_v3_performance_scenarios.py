@@ -6,6 +6,7 @@ checkout and candidate checkout. Timed work always enters the public Dataset API
 Process/disk samples are bounded observations, not an RSS/physical-copy guarantee.
 """
 from __future__ import annotations
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 
 import argparse
 from contextlib import ExitStack, contextmanager
@@ -737,7 +738,7 @@ def run_child(config):
                     if provider == 'local':
                         native = dict(spec.get('native_resources', {})) or None
                         if native: native['partitions'] = config.get('partitions', 1)
-                        session = execution.enter_context(data.local_execution(workers=spec['workers'],
+                        session = execution.enter_context(_local_execution(workers=spec['workers'],
                             worker_mode=spec.get('worker_mode', 'process'),
                             batch_rows=spec.get('batch_rows', 8192), memory_bytes=spec['limits']['memory_bytes'],
                             temp_directory=str(root / 'temporary'), native_resources=native))

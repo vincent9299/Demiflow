@@ -2876,7 +2876,7 @@ class NativeJournalCommand:
         if self.operation == "resource_budget":
             if self.request_ref is not None or self.value_ref is not None or self.reservation is not None:
                 raise _err("resource_budget carries only its closed options")
-        else:
+        elif self.reservation is None:
             _ref(self.request_ref, "NativeJournalCommand.request_ref")
         _opt_ref(self.value_ref, "NativeJournalCommand.value_ref")
         if self.reservation is not None:
@@ -2884,6 +2884,9 @@ class NativeJournalCommand:
         object.__setattr__(self, "options", _json_map(self.options, "NativeJournalCommand.options"))
         if self.operation == "resource_budget":
             _resource_budget_options(self, self.options)
+        elif self.reservation is not None:
+            from .request_budget import validate_budget_command
+            validate_budget_command(self)
 
 
 def _freeze_reservation(value):
@@ -3387,17 +3390,6 @@ class PrivatePromptJournalPort(PromptJournalPort):
     @property
     @abstractmethod
     def route(self): raise NotImplementedError
-
-class BoundImageWriter(ABC):
-    """Write already-received image bytes under the bound output's authority.
-
-    Return the original ObjectRef dictionary. Remote writers stage and request;
-    local writers validate/publish under their existing run owner. Neither
-    grants run/database access to the image algorithm.
-    """
-    @abstractmethod
-    def store_image(self, raw, options): raise NotImplementedError
-
 
 BATCH_TARGET_BYTES = 8 * 1024**2
 MAX_NATIVE_ROW_BYTES = 128 * 1024**2

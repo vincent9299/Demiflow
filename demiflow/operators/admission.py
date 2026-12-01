@@ -245,3 +245,35 @@ def validate_deduplicate_policy(actor):
     policy['unique_on'] = list(actor.unique_on)
     if canonical(policy) != actor.config:
         raise RuntimeContractError('Deduplicate actor policy differs from its configuration')
+
+
+def _deduplicate_arguments(actor, *, describe_value):
+    validate_deduplicate_policy(actor)
+    return dict(on=list(actor.unique_on), key=actor.key, output=actor.output,
+                when=describe_value(actor.when), quotas=describe_value(actor.quotas),
+                **{name: getattr(actor, name) for name in ('max_entries', 'max_key_bytes', 'max_disk_bytes')})
+
+
+def deduplicate_declaration_facts(actor):
+    """Read the validated cold actor's original deduplication identity fields.
+
+    Return only canonical parameters and neutral callable identities. No state
+    is opened or changed; exact actor type and policy copies must agree. The
+    declaration sealer and common operator adapter share this same projection.
+    """
+    if type(actor) is not StreamAdmission:
+        raise RuntimeContractError('Deduplicate must bind the native admission actor')
+    from demiflow.execution.seal.program_identity import describe
+    return _deduplicate_arguments(actor, describe_value=describe)
+
+
+def seal_deduplicate_declaration(actor):
+    """Freeze the exact cold deduplication declaration on its original actor.
+
+    Only StreamAdmission is supported. This validates the original policy and
+    records its canonical identity; it starts no algorithm, opens no database
+    and reads or writes no admission state. The same passive arguments are used
+    when the operator is later described and sealed for execution.
+    """
+    from demiflow.execution.contracts.recovery_contract import identity
+    actor._deduplicate_declaration = identity(deduplicate_declaration_facts(actor))

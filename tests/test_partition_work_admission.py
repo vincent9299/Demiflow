@@ -1,4 +1,5 @@
 """Logical work must be authorized after physical startup, before user execution."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import replace
 import json
 
@@ -73,7 +74,7 @@ def test_physical_assignment_opens_no_business_and_work_is_exactly_bound(tmp_pat
     monkeypatch.setattr(ThreadHostEndpoint, 'activate', activate)
     monkeypatch.setattr(_EndpointBase, 'assign_work', assign)
     monkeypatch.setattr(DataflowExecution, '_handle_event', handle)
-    with RunContext.start(tmp_path / 'run'), data.local_execution(worker_mode='thread', workers=1):
+    with RunContext.start(tmp_path / 'run'), _local_execution(worker_mode='thread', workers=1):
         assert data.range(4).map(mark).take_all(max_rows=4, max_bytes=65536) == [
             {'id': i} for i in range(4)]
     assert trace.read_text().splitlines() == ['0', '1', '2', '3']
@@ -88,7 +89,7 @@ def test_work_start_failure_keeps_original_cleanup_path(tmp_path, monkeypatch):
 
     monkeypatch.setattr(DataflowWorkerExecutor, 'start', fail)
     with pytest.raises(DataflowError, match='SOURCE_CHANGED'), RunContext.start(tmp_path / 'run') as run:
-        with data.local_execution(worker_mode='thread', workers=1):
+        with _local_execution(worker_mode='thread', workers=1):
             data.range(1).take_all(max_rows=1, max_bytes=65536)
     with run.journal._connection() as db:
         assert db.execute("SELECT count(*) FROM resource_allocations WHERE cleanup != 'CONFIRMED'").fetchone()[0] == 0
@@ -139,7 +140,7 @@ def test_cancel_during_work_construction_keeps_control_live_and_resources_owned(
     with ThreadPoolExecutor(1) as pool:
         stopped = pool.submit(cancel)
         with pytest.raises(DataflowError), RunContext.start(tmp_path / 'run') as run:
-            with data.local_execution(worker_mode='thread', workers=1):
+            with _local_execution(worker_mode='thread', workers=1):
                 data.range(1).map(lambda row: row).take_all(max_rows=1, max_bytes=65536)
         stopped.result(5)
     with run.journal._connection() as db:

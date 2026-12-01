@@ -1,4 +1,5 @@
 """Public native operations use real worker lifecycle and sealed declarations."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import sqlite3
 
 import lance
@@ -31,7 +32,7 @@ def test_public_admission_starts_worker_and_preserves_original_reservations(tmp_
             return ds.admit_rows(path=path, key='id', unique_on=['group'],
                 quotas=[{'on': [], 'limit': 1}])
         return ds.deduplicate('group', path=path, key='id', keep_duplicates=True)
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution():
+    with RunContext.start(tmp_path / 'run') as run, _local_execution():
         actual = build().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
     output = 'admission' if kind == 'admit' else 'deduplication'
@@ -39,7 +40,7 @@ def test_public_admission_starts_worker_and_preserves_original_reservations(tmp_
     assert [r[output]['status'] for r in actual] == expected
     with sqlite3.connect(path) as db:
         before = db.execute('SELECT count(*) FROM accepted').fetchone()[0]
-    with data.local_execution():
+    with _local_execution():
         replay = build().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert [r[output]['status'] for r in replay] == expected
     assert [r['id'] for r in replay] == [r['id'] for r in actual]
@@ -61,7 +62,7 @@ def test_public_pinned_lance_operation_runs_and_replays_original_commit(tmp_path
     class Interrupted(Exception):
         pass
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path / 'run') as run, data.local_execution():
+        with RunContext.start(tmp_path / 'run') as run, _local_execution():
             ref = run.ref
             actual = build().take_all(max_rows=1_000_000, max_bytes=1024**3)
             commits = run.journal.execution_commits('action-1')
@@ -74,7 +75,7 @@ def test_public_pinned_lance_operation_runs_and_replays_original_commit(tmp_path
     # Moving the table head cannot alter the fixed-version read or the original receipt.
     lance.write_dataset(pa.table({'id': ['a'], 'value': [99], 'vector': pa.array([[0., 1.]],
         type=pa.list_(pa.float32(), 2))}), uri, mode='overwrite')
-    with RunContext.resume(ref) as run, data.local_execution():
+    with RunContext.resume(ref) as run, _local_execution():
         assert build().take_all(max_rows=1_000_000, max_bytes=1024**3) == actual
         assert run.journal.execution_commits('action-1') == commits
 

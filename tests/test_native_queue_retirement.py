@@ -1,4 +1,5 @@
 """D15 retired business queues cannot re-enter the common execution protocol."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import importlib.util
 import inspect
 
@@ -90,6 +91,6 @@ def test_current_carrier_omits_queue_and_reads_only_empty_historical_queue_state
         return finish(execution, image)
 
     monkeypatch.setattr(DataflowExecution, '_finish_publication', verify)
-    with RunContext.start(tmp_path / 'run'), data.local_execution(worker_mode='thread'):
+    with RunContext.start(tmp_path / 'run'), _local_execution(worker_mode='thread'):
         assert data.range(2).take_all(max_rows=2, max_bytes=4096) == [{'id': 0}, {'id': 1}]
     assert observed

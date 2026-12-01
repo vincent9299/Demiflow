@@ -1,4 +1,5 @@
 """Actual callback threads and lifecycle keep only the authenticated run view."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 import os
 
@@ -45,7 +46,7 @@ def test_operator_context_is_scoped_across_real_invocation_threads(tmp_path, mod
         return row
     with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 64*1024**2,
             'max_row_bytes': 8192, 'max_batch_bytes': 16384, 'max_requests': 7}) as run:
-        with data.local_execution(worker_mode=mode):
+        with _local_execution(worker_mode=mode):
             source = data.range(4)
             dataset = (source.map(sync) if kind == 'sync' else
                        source.map(sync, execution='thread', concurrency=2) if kind == 'async_thread' else

@@ -30,6 +30,10 @@ class ControlHold:
         """Keep additional actual decode/retained bytes on this same hold."""
         return self._budget.grow(self, amount)
 
+    def shrink_to(self, size):
+        """Keep measured resident bytes after this owner's temporaries die."""
+        self._budget.shrink_to(self, size)
+
 
 class ControlBudget:
     """A byte account inside one already reserved driver-control envelope.
@@ -40,19 +44,22 @@ class ControlBudget:
     Unknown demand is not represented by zero or by a current queue size.
     """
 
-    def __init__(self, *, capacity_bytes, completion_bytes, optional_bytes=0, failure_bytes=0, ingress_bytes=0):
-        values = (capacity_bytes, completion_bytes, optional_bytes, failure_bytes, ingress_bytes)
+    def __init__(self, *, capacity_bytes, completion_bytes, optional_bytes=0, failure_bytes=0, ingress_bytes=0,
+                 operation_bytes=0):
+        values = (capacity_bytes, completion_bytes, optional_bytes, failure_bytes, ingress_bytes, operation_bytes)
         if (any(type(v) is not int or not 0 <= v < 2**63 for v in values)
                 or not 0 < completion_bytes < capacity_bytes
-                or completion_bytes + optional_bytes + failure_bytes + ingress_bytes >= capacity_bytes):
+                or completion_bytes + optional_bytes + failure_bytes + ingress_bytes + operation_bytes >= capacity_bytes):
             raise ValueError('Control lanes must fit the original reservation')
         self.capacity_bytes = capacity_bytes
-        lanes = {'control': capacity_bytes - completion_bytes - optional_bytes - failure_bytes - ingress_bytes,
+        lanes = {'control': capacity_bytes - completion_bytes - optional_bytes - failure_bytes - ingress_bytes - operation_bytes,
                  'completion': completion_bytes, 'optional': optional_bytes}
         if failure_bytes:
             lanes['failure'] = failure_bytes
         if ingress_bytes:
             lanes['ingress'] = ingress_bytes
+        if operation_bytes:
+            lanes['operation'] = operation_bytes
         self.capacities = MappingProxyType(lanes)
         self._used = dict.fromkeys(self.capacities, 0)
         self._holds = {}
@@ -62,7 +69,8 @@ class ControlBudget:
     def acquire(self, key, size, *, lane='control'):
         """Admit a known peak or return None for ordinary byte backpressure.
 
-        Repeating the same original identity returns its existing hold. A single
+        Repeating the same original identity returns its existing hold, except
+        a serial operation whose body must first relinquish its workspace. A single
         indivisible object larger than its lane is a budget error, not an
         endlessly retried admission. This rule is independent of diagnostics.
         """
@@ -80,8 +88,8 @@ class ControlBudget:
             if previous is not None:
                 if (previous.lane, previous.size) != (lane, size):
                     raise DataflowError('FENCED', 'Original control hold changed its byte demand')
-                return previous
-            if (lane == 'failure' and self._used[lane]
+                return None if lane == 'operation' else previous
+            if (lane in {'failure', 'operation'} and self._used[lane]
                     or self._used[lane] + size > self.capacities[lane]):
                 return None
             hold = ControlHold(self, key, lane, size)
@@ -101,7 +109,7 @@ class ControlBudget:
             if size > self.capacities[lane]:
                 raise DataflowError('BUDGET_EXCEEDED', 'Control transfer exceeds original resident room')
             retained = self._used[lane] - (hold.size if lane == hold.lane else 0)
-            if retained + size > self.capacities[lane]:
+            if lane in {'failure', 'operation'} and retained or retained + size > self.capacities[lane]:
                 return False
             self._used[hold.lane] -= hold.size
             hold.lane, hold.size = lane, size
@@ -138,10 +146,12 @@ class ControlBudget:
             self._used[retained.lane] += size
             self._changed.notify_all()
 
-    def rebind(self, *, capacity_bytes, completion_bytes, optional_bytes, failure_bytes, ingress_bytes):
+    def rebind(self, *, capacity_bytes, completion_bytes, optional_bytes, failure_bytes, ingress_bytes,
+               operation_bytes=0):
         """Reuse this run's account between actions, preserving its optional owner."""
         replacement = ControlBudget(capacity_bytes=capacity_bytes, completion_bytes=completion_bytes,
-            optional_bytes=optional_bytes, failure_bytes=failure_bytes, ingress_bytes=ingress_bytes)
+            optional_bytes=optional_bytes, failure_bytes=failure_bytes, ingress_bytes=ingress_bytes,
+            operation_bytes=operation_bytes)
         with self._lock:
             if any(value for lane, value in self._used.items() if lane != 'optional'):
                 raise DataflowError('CAPACITY_PENDING', 'Previous control consumers have not actually retired')
@@ -198,6 +208,25 @@ class ControlBudget:
         """Return current charged bytes, including completed but unread replies."""
         with self._lock:
             return dict(self._used)
+
+    def shrink_to(self, hold, size):
+        """Return only bytes the original owner has already stopped retaining.
+
+        This cannot grow, transfer or revive a hold. The owner must measure
+        actual retained allocations, including container capacity, and drop
+        all temporary copies before shrinking its existing reservation.
+        """
+        if (type(hold) is not ControlHold or hold._budget is not self
+                or type(size) is not int or size <= 0):
+            raise DataflowError('FENCED', 'Control shrink requires its original owner')
+        with self._lock:
+            if hold._released or self._holds.get(hold.key) is not hold:
+                raise DataflowError('FENCED', 'Retired control owner cannot shrink')
+            if size > hold.size:
+                raise DataflowError('FENCED', 'Control shrink cannot allocate new bytes')
+            self._used[hold.lane] -= hold.size - size
+            hold.size = size
+            self._changed.notify_all()
 
     def available(self, lane='control'):
         with self._lock:

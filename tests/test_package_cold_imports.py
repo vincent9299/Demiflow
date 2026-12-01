@@ -66,6 +66,12 @@ from demiflow import data
 contract=json.loads(pathlib.Path(sys.argv[2]).read_text())
 assert data.__all__==contract['all']
 assert set(contract['all']) <= set(dir(data))
+for name in ('require','add_lance_columns','ensure_lance_vector_index',
+             'local_execution','read_document_receipts'):
+    assert name not in data.__all__ and name not in dir(data),name
+    try:getattr(data,name)
+    except AttributeError:pass
+    else:raise AssertionError('retired facade returned: '+name)
 for name,(module,attribute) in contract['objects'].items():
     actual=getattr(importlib.import_module(module),attribute)
     assert getattr(data,name) is actual,(name,module)
@@ -113,6 +119,29 @@ class LeanColdImports(unittest.TestCase):
 
 @unittest.skipUnless(FULL,'Full public API requires installed platform dependencies')
 class PublicColdImports(unittest.TestCase):
+    def test_ordinary_map_and_document_helpers_do_not_load_optional_web_client(self):
+        result = invoke('''import importlib.abc,pathlib,sys,tempfile
+sys.path.insert(0,sys.argv[1])
+class NoWeb(importlib.abc.MetaPathFinder):
+    def find_spec(self,fullname,*args):
+        if fullname.split('.')[0]=='httpx':
+            raise AssertionError('ordinary computation imported optional web client')
+sys.meta_path.insert(0,NoWeb())
+from demiflow.collect.reading import ReadDocuments
+from demiflow import data
+from demiflow.execution.pipeline.run_context import RunContext,ExecutionConfig
+with tempfile.TemporaryDirectory(prefix='demiflow-cold-map-') as directory:
+    with RunContext.start(pathlib.Path(directory)/'run',
+            execution=ExecutionConfig(worker_mode='thread')):
+        rows=data.range(3).map(lambda row: {'id':row['id']+1}).take_all(max_rows=3,max_bytes=65536)
+    assert rows==[{'id':1},{'id':2},{'id':3}],rows
+assert 'httpx' not in sys.modules
+assert 'demiflow.collect.web' not in sys.modules
+print('ORDINARY_MAP_WITHOUT_WEB_OK')
+''')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('ORDINARY_MAP_WITHOUT_WEB_OK', result.stdout)
+
     def test_each_cold_entry_preserves_all_existing_data_exports(self):
         expected=Path(__file__).parent/'fixtures/data-public-exports.json'
         for entry in STARTERS:

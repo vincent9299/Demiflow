@@ -17,6 +17,7 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import identity
 
 from demiflow.execution.contracts.pipeline import NATIVE_SUBMISSION_FORMAT as FORMAT
+from demiflow.execution.contracts.pipeline import NATIVE_SEQUENCE_SUBMISSION_FORMAT, validate_action_permissions
 
 
 def capture_managed_pipeline(entry, arguments, *, limits, explicit_limits=None, inherited_native_resources=None, on_compiled=None):
@@ -108,16 +109,37 @@ class _NativeCheckedAction(CheckedAction):
         self.owner.progress((self.identity, self.identity, 0), calls=1,
                             **({} if rows is None else {'rows_output': rows}))
         self.completed = True
+        if self.owner.sequence is not None:
+            self.owner.values[self.owner.permission['declaration_ref']] = value
+
+    def materialized(self, handle):
+        super().materialized(handle)
+        if self.owner.sequence is not None:
+            self.owner.handles[id(handle)] = self.owner.permission['declaration_ref']
+
+    def ran(self, result):
+        super().ran(result)
+        if self.owner.sequence is not None:
+            from demiflow.execution.pipeline.run_context import current_run
+            from demiflow.execution.outputs.target_grants import completed_write_values
+            self.owner.values[self.owner.permission['declaration_ref']] = {
+                'write_receipts': completed_write_values(current_run().journal, result)}
 
 
 class NativeExecution(CheckedExecution):
     """Attach native admission to the existing checked observation/receipt sink."""
     def __init__(self, *, contract, **kwargs):
-        if contract.get('format') != FORMAT:
+        if contract.get('format') not in {FORMAT, NATIVE_SEQUENCE_SUBMISSION_FORMAT}:
             raise ValueError('Unknown managed native contract')
         self.contract = contract
-        self.guard_count = 0
+        self.sequence = (validate_action_permissions(contract['permissions'])
+                         if contract['format'] == NATIVE_SEQUENCE_SUBMISSION_FORMAT else None)
+        self.permission = None
+        self.declarations = ({row['id']: row for row in self.sequence['declarations']}
+                             if self.sequence is not None else {})
         super().__init__(**kwargs)
+        if self.sequence is not None:
+            self.actions = [row['action_id'] for row in self.sequence['actions']]
 
     @contextmanager
     def action(self, kind, source, plan, spec, arguments=None):
@@ -126,22 +148,27 @@ class NativeExecution(CheckedExecution):
             # Literal construction is not an action, reservation or execution.
             yield CheckedAction(None, None, source, plan)
             return
-        if kind == 'require' and source is None and plan is None:
-            # Business prerequisites/result assertions use the original native
-            # action journal, without consuming the compiled Dataset action ID.
-            self.guard_count += 1
-            if self.guard_count > 32:
-                raise DataflowError('INVALID_CONTRACT', 'Native prerequisite count exceeds 32')
-            yield CheckedAction(None, 'guard-' + str(self.guard_count), None, None)
-            return
-        if self.active is not None or self.position != 0 or kind != self.contract['kind']:
+        if (self.active is not None or self.position >= len(self.actions)
+                or self.sequence is None and (self.position != 0 or kind != self.contract['kind'])):
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Flow reached an action outside its sealed native submission')
-        action_id = self.contract['action_id']
+        if self.sequence is not None:
+            from .sequence_admission import check_callsite, consumer_arguments, check_logical_declarations
+            permission = self.sequence['actions'][self.position]
+            _equal(kind, permission['kind'], 'sequential consumption kind')
+            declaration = self.declarations[permission['declaration_ref']]
+            check_callsite(declaration, self.source_root)
+            _equal(arguments or {}, consumer_arguments(kind, declaration['arguments']),
+                   permission['action_id'] + '.arguments')
+            check_logical_declarations(source, plan, permission, self.declarations, self.values, self.handles,
+                                       source_root=self.source_root, instances=self.instances)
+            self.permission = permission
+        action_id = self.actions[self.position]
         from demiflow.execution.pipeline.run_context import current_run
         self.active = self.matching_action = action_id
         self.operation_id = identity([current_run().ref.run_id, action_id, 1])
         self.observations.clear()
-        for node in self.nodes:
+        self.occurrences.clear()
+        for node in (self.nodes if self.sequence is None else (action_id,)):
             self._match(node)
         self.record(action_id, 'intent', dict(kind=kind, operation_id=self.operation_id))
         value = _NativeCheckedAction(self, action_id, source, plan)
@@ -157,17 +184,57 @@ class NativeExecution(CheckedExecution):
             raise
         finally:
             self.active = self.operation_id = None
+            self.permission = None
 
     def admit_compiled(self, request, compiled, *, bounds):
         actual = submission_contract(request, compiled, bounds=bounds)
-        _equal(actual, self.contract, 'full native compiled submission')
-        from demiflow.execution.outputs.target_grants import bind_write_grants
-        bind_write_grants(request.action, actual['outputs'], self.targets)
+        from demiflow.execution.outputs.target_grants import bind_write_grants, prepare_write_target
+        permission_refs = None
+        if self.sequence is None:
+            _equal(actual, self.contract, 'full native compiled submission')
+            targets = self.targets
+        else:
+            from .sequence_admission import consumer_arguments, check_sources, target_permissions
+            if self.permission is None or request.action.action_id != self.permission['action_id']:
+                raise DataflowError('FENCED', 'Compilation is outside the admitted consumption')
+            declaration = self.declarations[self.permission['declaration_ref']]
+            _equal(dict(request.arguments), consumer_arguments(request.kind, declaration['arguments'], compiled=True),
+                   request.action.action_id + '.compiled_arguments')
+            if self.position == 0:
+                expected = {key: value for key, value in self.contract.items() if key != 'permissions'}
+                expected['format'] = FORMAT
+                _equal(actual, expected, 'first full native compiled submission')
+            check_sources(compiled, self.permission, self.declarations, self.values, self.handles)
+            expected_outputs = target_permissions(self.permission, self.declarations)
+            if len(actual['outputs']) != len(expected_outputs):
+                raise DataflowError('FENCED', 'Compiled write count differs from its passive permission')
+            targets, permission_refs = {}, {}
+            for output, expected in zip(actual['outputs'], expected_outputs):
+                fields = {key: value for key, value in expected.items() if key != 'permission_ref'}
+                _equal({key: output.get(key) for key in fields}, fields, 'sequential native target')
+                ref = expected['permission_ref']
+                prepared = (self.targets.get(output['uri']) if self.targets is not None
+                            else prepare_write_target(expected))
+                if prepared is None:
+                    raise DataflowError('FENCED', 'Sequential target has no prepared host permission')
+                _equal(prepared['output'], expected, 'prepared sequential native target')
+                permission_refs[output['occurrence_id']] = ref
+                targets[output['uri']] = dict(output={**output, 'permission_ref': ref}, baseline=prepared['baseline'])
+            # Actual occurrence capacity is admitted in the same original
+            # journal before source snapshots, worker dispatch or publication.
+            request.action.context.journal.reserve_actions([row['occurrence_id'] for row in actual['outputs']])
+        bind_write_grants(request.action, actual['outputs'], targets, permission_refs=permission_refs)
         terminal = compiled.graph.terminals[0]
         bindings = tuple(dict(occurrence_id=node.occurrence_id,
-            report_node_id=request.action.action_id if node.occurrence_id == terminal else node.occurrence_id,
+            report_node_id=request.action.action_id if node.occurrence_id == terminal else
+                (permission_refs or {}).get(node.occurrence_id, node.occurrence_id),
             report_occurrence=0, logical_node_id=node.semantic_id, mode='execute')
             for node in (*compiled.graph.nodes, *compiled.graph.jobs))
+        if self.sequence is not None:
+            for binding in bindings:
+                key = (request.action.action_id, binding['report_node_id'], 0)
+                if key not in self.observations:
+                    self._match(binding['report_node_id'])
         return replace(compiled, report_bindings=bindings)
 
 

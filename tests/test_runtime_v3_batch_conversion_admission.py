@@ -1,4 +1,5 @@
 """Pre-constructor rejection and unchanged real Local/Ray columnar terminals."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from contextlib import nullcontext
 from dataclasses import replace
 from decimal import Decimal
@@ -181,7 +182,7 @@ def provider():
 
 
 def _local(provider, memory):
-    return (data.local_execution(workers=2, worker_mode='process', memory_bytes=memory)
+    return (_local_execution(workers=2, worker_mode='process', memory_bytes=memory)
             if provider == 'local' else nullcontext())
 
 

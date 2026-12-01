@@ -276,3 +276,95 @@ class PythonEnvironmentResolution:
 
 
 NATIVE_SUBMISSION_FORMAT = 'demiflow.managed_native_submission.v2'
+NATIVE_SEQUENCE_SUBMISSION_FORMAT = 'demiflow.managed_native_submission.v3'
+NATIVE_CONSUMPTION_KINDS = frozenset({'take', 'take_all', 'iter_rows', 'iter_batches', 'materialize', 'run'})
+
+
+def validate_action_permissions(value):
+    """Validate bounded source-level permissions, never an executable graph.
+
+    References point into the original passive API facts. They authorize a
+    sequence for later native compilation; they are not compiled occurrences,
+    results, target grants or reserved reliable-fact capacity.
+    """
+    from .recovery_contract import document
+    if type(value) is not dict or set(value) != {'actions', 'declarations'}:
+        raise ValueError('Invalid managed action permissions')
+    actions, declarations = value['actions'], value['declarations']
+    if (type(actions) is not list or not 1 <= len(actions) <= 128
+            or type(declarations) is not list or not 1 <= len(declarations) <= 1024):
+        raise ValueError('Managed action permission input exceeds its bound')
+    indexed, edges = {}, 0
+    for row in declarations:
+        if type(row) is not dict or set(row) != {'id', 'api', 'kind', 'role', 'site', 'arguments', 'inputs', 'value_inputs', 'admission'}:
+            raise ValueError('Invalid passive API declaration')
+        if (any(type(row[key]) is not str or not 1 <= len(row[key]) <= 512
+                for key in ('id', 'api', 'kind', 'role')) or row['id'] in indexed
+                or type(row['arguments']) is not dict
+                or any(type(row[key]) is not list or len(row[key]) > 1024 for key in ('inputs', 'value_inputs'))):
+            raise ValueError('Invalid passive API identity/arguments')
+        admission = row['admission']
+        if (type(admission) is not dict or set(admission) != {
+                'capability', 'arguments', 'native', 'operator', 'callbacks'}
+                or type(admission['capability']) is not dict or type(admission['arguments']) is not dict
+                or type(admission['callbacks']) is not dict
+                or admission['operator'] is not None and type(admission['operator']) is not dict):
+            raise ValueError('Invalid original passive admission facts')
+        site = row['site']
+        if (type(site) is not dict or set(site) != {'path', 'line', 'column'}
+                or type(site['path']) is not str or not 1 <= len(site['path']) <= 4096
+                or site['path'].startswith('/') or '..' in site['path'].split('/')
+                or type(site['line']) is not int or site['line'] < 1
+                or type(site['column']) is not int or site['column'] < 0):
+            raise ValueError('Invalid passive API call site')
+        if any(type(ref) is not str or ref not in indexed for ref in (*row['inputs'], *row['value_inputs'])):
+            raise ValueError('Passive input must name an earlier declaration')
+        edges += len(row['inputs']) + len(row['value_inputs'])
+        if edges > 4096:
+            raise ValueError('Passive permission edge input exceeds its bound')
+        indexed[row['id']] = row
+    prior = set()
+    for ordinal, action in enumerate(actions, 1):
+        if type(action) is not dict or set(action) != {
+                'ordinal', 'action_id', 'kind', 'declaration_ref', 'source_refs', 'target_refs', 'value_refs'}:
+            raise ValueError('Invalid managed consumption permission')
+        if (type(action['ordinal']) is not int or action['ordinal'] != ordinal
+                or action['action_id'] != 'action-' + str(ordinal)
+                or type(action['kind']) is not str
+                or action['kind'] not in NATIVE_CONSUMPTION_KINDS):
+            raise ValueError('Managed consumption must follow the original ordinal')
+        reference = action['declaration_ref']
+        if type(reference) is not str or reference not in indexed or reference in prior:
+            raise ValueError('Managed consumption has no unique passive declaration')
+        if indexed[reference]['kind'] != action['kind']:
+            raise ValueError('Managed consumption kind differs from its declaration')
+        for name in ('source_refs', 'target_refs', 'value_refs'):
+            refs = action[name]
+            if (type(refs) is not list or len(refs) > 1024
+                    or any(type(ref) is not str or ref not in indexed for ref in refs)
+                    or len(set(refs)) != len(refs)):
+                raise ValueError('Invalid managed permission reference')
+        if (any(indexed[ref]['role'] != 'source' for ref in action['source_refs'])
+                or any(indexed[ref]['kind'] != 'write' for ref in action['target_refs'])
+                or any(ref not in prior for ref in action['value_refs'])):
+            raise ValueError('Managed source/target/value reference changes its owner')
+        reached, pending = set(), [reference]
+        while pending:
+            ref = pending.pop()
+            if ref in reached:
+                continue
+            reached.add(ref)
+            if ref != reference and indexed[ref]['kind'] == 'materialize':
+                continue
+            pending.extend(indexed[ref]['inputs'])
+        required_values = {origin for ref in reached for origin in indexed[ref]['value_inputs']}
+        required_values.update(ref for ref in reached if ref != reference and indexed[ref]['kind'] == 'materialize')
+        if (set(action['source_refs']) != {ref for ref in reached if indexed[ref]['role'] == 'source'}
+                or set(action['target_refs']) != {ref for ref in reached if indexed[ref]['kind'] == 'write'}
+                or set(action['value_refs']) != required_values):
+            raise ValueError('Managed permission references differ from their passive input closure')
+        prior.add(reference)
+    # The host report already has this bound. The 128 list limit above does
+    # not confer capacity under the journal's independent 16 MiB reservation.
+    document(value, 8 * 1024**2)
+    return value

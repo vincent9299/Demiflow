@@ -1,4 +1,5 @@
 """13 supplies sealed ordinal membership, including genuinely empty terminals."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from types import SimpleNamespace as NS
 
 import pytest
@@ -72,7 +73,7 @@ def test_real_empty_terminal_cannot_disappear_from_preparation_membership(tmp_pa
         return {}
     monkeypatch.setattr(WorkerGraphRunner, '_terminal_manifests', omit)
     with pytest.raises(DataflowError, match='sealed terminal'):
-        with RunContext.start(tmp_path / 'run', limits=LIMITS), data.local_execution(
+        with RunContext.start(tmp_path / 'run', limits=LIMITS), _local_execution(
                 workers=1, partitions=1, worker_mode='thread'):
             data.range(0).take_all(max_rows=1, max_bytes=4096)
 
@@ -112,14 +113,14 @@ def test_checkpoint_only_prepared_state_recovers_without_inventing_output(tmp_pa
                 saved.append(fact)
                 raise InterruptedAfterAcknowledgement()
     with pytest.raises(InterruptedAfterAcknowledgement):
-        with RunContext.start(tmp_path / 'run', limits=LIMITS) as run, data.local_execution(
+        with RunContext.start(tmp_path / 'run', limits=LIMITS) as run, _local_execution(
                 workers=1, partitions=1, worker_mode='thread'):
             ref, journal = run.ref, run.journal
             with monkeypatch.context() as patch:
                 patch.setattr(commit, 'fault_point', interrupt)
                 pipeline().take_all(max_rows=16, max_bytes=65536)
     assert len(saved) == 1
-    with RunContext.resume(ref) as run, data.local_execution(workers=1, partitions=1, worker_mode='thread'):
+    with RunContext.resume(ref) as run, _local_execution(workers=1, partitions=1, worker_mode='thread'):
         assert pipeline().take_all(max_rows=16, max_bytes=65536) == [{'id': i} for i in range(16)]
         recovered = run.journal.execution_commit(saved[0]['commit_id'])
         assert recovered['status'] == 'acked'

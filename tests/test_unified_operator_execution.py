@@ -1,4 +1,5 @@
 """Passive capabilities from normal Dataset declarations and their original seal."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import replace
 
 import pytest
@@ -66,7 +67,9 @@ def test_passive_compiler_uses_known_facts_and_does_not_build_adapters(tmp_path,
     passive = _kernel(fetch)
     claim = passive.configuration['execution_contract']
     assert passive.effect == 'replayable_external'
-    assert claim['row_local'] and claim['output_cardinality'] == 'one'
+    # The original ordinary streaming-map declaration seals this conservative
+    # bound before the Fetch adapter executes its row contract.
+    assert claim['row_local'] and claim['output_cardinality'] == 'at_most_one'
     assert claim['snapshot_mode'] == 'none' and claim['replay_equivalence'] == 'unproven'
     assert passive == decode_wire(encode_wire(passive, type_name='KernelSpec', bounds=PREFLIGHT_BOUNDS),
                                   type_name='KernelSpec', bounds=PREFLIGHT_BOUNDS)
@@ -94,14 +97,14 @@ def test_invalid_ownership_batch_and_effect_combinations_fail_in_kernel_spec():
 
 def test_open_real_sealed_graph_retains_the_one_contract_and_replica_bounds(tmp_path):
     from demiflow.execution.pipeline.execution_config import ExecutionConfig
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
 
     memory = 512*1024**2
     execution = ExecutionConfig(workers=4, partitions=2, worker_mode='thread', memory_bytes=memory)
     with RunContext.start(tmp_path / 'run', execution=execution, limits={'memory_bytes': memory}) as run:
         rows = data.range(4).map(_identity).select_columns(['id']).take_all(max_rows=4, max_bytes=65536)
         assert sorted(row['id'] for row in rows) == list(range(4))
-        bundle = load_sealed_plan(run.directory, 'action-1')
+        bundle = load_execution_plan(run.directory, 'action-1')
     graph, physical = bundle['graph'], bundle['physical']
     assert physical.policy.default_partitions == 2
     map_node = next(node for node in graph.nodes if node.kernel.kind == 'MapOp')
@@ -140,13 +143,13 @@ def test_cached_and_paid_model_declarations_keep_independent_owners(tmp_path):
 
 def test_one_fetch_occurrence_runs_two_real_sender_processes_on_the_original_ledger(tmp_path):
     from demiflow.execution.pipeline.execution_config import ExecutionConfig
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
     from test_raw_fetch import BODY, origin_server
 
     memory = 1024**3
     configuration = ExecutionConfig(workers=4, partitions=2, worker_mode='process', memory_bytes=memory)
     with origin_server() as (url, calls), RunContext.start(tmp_path / 'run',
-            limits={'memory_bytes': memory}, execution=configuration) as run, data.local_execution(
+            limits={'memory_bytes': memory}, execution=configuration) as run, _local_execution(
                 workers=4, partitions=2, worker_mode='process', memory_bytes=memory):
         rows = data.from_items([{'id': i, 'request': f'{url}/body/{i}'} for i in range(8)])
         result = rows.map_fetch(policy=FetchPolicy(max_object_bytes=128*1024,
@@ -158,7 +161,7 @@ def test_one_fetch_occurrence_runs_two_real_sender_processes_on_the_original_led
             assert db.execute('SELECT count(*),count(DISTINCT owner) FROM runtime_raw_scopes').fetchone() == (8, 2)
         assert run.journal.budget_consumed('requests') == 8
         assert run.journal.budget_consumed('raw_wire_bytes') == 8*len(BODY)
-        bundle = load_sealed_plan(run.directory, 'action-1')
+        bundle = load_execution_plan(run.directory, 'action-1')
         fetch, = (node for node in bundle['graph'].nodes if node.kernel.configuration.get('material_output'))
         stage, = (stage for stage in bundle['physical'].stages if fetch.occurrence_id in stage.occurrences)
         assert stage.replica_target == len(stage.partitions) == 2

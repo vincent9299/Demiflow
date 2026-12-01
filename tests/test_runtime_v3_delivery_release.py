@@ -1,3 +1,4 @@
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from types import SimpleNamespace
 
 import pytest
@@ -76,7 +77,7 @@ def test_process_workers_confirm_peer_release_through_the_action_driver(tmp_path
     monkeypatch.setattr(DataflowExecution, '_handle_event', observe)
     with RunContext.start(tmp_path / 'run', limits={
         'memory_bytes': 256 << 20, 'max_row_bytes': 8192, 'max_batch_bytes': 65536,
-    }) as run, data.local_execution(workers=2, partitions=1, worker_mode='process', memory_bytes=256 << 20):
+    }) as run, _local_execution(workers=2, partitions=1, worker_mode='process', memory_bytes=256 << 20):
         rows = data.range(32).repartition(2, shuffle=True).map(
             lambda row: {'id': row['id']},
         ).take_all(max_rows=32, max_bytes=256 << 10)
@@ -98,6 +99,6 @@ def test_local_process_cannot_dispatch_without_the_original_authenticated_worker
 
     monkeypatch.setattr(DataflowLocalConnector, 'confirm_worker_birth', suppress_authentication)
     with pytest.raises(DataflowError, match='no current running physical allocation'), RunContext.start(
-            tmp_path / 'run'), data.local_execution(workers=1, partitions=1, worker_mode='process'):
+            tmp_path / 'run'), _local_execution(workers=1, partitions=1, worker_mode='process'):
         data.range(1).map(lambda row: row).take_all(max_rows=1, max_bytes=64 << 10)
     assert len(confirmed) == 1

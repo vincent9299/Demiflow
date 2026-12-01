@@ -110,11 +110,14 @@ def test_every_key_a_reader_asks_for_is_explained():
     assert unexplained == {'limits', 'limits_explicit', 'run_id', 'started_at',     # run record
                            'unconfirmed_window',                                    # run record
                            'stream_protocol', 'worker_host_ref', 'native_host_admission',  # run format and placement
-                           'partition_id', 'sink_id',                                # sink declaration
+                           'sink_id',                                                # sink declaration
                            'ancestor', 'targets',                                   # inside graph_result
                            'cache', 'cache_namespace'}                             # explicit retired-field rejection only
     for name in ('cache', 'cache_namespace'):
         assert access['literal'][name] == ['execution/kernels/dataflow.py']
+    # The retired v3 writer read partition_id from a sink declaration. Current
+    # v4 outputs use the authenticated WorkIdentity, never a configuration alias.
+    assert 'partition_id' not in read
     assert set(schema.READ_WITHOUT_WRITER) <= read and not set(schema.READ_WITHOUT_WRITER) & written
     assert schema.SEAL_KEYS <= read
 

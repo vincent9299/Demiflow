@@ -1,4 +1,5 @@
 """Packed physical carriers preserve original images, authority and recovery."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import replace
 import hashlib
 import json
@@ -266,12 +267,12 @@ def test_real_dataset_restores_committed_pack_or_old_images_then_continues_packi
     limits = {'checkpoint_rows': 2, 'checkpoint_interval_ms': 60000,
               'memory_bytes': 256 * 1024**2, 'max_state_bytes': 2 * 1024**2}
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path / 'run', limits=limits) as run, data.local_execution(workers=2):
+        with RunContext.start(tmp_path / 'run', limits=limits) as run, _local_execution(workers=2):
             reference = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowCheckpointCoordinator, 'commit', stop)
                 flow().take_all(max_rows=1_000_000, max_bytes=1024**3)
-    with RunContext.resume(reference) as run, data.local_execution(workers=2):
+    with RunContext.resume(reference) as run, _local_execution(workers=2):
         before = run.journal.execution_commits('action-1')
         assert flow().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'v': (i + 1) * 2} for i in range(12)]
         after = run.journal.execution_commits('action-1')

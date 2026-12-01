@@ -73,17 +73,7 @@ def materialize_record(record, options):
     try:
         key = record['request_sha256']
         stored = canonical(externalize(record, journal.path.with_suffix('.inputs')))
-        with journal._lock:
-            db = journal._connect()
-            with db:
-                db.execute('BEGIN IMMEDIATE')
-                old = db.execute('SELECT request_json FROM calls WHERE request_key=?', (key,)).fetchone()
-                if old is None:
-                    db.execute('INSERT INTO calls(request_key, request_json) VALUES (?, ?)', (key, stored))
-                elif old[0] is None:
-                    db.execute('UPDATE calls SET request_json=? WHERE request_key=?', (stored, key))
-                elif old[0] != stored and restore(json.loads(old[0])) != record:
-                    raise ValueError('Offline request changed')
+        journal.fill_offline_request(key, record, stored)
         return record, PromptRecordRef(str(journal.path), key, 'request')
     finally:
         journal.close()
@@ -100,16 +90,7 @@ def submit_response(root, request_ref, content, *, model, metadata=None):
     payload = canonical({'request_sha256': key, 'model': model, 'content': content, 'metadata': dict(metadata or {})})
     journal = SQLitePromptJournal(ref.journal_path)
     try:
-        with journal._lock:
-            db = journal._connect()
-            with db:
-                db.execute('BEGIN IMMEDIATE')
-                old = db.execute('SELECT response_json FROM calls WHERE request_key=?', (key,)).fetchone()
-                if old is None:
-                    raise ValueError('Offline request missing')
-                if old[0] is not None and old[0] != payload:
-                    raise ValueError('Immutable prompt record differs: ' + key)
-                db.execute('UPDATE calls SET response_json=? WHERE request_key=?', (payload, key))
+        journal.complete_offline_response(key, payload)
         return PromptRecordRef(str(journal.path), key, 'response')
     finally:
         journal.close()
@@ -131,35 +112,13 @@ class SQLiteOfflinePromptClient:
         trace = {'mode': 'offline', 'request_ref': ref.to_dict(), 'request_sha256': key,
                  'request_id': key, 'journal_path': str(self.journal.path),
                  'model': record['model'], 'provider_called': False, 'reused': True}
-        if memory_admission is not None:
-            with self.journal._lock:
-                db = self.journal._connect()
-                size = db.execute('SELECT length(CAST(response_json AS BLOB)) FROM calls WHERE request_key=?',
-                                  (key,)).fetchone()
-                maximum = size[0] if size and size[0] is not None else 0
-                if max_bytes is not None and maximum > max_bytes:
-                    raise ValueError('Offline response exceeds the admitted byte budget')
-                memory_admission.reserve_raw(maximum)
-                row = db.execute('SELECT length(CAST(response_json AS BLOB)), '
-                    'CASE WHEN length(CAST(response_json AS BLOB))<=? THEN response_json END '
-                    'FROM calls WHERE request_key=?', (maximum, key)).fetchone()
-                if row and row[0] is not None and row[0] > maximum:
-                    raise ValueError('Offline response grew beyond admitted raw bytes')
-            response = memory_admission.decode(row[1]) if row and row[1] is not None else None
-        elif max_bytes is None:
-            response = self.journal.read(key)
+        raw = self.journal.read_serialized(key, max_bytes=max_bytes, memory_admission=memory_admission)
+        if raw is None:
+            response = None
+        elif memory_admission is not None:
+            response = memory_admission.decode(raw)
         else:
-            # Bound the SQL value before transferring it into Python. A single
-            # statement keeps the size check and response in the same snapshot.
-            with self.journal._lock:
-                row = self.journal._connect().execute(
-                    'SELECT length(CAST(response_json AS BLOB)), '
-                    'CASE WHEN length(CAST(response_json AS BLOB))<=? '
-                    'THEN response_json END FROM calls WHERE request_key=?',
-                    (max_bytes, key)).fetchone()
-            if row and row[0] is not None and row[0] > max_bytes:
-                raise ValueError('Offline response exceeds the admitted byte budget')
-            response = json.loads(row[1]) if row and row[1] is not None else None
+            response = restore(json.loads(raw)) if max_bytes is None else json.loads(raw)
         if response is None:
             error = PromptResponsePending('Waiting for a bound offline response: ' + key)
             error.call = {**trace, 'reused': False}

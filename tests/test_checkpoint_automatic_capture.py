@@ -1,4 +1,5 @@
 """The public Dataset drives capture/save/ACK without a manually registered cut."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import time
 import pytest
 
@@ -48,7 +49,7 @@ def test_public_dataset_automatically_commits_local_boundary_before_final_comple
         published.append(image)
         return finish(execution, image)
     monkeypatch.setattr(DataflowExecution, '_finish_publication', finish_observed)
-    with RunContext.start(tmp_path / 'run', limits=LIMITS) as run, data.local_execution(
+    with RunContext.start(tmp_path / 'run', limits=LIMITS) as run, _local_execution(
             workers=1, partitions=1, worker_mode=worker_mode):
         try:
             result = pipeline().take_all(max_rows=16, max_bytes=65536)
@@ -89,7 +90,7 @@ def test_natural_completion_wins_delayed_original_capture_without_synthetic_save
         return result
     monkeypatch.setattr(_EndpointBase, 'request_capture', delayed)
     monkeypatch.setattr(DataflowExecution, '_handle_event', delivered_after_completion)
-    with RunContext.start(tmp_path / 'run', limits={**LIMITS, 'checkpoint_rows': 6}) as run, data.local_execution(
+    with RunContext.start(tmp_path / 'run', limits={**LIMITS, 'checkpoint_rows': 6}) as run, _local_execution(
             workers=1, partitions=1, worker_mode='thread'):
         try:
             assert pipeline(4).take_all(max_rows=4, max_bytes=65536) == [{'id': i} for i in range(4)]
@@ -114,7 +115,7 @@ def test_public_dataset_cold_resume_from_actual_nonzero_local_boundary(tmp_path,
             raise InterruptedAfterAcknowledgement()
         return finish(execution, image)
     with pytest.raises(InterruptedAfterAcknowledgement):
-        with RunContext.start(tmp_path / 'run', limits=LIMITS) as run, data.local_execution(
+        with RunContext.start(tmp_path / 'run', limits=LIMITS) as run, _local_execution(
                 workers=1, partitions=1, worker_mode=worker_mode):
             ref = run.ref
             with monkeypatch.context() as patch:
@@ -122,7 +123,7 @@ def test_public_dataset_cold_resume_from_actual_nonzero_local_boundary(tmp_path,
                 pipeline().take_all(max_rows=16, max_bytes=65536)
     assert len(acknowledged) == 1
     assert any(0 < value.sources[0].next_sequence < 16 for value in acknowledged[0].contributions)
-    with RunContext.resume(ref) as run, data.local_execution(workers=1, partitions=1, worker_mode=worker_mode):
+    with RunContext.resume(ref) as run, _local_execution(workers=1, partitions=1, worker_mode=worker_mode):
         before = run.journal.execution_commits('action-1')
         assert pipeline().take_all(max_rows=16, max_bytes=65536) == [{'id': i} for i in range(16)]
         assert run.journal.execution_commits('action-1')[:len(before)] == before
@@ -153,7 +154,7 @@ def test_automatic_capture_continues_inside_original_window_while_actual_save_bl
     monkeypatch.setattr(RunArtifactStore, 'put', slow_original_store)
     monkeypatch.setattr(DataflowExecution, '_handle_event', observe)
     try:
-        with RunContext.start(tmp_path / 'run', limits=LIMITS), data.local_execution(
+        with RunContext.start(tmp_path / 'run', limits=LIMITS), _local_execution(
                 workers=1, partitions=1, worker_mode='thread'):
             assert pipeline().take_all(max_rows=16, max_bytes=65536) == [{'id': i} for i in range(16)]
         assert entered.is_set() and returned.is_set() and sum(rows_while_saving) >= 2

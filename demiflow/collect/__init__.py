@@ -20,6 +20,10 @@ def __getattr__(name):
         return _il.import_module(f"{__name__}.{name}")
     if name in {'FetchPolicy', 'HttpSource', 'CosSource', 'LocalSource'}:
         return getattr(_il.import_module(f'{__name__}.raw_contract'), name)
+    if name == 'DocumentLibraryTarget':
+        return getattr(_il.import_module(f'{__name__}.document_library_target'), name)
+    if name == 'ReadDocumentReceipt':
+        return getattr(_il.import_module(f'{__name__}.document_receipts'), name)
     if name in {'SearchConfig', 'Secret', 'search_source_inventory'}:
         return getattr(_il.import_module(f'{__name__}.native_search'), name)
     raise AttributeError(name)
@@ -29,4 +33,4 @@ def __dir__():
     return list(globals()) + __all__
 
 
-__all__ = [*_LAZY, 'SearchConfig', 'Secret', 'search_source_inventory', 'FetchPolicy', 'HttpSource', 'CosSource', 'LocalSource']
+__all__ = [*_LAZY, 'SearchConfig', 'Secret', 'search_source_inventory', 'FetchPolicy', 'HttpSource', 'CosSource', 'LocalSource', 'DocumentLibraryTarget', 'ReadDocumentReceipt']

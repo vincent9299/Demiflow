@@ -13,6 +13,11 @@ from demiflow.execution.contracts.recovery_contract import document
 
 def graph_write_target(node, action_id):
     config = thaw_json(node.kernel.configuration)
+    return dict(node_id=node.occurrence_id, occurrence_id=node.occurrence_id,
+                parent_action_id=action_id, **_write_target_fields(config))
+
+
+def _write_target_fields(config):
     kind = config['target_kind']
     if kind == 'file':
         from demiflow.data.datasink import FileWriteTarget
@@ -31,10 +36,34 @@ def graph_write_target(node, action_id):
     path = Path(uri)
     if not path.is_absolute() or str(path.resolve()) != str(uri):
         raise DataflowError('INVALID_CONTRACT', 'Managed output requires a canonical local target')
-    return dict(node_id=node.occurrence_id, occurrence_id=node.occurrence_id,
-                parent_action_id=action_id, uri=str(uri), target_kind=kind,
+    return dict(uri=str(uri), target_kind=kind,
                 target=config['target'], mode=config['mode'], commit_scope=config['commit_scope'],
                 expected_version=expected, schema_identity=schema)
+
+
+def describe_write_permission(arguments, *, action_id, permission_ref):
+    """Describe an admitted passive target without creating an occurrence/grant.
+
+    The original native declaration validates its capabilities. Actual WriteOp
+    identity and target admission still happen at compilation and preparation.
+    """
+    from demiflow.data.plan import WriteOp
+    from demiflow.lance.model import LanceWriteSpec
+    from demiflow.lance.schema import build_schema
+    from demiflow.execution.compiler_support.dataflow_native import graph_write_configuration
+    declaration = arguments['target']
+    if declaration.get('native_declaration') != 'lance_write_spec':
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Managed sequence target has no passive native declaration')
+    fields = dict(declaration['value'])
+    if fields['schema'] is not None:
+        fields['schema'] = build_schema(fields['schema']['schema_declaration'])
+    target = LanceWriteSpec(**fields)
+    # Selection presence is all this capability query needs; no business
+    # predicate is imported, reconstructed or called.
+    operation = WriteOp(target, arguments['mode'], arguments['commit_scope'],
+                        arguments['request_policy'], arguments['when'], arguments['output_ref'])
+    return dict(permission_ref=permission_ref, parent_action_id=action_id,
+                **_write_target_fields(graph_write_configuration(operation)))
 
 
 def prepare_write_target(output):
@@ -59,7 +88,7 @@ def prepare_write_target(output):
     return dict(output=output, baseline=baseline)
 
 
-def bind_write_grants(action, outputs, targets):
+def bind_write_grants(action, outputs, targets, *, permission_refs=None):
     """Keep prepared host grants in the original action's source-binding ledger."""
     if targets is None:
         prior = action.context.journal.source_binding(action.action_id + '-write-target-grants')
@@ -70,11 +99,51 @@ def bind_write_grants(action, outputs, targets):
     grants = {}
     for output in outputs:
         grant = targets[output['uri']]
-        if type(grant) is not dict or set(grant) != {'output', 'baseline'} or grant['output'] != output:
+        expected = ({**output, 'permission_ref': permission_refs[output['occurrence_id']]}
+                    if permission_refs is not None else output)
+        if type(grant) is not dict or set(grant) != {'output', 'baseline'} or grant['output'] != expected:
             raise DataflowError('FENCED', 'Host write grant differs from its original declaration')
         grants[output['occurrence_id']] = grant
     document(grants, action.context.limits['max_control_bytes'])
     action.context.journal.bind_source(action.context.fence, action.action_id + '-write-target-grants', grants)
+
+
+def completed_write_values(journal, result):
+    """Project permitted scalar values from the original parent/occurrence ACKs.
+
+    No target inspection or publication happens here. A no-effect ACK remains a
+    valid completion but supplies no table version for a later read.
+    """
+    from demiflow.execution.journal.dataflow_stage_facts import confirmed_write_receipts
+    from demiflow.execution.seal.sealed_plans import sealed_read_bounds
+    from demiflow.lance.model import LanceWriteReceipt
+    grants = journal.source_binding(result.action_id + '-write-target-grants') or {}
+    occurrences = {}
+    for occurrence, grant in grants.items():
+        output = grant['output']
+        if (output.get('occurrence_id') != occurrence or output.get('node_id') != occurrence
+                or output.get('parent_action_id') != result.action_id or 'permission_ref' not in output):
+            raise DataflowError('FENCED', 'Run receipt has no original sequential target binding')
+        occurrences[occurrence] = output['commit_scope']
+    actual = thaw_json(result.write_receipts)
+    confirmed = confirmed_write_receipts(journal, result.action_id, occurrences, bounds=sealed_read_bounds())
+    if set(actual) != set(grants) or actual != confirmed:
+        raise DataflowError('FENCED', 'Run receipts differ from the original parent/occurrence ACKs')
+    values = {}
+    for occurrence, receipt in confirmed.items():
+        output = grants[occurrence]['output']
+        if (output['target_kind'] != 'lance_whole' or receipt['status'] != 'committed'
+                or receipt['data'].get('no_effect')):
+            continue
+        parsed = LanceWriteReceipt.from_dict(receipt['data'])
+        if parsed.uri != output['uri']:
+            raise DataflowError('FENCED', 'Run receipt changed its permitted target')
+        reference = output['permission_ref']
+        if reference in values:
+            raise DataflowError('FENCED', 'Receipt permission is not a unique original occurrence')
+        values[reference] = {name: getattr(parsed, name)
+                            for name in ('committed_version', 'written_rows', 'input_rows')}
+    return values
 
 
 def check_write_grant(run, action_id, occurrence, binding, *, kind):

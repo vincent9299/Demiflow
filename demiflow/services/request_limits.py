@@ -5,31 +5,9 @@ import time
 from contextlib import asynccontextmanager
 
 
-# Fixed internal reasons; arbitrary cancellation never grants drain semantics.
-COOPERATIVE_STOP_REASON = 'cooperative:operator_stop_file'
-COOPERATIVE_RUN_STOP_REASON = 'cooperative:run_cancelled'
-# A stage of the action failed. The other stages stop admitting work; an exchange
-# they already sent may finish under its own deadline, so a paid response is saved
-# for replay instead of being cut off. Nothing is published.
-COOPERATIVE_FAILURE_STOP_REASON = 'cooperative:action_failed'
-_COOPERATIVE_STOPS = {COOPERATIVE_STOP_REASON: 'operator_stop_file',
-                      COOPERATIVE_RUN_STOP_REASON: 'run_cancelled',
-                      COOPERATIVE_FAILURE_STOP_REASON: 'action_failed'}
-
-
-class ServiceStopped(RuntimeError):
-    """Fatal service state: callers must stop dispatch, not turn it into a row verdict."""
-
-
-def cooperative_stop_error(reason):
-    """The shared fixed allowlist for bounded draining of admitted effects."""
-    detail = _COOPERATIVE_STOPS.get(reason) if type(reason) is str else None
-    return None if detail is None else ServiceStopped(detail)
-
-
-def is_cooperative_stop_error(error):
-    """Recognize global stop errors from the same fixed reason vocabulary."""
-    return isinstance(error, ServiceStopped) and str(error) in _COOPERATIVE_STOPS.values()
+from demiflow.execution.contracts.control_errors import (
+    ServiceStopped, COOPERATIVE_STOP_REASON, COOPERATIVE_RUN_STOP_REASON,
+    COOPERATIVE_FAILURE_STOP_REASON, cooperative_stop_error, is_cooperative_stop_error)
 
 
 async def drain_on_service_stop(awaitable, *, enabled):

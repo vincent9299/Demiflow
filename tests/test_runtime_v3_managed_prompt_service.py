@@ -1,4 +1,5 @@
 """Real native Prompt/service/cache execution; only model HTTP is a fixture."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 import sqlite3
 import threading
@@ -44,7 +45,7 @@ def dataset(value, root, *, cached=True, maximum=None):
 @pytest.mark.parametrize('cached', [False, True])
 def test_prompt_service_commits_original_results_and_reuses_cache(tmp_path, monkeypatch, request, cached):
     value = fixture(tmp_path, monkeypatch, request)
-    with RunContext.start(tmp_path/'run') as run, data.local_execution():
+    with RunContext.start(tmp_path/'run') as run, _local_execution():
         saved = dataset(value, tmp_path, cached=cached).materialize()
         rows = saved.take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert [row['answer'] for row in rows] == ['ok']*8
@@ -56,7 +57,7 @@ def test_prompt_service_commits_original_results_and_reuses_cache(tmp_path, monk
             before = db.execute('SELECT request_key,request_json,response_json FROM calls ORDER BY request_key').fetchall()
         assert len(before) == 8 and all('native_occurrence' not in json.loads(row[1]) for row in before)
         value['script'].unlink()  # A cache-only execution must never start it.
-        with RunContext.start(tmp_path/'replay'), data.local_execution():
+        with RunContext.start(tmp_path/'replay'), _local_execution():
             rows = dataset(value, tmp_path, maximum=0).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert [row['answer'] for row in rows] == ['ok']*8
         assert_reaped(value, requests=8)
@@ -66,7 +67,7 @@ def test_prompt_service_commits_original_results_and_reuses_cache(tmp_path, monk
 
 def test_zero_prompt_budget_starts_no_service(tmp_path, monkeypatch, request):
     value = fixture(tmp_path, monkeypatch, request)
-    with RunContext.start(tmp_path/'run'), data.local_execution():
+    with RunContext.start(tmp_path/'run'), _local_execution():
         rows = dataset(value, tmp_path, maximum=0).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(rows) == 8 and all(row['error']['type'] == 'PromptBudgetExceededError' for row in rows)
     assert events(value) == []
@@ -118,7 +119,7 @@ def test_prompt_cancel_reaps_original_service_and_leaves_no_success(tmp_path, mo
     value = fixture(tmp_path, monkeypatch, request, mode='slow')
     seen, errors = threading.Event(), []
     with pytest.raises(Exception, match='[Cc]ancel'), RunContext.start(
-            tmp_path/'run', limits={'timeout_s': 30}) as run, data.local_execution():
+            tmp_path/'run', limits={'timeout_s': 30}) as run, _local_execution():
         def cancel():
             try:
                 deadline = time.monotonic()+20
@@ -180,7 +181,7 @@ def test_prompt_service_runs_on_its_actual_original_gpu_grant(tmp_path, monkeypa
         except BaseException as exc:
             errors.append(repr(exc))
 
-    with RunContext.start(tmp_path/'run', limits=limits) as run, data.local_execution(
+    with RunContext.start(tmp_path/'run', limits=limits) as run, _local_execution(
             workers=4, memory_bytes=4*1024**3, native_resources={'max_rss_bytes': 2*1024**3}):
         thread = threading.Thread(target=observe); thread.start()
         try:

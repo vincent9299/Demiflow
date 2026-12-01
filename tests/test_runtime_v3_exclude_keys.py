@@ -1,3 +1,4 @@
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import pyarrow as pa
 import lance
 import pytest
@@ -9,7 +10,7 @@ def test_exclude_keys_keeps_left_scan_order_duplicates_and_null(tmp_path):
     rows=[{'k':'b','v':3},{'k':'a','v':2},{'k':'b','v':3},{'k':None,'v':7}]
     uri=str(tmp_path/'source.lance')
     lance.write_dataset(pa.Table.from_pylist(rows),uri,mode='create')
-    with RunContext.start(tmp_path/'run') as run, data.local_execution():
+    with RunContext.start(tmp_path/'run') as run, _local_execution():
         result=data.read_lance(uri,version=1).exclude_keys(data.from_items([{'k':'a'},{'k':None}]),on='k').take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert result==[rows[0],rows[2],rows[3]]
         assert run.journal.execution_commits('action-1')[-1]['status']=='acked'
@@ -24,7 +25,7 @@ def test_exclude_filters_only_keys_then_hydrates_pinned_fragment_row_ids(tmp_pat
     ds.delete("k = 'gone'")
     pinned=ds.version
     lance.write_dataset(pa.Table.from_pylist([{'k':'later','payload':'new head'}]),uri,mode='append')
-    with RunContext.start(tmp_path/'run',limits={'max_row_bytes':65536,'max_batch_bytes':262144}),data.local_execution():
+    with RunContext.start(tmp_path/'run',limits={'max_row_bytes':65536,'max_batch_bytes':262144}),_local_execution():
         output=data.read_lance(uri,version=pinned).exclude_keys(data.from_items([{'k':'drop'}]),on='k').take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert output==[rows[1],rows[3],rows[4]]
 
@@ -33,7 +34,7 @@ def test_exclude_empty_left_and_right_keep_public_semantics(tmp_path):
     uri=str(tmp_path/'rows.lance')
     schema=pa.schema([('k',pa.string()),('v',pa.int64())])
     lance.write_dataset(pa.Table.from_pylist([{'k':'b','v':2},{'k':'a','v':1}],schema=schema),uri,mode='create')
-    with RunContext.start(tmp_path/'run'),data.local_execution():
+    with RunContext.start(tmp_path/'run'),_local_execution():
         empty=data.from_arrow(pa.Table.from_pylist([],schema=pa.schema([('k',pa.string())])))
         assert data.read_lance(uri,version=1).exclude_keys(empty,on='k').take_all(max_rows=1_000_000, max_bytes=1024**3)==[{'k':'b','v':2},{'k':'a','v':1}]
         assert data.read_lance(uri,version=1,filter='v < 0').exclude_keys(data.from_items([{'k':'a'}]),on='k').take_all(max_rows=1_000_000, max_bytes=1024**3)==[]
@@ -44,7 +45,7 @@ def test_fixed_empty_key_scans_keep_the_declared_type_and_publish_empty(tmp_path
     paths = [str(tmp_path / side) for side in ('left', 'right')]
     for path in paths:
         lance.write_dataset(pa.Table.from_pylist([], schema=schema), path)
-    with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 1 << 30}) as run, data.local_execution(
+    with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 1 << 30}) as run, _local_execution(
             workers=1, partitions=1, worker_mode='thread', memory_bytes=1 << 30):
         assert list(data.read_lance(paths[0], version=1).exclude_keys(
             data.read_lance(paths[1], version=1), on='k').iter_rows()) == []
@@ -55,7 +56,7 @@ def test_exclude_stream_total_may_exceed_individual_row_bound(tmp_path):
     rows=[{'k':str(i),'payload':'x'*40000} for i in range(3)]
     uri=str(tmp_path/'wide.lance')
     lance.write_dataset(pa.Table.from_pylist(rows),uri,mode='create')
-    with RunContext.start(tmp_path/'run',limits={'max_row_bytes':65536,'max_batch_bytes':262144}),data.local_execution():
+    with RunContext.start(tmp_path/'run',limits={'max_row_bytes':65536,'max_batch_bytes':262144}),_local_execution():
         assert data.read_lance(uri).exclude_keys(data.from_items([{'k':'absent'}]),on='k').take_all(max_rows=1_000_000, max_bytes=1024**3)==rows
 
 
@@ -82,7 +83,7 @@ def test_public_key_exclusion_uses_native_anti_join_and_bulk_hydrates_survivors(
     for grant in (64, 1024):
         reads.clear()
         with RunContext.start(tmp_path / str(grant), limits={'memory_bytes': grant << 20,
-                'max_row_bytes': 65536, 'max_batch_bytes': 2 << 20}) as run, data.local_execution(
+                'max_row_bytes': 65536, 'max_batch_bytes': 2 << 20}) as run, _local_execution(
                 workers=2, partitions=1, worker_mode='thread', memory_bytes=grant << 20):
             result = data.read_lance(source, version=1, batch_size=8192).exclude_keys(
                 data.from_items([{'k': None}, {'k': 2}, {'k': 20}, {'k': 20}]), on='k').take_all(max_rows=1_000_000, max_bytes=1024**3)
@@ -125,7 +126,7 @@ def test_fixed_native_key_exclusion_admits_wide_reads_only_for_survivors(tmp_pat
         calls.clear()
         inputs.clear()
         with RunContext.start(tmp_path / str(memory), limits={'memory_bytes': memory<<20,
-                'max_row_bytes': 65536, 'max_batch_bytes': 2<<20}) as run, data.local_execution(
+                'max_row_bytes': 65536, 'max_batch_bytes': 2<<20}) as run, _local_execution(
                 workers=2, partitions=1, worker_mode='thread', memory_bytes=memory<<20):
             ds = data.read_lance(left, version=1).exclude_keys(data.read_lance(right,version=1), on='k')
             assert list(ds.iter_rows()) == expected
@@ -159,13 +160,13 @@ def test_fixed_key_scan_resumes_a_real_partial_source_cut(tmp_path, monkeypatch)
     run_dir = tmp_path/'run'
     with pytest.raises(Interrupted):
         with RunContext.start(run_dir, limits={'memory_bytes': 1024<<20, 'max_row_bytes':65536,
-                'max_batch_bytes':2<<20,'checkpoint_rows':39}) as run, data.local_execution(
+                'max_batch_bytes':2<<20,'checkpoint_rows':39}) as run, _local_execution(
                 workers=2,partitions=1,worker_mode='thread', memory_bytes=1024<<20):
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution,'pump',after_real_cut)
                 rows()
-    with RunContext.resume(ref) as run, data.local_execution(
+    with RunContext.resume(ref) as run, _local_execution(
             workers=2,partitions=1,worker_mode='thread',memory_bytes=1024<<20):
         assert rows() == []
         assert run.attempt == 2
@@ -186,7 +187,7 @@ def test_ineligible_exclusion_keeps_ordinary_finite_input_fallback(tmp_path, mon
     monkeypatch.setattr(BatchKeySelection, 'append', unexpected)
     monkeypatch.setattr(join_spool, 'join_pairs', fallback)
     with RunContext.start(tmp_path/'run', limits={'memory_bytes':64<<20, 'max_row_bytes':65536,
-            'max_batch_bytes':2<<20}), data.local_execution(workers=2,partitions=1,
+            'max_batch_bytes':2<<20}), _local_execution(workers=2,partitions=1,
             worker_mode='thread',memory_bytes=64<<20):
         right = data.from_items([{'k':1}, {'k':None}])
         assert list(data.read_lance(left,version=1).exclude_keys(right,on='k').iter_rows()) == [
@@ -210,7 +211,7 @@ def test_fixed_sources_with_string_keys_use_native_spool_exclusion(tmp_path, mon
 
     monkeypatch.setattr(datafusion, '_start_sql_worker', unexpected)
     monkeypatch.setattr(BatchKeySelection, 'append', unexpected)
-    with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 1024 << 20}) as context, data.local_execution(
+    with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 1024 << 20}) as context, _local_execution(
             workers=1, partitions=1, worker_mode='thread', memory_bytes=1024 << 20):
         dataset = data.read_lance(left, version=1).exclude_keys(data.read_lance(right, version=1), on='k')
         assert list(dataset.iter_rows()) == [rows[0], rows[2], rows[3]]
@@ -247,12 +248,12 @@ def test_unfinished_sql_key_plan_refuses_to_start_worker(tmp_path, monkeypatch):
     options = dict(workers=1, partitions=1, worker_mode='thread', memory_bytes=1024 << 20)
     with pytest.raises(DataflowError, match='Start a new run') as failure, \
             RunContext.start(tmp_path / 'run', limits={'memory_bytes': 1024 << 20}) as context, \
-            data.local_execution(**options):
+            _local_execution(**options):
         ref = context.ref
         with monkeypatch.context() as patch:
             patch.setattr(dataflow_relational_regions, 'place_key_exclusion', legacy_marker)
             run()
     assert failure.value.code == 'INCOMPATIBLE_HISTORY'
-    with pytest.raises(DataflowError) as failure, RunContext.resume(ref), data.local_execution(**options):
+    with pytest.raises(DataflowError) as failure, RunContext.resume(ref), _local_execution(**options):
         run()
     assert failure.value.code in {'INCOMPATIBLE_HISTORY', 'RECOVERY_REQUIRED'}

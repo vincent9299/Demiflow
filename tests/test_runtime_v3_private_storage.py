@@ -1,4 +1,5 @@
 """Private model paths share the original artifact byte authority."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import replace
 from contextlib import contextmanager
 import sqlite3
@@ -104,7 +105,7 @@ def test_real_prompt_then_embedding_share_path_and_replay_without_extra_charge(t
     path = tmp_path/'shared.sqlite'
     folder = tmp_path/'alias'
     folder.symlink_to(tmp_path, target_is_directory=True)
-    with RunContext.start(tmp_path/'run', limits={'max_scratch_bytes': 64*MiB, 'max_requests': 2}) as run, data.local_execution():
+    with RunContext.start(tmp_path/'run', limits={'max_scratch_bytes': 64*MiB, 'max_requests': 2}) as run, _local_execution():
         for action in range(2):
             ds = _pipeline(path, items=('a',)).map_embeddings(model=server['model'], inputs={'text': 'answer'},
                 batch_size=1, concurrency=1, call_output='embedding_call',
@@ -128,7 +129,7 @@ def test_real_history_exceeds_private_share_before_any_http(tmp_path, native_ser
         db.execute('CREATE TABLE original (payload BLOB)')
         db.execute('INSERT INTO original VALUES (zeroblob(?))', (5*MiB,))
     before = path.read_bytes()
-    with pytest.raises(DataflowError, match='pages'), RunContext.start(tmp_path/'run', limits={'max_scratch_bytes': 32*MiB}), data.local_execution():
+    with pytest.raises(DataflowError, match='pages'), RunContext.start(tmp_path/'run', limits={'max_scratch_bytes': 32*MiB}), _local_execution():
         _pipeline(path, items=('a',)).map_embeddings(model=server['model'], inputs={'text': 'answer'}, batch_size=1,
             options={'sqlite_journal': {'path': str(tmp_path/'embed.sqlite')}}).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert path.read_bytes() == before and not native_server and not server['bodies']
@@ -136,7 +137,7 @@ def test_real_history_exceeds_private_share_before_any_http(tmp_path, native_ser
 
 
 def test_real_existing_artifact_prevents_mixed_cache_overcommit_before_http(tmp_path, native_server, server):
-    with pytest.raises(ExecutionBudgetExceeded), RunContext.start(tmp_path/'run', limits={'max_scratch_bytes': 32*MiB}) as run, data.local_execution():
+    with pytest.raises(ExecutionBudgetExceeded), RunContext.start(tmp_path/'run', limits={'max_scratch_bytes': 32*MiB}) as run, _local_execution():
         run.journal.allocate_artifact(run.fence, 'scratch/owned-before-models.bin', size=17*MiB, atomic=False)
         artifact = run.directory/'scratch/owned-before-models.bin'
         artifact.parent.mkdir(exist_ok=True)

@@ -1,4 +1,5 @@
 """Actual actor hooks cross worker teardown; declarations never imply completion."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from pathlib import Path
 import pytest
 from demiflow import data
@@ -43,7 +44,7 @@ def test_real_process_hooks_survive_cleanup_and_preserve_failures(tmp_path, monk
             with open(marker, 'a') as f: f.write('closed\n')
             if phase in {'close', 'call_and_close'}: raise LookupError('actual close failure')
     def execute():
-        with RunContext.start(tmp_path/'run'), data.local_execution(workers=4, worker_mode='process'):
+        with RunContext.start(tmp_path/'run'), _local_execution(workers=4, worker_mode='process'):
             return data.from_items([] if phase == 'empty' else [{'x':1}]).map(Actor, concurrency=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
     if phase in {'success', 'empty'}:
         assert execute() == ([] if phase == 'empty' else [{'x':1}])

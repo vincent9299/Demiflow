@@ -1,4 +1,5 @@
 """Static schema has no run, source read, callback, target or worker authority."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from pathlib import Path
 
 import pyarrow as pa
@@ -113,7 +114,7 @@ def test_file_declaration_identity_is_pure_but_real_resume_still_checks_bytes(tm
         patch.setattr(snapshots, 'file_source_contents', forbidden)
         before = source_identity(declaration._source)
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 2}) as run, data.local_execution(worker_mode='thread'):
+        with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 2}) as run, _local_execution(worker_mode='thread'):
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowCheckpointCoordinator, 'commit', interrupt)
@@ -121,6 +122,6 @@ def test_file_declaration_identity_is_pure_but_real_resume_still_checks_bytes(tm
     path.write_text('{"id":8}\n{"id":9}\n')
     assert source_identity(declaration._source) == before
     with pytest.raises(DataflowError) as failure:
-        with RunContext.resume(ref), data.local_execution(worker_mode='thread'):
+        with RunContext.resume(ref), _local_execution(worker_mode='thread'):
             data.read_json(str(path)).take_all(max_rows=8, max_bytes=65536)
     assert failure.value.code == 'SOURCE_CHANGED'

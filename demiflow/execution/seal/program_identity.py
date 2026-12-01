@@ -292,11 +292,10 @@ def describe(value, depth=0):
             return {'arrow_csv_options': type(value).__name__, 'fields': state}
     # Nested native prompts were previously unrepresentable (live runtime).
     # Reuse their guarded native facts; existing operation identities are unchanged.
-    from demiflow.operator_llm.native_actor import is_native_prompt_actor
-    if is_native_prompt_actor(value):
-        from demiflow.operator_llm.flow_contract import agent_facts, prompt_facts
-        return {'native_prompt': prompt_facts(value) if value.environment is None
-                else agent_facts(value, value.environment)}
+    from demiflow.execution.compiler_support.dataflow_native import describe_operator
+    native_identity = describe_operator(value, projection='value_identity', describe_value=describe)
+    if native_identity is not None:
+        return native_identity
     if callable(value):
         # C04 identity rule 1: a plain callable's config/constructor args/
         # initial_state must not disappear for lack of hooks. Instance data

@@ -1,4 +1,5 @@
 """Retired Ray Data pool options cannot silently select a different execution."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from pathlib import Path
 
 import pytest
@@ -63,7 +64,7 @@ def test_public_pool_rejected_before_business_and_allocation(
         return original(execution, lease, stage)
     monkeypatch.setattr(DataflowExecution, '_activate', observe)
     with pytest.raises(ValueError, match='Ray Data compute/worker ranges'):
-        with RunContext.start(tmp_path / 'run') as run, data.local_execution():
+        with RunContext.start(tmp_path / 'run') as run, _local_execution():
             source = data.from_items([{'item': 'a'}])
             mapped = getattr(source, method)(_record, fn_kwargs={'marker': str(marker)},
                 backend_options={'ray': {'compute': compute}})
@@ -89,7 +90,7 @@ def test_public_resource_only_request_reaches_original_grant(tmp_path, monkeypat
         allocations.append((dict(stage.profile.requests), actual['effective_resources']))
         return result
     monkeypatch.setattr(DataflowExecution, '_activate', observe)
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution():
+    with RunContext.start(tmp_path / 'run') as run, _local_execution():
         result = getattr(data.from_items([{'item': 'a'}]), method)(_record,
             fn_kwargs={'marker': str(marker)},
             backend_options={'ray': {'worker_resources': {'cpu': 2}}})

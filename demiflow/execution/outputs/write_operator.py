@@ -110,6 +110,14 @@ class GraphWriteService:
             self._targets[node.occurrence_id] = (node, stage, edges[0], predecessors[0])
             self._bind_whole_target(node, stage)
 
+    def bounds_for(self, node):
+        """Project one sealed occurrence inside the same serial publication grant."""
+        from demiflow.execution.scheduler.dataflow_publication_budget import (
+            with_publication_workspace, workspace_bytes,
+        )
+        kernel = with_publication_workspace(node.kernel, self.bounds.max_resident_bytes)
+        return replace(self.bounds, max_resident_bytes=workspace_bytes(kernel.configuration))
+
     def require_original_target_binding(self, occurrence, key):
         """An admitted write scope cannot reconstruct a missing target baseline."""
         if self.run.journal.source_binding(key) is not None:
@@ -146,6 +154,7 @@ class GraphWriteService:
     def request(self, command, record, *, lease, work_id=None, partition_id=None):
         body = dict(record)
         node, spec, producer_stage = self._authorized(command, body, lease, work_id, partition_id)
+        bounds = self.bounds_for(node)
         with self._lock:
             self.run.check_stop()
             try:
@@ -162,9 +171,9 @@ class GraphWriteService:
             selection = None
             if node.kernel.configuration.get('write_selection'):
                 from .write_projection import read_selection, selection_bits
-                selection, manifest, _ = read_selection(manifest, store=self.store, bounds=self.bounds)
+                selection, manifest, _ = read_selection(manifest, store=self.store, bounds=bounds)
                 # Authenticate the complete selection before any target is opened.
-                for _ in selection_bits(selection, store=self.store, bounds=self.bounds):
+                for _ in selection_bits(selection, store=self.store, bounds=bounds):
                     self.run.check_stop()
             residency = self.execution._checkpoint.residency or {}
             completed = set(residency.get('completed_stages', ()))
@@ -188,10 +197,10 @@ class GraphWriteService:
                 if (original != expected or fact is None or fact['status'] == 'pending'
                         or fact['prepared'] is None):
                     raise DataflowError('FENCED', 'Graph write input has no ACKed complete finite handoff')
-                original_input = self._manifest(manifest, spec, body['partition'])
+                original_input = self._manifest(manifest, spec, body['partition'], bounds=bounds)
                 if selection is not None and selection['rows'] != original_input['total_rows']:
                     raise DataflowError('CORRUPT_ARTIFACT', 'Original write selection input range changed')
-                validate_material_closure(self.run, self.bounds, (ArtifactRef(**body['manifest']),))
+                validate_material_closure(self.run, bounds, (ArtifactRef(**body['manifest']),))
             self.execution._scheduler.admit_publication()
             return self._commit(command, body, node, spec, manifest, selection=selection)
 
@@ -382,11 +391,15 @@ class GraphWriteService:
         target, sink_id, _, bounds, disk_bytes = self._whole_target(node)
         scope = RunAction(self.run, scope_id, declaration)
         prepared = fact['prepared']['sinks'].get(sink_id)
-        empty = type(prepared) is dict and prepared.get('schema') == 'demiflow.empty-write-selection.v1'
+        from .object_sink import is_object_write_preparation, object_rows_for_write_scope
+        row_prepared = prepared['rows'] if is_object_write_preparation(prepared) else prepared
+        empty = type(row_prepared) is dict and row_prepared.get('schema') == 'demiflow.empty-write-selection.v1'
         if empty and (not config.get('write_selection') or config['mode'] in {'create', 'overwrite'}):
             raise DataflowError('CORRUPT_ARTIFACT', 'Whole write cannot substitute an empty selection receipt')
         sink = (NoEffectSink(scope, sink_id) if empty else
                 resolve_native_target(scope, target, write_options=options, schema_merge_disk_bytes=disk_bytes))
+        sink = object_rows_for_write_scope(self.action, scope, sink,
+                                          prepared=prepared, status=fact['status'])
         try:
             with run_scope(self.run):
                 CommitCoordinator(scope).inspect_completed(fact, {sink_id: sink})
@@ -402,7 +415,7 @@ class GraphWriteService:
 
         config = thaw_json(node.kernel.configuration)
         disk_bytes = None
-        bounds = self.bounds
+        bounds = self.bounds_for(node)
         if config['target_kind'] == 'file':
             target = FileWriteTarget.from_arguments(config['target'])
             sink_id = 'file'
@@ -467,19 +480,30 @@ class GraphWriteService:
             existing = self.run.journal.latest_execution_commit(scope_id)
             try:
                 if existing is not None and existing['status'] != 'pending':
+                    from .object_sink import object_rows_for_write_scope
+                    sink = object_rows_for_write_scope(self.action, scope, sink,
+                        prepared=existing['prepared']['sinks'][sink_id], status=existing['status'])
                     fact, = coordinator.recover({sink_id: sink})
                 else:
-                    manifest = self._manifest(ref, spec, body['partition'])
+                    manifest = self._manifest(ref, spec, body['partition'], bounds=bounds)
                     if selection is not None and selection['rows'] != manifest['total_rows']:
                         raise DataflowError('CORRUPT_ARTIFACT', 'Write selection changed the original input size')
                     from demiflow.execution.outputs.sinks import publication_blocks
-                    blocks = publication_blocks(manifest, store=self.store, bounds=bounds,
-                        batch_rows=self.run.limits['batch_rows'],
-                        publication_workspace=bounds.max_resident_bytes, publication_metadata=True, finite=True)
                     from .write_projection import selected_blocks, selection_bits
-                    blocks = selected_blocks(blocks,
-                        choices=selection_bits(selection, store=self.store, bounds=bounds) if selection is not None else None,
-                        columns=getattr(getattr(target, 'schema', None), 'names', None), bounds=bounds)
+                    def input_blocks(read_bounds):
+                        original = publication_blocks(manifest, store=self.store, bounds=read_bounds,
+                            batch_rows=self.run.limits['batch_rows'],
+                            publication_workspace=read_bounds.max_resident_bytes,
+                            publication_metadata=True, finite=True)
+                        return selected_blocks(original,
+                            choices=selection_bits(selection, store=self.store, bounds=read_bounds)
+                                    if selection is not None else None,
+                            columns=getattr(getattr(target, 'schema', None), 'names', None), bounds=read_bounds)
+                    from .object_sink import object_rows_for_write_scope
+                    sink = object_rows_for_write_scope(self.action, scope, sink,
+                        blocks_factory=input_blocks, bounds=bounds,
+                        status=existing['status'] if existing is not None else None)
+                    blocks = input_blocks(bounds)
                     try:
                         fact = coordinator.commit(1, outputs={sink_id: (sink, blocks)},
                             position=SourcePosition(body['work_id'], manifest['total_rows']))
@@ -492,22 +516,22 @@ class GraphWriteService:
         return NativeJournalReply(command.operation_id,
             {'status': 'acked', 'receipt': fact['receipts'][sink_id]}, None)
 
-    def _manifest(self, ref, spec, partition):
+    def _manifest(self, ref, spec, partition, *, bounds):
         from demiflow.execution.exchange.dataflow_channels import finite_scope_members
         from demiflow.execution.storage.segments import block_totals
 
         parts = []
         total_rows = total_bytes = 0
-        for producer in finite_scope_members(ref, spec, target=partition, store=self.store, bounds=self.bounds):
+        for producer in finite_scope_members(ref, spec, target=partition, store=self.store, bounds=bounds):
             root = ArtifactRef(**producer['manifest_ref'])
             rows = producer['last_sequence'] + 1
-            observed, size = block_totals(self.store, root, self.bounds)
+            observed, size = block_totals(self.store, root, bounds)
             if observed is not None and observed != rows:
                 raise DataflowError('CORRUPT_ARTIFACT', 'Graph write input totals differ from the original finite seal')
             total_rows += rows
             total_bytes += size
-            if (total_rows > self.bounds.max_output_rows
-                    or total_bytes > min(spec.storage_bytes, self.bounds.max_spill_bytes)):
+            if (total_rows > bounds.max_output_rows
+                    or total_bytes > min(spec.storage_bytes, bounds.max_spill_bytes)):
                 raise DataflowError('BUDGET_EXCEEDED', 'Whole write input exceeds its original finite quota')
             parts.append(dict(partition_id=producer['partition_id'], data_ref=asdict(root), rows=rows, bytes=size))
         return dict(partitions=parts, total_rows=total_rows, total_bytes=total_bytes, columns=None)

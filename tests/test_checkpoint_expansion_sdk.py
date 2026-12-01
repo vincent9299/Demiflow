@@ -1,4 +1,5 @@
 """The original generator invocation and full output vector survive real cuts."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import time
 import threading
 
@@ -41,14 +42,14 @@ def test_whole_generator_cold_resume_preserves_empty_and_multiple_outputs(tmp_pa
             raise InterruptedAfterAcknowledgement()
         return finish(execution, image)
     with pytest.raises(InterruptedAfterAcknowledgement):
-        with RunContext.start(tmp_path / 'run', limits=EXPANSION_LIMITS) as run, data.local_execution(
+        with RunContext.start(tmp_path / 'run', limits=EXPANSION_LIMITS) as run, _local_execution(
                 workers=4, partitions=1, worker_mode=worker_mode):
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, '_finish_publication', interrupt)
                 pipeline().take_all(max_rows=24, max_bytes=65536)
     assert len(acknowledged) == 1
-    with RunContext.resume(ref) as run, data.local_execution(workers=4, partitions=1, worker_mode=worker_mode):
+    with RunContext.resume(ref) as run, _local_execution(workers=4, partitions=1, worker_mode=worker_mode):
         before = run.journal.execution_commits('action-1')
         result = pipeline().take_all(max_rows=24, max_bytes=65536)
         assert result == EXPECTED
@@ -100,7 +101,7 @@ def test_repeated_receipts_keep_old_unconsumed_output_inside_original_hard_windo
     monkeypatch.setattr(DataflowExecution, '_finish_publication', observe)
     # This case executes at least thirty original commits. Keep every resource
     # and per-checkpoint deadline unchanged; allow the longer complete run.
-    with RunContext.start(tmp_path / 'run', limits={**EXPANSION_LIMITS, 'timeout_s': 60}) as run, data.local_execution(
+    with RunContext.start(tmp_path / 'run', limits={**EXPANSION_LIMITS, 'timeout_s': 60}) as run, _local_execution(
             workers=4, partitions=1, worker_mode='thread'):
         result = data.range(64).flat_map(sparse_expansion).take_all(max_rows=24, max_bytes=65536)
         assert result == [{'id': value} for value in range(0, 64, 4)]
@@ -111,7 +112,7 @@ def test_repeated_receipts_keep_old_unconsumed_output_inside_original_hard_windo
 @pytest.mark.parametrize('worker_mode', ['thread', 'process'])
 def test_expansion_early_close_releases_original_readers_before_producers(tmp_path, monkeypatch, worker_mode):
     separated(monkeypatch, 'ephemeral')
-    with RunContext.start(tmp_path / 'run', limits=EXPANSION_LIMITS) as run, data.local_execution(
+    with RunContext.start(tmp_path / 'run', limits=EXPANSION_LIMITS) as run, _local_execution(
             workers=4, partitions=1, worker_mode=worker_mode):
         rows = iter(pipeline().iter_rows())
         assert next(rows) == EXPECTED[0]
@@ -157,7 +158,7 @@ def test_complete_generator_progresses_beside_original_slow_save(tmp_path, monke
     monkeypatch.setattr(RunArtifactStore, 'put', save)
     monkeypatch.setattr(DataflowExecution, '_handle_event', observe)
     try:
-        with RunContext.start(tmp_path / 'run', limits=EXPANSION_LIMITS), data.local_execution(
+        with RunContext.start(tmp_path / 'run', limits=EXPANSION_LIMITS), _local_execution(
                 workers=4, partitions=1, worker_mode='thread'):
             assert pipeline().take_all(max_rows=24, max_bytes=65536) == EXPECTED
         assert entered.is_set() and returned.is_set() and after and pressure

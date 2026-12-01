@@ -1,4 +1,5 @@
 """Ordinary whole proofs must not consume the optional local block window."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import replace
 
 import pytest
@@ -53,7 +54,7 @@ def test_ordinary_join_nonfinal_whole_ack_cold_restore_keeps_64_event_limit(tmp_
     limits = dict(checkpoint_rows=2048, max_row_bytes=64 * 1024, max_batch_bytes=256 * 1024,
                   checkpoint_interval_ms=60000, timeout_s=60)
     with pytest.raises(InterruptedAfterAcknowledgement):
-        with RunContext.start(tmp_path / 'run', limits=limits) as run, data.local_execution(
+        with RunContext.start(tmp_path / 'run', limits=limits) as run, _local_execution(
                 workers=4, worker_mode='thread'):
             reference = run.ref
             with monkeypatch.context() as patch:
@@ -62,7 +63,7 @@ def test_ordinary_join_nonfinal_whole_ack_cold_restore_keeps_64_event_limit(tmp_
                 patch.setattr(WorkerGraphRunner, '_remember_checkpoint_block', inspect_block)
                 join_rows().take_all(max_rows=1000, max_bytes=1024**3)
     assert len(acknowledged) == 1
-    with RunContext.resume(reference) as run, data.local_execution(workers=4, worker_mode='thread'):
+    with RunContext.resume(reference) as run, _local_execution(workers=4, worker_mode='thread'):
         prior = run.journal.execution_commits('action-1')
         rows = join_rows().take_all(max_rows=1000, max_bytes=1024**3)
         assert sorted((row['i'], row['j']) for row in rows) == [(i, j) for i in range(100) for j in range(10)]

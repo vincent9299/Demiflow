@@ -53,6 +53,7 @@ Gates bound here (coordinator verdict section 6, gates 1-6, plus F7/F8/§4 contr
     types execute+recover equality
 Gates 7-9 (regression / boundary anchors / honest scope) are delivery activities.
 """
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import ast
 import importlib
 import importlib.util
@@ -307,7 +308,7 @@ def test_real_representative_chain_executes_with_pinned_business_code(tmp_path, 
     biz, _ = _load_biz(tmp_path, monkeypatch)
     root = tmp_path / "run"
     with RunContext.start(root, limits=LIMITS) as run:
-        with data.local_execution(workers=1, worker_mode="thread", partitions=1):
+        with _local_execution(workers=1, worker_mode="thread", partitions=1):
             rows = _pipeline(biz, 8).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     by_id = {r["concept_id"]: r for r in rows}
     assert by_id == _expected(slice_rows, {})
@@ -339,7 +340,7 @@ def test_real_chain_kill_recovers_per_record_equality(tmp_path, monkeypatch):
     with pytest.raises(DataflowError, match="UNKNOWN_EFFECT"):
         with RunContext.start(root, limits=LIMITS) as run:
             reference = run.ref
-            with data.local_execution(workers=1, worker_mode="process", partitions=1):
+            with _local_execution(workers=1, worker_mode="process", partitions=1):
                 _pipeline(biz, 8, hook).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert_worker_killed(marker, root)
     assert_released(root)
@@ -349,7 +350,7 @@ def test_real_chain_kill_recovers_per_record_equality(tmp_path, monkeypatch):
         pre = [f for f in run2.journal.execution_commits(child) if f["status"] == "acked"]
         assert pre, "no acked prefix survived the worker crash"
         pre_by_id = {f["commit_id"]: f for f in pre}
-        with data.local_execution(workers=1, worker_mode="process", partitions=1):
+        with _local_execution(workers=1, worker_mode="process", partitions=1):
             rows = _pipeline(biz, 8, hook).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
         # Per-record equality: the recovered settlement equals the clean business output.
         assert {r["concept_id"]: r for r in rows} == expected
@@ -386,7 +387,7 @@ def test_code_edit_after_seal_refuses_resume_then_unedited_recovers(tmp_path, mo
     with pytest.raises(DataflowError, match="UNKNOWN_EFFECT"):
         with RunContext.start(root, limits=LIMITS) as run:
             reference = run.ref
-            with data.local_execution(workers=1, worker_mode="process", partitions=1):
+            with _local_execution(workers=1, worker_mode="process", partitions=1):
                 _pipeline(biz, 8, hook).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert_worker_killed(marker, root)
     assert_released(root)
@@ -404,7 +405,7 @@ def test_code_edit_after_seal_refuses_resume_then_unedited_recovers(tmp_path, mo
     importlib.reload(biz)
     with pytest.raises(RecoveryContractError):
         with RunContext.resume(reference) as run2:
-            with data.local_execution(workers=1, worker_mode="process", partitions=1):
+            with _local_execution(workers=1, worker_mode="process", partitions=1):
                 _pipeline(biz, 8, hook).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     # The unedited-recovery equality contrast is bound by
     # test_real_chain_kill_recovers_per_record_equality (same kill scenario, no edit
@@ -496,7 +497,7 @@ def test_carrier_binds_same_sealed_plan(tmp_path, monkeypatch):
     monkeypatch.setattr(driver, 'seal_dataflow', observe)
     root = tmp_path / "run"
     with origin_server() as (url, calls):
-        with RunContext.start(root,limits=LIMITS), data.local_execution(workers=1,worker_mode='thread',partitions=1):
+        with RunContext.start(root,limits=LIMITS), _local_execution(workers=1,worker_mode='thread',partitions=1):
             data.from_items([{'request':url+'/file'}]).map_fetch(concurrency=1,
                 policy=FetchPolicy(max_object_bytes=131072,http=HttpSource(allow_private=True))).take_all(max_rows=1,max_bytes=1024**2)
     assert calls['/file'] == 1
@@ -532,7 +533,7 @@ def test_chain_failure_releases_capacity(tmp_path, monkeypatch):
     root = tmp_path / "run"
     with pytest.raises(RuntimeError):
         with RunContext.start(root, limits=LIMITS):
-            with data.local_execution(workers=1, worker_mode="thread", partitions=1):
+            with _local_execution(workers=1, worker_mode="thread", partitions=1):
                 _pipeline(biz, 8).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert faulted, "the after_prepared fault window did not fire"
     _assert_capacity_released(root)
@@ -546,7 +547,7 @@ def test_chain_success_releases_capacity(tmp_path, monkeypatch):
     biz, _ = _load_biz(tmp_path, monkeypatch)
     root = tmp_path / "run"
     with RunContext.start(root, limits=LIMITS):
-        with data.local_execution(workers=1, worker_mode="thread", partitions=1):
+        with _local_execution(workers=1, worker_mode="thread", partitions=1):
             rows = _pipeline(biz, 8).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert {r["concept_id"]: r for r in rows} == _expected(slice_rows, {})
     _assert_capacity_released(root)
@@ -638,7 +639,7 @@ def test_f7b_helper_only_edit_same_run_resume_refuses(tmp_path, monkeypatch):
     with pytest.raises(DataflowError, match="UNKNOWN_EFFECT"):
         with RunContext.start(root, limits=LIMITS) as run:
             reference = run.ref
-            with data.local_execution(workers=1, worker_mode="process", partitions=1):
+            with _local_execution(workers=1, worker_mode="process", partitions=1):
                 pipeline().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     # Unedited code runs to the crash point: driver/worker manifests agree (F7-d).
     assert_worker_killed(marker, root)
@@ -647,7 +648,7 @@ def test_f7b_helper_only_edit_same_run_resume_refuses(tmp_path, monkeypatch):
     importlib.reload(sys.modules[helper])
     with pytest.raises((RecoveryContractError, DataflowError), match="code") as excinfo:
         with RunContext.resume(reference):
-            with data.local_execution(workers=1, worker_mode="process", partitions=1):
+            with _local_execution(workers=1, worker_mode="process", partitions=1):
                 pipeline().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     if isinstance(excinfo.value, DataflowError):
         assert excinfo.value.code == "INVALID_CONTRACT"
@@ -747,7 +748,7 @@ def test_f8a_chain_load_failure_identifiable_releases_capacity(tmp_path, monkeyp
     root = tmp_path / "run"
     with pytest.raises((DataflowError, RuntimeError), match="code differs") as excinfo:
         with RunContext.start(root, limits=LIMITS):
-            with data.local_execution(workers=1, worker_mode="thread", partitions=1):
+            with _local_execution(workers=1, worker_mode="thread", partitions=1):
                 (data.from_items([{"x": i} for i in range(4)])
                  .map(biz.transform, concurrency=1).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert not isinstance(excinfo.value, TimeoutError)
@@ -772,7 +773,7 @@ def test_f8b_fetch_load_failure_identifiable_releases_capacity(tmp_path, monkeyp
     monkeypatch.setattr(sealing, "_stage_one_program", stage_then_corrupt)
     with origin_server() as (url, calls):
         with pytest.raises((DataflowError, RuntimeError), match="size differs|do not match") as excinfo:
-            with RunContext.start(root,limits=LIMITS), data.local_execution(workers=1,worker_mode='thread',partitions=1):
+            with RunContext.start(root,limits=LIMITS), _local_execution(workers=1,worker_mode='thread',partitions=1):
                 data.from_items([{'request':url+'/file'}]).map_fetch(concurrency=1,
                     policy=FetchPolicy(max_object_bytes=131072,http=HttpSource(allow_private=True))).take_all(max_rows=1,max_bytes=1024**2)
     assert not isinstance(excinfo.value, TimeoutError)
@@ -789,7 +790,7 @@ def test_f8c_chain_row_error_identifiable_releases_capacity(tmp_path, monkeypatc
     root = tmp_path / "run"
     with pytest.raises(RuntimeError, match="boom-row-error"):
         with RunContext.start(root, limits=LIMITS):
-            with data.local_execution(workers=1, worker_mode="thread", partitions=1):
+            with _local_execution(workers=1, worker_mode="thread", partitions=1):
                 (data.from_items([{"x": i} for i in range(4)])
                  .map(biz.boom, concurrency=1).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3))
     _assert_capacity_released(root)
@@ -828,7 +829,7 @@ def test_s4b_real_rows_unavailable_carry_real_sha(tmp_path, monkeypatch):
     biz, _ = _load_biz(tmp_path, monkeypatch)
     root = tmp_path / "run"
     with RunContext.start(root, limits=LIMITS):
-        with data.local_execution(workers=1, worker_mode="thread", partitions=1):
+        with _local_execution(workers=1, worker_mode="thread", partitions=1):
             rows = _pipeline(biz, 8).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     by_id = {r["concept_id"]: r for r in rows}
     assert by_id == _expected(slice_rows, {})
@@ -857,7 +858,7 @@ def test_s4c_two_row_types_execute_recover_equality(tmp_path, monkeypatch):
     with pytest.raises(DataflowError, match="UNKNOWN_EFFECT"):
         with RunContext.start(root, limits=LIMITS) as run:
             reference = run.ref
-            with data.local_execution(workers=1, worker_mode="process", partitions=1):
+            with _local_execution(workers=1, worker_mode="process", partitions=1):
                 _pipeline_items(biz, mixed, hook).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert_worker_killed(marker, root)
     assert_released(root)
@@ -866,7 +867,7 @@ def test_s4c_two_row_types_execute_recover_equality(tmp_path, monkeypatch):
         pre = [f for f in run2.journal.execution_commits(child) if f["status"] == "acked"]
         assert pre, "no acked prefix survived the worker crash"
         pre_by_id = {f["commit_id"]: f for f in pre}
-        with data.local_execution(workers=1, worker_mode="process", partitions=1):
+        with _local_execution(workers=1, worker_mode="process", partitions=1):
             rows = _pipeline_items(biz, mixed, hook).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert {r["concept_id"]: r for r in rows} == expected
         assert {r["status"] for r in rows} == {"ok", "unavailable"}   # both row types

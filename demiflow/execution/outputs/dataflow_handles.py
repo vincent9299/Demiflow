@@ -23,6 +23,7 @@ from __future__ import annotations
 from demiflow.execution.storage.streams import _ChunkStream
 
 from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.operator_bindings.failures import restore_operator_failure
 
 import json
 import pickle
@@ -141,7 +142,7 @@ class RuntimeActionHandle:
                 context = getattr(action, 'context', None)
                 journal = getattr(context, 'journal', None)
                 if journal is not None and journal.execution_status()['status'] in {'stopping', 'cancelled'}:
-                    from demiflow.services.request_limits import COOPERATIVE_RUN_STOP_REASON
+                    from demiflow.execution.contracts.control_errors import COOPERATIVE_RUN_STOP_REASON
                     reason = COOPERATIVE_RUN_STOP_REASON
                 self._execution.cancel(reason)
             except Exception as exc:
@@ -172,15 +173,17 @@ class RuntimeActionHandle:
         except BaseException as exc:
             # pump can surface a worker failure before it returns a status.
             # Preserve that cause when close subsequently reports cleanup errors.
-            self._failure = exc
-            raise
+            self._failure = restore_operator_failure(exc)
+            if self._failure is exc:
+                raise
+            raise self._failure from None
 
     def _terminal_failure(self) -> BaseException:
         # finish() surfaces the original business failure for a failed action.
         try:
             self._execution.finish()
         except Exception as exc:
-            return exc
+            return restore_operator_failure(exc)
         return _error("INTERNAL_PROTOCOL", "execution failed without a business error")
 
     def set_read_admission(self, admit, *, read_count=None):
@@ -401,7 +404,13 @@ class RuntimeActionHandle:
             failure = _error("CANCELLED", "action cancelled before a final receipt")
             self._failure = failure
             raise failure
-        result = self._execution.finish()
+        try:
+            result = self._execution.finish()
+        except BaseException as exc:
+            self._failure = restore_operator_failure(exc)
+            if self._failure is exc:
+                raise
+            raise self._failure from None
         if not result.complete and self._execution.request.kind != 'run':
             with self._lock:
                 self._finished = True
@@ -428,9 +437,9 @@ class RuntimeActionHandle:
             for error in self._cleanup_errors:
                 if error is not self._failure:
                     self._failure.add_note('Action cleanup also failed: ' + str(error))
-            raise self._failure
+            raise restore_operator_failure(self._failure)
         if self._cleanup_errors:
-            raise self._cleanup_errors[0]
+            raise restore_operator_failure(self._cleanup_errors[0])
 
     def __del__(self) -> None:
         try:

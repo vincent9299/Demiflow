@@ -22,6 +22,9 @@ from .sqlite_journal import SQLitePromptJournal
 from .model import OperatorLLMResponse, OperatorLLMRequestUsage
 
 
+from .journal import records_enabled
+
+
 class CodexExecPromptClient:
     def __init__(self, model, options, max_requests=None, *, native_journal=None):
         if set(options) - {'codex_exec', 'sqlite_journal', 'timeout_s'}:
@@ -300,7 +303,7 @@ class CodexExecPromptClient:
                 record['status'] = 'failed'
             record['stderr'] += '\n' + type(error).__name__ + ': ' + str(error)
         record['elapsed_s'] = time.monotonic() - started
-        if self.journal:
+        if records_enabled(self.journal):
             await _journal_io(self.journal.response, source, record)
         if cancelled is not None:
             raise cancelled

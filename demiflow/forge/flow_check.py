@@ -227,6 +227,8 @@ class FlowChecker:
 
     def _resolve(self, value):
         value = self.tree.resolve(value)
+        if isinstance(value, Symbol) and value.name in self.catalog.get('modules', ()):
+            return value  # A public module is a namespace, never a native call.
         if isinstance(value, Symbol) and value.name in self.symbols:
             return API(self.symbols[value.name])
         return value
@@ -319,6 +321,13 @@ class FlowChecker:
                 return True, self._expr(node.value, env, module) if node.value else None
             if isinstance(node, ast.Expr):
                 self._expr(node.value, env, module)
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                # This uses the same passive resolver as module imports; the
+                # later helper joins the sealed source closure without import.
+                namespace = dict(self.tree.load(module))
+                namespace.update(env)
+                self.tree._imports(module, node, namespace, False)
+                env.update(namespace)
             elif isinstance(node, (ast.Assign, ast.AnnAssign)):
                 value = self._expr(node.value, env, module)
                 targets = (
@@ -349,6 +358,10 @@ class FlowChecker:
                     self.parameter_scopes[-1][target.id] = self._parameter_origin(node.value)
             elif isinstance(node, ast.If):
                 test = self._expr(node.test, env, module)
+                if isinstance(test, RuntimeValue) and test.type == scalar('bool') and self._terminal_validation(node, env, module):
+                    # Python executes the check. It may terminate, never choose
+                    # another graph or introduce a second action authority.
+                    continue
                 if isinstance(test, (RuntimeValue, DatasetPort, Action)):
                     self.fail(
                         "FL-07",
@@ -431,9 +444,8 @@ class FlowChecker:
                     exc_label = node.exc.id
                 self.fail(
                     "FL-06",
-                    f"Flow wiring raised {exc_label}{detail} for the bound configuration "
-                    "(for runtime execution gates that must still pass static DAG checks when false, "
-                    "use demiflow.data.require(condition, message) instead of raising during wiring)",
+                    f"Flow wiring raised {exc_label}{detail} for the bound configuration; "
+                    "ordinary Python validation rejected it before execution",
                     node,
                     module,
                 )
@@ -447,6 +459,75 @@ class FlowChecker:
                 )
         return False, None
 
+    def _terminal_validation(self, node, env, module):
+        """Recognize a pure runtime check whose only branch effect is raising."""
+        def empty(body):
+            return not body or all(isinstance(item, ast.Pass) for item in body)
+
+        if len(node.body) == 1 and isinstance(node.body[0], ast.Raise) and empty(node.orelse):
+            statement = node.body[0]
+        elif empty(node.body) and len(node.orelse) == 1 and isinstance(node.orelse[0], ast.Raise):
+            statement = node.orelse[0]
+        else:
+            return False
+        error = statement.exc
+        if (statement.cause is not None
+                and not (isinstance(statement.cause, ast.Constant) and statement.cause.value is None)):
+            return False
+        if not isinstance(error, ast.Call) or error.keywords or len(error.args) > 1:
+            return False
+        # Resolve only a name; never inspect a call/attribute chain that could
+        # introduce an action as part of exception construction.
+        if not isinstance(error.func, ast.Name):
+            return False
+        target = self._expr(error.func, env, module)
+        if not isinstance(target, Symbol) or target.name not in {
+                'builtins.ValueError', 'builtins.TypeError', 'builtins.RuntimeError', 'builtins.Exception'}:
+            return False
+        if error.args:
+            argument = error.args[0]
+            if not isinstance(argument, (ast.Constant, ast.Name)):
+                return False
+            message = self._expr(argument, env, module)
+            if type(message) is not str or len(message.encode('utf-8')) > 2048:
+                return False
+        return True
+
+    def _single_write_receipt(self, node, env, module):
+        """Recognize one actual RunResult ACK selection, not general iteration."""
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id == 'next' and len(node.args) == 1 and not node.keywords):
+            return None
+        iterator = node.args[0]
+        if not (isinstance(iterator, ast.Call) and isinstance(iterator.func, ast.Name)
+                and iterator.func.id == 'iter' and len(iterator.args) == 1 and not iterator.keywords):
+            return None
+        members = iterator.args[0]
+        if not (isinstance(members, ast.Call) and not members.args and not members.keywords
+                and isinstance(members.func, ast.Attribute) and members.func.attr == 'values'
+                and isinstance(members.func.value, ast.Attribute)
+                and members.func.value.attr == 'write_receipts'):
+            return None
+        if any(name in env or name in self.tree.load(module) for name in ('next', 'iter')):
+            self.fail('FL-07', 'Receipt selection requires the original Python builtins', node, module)
+        result = self._expr(members.func.value.value, env, module)
+        if not isinstance(result, Action) or self.node_index[result.node]['kind'] != 'run':
+            self.fail('FL-07', 'Receipt selection requires a native run result', node, module)
+        pending, visited, writes = [result.node], set(), []
+        while pending:
+            identity = pending.pop()
+            if identity in visited:
+                continue
+            visited.add(identity)
+            source = self.node_index[identity]
+            if source['kind'] == 'write':
+                writes.append(identity)
+            if source['kind'] != 'materialize':
+                pending.extend(self.parent_index[identity])
+        if len(writes) != 1 or self.node_index[writes[0]]['parameters']['commit_scope'] != 'whole':
+            self.fail('FL-07', 'Receipt value selection requires one original whole WriteOp', node, module)
+        return RuntimeValue({'runtime_value': {'node': result.node, 'write_ref': writes[0]}}, scalar('write_receipt'))
+
     def _expr(self, node, env, module):
         self.tree.guard()
 
@@ -455,9 +536,12 @@ class FlowChecker:
 
         if isinstance(node, ast.Constant):
             return self.tree.literal(node, module)
+        receipt = self._single_write_receipt(node, env, module)
+        if receipt is not None:
+            return receipt
         if isinstance(node, ast.Name):
             if node.id in env:
-                return env[node.id]
+                return self._resolve(env[node.id])
             namespace = self.tree.load(module)
             if node.id in namespace:
                 return self._resolve(namespace[node.id])
@@ -523,6 +607,15 @@ class FlowChecker:
             )
         if isinstance(node, ast.Subscript):
             parent, key = visit(node.value), visit(node.slice)
+            if isinstance(parent, RuntimeValue) and type(key) is str:
+                reference = parent.expression.get('runtime_value', {})
+                if parent.type == scalar('write_receipt') and key == 'data':
+                    return RuntimeValue(parent.expression, scalar('write_receipt_data'))
+                if parent.type == scalar('write_receipt_data') and key in {'uri', 'committed_version', 'written_rows', 'input_rows'}:
+                    writer = self.node_index[reference['write_ref']]
+                    if key == 'uri':
+                        return writer['parameters']['target']['value']['uri']
+                    return RuntimeValue({'runtime_value': {**reference, 'field': key}}, scalar('int'))
             if isinstance(parent, RuntimeValue) and isinstance(node.slice, ast.Constant):
                 ref = parent.expression.get('runtime_value')
                 if ref is not None and set(ref) == {'node'} and type(key) is int and key == 0:
@@ -990,11 +1083,8 @@ class FlowChecker:
             self.fail('FL-06', 'Embedding model must come from the native EmbeddingModel value', node, module)
         # Value provenance is established by this interpreter, never by accepting
         # a user-written JSON marker or a caller-supplied action identity.
-        if kind == 'require' and not (type(values.get('condition')) is bool or
-                isinstance(values.get('condition'), RuntimeValue) and values['condition'].type == scalar('bool')):
-            self.fail('FL-06', 'Guard requires a boolean expression from checked native values', node, module)
         runtime_values = self._runtime_values(values)
-        consumers = {'require': {'condition'}, 'read_table': {'version'}, 'from_items': {'items'},
+        consumers = {'read_table': {'version'}, 'from_items': {'items'},
                      'map': {'fn_kwargs'}, 'filter': {'fn_kwargs'}, 'flat_map': {'fn_kwargs'}, 'batch_map': {'fn_kwargs'}, 'map_batches': {'fn_kwargs'}}
         if runtime_values and self._runtime_values({k: v for k, v in values.items() if k not in consumers.get(kind, set())}):
             self.fail('FL-07', 'This native parameter has no runtime value consumer contract', node, module)
@@ -1095,7 +1185,16 @@ class FlowChecker:
             if isinstance(version, RuntimeValue):
                 reference = version.expression.get('runtime_value', {})
                 receipt_origin = self.node_index.get(reference.get('node'))
-                if (set(version.expression) != {'runtime_value'} or reference.get('field') != 'committed_version'
+                if set(reference) == {'node', 'write_ref', 'field'}:
+                    producer = receipt_origin
+                    receipt_origin = self.node_index.get(reference['write_ref'])
+                    if (producer is None or producer['kind'] != 'run' or receipt_origin is None
+                            or receipt_origin['kind'] != 'write' or reference['field'] != 'committed_version'
+                            or receipt_origin['parameters']['target']['value']['uri'] != uri
+                            or runtime_values != {producer['id']}
+                            or self._runtime_values({k: v for k, v in values.items() if k != 'version'})):
+                        self.fail('FL-05', 'Derived table version requires its matching original run write receipt', node, module)
+                elif (set(version.expression) != {'runtime_value'} or reference.get('field') != 'committed_version'
                         or receipt_origin is None or receipt_origin['kind'] != 'write_table'
                         or receipt_origin['parameters']['uri'] != uri or runtime_values != {receipt_origin['id']}
                         or self._runtime_values({k: v for k, v in values.items() if k != 'version'})):
@@ -1464,6 +1563,26 @@ class FlowChecker:
                         module,
                     )
                 self.writes.add(uri)
+            if kind == 'write':
+                target = values['target']
+                if not isinstance(target, DeclaredValue) or target.type != scalar('lance_write_spec'):
+                    self.fail('FL-09', 'Graph write requires a passive native target', node, module)
+                declaration = target.value['value']
+                uri = declaration['uri']
+                expected = declaration['expected_version']
+                if uri not in self.targets:
+                    self.fail('FL-09', 'Output must be a declared workspace-owned target', node, module)
+                if isinstance(self.targets, dict) and self.targets[uri] != {
+                        'mode': values['mode'], 'expected_version': expected}:
+                    self.fail('FL-09', 'Graph write differs from its declared mode/baseline', node, module)
+                if declaration['storage_options']:
+                    self.fail('FL-09', 'Managed output requires a local target', node, module)
+                overlap = any(t['uri'] == uri for t in self.tables.values())
+                if uri in self.writes or overlap and not (values['mode'] == 'overwrite' and type(expected) is int):
+                    self.fail('FL-09', 'Graph write requires one declared target occurrence and baseline', node, module)
+                if values['mode'] != 'create' and expected is None:
+                    self.fail('FL-09', 'Existing-output writes require a fixed expected_version', node, module)
+                self.writes.add(uri)
             if kind == "materialize":
                 stream = False
         try:
@@ -1616,7 +1735,7 @@ class FlowChecker:
         for index, ds in enumerate(inputs):
             self.edges.append({"from": ds.node, "to": identifier, "port": index})
             self.consumed.add(ds.node)
-        if sem["role"] in {"action", "bridge", "query"}:
+        if kind in {'take', 'take_all', 'iter_rows', 'iter_batches', 'materialize', 'run'}:
             self.actions.append(identifier)
         if result == 'value':
             if kind == "fit":

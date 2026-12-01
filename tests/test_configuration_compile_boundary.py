@@ -1,4 +1,5 @@
 """The eleven qualified rules, actual compiler boundaries, and original replay owners."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import replace, make_dataclass
 import json
 import logging
@@ -181,7 +182,7 @@ def test_actual_new_execution_rejects_before_staging_source_seal_worker_or_sink(
     corrupt_capture(monkeypatch)
     target=tmp_path/'never.lance'
     with pytest.raises(DataflowError,match='task_origin'):
-        with RunContext.start(tmp_path/'run', limits={'max_row_bytes':1024**2,'max_batch_bytes':1024**2,'max_state_bytes':1024**2}) as run, data.local_execution(worker_mode='thread',workers=2):
+        with RunContext.start(tmp_path/'run', limits={'max_row_bytes':1024**2,'max_batch_bytes':1024**2,'max_state_bytes':1024**2}) as run, _local_execution(worker_mode='thread',workers=2):
             data.from_iter(source).map(identity).write(
                 LanceWriteSpec(
                     str(target), mode='create', schema=pa.schema([('id', pa.int64())])), mode='create').run()
@@ -198,7 +199,7 @@ def test_real_literal_schema_replay_reports_new_bad_shape_but_preserves_old_sche
         return data.from_arrow(pa.Table.from_batches([],schema=types)).map(identity).take_all(max_rows=1_000_000, max_bytes=1024**3)
     class Finished(Exception):pass
     with pytest.raises(Finished):
-        with RunContext.start(tmp_path/'run') as run,data.local_execution(worker_mode='thread',workers=2):
+        with RunContext.start(tmp_path/'run') as run,_local_execution(worker_mode='thread',workers=2):
             ref=run.ref
             assert pipeline(original)==[]
             commits=run.journal.execution_commits('action-1')
@@ -211,9 +212,9 @@ def test_real_literal_schema_replay_reports_new_bad_shape_but_preserves_old_sche
     monkeypatch.setattr(schema,'report_configuration_stage',observed)
     corrupt_capture(monkeypatch)
     with pytest.raises(DataflowError) as failure:
-        with RunContext.resume(ref),data.local_execution(worker_mode='thread',workers=2):pipeline(changed)
+        with RunContext.resume(ref),_local_execution(worker_mode='thread',workers=2):pipeline(changed)
     assert failure.value.code=='SOURCE_CHANGED'
-    with RunContext.resume(ref) as resumed,data.local_execution(worker_mode='thread',workers=2):
+    with RunContext.resume(ref) as resumed,_local_execution(worker_mode='thread',workers=2):
         assert pipeline(original)==[]
         assert resumed.journal.execution_commits('action-1')==commits
     assert schema._HISTORY_REVALIDATION in purposes and schema._NEW not in purposes
@@ -231,7 +232,7 @@ def test_real_completed_live_revalidation_warns_without_reexecuting_callback(tmp
         return data.from_items([{'id':1}]).map(callback,execution='thread',concurrency=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
     class Finished(Exception):pass
     with pytest.raises(Finished):
-        with RunContext.start(tmp_path/'run') as run,data.local_execution(worker_mode='thread',workers=2):
+        with RunContext.start(tmp_path/'run') as run,_local_execution(worker_mode='thread',workers=2):
             ref=run.ref
             assert pipeline(seen)==[{'id':1}]
             commits=run.journal.execution_commits('action-1')
@@ -245,7 +246,7 @@ def test_real_completed_live_revalidation_warns_without_reexecuting_callback(tmp
     monkeypatch.setattr(schema,'report_configuration_stage',observed)
     corrupt_capture(monkeypatch)
     replay_seen=[]
-    with RunContext.resume(ref) as resumed,data.local_execution(worker_mode='thread',workers=2):
+    with RunContext.resume(ref) as resumed,_local_execution(worker_mode='thread',workers=2):
         assert pipeline(replay_seen)==[{'id':1}]
         assert resumed.journal.execution_commits('action-1')==commits
     assert seen==[1] and replay_seen==[] and schema._HISTORY_REVALIDATION in purposes and schema._NEW not in purposes

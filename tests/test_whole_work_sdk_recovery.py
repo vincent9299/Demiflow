@@ -1,4 +1,5 @@
 """Real SDK recovery must reuse completed work without opening its kernels."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import pytest
 
 from demiflow import data
@@ -46,7 +47,7 @@ def test_partial_completed_work_is_inherited_without_dispatch_on_resume(tmp_path
 
     with pytest.raises(InterruptedAfterAcknowledgement):
         with RunContext.start(tmp_path / 'run', limits={'checkpoint_interval_ms': 60000}) as run, \
-                data.local_execution(partitions=2, workers=8, worker_mode='thread'):
+                _local_execution(partitions=2, workers=8, worker_mode='thread'):
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, '_accept_work_completion', cut_after_completion)
@@ -71,7 +72,7 @@ def test_partial_completed_work_is_inherited_without_dispatch_on_resume(tmp_path
             assert restored_snapshot == resume_work[work.work_id]
             restored.add(work.work_id)
 
-    with RunContext.resume(ref) as run, data.local_execution(partitions=2, workers=8, worker_mode='thread'):
+    with RunContext.resume(ref) as run, _local_execution(partitions=2, workers=8, worker_mode='thread'):
         before = run.journal.execution_commits('action-1')
         with monkeypatch.context() as patch:
             patch.setattr(DataflowExecution, '_dispatch_work', dispatch_unfinished)
@@ -103,7 +104,7 @@ def test_all_finished_nonfinal_ack_resumes_by_publishing_without_workers(tmp_pat
         return data.range(8)
 
     with pytest.raises(InterruptedAfterAcknowledgement):
-        with RunContext.start(tmp_path / 'run') as run, data.local_execution():
+        with RunContext.start(tmp_path / 'run') as run, _local_execution():
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowCheckpointCoordinator, 'begin', leave_nonfinal)
@@ -114,7 +115,7 @@ def test_all_finished_nonfinal_ack_resumes_by_publishing_without_workers(tmp_pat
     def no_launch(*args, **kwargs):
         pytest.fail('A completed whole work must not construct or start a new Worker')
 
-    with RunContext.resume(ref) as run, data.local_execution():
+    with RunContext.resume(ref) as run, _local_execution():
         before = run.journal.execution_commits('action-1')
         with monkeypatch.context() as patch:
             patch.setattr(DataflowExecution, '_prepare_launch', no_launch)
@@ -260,13 +261,13 @@ def test_one_worker_recovers_after_acknowledged_producer_stop_without_restarting
               'checkpoint_interval_ms': 60000}
     with pytest.raises(InterruptedAfterAcknowledgement):
         with RunContext.start(tmp_path / 'run', limits=limits) as run, \
-                data.local_execution(workers=1, worker_mode='thread'):
+                _local_execution(workers=1, worker_mode='thread'):
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, '_retire_phase', interrupt_after_stopped_wave)
                 pipeline()
 
-    with RunContext.resume(ref) as run, data.local_execution(workers=1, worker_mode='thread'):
+    with RunContext.resume(ref) as run, _local_execution(workers=1, worker_mode='thread'):
         before = run.journal.execution_commits('action-1')
         assert before[-1]['commit_id'] == original['commit_id']
         monkeypatch.setattr(DataflowExecution, '_dispatch_work', dispatch_unfinished)

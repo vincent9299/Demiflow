@@ -536,49 +536,6 @@ class Dataset:
                         concurrency_group=concurrency_group)
 
 
-    def register_documents(self, *, request, output, library, max_bytes=2*1024*1024,
-                           max_document_bytes=8*1024*1024, concurrency=4, queue_depth=None,
-                           when=None, label='register_documents', batch_size=1, prepare_workers=4, index_cache_mb=64,
-                           publish_pause_s=0.):
-        """Register local source documents or exact redirects, without source HTTP.
-
-        Each row supplies document_ref, format='wikitext_sections' with source
-        and sections, or format='redirect' with url/target_url. Exact aliases,
-        source_id and revision are optional. Verify/copy objects before indexing.
-        batch_size>1 prepares sources in prepare_workers processes and publishes
-        each batch in one transaction. Output is a technical receipt, not a
-        credibility decision. concurrency controls batches in that mode.
-        index_cache_mb sets the batch publisher's SQLite page-cache target in MiB,
-        not a hard bound on total process memory. publish_pause_s leaves a gap
-        without an index transaction between batch commits for shared consumers.
-        """
-        from ..collect.document_library import DocumentLibrary, RegisterDocuments, BatchRegisterDocuments
-        from .plan import RegisterDocumentsOp, RegisterDocumentsBatchOp
-        import math
-        self._validate_web_node(request, output, when, max_bytes, max_document_bytes,batch_size,prepare_workers,index_cache_mb)
-        if type(publish_pause_s) not in (int,float) or not math.isfinite(publish_pause_s) or publish_pause_s<0:
-            raise ValueError('publish_pause_s must be finite and nonnegative')
-        if publish_pause_s and batch_size==1:
-            raise ValueError('publish_pause_s requires batch_size > 1')
-        if not isinstance(library, DocumentLibrary):
-            raise TypeError('register_documents requires a DocumentLibrary declaration')
-        from ..planning.dataflow_declaration import validate_native_operation
-        validate_native_operation("register_documents",
-            configuration={"request": request, "output": output, "batch_size": batch_size,
-                           "max_bytes": max_bytes, "concurrency": concurrency, "label": label},
-            bindings={"request": request})
-        if batch_size>1:
-            actor=BatchRegisterDocuments(request,output,library,when,max_bytes,max_document_bytes,
-                                         prepare_workers=prepare_workers,index_cache_mb=index_cache_mb,publish_pause_s=publish_pause_s)
-            declared=self.map_batches(actor.__call__,batch_size=batch_size,batch_format='rows',concurrency=concurrency,
-                                    queue_depth=queue_depth,label=label)
-            operation=declared._plan.operations[-1]
-            return Dataset(self._source,self._plan.append(RegisterDocumentsBatchOp(
-                **vars(operation),request=request,output=output)),self._executor,declared._stages)
-        actor = RegisterDocuments(request, output, library, when, max_bytes, max_document_bytes)
-        return self._native_web_node(actor, RegisterDocumentsOp, dict(request=request,output=output),
-                                     concurrency, queue_depth, label)
-
     @staticmethod
     def _validate_web_node(request, output, when, *limits):
         if any(not isinstance(v,str) or not v for v in (request,output)) or request == output:
@@ -640,10 +597,9 @@ class Dataset:
         from dataclasses import replace
         typed = DeduplicateOp(**{**vars(operation), 'stream_options': replace(
             operation.stream_options, label='deduplicate_'+output)}, on=fields, key=key, output=output)
-        from demiflow.execution.seal.plan_facts import _deduplicate_arguments
-        from demiflow.execution.contracts.recovery_contract import identity
+        from demiflow.operators.admission import seal_deduplicate_declaration
         actor = operation.callable.target.__self__
-        actor._deduplicate_declaration = identity(_deduplicate_arguments(actor))
+        seal_deduplicate_declaration(actor)
         from ..planning.dataflow_declaration import validate_native_operation
         validate_native_operation("deduplicate",
             configuration={"on": list(fields), "key": key, "output": output,
@@ -1403,6 +1359,7 @@ class Dataset:
             LogicalPlan(), self._executor,
         )
 
+    @_flow_api("take", datasets=("self",), role="query", execution="action")
     def take(self, n: int = 20, *, format: str = "rows") -> Any:
         """Return at most n rows as Python values or one formatted batch."""
         return self._executor.execute(_actions.Take(self._source, self._plan, n, format))
@@ -1506,10 +1463,12 @@ class Dataset:
             Std, on, ddof=ddof, ignore_nulls=ignore_nulls,
         )
 
+    @_flow_api("iter_rows", datasets=("self",), execution="action")
     def iter_rows(self) -> Iterable[object]:
         """Execute and consume rows incrementally without building a driver list."""
         return self._executor.execute(_actions.IterRows(self._source, self._plan))
 
+    @_flow_api("iter_batches", datasets=("self",), execution="action")
     def iter_batches(
         self,
         *,
@@ -1536,6 +1495,8 @@ class Dataset:
         return self._executor.schema(self._source, self._plan)
 
 
+    @_flow_api("write", datasets=("self",), effects=("write_table",),
+               callable_ports=({'name': 'when', 'role': 'predicate', 'optional': True},))
     def write(self, target, *, mode: str, commit_scope: str = "whole",
               request_policy: str | None = None, when=None, output_ref: str | None = None) -> Dataset:
         """Declare a write barrier and continue with its original Dataset rows.
@@ -1546,6 +1507,9 @@ class Dataset:
         ``when`` selects target rows while every original row continues downstream.
         ``output_ref`` adds the confirmed target reference to selected rows; it
         must not collide with an input field or belong to the target schema.
+        DocumentLibraryTarget supports fixed batch scope; its batch_rows is not
+        regrouped by runtime batching. Material references retain the original
+        run's lifetime and selected-member ordinal for ReadDocumentReceipt.
         """
         from .datasink import _require_graph_write_target
         from .plan import WriteOp

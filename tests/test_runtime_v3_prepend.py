@@ -1,4 +1,5 @@
 """Finite prefixes interleave with live upstreams without buffering the main flow."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import time
 import pytest
 from demiflow import data
@@ -8,7 +9,7 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 @pytest.mark.parametrize('main,prefix', [([{'n':3}],[{'n':1},{'n':2}]),([],[]),([],[{'n':1}]),([{'n':3}],[])])
 def test_prepend_exact_order_including_empty_ports(tmp_path,main,prefix):
-    with RunContext.start(tmp_path/'run'),data.local_execution():
+    with RunContext.start(tmp_path/'run'),_local_execution():
         assert (data.from_items(prefix)).union(data.from_items(main), ordered=True).take_all(max_rows=1_000_000, max_bytes=1024**3)==prefix+main
 
 
@@ -26,7 +27,7 @@ def test_prefix_reaches_downstream_before_live_main_can_start(tmp_path):
     def observed(row):
         if row['n']==1: ready.write_text('seen')
         return row
-    with RunContext.start(tmp_path/'run'),data.local_execution():
+    with RunContext.start(tmp_path/'run'),_local_execution():
         result=(data.from_items([{'n':1},{'n':2}])).union(data.from_iter(main), ordered=True).map(observed).take(3)
         assert result==[{'n':1},{'n':2},{'n':3}]
         assert 1<=len(reads.read_text().splitlines())<500
@@ -53,6 +54,7 @@ def test_prepend_driver_crash_after_native_checkpoint_does_not_repeat_prefix(tmp
 import json,os,sys
 from pathlib import Path
 from demiflow import data
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.contracts.recovery_contract import RunRef
 from demiflow.execution.journal.run_journal import RunJournal
@@ -61,7 +63,7 @@ from demiflow.execution.checkpoint import commit
 root=Path(sys.argv[1]);mode=sys.argv[2];shared=sys.argv[3]=='True';directory=root/'run'
 prior=RunJournal(directory).recovery_identity() if directory.exists() else None
 scope=RunContext.resume(RunRef(str(directory),prior['run_id'])) if prior else RunContext.start(directory,limits={'checkpoint_rows':2,'timeout_s':30})
-with scope as run,data.local_execution():
+with scope as run,_local_execution():
     if mode=='crash':
         def boundary(name,commit_id):
             if name!='after_checkpoint_committed': return
@@ -105,7 +107,7 @@ def test_prepend_cancel_after_prefix_reaches_downstream(tmp_path):
         if row['n']==1: ready.write_text('seen')
         return row
     with pytest.raises(RecoveryContractError,match='[Cc]ancel'):
-        with RunContext.start(tmp_path/'run',limits={'timeout_s':20}) as run,data.local_execution():
+        with RunContext.start(tmp_path/'run',limits={'timeout_s':20}) as run,_local_execution():
             def cancel():
                 until=time.monotonic()+10
                 while not ready.exists() and time.monotonic()<until: time.sleep(.01)
@@ -124,7 +126,7 @@ def test_shared_source_prefix_runs_original_source_once(tmp_path):
     def record(row):
         with seen.open('a') as output: output.write(str(row['n'])+'\n')
         return row
-    with RunContext.start(tmp_path/'run',limits={'checkpoint_rows':2,'timeout_s':15}),data.local_execution():
+    with RunContext.start(tmp_path/'run',limits={'checkpoint_rows':2,'timeout_s':15}),_local_execution():
         shared=data.from_items([{'n':n} for n in range(1,5)]).map(record)
         result=(shared.limit(3)).union(shared, ordered=True).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert result==[{'n':n} for n in (1,2,3,1,2,3,4)]

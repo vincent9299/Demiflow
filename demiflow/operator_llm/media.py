@@ -342,13 +342,17 @@ def response_location(body, configuration, options):
 
 def image_decode_policy(limits, *, memory_bytes, timeout_s):
     """Original image content limits within the caller's memory/time budget."""
+    if memory_bytes < 64 * 1024**2:
+        from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+        raise RecoveryContractError('Image decoder requires at least 64 MiB within the original memory ceiling')
     return dict(max_bytes=limits['max_image_bytes'], max_pixels=limits['max_pixels'], max_frames=1,
         decode_memory_bytes=max(64*1024**2, min(512*1024**2, memory_bytes//4)),
         decode_timeout_s=min(10, timeout_s))
 
 
 def store_image(raw, options, *, store=None):
-    from demiflow.execution.contracts.dataflow import BoundImageWriter, inherits_bound_port
+    from demiflow.operator_llm.image_port import BoundImageWriter
+    from demiflow.execution.contracts.dataflow import inherits_bound_port
     if store is not None:
         if not inherits_bound_port(store, BoundImageWriter):
             raise TypeError('Image output requires a bound image writer')

@@ -1,4 +1,5 @@
 """Physical service ranges cannot impersonate the current logical work."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import FrozenInstanceError, replace
 import json
 
@@ -119,6 +120,6 @@ def test_runtime_work_view_preserves_physical_services_and_sealed_limits(tmp_pat
         return original(endpoint, current, assignment_epoch=assignment_epoch, **kwargs)
 
     monkeypatch.setattr(_EndpointBase, 'assign_work', assign)
-    with RunContext.start(tmp_path / 'run'), data.local_execution(worker_mode='thread', workers=1):
+    with RunContext.start(tmp_path / 'run'), _local_execution(worker_mode='thread', workers=1):
         assert data.range(2).take_all(max_rows=2, max_bytes=65536) == [{'id': 0}, {'id': 1}]
     assert seen

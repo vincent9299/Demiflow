@@ -1,3 +1,4 @@
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import lance
 import pyarrow as pa
 import pytest
@@ -13,7 +14,7 @@ def test_arrow_copy_honors_projection_filter_version_and_empty_schema(tmp_path,m
     schema=pa.schema([('id',pa.int64()),('values',pa.list_(pa.struct([('x',pa.string())])))])
     lance.write_dataset(pa.Table.from_pylist([{'id':1,'values':None},{'id':2,'values':[]},{'id':3,'values':[{'x':None}]}],schema=schema),source)
     lance.write_dataset(pa.Table.from_pylist([{'id':4,'values':[{'x':'later'}]}],schema=schema),source,mode='append')
-    with data.local_execution(workers=2,partitions=2):
+    with _local_execution(workers=2,partitions=2):
         receipt=data.read_lance(source,version=1,filter='false' if empty else 'id >= 2',batch_size=1).write_lance(
             target,mode='create',schema=schema,return_receipt=True)
     assert receipt.committed_version==1

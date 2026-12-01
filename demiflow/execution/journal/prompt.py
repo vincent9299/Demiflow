@@ -5,7 +5,7 @@ import json
 import time
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
-from demiflow.operator_llm.sqlite_journal import _SQLiteJournalShard
+from demiflow.execution.journal.request_history import RequestHistoryShard
 from demiflow.operator_llm.stream_recovery import CALL_RESERVATION
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError
 from demiflow.execution.contracts.errors import _CapacityPending
@@ -21,7 +21,7 @@ class _ProtectedPayload(tuple):
         value.references = references
         return value
 
-class RunPromptJournal(_SQLiteJournalShard):
+class RunPromptJournal(RequestHistoryShard):
     def __init__(self, run):
         super().__init__(run.journal.path, max_requests=run.limits['max_requests'],
             throughput={'batch_size': 64, 'flush_interval_s': .005,

@@ -1,4 +1,5 @@
 """Model selections remain original training value edges behind map APIs."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import replace
 
 import pyarrow as pa
@@ -61,7 +62,7 @@ def test_real_model_map_uses_single_original_manifest_and_checked_row_correspond
     _, binding = setup_request(tmp_path)
     provider = Provider()
     with RunContext.start(tmp_path / 'run', training=TrainingDeployment('project', binding, provider)), \
-            data.local_execution(worker_mode=worker_mode, workers=1):
+            _local_execution(worker_mode=worker_mode, workers=1):
         train, holdout = dataset_pair(tmp_path)
         model = train.fit(recipe=recipe(cardinality='one_to_one', batch_size=2)).select(steps=[1])
         result = holdout.map(model, fn_kwargs={'factor': 2}, queue_depth=1, execution='inline', callable_scope='stage').take_all(max_rows=3, max_bytes=65536)

@@ -1,4 +1,5 @@
 """Native material sidecars on real records, publication and the original GC."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from contextlib import nullcontext
 from dataclasses import asdict, replace
 import hashlib
@@ -139,7 +140,7 @@ def test_batch_output_preserves_distinct_material_inputs(tmp_path, monkeypatch):
         return [{"batch_rows": len(columns["i"])}]
 
     monkeypatch.setattr(kernels, "_output_record", output)
-    with RunContext.start(tmp_path / "run"), data.local_execution(worker_mode="thread", partitions=1):
+    with RunContext.start(tmp_path / "run"), _local_execution(worker_mode="thread", partitions=1):
         dataset = data.from_items([{"i": 1}, {"i": 2}]).map(build).map_batches(reduce_batch, batch_size=2)
         assert dataset.take_all(max_rows=8, max_bytes=1024**2) == [{"batch_rows": 2}]
         assert len(produced) == 2 and outputs == [produced]
@@ -175,7 +176,7 @@ def test_normal_sdk_preserves_native_sidecar_through_exchange_and_publication(tm
         policy, _ = resolve_runtime_policy({}, run.limits, provider="local")
         fake = ArtifactRef(digest(UNOWNED), len(UNOWNED), policy.store_id, digest(UNOWNED), "application/octet-stream")
         rows = [{"i": i, "forged": asdict(fake), "fake_json": json.dumps(asdict(fake))} for i in range(3)]
-        with data.local_execution(workers=2, worker_mode="thread", partitions=1):
+        with _local_execution(workers=2, worker_mode="thread", partitions=1):
             query = data.from_items(rows).map(build).repartition(2).map(consume)
             action = lambda: query.take_all(max_rows=10, max_bytes=1024**2)
             if corruption:

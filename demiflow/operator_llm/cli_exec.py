@@ -126,6 +126,9 @@ def create_cli_prompt_client(model, options, max_requests=None, *, native_journa
     return CliExecPromptClient(model, options, max_requests, native_journal=native_journal)
 
 
+from .journal import records_enabled
+
+
 class CliExecPromptClient:
     """Generic non-interactive local CLI transport with argv template substitution."""
 
@@ -431,7 +434,7 @@ class CliExecPromptClient:
                 record['status'] = 'failed'
             record['stderr'] += '\n' + type(error).__name__ + ': ' + str(error)
         record['elapsed_s'] = time.monotonic() - started
-        if self.journal:
+        if records_enabled(self.journal):
             await _journal_io(self.journal.response, source, record)
         if cancelled is not None:
             raise cancelled

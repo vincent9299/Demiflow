@@ -9,16 +9,24 @@ from demiflow.execution.contracts.recovery_contract import document
 from demiflow.execution.contracts.record_selection import MEDIA, BITS_MEDIA, descriptor, selection_roots
 
 
-def write_passthrough_schema(schema, field):
+def write_passthrough_schema(schema, field, reference_kind='lance'):
     """Preserve declared input structure and its optional confirmed reference."""
     if schema is None or field is None:
         return schema
     if field in schema.names:
         raise DataflowError('INVALID_CONTRACT', 'Write output_ref would overwrite an original input field')
     import pyarrow as pa
-    return schema.append(pa.field(field, pa.struct([
-        pa.field('uri', pa.string()), pa.field('version', pa.int64()),
-    ])))
+    if reference_kind == 'material':
+        artifact = pa.struct([pa.field('digest', pa.string()), pa.field('size_bytes', pa.int64()),
+            pa.field('store_id', pa.string()), pa.field('key', pa.string()), pa.field('media_type', pa.string())])
+        shape = pa.struct([pa.field('schema', pa.string()), pa.field('material_ref', artifact),
+            pa.field('rows', pa.int64()), pa.field('origin', pa.string()), pa.field('run_id', pa.string()),
+            pa.field('action_id', pa.string()), pa.field('sink_id', pa.string()), pa.field('index', pa.int64())])
+    elif reference_kind == 'lance':
+        shape = pa.struct([pa.field('uri', pa.string()), pa.field('version', pa.int64())])
+    else:
+        raise DataflowError('INVALID_CONTRACT', 'Unknown approved write reference shape')
+    return schema.append(pa.field(field, shape))
 
 
 def choose_record(record, *, spec, instance, services):
@@ -39,6 +47,16 @@ def output_reference(reply, spec):
     value = receipt['data']
     native = value.get('native', receipt)
     reference = value.get('reference')
+    if spec.configuration.get('reference_kind') == 'material':
+        from demiflow.execution.contracts.write_material import material_reference
+        reference = native['data'] if native is not None else reference
+        if reference is not None:
+            material_reference(reference)
+            if (reference['origin'] != native['commit_id'] or reference['sink_id'] != native['sink_id']
+                    or reference['sink_id'] != spec.configuration['occurrence_id']
+                    or value.get('no_effect') is None and reference['action_id'] != reply.operation_id):
+                raise DataflowError('CORRUPT_ARTIFACT', 'Write material differs from its original confirmed scope')
+        return reference
     if native is not None:
         actual = native['data']
         if 'committed_version' in actual:
@@ -53,11 +71,11 @@ def output_reference(reply, spec):
     return reference
 
 
-def project_record(record, *, selected, reference, spec, services, schemas):
+def project_record(record, *, selected, reference, spec, services, schemas, selected_ordinal=None):
     field = spec.configuration.get('output_ref')
     if field is None:
         return record
-    schema = write_passthrough_schema(schemas.read(record.schema_ref), field)
+    schema = write_passthrough_schema(schemas.read(record.schema_ref), field, spec.configuration.get('reference_kind', 'lance'))
     if schema is None and (not selected or reference is None):
         return record
     from demiflow.execution.storage.streams import materialize_row
@@ -66,9 +84,18 @@ def project_record(record, *, selected, reference, spec, services, schemas):
                           assignment=services.assignment)
     if not isinstance(row, Mapping) or field in row:
         raise DataflowError('INVALID_CONTRACT', 'Write output_ref would overwrite an original input field')
+    materials = record.material_refs
+    if selected and reference is not None and spec.configuration.get('reference_kind') == 'material':
+        from demiflow.execution.contracts.write_material import material_reference, selected_material_reference
+        ref = material_reference(reference)
+        if reference['run_id'] != services.assignment.run_id:
+            raise DataflowError('FENCED', 'Write material belongs to a different original run')
+        reference = selected_material_reference(reference, selected_ordinal)
+        if ref not in materials:
+            materials = (*materials, ref)
     value = {**row, field: reference} if selected and reference is not None else row
     result = _output_record(record.record_id, record.source_position,
-        value, record.sequence, services, schema_ref=schemas.put(schema), material_refs=record.material_refs)
+        value, record.sequence, services, schema_ref=schemas.put(schema), material_refs=materials)
     return replace(result, block_partition=record.block_partition)
 
 

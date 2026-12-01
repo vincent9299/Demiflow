@@ -1,4 +1,5 @@
 """Explicit one-worker pipelines retain the real graph, budgets and recovery."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import pytest
 
 from demiflow import data
@@ -47,7 +48,7 @@ def test_one_worker_crosses_credit_windows_without_process_restarts(tmp_path, mo
     monkeypatch.setattr(DataflowExecution, 'prepare', preparing)
     monkeypatch.setattr(DataflowExecution, '_set_result', finishing)
     monkeypatch.setattr(DataflowExecution, '_prepare_launch', allocating)
-    with RunContext.start(tmp_path / 'run', limits={'timeout_s': 60}) as run, data.local_execution(workers=1):
+    with RunContext.start(tmp_path / 'run', limits={'timeout_s': 60}) as run, _local_execution(workers=1):
         assert pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': n + 1} for n in range(300)]
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
     graph, physical = plans[0]
@@ -82,12 +83,12 @@ def test_fused_checkpoint_restores_original_plan_and_result_prefix(tmp_path, mon
     limits = {'checkpoint_rows': 2, 'checkpoint_interval_ms': 60000, 'timeout_s': 60}
     def small_pipeline():
         return data.range(6).map(lambda row: {'n': row['id']})
-    with pytest.raises(Interrupted), RunContext.start(tmp_path / 'run', limits=limits) as run, data.local_execution(workers=1):
+    with pytest.raises(Interrupted), RunContext.start(tmp_path / 'run', limits=limits) as run, _local_execution(workers=1):
         ref = run.ref
         with monkeypatch.context() as patch:
             patch.setattr(DataflowCheckpointCoordinator, 'commit', interrupt)
             small_pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
-    with RunContext.resume(ref) as resumed, data.local_execution(workers=1):
+    with RunContext.resume(ref) as resumed, _local_execution(workers=1):
         before = resumed.journal.execution_commits('action-1')
         assert small_pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': n} for n in range(6)]
         after = resumed.journal.execution_commits('action-1')

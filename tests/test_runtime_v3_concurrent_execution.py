@@ -1,4 +1,5 @@
 """Actual worker concurrency, timely delivery and per-owner checkpoint state."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import pytest
 
 from demiflow import data
@@ -16,7 +17,7 @@ def test_async_calls_really_overlap_without_losing_outputs(tmp_path):
             await asyncio.wait_for(self.barrier.wait(), timeout=3)
             await asyncio.sleep((2 - row['n'] % 3) * .01)
             return {'n': row['n']}
-    with RunContext.start(tmp_path / 'run'), data.local_execution():
+    with RunContext.start(tmp_path / 'run'), _local_execution():
         actual = data.from_items([{'n': i} for i in range(6)]).map(Actor, concurrency=3).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert sorted(actual, key=lambda r: r['n']) == [{'n': i} for i in range(6)]
 
@@ -30,7 +31,7 @@ def test_shared_auto_json_actor_rejected_before_any_business_call(tmp_path):
             called.write_text('incorrectly called')
             return row
     with pytest.raises(DataflowError, match='auto_json state requires concurrency 1'):
-        with RunContext.start(tmp_path / 'run'), data.local_execution():
+        with RunContext.start(tmp_path / 'run'), _local_execution():
             data.from_items([{'n': 1}]).map(Counter, concurrency=3,
                 execution='thread', callable_scope='stage').take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert not called.exists()
@@ -44,7 +45,7 @@ def test_thread_calls_really_overlap(tmp_path):
         def __call__(self, row):
             self.barrier.wait(timeout=3)
             return row
-    with RunContext.start(tmp_path / 'run'), data.local_execution():
+    with RunContext.start(tmp_path / 'run'), _local_execution():
         rows = data.from_items([{'n': i} for i in range(6)]).map(Actor,
             concurrency=3, execution='thread').take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert sorted(rows, key=lambda r: r['n']) == [{'n': i} for i in range(6)]
@@ -80,12 +81,12 @@ def _factory_slots_and_rotation_resume(tmp_path, monkeypatch, *, scope, concurre
             raise Interrupted()
         return result
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 4}) as run, data.local_execution():
+        with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 4}) as run, _local_execution():
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, 'pump', interrupt)
                 pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
-    with RunContext.resume(ref), data.local_execution():
+    with RunContext.resume(ref), _local_execution():
         rows = pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert sorted(r['n'] for r in rows) == list(range(9))
         owners = {r['owner'] for r in rows}
@@ -110,7 +111,7 @@ def test_fast_result_reaches_consumer_while_predecessor_is_blocked(tmp_path):
         if row['n'] == 1:
             consumed.write_text('consumed')
         return row
-    with RunContext.start(tmp_path / 'run'), data.local_execution():
+    with RunContext.start(tmp_path / 'run'), _local_execution():
         rows = data.from_items([{'n': 0}, {'n': 1}]).map(produce, concurrency=2,
             execution='thread').map(consume).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows == [{'n': 1}, {'n': 0}]

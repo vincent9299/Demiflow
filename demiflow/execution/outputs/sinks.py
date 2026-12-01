@@ -6,14 +6,12 @@ import inspect
 import json
 from collections.abc import Mapping
 from demiflow.data.datasink import Datasink, WriteContext
-from demiflow.execution.contracts.dataflow import FIXED_SCAN_BATCHES, ArtifactRef, DriverServices, KernelSpec, Record, RuntimeServices, stage_resident_bytes
+from demiflow.execution.contracts.dataflow import FIXED_SCAN_BATCHES, ArtifactRef, DriverServices, KernelSpec
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError, UnresolvedCommit, document, identifier, identity
 from demiflow.execution.storage.state_artifacts import atomic_bytes
-from demiflow.execution.contracts.record_codec import encode_record as _encode_record
-from demiflow.execution.storage.reading import read_sink_json as _read_json
-from demiflow.execution.contracts.dataflow_codec import artifact_reference_fields as _artifact_json, decode_sink_reference as _artifact_from_json, sink_non_mapping_values as _manifest_non_mapping_values
-from demiflow.execution.contracts.dataflow_codec import RECORDS_MEDIA, MANIFEST_MEDIA, PUBLICATION_MEDIA, _MANIFEST_SCHEMA, _COMBINED_SCHEMA, _PUBLICATION_SCHEMA
+from demiflow.execution.contracts.dataflow_codec import artifact_reference_fields as _artifact_json, decode_sink_reference as _artifact_from_json
+from demiflow.execution.contracts.dataflow_codec import _COMBINED_SCHEMA, _PUBLICATION_SCHEMA
 _DURABLE_METHODS = ("prepare", "commit", "inspect", "abort")
 
 
@@ -110,13 +108,27 @@ class _CallbackSink(Datasink):
 
 def publication_has_no_lookup(sink, prepared):
     """Trusted adapter fact used by 13, never a user-provided capability flag."""
-    return (type(sink) is _CallbackSink or type(sink) is NativeTerminalSink
+    from .object_sink import ObjectRowsSink, is_object_write_preparation
+    if type(sink) is ObjectRowsSink and is_object_write_preparation(prepared):
+        body = sink.write_preparation(prepared)
+        return publication_has_no_lookup(sink.rows, body['rows'])
+    from demiflow.collect.document_publication import DocumentPublicationSink
+    from .material_batches import MaterialBatchSink
+    return (type(sink) in (_CallbackSink, DocumentPublicationSink)
+            or type(sink) is MaterialBatchSink and sink.native is not None or type(sink) is NativeTerminalSink
             and prepared.get('native') is not None and type(sink.native) is _CallbackSink)
 
 
 def inspect_recorded_publication(sink, prepared, context, receipt):
     """Keep independently verifiable local material beside a recorded callback receipt."""
+    from .object_sink import ObjectRowsSink, is_object_write_preparation
+    if type(sink) is ObjectRowsSink and is_object_write_preparation(prepared):
+        return sink.inspect_recorded(prepared, context, receipt)
     from demiflow.execution.contracts.recovery_contract import validate_receipt
+    from demiflow.collect.document_publication import DocumentPublicationSink
+    from .material_batches import MaterialBatchSink
+    if type(sink) in (DocumentPublicationSink, MaterialBatchSink):
+        return sink.inspect_recorded(prepared, context, receipt)
     if type(sink) is NativeTerminalSink:
         artifact = _DataflowArtifactSink.inspect(sink, prepared, context)
         if artifact is None or any(artifact[key] != receipt[key] for key in ('commit_id', 'sink_id', 'status')):
@@ -156,6 +168,13 @@ def describe_target(target, *, mode: str, commit_scope: str) -> Mapping:
         return describe_target(target.native, mode=mode, commit_scope=commit_scope)
     if type(target) is LanceSink:
         target = target.spec
+    from demiflow.collect.document_library_target import DocumentLibraryTarget
+    if type(target) is DocumentLibraryTarget:
+        if mode != 'write' or commit_scope != 'batch':
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Document target supports only an original fixed batch')
+        return dict(modes=('write',), scopes=('batch',), commit_lookup='none', durable_prepare=True,
+                    output_ref=True, controlled_attempts=False, fixed_input_batch_rows=target.batch_rows,
+                    reference_kind='material')
     lookup, prepared, output_ref = 'none', False, False
     if type(target) is LanceWriteSpec:
         modes = ('create', 'append', 'overwrite', 'merge')
@@ -210,7 +229,8 @@ def _check_target_options(target, options):
 
 
 def resolve_native_target(action, target_identity, *, write_options, exact_merge_source=False,
-                          schema_merge_disk_bytes=None):
+                          schema_merge_disk_bytes=None, material_store=None, material_bounds=None,
+                          selected_rows=None, material_sink_id=None):
     """Bind a checked declaration to its existing publication implementation."""
     from demiflow.execution.outputs.file_sink import FileSink, FileWriteTarget
     from demiflow.execution.outputs.lance_sink import LanceSink
@@ -219,6 +239,13 @@ def resolve_native_target(action, target_identity, *, write_options, exact_merge
     if type(target_identity) is NativeTerminalSink:
         raise DataflowError('INVALID_CONTRACT', 'Native target binding requires the underlying target declaration')
     _check_target_options(target_identity, write_options)
+    from demiflow.collect.document_library_target import DocumentLibraryTarget
+    if type(target_identity) is DocumentLibraryTarget:
+        if material_store is None or material_bounds is None or material_sink_id is None:
+            raise DataflowError('INVALID_CONTRACT', 'Material target requires its original fixed publication services')
+        from demiflow.collect.document_publication import DocumentPublicationSink
+        return DocumentPublicationSink(target_identity, action, material_store, material_bounds,
+                                       sink_id=material_sink_id, rows=selected_rows)
     if type(target_identity) is LanceWriteSpec:
         return LanceSink(action, target_identity, exact_merge_source=exact_merge_source,
                          schema_merge_disk_bytes=schema_merge_disk_bytes)
@@ -263,7 +290,7 @@ def make_sink_adapter(spec: KernelSpec, *, services: DriverServices) -> Datasink
                                  configuration=pure)
 
 class _DataflowArtifactSink(Datasink):
-    """The default v3 durable terminal sink: confirmed output is a store artifact.
+    """The current durable terminal sink: confirmed v4 output is a store artifact.
 
     Publication state uses the native run-directory receipt marker pattern (a
     deterministic ``commit_id`` file), so inspect can distinguish prepared from
@@ -281,7 +308,8 @@ class _DataflowArtifactSink(Datasink):
         self._root = action.context.directory / "materializations" / "dataflow-sinks" / sink_id
 
     def recovery_identity(self):
-        return {"format": _PUBLICATION_SCHEMA, "sink_id": self._sink_id,
+        from .manifests import PUBLICATION_SCHEMA
+        return {"format": PUBLICATION_SCHEMA, "sink_id": self._sink_id,
                 "configuration": self._configuration}
 
     def with_checkpoint_store(self, store):
@@ -300,11 +328,16 @@ class _DataflowArtifactSink(Datasink):
 
     def _publication_bytes(self, manifest, context):
         from .manifests import COMBINED_SCHEMA, PUBLICATION_SCHEMA, validate_combined_manifest
-        schema = _PUBLICATION_SCHEMA
         if type(manifest) is dict and manifest.get('schema') == COMBINED_SCHEMA:
             validate_combined_manifest(manifest, action_id=context.action_id, sink_id=self._sink_id,
                                        bounds=self._bounds, kind='cumulative')
             schema = PUBLICATION_SCHEMA
+        elif type(manifest) is dict and manifest.get('schema') == _COMBINED_SCHEMA:
+            # Only inspection reconstructs an already recorded v3 digest.
+            # Current prepare rejects this input before creating any artifact.
+            schema = _PUBLICATION_SCHEMA
+        else:
+            raise DataflowError('INVALID_CONTRACT', 'Unknown sink publication manifest')
         return document({"schema": schema, "sink_id": self._sink_id,
                          "commit_id": context.commit_id, "manifest": manifest},
                         self._bounds.max_control_bytes)
@@ -326,34 +359,18 @@ class _DataflowArtifactSink(Datasink):
 
     def prepare(self, blocks, context: WriteContext):
         from .manifests import COMBINED_SCHEMA, PUBLICATION_MEDIA as V4_PUBLICATION_MEDIA
-        if type(blocks) is not dict or blocks.get("schema") not in (_COMBINED_SCHEMA, COMBINED_SCHEMA):
-            raise DataflowError("INVALID_CONTRACT", "Sink prepare requires a combined manifest")
+        if type(blocks) is not dict or blocks.get("schema") != COMBINED_SCHEMA:
+            raise DataflowError("INVALID_CONTRACT", "Current sink prepare requires a v4 combined manifest")
         if blocks.get("sink_id") != self._sink_id:
             raise DataflowError("INVALID_CONTRACT", "Combined manifest sink id differs")
         raw = self._publication_bytes(blocks, context)
-        current = blocks['schema'] == COMBINED_SCHEMA
         pub_ref = self._store.put(iter([raw]), max_bytes=len(raw),
-                                  media_type=V4_PUBLICATION_MEDIA if current else PUBLICATION_MEDIA)
-        witness = self._store.object_signature(pub_ref)
-        from demiflow.execution.storage.gc import validate_material_closure
-        from demiflow.execution.storage.segments import MATERIAL_RECORDS_MEDIA, segment_refs
-
-        def material_roots():
-            if current:
-                # One original root protects cumulative output, delta and all
-                # schema/material dependencies through the typed closure.
-                yield pub_ref
-                return
-            for partition in blocks["partitions"]:
-                data_ref = _artifact_from_json(partition["data_ref"])
-                for ref in segment_refs(self._store, data_ref, self._bounds):
-                    if ref.media_type == MATERIAL_RECORDS_MEDIA:
-                        yield ref
-                    elif not self._leaf_present(ref, witness):
-                        raise DataflowError('UNKNOWN_EFFECT', 'Cannot pin an absent artifact')
-
-        validate_material_closure(self._action.context, self._bounds, material_roots())
-        self._store.retain(pub_ref, owner=context.commit_id)
+                                  media_type=V4_PUBLICATION_MEDIA)
+        # The original driver store transfers this exact typed membership to
+        # the commit owner. A root pin alone cannot prove complete adoption.
+        reply = self._store.retain_closure(pub_ref, owner=context.commit_id)
+        if reply.present is not True or reply.charged_bytes != 0:
+            raise DataflowError('UNKNOWN_EFFECT', 'Publication material closure is not fully held')
         prepared = {"ref": _artifact_json(pub_ref), "sink_id": self._sink_id,
                 "rows": blocks["total_rows"], "bytes": blocks["total_bytes"],
                 "manifest": blocks}
@@ -414,27 +431,9 @@ class _DataflowArtifactSink(Datasink):
         if self.inspect(prepared, context) is not None:
             return  # never undo committed data
         pub_ref = _artifact_from_json(prepared["ref"])
-        self._store.release(pub_ref, owner=context.commit_id)
-        for partition in prepared.get("manifest", {}).get("partitions", ()):
-            from demiflow.execution.storage.segments import tree_refs
-            for ref in tree_refs(self._store, _artifact_from_json(partition["data_ref"]), self._bounds):
-                self._store.release(ref, owner=context.commit_id)
-
-def _partition_id(spec: KernelSpec, services: RuntimeServices) -> str:
-    lease = services.assignment.lease
-    configured = spec.configuration.get("partition_id")
-    if services.work is not None:
-        current = services.work.partition_id
-        if configured is not None and configured != current:
-            raise DataflowError("FENCED", "Sink partition is not the active work")
-        return current
-    if configured is not None:
-        if configured not in lease.partition_ids:
-            raise DataflowError("FENCED", "Sink partition is not in the worker lease")
-        return configured
-    if len(lease.partition_ids) == 1:
-        return lease.partition_ids[0]
-    raise DataflowError("INVALID_CONTRACT", "Sink partition id is ambiguous for this lease")
+        reply = self._store.release_closure(pub_ref, owner=context.commit_id)
+        if reply.present is not None or reply.charged_bytes != 0:
+            raise DataflowError('UNKNOWN_EFFECT', 'Publication material release is not confirmed')
 
 def chunk_terminal_supported(graph):
     """Prove that the existing consumer can accept ordered chunk row output.
@@ -507,118 +506,6 @@ def completion_business_minimum(*, bounds):
     """
     return min(bounds.max_spill_bytes, 65536)
 
-
-def prepare_sink_partition(records, *, spec: KernelSpec, services: RuntimeServices) -> ArtifactRef:
-    if not isinstance(spec, KernelSpec):
-        raise DataflowError("INVALID_CONTRACT", "prepare_sink_partition requires a KernelSpec")
-    bounds = services.bounds
-    store = services.store
-    partition_id = _partition_id(spec, services)
-    sink_id = spec.configuration.get("sink_id") or spec.kind
-    identifier(sink_id)
-    rows, total, columns = 0, 0, None
-    non_mapping_values = has_materials = False
-    chunks = []
-    for record in records:
-        services.check_stop()
-        if not isinstance(record, Record):
-            raise DataflowError("INVALID_CONTRACT", "Sink staging requires Record values")
-        encoded = _encode_record(record, bounds, resident_bytes=stage_resident_bytes(getattr(services, 'assignment', None)), retained=total + 64 * len(chunks))
-        has_materials |= bool(record.material_refs)
-        rows += 1
-        total += len(encoded) + 1
-        if rows > bounds.max_output_rows:
-            raise DataflowError("BUDGET_EXCEEDED", "Sink partition row count exceeds budget")
-        if total > bounds.max_batch_bytes:
-            raise DataflowError("BUDGET_EXCEEDED", "Sink partition byte count exceeds budget")
-        if record.inline is not None and not isinstance(record.inline, Mapping):
-            non_mapping_values = True
-            columns = None
-        elif not non_mapping_values and columns is None and isinstance(record.inline, Mapping):
-            columns = sorted(record.inline)
-        chunks.append(encoded + b"\n")
-    from demiflow.execution.storage.segments import MATERIAL_RECORDS_MEDIA
-    media = MATERIAL_RECORDS_MEDIA if has_materials else RECORDS_MEDIA
-    data_ref = store.put(iter(chunks), max_bytes=bounds.max_batch_bytes, media_type=media)
-    manifest = {"schema": _MANIFEST_SCHEMA, "sink_id": sink_id, "partition_id": partition_id,
-                "rows": rows, "bytes": total, "columns": columns,
-                "data_ref": _artifact_json(data_ref)}
-    if non_mapping_values:
-        manifest['non_mapping_values'] = True
-    raw = document(manifest, bounds.max_control_bytes)
-    return store.put(iter([raw]), max_bytes=bounds.max_control_bytes, media_type=MANIFEST_MEDIA)
-
-def combine_prepared_sinks(refs, *, sink_id: str, store, bounds):
-    identifier(sink_id)
-    if len(refs) > bounds.max_partitions:
-        raise DataflowError("BUDGET_EXCEEDED", "Prepared sink partition count exceeds budget")
-    partitions, seen = {}, set()
-    total_rows, total_bytes, columns = 0, 0, None
-    from demiflow.execution.storage.record_schema import RecordSchemas
-    schemas = RecordSchemas(store=store, bounds=bounds)
-    schema_ref, declared_schema = None, None
-    non_mapping_values = column_drift = schema_drift = False
-    for ref in refs:
-        manifest = _read_json(store, ref, max_bytes=bounds.max_control_bytes, media_type=MANIFEST_MEDIA)
-        if type(manifest) is not dict or manifest.get("schema") != _MANIFEST_SCHEMA:
-            raise DataflowError("CORRUPT_ARTIFACT", "Invalid prepared sink manifest")
-        if manifest.get("sink_id") != sink_id:
-            raise DataflowError("INVALID_CONTRACT", "Prepared manifest belongs to a different sink")
-        non_mapping_values |= _manifest_non_mapping_values(manifest)
-        partition_id = manifest["partition_id"]
-        if partition_id in seen:
-            raise DataflowError("INVALID_CONTRACT",
-                                "Duplicate prepared partition; two workers submitted one partition")
-        seen.add(partition_id)
-        if manifest.get('schema_ref') is not None:
-            current_ref = _artifact_from_json(manifest['schema_ref'])
-            current = schemas.read(current_ref)
-            if declared_schema is not None and not declared_schema.equals(current, check_metadata=True):
-                schema_drift = True
-            schema_ref, declared_schema = current_ref, current
-        manifest_columns = manifest["columns"]
-        if manifest_columns is not None:
-            if columns is None:
-                columns = manifest_columns
-            elif manifest_columns != columns:
-                column_drift = True
-        entries = manifest.get('partitions', [manifest])
-        if not isinstance(entries, list) or len(entries) + len(partitions) > bounds.max_partitions:
-            raise DataflowError('BUDGET_EXCEEDED', 'logical sink partition count exceeds bound')
-        if sum(p['rows'] for p in entries) != manifest['rows'] or sum(p['bytes'] for p in entries) != manifest['bytes']:
-            raise DataflowError('CORRUPT_ARTIFACT', 'logical sink partition totals disagree')
-        for part in entries:
-            pid = part['partition_id']
-            if pid in partitions:
-                raise DataflowError('INVALID_CONTRACT', 'duplicate logical sink partition')
-            _artifact_from_json(part['data_ref'])
-            entry = {'partition_id': pid, 'rows': part['rows'], 'bytes': part['bytes'],
-                     'data_ref': part['data_ref'], 'scalar': manifest.get('scalar')}
-            if 'block_partition' in part:
-                from demiflow.execution.contracts.dataflow import BlockPartition
-                tag = BlockPartition(**part['block_partition'])
-                if tag.count > bounds.max_partitions:
-                    raise DataflowError('BUDGET_EXCEEDED', 'logical partition count exceeds bound')
-                entry['block_partition'] = dict(part['block_partition'])
-            partitions[pid] = entry
-        total_rows += manifest["rows"]
-        total_bytes += manifest["bytes"]
-    if non_mapping_values:
-        columns = schema_ref = None
-    elif schema_drift:
-        raise DataflowError('SOURCE_CHANGED', 'Prepared partition Arrow schema drifted')
-    elif column_drift:
-        raise DataflowError('SOURCE_CHANGED', 'Prepared partition schema drifted')
-    def order(part):
-        tag = part.get('block_partition')
-        return (tag['occurrence_id'], tag['index']) if tag else (part['partition_id'], -1)
-    combined = {"schema": _COMBINED_SCHEMA, "sink_id": sink_id,
-                "partitions": sorted(partitions.values(), key=order),
-                "total_rows": total_rows, "total_bytes": total_bytes, "columns": columns}
-    if schema_ref is not None:
-        combined['schema_ref'] = _artifact_json(schema_ref)
-    document(combined, bounds.max_control_bytes)
-    return combined
 
 def publication_blocks(manifest, *, store, bounds, batch_rows, publication_workspace,
                        publication_metadata, declared_schema=None, fixed_scan_batches=False, finite=False):
@@ -985,6 +872,11 @@ class NativeTerminalSink(_DataflowArtifactSink):
 
     def abort(self, prepared, context):
         if prepared['native'] is not None:
+            # Native publication may precede the artifact marker. Preserve its
+            # original material even when the composite receipt is unfinished.
+            # A failed or unavailable lookup remains unknown and also retains it.
+            if self.native.inspect(prepared['native'], context) is not None:
+                return
             self.native.abort(prepared['native'], context)
         super().abort(prepared, context)
 

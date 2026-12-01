@@ -26,8 +26,7 @@ def test_public_readers_match_the_existing_reader_contract():
         original = list(inspect.signature(getattr(DataAPI, name)).parameters.values())[1:]
         assert list(inspect.signature(public).parameters.values()) == original
         get_type_hints(public)
-    get_type_hints(data.read_document_receipts)
-    for name in ('read_queue', 'read_queue_records', 'vector_search_lance'):
+    for name in ('read_queue', 'read_queue_records', 'vector_search_lance', 'read_document_receipts'):
         assert not hasattr(data, name)
     assert not hasattr(data, 'DataAPI')
     assert not hasattr(__import__('demiflow'), 'DataAPI')

@@ -1,4 +1,5 @@
 """Routed offline inputs use the sealed child store, never a provider or worker DB."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import replace
 import os
 import sqlite3
@@ -98,7 +99,7 @@ def test_routed_offline_rejects_rpc_store_or_route_override(tmp_path, monkeypatc
         seen.append(command.options)
         return original(service, replace(command, options=injected), record)
     monkeypatch.setattr(dataflow_offline, 'offline_lookup', inject)
-    with RunContext.start(tmp_path/'run'), data.local_execution():
+    with RunContext.start(tmp_path/'run'), _local_execution():
         rows = _pipeline(_routes(tmp_path, 'offline_dir')).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(seen) == 2
     assert all(row.get('error') and 'answer' not in row for row in rows)

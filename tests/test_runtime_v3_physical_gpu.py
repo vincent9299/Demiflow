@@ -5,6 +5,7 @@ DEMIFLOW_PHYSICAL_GPU=1.  Inventory is derived from nvidia-smi, never invented.
 The test reserves one whole real card; tensor peaks are measured, not presented
 as CUDA-driver/cgroup hard isolation or as a fractional GPU reservation.
 """
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 import os
 from pathlib import Path
@@ -113,7 +114,7 @@ def _pipeline(selected, evidence, count=3, **flags):
 
 
 def _local():
-    return data.local_execution(workers=5, worker_mode='process', partitions=1,
+    return _local_execution(workers=5, worker_mode='process', partitions=1,
                                 memory_bytes=8*1024**3)
 
 

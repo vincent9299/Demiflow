@@ -1,4 +1,5 @@
 """Real stored join rows, original finite ACK/exit and native publication."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import asdict
 import json
 import math
@@ -23,7 +24,7 @@ class Interrupted(Exception):
 
 
 def _execution(memory):
-    return data.local_execution(workers=1, worker_mode='thread', native_resources={
+    return _local_execution(workers=1, worker_mode='thread', native_resources={
         'memory_bytes':memory, 'max_rss_bytes':2*1024**3})
 
 

@@ -1,4 +1,5 @@
 """Actual local transport loss keeps unknown effects distinct from bad frames."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from collections import deque
 from contextlib import contextmanager
 import json
@@ -214,7 +215,7 @@ def test_owned_worker_loss_before_registration_preserves_recovery_admission(tmp_
         activate(endpoint, assignment)
 
     with pytest.raises(DataflowError) as error:
-        with RunContext.start(tmp_path / 'run') as run, data.local_execution(workers=1):
+        with RunContext.start(tmp_path / 'run') as run, _local_execution(workers=1):
             reference = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(LocalHostEndpoint, '__init__', paused_bootstrap)
@@ -227,7 +228,7 @@ def test_owned_worker_loss_before_registration_preserves_recovery_admission(tmp_
     acks = capture_acks(run, actions[0])
     assert bool(acks) == after_ack
     if after_ack:
-        with RunContext.resume(reference) as resumed, data.local_execution(workers=1):
+        with RunContext.resume(reference) as resumed, _local_execution(workers=1):
             assert resumed.attempt == 2
             assert execute() == [{'n': i * 2} for i in range(4)]
             assert_acks_retained(resumed, actions[0], acks)
@@ -235,7 +236,7 @@ def test_owned_worker_loss_before_registration_preserves_recovery_admission(tmp_
     else:
         # Merely having sealed files is never authority to replay an action.
         with pytest.raises(DataflowError) as replay_error:
-            with RunContext.resume(reference), data.local_execution(workers=1):
+            with RunContext.resume(reference), _local_execution(workers=1):
                 execute()
         assert replay_error.value.code == 'INCOMPATIBLE_HISTORY'
         assert process_records(tmp_path / 'run') == originals

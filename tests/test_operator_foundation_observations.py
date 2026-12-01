@@ -1,4 +1,5 @@
 """Durable observation identity, reservation, ordering and native counters."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import sqlite3
 
 import pytest
@@ -71,7 +72,7 @@ def test_worker_metrics_match_real_expansion_and_filter(tmp_path, monkeypatch):
         return result
 
     monkeypatch.setattr(DataflowExecution, '_handle_event', observe)
-    with RunContext.start(tmp_path/'run'), data.local_execution(workers=1, partitions=1):
+    with RunContext.start(tmp_path/'run'), _local_execution(workers=1, partitions=1):
         result = (data.range(4).map(lambda row: {'x': row['id'] + 1})
                   .filter(lambda row: row['x'] % 2 == 0)
                   .flat_map(lambda row: [row, {'x': row['x'] + 10}]).take_all(max_rows=1_000_000, max_bytes=1024**3))

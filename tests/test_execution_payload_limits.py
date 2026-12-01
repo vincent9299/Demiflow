@@ -1,4 +1,5 @@
 """Real payload budgets across native joins, model effects, sinks and recovery."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from pathlib import Path
 
 import lance
@@ -319,7 +320,7 @@ def test_native_worker_honors_positive_row_cap_below_batch_target(tmp_path, payl
 def test_explicit_native_row_allowance_is_not_replaced_by_a_default_estimate(tmp_path):
     payload = b'full-original\x00' * 750000
     with RunContext.start(tmp_path / 'run', limits={'max_row_bytes': 16 * 2**20, 'max_batch_bytes': 32 * 2**20}):
-        with data.local_execution(workers=1, worker_mode='thread', native_resources={
+        with _local_execution(workers=1, worker_mode='thread', native_resources={
                 'memory_bytes': 128 * 2**20, 'max_rss_bytes': 2 * 2**30,
                 'max_row_bytes': 16 * 2**20}) as session:
             session._executor.resource_root = tmp_path
@@ -351,7 +352,7 @@ def test_native_default_row_floor_remains_compatible_when_pool_supports_it(tmp_p
     assert native_row_limit(2 * 2**20, 2 * 2**30) <= 2 * 2**20
     payload = b'full-original\x00' * 450000
     with RunContext.start(tmp_path / 'run', limits={'max_row_bytes': 16 * 2**20, 'max_batch_bytes': 32 * 2**20}):
-        with data.local_execution(workers=1, worker_mode='thread', native_resources={
+        with _local_execution(workers=1, worker_mode='thread', native_resources={
                 'memory_bytes': 64 * 2**20, 'max_rss_bytes': 2 * 2**30}) as session:
             session._executor.resource_root = tmp_path
             rows = data.from_items([{'k': 1, 'payload': payload}]).join(data.from_items([{'k': 1}]), on='k')

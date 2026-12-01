@@ -9,7 +9,9 @@ import uuid
 from pathlib import Path
 from .errors import PromptBudgetExceededError, PromptError
 
-class UncertainPromptCall(PromptError):pass
+class UncertainPromptCall(PromptError):
+    """A reserved external request has no proven terminal response."""
+    __operator_failure_spec__ = ('demiflow.operator_llm.journal.UncertainPromptCall', 'unknown_effect')
 
 
 def canonical(value):return json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(',',':'))
@@ -98,3 +100,12 @@ class PromptJournal:
     def response(self,request,record):immutable(self.paths(request)['response'],record)
     def failed(self,request,error,elapsed):
         immutable(self.paths(request)['transport_error'], _failure_record(error, elapsed))
+
+
+def records_enabled(journal):
+    """Whether the chosen explicit journal promises durable request records.
+
+    The native budget-only adapter deliberately has no record writer. Existing
+    caller-selected journals retain their original synchronous delivery promise.
+    """
+    return journal is not None and getattr(journal, 'records_enabled', True)

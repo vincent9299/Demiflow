@@ -5,6 +5,7 @@ not a second model loop. Only declared Dataset operators are dispatched here.
 """
 from __future__ import annotations
 
+from .journal import records_enabled
 import asyncio
 from functools import partial
 import json
@@ -183,7 +184,7 @@ class CodexAgentClient:
 
     async def prepare_lookup(self, request):
         await _journal_io(self.prepare, request)
-        saved = await _journal_io(self.journal.lookup, self.source) if self.journal else None
+        saved = await _journal_io(self.journal.lookup, self.source) if records_enabled(self.journal) else None
         if saved is None:
             return request, None
         try:
@@ -571,7 +572,7 @@ class CodexAgentClient:
                         self.recorded.update(status='artifact_failed', artifact_error=type(exc).__name__ + ': ' + str(exc))
             self.recorded.update(elapsed_s=time.monotonic() - started,
                                  observations=self.observations)
-            if self.journal:
+            if records_enabled(self.journal):
                 await _journal_io(self.journal.response, self.source, self.recorded)
             response_saved = True
             return self.decode(self.recorded)
@@ -583,7 +584,7 @@ class CodexAgentClient:
             exc.call = self.metadata(self.recorded)
             # Unfinished sessions stay uncertain; never silently start a second
             # potentially paid agent on resume. Preserve bounded diagnostic data.
-            if self.journal:
+            if records_enabled(self.journal):
                 exc.call['partial_response'] = self.recorded
                 await _journal_io(self.journal.failed, self.source, exc, self.recorded['elapsed_s'])
                 exc.call.pop('partial_response', None)

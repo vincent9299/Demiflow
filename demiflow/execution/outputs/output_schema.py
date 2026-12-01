@@ -22,7 +22,12 @@ def merge_schema(left, right, bounds):
             if len(set(schema.names)) != len(schema):
                 _changed('Output schema has duplicate field names')
     if left is None:
-        return pa.schema(sorted(right, key=lambda field: field.name), metadata=right.metadata)
+        return right
+    if left.equals(right, check_metadata=True):
+        # One unchanged declaration already supplies its canonical field order.
+        # Sorting is needed when reconciling different schemas, not when
+        # publishing the same typed source or explicit projection unchanged.
+        return left
     if left.metadata != right.metadata:
         _changed('Output schema metadata changed')
     a, b = {f.name: f for f in left}, {f.name: f for f in right}

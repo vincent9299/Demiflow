@@ -1,4 +1,5 @@
 """Generic contract tests; no external website or provider calls."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import asyncio
 import gzip
 from pathlib import Path
@@ -42,7 +43,7 @@ def test_document_structure_and_immutable_integrity(tmp_path):
 def test_ordinary_batch_writer_preserves_fixed_versions_and_explicit_merge_keys(tmp_path):
     schema=pa.schema([('id',pa.string()),('value',pa.int64())]);uri=str(tmp_path/'rows.lance')
     rows=[{'id':str(i),'value':i} for i in range(5)]
-    with RunContext.start(tmp_path/'run'),data.local_execution(batch_rows=2):
+    with RunContext.start(tmp_path/'run'),_local_execution(batch_rows=2):
         result=data.from_items(rows).write(LanceWriteSpec(uri,schema=schema,mode='create'),mode='create',commit_scope='batch').run()
     receipt,=result.write_receipts.values();old=dict(receipt['data']['reference'])
     assert old=={'uri':uri,'version':3} and lance.dataset(**old).to_table().to_pylist()==rows

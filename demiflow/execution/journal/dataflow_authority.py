@@ -8,8 +8,6 @@ is delegated to the original storage port.
 """
 from __future__ import annotations
 
-from demiflow.execution.contracts.dataflow_codec import image_request_budget
-from demiflow.execution.contracts.recovery_contract import UnresolvedCommit
 
 from demiflow.execution.storage.artifacts import resolve_local_artifact
 from demiflow.execution.storage.private_journals import inspect_private_journal as _existing_size, inspect_private_lease_history as _lease_history
@@ -23,6 +21,7 @@ import json
 from demiflow.execution.storage.staging import apply_artifact_command
 from demiflow.execution.contracts.dataflow_codec import artifact_reference_from_fields, decode_artifact_reference as _ref_from_json, encode_artifact_reference as _ref_to_json, validate_control_payload as _payload_bytes, decode_effect_command as _effect_command, decode_artifact_command as _artifact_command, decode_native_command as _native_command
 from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 import queue
 import socket
@@ -107,6 +106,10 @@ class DriverJournalService:
         self._recovery_policy = None
         self._graph_write = None
         self._resource_budget = None
+        self._request_budget_scope = None
+        self._request_budget_declarations = {}
+        self._request_budget_hold = None
+        self._request_budget_workspace = None
         self._leases = {}
         self._worker_occurrences = {}
         # Transport receipts only: the native journal remains the sole effect
@@ -242,6 +245,15 @@ class DriverJournalService:
         fallback = 'UNKNOWN_EFFECT' if failure_code(error) == 'UNKNOWN_EFFECT' else 'BUDGET_EXCEEDED'
         if budget is not None and 'failure' in budget.capacities and hold is not None:
             size = failure_memory_bound(error)
+            from demiflow.execution.contracts.control_memory import SMALL_REPLY_BYTES, owned_control_memory
+            # The original request already reserves a small reply workspace.
+            # Success and failure are alternatives, so use that same room for
+            # the failure, keeping the closed no-body UNKNOWN reply separately:
+            # close may deliver it while this actual formatter is still alive.
+            unknown = ControlReply(operation_id=event.operation_id, status='error', payload=None,
+                                   payload_ref=None, error_code='UNKNOWN_EFFECT')
+            closing = 5 * owned_control_memory(unknown, maximum=budget.capacity_bytes)
+            size = max(1, size - max(0, SMALL_REPLY_BYTES - closing))
             if hold.lane == 'completion' or event.operation_id in self._control_inline_executing:
                 # The actual K3 path uses submit. Preserve the old direct port
                 # for trusted callers without ever blocking their driver pump.
@@ -295,7 +307,7 @@ class DriverJournalService:
         raise queue.Empty
 
     def _discard_closed_control_queue_locked(self):
-        if not self._closed or not self.physically_stopped():
+        if not self._closed or not self._physically_stopped_locked():
             return
         while True:
             try:
@@ -308,10 +320,6 @@ class DriverJournalService:
             self._control_pending_execution.discard(operation_id)
             if operation_id not in self._pending_payloads:
                 self._release_control_locked(operation_id)
-
-    def bind_image_declarations(self, declarations):
-        """Bind the sealed node image options before any worker is admitted."""
-        self._image_declarations = declarations
 
     def bind_graph_write(self, writer):
         if writer.action is not self._action or self._graph_write is not None:
@@ -333,10 +341,78 @@ class DriverJournalService:
             self._resource_budget = ResourceBudgetAuthority(
                 self._action, self._store, declarations, scope_id=scope_id, plan_revision=plan_revision)
 
-    def check_model_recovery(self) -> None:
-        if self._action.replaying and self._journal.source_binding(
-                self._action.action_id + '-native-model-journal') is not None:
-            self._native_journal().check_recovery()
+    @contextmanager
+    def request_declaration_workspace(self, size):
+        """Pre-admit one passive conversion on the same original account.
+
+        The operator receives no budget/hold object. bind_request_budget_declarations
+        adopts this exact reservation; failed conversion returns it here.
+        """
+        with self._lock:
+            if (self._closed or self._leases or self._request_budget_scope is not None
+                    or self._request_budget_workspace is not None or self._control_budget is None):
+                raise DataflowError('FENCED', 'Request conversion needs the original unbound control owner')
+            hold = self._control_budget.acquire(('request-declarations', self._action.action_id), size)
+            if hold is None:
+                raise DataflowError('RESOURCE_INFEASIBLE', 'Request conversion exceeds original control residency')
+            self._request_budget_workspace = hold
+        try:
+            yield None
+        finally:
+            with self._lock:
+                if self._request_budget_workspace is hold:
+                    self._request_budget_workspace = None
+                    hold.release()
+
+    def bind_request_budget_declarations(self, declarations, *, scope_id, plan_revision):
+        """Bind passive component ceilings before admitting any worker.
+
+        Each occurrence may have bounded alternatives with distinct component
+        sets. The original trusted adapter supplies these sealed values; this
+        port does not interpret model classes, request bodies or result records.
+        """
+        from demiflow.execution.contracts.request_budget import RequestBudgetDeclaration
+        identifier(scope_id)
+        if (type(plan_revision) is not int or not 0 <= plan_revision < 2**63
+                or not isinstance(declarations, Mapping) or not 1 <= len(declarations) <= self._bounds.max_nodes):
+            raise DataflowError('INVALID_CONTRACT', 'Request budget declarations must be sealed and bounded')
+        bound, count = {}, 0
+        for occurrence, variants in declarations.items():
+            identifier(occurrence)
+            if type(variants) is not tuple or not 1 <= len(variants) <= self._bounds.max_nodes:
+                raise DataflowError('INVALID_CONTRACT', 'Request budget alternatives must be bounded')
+            count += len(variants)
+            if count > self._bounds.max_nodes or any(type(item) is not RequestBudgetDeclaration for item in variants):
+                raise DataflowError('INVALID_CONTRACT', 'Request budget declaration count exceeds its bound')
+            if (len({tuple(sorted(item.components)) for item in variants}) != len(variants)
+                    or any(item.components['requests'] != self._action.context.limits['max_requests'] for item in variants)):
+                raise DataflowError('FENCED', 'Request components must be unique and preserve the run ceiling')
+            bound[occurrence] = variants
+        with self._lock:
+            if self._closed or self._leases or self._request_budget_scope is not None:
+                raise DataflowError('FENCED', 'Request declarations must precede original worker admission')
+            hold = None
+            if self._control_budget is not None:
+                from demiflow.execution.contracts.control_memory import owned_control_memory
+                # The input DTOs, owned index and validation encoding coexist.
+                # One same-account peak remains held until actual consumers exit.
+                size = 3 * owned_control_memory((scope_id, plan_revision, bound),
+                                                maximum=self._control_budget.capacity_bytes)
+                hold = self._request_budget_workspace
+                if hold is None or hold.released or size > hold.size:
+                    raise DataflowError('BUDGET_EXCEEDED', 'Request conversion exceeded its admitted workspace')
+            try:
+                document({node: [dict(declaration=item.declaration_digest, components=dict(item.components),
+                    retry_statuses=list(item.retry_statuses), max_attempts=item.max_attempts) for item in variants]
+                    for node, variants in bound.items()}, self._bounds.max_control_bytes)
+            except BaseException:
+                if hold is not None:
+                    hold.release()
+                raise
+            self._request_budget_scope = (scope_id, plan_revision)
+            self._request_budget_declarations = bound
+            self._request_budget_hold = hold
+            self._request_budget_workspace = None
 
     def bind_recovery_policy(self, policy):
         """Bind the authenticated physical policy before any worker can call."""
@@ -474,7 +550,7 @@ class DriverJournalService:
                       if (event.allocation_id, event.boot_id) == owner]
             if not replies and not inline:
                 return
-            if self._closed and not self.physically_stopped():
+            if self._closed and not self._physically_stopped_locked():
                 raise DataflowError('CAPACITY_PENDING', 'Journal still owns the original RPC work', retryable=True)
             self._discard_closed_control_queue_locked()
             registered = self._leases.get(lease.allocation_id)
@@ -809,7 +885,11 @@ class DriverJournalService:
             if len(self._pending_payloads) >= self._bounds.max_pending_events:
                 return False
             if not self._reserve_control_locked(event):
-                return self._reject_received_locked(event)
+                # Temporary lane occupancy is backpressure, not an unknown
+                # external effect. The original driver deque and receive hold
+                # retain this exact request until an earlier reply is ACKed.
+                # Returns still use their independently reserved lane.
+                return False
             try:
                 _payload_bytes(event, self._bounds)
                 if event.work_id is not None or event.kind in REQUEST_SHARE_EVENTS or event.kind == 'artifact':
@@ -831,28 +911,6 @@ class DriverJournalService:
             self._inflight[event.operation_id] = event
             self._pending_payloads[event.operation_id] = event
             self._control_pending_execution.add(event.operation_id)
-        return True
-
-    def _reject_received_locked(self, event):
-        # No new queue or dispatch: the already charged received input remains
-        # in the original pending/completed reply chain until real delivery.
-        # This says nothing about earlier HTTP/external effects: UNKNOWN keeps
-        # their original authority and forbids inferring a safe retransmission.
-        ingress = self._control_ingress
-        if ingress is None:
-            return False
-        hold = ingress.reject_event(event)
-        if hold is None:
-            return False
-        self._control_holds[event.operation_id] = hold
-        self._pending_payloads[event.operation_id] = event
-        completed = CompletedControl(allocation_id=event.allocation_id, boot_id=event.boot_id,
-            reply=ControlReply(operation_id=event.operation_id, status='error', payload=None,
-                               payload_ref=None, error_code='UNKNOWN_EFFECT'))
-        was_empty = not self._completed
-        self._completed.append(completed)
-        if was_empty:
-            self._notify_reply_locked()
         return True
 
     def poll_replies(self, *, max_replies: int) -> tuple[CompletedControl, ...]:
@@ -919,15 +977,38 @@ class DriverJournalService:
                 self._native_reserve_owners.clear()
             finally:
                 self._native_reserve_lock.release()
-        from demiflow.execution.journal.dataflow_embedding_journal import close_private_embedding_journals
-        close_private_embedding_journals(self, deadline=deadline)
+        from .driver_operator_ports import close_operator_bindings
+        close_operator_bindings(self, deadline=deadline)
+        self.physically_stopped()
 
     def physically_stopped(self):
         """A stop request or empty inflight dictionary is not thread exit proof."""
-        return (self._closed and all(not worker.is_alive() for worker in self._workers)
+        with self._lock:
+            return self._physically_stopped_locked()
+
+    def _physically_stopped_locked(self):
+        stopped = (self._closed and all(not worker.is_alive() for worker in self._workers)
                 and not (getattr(self, '_private_close_thread', None) is not None
                          and self._private_close_thread.is_alive())
-                and getattr(self, '_private_close_error', None) is None)
+                and getattr(self, '_private_close_error', None) is None
+                and (getattr(self, '_operator_bindings', None) is None
+                     or self._operator_bindings.physically_stopped()))
+        if stopped:
+            if self._control_inline_executing or self._request_budget_workspace is not None:
+                return False
+            self._request_budget_declarations.clear()
+            self._request_budget_scope = None
+            self._operator_bindings = None
+            for name in ('_operator_history_declarations', '_operator_histories'):
+                value = getattr(self, name, None)
+                if value is not None:
+                    value.clear()
+            self._operator_fact_slots = frozenset()
+            self._operator_fact_namespaces = frozenset()
+            hold, self._request_budget_hold = self._request_budget_hold, None
+            if hold is not None:
+                hold.release()
+        return stopped
 
     def _serve(self, worker_index=0) -> None:
         while not self._stop.is_set():
@@ -998,6 +1079,42 @@ class DriverJournalService:
     def control_memory_port(self):
         """Borrow only this original dispatch's raw/JSON admission operations."""
         return getattr(self._control_local, 'decode', None)
+
+    @contextmanager
+    def driver_operation_workspace(self, size):
+        """Borrow the serial operation grant of this authenticated dispatch.
+
+        Only finite byte capacity crosses the operator boundary. Service
+        workers may wait for the previous real borrower; a driver cleanup
+        caller never blocks its control pump. A stopped borrower retains its
+        hold until the body actually returns (including child-process exit).
+        """
+        current = getattr(self._control_local, 'authorized_dispatch', None)
+        budget = self._control_budget
+        if current is None or budget is None or 'operation' not in budget.capacities:
+            raise DataflowError('FENCED', 'Driver operation has no original dispatch and sealed workspace')
+        if type(size) is not int or not 0 < size < 2**63:
+            raise DataflowError('INVALID_CONTRACT', 'Driver operation requires a finite peak before allocation')
+        event, lease = current
+        key = ('driver-operation', event.operation_id)
+        if getattr(self._control_local, 'operation_hold', None) is not None:
+            raise DataflowError('FENCED', 'Driver operation cannot borrow its own live workspace twice')
+        service_worker = threading.current_thread() in self._workers
+        hold = None
+        while hold is None:
+            if self._stop.is_set() or _now_ms() >= lease.expires_at_ms:
+                raise DataflowError('FENCED', 'Driver operation stopped before acquiring its original workspace')
+            hold = budget.acquire(key, size, lane='operation')
+            if hold is None:
+                if not service_worker:
+                    raise DataflowError('CAPACITY_PENDING', 'Original driver operation is still physically active', retryable=True)
+                self._stop.wait(.05)
+        self._control_local.operation_hold = hold
+        try:
+            yield hold.size
+        finally:
+            self._control_local.operation_hold = None
+            hold.release()
 
     def acknowledge_inline_reply(self, event):
         """Retire a K3 inline response only after its actual transport send."""
@@ -1157,8 +1274,10 @@ class DriverJournalService:
             raise DataflowError("INVALID_CONTRACT", "event kind is not a journal command")
         from demiflow.execution.contracts.dataflow import thaw_record_value
         payload = thaw_record_value(event.payload) if event.payload is not None else {}
+        previous_dispatch = getattr(self._control_local, 'authorized_dispatch', None)
         try:
             lease, authorization = self._authorize_worker_rpc(event, payload)
+            self._control_local.authorized_dispatch = (event, lease)
             inner_id = event.operation_id if event.work_id is None else payload.get('operation_id')
             if event.kind in REQUEST_SHARE_EVENTS:
                 value = self._dispatch_worker_request_share(event, payload)
@@ -1183,7 +1302,8 @@ class DriverJournalService:
                     raise DataflowError('FENCED', 'Worker does not own the native request occurrence')
                 if command.operation == 'reserve':
                     reply = self._native_reserve_reply(event, command, lease=lease)
-                elif command.operation in {'resource_budget', 'batch_membership', 'write'}:
+                elif (command.operation in {'resource_budget', 'batch_membership', 'write'}
+                      or command.operation == 'reserve_http_retry' and command.reservation is not None):
                     reply = self.native_request(command, lease=lease, event=event)
                 else:
                     reply = self.native_request(command, lease=lease)
@@ -1200,6 +1320,8 @@ class DriverJournalService:
                 value = {"operation_id": inner_id}
         except DataflowError as exc:
             return self._failure_reply(event, exc)
+        finally:
+            self._control_local.authorized_dispatch = previous_dispatch
         return ControlReply(operation_id=event.operation_id, status="ok", payload=value,
                             payload_ref=None, error_code=None)
 
@@ -1228,7 +1350,8 @@ class DriverJournalService:
                     raise DataflowError('INVALID_CONTRACT', 'Operation id reused for a different native reserve')
                 self._native_reserve_replies.move_to_end(event.operation_id)
                 return reply
-            reply = self.native_request(command, lease=lease)
+            reply = (self.native_request(command, lease=lease, event=event) if command.reservation is not None
+                     else self.native_request(command, lease=lease))
             if not self._closed:
                 self._native_reserve_replies[event.operation_id] = (signature, reply)
                 self._native_reserve_owners[event.operation_id] = (event.allocation_id, event.boot_id)
@@ -1298,7 +1421,7 @@ class DriverJournalService:
     def _check_model_admission(self):
         reason = self._model_admission_stop
         if reason is not None:
-            from demiflow.services.request_limits import cooperative_stop_error
+            from demiflow.execution.contracts.control_errors import cooperative_stop_error
             cooperative = cooperative_stop_error(reason)
             if cooperative is not None:
                 raise cooperative
@@ -1314,6 +1437,9 @@ class DriverJournalService:
         identifier(command.node_id)
         if command.action_id != self._action.action_id:
             raise DataflowError("FENCED", "native command belongs to another action")
+        if command.reservation is not None:
+            from demiflow.execution.journal.request_budget import reserve
+            return reserve(self, command, event=event, lease=lease)
         if command.operation == 'resource_budget':
             if event is None:
                 raise DataflowError('FENCED', 'Resource budget requires an authenticated worker event')
@@ -1348,9 +1474,11 @@ class DriverJournalService:
         if command.operation in {'reserve', 'reserve_http_retry'}:
             self._check_model_admission()
         request = self._native_request(command)
-        if request.request_key != command.request_key:
-            raise DataflowError("INVALID_CONTRACT", "native request_key does not match the request")
         if command.operation in {'batch_membership', 'write'}:
+            import hashlib
+            raw = json.dumps(request, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()
+            if hashlib.sha256(raw).hexdigest() != command.request_key:
+                raise DataflowError("INVALID_CONTRACT", "native request_key does not match the request")
             partition = None
             if event is not None and event.work_id is not None:
                 _lease_matches(self._action, event)
@@ -1370,45 +1498,16 @@ class DriverJournalService:
                 raise DataflowError('FENCED', 'Action declares no graph writer')
             return self._graph_write.request(command, request, lease=lease, partition_id=partition,
                 work_id=event.work_id if event is not None else None)
-        if command.operation == 'offline_lookup':
-            from demiflow.execution.journal.dataflow_offline import offline_lookup
-            return offline_lookup(self, command, request)
-        if command.node_id in getattr(self, '_private_embedding_nodes', {}):
-            from demiflow.execution.journal.dataflow_embedding_journal import private_embedding_request
-            return private_embedding_request(self, command, request)
-        from demiflow.execution.journal.dataflow_prompt_journal import is_private_prompt_request, private_prompt_request
-        if is_private_prompt_request(self, command, request):
-            return private_prompt_request(self, command, request)
-        journal = self._native_journal()
-        self._journal.bind_source(self._fence, self._action.action_id + '-native-model-journal',
-                                  {'schema': 'demiflow.native_model_journal.v1',
-                                   'action_id': self._action.action_id})
-        return _NATIVE_HANDLERS[command.operation](self, journal, command, request)
-
-    def _native_journal(self):
-        from demiflow.execution.journal.prompt import RunPromptJournal
-        run = self._action.context
-        with self._lock:
-            journal = getattr(run, '_native_prompt_journal', None)
-            if journal is None:
-                journal = RunPromptJournal(run)
-                try:
-                    journal.check_recovery()
-                except BaseException:
-                    journal.close()
-                    raise
-                run._native_prompt_journal = journal
-            journal.stores.update(getattr(self._action, 'object_sinks', {}))
-            if getattr(journal, '_dataflow_object_lease', None) is None:
-                journal._dataflow_object_lease = self._store.native_owner_lease()
-            return journal
+        bindings = getattr(self, '_operator_bindings', None)
+        if bindings is None:
+            raise DataflowError('FENCED', 'Action has no bound operator command handler')
+        value = self.read_control_json(command.value_ref) if command.value_ref is not None else None
+        return bindings.handle(command, request, value)
 
     def _native_request(self, command: NativeJournalCommand):
-        from demiflow.operator_llm.journal import RequestRecord
         if command.request_ref is None:
-            raise DataflowError("INVALID_CONTRACT", "native command needs a request ref")
-        body = self.read_control_json(command.request_ref)
-        return RequestRecord(body)
+            raise DataflowError('INVALID_CONTRACT', 'native command needs a request ref')
+        return self.read_control_json(command.request_ref)
 
     def _read_action(self, action_id):
         identifier(action_id)
@@ -1473,115 +1572,6 @@ class DriverJournalService:
             raise DataflowError("FENCED", "worker grant is not the current owner")
 
 
-def _native_reserve_context(command):
-    from demiflow.operator_llm.stream_recovery import CALL_RESERVATION
-    if command.reservation is None:
-        return None
-    reservation_id, charges = command.reservation
-    return CALL_RESERVATION.set((reservation_id, dict(charges)))
-
-
-def _native_lookup(service, journal, command, request):
-    if command.options.get('with_references', False):
-        response, references = journal.lookup_with_references(request, memory_admission=service.control_memory_port())
-        value = None if response is None else {'response': response, 'references': references}
-    else:
-        value = journal.lookup(request, memory_admission=service.control_memory_port())
-    return NativeJournalReply(operation_id=command.operation_id, value=value, value_ref=None)
-
-
-def _native_reserve(service, journal, command, request):
-    from demiflow.operator_llm.stream_recovery import CALL_RESERVATION
-    token = _native_reserve_context(command)
-    try:
-        reserved = journal.reserve(request)
-    finally:
-        if token is not None:
-            CALL_RESERVATION.reset(token)
-    return NativeJournalReply(operation_id=command.operation_id, value=bool(reserved), value_ref=None)
-
-
-def _native_reserve_http_retry(service, journal, command, request):
-    options = command.options
-    from demiflow.operator_llm.stream_recovery import CALL_RESERVATION
-    token = _native_reserve_context(command)
-    try:
-        reserved = journal.reserve_http_retry(request, expected_attempt=options["expected_attempt"],
-                                   expected_status=options["expected_status"], max_attempts=options["max_attempts"])
-    finally:
-        if token is not None:
-            CALL_RESERVATION.reset(token)
-    return NativeJournalReply(operation_id=command.operation_id, value=bool(reserved), value_ref=None)
-
-
-def _native_response(service, journal, command, request):
-    if command.value_ref is None:
-        raise DataflowError("INVALID_CONTRACT", "response needs a value ref")
-    references = journal.response(request, service.read_control_json(command.value_ref))
-    # The native client needs the same request/response references on first
-    # execution and replay. Dropping them changes call metadata and Arrow schema.
-    return NativeJournalReply(operation_id=command.operation_id, value=references, value_ref=None)
-
-
-def _native_failed(service, journal, command, request):
-    import math
-    if command.value_ref is None:
-        raise DataflowError("INVALID_CONTRACT", "failed needs a value ref")
-    error = service.read_control_json(command.value_ref)
-    if (not isinstance(error, dict) or type(error.get('type')) is not str
-            or len(error['type']) > 128 or type(error.get('detail')) is not str):
-        raise DataflowError('INVALID_CONTRACT', 'Malformed native failure record')
-    elapsed = error.get('elapsed_s')
-    if elapsed is not None and (type(elapsed) not in (int, float)
-            or not math.isfinite(elapsed) or elapsed < 0):
-        raise DataflowError('INVALID_CONTRACT', 'Invalid optional native failure elapsed')
-    # Reconstruct only a data-bearing exception, never import worker-supplied code.
-    failure = type(error['type'], (Exception,), {})(error['detail'])
-    if 'call' in error:
-        failure.call = error['call']
-    journal.failed(request, failure, elapsed)
-    return NativeJournalReply(operation_id=command.operation_id, value=None, value_ref=None)
-
-
-def _native_references(service, journal, command, request):
-    value = journal.references(request)
-    return NativeJournalReply(operation_id=command.operation_id, value=value, value_ref=None)
-
-
-def _native_media_references(service, journal, command, request):
-    register = command.options.get("register", False)
-    if type(register) is not bool:
-        raise DataflowError("INVALID_CONTRACT", "media_references register must be a bool")
-    value = journal.media_references(request, register=register)
-    return NativeJournalReply(operation_id=command.operation_id, value=list(value), value_ref=None)
-
-
-def _native_bind_membership(service, journal, command, request):
-    key = identity(['embedding-request-membership', request['native_occurrence']])
-    if (command.options.get('membership_key') != key
-            or command.options.get('request_key') != command.request_key):
-        raise DataflowError("INVALID_CONTRACT", "bind_membership differs from the native request")
-    service._journal.bind_source(service._fence, key, {'request_key': command.request_key})
-    return NativeJournalReply(operation_id=command.operation_id, value=None, value_ref=None)
-
-
-def _native_stage_image(service, journal, command, request):
-    return stage_image(service, journal, command, request)
-
-
-_NATIVE_HANDLERS = {
-    "lookup": _native_lookup,
-    "reserve": _native_reserve,
-    "reserve_http_retry": _native_reserve_http_retry,
-    "response": _native_response,
-    "failed": _native_failed,
-    "references": _native_references,
-    "media_references": _native_media_references,
-    "bind_membership": _native_bind_membership,
-    "stage_image": _native_stage_image,
-}
-
-
 def bind_batch_contracts(service, graph, physical):
     service._batch_nodes={node.occurrence_id:{
         'max_batch':int(node.kernel.configuration.get('batch_size') or node.kernel.configuration.get('max_batch')
@@ -1637,15 +1627,13 @@ def batch_membership_request(service,command,record,*,partition_id=None):
 _PRIVATE_STORAGE_PREFIX = 'private-sqlite-'
 _PRIVATE_STORAGE_MINIMUM = 4 * 1024**2
 
-def bind_private_storage(service):
-    """Called once after both sealed model binders, before worker launch."""
-    configurations = [*getattr(service, '_private_embedding_nodes', {}).values(),
-                      *getattr(service, '_private_prompt_nodes', {}).values()]
-    if not configurations:
+def bind_private_storage(service, declarations):
+    """Reserve the sealed neutral history paths before worker launch."""
+    if not declarations:
         return
-    paths = sorted({resolve_local_artifact(item['private_journal']['path']) for item in configurations})
+    paths = sorted({resolve_local_artifact(item.path) for item in declarations})
     ceiling = service._bounds.max_spill_bytes
-    from demiflow.operator_llm.sqlite_journal import MAX_DISK_BYTES
+    from .request_history import MAX_DISK_BYTES
     journal = service._journal
     # The original reservation table is the authority for both existing path
     # caps and aggregate usage. Selection + reservation is one original fence
@@ -1691,35 +1679,3 @@ def private_storage(service, declared_path):
     return path, capacity
 
 
-def stage_image(service, journal, command, request):
-    from demiflow.operator_llm.media import store_image, media_limits
-    options = getattr(service, '_image_declarations', {}).get(command.node_id)
-    if options is None or set(request) != {'image_ref'}:
-        raise DataflowError('INVALID_CONTRACT', 'Image command has no sealed image declaration')
-    ref = artifact_reference_from_fields(request['image_ref'])
-    raw = b''.join(service._store.read(ref, max_bytes=media_limits(options)['max_image_bytes']))
-    owner = service._action.object_sinks[options['object_store']]
-    result = store_image(raw, options, store=owner)
-    return NativeJournalReply(command.operation_id, result, None)
-
-
-def check_image_replay(action):
-    """One action watermark in the existing prepared artifact descriptor.
-
-    Legacy participants use the action watermark. Native row-local prompt
-    participants reconcile each occurrence through the existing model journal.
-    """
-    if getattr(action, "native_image_effects", False):
-        return  # Each occurrence is reconciled from the same native commit journal.
-    with action.context._object_resource_lock:
-        if not getattr(action,'replaying',False) or getattr(action,'_image_replay_checked',False):return
-        confirmed=0
-        for fact in action.context.journal.execution_commits(action.action_id):
-            if fact['prepared'] is None:continue
-            for prepared in fact['prepared']['sinks'].values():
-                objects=prepared.get('objects',{})
-                if type(objects) is dict:confirmed=max(confirmed,objects.get('image_requests',0))
-        charged=action.context.journal.budget_consumed(image_request_budget(action.action_id))
-        if charged!=confirmed:
-            raise UnresolvedCommit('Image external result is unresolved; automatic regeneration is forbidden')
-        action._image_replay_checked=True

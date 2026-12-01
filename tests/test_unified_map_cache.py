@@ -1,4 +1,5 @@
 """One map declaration, original worker cache and one raw-result projection."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import asyncio
 from dataclasses import replace
 from pathlib import Path
@@ -56,7 +57,7 @@ def test_real_unified_map_reuses_raw_result_and_keeps_current_row(tmp_path, exec
             out.write(str(value) + '\n')
         return value * factor
     for n in range(2):
-        with RunContext.start(tmp_path / f'run-{n}'), data.local_execution(workers=1):
+        with RunContext.start(tmp_path / f'run-{n}'), _local_execution(workers=1):
             result = data.from_items([{'value': 3, 'current': n}]).map(compute,
                 inputs=['value'], fn_kwargs={'factor': 2}, output='answer', execution=execution,
                 cache={'cache_dir': tmp_path / 'cache', 'version': 'v1'}).take_all(max_rows=5, max_bytes=65536)
@@ -70,7 +71,7 @@ def test_real_sync_returning_awaitable_uses_original_worker_loop(tmp_path):
             await asyncio.sleep(0)
             return {'result': row['value'] * 2}
         return result()
-    with RunContext.start(tmp_path / 'run'), data.local_execution(workers=1):
+    with RunContext.start(tmp_path / 'run'), _local_execution(workers=1):
         result = data.from_items([{'value': 3}]).map(compute,
             cache={'cache_dir': tmp_path / 'cache', 'version': 'v1'}).take_all(max_rows=5, max_bytes=65536)
         assert result == [{'result': 6}]

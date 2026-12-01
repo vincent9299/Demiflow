@@ -1,4 +1,5 @@
 """Public vector connectors declare the existing bounded per-row search."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import lance
 import pyarrow as pa
 import pytest
@@ -181,14 +182,14 @@ def test_nonfinal_checkpoint_restores_lazy_version_after_the_table_head_moves(tm
     with pytest.raises(RuntimeError, match='confirmed-vector-pin-crash'):
         with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 1,
                 'checkpoint_interval_ms': 1, 'max_row_bytes': 65536, 'max_batch_bytes': 131072}) as run:
-            with data.local_execution(worker_mode=worker_mode), monkeypatch.context() as patch:
+            with _local_execution(worker_mode=worker_mode), monkeypatch.context() as patch:
                 patch.setattr(DataflowCheckpointCoordinator, 'commit', interrupted)
                 dataset().materialize()
     assert len(saved) == 1
     lance.write_dataset(pa.table({'id': ['closer'], 'vector': pa.array([[.5, .5]],
         type=pa.list_(pa.float32(), 2)), 'value': [100]}), source.uri, mode='append')
     assert lance.dataset(source.uri).version == 2
-    with RunContext.resume(run.ref), data.local_execution(worker_mode=worker_mode):
+    with RunContext.resume(run.ref), _local_execution(worker_mode=worker_mode):
         result = dataset().materialize().take_all(max_rows=count, max_bytes=1024**2)
     assert sorted(row['row'] for row in result) == list(range(count))
     assert all(row['hits'][0]['id'] != 'closer' for row in result)

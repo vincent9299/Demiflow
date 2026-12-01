@@ -1,4 +1,5 @@
 """Explicit managed host bindings keep the existing run and cleanup owner."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from pathlib import Path
 
 import pytest
@@ -25,7 +26,7 @@ def test_host_configuration_reuses_journal_and_closes_on_exit(tmp_path, monkeypa
         limits={}, record=lambda *args: None, check_stop=lambda: None, report_digest='a' * 64)
 
     def run():
-        with RunContext.attach(journal) as owner, data.local_execution(
+        with RunContext.attach(journal) as owner, _local_execution(
                 workers=1, worker_mode='thread', resource_root=tmp_path / 'source',
                 diagnostics_root=tmp_path / 'diagnostics', block_size=7, batch_rows=11,
                 planning={'limits': {'max_parallelism': 1}}) as session, context.bind_context():
@@ -55,7 +56,7 @@ def test_host_configuration_reuses_journal_and_closes_on_exit(tmp_path, monkeypa
 
 
 def test_ordinary_block_and_host_defaults(tmp_path):
-    with RunContext.start(tmp_path / 'ordinary') as owner, data.local_execution(workers=1):
+    with RunContext.start(tmp_path / 'ordinary') as owner, _local_execution(workers=1):
         executor = data.range(1)._executor
         assert executor.resource_root == Path.cwd()
         assert executor.diagnostics_root is None
@@ -69,7 +70,7 @@ def test_invalid_block_size_fails_before_execution_scope(tmp_path, monkeypatch, 
         raise AssertionError('invalid host configuration entered a run')
     monkeypatch.setattr(RunContext, '__enter__', forbidden)
     with pytest.raises(ValueError, match='block_size'):
-        with data.local_execution(block_size=value):
+        with _local_execution(block_size=value):
             pytest.fail('invalid configuration entered the body')
 
 
@@ -78,5 +79,5 @@ def test_planning_ceiling_is_not_lost_by_host_options(tmp_path, monkeypatch):
         raise AssertionError('over-budget host configuration entered a run')
     monkeypatch.setattr(RunContext, '__enter__', forbidden)
     with pytest.raises(ValueError, match='max_parallelism'):
-        with data.local_execution(workers=2, planning={'limits': {'max_parallelism': 1}}, resource_root=tmp_path):
+        with _local_execution(workers=2, planning={'limits': {'max_parallelism': 1}}, resource_root=tmp_path):
             pytest.fail('over-budget configuration entered the body')

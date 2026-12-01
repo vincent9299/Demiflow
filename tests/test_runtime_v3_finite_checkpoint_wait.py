@@ -1,4 +1,5 @@
 """A finite user fold owns business time, never a fabricated recovery cursor."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from collections import deque
 from contextlib import nullcontext
 from dataclasses import replace
@@ -279,7 +280,7 @@ def _real_long_finite_fold(tmp_path, monkeypatch, workers, record_property, *, p
                 'sum': (acc or {}).get('sum', 0) + row['v']}
     limits = {'timeout_s': 60, 'checkpoint_timeout_s': 1,
               'checkpoint_rows': 1000, 'checkpoint_interval_ms': 60000}
-    execution_context = data.local_execution(workers=workers) if provider == 'local' else nullcontext()
+    execution_context = _local_execution(workers=workers) if provider == 'local' else nullcontext()
     with RunContext.start(tmp_path/'run', limits=limits) as run, execution_context:
         actual = data.from_items([{'k': 0, 'v': i} for i in range(8)]).reduce_by_key('k', fold).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert actual == [{'k': 0, 'count': 8, 'sum': 28}]

@@ -1,4 +1,5 @@
 """A held whole completion is released by the original local work service."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 
 from collections import deque
 from dataclasses import asdict, replace
@@ -441,7 +442,7 @@ def test_local_sdk_returns_the_actual_late_peer_before_releasing_a_closed_consum
     monkeypatch.setattr(WorkerGraphRunner, '_publish', publish_with_barrier)
     monkeypatch.setattr(DataflowExecution, '_handle_event', observe)
     with RunContext.start(tmp_path / 'run', limits={'timeout_s': 30, 'checkpoint_interval_ms': 60000}) as run:
-        with data.local_execution(workers=4, worker_mode='thread'):
+        with _local_execution(workers=4, worker_mode='thread'):
             rows = data.from_items([{'n': i} for i in range(8)]).limit(1).map(lambda row: row).take_all(
                 max_rows=16, max_bytes=65536)
         assert rows == [{'n': 0}]
@@ -480,7 +481,7 @@ def test_one_local_worker_transfers_actual_parked_roots_and_next_wave_consumes_t
     monkeypatch.setattr(DeliveryExchange, 'acknowledge', observe_ack)
     with RunContext.start(tmp_path / 'run', limits={'timeout_s': 45, 'checkpoint_rows': 64,
             'checkpoint_unconfirmed_rows': 64, 'checkpoint_interval_ms': 60000}) as run:
-        with data.local_execution(workers=1, worker_mode='thread'):
+        with _local_execution(workers=1, worker_mode='thread'):
             rows = data.from_items([{'n': i} for i in range(3)]).map(lambda row: row).take_all(
                 max_rows=16, max_bytes=65536)
         assert rows == [{'n': i} for i in range(3)]

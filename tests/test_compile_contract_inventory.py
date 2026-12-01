@@ -45,12 +45,13 @@ def test_prompt_dispatch_is_derived_from_each_use_of_the_domain_predicate(monkey
     original_source = inventory.source
     def without_prompt_check(relative):
         text = original_source(relative)
-        if relative in (inventory.NATIVE_DECLARATION, inventory.PLAN_FACTS):
+        if relative in (inventory.NATIVE_DECLARATION, inventory.OPERATOR_FACTS):
             return text.replace('is_native_prompt_actor(', 'unrelated_check(')
         return text
 
-    owners = ('execution.native_model_declaration', 'execution.plan_facts')
+    owners = ('execution.native_model_declaration', 'execution.operator_bindings.passive_facts')
     before = inventory.class_dispatch()
+    assert before['execution.plan_facts'] == set(), '06 delegates operator facts to their 10 owner'
     assert all('PromptActor' in before[owner] for owner in owners)
     monkeypatch.setattr(inventory, 'source', without_prompt_check)
     after = inventory.class_dispatch()
@@ -77,23 +78,22 @@ def test_registry_and_runtime_disagree_only_in_these_known_ways():
     assert DIFFERENCES['registered_operators_not_admitted_by_runtime'] == {
         'PredictOp',  # lowered to one model-bound MapBatchesOp per selected step
         'deduplicate', 'group_batches', 'lance_lookup',
-        'register_documents', 'register_documents_batch',
         'search_vectors', 'map_search_web'}
     # Historical read-only kinds remain in runtime, but no new registry entry emits them.
-    assert DIFFERENCES['runtime_kinds_not_registered_anywhere'] == {'aggregate', 'document', 'fetch'}
+    assert DIFFERENCES['runtime_kinds_not_registered_anywhere'] == {'aggregate', 'fetch'}
     # Relational kernels are sources; new aggregates are ordinary AggregateOp nodes.
     assert DIFFERENCES['runtime_kinds_registered_as_sources'] == {'exclude_keys', 'groups', 'join', 'reduce', 'union'}
     assert DIFFERENCES['runtime_kinds_registered_as_terminals'] == set()
     # The runtime sets are not a partition: these kinds are batch-shaped and service-bound.
     assert DIFFERENCES['runtime_kinds_in_several_sets'] == {
-        'EmbeddingMapOp': ['batch', 'model'], 'RegisterDocumentsBatchOp': ['batch', 'model']}
+        'EmbeddingMapOp': ['batch', 'model']}
     # Same name, different meaning: global input ordering (compiler) vs. the ordering kernel (runtime).
     assert DIFFERENCES['ordering_kinds_runtime_minus_compiler'] == {'RepartitionOp'}
 
 
 def test_each_admitted_kind_is_pushed_in_at_most_one_way():
     admitted = [kind for kind, row in PREDICATES.items() if row['admitted']]
-    assert len(admitted) == 35
+    assert len(admitted) == 32
     assert not set(admitted) & {'AsyncMapOp', 'BatchMapOp', 'AddColumnOp'}
     for kind in admitted:
         row = PREDICATES[kind]
@@ -118,7 +118,7 @@ def test_sdk_native_entries_only_preflight_their_declaration():
     # discards it; the plan carries a typed operation. Using the result would be
     # a new entry path with its own capability, not a refactor.
     assert ENTRIES['preflight_result_used'] == []
-    assert len(ENTRIES['preflight_result_discarded']) == 10
+    assert len(ENTRIES['preflight_result_discarded']) == 9
     registered = set(TABLES['registry.operators'])
     for method, name in ENTRIES['preflight_result_discarded']:
         assert ENTRIES['aliases'].get(name, name) in registered or name in ENTRIES['names_exempt_from_registry'], (

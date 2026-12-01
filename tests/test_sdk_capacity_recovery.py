@@ -1,4 +1,5 @@
 """Crash recovery must settle the original physical allocations before replay."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 import fcntl
 import os
@@ -37,7 +38,7 @@ def write_graph(root, mode, crash=None):
             if point == crash:
                 os._exit(37)
         commit.fault_point = fault
-    with context, data.local_execution(workers=2, worker_mode=mode):
+    with context, _local_execution(workers=2, worker_mode=mode):
         return data.from_items([{'value': 2}, {'value': None}, {'value': 2}]).write_lance(
             str(root / 'out.lance'), mode='create',
             schema=pa.schema([('value', pa.int64())]), return_receipt=True)
@@ -503,7 +504,7 @@ def test_full_original_pool_is_freed_before_replay_and_next_normal_run(tmp_path,
     monkeypatch.setattr(dataflow_capacity, 'local_capacity', lambda: (domain, capacity))
     assert write_graph(tmp_path, 'process').status == 'committed'
     assert pool.snapshot()['charged']['cpu_millis'] == 0
-    with RunContext.start(tmp_path / 'next'), data.local_execution(workers=2):
+    with RunContext.start(tmp_path / 'next'), _local_execution(workers=2):
         assert data.from_items([{'value': 9}]).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'value': 9}]
     assert pool.snapshot()['charged'] == {'cpu_millis': 0, 'memory_bytes': 0}
 

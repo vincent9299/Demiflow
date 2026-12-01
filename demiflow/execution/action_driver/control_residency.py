@@ -21,6 +21,12 @@ _RETAINED_FIELDS = (
 )
 
 
+def _reply_workspace(kind):
+    from demiflow.execution.contracts.dataflow import JOURNAL_EVENT_KINDS
+    from demiflow.execution.contracts.dataflow_kinds import EXECUTION_SHARE_EVENTS
+    return SMALL_REPLY_BYTES if kind in JOURNAL_EVENT_KINDS | EXECUTION_SHARE_EVENTS else 0
+
+
 class DriverControlResidency:
     def __init__(self, execution, budget):
         self.execution, self.budget = execution, budget
@@ -55,7 +61,7 @@ class DriverControlResidency:
         key = id(event)
         if key in self._events:
             return True
-        size = 5 * owned_control_memory(event, maximum=self.budget.capacity_bytes) + SMALL_REPLY_BYTES
+        size = 5 * owned_control_memory(event, maximum=self.budget.capacity_bytes) + _reply_workspace(event.kind)
         lane = 'completion' if control_completion(event.kind, event.payload) else 'ingress'
         hold = self.acquire(size, lane=lane)
         if hold is None:
@@ -71,10 +77,19 @@ class DriverControlResidency:
             if not self.admit_event(event):
                 raise DataflowError('BUDGET_EXCEEDED', 'Original event has no retained control room')
         else:
-            self._events[id(event)] = hold
-            self._received_values[id(hold)] = event
-        self._route_event(self._events[id(event)], event.kind, event.payload)
+            self.accept_decoded_event(event, hold)
         return event
+
+    def accept_decoded_event(self, event, hold):
+        """Adopt the carrier's admitted decode hold after its actual DTO exists."""
+        self._events[id(event)] = hold
+        self._received_values[id(hold)] = event
+        # Socket and native/Ray decoders share this same handoff. A one-way
+        # event has no journal reply to construct; every admitted parse/DTO/
+        # handler copy remains charged, without an unused reply workspace.
+        if not _reply_workspace(event.kind):
+            hold.shrink_to(hold.size - SMALL_REPLY_BYTES)
+        self._route_event(hold, event.kind, event.payload)
 
     def _route_event(self, hold, kind, payload):
         lane = 'completion' if control_completion(kind, payload) else 'control'
@@ -84,13 +99,6 @@ class DriverControlResidency:
             if error.code != 'BUDGET_EXCEEDED':
                 raise
             return False  # Original received owner stays until explicit reply/cleanup.
-
-    def reject_event(self, event):
-        """Hand a received but unadmitted RPC to its original negative reply."""
-        hold = self._events.pop(id(event), None)
-        if hold is not None:
-            self._received_values.pop(id(hold), None)
-        return hold
 
     def discard_event(self, event):
         """Drop only a consumed/refused receive copy, never an effect/exit fact."""
@@ -153,12 +161,9 @@ class DriverControlResidency:
         hold = self._events.get(id(event))
         if hold is None:
             return None
-        try:
-            if not self.budget.transfer(hold, lane=lane, size=size):
-                return False
-        except DataflowError as error:
-            if error.code != 'BUDGET_EXCEEDED':
-                raise
+        # A permanently oversized object is an explicit budget error. Only
+        # temporary occupancy leaves the original received request deferred.
+        if not self.budget.transfer(hold, lane=lane, size=size):
             return False
         del self._events[id(event)]
         self._received_values.pop(id(hold), None)
@@ -218,7 +223,13 @@ class _FrameAdmission:
         self._host_holds = []
 
     def acquire(self, raw):
-        return self.owner.acquire(control_frame_memory(raw) * 3 + SMALL_REPLY_BYTES)
+        size = control_frame_memory(raw) * 3 + SMALL_REPLY_BYTES
+        original = self.owner._raw.get(id(self.endpoint))
+        if original is not None and original.size + size > self.owner.budget.capacities['ingress']:
+            # This reader cannot drop its own raw input before decoding it.
+            # Other owners may drain; these two simultaneous copies cannot.
+            raise DataflowError('BUDGET_EXCEEDED', 'Control frame and original raw input exceed their resident lane')
+        return self.owner.acquire(size)
 
     def admit_owned_reply(self, value):
         # Thread Future transfers an existing immutable platform result. It
@@ -243,8 +254,9 @@ class _FrameAdmission:
                 self.owner._route_event(hold, event.get('kind'), event.get('payload'))
 
     def more_frames(self):
-        # A refused ordinary frame must reach its original negative-reply
-        # handoff before another batch fills this same receive workspace.
+        # Hand one deferred ordinary frame back to the original driver deque
+        # before decoding more. Later polls may still receive actual returns;
+        # every retained frame keeps its original finite receive hold.
         return not any(hold.lane == 'ingress' for values in
                        (self.owner._frames, self.owner._events) for hold in values.values())
 
@@ -262,6 +274,15 @@ class _FrameAdmission:
         elif size > old.size and not old.grow(size - old.size):
             return False
         return True
+
+    def read_room(self, current, requested):
+        """Bound a reversible socket read by the original lane's actual room."""
+        old = self.owner._raw.get(id(self.endpoint))
+        capacity = self.owner.budget.available('ingress') + (0 if old is None else old.size)
+        room = (capacity - 4096) // 3 - current
+        if room <= 0 and self.owner.budget.usage()['ingress'] == (0 if old is None else old.size):
+            raise DataflowError('BUDGET_EXCEEDED', 'Original raw control frame cannot fit its resident lane')
+        return max(0, min(requested, room))
 
     def reserve_pull(self, maximum):
         """Before an irreversible Native/Ray read, retain its bounded raw result."""
@@ -291,16 +312,21 @@ class _FrameAdmission:
             raise DataflowError('BUDGET_EXCEEDED', 'Original worker event has no decode room')
         self.owner._auxiliary[id(hold)] = hold
         event = decode(raw)
-        self.owner._events[id(event)] = hold
-        self.owner._received_values[id(hold)] = event
-        self.owner._route_event(hold, event.kind, event.payload)
+        self.owner.accept_decoded_event(event, hold)
         del self.owner._auxiliary[id(hold)]
         return event
 
     def drained(self, retained):
-        # Keep a partial raw frame charged between nonblocking polls. A fully
-        # drained original reader has no remaining raw owner after decode.
-        if not retained:
+        # The socket owner calls only after recv/slice temporaries are gone,
+        # supplying actual bytearray allocation size (not just its length).
+        # Preserve up to three raw-copy allowances. Capacity growth itself
+        # fits the earlier recv/reallocation peak, but another slice/scan must
+        # first re-admit three copies of the actual current allocation.
+        if retained:
+            hold = self.owner._raw.get(id(self.endpoint))
+            if hold is not None:
+                hold.shrink_to(min(hold.size, 4096 + 3 * retained))
+        else:
             for hold in self._host_holds:
                 self.owner._auxiliary.pop(id(hold), None)
                 hold.release()

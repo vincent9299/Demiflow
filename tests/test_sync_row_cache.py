@@ -1,3 +1,4 @@
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import pytest
 from demiflow import data
 from _worker_event_fixtures import emit, events
@@ -12,7 +13,7 @@ def test_process_cache_reuses_exact_inputs_and_keeps_failed_input_retryable(tmp_
         if row['id']==2 and not marker.exists(): raise ValueError('not ready')
         return {**row,'answer':row['value']*2}
     def execute(rows,version='v1'):
-        with data.local_execution(workers=1,partitions=2):
+        with _local_execution(workers=1,partitions=2):
             return data.from_items(rows).map(compute, cache={'cache_dir': tmp_path/'cache', 'version': version}).take(10)
     first=[{'id':1,'value':10}]
     assert execute(first)==[{'id':1,'value':10,'answer':20}]

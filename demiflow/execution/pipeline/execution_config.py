@@ -61,7 +61,25 @@ def _plain_mapping(value):
 
 @dataclass(frozen=True)
 class ExecutionConfig:
-    """Explicit deploy-time declarations. Construction does not start a run."""
+    """Frozen deployment and resource settings for ``RunContext.start/resume``.
+
+    ``workers`` and ``partitions`` bound physical workers and logical partitions;
+    ``worker_mode`` selects the local carrier, while ``worker_host_ref`` selects
+    an admitted deployment. ``batch_rows`` and ``block_size`` control distinct
+    call/source batches. ``memory_bytes`` and ``native_resources`` may tighten
+    the run's existing ceiling, never enlarge its grant.
+
+    ``resource_root`` resolves declared local resources; ``diagnostics_root``
+    places optional diagnostics. ``planning`` uses the same platform policy as
+    managed execution. ``node_groups`` and named request policies/resources are
+    passive declarations consumed by the original work/request authorities.
+    Diagnostics and their buffer are off by default. The shared-exchange byte
+    threshold affects transport selection without changing recovery identity.
+
+    Construction freezes bounded values without opening sources, creating
+    directories or starting workers. Resume checks the stored compute settings;
+    only diagnostic selection/placement and the shared threshold may change.
+    """
 
     worker_host_ref: str | None = None
     workers: int | None = None
@@ -151,14 +169,17 @@ class ExecutionConfig:
 
     @property
     def request_bindings(self):
+        """Return the frozen named policies and resources; no live grant is created."""
         return self._request_bindings
 
     @property
     def has_request_quotas(self):
+        """Whether the declarations contain finite shared request quotas."""
         return self._has_request_quotas
 
     @property
     def has_request_configuration(self):
+        """Whether any named request policy or resource was explicitly supplied."""
         return bool(self.request_policies or self.request_resources)
 
     def durable_value(self):
@@ -181,6 +202,7 @@ class ExecutionConfig:
 
     @classmethod
     def from_durable_value(cls, value, *, bounds):
+        """Validate and restore canonical stored settings under the original bounds."""
         if type(value) is not dict or value.keys() != _DURABLE_FIELDS or value['schema'] != _SCHEMA:
             raise RecoveryContractError('Unsupported stored execution configuration')
         data = dict(value)
@@ -195,6 +217,7 @@ class ExecutionConfig:
         return result
 
     def validate_run_ceiling(self, limits, bounds):
+        """Reject settings above the admitted run ceiling before execution starts."""
         from demiflow.execution.scheduler.native_limits import effective_native_limits
 
         if self.memory_bytes is not None and self.memory_bytes > limits['memory_bytes']:

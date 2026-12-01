@@ -1,4 +1,5 @@
 """Known reducer initial/copy/encoding allocations share the admitted grant."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow.execution.contracts.relational_region import reducer_contract, reducer_resident_bytes
 import json
 import sys
@@ -48,12 +49,12 @@ def test_large_initial_is_admitted_before_copy_on_general_and_region_paths(tmp_p
                 patch.setattr(DataflowExecution,'_prepare_launch',observed)
                 if memory==1024*1024:
                     with pytest.raises(DataflowError) as failure:
-                        with RunContext.start(directory/'run',limits=limits),data.local_execution(workers=2):
+                        with RunContext.start(directory/'run',limits=limits),_local_execution(workers=2):
                             _flow(reducer,initial,region=region).take_all(max_rows=1_000_000, max_bytes=1024**3)
                     assert failure.value.code in ('RESOURCE_INFEASIBLE','BUDGET_EXCEEDED')
                     assert launches==[] and not log.exists()
                 else:
-                    with RunContext.start(directory/'run',limits=limits) as run,data.local_execution(workers=2):
+                    with RunContext.start(directory/'run',limits=limits) as run,_local_execution(workers=2):
                         assert _flow(reducer,initial,region=region).take_all(max_rows=1_000_000, max_bytes=1024**3)==[{'k':1,'n':2}]
                         bundle=load_sealed_plan(run.directory,'action-1',version='v3')
                         occurrence=next(n.occurrence_id for n in bundle['graph'].nodes if n.kernel.kind=='reduce')
@@ -78,7 +79,7 @@ def test_none_initial_reserves_replacement_state_without_charging_full_initial(t
                 target.write(json.dumps({'known_live':sum(sys.getsizeof(x['pad']) for x in (state,value) if x is not None)})+'\n')
             return value if row['i']==0 else {'k':1,'n':value['n']}
         limits={'memory_bytes':1024*1024,'max_row_bytes':4096,'max_batch_bytes':4096,'max_state_bytes':state_bytes}
-        with RunContext.start(directory/'run',limits=limits) as run,data.local_execution(workers=2):
+        with RunContext.start(directory/'run',limits=limits) as run,_local_execution(workers=2):
             assert _flow(reducer,None,region=region).take_all(max_rows=1_000_000, max_bytes=1024**3)==[{'k':1,'n':2}]
             bundle=load_sealed_plan(run.directory,'action-1',version='v3')
             node=next(n for n in bundle['graph'].nodes if n.kernel.kind=='reduce')

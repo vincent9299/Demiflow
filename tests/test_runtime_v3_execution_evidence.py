@@ -1,4 +1,5 @@
 """Invocation evidence accounting; business equality never proves one call."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from types import SimpleNamespace
 
 import pytest
@@ -36,7 +37,7 @@ def test_conflicting_or_invalid_observation_id_fails_closed():
 def test_real_nested_recorders_observe_one_action_once_each(tmp_path):
     from demiflow import data
     from demiflow.execution.pipeline.run_context import RunContext
-    with RunContext.start(tmp_path/'run') as run, data.local_execution():
+    with RunContext.start(tmp_path/'run') as run, _local_execution():
         with support._ExecuteActionRecorder() as outer:
             with support._ExecuteActionRecorder() as inner:
                 assert data.from_items([{'n':1},{'n':2}]).take_all(max_rows=1_000_000, max_bytes=1024**3)==[{'n':1},{'n':2}]

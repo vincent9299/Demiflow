@@ -521,7 +521,7 @@ def test_nested_relations_support_stream_options_without_eager_source_access(tmp
     def source():
         emit(path, 'read')
         yield {'i': 1}
-    with public_data.local_execution(workers=2, worker_mode=mode):
+    with public__local_execution(workers=2, worker_mode=mode):
         plain = public_data.from_iter(source)
         streaming = plain.map(lambda row: row, concurrency=2, execution='thread')
         plans = [streaming.join(plain, on='i'), plain.join(streaming, on='i'),

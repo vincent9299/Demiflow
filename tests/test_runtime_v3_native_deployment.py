@@ -1,4 +1,5 @@
 """Native host admission reaches the ordinary SDK, scheduler and process Worker."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from contextlib import nullcontext
 import json
 import os
@@ -74,7 +75,7 @@ def _configured_hosts(deployment):
 
 
 def _legacy_local_options():
-    return data.local_execution(workers=1, partitions=1, batch_rows=1,
+    return _local_execution(workers=1, partitions=1, batch_rows=1,
                                 worker_mode='process', memory_bytes=256 << 20)
 
 
@@ -103,7 +104,7 @@ def test_native_host_deployment_drives_two_actions_through_one_managed_host(tmp_
     monkeypatch.setattr(NativeHostEndpoint, 'poll', poll_with_slow_host_reply)
     with native_worker_deployments([deployment]), RunContext.start(
             deployment.shared_root / 'run', limits=_RUN_LIMITS, worker_host_ref=deployment.reference
-    ) as run, data.local_execution(workers=2, partitions=1, worker_mode='process', memory_bytes=256 << 20):
+    ) as run, _local_execution(workers=2, partitions=1, worker_mode='process', memory_bytes=256 << 20):
         rows = data.range(4).map(
             lambda row: {'id': row['id'] + 3, 'pid': os.getpid()},
         ).take_all(max_rows=4, max_bytes=256 << 10)
@@ -199,7 +200,7 @@ def test_original_run_can_resume_before_its_first_native_host_contact(tmp_path, 
     assert not list(deployment.bindings_root.iterdir())
 
     with native_worker_deployments([deployment]), RunContext.resume(RunRef(str(directory), run_id)) as run, (
-        data.local_execution(workers=1, partitions=1, batch_rows=1, worker_mode='process', memory_bytes=256 << 20)
+        _local_execution(workers=1, partitions=1, batch_rows=1, worker_mode='process', memory_bytes=256 << 20)
     ):
         assert run.attempt == 2
         assert _first_action() == [{'id': 0}, {'id': 1}]
@@ -271,7 +272,7 @@ def test_unconfirmed_host_closure_cannot_mark_a_run_succeeded(tmp_path, monkeypa
     monkeypatch.setattr(remote_session.HostSession, 'finish_attempt', reject_closure)
     with pytest.raises(DataflowError, match='host closure is unconfirmed'), native_worker_deployments([deployment]), (
         RunContext.start(deployment.shared_root / 'run', limits=_RUN_LIMITS, worker_host_ref=deployment.reference)
-    ) as run, data.local_execution(workers=1, partitions=1, worker_mode='process', memory_bytes=256 << 20):
+    ) as run, _local_execution(workers=1, partitions=1, worker_mode='process', memory_bytes=256 << 20):
         assert _first_action() == [{'id': 0}, {'id': 1}]
     assert run.journal.execution_status()['status'] == 'failed'
     assert len(children) == 1 and children[0].poll() is not None

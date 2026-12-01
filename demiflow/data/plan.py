@@ -575,18 +575,6 @@ class SearchWebOp(MapOp):
     request_policy: str | None = None
 
 
-@dataclass(frozen=True)
-class RegisterDocumentsOp(MapOp):
-    request: str = ''
-    output: str = ''
-
-
-@dataclass(frozen=True)
-class RegisterDocumentsBatchOp(MapBatchesOp):
-    request: str = ''
-    output: str = ''
-
-
 def actor_owner(target):
     # Passive exact wrappers only. A factory or function is a declaration, not
     # an already constructed actor, even when reused at several occurrences.

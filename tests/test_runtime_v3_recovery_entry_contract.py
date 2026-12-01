@@ -1,4 +1,5 @@
 """Unknown publication never replays; recovery requires original commit evidence."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 import pickle
 from pathlib import Path
@@ -59,7 +60,7 @@ def test_prepared_not_published_is_recoverable_only_with_matching_original_recei
         if name == 'after_prepared' and Path(str(target_path) + '.prepared').exists():
             raise RuntimeError('prepared original interrupted')
     with pytest.raises((RuntimeError, DataflowError), match='prepared original interrupted'):
-        with RunContext.start(tmp_path / 'run') as run, data.local_execution(workers=2, worker_mode='thread'):
+        with RunContext.start(tmp_path / 'run') as run, _local_execution(workers=2, worker_mode='thread'):
             reference = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(commit, 'fault_point', interrupt)
@@ -76,12 +77,12 @@ def test_prepared_not_published_is_recoverable_only_with_matching_original_recei
         marker.write_text(json.dumps({'commit_id': '0' * 64, 'sink_id': target.sink_id,
             'status': 'committed', 'data': {'written_rows': 1, 'target': str(target_path)}}))
         with pytest.raises((DataflowError, UnresolvedCommit), match='UNKNOWN_EFFECT|identity differs'):
-            with RunContext.resume(reference), data.local_execution(workers=2, worker_mode='thread'):
+            with RunContext.resume(reference), _local_execution(workers=2, worker_mode='thread'):
                 execute()
         assert journal.latest_execution_commit(scope) == fact and not target_path.exists()
         assert events.read_text().splitlines() == ['prepare']
     else:
-        with RunContext.resume(reference), data.local_execution(workers=2, worker_mode='thread'):
+        with RunContext.resume(reference), _local_execution(workers=2, worker_mode='thread'):
             result = execute()
         completed = journal.latest_execution_commit(scope)
         assert completed['status'] == 'acked'
@@ -141,7 +142,7 @@ def test_real_worker_budget_failure_keeps_class_name_and_message(tmp_path):
         with events.open('a') as output: output.write('call\n')
         raise ExecutionBudgetExceeded('row_bytes',message='worker admitted row budget is exhausted')
     with pytest.raises(ExecutionBudgetExceeded,match='worker admitted row budget is exhausted') as caught:
-        with RunContext.start(tmp_path/'run'),data.local_execution(workers=1,worker_mode='process'):
+        with RunContext.start(tmp_path/'run'),_local_execution(workers=1,worker_mode='process'):
             data.range(1).map(reject).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert caught.value.budget=='row_bytes'
     assert events.read_text().splitlines()==['call']
@@ -155,20 +156,20 @@ def test_native_coordinator_budget_rejection_is_not_mislabeled_unknown(tmp_path,
     if phase=='commit':
         monkeypatch.setattr(CommitCoordinator,'commit',reject)
         with pytest.raises(ExecutionBudgetExceeded,match='original native storage admission rejected'):
-            with RunContext.start(tmp_path/'run'),data.local_execution(workers=1):
+            with RunContext.start(tmp_path/'run'),_local_execution(workers=1):
                 data.range(1).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert RunJournal(tmp_path/'run').execution_commits('action-1')==[]
     else:
         class Finished(Exception):pass
         with pytest.raises(Finished):
-            with RunContext.start(tmp_path/'run') as run,data.local_execution(workers=1):
+            with RunContext.start(tmp_path/'run') as run,_local_execution(workers=1):
                 reference=run.ref
                 assert data.range(1).take_all(max_rows=1_000_000, max_bytes=1024**3)==[{'id':0}]
                 raise Finished()
         original=RunJournal(reference.directory).execution_commits('action-1')
         monkeypatch.setattr(CommitCoordinator,'recover',reject)
         with pytest.raises(ExecutionBudgetExceeded,match='original native storage admission rejected'):
-            with RunContext.resume(reference),data.local_execution(workers=1):
+            with RunContext.resume(reference),_local_execution(workers=1):
                 data.range(1).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert RunJournal(reference.directory).execution_commits('action-1')==original
 

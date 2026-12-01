@@ -1,4 +1,5 @@
 """Early terminal demand is not proof of a write operator's true input EOI."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import time
 from pathlib import Path
 
@@ -40,7 +41,7 @@ def test_early_limit_reuses_confirmed_write_prefix_without_inventing_finish(tmp_
         return original(self, image, **kwargs)
     monkeypatch.setattr(GraphWriteService, 'verify_completed', observed)
     def execute():
-        with data.local_execution(workers=4, worker_mode='thread', batch_rows=1):
+        with _local_execution(workers=4, worker_mode='thread', batch_rows=1):
             return data.range(1000).map(slow_source, fn_kwargs={'trace': str(trace)}).write(
                 target, mode='create', commit_scope='batch').limit(1).take_all(max_rows=1, max_bytes=65536)
     with pytest.raises(OSError, match='after confirmed prefix'):

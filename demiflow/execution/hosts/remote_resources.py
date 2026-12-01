@@ -501,13 +501,27 @@ class RemoteResources:
                 found["evidence_ref"] = record["cleanup_evidence"]
             else:
                 phase = record.get("phase", phase)
+        transport = None
+        if phase == 'RUNNING' and freshness == 'FRESH' and found['identity'] is not None:
+            from demiflow.execution.hosts.transport_identity import observed_transport_facts
+            try:
+                transport = observed_transport_facts(found['identity'])
+            except (OSError, DataflowError) as error:
+                if isinstance(error, DataflowError) and error.code != 'FENCED':
+                    raise
+                # /proc capabilities can disappear after the first live-birth
+                # observation. Only the original unit may prove termination;
+                # a failed namespace read itself never refunds an allocation.
+                found = self.unit.inspect(scope, allocation, process=provider._spawned.get(allocation))
+                phase, freshness = found['phase'], found['observation']
+                if phase == 'RUNNING':
+                    freshness = 'STALE_UNKNOWN'
         observation = provider._observation(scope, allocation, phase, freshness, identity=found["identity"],
             evidence_ref=found["evidence_ref"], effective=record["effective"])
         observation["boot_id"] = record["worker_boot"]
         result = {**observation, "physical_identity": found["identity"], "worker_boot_id": record["worker_boot"]}
-        if phase == 'RUNNING' and freshness == 'FRESH' and found['identity'] is not None:
-            from demiflow.execution.hosts.transport_identity import observed_transport_facts
-            result['transport_facts'] = observed_transport_facts(found['identity'])
+        if transport is not None:
+            result['transport_facts'] = transport
         return result
 
     def _launch_context(self, context, grant):

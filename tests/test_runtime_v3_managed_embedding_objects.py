@@ -1,4 +1,5 @@
 """Registered objects → native embedding HTTP → original Lance/ACK/plan bridge."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow.forge.project import initialize_project
 from _forge_project_fixtures import declare_existing_flow
 import base64
@@ -143,7 +144,7 @@ def test_registered_objects_reach_checked_native_model_and_original_ack(tmp_path
     checked = CheckedExecution(**{k: report[k] for k in ('nodes', 'edges', 'actions', 'operators')},
         source_root=tmp_path, limits=DEFAULT_LIMITS, report_digest=report['digest'],
         record=lambda *a: None, observe=lambda *a, **kw: observations.append((a, kw)), check_stop=lambda: None)
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution(workers=4), checked.bind_context():
+    with RunContext.start(tmp_path / 'run') as run, _local_execution(workers=4), checked.bind_context():
         receipt = module.run(**args)
         commits = run.journal.execution_commits(report['actions'][0])
         assert commits and commits[-1]['status'] == 'acked'

@@ -1,4 +1,5 @@
 """Live WorkerGraphRunner whole completion at its original business frontier."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 
 from dataclasses import asdict
 import json
@@ -85,7 +86,7 @@ def test_live_runner_holds_a_single_natural_completion(tmp_path, monkeypatch):
         return result
 
     monkeypatch.setattr(WorkerGraphRunner, 'step', capture)
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution(workers=8, partitions=1, worker_mode='thread'):
+    with RunContext.start(tmp_path / 'run') as run, _local_execution(workers=8, partitions=1, worker_mode='thread'):
         rows = data.from_items([{'input': 1}, {'input': 2}]).repartition(1).map(plus_one).take_all(
             max_rows=16, max_bytes=65536)
         assert rows == [{'result': 2}, {'result': 3}]

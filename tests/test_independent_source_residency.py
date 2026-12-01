@@ -1,4 +1,5 @@
 """A finite source completes independently only with its original reader proof."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from types import SimpleNamespace
 
 import pytest
@@ -67,7 +68,7 @@ def test_finite_candidate_releases_only_source_before_nonrecoverable_work(tmp_pa
         plans.append((execution._graph, execution._physical))
         return result
     monkeypatch.setattr(DataflowExecution, 'prepare', prepare)
-    with RunContext.start(tmp_path / 'run'), data.local_execution(workers=4, worker_mode='thread'):
+    with RunContext.start(tmp_path / 'run'), _local_execution(workers=4, worker_mode='thread'):
         rows = (data.from_items([{'id': 'first'}])
             .admit_rows(path=tmp_path / 'admission', key='id', quotas=[{'on': [], 'limit': 1}])
             .map(_identity).take_all(max_rows=1, max_bytes=65536))
@@ -87,7 +88,7 @@ def test_unproved_finite_connector_is_not_completed_to_make_an_actor_fit(tmp_pat
         # With four workers an independently admitted streaming layout now
         # fits the terminal's declared measured window. One worker still
         # cannot hold this source beside its nonrecoverable admission owner.
-        with RunContext.start(tmp_path / 'run'), data.local_execution(workers=1, worker_mode='thread'):
+        with RunContext.start(tmp_path / 'run'), _local_execution(workers=1, worker_mode='thread'):
             (data.read_datasource(FiniteConnector())
                 .admit_rows(path=tmp_path / 'admission', key='id', quotas=[{'on': [], 'limit': 1}])
                 .map(_identity).take_all(max_rows=1, max_bytes=65536))

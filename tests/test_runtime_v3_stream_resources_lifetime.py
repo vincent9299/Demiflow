@@ -1,4 +1,5 @@
 """Real semantic resource admission and independent published-result lifetime."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import pytest
 
 from demiflow import data
@@ -49,7 +50,7 @@ def test_stream_missing_gpu_is_resource_failure_before_source_or_constructor(tmp
         emit(path, 'source')
         yield {'k': 1}
     with pytest.raises(DataflowError, match='GPU capacity'):
-        with RunContext.start(tmp_path/'run'), data.local_execution():
+        with RunContext.start(tmp_path/'run'), _local_execution():
             data.from_iter(source).map(Actor, execution='inline',
                 backend_options={'ray': {'worker_resources': {'gpu': 1}}}).run_stream()
     assert events(path) == []
@@ -60,7 +61,7 @@ def test_closed_execution_refuses_lazy_source_but_keeps_published_result(tmp_pat
     def source():
         emit(path, 'read')
         yield {'k': 1}
-    with data.local_execution():
+    with _local_execution():
         lazy = data.from_iter(source).map(lambda row: row)
         cached = lazy.materialize()
     assert len(events(path)) == 1

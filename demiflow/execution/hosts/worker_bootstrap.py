@@ -102,6 +102,7 @@ class ControlFrameReader:
             raise RecoveryContractError('Control read needs a positive event budget')
         maximum = min(max_messages, _CONTROL_BATCH_EVENTS)
         messages, decoded_bytes, read_bytes = [], 0, 0
+        drained = getattr(admission, 'drained', None)
         while len(messages) < maximum:
             length = int.from_bytes(self._buffer[:4], 'big') if len(self._buffer) >= 4 else None
             if length is not None and length > _MAX_CONTROL_BYTES:
@@ -112,6 +113,9 @@ class ControlFrameReader:
                     break
                 hold = None
                 if admission is not None:
+                    before_read = getattr(admission, 'before_read', None)
+                    if before_read is not None and not before_read(sys.getsizeof(self._buffer), 0):
+                        break
                     # This finite raw slice is covered by the reader's raw
                     # workspace. No JSON tree exists until acquire succeeds.
                     raw = self._buffer[4:frame_bytes]
@@ -138,6 +142,8 @@ class ControlFrameReader:
                         hold.release()
                     raise
                 del raw
+                if drained is not None:
+                    drained(sys.getsizeof(self._buffer) if self._buffer else 0)
                 decoded_bytes += frame_bytes
                 self._partial_at = None
                 more_frames = getattr(admission, 'more_frames', None)
@@ -158,19 +164,28 @@ class ControlFrameReader:
             needed = (_CONTROL_READ_CHUNK if frame_bytes is None
                       else min(_CONTROL_READ_CHUNK, frame_bytes - len(self._buffer)))
             needed = min(needed, _MAX_CONTROL_BYTES - read_bytes)
+            read_room = getattr(admission, 'read_room', None)
+            if read_room is not None:
+                needed = read_room(sys.getsizeof(self._buffer), needed)
+                if not needed:
+                    break
             before_read = getattr(admission, 'before_read', None)
-            if before_read is not None and not before_read(len(self._buffer), needed):
+            if before_read is not None and not before_read(sys.getsizeof(self._buffer), needed):
                 break
             chunk = self.sock.recv(needed)
             if not chunk:
                 self._eof = True
+                del chunk
+                if drained is not None:
+                    drained(sys.getsizeof(self._buffer) if self._buffer else 0)
                 continue
             self._buffer.extend(chunk)
             read_bytes += len(chunk)
             del chunk
-        drained = getattr(admission, 'drained', None)
+            if drained is not None:
+                drained(sys.getsizeof(self._buffer))
         if drained is not None:
-            drained(len(self._buffer))
+            drained(sys.getsizeof(self._buffer) if self._buffer else 0)
         return tuple(messages)
 
 

@@ -1,4 +1,5 @@
 """Reducer values keep their original types through the one real dataflow path."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import hashlib
 import json
 import math
@@ -294,7 +295,7 @@ def test_reducer_value_limits_reject_without_committed_output(tmp_path, bound):
               'max_row_bytes': 32768 if bound == 'state' else 4096,
               'max_batch_bytes': 65536 if bound == 'state' else 8192}
     with pytest.raises(DataflowError) as failure:
-        with RunContext.start(tmp_path / 'run', limits=limits) as run, data.local_execution(workers=1):
+        with RunContext.start(tmp_path / 'run', limits=limits) as run, _local_execution(workers=1):
             data.from_items([{'k': 1}]).reduce_by_key('k', _oversized_value,
                 fn_kwargs={'calls': str(tmp_path / 'calls'),
                            'width': 16000 if bound == 'state' else 6000}).take_all(max_rows=1_000_000, max_bytes=1024**3)

@@ -20,6 +20,9 @@ from .payload import EmbeddingProtocolError, prepare, prepare_batches, response_
 from .config import embedding_options as runtime_options
 
 
+from demiflow.operator_llm.journal import records_enabled
+
+
 class EmbeddingActor:
     def __init__(self, *, model, inputs, output, call_output, error_output,
                  concurrency, label, options, max_requests, service, request_gate):
@@ -144,7 +147,7 @@ class EmbeddingActor:
         io = self._io
         if native is not None:
             await io(native.verify_request_membership, request)
-        record = await io(journal.lookup, request) if journal is not None else None
+        record = await io(journal.lookup, request) if records_enabled(journal) else None
         references = None
         reused = record is not None
         if record is None:
@@ -200,7 +203,7 @@ class EmbeddingActor:
                         self._fresh_exchange(request, encoded), enabled=False)
         call = {key: record[key] for key in ('computed_at', 'elapsed_s')}
         call.update(request_id=request.request_key, reused=reused)
-        if journal is not None:
+        if records_enabled(journal):
             call.update(references if references is not None else await io(journal.references, request))
         if not 200 <= record['status_code'] < 300:
             import httpx
@@ -223,7 +226,7 @@ class EmbeddingActor:
         except BaseException as error:
             import httpx
             elapsed = time.monotonic() - started
-            if journal is not None:
+            if records_enabled(journal):
                 await self._io(journal.failed, request, error, elapsed)
             status = getattr(getattr(error, 'response', None), 'status_code', None)
             self.request_gate.result(
@@ -236,7 +239,7 @@ class EmbeddingActor:
                       computed_at=datetime.now(timezone.utc).isoformat())
         # Preserve the complete provider response before interpreting vectors.
         references = None
-        if journal is not None:
+        if records_enabled(journal):
             references = await self._io(journal.response, request, record)
         self.request_gate.result(success=200 <= status < 300,
             transient=status in {408, 429} or status >= 500,

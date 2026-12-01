@@ -1,4 +1,5 @@
 """The native reader owns one grant across indices, rows and constructors."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import lance
 import pyarrow as pa
 import pytest
@@ -30,7 +31,7 @@ def test_retained_python_rows_reject_before_the_next_decode_or_constructor(tmp_p
                   max_batch_bytes=131072, batch_rows=256)
     rows = [{'i':i, 'values':[{'n':j} for j in range(80)]} for i in range(160)]
     with pytest.raises(DataflowError, match='record frame codec workspace') as error:
-        with RunContext.start(tmp_path/'run', limits=limits) as run, data.local_execution(batch_rows=256):
+        with RunContext.start(tmp_path/'run', limits=limits) as run, _local_execution(batch_rows=256):
             data.from_items(rows).write_lance(str(target), mode='create')
     assert error.value.code == 'BUDGET_EXCEEDED'
     # Actual Python rows and the live index exceed their tiny record bytes;
@@ -52,7 +53,7 @@ def test_multi_segment_wide_small_rows_share_index_buffer_and_writer_budget(tmp_
     target = tmp_path/'mixed.lance'
     schema = pa.schema([('i',pa.int64()),('values',pa.list_(pa.int64())),('payload',pa.binary())])
     with RunContext.start(tmp_path/'run', limits=dict(memory_bytes=8*1024**2,
-            max_row_bytes=8192,max_batch_bytes=16384,batch_rows=3)) as run, data.local_execution(batch_rows=3):
+            max_row_bytes=8192,max_batch_bytes=16384,batch_rows=3)) as run, _local_execution(batch_rows=3):
         receipt = data.from_items(rows).write_lance(str(target), mode='create', schema=schema, return_receipt=True)
         assert receipt.written_rows == 96
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'

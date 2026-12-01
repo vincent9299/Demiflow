@@ -2,7 +2,6 @@
 import asyncio
 import inspect
 import math
-from .web import WebClient
 
 
 class WebSession:
@@ -13,6 +12,8 @@ class WebSession:
                  search_failure_scope="pool",
                  search_fallback=None, connection_policy=None,
                  proxy_policies=None, **options):
+        from .web import WebClient
+
         if proxy_policies is not None:
             if search_routes or search_session_pool:
                 raise ValueError('Choose proxy_policies or legacy proxy declarations')
@@ -136,6 +137,8 @@ class WebSession:
 
     def _client(self):
         if self.client is None:
+            from .web import WebClient
+
             self.client = WebClient(**self.options, _connection_manager=self._ensure_connections())
             if self.service is not None:
                 self.owner = self.service.bind()

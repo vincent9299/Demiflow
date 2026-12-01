@@ -1,4 +1,5 @@
 """Real bounded streaming suffixes keep native publication and source ownership."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 from pathlib import Path
 
@@ -80,7 +81,7 @@ def test_live_native_write_uses_two_allocations_and_final_replay_never_recreates
             .save_lance(target, schema=pa.schema([('n',pa.int64())]), key='n', stage='saved', max_batch=2))
     class Finished(Exception): pass
     with pytest.raises(Finished):
-        with RunContext.start(tmp_path/'run', limits={'checkpoint_rows':2}) as run, data.local_execution(workers=2):
+        with RunContext.start(tmp_path/'run', limits={'checkpoint_rows':2}) as run, _local_execution(workers=2):
             ref = run.ref
             result = pipeline().run_stream().outputs['saved']
             commits = run.journal.execution_commits('action-1')
@@ -102,7 +103,7 @@ def test_live_native_write_uses_two_allocations_and_final_replay_never_recreates
     before = events.read_text()
     assert before.splitlines() == ['construct'] + ['call:'+str(n) for n in range(5)]
     before_version = lance.dataset(str(target)).version
-    with RunContext.resume(ref) as resumed, data.local_execution(workers=2):
+    with RunContext.resume(ref) as resumed, _local_execution(workers=2):
         assert pipeline().run_stream().outputs['saved'] == result
         assert resumed.journal.execution_commits('action-1') == commits
     assert len(allocations) == 2 and events.read_text() == before
@@ -135,7 +136,7 @@ def test_nonfinal_live_checkpoint_cannot_recreate_retired_attempt(tmp_path, monk
         # original partial-attempt assertion by explicitly limiting admission,
         # including the generation allowed to overlap the first ACK.
         with RunContext.start(tmp_path/'run',limits={'checkpoint_rows':1,
-                'checkpoint_unconfirmed_rows':1}) as run, data.local_execution(workers=2):
+                'checkpoint_unconfirmed_rows':1}) as run, _local_execution(workers=2):
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowCheckpointCoordinator, 'commit', interrupt)
@@ -144,7 +145,7 @@ def test_nonfinal_live_checkpoint_cannot_recreate_retired_attempt(tmp_path, monk
     assert len(committed) == 1 and not committed[0].cut.final
     assert 0 < len(before.splitlines()) < 8
     with pytest.raises(DataflowError,match='no final ACKed result'):
-        with RunContext.resume(ref), data.local_execution(workers=2):
+        with RunContext.resume(ref), _local_execution(workers=2):
             pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert events.read_text() == before
 
@@ -155,7 +156,7 @@ def test_shared_ordered_union_keeps_one_source_and_original_ports(tmp_path, monk
     def once(row):
         with seen.open('a') as stream: stream.write(str(row['n'])+'\n')
         return row
-    with RunContext.start(tmp_path/'run',limits={'checkpoint_rows':2,'timeout_s':15}), data.local_execution(workers=4):
+    with RunContext.start(tmp_path/'run',limits={'checkpoint_rows':2,'timeout_s':15}), _local_execution(workers=4):
         source = data.from_items([{'n':n} for n in range(1,5)]).map(once)
         assert (source.limit(3)).union(source, ordered=True).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n':n} for n in (1,2,3,1,2,3,4)]
     graph, physical = plans[0]
@@ -179,14 +180,14 @@ def test_completed_live_result_still_rejects_actual_code_drift(tmp_path, monkeyp
         return data.from_items([{'n':0}]).map(callback,execution='thread',concurrency=1)
     class Finished(Exception): pass
     with pytest.raises(Finished):
-        with RunContext.start(tmp_path/'run') as run,data.local_execution(workers=2):
+        with RunContext.start(tmp_path/'run') as run,_local_execution(workers=2):
             ref=run.ref
             assert pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)==[{'n':0}]
             raise Finished()
     before=len(allocations)
     callback.__code__=(lambda row: {'n':99}).__code__
     with pytest.raises((DataflowError,RecoveryContractError),match='pin|identity|declaration|changed|differ|mismatch'):
-        with RunContext.resume(ref),data.local_execution(workers=2):
+        with RunContext.resume(ref),_local_execution(workers=2):
             pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(allocations)==before
 
@@ -199,7 +200,7 @@ def test_plain_iterator_map_early_close_keeps_original_demand_in_one_pure_worker
         for n in range(10000):
             with reads.open('a') as stream: stream.write(str(n)+'\n')
             yield {'n':n}
-    with RunContext.start(tmp_path/'run') as run,data.local_execution(workers=2,worker_mode=mode,batch_rows=5):
+    with RunContext.start(tmp_path/'run') as run,_local_execution(workers=2,worker_mode=mode,batch_rows=5):
         assert data.from_iter(source).map(lambda row:row).take(1) == [{'n':0}]
     assert 1 <= len(reads.read_text().splitlines()) <= 25
     graph, physical = plans[0]
@@ -277,7 +278,7 @@ def test_unfused_independent_workers_keep_summed_grants(tmp_path, monkeypatch):
         return replace(policy, fusion=False), bounds
     monkeypatch.setattr(action_limits, 'resolve_runtime_policy', unfused)
     plans, allocations = _capture(monkeypatch)
-    with RunContext.start(tmp_path/'run') as run, data.local_execution(workers=3):
+    with RunContext.start(tmp_path/'run') as run, _local_execution(workers=3):
         assert data.from_items([{'n':0},{'n':1}]).map(lambda r: {'n':r['n']+1}).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n':1},{'n':2}]
     graph, physical = plans[0]
     originals = partition_stages(graph, policy=physical.policy, bounds=physical.bounds)

@@ -1,4 +1,5 @@
 """One joint delivery window reserves actual downstream progress, not per-edge budgets."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -162,7 +163,7 @@ def test_real_process_sdk_join_sustains_one_thousand_rows_inside_unchanged_64_ev
     monkeypatch.setattr(native_limits, 'resolve_runtime_policy', bounded)
     with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 2048,
             'max_row_bytes': 64 * 1024, 'max_batch_bytes': 256 * 1024,
-            'checkpoint_interval_ms': 60000, 'timeout_s': 60}), data.local_execution(workers=4):
+            'checkpoint_interval_ms': 60000, 'timeout_s': 60}), _local_execution(workers=4):
         rows = data.from_items([{'k': 0, 'i': index} for index in range(100)]).join(
             data.from_items([{'k': 0, 'j': index} for index in range(10)]), on='k').take_all(
                 max_rows=1_000_000, max_bytes=1024 ** 3)

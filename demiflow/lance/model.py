@@ -489,3 +489,6 @@ __all__ = [
     "LanceInspection", "LanceQuerySpec", "LanceScanSpec",
     "LanceVectorSearchSpec", "LanceVectorSource", "LanceWriteReceipt", "LanceWriteSpec",
 ]
+
+from .flow_contract import declare_write_spec as _declare_write_spec
+_declare_write_spec(LanceWriteSpec)

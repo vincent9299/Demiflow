@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.action_driver.dataflow import execute_action
 from demiflow.execution.kernels.async_instance import AsyncInstance
-from demiflow.services.request_limits import ServiceStopped
+from demiflow.execution.contracts.control_errors import ServiceStopped
 from demiflow.execution.journal.stream import StreamStats
 
 
@@ -77,7 +77,7 @@ def run_stream_action(request, *, on_progress=None, on_drain=None, log_every=0,
                 raise ServiceStopped('operator_stop_file')
             if cancellation is not None and cancellation.requested:
                 execution.satisfy_terminal(completion='cancelled' if request.kind == 'run' else 'terminal_satisfied')
-            status = execution.pump(deadline_ms=50)
+            status = handle._pump(50)
             total = observe()
             if total != previous:
                 tick, previous = time.monotonic(), total
@@ -100,7 +100,7 @@ def run_stream_action(request, *, on_progress=None, on_drain=None, log_every=0,
         body_failed = True
         failure = exc
         if isinstance(exc, ServiceStopped) and str(exc) == 'operator_stop_file' and handle is not None:
-            from demiflow.services.request_limits import COOPERATIVE_STOP_REASON
+            from demiflow.execution.contracts.control_errors import COOPERATIVE_STOP_REASON
             try:
                 handle._execution.cancel(COOPERATIVE_STOP_REASON)
             except BaseException as cleanup:

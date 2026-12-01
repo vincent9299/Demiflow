@@ -1,4 +1,51 @@
 """Pure native contracts for fixed-version Lance resources."""
+def normalize_write_spec(arguments):
+    """Validate a passive target with its original constructor; never open it."""
+    from .model import LanceWriteSpec
+    from .schema import build_schema
+    values = dict(arguments)
+    schema = values.get('schema')
+    if schema is not None:
+        if type(schema) is not dict or set(schema) != {'schema_declaration'}:
+            raise ValueError('Write schema requires the native schema declaration')
+        values['schema'] = build_schema(schema['schema_declaration'])
+    spec = LanceWriteSpec(**values)
+    value = {name: (list(item) if type(item) is tuple else item)
+             for name, item in vars(spec).items() if name != 'schema'}
+    value['schema'] = schema
+    return {'native_declaration': 'lance_write_spec', 'value': value}
+
+
+def analyze_write_spec(arguments, *, inputs, callables, resources):
+    from ..data.flow_contract import scalar
+    return dict(fields={}, driver='pull', cardinality='none', order='preserved',
+                value=arguments, value_type=scalar('lance_write_spec'))
+
+
+def declare_write_spec(target):
+    """Attach passive composition facts to the existing target value class."""
+    from ..data.flow_contract import flow_api
+    return flow_api('declare_lance_write_spec', role='value',
+                    normalize=normalize_write_spec, analyze=analyze_write_spec)(target)
+
+
+def normalize_dataset_write(arguments):
+    """Describe a graph write without preparing or authorizing its target."""
+    result = dict(arguments)
+    target = result['target']
+    if (type(target) is not dict or set(target) != {'native_declaration', 'value'}
+            or target['native_declaration'] != 'lance_write_spec'):
+        raise ValueError('Passive graph write requires a declared LanceWriteSpec')
+    result['target'] = normalize_write_spec(target['value'])
+    if result['mode'] not in {'create', 'append', 'overwrite', 'merge'}:
+        raise ValueError('Unsupported native graph write mode')
+    if result['commit_scope'] not in {'whole', 'batch'}:
+        raise ValueError('Unsupported native graph write scope')
+    if result['request_policy'] is not None or result['output_ref'] is not None:
+        raise ValueError('Lance graph write has no request policy or row-reference contract')
+    return result
+
+
 def normalize_lookup(arguments):
     values = dict(arguments)
     source, on, output = values['source'], values['on'], values['output']

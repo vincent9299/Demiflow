@@ -1,4 +1,5 @@
 """Legacy delivery cache stays driver-owned, bounded and explicitly attempt-only."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from contextlib import contextmanager
 from dataclasses import replace
 import json
@@ -61,7 +62,7 @@ def test_real_workers_use_only_driver_cache_and_new_run_reuses_without_charge(tm
     server['on_request'] = inspect_descriptors
     for index in range(2):
         with RunContext.start(tmp_path / ('run-' + str(index)), limits={'max_requests': 2}) as run, \
-                data.local_execution(workers=4):
+                _local_execution(workers=4):
             rows = dataset(server, path).take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert len(rows) == 2 and all(row['call']['reused'] == bool(index) for row in rows)
             assert charged(run) == (2 if index == 0 else 0)
@@ -80,7 +81,7 @@ def test_private_and_run_node_budgets_precede_second_http(tmp_path, server, ceil
     path = tmp_path / 'private.sqlite'
     with pytest.raises(PromptBudgetExceededError):
         with RunContext.start(tmp_path / 'run', limits={'max_requests': 1 if ceiling == 'run' else 5}) as run, \
-                data.local_execution(workers=4):
+                _local_execution(workers=4):
             dataset(server, path, maximum=1 if ceiling == 'node' else 5).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(server['bodies']) == 1
     with RunJournal(tmp_path / 'run')._connection() as db:
@@ -99,7 +100,7 @@ def test_two_database_failure_keeps_admission_and_forbids_resume(tmp_path, serve
         raise RuntimeError('injected-private-reserve-gap')
     monkeypatch.setattr(SQLitePromptJournal, 'reserve', fail)
     with pytest.raises(RuntimeError, match='injected-private-reserve-gap'):
-        with RunContext.start(tmp_path / 'run', limits={'max_requests': 1}) as run, data.local_execution():
+        with RunContext.start(tmp_path / 'run', limits={'max_requests': 1}) as run, _local_execution():
             reference = run.ref
             dataset(server, path, rows=[{'text': 'a'}]).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert not server['bodies']
@@ -109,15 +110,15 @@ def test_two_database_failure_keeps_admission_and_forbids_resume(tmp_path, serve
         assert db.execute('SELECT count(*) FROM calls').fetchone()[0] == int(after_private)
     monkeypatch.setattr(SQLitePromptJournal, 'reserve', original)
     with pytest.raises(RecoveryContractError, match='attempt-only'):
-        with RunContext.resume(reference), data.local_execution():
+        with RunContext.resume(reference), _local_execution():
             dataset(server, path, rows=[{'text': 'a'}]).take_all(max_rows=1_000_000, max_bytes=1024**3)
     if after_private:
         with pytest.raises(UncertainPromptCall):
-            with RunContext.start(tmp_path / 'new-run'), data.local_execution():
+            with RunContext.start(tmp_path / 'new-run'), _local_execution():
                 dataset(server, path, rows=[{'text': 'a'}]).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert not server['bodies']
     else:
-        with RunContext.start(tmp_path / 'new-run'), data.local_execution():
+        with RunContext.start(tmp_path / 'new-run'), _local_execution():
             assert len(dataset(server, path, rows=[{'text': 'a'}]).take_all(max_rows=1_000_000, max_bytes=1024**3)) == 1
         assert len(server['bodies']) == 1
 
@@ -269,10 +270,10 @@ def test_duplicate_reserve_rpc_one_original_admission_and_private_intent(tmp_pat
 
 def test_private_read_only_miss_has_no_admission_or_http(tmp_path, server):
     path = tmp_path / 'private.sqlite'
-    with RunContext.start(tmp_path / 'write'), data.local_execution():
+    with RunContext.start(tmp_path / 'write'), _local_execution():
         dataset(server, path, rows=[{'text': 'a'}]).take_all(max_rows=1_000_000, max_bytes=1024**3)
     with pytest.raises(LookupError, match='read-only journal'):
-        with RunContext.start(tmp_path / 'read') as run, data.local_execution():
+        with RunContext.start(tmp_path / 'read') as run, _local_execution():
             dataset(server, path, rows=[{'text': 'b'}], read_only=True).take_all(max_rows=1_000_000, max_bytes=1024**3)
     with RunJournal(tmp_path / 'read')._connection() as db:
         assert db.execute("SELECT consumed FROM runtime_budgets WHERE name='requests'").fetchone() is None
@@ -305,7 +306,7 @@ def test_bounded_sqlite_read_counts_utf8_and_preserves_original_bytes(tmp_path, 
 @pytest.mark.parametrize('column', ['response_json', 'error_json'])
 def test_large_historical_cache_is_rejected_before_http_and_not_rewritten(tmp_path, server, column):
     path = tmp_path / 'private.sqlite'
-    with RunContext.start(tmp_path / 'first'), data.local_execution():
+    with RunContext.start(tmp_path / 'first'), _local_execution():
         dataset(server, path, rows=[{'text': 'a'}]).take_all(max_rows=1_000_000, max_bytes=1024**3)
     large = json.dumps({'message': '界' * 400000}, ensure_ascii=False)
     with sqlite3.connect(path) as db:
@@ -313,7 +314,7 @@ def test_large_historical_cache_is_rejected_before_http_and_not_rewritten(tmp_pa
         if column == 'error_json':
             db.execute('UPDATE calls SET response_json=NULL')
     with pytest.raises(ValueError, match='before JSON decoding'):
-        with RunContext.start(tmp_path / 'second', limits={'max_control_bytes': 1024**2}), data.local_execution():
+        with RunContext.start(tmp_path / 'second', limits={'max_control_bytes': 1024**2}), _local_execution():
             dataset(server, path, rows=[{'text': 'a'}]).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(server['bodies']) == 1
     with sqlite3.connect(path) as db:

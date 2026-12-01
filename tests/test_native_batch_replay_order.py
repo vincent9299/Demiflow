@@ -15,6 +15,7 @@ from pathlib import Path
 import pyarrow as pa
 import demiflow
 from demiflow import data
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow.execution import RunContext,RunRef
 from demiflow.execution.pipeline.execution_config import ExecutionConfig
 from demiflow.lance.model import LanceWriteSpec
@@ -34,7 +35,7 @@ class Reorder:
 prior=json.loads((root/'ref.json').read_text()) if mode!='crash' else None
 limits={'timeout_s':45,**({'max_row_bytes':32768,'max_batch_bytes':65536} if budget_test else {})}
 context=RunContext.resume(RunRef(prior['directory'],prior['run_id'])) if prior else RunContext.start(root/'native',limits=limits,execution=ExecutionConfig(batch_rows=2))
-with context as run,data.local_execution(workers=8,worker_mode='thread',batch_rows=2):
+with context as run,_local_execution(workers=8,worker_mode='thread',batch_rows=2):
     (root/'ref.json').write_text(json.dumps({'directory':run.ref.directory,'run_id':run.ref.run_id}))
     if mode=='crash':
         def fault(name,cid):

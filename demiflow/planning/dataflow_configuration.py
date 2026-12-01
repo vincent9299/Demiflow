@@ -186,6 +186,8 @@ COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
     _key('default_batch_size', 'capture', _count, 'map_batches batch size taken from the executor when none is declared; rows'),
     _key('batch_size', 'capture', _count, 'fixed write batch size taken from the executor; rows'),
     _key('local_read_roots', 'lowering', _local_read_roots, 'sealed local filesystem reads requiring actual deployment access proof'),
+    _key('request_budgets', 'lowering', _sequence, 'sealed passive model quota alternatives; no request bodies or runtime clients'),
+    _key('driver_workspace_bytes', 'lowering', lambda value: type(value) is int and 0 < value < 2**63, 'serial driver operation peak reserved beside workers and publication'),
     _key('instance_resident_bytes', 'lowering', lambda value: type(value) is int and value >= 0, 'proven fixed instance bytes within the original worker memory grant'),
     _key('task_load_bytes', 'seal', _count, 'peak input buffer bytes for private task program loading'),
     _key('task_batch_rows', 'capture', _count, 'rows per task of a task-scoped kernel; from the executor, else 8192'),
@@ -207,6 +209,8 @@ COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
     _key('completion_barrier', 'lowering', lambda value: value in ('authenticated_finite_input', 'ordered_fixed_write'),
          'the effect requires an authenticated complete finite input'),
     _key('target_kind', 'lowering', _text, 'the passive native target carrier'),
+    _key('fixed_input_batch_rows', 'lowering', _count, 'approved target membership; run batching cannot regroup it'),
+    _key('reference_kind', 'lowering', lambda value: value in ('material', 'lance'), 'approved confirmed reference shape'),
     _key('write_selection', 'lowering', _flag, 'the sealed write predicate uses its ordinary semantic state owner'),
     _key('publication_workspace', 'budget', _publication, 'resident window of a native publication; bytes'),
     _key('input_carrier', 'budget', _text, 'the terminal consumes stored row references from its producer'),
@@ -320,7 +324,7 @@ def _admitted(node) -> frozenset | None:
     kind = node.kernel.kind
     if node.kind == 'terminal':
         return TERMINAL_KEYS | {'occurrence_id', 'codec_min_bytes', 'publication_min_bytes'} | ({'sink_id'} if kind == 'fixed_dataset' else set())
-    contract = {'execution_contract', 'ordered_output', 'binding_adapter', 'instance_resident_bytes', 'local_read_roots'}
+    contract = {'execution_contract', 'ordered_output', 'binding_adapter', 'instance_resident_bytes', 'local_read_roots', 'request_budgets', 'driver_workspace_bytes'}
     if node.kind in ('source', 'relational'):
         keys = SOURCE_KEYS.get(kind)
         return None if keys is None else (keys | {'occurrence_id', SCHEMA_KEY, 'graph_observe', 'codec_min_bytes'}
@@ -348,7 +352,7 @@ def _admitted(node) -> frozenset | None:
     if kind == 'AggregateOp':
         keys |= {'aggregate_names', 'integer_aggregate_blocks', 'aggregate_batch_rows'}
     if kind == 'WriteOp':
-        keys |= {'completion_barrier', 'target_kind', 'publication_workspace', 'batch_size', 'write_selection'}
+        keys |= {'completion_barrier', 'target_kind', 'publication_workspace', 'batch_size', 'write_selection', 'fixed_input_batch_rows', 'reference_kind'}
     if kind == 'RandomShuffleOp':
         keys |= {'shuffle_order_version'}
     if kind in TASK_KINDS:

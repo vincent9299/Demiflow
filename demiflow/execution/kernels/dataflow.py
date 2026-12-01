@@ -160,10 +160,9 @@ def invocation_output_bound(spec: KernelSpec, *, bounds, input_rows=1):
         # substitute for the max_row_bytes actually enforced on that Record.
         return (1, bounds.max_row_bytes) if input_rows == 1 else None
     unary = kind in ('FlatMapOp', 'MapOp', 'BoundMapOp', 'DeduplicateOp',
-        'AgentMapOp', 'prompt', 'agent', 'fetch', 'document',
-        'VectorSearchOp', 'SearchWebOp', 'RegisterDocumentsOp')
-    batch = kind in ('MapBatchesOp', 'embedding', 'EmbeddingMapOp',
-                     'RegisterDocumentsBatchOp')
+        'AgentMapOp', 'prompt', 'agent', 'fetch',
+        'VectorSearchOp', 'SearchWebOp')
+    batch = kind in ('MapBatchesOp', 'embedding', 'EmbeddingMapOp')
     if not (batch or unary and input_rows == 1):
         return None
     rows, size = bounds.max_output_rows, spec.output_bound_bytes
@@ -222,10 +221,10 @@ def _invoke_scoped(instance, value, records, spec):
 
 
 def _business_miss(exc, cfg):
-    from demiflow.data.runtime_contract import RuntimeContractError
+    from demiflow.execution.contracts.control_errors import RuntimeContractError
     from demiflow.execution.contracts.recovery_contract import RecoveryContractError
-    from demiflow.services.request_limits import ServiceStopped
-    from demiflow.operator_llm.journal import UncertainPromptCall
+    from demiflow.execution.contracts.control_errors import ServiceStopped
+    from demiflow.execution.contracts.dataflow_failures import failure_code
     # Only the callback deadline class certifies that cancellation drained;
     # ordinary control/budget/unknown-effect failures can never become a miss.
     from demiflow.execution.kernels import async_instance
@@ -234,8 +233,27 @@ def _business_miss(exc, cfg):
             and cfg.get('hard_timeout') is not None):
         names = {cls.__module__ + '.' + cls.__qualname__ for cls in TimeoutError.__mro__}
         return 'TimeoutError' if set(cfg.get('catch', ())) & names else 'hard_timeout'
-    if isinstance(exc, (RuntimeContractError, DataflowError,
-                        RecoveryContractError, ServiceStopped, UncertainPromptCall)):
+    if failure_code(exc) == 'UNKNOWN_EFFECT':
+        return None
+    remaining = 32
+
+    def business_only(error, depth):
+        nonlocal remaining
+        if remaining <= 0:
+            return False
+        remaining -= 1
+        if (not isinstance(error, Exception)
+                or isinstance(error, (RuntimeContractError, DataflowError,
+                                      RecoveryContractError, ServiceStopped))):
+            return False
+        if isinstance(error, BaseExceptionGroup):
+            children = BaseExceptionGroup.exceptions.__get__(error)
+            if depth >= 4 or len(children) > 16:
+                return False
+            return all(business_only(child, depth + 1) for child in children)
+        return True
+
+    if not business_only(exc, 0):
         return None
     admitted = set(cfg.get('catch', ()))
     names = {cls.__module__ + '.' + cls.__qualname__ for cls in type(exc).__mro__}
@@ -349,8 +367,7 @@ def invoke_unary(
             if close is not None:
                 close()
     elif kind in ("MapOp", "BoundMapOp", "DeduplicateOp", "AgentMapOp",
-                  "prompt", "agent", "fetch", "document", "VectorSearchOp", "SearchWebOp",
-                  "RegisterDocumentsOp"):
+                  "prompt", "agent", "fetch", "VectorSearchOp", "SearchWebOp"):
         one_row = cfg.get('row_result') == 'mapping'
         try:
             result = _observed_call(_invoke_scoped, instance, row, (record,), spec, observe=observe)
@@ -547,8 +564,11 @@ def invoke_batch(
         selected = [index for index, choice in enumerate(choices) if choice] if instance is not None else None
         reply = submit_write_batch(spec, records, services=services, ordinal=ordinal, selected=selected)
         reference = output_reference(reply, spec) if spec.configuration.get('output_ref') else None
+        selected_ordinal = 0
         for record, choice in zip(records, choices):
-            yield project_record(record, selected=choice, reference=reference, spec=spec, services=services, schemas=schemas)
+            yield project_record(record, selected=choice, reference=reference, spec=spec, services=services,
+                                 schemas=schemas, selected_ordinal=selected_ordinal if choice else None)
+            selected_ordinal += bool(choice)
         return
     kind = spec.kind
     cfg = spec.configuration
@@ -636,7 +656,7 @@ def invoke_batch(
         if result is _MISSING:
             return
         out_rows = iter(()) if result is None else _batch_to_rows(result, batch_format, on_schema=output_schema)
-    elif kind in ("embedding", "EmbeddingMapOp", "RegisterDocumentsBatchOp"):
+    elif kind in ("embedding", "EmbeddingMapOp"):
         if input_bytes > services.bounds.max_batch_bytes:
             raise _err("BUDGET_EXCEEDED", "batch exceeds max_batch_bytes", bytes=input_bytes)
         try:

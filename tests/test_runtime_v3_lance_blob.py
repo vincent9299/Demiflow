@@ -1,4 +1,5 @@
 """Native blob storage keeps its original construction and finite admission."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import lance
 import pyarrow as pa
 import pytest
@@ -20,7 +21,7 @@ def _schema():
 def test_real_dataset_blob_bytes_null_empty_and_metadata(tmp_path):
     schema, target = _schema(), str(tmp_path/'blobs.lance')
     binary = b'full-original\x00\xff'*500
-    with RunContext.start(tmp_path/'run', limits=LIMITS) as run, data.local_execution(batch_rows=3):
+    with RunContext.start(tmp_path/'run', limits=LIMITS) as run, _local_execution(batch_rows=3):
         receipt = data.from_items([{'id':0,'data':binary}, {'id':1,'data':None},
                                   {'id':2,'data':b''}]).write_lance(target, mode='create', schema=schema,
                                                                   return_receipt=True)
@@ -45,7 +46,7 @@ def test_native_blob_uri_remains_external_reference_without_file_materialization
     from lance.dataset import DatasetBasePath
     empty = pa.Table.from_arrays([pa.array([], type=pa.int64()), lance.blob_array([])], schema=_schema())
     lance.write_dataset(empty, target, initial_bases=[DatasetBasePath(str(directory), name='external')])
-    with RunContext.start(tmp_path/'run', limits=LIMITS), data.local_execution():
+    with RunContext.start(tmp_path/'run', limits=LIMITS), _local_execution():
         data.from_items([{'id':0,'data':str(source)}]).write_lance(target, mode='overwrite', schema=_schema(), expected_version=1)
     # Same-size replacement proves the write stored the original URI semantics,
     # not a driver-created full-file bytes value or copied payload snapshot.
@@ -69,7 +70,7 @@ def test_blob_constructor_is_not_called_when_input_and_storage_do_not_fit(tmp_pa
     limits = {**LIMITS, 'memory_bytes':400*1024, 'max_batch_bytes':32768, 'max_row_bytes':32768}
     target = tmp_path/'rejected.lance'
     with pytest.raises(DataflowError, match='batch conversion admission') as error:
-        with RunContext.start(tmp_path/'run', limits=limits) as run, data.local_execution(batch_rows=1):
+        with RunContext.start(tmp_path/'run', limits=limits) as run, _local_execution(batch_rows=1):
             data.from_items([{'id':0,'data':b'x'*14000}]).write_lance(str(target), mode='create', schema=_schema())
     assert error.value.code=='BUDGET_EXCEEDED' and not calls
     assert not (target/'_versions').exists()
@@ -81,7 +82,7 @@ def test_blob_constructor_is_not_called_when_input_and_storage_do_not_fit(tmp_pa
 def test_same_blob_payload_fits_original_large_run_and_individual_batch_caps(tmp_path):
     limits = {**LIMITS, 'max_batch_bytes':32768, 'max_row_bytes':32768}
     target = tmp_path/'admitted.lance'
-    with RunContext.start(tmp_path/'run', limits=limits), data.local_execution(batch_rows=1):
+    with RunContext.start(tmp_path/'run', limits=limits), _local_execution(batch_rows=1):
         data.from_items([{'id':0,'data':b'x'*14000}]).write_lance(str(target), mode='create', schema=_schema())
     dataset = lance.dataset(str(target))
     assert dataset.version == 1

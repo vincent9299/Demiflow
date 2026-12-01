@@ -1,8 +1,10 @@
 """Evidence rules, not claims that the corresponding business scenarios passed."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from types import SimpleNamespace
 
 import pytest
 import runtime_v3_support as support
+from runtime_v3_api_catalog import api_symbols
 
 
 @pytest.mark.parametrize('scenario,module', [
@@ -42,20 +44,23 @@ def test_performance_requires_an_actual_complete_report(monkeypatch):
 
 
 def _api_report():
-    apis={str(i):{'status':'tested'} for i in range(98)}
-    return {'api_count':98,'api':apis,'tested':dict(apis),'executed':list(apis),
+    apis={symbol:{'status':'tested'} for symbol in sorted(api_symbols())}
+    return {'api_count':len(apis),'api':apis,'tested':dict(apis),'executed':list(apis),
             'failed':{},'not_run':{},'complete':True,'cases':[{'status':'passed'}]}
 
 
-@pytest.mark.parametrize('defect',['failure','missing_execution','missing_test','missing_behavior'])
+@pytest.mark.parametrize('defect',['failure','missing_execution','missing_test','missing_behavior','wrong_symbol'])
 @pytest.mark.parametrize('provider', ['local', 'ray_core'])
 def test_api_matrix_guard_rejects_claimed_success_without_complete_actual_evidence(monkeypatch,defect,provider):
     import runtime_v3_api_scenarios
     import runtime_v3_ray_matrix_process
     report=_api_report()
-    if defect=='failure':report['failed']={'0':{'failed':['real-positive']}}
+    symbol = next(iter(report['api']))
+    if defect=='failure':report['failed']={symbol:{'failed':['real-positive']}}
     elif defect=='missing_execution':report['executed'].pop()
-    elif defect=='missing_test':report['tested'].pop('0')
+    elif defect=='missing_test':report['tested'].pop(symbol)
+    elif defect=='wrong_symbol':
+        report['api']['unreviewed.extra'] = report['api'].pop(symbol)
     else:report['cases']=[]
     monkeypatch.setattr(runtime_v3_api_scenarios,'api_matrix',lambda fx,fault:report)
     monkeypatch.setattr(runtime_v3_ray_matrix_process,'run_ray_api_matrix',lambda fx,fault:report)
@@ -70,7 +75,7 @@ def test_api_matrix_guard_rejects_claimed_success_without_complete_actual_eviden
 def test_api_matrix_guard_preserves_explicit_unverified_entries(monkeypatch,provider):
     import runtime_v3_api_scenarios
     import runtime_v3_ray_matrix_process
-    report=_api_report();report['not_run']={'0':{'not_run':['external source unavailable']}}
+    report=_api_report();report['not_run']={next(iter(report['api'])):{'not_run':['external source unavailable']}}
     report['complete']=False;recorded=[]
     monkeypatch.setattr(runtime_v3_api_scenarios,'api_matrix',lambda fx,fault:report)
     monkeypatch.setattr(runtime_v3_ray_matrix_process,'run_ray_api_matrix',lambda fx,fault:report)
@@ -85,11 +90,11 @@ def test_stream_facade_alias_is_observed_even_when_imported_before_recorder(tmp_
     from demiflow.execution.action_driver import stream as dataflow_stream
     from demiflow.execution.pipeline.run_context import RunContext
     for attempt in range(2):
-        with RunContext.start(tmp_path/str(attempt)),data.local_execution():
+        with RunContext.start(tmp_path/str(attempt)),_local_execution():
             with support._ExecuteActionRecorder() as recorder:
-                data.from_items([{'i':attempt}]).map_batches(lambda rows:rows,batch_size=1, batch_format='rows').run_stream()
+                data.from_items([{'i':attempt}]).map_batches(lambda rows:rows,batch_size=1, batch_format='rows').run()
             assert len(recorder.calls)==1
-            assert recorder.calls[0]['terminal_kind']=='run_stream'
+            assert recorder.calls[0]['terminal_kind']=='run'
 
 
 def test_all_regressions_requires_reviewed_candidate_plan(monkeypatch):

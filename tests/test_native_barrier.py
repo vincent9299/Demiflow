@@ -1,4 +1,5 @@
 """Native aligned barriers: deterministic overlap and immutable local cuts."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import asyncio
 import json
 import threading
@@ -398,7 +399,7 @@ def test_unified_checkpoint_deadline_includes_alignment_before_publication(tmp_p
         return row
     with pytest.raises(TimeoutError, match='Checkpoint coordination'):
         with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 1,
-                'checkpoint_timeout_s': 1, 'checkpoint_interval_ms': 60000}), data.local_execution(workers=2):
+                'checkpoint_timeout_s': 1, 'checkpoint_interval_ms': 60000}), _local_execution(workers=2):
             data.from_items([{'id': i} for i in range(3)]).map(slow, concurrency=1).materialize()
     assert not published, 'timeout must include waiting for the first aligned cut'
     assert RunJournal(tmp_path/'run').execution_action('action-1')['result'] is None
@@ -570,12 +571,12 @@ def test_native_inflight_cut_allows_free_slots_past_slow_call(tmp_path, monkeypa
         try:
             with pytest.raises(Interrupted, match='original pending cut'):
                 with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 2,
-                        'checkpoint_interval_ms': 60000, 'max_requests': 12, 'timeout_s': 60}) as run, data.local_execution(workers=4, worker_mode='thread'):
+                        'checkpoint_interval_ms': 60000, 'max_requests': 12, 'timeout_s': 60}) as run, _local_execution(workers=4, worker_mode='thread'):
                     reference = run.ref
                     pipeline().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert observed and len(interrupted) == 1
             before = run.journal.execution_commit(interrupted[0])
-            with RunContext.resume(reference) as resumed, data.local_execution(workers=4, worker_mode='thread'):
+            with RunContext.resume(reference) as resumed, _local_execution(workers=4, worker_mode='thread'):
                 result = pipeline().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
                 assert resumed.journal.execution_commit(interrupted[0]) == before
                 assert resumed.journal.budget_consumed('requests') == 12
@@ -652,10 +653,10 @@ def test_aggregate_state_admission_applies_across_alignment_groups(tmp_path):
     # The terminal's own bounded metadata needs a legal minimum. Each actor's
     # image fits; the pair exceeds the original whole-cut state allowance.
     limits = {'max_state_bytes': 64 * 1024, 'checkpoint_rows': 1}
-    with RunContext.start(tmp_path/'single', limits=limits), data.local_execution(workers=4):
+    with RunContext.start(tmp_path/'single', limits=limits), _local_execution(workers=4):
         assert data.from_items([{'id': 1}]).map(WideState(40000)).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'id': 1}]
     with pytest.raises(DataflowError, match='Aggregate checkpoint state'):
-        with RunContext.start(tmp_path/'run', limits=limits), data.local_execution(workers=4):
+        with RunContext.start(tmp_path/'run', limits=limits), _local_execution(workers=4):
             data.from_items([{'id': 1}]).map(WideState(40000)).map(WideState(40000)).materialize()
     assert not RunJournal(tmp_path/'run').execution_commits('action-1')
 

@@ -1,4 +1,5 @@
 """A result handle outlives its driver scope; its pin is not a publication fence."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import hashlib
 
 import pytest
@@ -11,7 +12,7 @@ from demiflow.execution.contracts.recovery_contract import RecoveryContractError
 
 
 def test_materialized_release_after_scope_preserves_other_owner_and_history(tmp_path):
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution():
+    with RunContext.start(tmp_path / 'run') as run, _local_execution():
         materialized = data.from_items([{'v': 1}, {'v': 2}]).materialize()
         handle = materialized._source.handle
         refs = (handle._manifest_ref, *handle._blocks)
@@ -34,7 +35,7 @@ def test_materialized_release_after_scope_preserves_other_owner_and_history(tmp_
 
 
 def test_release_requires_original_pin_and_unknown_reply_remains_retryable(tmp_path, monkeypatch):
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution():
+    with RunContext.start(tmp_path / 'run') as run, _local_execution():
         materialized = data.from_items([{'v': 3}]).materialize()
         handle = materialized._source.handle
     ref = handle._manifest_ref

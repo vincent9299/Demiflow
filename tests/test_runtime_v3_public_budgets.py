@@ -1,4 +1,5 @@
 """Public resource settings must constrain real unified workers before launch."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 from dataclasses import replace
 
@@ -97,7 +98,7 @@ def test_public_worker_budget_uses_actual_phases_and_native_allocation(tmp_path,
         return result
     monkeypatch.setattr(DataflowExecution, 'prepare', prepare)
     monkeypatch.setattr(RunResourceState, '_charged', charged)
-    with RunContext.start(tmp_path / 'run'), data.local_execution(workers=workers, memory_bytes=128 * 1024):
+    with RunContext.start(tmp_path / 'run'), _local_execution(workers=workers, memory_bytes=128 * 1024):
         rows = data.from_items([{'n': n} for n in range(6)]).map(lambda row: {'n': row['n'] + 1}).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert rows == [{'n': n + 1} for n in range(6)]
     physical = physicals[0]
@@ -141,7 +142,7 @@ def test_concurrent_profile_must_fit_before_any_upstream_launch(tmp_path, monkey
         # this run holds after its control reserve.
         with RunContext.start(tmp_path/'run', limits={
                 'max_row_bytes': 32 * 1024, 'max_batch_bytes': 32 * 1024}), \
-                data.local_execution(workers=1, memory_bytes=96 * 1024):
+                _local_execution(workers=1, memory_bytes=96 * 1024):
             data.from_items([{'n': 1}]).map(lambda row: row, concurrency=4).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert launches == []
 
@@ -161,7 +162,7 @@ def test_real_source_split_coverage_with_fewer_active_workers(tmp_path, monkeypa
         return result
     monkeypatch.setattr(action_limits, 'resolve_runtime_policy', policy)
     monkeypatch.setattr(DataflowExecution, 'prepare', capture)
-    with RunContext.start(tmp_path/'run'), data.local_execution(workers=2):
+    with RunContext.start(tmp_path/'run'), _local_execution(workers=2):
         rows = _three_stage_dataset().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(row['n'] for row in rows) == list(range(1, 9))
     assert len(seen[0].splits) == len({s.split_id for s in seen[0].splits}) == 8
@@ -183,7 +184,7 @@ def test_resume_tightens_live_worker_envelope_without_rewriting_sealed_plan(tmp_
         seen.append(execution._physical)
         raise Interrupted()
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path/'run') as run, data.local_execution(workers=2):
+        with RunContext.start(tmp_path/'run') as run, _local_execution(workers=2):
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, '_retire_phase', stop)
@@ -199,7 +200,7 @@ def test_resume_tightens_live_worker_envelope_without_rewriting_sealed_plan(tmp_
         hosts = original_place(scheduler, pending)
         assert len(hosts) <= 1
         return hosts
-    with RunContext.resume(ref), data.local_execution(workers=1) as session:
+    with RunContext.resume(ref), _local_execution(workers=1) as session:
         with monkeypatch.context() as patch:
             patch.setattr(DataflowScheduler, 'place_hosts', place)
             assert pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': n} for n in range(1, 9)]
@@ -212,7 +213,7 @@ def test_public_worker_count_keeps_one_legal_wide_row(tmp_path, workers):
     # 48 KiB of content fits the 1-MiB executor codec, even when up to eight
     # workers are allowed. Only the final physical layout has to be resident.
     value = 'x' * (48 * 1024)
-    with RunContext.start(tmp_path / 'run'), data.local_execution(workers=workers, memory_bytes=1024**2):
+    with RunContext.start(tmp_path / 'run'), _local_execution(workers=workers, memory_bytes=1024**2):
         rows = data.from_items([{'value': value}]).map(lambda row: row).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert rows == [{'value': value}]
 
@@ -221,7 +222,7 @@ def test_equal_small_run_and_executor_keep_the_run_row_contract(tmp_path):
     from demiflow.planning.dataflow_policy import execution_limits
     memory = 1024**2
     inherited = execution_limits({'memory_bytes': memory})
-    with RunContext.start(tmp_path / 'equal', limits={'memory_bytes': memory}), data.local_execution(
+    with RunContext.start(tmp_path / 'equal', limits={'memory_bytes': memory}), _local_execution(
             workers=2, memory_bytes=memory):
         assert data.from_items([{'i': 1}]).map(lambda r: {'i': r['i'] + 1}).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'i': 2}]
         assert data.range(1).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'id': 0}]
@@ -236,7 +237,7 @@ def test_small_worker_fuses_a_long_map_chain_without_discounting_unreserved_rows
         return {'i': row['i'] + 1}
 
     memory = 1024**2
-    with RunContext.start(tmp_path / 'run', limits={'memory_bytes': memory}), data.local_execution(
+    with RunContext.start(tmp_path / 'run', limits={'memory_bytes': memory}), _local_execution(
             workers=2, worker_mode='thread', memory_bytes=memory):
         ds = data.from_items([{'i': 1}])
         for _ in range(16):

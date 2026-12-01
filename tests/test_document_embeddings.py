@@ -1,4 +1,5 @@
 """Document spans actually reach native HTTP; replay and invalid inputs stay safe."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import hashlib
 import json
 from copy import deepcopy
@@ -82,8 +83,11 @@ def test_text_import_preserves_unknown_time_and_raw_bytes(tmp_path):
     assert 'not original HTTP response' in doc['parser']['raw_format']
     with pytest.raises(ValueError): normalize_material(request,max_bytes=1)
     library = DocumentLibrary(index_path=tmp_path/'index.sqlite',object_directory=tmp_path/'objects')
-    result = data.from_items([{'request':request}]).register_documents(
-        request='request', output='registration', library=library).materialize().take(1)[0]['registration']
+    from _document_write_fixtures import LIMITS, document_rows
+    from demiflow.execution import RunContext
+    with RunContext.start(tmp_path/'run', limits=LIMITS), _local_execution():
+        result = (document_rows(data.from_items([{'request':request}]), library, output='registration')
+                  .materialize().take(1)[0]['registration'])
     assert result['status'] == 'ok'
     replay = library.lookup('https://example.org/a',max_bytes=1024,max_document_bytes=4096)
     assert replay['document_ref'] == result['document_ref']

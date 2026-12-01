@@ -1,4 +1,5 @@
 """Original complete business batches and their partial image survive local cuts."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import threading
 
 import pytest
@@ -74,7 +75,7 @@ def test_partial_batch_cold_restore_preserves_full_membership_and_one_final_tail
                     raise InterruptedAfterAcknowledgement()
         return finish(execution, image)
     with pytest.raises(InterruptedAfterAcknowledgement):
-        with RunContext.start(tmp_path / 'run', limits=EXPANSION_LIMITS) as run, data.local_execution(
+        with RunContext.start(tmp_path / 'run', limits=EXPANSION_LIMITS) as run, _local_execution(
                 workers=4, partitions=1, worker_mode=worker_mode):
             ref = run.ref
             with monkeypatch.context() as patch:
@@ -83,7 +84,7 @@ def test_partial_batch_cold_restore_preserves_full_membership_and_one_final_tail
     assert len(saved) == 1
     members, ordinal = saved[0]
     assert members == list(range(3 * ordinal, 3 * ordinal + len(members)))
-    with RunContext.resume(ref) as run, data.local_execution(workers=4, partitions=1, worker_mode=worker_mode):
+    with RunContext.resume(ref) as run, _local_execution(workers=4, partitions=1, worker_mode=worker_mode):
         prior = run.journal.execution_commits('action-1')
         assert pipeline(controlled=controlled).take_all(max_rows=24, max_bytes=65536) == [
             {'members': [0, 1, 2]}, {'members': [3, 4, 5]}, {'members': [6, 7, 8]}, {'members': [9, 10]}]
@@ -125,7 +126,7 @@ def test_original_batch_finishes_beside_slow_save_without_splitting_members(tmp_
         # declared ceiling proves four admitted inputs without increasing RAM,
         # event limits, storage or the checkpoint timeout.
         limits = {**EXPANSION_LIMITS, 'max_output_rows': 4}
-        with RunContext.start(tmp_path / 'run', limits=limits) as run, data.local_execution(
+        with RunContext.start(tmp_path / 'run', limits=limits) as run, _local_execution(
                 workers=4, partitions=1, worker_mode='thread'):
             assert pipeline().take_all(max_rows=24, max_bytes=65536) == [
                 {'members': [0, 1, 2]}, {'members': [3, 4, 5]}, {'members': [6, 7, 8]}, {'members': [9, 10]}]

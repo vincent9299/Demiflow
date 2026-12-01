@@ -1,6 +1,7 @@
 """Counter-examples for the engine clean-up: per-request execution inputs, verified source
 snapshots for key exclusion, the retired Lance checkpoint entry, and the removed
 queue forwarding."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import inspect
 from types import SimpleNamespace
 
@@ -40,7 +41,7 @@ def test_two_requests_under_one_action_keep_their_own_execution_inputs():
 def test_request_issued_by_the_public_entry_does_not_mark_the_shared_action(tmp_path):
     from demiflow.execution.executors import dataflow_api
     assert '_dataflow_executor' not in inspect.getsource(dataflow_api)
-    with RunContext.start(tmp_path / 'run'), data.local_execution(workers=1, partitions=1, worker_mode='thread'):
+    with RunContext.start(tmp_path / 'run'), _local_execution(workers=1, partitions=1, worker_mode='thread'):
         assert data.from_items([{'x': 1}, {'x': 2}]).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'x': 1}, {'x': 2}]
 
 
@@ -73,7 +74,7 @@ def test_key_exclusion_reader_does_not_load_the_sealed_plan_again(tmp_path, monk
     rows = [{'k': 'b', 'v': 3}, {'k': 'a', 'v': 2}, {'k': 'b', 'v': 3}, {'k': None, 'v': 7}]
     uri = str(tmp_path / 'source.lance')
     lance.write_dataset(pa.Table.from_pylist(rows), uri, mode='create')
-    with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 1 << 30}), data.local_execution(
+    with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 1 << 30}), _local_execution(
             workers=1, partitions=1, worker_mode='thread', memory_bytes=1 << 30):
         result = data.read_lance(uri, version=1).exclude_keys(
             data.from_items([{'k': 'a'}, {'k': None}]), on='k').take_all(max_rows=1_000_000, max_bytes=1024**3)

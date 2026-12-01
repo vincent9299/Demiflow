@@ -16,8 +16,6 @@ LEGACY_MISSING_DOCSTRINGS = frozenset({
     'demiflow.data:BlockMetadata',
     'demiflow.data:ReadTask',
     'demiflow.data:WriteResult',
-    'demiflow.data:add_lance_columns',
-    'demiflow.data:ensure_lance_vector_index',
     'demiflow.execution:BundlePackages',
     'demiflow.execution:PipelineBackend.run',
     'demiflow.execution:PipelineBundleRef',

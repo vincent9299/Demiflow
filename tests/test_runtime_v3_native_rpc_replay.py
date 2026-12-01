@@ -47,7 +47,7 @@ def service(run, *, pending=4):
     authority = DriverJournalService(action, store=store, bounds=bounds)
     authority.bind_recovery_policy(policy)
     grant = store.put(iter([b'grant']), max_bytes=5, media_type='text/plain')
-    lease = WorkerLease(allocation_id='worker-1', boot_id='boot-1', stage_id='stage-1', partition_ids=('p0',),
+    lease = WorkerLease(allocation_id=f'worker-{run.attempt}', boot_id=f'boot-{run.attempt}', stage_id='stage-1', partition_ids=('p0',),
                         host_id='host-1', endpoint_ref='ep-1', grant_ref=grant,
                         expires_at_ms=int(time.time()*1000)+60000)
     authority.register_worker(lease, ('node-1',))
@@ -67,7 +67,7 @@ def event(run, store, seed='a'):
                'reservation': [identity(['budget', seed]), {'requests': [1, 10]}], 'options': {}}
     return WorkerEvent(schema='demiflow.dataflow_event.v3', kind='native_request', operation_id=operation_id,
                        run_id=run.ref.run_id, attempt=run.attempt, fence=run.fence,
-                       allocation_id='worker-1', boot_id='boot-1', plan_revision=0, scope_id='stage-1',
+                       allocation_id=f'worker-{run.attempt}', boot_id=f'boot-{run.attempt}', plan_revision=0, scope_id='stage-1',
                        controller_epoch=0, payload=payload, payload_ref=None)
 
 
@@ -84,7 +84,7 @@ def altered(original, **changes):
     return replace(original, payload=payload, operation_id=payload['operation_id'])
 
 
-def test_native_reserve_retry_is_same_receipt_and_single_charge(tmp_path):
+def test_native_reserve_retry_is_same_receipt_and_single_charge(tmp_path, monkeypatch):
     with interrupted_run(tmp_path/'run') as run, service(run) as (authority, store, lease):
         request = altered(event(run, store), options={'marker': True, 'sign': -0.0})
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -101,9 +101,12 @@ def test_native_reserve_retry_is_same_receipt_and_single_charge(tmp_path):
             authority.dispatch(different_id)
         assert different_id.operation_id not in authority._native_reserve_replies
         assert charged(run) == (1, 1)
-        authority.register_worker(replace(lease, expires_at_ms=1), ('node-1',))
-        assert authority.dispatch(request).error_code == 'FENCED'
-        authority.register_worker(lease, ('node-1',))
+        # Original registration is immutable; expiry follows the original clock,
+        # rather than a second register call replacing a live physical lease.
+        from demiflow.execution.journal import dataflow_authority
+        with monkeypatch.context() as clock:
+            clock.setattr(dataflow_authority, '_now_ms', lambda: lease.expires_at_ms + 1)
+            assert authority.dispatch(request).error_code == 'FENCED'
         authority.close(deadline_ms=1000)
         with pytest.raises(DataflowError, match='FENCED'):
             authority.dispatch(request)
@@ -128,11 +131,15 @@ def test_new_driver_fence_never_reuses_old_reserve_lease(tmp_path):
             old = event(run, store)
             assert authority.dispatch(old).status == 'ok'
             assert charged(run) == (1, 1)
-    with interrupted_run(ref, resume=True) as resumed, service(resumed) as (replacement, _, _):
+    with interrupted_run(ref, resume=True) as resumed, service(resumed) as (replacement, _, new_lease):
         with pytest.raises(DataflowError, match='FENCED'):
             replacement.dispatch(old)
+        with pytest.raises(DataflowError, match='original worker birth'):
+            replacement.register_worker(replace(new_lease,
+                allocation_id=old.allocation_id, boot_id=old.boot_id), ('node-1',))
         from demiflow.execution.contracts.dataflow_codec import _thaw_json
-        current = replace(old, attempt=resumed.attempt, fence=resumed.fence, payload=_thaw_json(old.payload))
+        current = replace(old, attempt=resumed.attempt, fence=resumed.fence,
+            allocation_id=new_lease.allocation_id, boot_id=new_lease.boot_id, payload=_thaw_json(old.payload))
         with pytest.raises(UncertainPromptCall, match='automatic regeneration is forbidden'):
             replacement.dispatch(current)
         assert not replacement._native_reserve_replies

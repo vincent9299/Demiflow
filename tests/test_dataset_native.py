@@ -1,4 +1,5 @@
 """Public Dataset contracts against independent Python answers and real native plans."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 import os
 from pathlib import Path
@@ -134,7 +135,7 @@ def test_thread_callbacks_keep_requested_process_context(tmp_path):
     lance.write_dataset(pa.table({'k':[1,2]}), str(path))
     def observe(row):
         return {**row, 'pid':os.getpid()}
-    with data.local_execution(workers=2, worker_mode='thread', temp_directory=str(tmp_path)):
+    with _local_execution(workers=2, worker_mode='thread', temp_directory=str(tmp_path)):
         a = data.read_lance(str(path), version=1)
         a.join(a, on='k').map(observe).write_lance(str(tmp_path/'out'),
             mode='create', schema=pa.schema([('k',pa.int64()), ('pid',pa.int64())]))
@@ -282,7 +283,7 @@ def test_partition_callbacks_preserve_task_state_and_failure_before_commit(tmp_p
     lance.write_dataset(pa.table({'k':list(range(7))}),str(left))
     lance.write_dataset(pa.table({'k':list(range(7))}),str(right))
     schema=pa.schema([('k',pa.int64()),('within_task',pa.int64())])
-    with data.local_execution(workers=2,worker_mode='process',batch_rows=3) as session:
+    with _local_execution(workers=2,worker_mode='process',batch_rows=3) as session:
         rows=data.read_lance(str(left),version=1).join(data.read_lance(str(right),version=1),on='k').map(Number)
         rows.write_lance(str(target),mode='create',schema=schema)
         assert session.stats['engine'] == 'dataflow_v3'
@@ -309,7 +310,7 @@ def test_partition_callbacks_preserve_task_state_and_failure_before_commit(tmp_p
     # A failed action leaves the run failed. Let its exception cross the run
     # boundary; swallowing it would (correctly) trip unconfirmed-history safety.
     with pytest.raises(ValueError,match='callback failed once'):
-        with data.local_execution(workers=2,worker_mode='process',batch_rows=3):
+        with _local_execution(workers=2,worker_mode='process',batch_rows=3):
             failed_rows = (data.read_lance(str(left),version=1)
                 .join(data.read_lance(str(right),version=1),on='k').map(Number))
             failed_rows.map(fail).write_lance(str(target),mode='overwrite',schema=schema)

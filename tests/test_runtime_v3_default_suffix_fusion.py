@@ -1,4 +1,5 @@
 """Default narrow pipelines keep the source independent without parking each map."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import replace
 import time
 
@@ -160,7 +161,7 @@ def test_default_fused_actor_retains_original_task_reconstruction(tmp_path):
     from _worker_event_fixtures import events
     path = str(tmp_path / 'actor-calls')
     limits = {'max_row_bytes': 65536, 'max_batch_bytes': 65536}
-    with RunContext.start(tmp_path / 'run', limits=limits), data.local_execution(batch_rows=3):
+    with RunContext.start(tmp_path / 'run', limits=limits), _local_execution(batch_rows=3):
         dataset = (data.range(7).map(lambda row: {'i': row['id']})
             .map(Number, fn_constructor_args=[path]).map(lambda row: row)
             .map(lambda row: row).limit(7))

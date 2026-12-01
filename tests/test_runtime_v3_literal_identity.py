@@ -1,4 +1,5 @@
 """Large literal payloads retain old identity bytes without becoming metadata."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import hashlib
 import json
 import tracemalloc
@@ -65,7 +66,7 @@ def test_real_large_literal_dataset_commits_and_reuses_original_result(tmp_path)
     payload = 'data:image/png;base64,' + 'YWJj' * 400000
     with RunContext.start(tmp_path / 'run', limits={
             'memory_bytes': 256 * 1024**2, 'max_row_bytes': 4 * 1024**2,
-            'max_batch_bytes': 4 * 1024**2}), data.local_execution(workers=1):
+            'max_batch_bytes': 4 * 1024**2}), _local_execution(workers=1):
         ds = data.from_items([{'image': payload}])
         before = source_identity(ds._source)
         result = ds.map(lambda row: {'bytes': len(row['image'])}).materialize()

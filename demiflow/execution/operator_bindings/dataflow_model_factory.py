@@ -241,11 +241,14 @@ def native_model_declaration(operation):
         return CallableSpec.create(LanceLookup, fn_constructor_kwargs=lookup_declaration(actor, target))
     if type(actor) is VectorSearch:
         from demiflow.data.plan import VectorSearchOp
-        from demiflow.execution.seal.plan_facts import operation_facts
+        from demiflow.execution.compiler_support.dataflow_native import describe_operator
+        from demiflow.execution.seal.program_identity import describe
         from demiflow.execution.contracts.dataflow_errors import DataflowError
         if type(operation) is not VectorSearchOp:
             raise DataflowError('INVALID_CONTRACT', 'Vector search requires its typed declaration')
-        operation_facts(operation)  # Exact native actor, bound method and spec agree.
+        # Keep the original complete declaration guard, including unsupported
+        # native options. The identity projection never re-enters a factory.
+        describe_operator(operation, projection='operation_identity', describe_value=describe)
         from demiflow.lance.flow_contract import vector_search_declaration
         return CallableSpec.create(VectorSearch, fn_constructor_kwargs=vector_search_declaration(actor))
     from demiflow.collect.search_contract import is_native_search_actor, search_facts

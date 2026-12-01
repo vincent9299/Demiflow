@@ -10,6 +10,7 @@ admission contract, so a wiring regression fails the test rather than silently
 falling back to an old executor path.
 """
 from __future__ import annotations
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow.collect.documents import DecodeDocument
 from demiflow.collect.image_resize import EncodeImage
 from demiflow.collect.wiki_syntax import ParseWikitext
@@ -184,7 +185,7 @@ def test_u001():
 # ---------------------------------------------------------------------------
 def test_u002(monkeypatch, tmp_path):
     _bind()
-    with data.local_execution(worker_mode="thread"):
+    with _local_execution(worker_mode="thread"):
         a = data.from_items([{"x": 1}])
         b = data.from_items([{"x": 2}])
         result = a.union(b)
@@ -537,12 +538,16 @@ def test_u026(tmp_path):
 # ---------------------------------------------------------------------------
 def test_u027(tmp_path):
     _bind()
+    from demiflow.collect import DocumentLibraryTarget
+    from demiflow.data.plan import WriteOp
     lib = DocumentLibrary(index_path=str(tmp_path / "idx"), object_directory=str(tmp_path / "objs"))
-    result = _ds([{"request": "r"}]).register_documents(request="request", output="o", library=lib)
-    assert isinstance(result, Dataset)
-    assert RECORD.native_kinds() == ["register_documents"]
+    result = _ds([{"request": "r"}]).write(DocumentLibraryTarget(lib, 'request'),
+        mode='write', commit_scope='batch', output_ref='o')
+    assert isinstance(result, Dataset) and type(result._plan.operations[-1]) is WriteOp
+    assert RECORD.native_kinds() == []
     with pytest.raises(TypeError, match="DocumentLibrary"):
-        _ds().register_documents(request="request", output="o", library=object())
+        DocumentLibraryTarget(object(), 'request')
+    assert not hasattr(Dataset, 'register_documents')
 
 
 # ---------------------------------------------------------------------------
@@ -779,9 +784,11 @@ def test_u043():
 def test_u044():
     _bind()
     dataset = data.from_arrow(pa.table({'x': [1]}))
-    data.require('x' in dataset.schema().names, 'Missing x')
+    if not ('x' in dataset.schema().names):
+        raise ValueError('Missing x')
     with pytest.raises(ValueError, match='Missing field'):
-        data.require('missing' in dataset.schema().names, 'Missing field')
+        if not ('missing' in dataset.schema().names):
+            raise ValueError('Missing field')
     assert not hasattr(dataset, 'require_columns') and RECORD.requests == []
 
 

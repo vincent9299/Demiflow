@@ -1,4 +1,5 @@
 """One self-contained file per operator family; only local fixture services execute."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from copy import deepcopy
 import json
 import yaml
@@ -56,7 +57,7 @@ def test_yaml_codex_owns_model_and_native_tools(tmp_path, app_server, monkeypatc
     agent = load_agent_config(path)
     assert agent.prompt_pack.required_environment_names == ()
     from demiflow.execution.pipeline.run_context import RunContext
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution():
+    with RunContext.start(tmp_path / 'run') as run, _local_execution():
         row = collect(node(path))[0]
         assert run.journal.budget_consumed('requests') == 1
     assert row['answer'] == 'done'

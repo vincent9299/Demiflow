@@ -1,4 +1,5 @@
 """The unified lookup keeps backend semantics and one ordinary row contract."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import sqlite3
 from dataclasses import replace
 
@@ -156,11 +157,11 @@ def test_lance_when_restores_original_nonfinal_state_and_confirmed_prefix(tmp_pa
     with pytest.raises(RuntimeError, match='confirmed-lookup-when-crash'):
         with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 1,
                 'checkpoint_interval_ms': 1, 'max_row_bytes': 65536, 'max_batch_bytes': 131072}) as run:
-            with data.local_execution(worker_mode=worker_mode), monkeypatch.context() as patch:
+            with _local_execution(worker_mode=worker_mode), monkeypatch.context() as patch:
                 patch.setattr(DataflowCheckpointCoordinator, 'commit', interrupted)
                 dataset().materialize()
     assert len(saved) == 1
-    with RunContext.resume(run.ref), data.local_execution(worker_mode=worker_mode):
+    with RunContext.resume(run.ref), _local_execution(worker_mode=worker_mode):
         result = dataset().materialize().take_all(max_rows=8, max_bytes=1024**2)
     assert [row['row'] for row in result if 'matches' in row] == [1, 3, 5, 7]
     assert all(row['matches'] == [{'value': 'C'}] for row in result if 'matches' in row)

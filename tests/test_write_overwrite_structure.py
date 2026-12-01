@@ -1,4 +1,5 @@
 """Overwrite keeps the bound target structure without changing graph rows."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import csv
 import json
 
@@ -28,7 +29,7 @@ def test_overwrite_keeps_old_nullable_fields_and_new_columns(tmp_path, kind):
     else:
         path.write_text('{"id":0,"kept":"old"}\n' if kind == 'json' else 'id,kept\n0,old\n')
         target = data.FileWriteTarget(kind, str(path))
-    with RunContext.start(tmp_path / 'run'), data.local_execution(workers=3, worker_mode='thread'):
+    with RunContext.start(tmp_path / 'run'), _local_execution(workers=3, worker_mode='thread'):
         graph = data.from_items([{'id': 1, 'added': 2}]).write(target, mode='overwrite')
         assert graph.take_all(max_rows=1, max_bytes=65536) == [{'id': 1, 'added': 2}]
     if kind in ('lance', 'parquet'):
@@ -46,7 +47,7 @@ def test_overwrite_keeps_old_nullable_fields_and_new_columns(tmp_path, kind):
 def test_json_overwrite_discovers_fields_beyond_first_record(tmp_path):
     path = tmp_path / 'target.jsonl'
     path.write_text('{"id":0}\n{"id":1,"later":"present"}\n')
-    with RunContext.start(tmp_path / 'run'), data.local_execution(workers=3, worker_mode='thread'):
+    with RunContext.start(tmp_path / 'run'), _local_execution(workers=3, worker_mode='thread'):
         data.range(1).write(data.FileWriteTarget('json', str(path)), mode='overwrite').run()
     assert json.loads(path.read_text()) == {'id': 0, 'later': None}
 
@@ -62,7 +63,7 @@ def test_known_incompatible_lance_schema_rejects_before_business(tmp_path, bad):
     def business(row):
         calls.write_text('called')
         return row
-    with pytest.raises(DataflowError), RunContext.start(tmp_path / 'run'), data.local_execution(workers=3, worker_mode='thread'):
+    with pytest.raises(DataflowError), RunContext.start(tmp_path / 'run'), _local_execution(workers=3, worker_mode='thread'):
         data.range(1).map(business).write(LanceWriteSpec(str(path), mode='overwrite', schema=offered), mode='overwrite').run()
     assert not calls.exists()
     assert lance.dataset(str(path)).version == 1

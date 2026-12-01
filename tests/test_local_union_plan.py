@@ -1,3 +1,4 @@
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow import data
 import pytest
 
@@ -13,7 +14,7 @@ class Parse:
 def test_single_worker_class_callbacks_have_no_resident_actor_reservation(tmp_path,joined,mode):
     path=tmp_path/'lines.txt'
     path.write_text('a\nb\n')
-    with data.local_execution(workers=1,partitions=2,worker_mode=mode):
+    with _local_execution(workers=1,partitions=2,worker_mode=mode):
         rows=data.read_records(str(path),format='text').flat_map(Parse)
         if joined: rows=rows.join(data.from_items([{'key':'b'}]),on='key',how='semi')
         result=rows.take_all(max_rows=1_000_000, max_bytes=1024**3)
@@ -23,7 +24,7 @@ def test_single_worker_class_callbacks_have_no_resident_actor_reservation(tmp_pa
 def test_single_worker_union_keeps_class_transform_inside_same_engine(tmp_path):
     path=tmp_path/'lines.txt'
     path.write_text('a\nb\n')
-    with data.local_execution(workers=1,partitions=2):
+    with _local_execution(workers=1,partitions=2):
         left=data.from_items([{'key':'a','n':2}])
         right=data.read_records(str(path),format='text').flat_map(Parse)
         result=(left.union(right).reduce_by_key('key',lambda s,r:{'key':r['key'],'n':(s['n'] if s else 0)+r['n']}).take_all(max_rows=1_000_000, max_bytes=1024**3))
@@ -36,7 +37,7 @@ def test_union_preserves_child_order_with_keyed_and_lance_children(tmp_path, mod
     import pyarrow as pa
     uri = str(tmp_path/'source.lance')
     lance.write_dataset(pa.table({'key':['c','b','a'],'n':[3,2,1]}), uri, max_rows_per_file=2, max_rows_per_group=2)
-    with data.local_execution(workers=2, partitions=2, batch_rows=1, worker_mode=mode):
+    with _local_execution(workers=2, partitions=2, batch_rows=1, worker_mode=mode):
         raw = data.read_lance(uri, version=1).map(lambda r:{**r,'kind':'raw'})
         keyed = data.read_lance(uri, version=1).reduce_by_key('key',lambda s,r:r).map(lambda r:{**r,'kind':'keyed'})
         # Also exercise a keyed child without a map that would clear its sorted flag.
@@ -63,7 +64,7 @@ def test_union_rejects_unsupported_child_before_any_source_read(tmp_path):
     # Shuffle is now supported. An actually unregistered child must still
     # reject the entire graph before either source factory executes.
     with pytest.raises(DataflowError, match='UndeclaredOp') as failure:
-        with data.local_execution(workers=1, worker_mode='thread'):
+        with _local_execution(workers=1, worker_mode='thread'):
             left = data.from_iter(source)
             right = Dataset(left._source, LogicalPlan((UndeclaredOp(),)), left._executor)
             left.union(right).take_all(max_rows=1_000_000, max_bytes=1024**3)
@@ -76,7 +77,7 @@ def test_union_accepts_shuffle_and_keeps_each_independent_source(tmp_path):
         with (tmp_path/'source-opened').open('a') as stream:
             stream.write('opened\n')
         yield from ({'key': i} for i in range(4))
-    with data.local_execution(workers=1, worker_mode='thread'):
+    with _local_execution(workers=1, worker_mode='thread'):
         left = data.from_iter(source)
         right = data.from_iter(source).random_shuffle(seed=7)
         assert not (tmp_path/'source-opened').exists()
@@ -101,7 +102,7 @@ def test_many_plain_unions_do_not_allocate_identity_worker_layers(tmp_path, monk
     monkeypatch.setattr(DataflowExecution, 'prepare', inspect)
     uri = str(tmp_path/'source.lance')
     lance.write_dataset(pa.table({'key':['a'], 'n':[1]}), uri)
-    with data.local_execution(workers=2, partitions=2):
+    with _local_execution(workers=2, partitions=2):
         leaf = data.read_lance(uri, version=1)
         combined = leaf
         for _ in range(14):
@@ -114,7 +115,7 @@ def test_many_plain_unions_do_not_allocate_identity_worker_layers(tmp_path, monk
 
 
 def test_union_flatten_keeps_intervening_transform_scope():
-    with data.local_execution(workers=1, worker_mode='thread'):
+    with _local_execution(workers=1, worker_mode='thread'):
         a = data.from_items([{'key':'a','n':1}])
         b = data.from_items([{'key':'b','n':2}])
         c = data.from_items([{'key':'c','n':3}])

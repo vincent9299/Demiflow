@@ -1,4 +1,5 @@
 """Cross-operator resource declarations, bounded blocking work and compatibility."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import asyncio
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -179,7 +180,7 @@ def test_prompt_real_calls_use_owned_pools_and_skip_historical_audit(prompt_serv
     monkeypatch.setattr(call_ref, 'journal_totals', forbidden)
     # Bind the thread provider at Dataset construction so these observers see
     # the real worker pools; all RPCs and the original journal still execute.
-    with RunContext.start(tmp_path/'run'), data.local_execution(worker_mode='thread'):
+    with RunContext.start(tmp_path/'run'), _local_execution(worker_mode='thread'):
         ds = prompt(data.from_items([{'item': i} for i in range(2)]), concurrency=2)
         assert len(ds.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)) == 2
     # Repeat-action reuse is execution-owned recovery now; see

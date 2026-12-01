@@ -14,6 +14,7 @@ rejects duplicate occurrence_id / self-loop / cycle / dangling edge, but never
 blanket-rejects a repeated logical_node_id. K1-K6 contracts are byte-frozen;
 the wire-stability category proves the recomputed identities flow through them.
 """
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 
 from demiflow.execution.compiler_support import operator_policy
 import copy
@@ -204,7 +205,7 @@ def test_unified_chain_repeated_map_async_runs_end_to_end(tmp_path, mode):
 
     limits = {"checkpoint_rows": 2, "checkpoint_interval_ms": 60000}
     with RunContext.start(tmp_path / "run", limits=limits) as run:
-        with data.local_execution(workers=1, worker_mode=mode, partitions=1):
+        with _local_execution(workers=1, worker_mode=mode, partitions=1):
             handle = (data.from_items([{"x": i} for i in range(8)])
                       .map(inc, concurrency=1)
                       .map(inc, concurrency=1)

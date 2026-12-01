@@ -1,4 +1,5 @@
 """Physical Local cleanup closes control sockets even with retained tracebacks."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from types import SimpleNamespace
 import pytest
 from demiflow import data
@@ -23,7 +24,7 @@ def test_repeated_real_failure_releases_driver_sockets_with_tracebacks_alive(tmp
         raise RuntimeError('original callback failure')
     for number in range(3):
         try:
-            with RunContext.start(tmp_path/str(number)),data.local_execution():
+            with RunContext.start(tmp_path/str(number)),_local_execution():
                 (data.from_items([{'id':1},{'id':2}]).map(fail)).union(data.from_items([{'id':3}]), ordered=True).take_all(max_rows=1_000_000, max_bytes=1024**3)
         except Exception as exc:
             assert 'original callback failure' in str(exc);errors.append(exc)
@@ -47,12 +48,12 @@ def test_real_phase_retirement_and_stream_terminal_close_owned_transports(tmp_pa
         result=launch(execution);launches.append(execution._phase_index)
         return result
     monkeypatch.setattr(DataflowExecution,'_launch_phase',launched)
-    with RunContext.start(tmp_path/'phases',limits=LIMITS),data.local_execution():
+    with RunContext.start(tmp_path/'phases',limits=LIMITS),_local_execution():
         assert dataset().take_all(max_rows=1_000_000, max_bytes=1024**3)==[{'n':n} for n in range(1,5)]
     assert len(launches)>=3
     assert executions[-1].services.resources.provider._control.driver_socks=={}
     launches.clear()
-    with RunContext.start(tmp_path/'native'),data.local_execution():
+    with RunContext.start(tmp_path/'native'),_local_execution():
         result=data.from_items([{'id':1}]).save_lance(tmp_path/'saved.lance',schema=pa.schema([('id',pa.int64())]),
             key='id',stage='saved').run_stream()
         assert result.outputs['saved']['version']==1

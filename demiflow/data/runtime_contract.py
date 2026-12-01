@@ -8,8 +8,7 @@ import sys
 import types
 
 
-class RuntimeContractError(TypeError):
-    pass
+from demiflow.execution.contracts.control_errors import RuntimeContractError
 
 
 def check_size(value, maximum=8 * 1024**2):

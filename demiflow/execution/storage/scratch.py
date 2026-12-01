@@ -90,6 +90,26 @@ class KernelScratch:
         return raw
 
     @scratch_operation
+    def reserve_capacity(self, required):
+        """Admit a known future extent on this already-owned staging inode.
+
+        This reserves disk credit before an irreversible producer is invoked;
+        it allocates no bytes and does not change the readable extent. The
+        original lease, physical close and promotion rules still settle it.
+        Unknown authority replies remain charged and are never retried here.
+        """
+        self._check(0, 0)
+        if type(required) is not int or required <= 0:
+            raise DataflowError('INVALID_CONTRACT', 'Scratch capacity requires a positive integer')
+        if required > self.maximum:
+            raise DataflowError('BUDGET_EXCEEDED', 'Scratch capacity exceeds its original maximum')
+        if required > self.reserved:
+            from demiflow.execution.storage.staging import grow_staging
+            self.reserved = grow_staging(self.store._journal, self.operation,
+                reserved=self.reserved, required=required, maximum=self.maximum,
+                spill_budget=self.store._bounds.max_spill_bytes)
+
+    @scratch_operation
     def write_at(self, offset, raw):
         if type(raw) is not bytes:
             raise TypeError('Scratch writes require bytes')

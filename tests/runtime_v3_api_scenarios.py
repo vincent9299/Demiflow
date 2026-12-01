@@ -24,6 +24,8 @@ import re
 import sqlite3
 import traceback
 
+from runtime_v3_api_catalog import api_catalog
+
 WORKTREE = Path(__file__).resolve().parents[1]
 ROWS = [{'id': 2, 'k': 'b', 'v': 5}, {'id': 1, 'k': 'a', 'v': 3}, {'id': 1, 'k': 'a', 'v': 3}]
 
@@ -148,7 +150,7 @@ def _cases(source):
     pos('literal-items', 'from_items,Dataset.take_all', 'sources', lambda r: take(data.from_items(ROWS)), 'list dicts; order and duplicate multiplicity')
     pos('literal-python-types', 'from_items,Dataset.map,Dataset.take_all', 'sources', _literal_types, 'tuple/list/bytes/-0.0 preserved through actual worker')
     pos('iterator-factory', 'from_iter,Dataset.iter_rows', 'sources', lambda r: _same(ROWS, list(data.from_iter(_iterate).iter_rows())), 'zero-arg reusable factory')
-    pos('range', 'range,Dataset.count', 'sources', lambda r: _same(4, data.range(4).count()), 'lazy row count')
+    pos('range', 'range,Dataset.count', 'sources', lambda r: _same([{'count': 4}], data.range(4).count().take(1)), 'lazy row count')
     pos('arrow', 'from_arrow', 'sources', lambda r: take(data.from_arrow(pa.Table.from_pylist(ROWS))), 'Arrow table')
     pos('pandas', 'from_pandas', 'sources', lambda r: take(data.from_pandas(pd.DataFrame(ROWS))), 'DataFrame')
     pos('numpy', 'from_numpy', 'sources', lambda r: _numpy_read(), 'int64 ndarray')
@@ -181,12 +183,12 @@ def _cases(source):
     pos('random-sample-full','Dataset.random_sample','transforms',lambda r:take(_ds().random_sample(1.,seed=5)), 'fraction 1 preserves all duplicates')
     for name in ('map','flat_map','filter'):
         neg('not-callable-'+name,'Dataset.'+name,'transforms',lambda r,n=name:getattr(_ds(),n)(None),match='callable')
-    neg('async-bad-concurrency','Dataset.map','transforms',lambda r:_ds().map(_ainc,concurrency=0),match='concurrency')
+    neg('async-bad-concurrency','Dataset.map','transforms',lambda r:_ds().map(_ainc,concurrency=0),error=(DataflowError,),match='INVALID_CONTRACT: Execution control: integer outside its finite range')
     neg('batch-map-zero','Dataset.map_batches','transforms',lambda r:_ds().map_batches(_abatch,batch_size=0, batch_format='rows'),match='batch_size')
     neg('map-batches-format','Dataset.map_batches','transforms',lambda r:_ds().map_batches(_arrow_batch,batch_format='invalid'),match='batch_format')
     for name, arg in [('select_columns',[]),('drop_columns',['id','id']),('rename_columns',{'id':'v','k':'v'}),('limit',-1)]:
         neg('invalid-'+name,'Dataset.'+name,'transforms',lambda r,n=name,a=arg:getattr(_ds(),n)(a))
-    neg('add-empty-column','Dataset.add_column [removed]','transforms',lambda r:_ds().add_column('',_column),error=AttributeError,match='add_column')
+    neg('add-empty-column','Dataset.add_column','transforms',lambda r:_ds().add_column('',_column),error=AttributeError,match='add_column')
     neg('sample-invalid-fraction','Dataset.random_sample','transforms',lambda r:_ds().random_sample(2),match='fraction')
     pos('sort-multiple','Dataset.sort','relations',lambda r:_same(sorted(ROWS,key=lambda x:(x['k'],-x['v'])),_ds().sort(['k','v'],descending=[False,True]).take_all(max_rows=1_000_000, max_bytes=1024**3)), 'multiple keys and per-key descending')
     pos('union','Dataset.union','relations',lambda r:_same(ROWS+ROWS,_ds().union(_ds()).take_all(max_rows=1_000_000, max_bytes=1024**3),ordered=False), 'bag union preserves duplicates')
@@ -209,12 +211,11 @@ def _cases(source):
     pos('take-bound','Dataset.take','terminals',lambda r:_same(ROWS[:2],_ds().take(2)), 'bounded take')
     pos('take-formatted-arrow','Dataset.take','terminals',lambda r:_same(ROWS[:2],_ds().take(2,format='pyarrow').to_pylist()), 'Arrow batch result')
     pos('iter-batches','Dataset.iter_batches','terminals',lambda r:_iter_batches(), 'batch_size 2; drop_last true/false')
-    pos('require-columns','Dataset.require_columns','terminals',lambda r:_same(None,_ds().require_columns(['id','k','v'])), 'exact schema prerequisite')
     pos('count-duplicates','Dataset.count','terminals',lambda r:_same([{'count':3}],_ds().count().take(1)), 'count retains duplicate multiplicity')
     pos('bounded-collection','Dataset.take_all','terminals',lambda r:_same(ROWS,_ds().take_all(max_rows=3,max_bytes=65536)), 'explicit row and resident byte budgets')
-    pos('schema-columns-size','Dataset.schema,Dataset.columns,Dataset.size_bytes','terminals',lambda r:_schema(), 'schema names/types; actual encoded bytes')
-    pos('materialized-lifecycle','Dataset.materialize,MaterializedDataset.num_blocks,MaterializedDataset.release','terminals',lambda r:_materialized(), 'current-run durable materialization; pin release and use-after-release rejection')
-    pos('diagnostics','Dataset.stats,Dataset.execution_metadata','terminals',lambda r:_diagnostics(), 'real completed action diagnostic observation')
+    pos('schema-known-and-unknown','Dataset.schema','terminals',lambda r:_schema(), 'known schema fields/types; unknown stays None; zero execution', execution=False)
+    pos('materialized-lifecycle','Dataset.materialize,MaterializedDataset.release','terminals',lambda r:_materialized(), 'current-run durable materialization; pin release and use-after-release rejection')
+    pos('diagnostics','RunContext.report','terminals',lambda r:_diagnostics(), 'real completed action diagnostic observation')
     from demiflow.data.aggregate import Sum, Count
     pos('aggregate','Dataset.aggregate','terminals',lambda r:_same([{'sum(v)':11,'count()':3}],_ds().aggregate(Sum('v'),Count()).take(1)), 'multiple named aggregates')
     for name,want in [('sum',11),('min',3),('max',5),('mean',11/3),('std',math.sqrt(4/3))]:
@@ -224,19 +225,25 @@ def _cases(source):
     neg('take-all-overflow','Dataset.take_all','terminals',lambda r:_ds().take_all(max_rows=2, max_bytes=1024**3),match='limit',execution=True)
     neg('take-bad-format','Dataset.take','terminals',lambda r:_ds().take(format='invalid'),match='format')
     neg('iter-bad-batch','Dataset.iter_batches','terminals',lambda r:list(_ds().iter_batches(batch_size=0)),match='batch_size')
-    neg('require-missing-column','Dataset.require_columns','terminals',lambda r:_ds().require_columns(['missing']),match='columns',execution=True)
+    neg('schema-cannot-request-scan','Dataset.schema','terminals',lambda r:_ds().schema(fetch_if_missing=True),match='fetch_if_missing')
     neg('take-all-byte-overflow','Dataset.take_all','terminals',lambda r:_ds().take_all(max_rows=3, max_bytes=128),(Exception,), 'bounded terminal window',execution=True)
     neg('aggregate-empty','Dataset.aggregate','terminals',lambda r:_ds().aggregate(),match='at least one')
-    for name in ('take_batch', 'collect_summary'):
-        neg('retired-'+name, 'Dataset.'+name, 'retired', lambda r,n=name:getattr(_ds(),n),
-            (AttributeError,), name, execution=False)
-    for name in ('checkpoint','checkpoint_async','checkpoint_lance','checkpoint_lance_async'):
-        neg('retired-'+name,'Dataset.'+name,'retired',lambda r,n=name:_retired(n,r),(Exception,),'retired|not supported|unsupported|execution-owned|not an executable',execution=False)
+    for entry in api_catalog():
+        if entry['disposition'] == 'retired_preserved_rejection':
+            symbol = entry['symbol']
+            neg('retired-'+symbol, symbol, 'retired',
+                lambda r, name=symbol: _retired_attribute(name), (AttributeError,),
+                match=symbol.split('.')[-1])
     for name in ('json','csv','parquet','lance'):
-        pos('write-'+name,'Dataset.write_'+name,'writers',lambda r,n=name:_write_read(n,r), 'actual destination readback and native original commit')
-        neg('invalid-writer-'+name,'Dataset.write_'+name,'writers',lambda r,n=name:getattr(_ds(),'write_'+n)(str(r/'bad'),backend_options={'unknown_option':1}),(Exception,),'unknown|unsupported|backend_options requires only a ray mapping',execution=False)
+        pos('write-'+name,'Dataset.write,Dataset.run','writers',
+            lambda r,n=name:_write_read(n,r), 'lazy target; original ACK receipt and versioned readback')
+    neg('write-invalid-target','Dataset.write','writers',
+        lambda r:_ds().write(object(), mode='write'), (DataflowError,RecoveryContractError), 'target|Datasink|identity')
+    neg('run-negative-log','Dataset.run','terminals',lambda r:_ds().run(log_every=-1),match='log_every')
+    pos('run-without-collection','Dataset.run','terminals',lambda r:_run(), 'original completion and confirmed rows; no collected result')
     cases.extend(_extra_cases(source))
     cases.extend(_integration_cases(source))
+    cases.extend(_management_cases())
     return cases
 
 
@@ -300,34 +307,41 @@ def _iter_batches():
 
 
 def _schema():
-    schema=_ds().schema()
-    assert schema.names==['id','k','v']
-    _same(['id','k','v'],_ds().columns())
-    size=_ds().size_bytes()
-    assert type(size) is int and size>0
-    return {'schema':str(schema),'size_bytes':size}
+    from demiflow import data
+    import pyarrow as pa
+    known = data.from_arrow(pa.Table.from_pylist(ROWS)).schema()
+    assert known.equals(pa.schema([('id', pa.int64()), ('k', pa.string()), ('v', pa.int64())]))
+    assert _ds().map(_inc).schema() is None
+    return {'schema': str(known), 'unknown': None}
 
 
 def _materialized():
     materialized=_ds().map(_inc).materialize()
-    blocks=materialized.num_blocks()
-    assert blocks>0
     _same([_inc(x) for x in ROWS],materialized.take_all(max_rows=1_000_000, max_bytes=1024**3))
     materialized.release(); materialized.release()
     try: materialized.take_all(max_rows=1_000_000, max_bytes=1024**3)
     except Exception as exc:
         assert 'released' in str(exc)
-        return {'blocks':blocks,'after_release':{'type':type(exc).__name__,'message':str(exc)}}
+        return {'rows':len(ROWS),'after_release':{'type':type(exc).__name__,'message':str(exc)}}
     raise AssertionError('Released materialized handle remained readable')
 
 
 def _diagnostics():
-    ds=_ds().map(_inc)
-    _same([_inc(x) for x in ROWS],ds.take_all(max_rows=1_000_000, max_bytes=1024**3))
-    stats=ds.stats(); metadata=ds.execution_metadata()
-    assert isinstance(stats,str) and stats
-    assert metadata is not None
-    return {'stats':stats[:2000],'metadata_type':type(metadata).__name__}
+    from demiflow.execution import current_run
+    ds = _ds().map(_inc)
+    _same([_inc(x) for x in ROWS], ds.take_all(max_rows=1_000_000, max_bytes=1024**3))
+    report = current_run().report(detail='summary')
+    assert report['native_facts']['actions']
+    return {'actions': report['native_facts']['actions']}
+
+
+def _run():
+    from demiflow.execution.contracts.dataflow import RunResult
+    result = _ds().run()
+    assert isinstance(result, RunResult)
+    assert result.completion == 'source_exhausted' and result.committed_output_rows == len(ROWS)
+    assert not result.write_receipts
+    return {'completion': result.completion, 'committed_output_rows': result.committed_output_rows}
 
 
 def _numeric(expected,actual):
@@ -335,34 +349,43 @@ def _numeric(expected,actual):
     return {'value':actual}
 
 
-def _retired(name,root):
-    kwargs={'schema':None,'fingerprint':'owned'} if 'lance' in name else {'version':'owned'}
-    value=getattr(_ds(),name)(str(root/'retired'),**kwargs)
-    if name.endswith('_async'): return asyncio.run(value)
-    return value
+def _retired_attribute(symbol):
+    from demiflow import data, lance
+    from demiflow.data.api import DataAPI
+    from demiflow.data.dataset import Dataset, MaterializedDataset
+    from demiflow.data.training import FitRef, ModelSelection
+    owners = dict(Dataset=Dataset, MaterializedDataset=MaterializedDataset,
+                  DataAPI=DataAPI, FitRef=FitRef, ModelSelection=ModelSelection, lance=lance)
+    owner, _, name = symbol.rpartition('.')
+    return getattr(owners[owner] if owner else data, name)
 
 
 def _write_read(kind,root):
     from demiflow import data
-    target=root/('output.'+kind)
-    kwargs={'mode':'create','return_receipt':True} if kind=='lance' else {}
-    receipt=getattr(_ds(),'write_'+kind)(str(target),**kwargs)
-    if kind=='lance': assert receipt.status=='committed' and receipt.written_rows==3
-    else: assert receipt is None
-    return _same([{k:str(v) for k,v in row.items()} for row in ROWS] if kind=='csv' else ROWS,getattr(data,'read_'+kind)(str(target)).take_all(max_rows=1_000_000, max_bytes=1024**3),ordered=False)
+    from demiflow.execution import current_run
+    from demiflow.execution.contracts.dataflow import thaw_json
+    from demiflow.lance.model import LanceWriteSpec
+    target = root / ('output.'+kind)
+    declared = (LanceWriteSpec(str(target), mode='create') if kind=='lance'
+                else data.FileWriteTarget(kind, str(target)))
+    result = _ds().write(declared, mode='create').run()
+    receipt, = result.write_receipts.values()
+    fact = current_run().journal.execution_commit(receipt['commit_id'])
+    assert fact['status']=='acked' and thaw_json(receipt)==fact['receipts'][receipt['sink_id']]
+    if kind=='lance':
+        assert receipt['data']['status']=='committed' and receipt['data']['written_rows']==3
+        assert receipt['data']['committed_version']==1
+    rows = getattr(data,'read_'+kind)(str(target), **({'version':1} if kind=='lance' else {}))
+    return _same([{k:str(v) for k,v in row.items()} for row in ROWS] if kind=='csv' else ROWS,
+                 rows.take_all(max_rows=1_000_000, max_bytes=1024**3), ordered=False)
 
 
 NA_NEGATIVE={
-    'Dataset.count':'No parameters; positive case covers duplicate and count semantics.',
+    'Dataset.count':'No parameters; positive covers duplicate and count semantics.',
     'Dataset.iter_rows':'No parameters; iterator is fully consumed and values/types/order checked.',
-    'Dataset.materialize':'No parameters; positive also checks idempotent release and use-after-release.',
-    'MaterializedDataset.num_blocks':'No parameters; positive checks nonzero pinned block count.',
-    'MaterializedDataset.release':'No parameters; idempotent close and use-after-release tested in lifecycle case.',
-    'Dataset.stats':'No parameters; post-execution real diagnostic result, no new action by contract.',
-    'Dataset.execution_metadata':'Internal diagnostic with no parameters; recorded after a real action.',
-    'Dataset.size_bytes':'No parameters; checks actual positive byte count after real source execution.',
-    'Dataset.schema':'Only boolean fetch_if_missing; positive verifies actual field order/types, no artificial unsupported argument.',
-    'Dataset.columns':'Only boolean fetch_if_missing; positive verifies actual field order.',
+    'Dataset.materialize':'No parameters; positive checks release and use-after-release.',
+    'MaterializedDataset.release':'No parameters; idempotent close and use-after-release tested.',
+    'RunContext.report':'Separate readonly report gates validate detail/attempt bounds; this matrix observes real completed actions.',
 }
 
 
@@ -375,6 +398,10 @@ def _run_case(fx,case,index,source):
     outcome={'name':case.name,'apis':case.apis,'kind':case.kind,'variants':case.variants,'run_directory':str(root/'run')}
     observed=None
     limits={'timeout_s':120,'max_input_rows':1000,'max_output_rows':4000,'checkpoint_rows':64}
+    if case.name in {'document-publication','document-fixed-publication'}:
+        # Same 256 MiB run budget; the actual finite content is explicitly
+        # declared rather than charging the unrelated global 16 MiB row bound.
+        limits.update(max_row_bytes=8192,max_batch_bytes=65536)
     if case.name == 'object-image':
         # The image actor reserves 256 MiB plus bounded input/output workspace.
         limits['memory_bytes']=1024**3
@@ -404,7 +431,7 @@ def _run_case(fx,case,index,source):
         if outcome['status']=='passed' and case.kind=='positive' and case.requires_execution:
             if not outcome['native_commits'] or any(c['status']!='acked' for c in outcome['native_commits']):
                 outcome['status']='failed'; outcome['unconfirmed_native_commit']=True
-    if case.self_managed and outcome['status']=='passed':
+    if case.self_managed and case.requires_execution and outcome['status']=='passed':
         from demiflow.execution.journal.run_journal import RunJournal
         scopes=outcome['result'].get('native_scopes', [])
         outcome['native_commits']=[]
@@ -419,8 +446,7 @@ def _run_case(fx,case,index,source):
 def api_matrix(fx,fault=None,*,case_observer=None):
     """Run all planned groups or an explicit group; return coverage without a false green."""
     from runtime_v3_recovery_scenarios import _provider
-    plan=json.loads((WORKTREE/'tests/runtime_v3_package/plan.json').read_text())['api']
-    assert len(plan)==98 and len({x['symbol'] for x in plan})==98
+    plan=api_catalog()
     source=_fixtures(fx.root/'api-sources')
     cases=_cases(source)
     known={a['symbol'] for a in plan}
@@ -440,14 +466,13 @@ def api_matrix(fx,fault=None,*,case_observer=None):
         symbol=api['symbol']; reached=[c for c in outcomes if symbol in c['apis']]
         positive=[c for c in reached if c['kind']=='positive']; negative=[c for c in reached if c['kind']=='negative']
         failed=[c['name'] for c in reached if c['status']=='failed']
-        disposition = ('retired_preserved_rejection' if symbol in {'Dataset.take_batch', 'Dataset.collect_summary'}
-                       else api['disposition'])
+        disposition = api['disposition']
         retired=disposition=='retired_preserved_rejection'
         missing=[]
         if not positive and not retired: missing.append('No positive execution in this selected matrix; not claimed.')
         if not negative and symbol not in NA_NEGATIVE: missing.append('No invalid-input execution in this selected matrix; not claimed.')
         status='failed' if failed else 'not_run' if missing else 'tested'
-        mapping[symbol]={'status':status,'signature':api['signature'],'disposition':disposition,
+        mapping[symbol]={'status':status,'signature':api['signature'],'disposition':disposition,'replacement':api['replacement'],
                          'positive':[c['name'] for c in positive],'negative':[c['name'] for c in negative],
                          'negative_not_applicable':NA_NEGATIVE.get(symbol),'not_run':missing,'failed':failed}
     report={'api_count':len(plan),'api':mapping,'cases':outcomes,
@@ -481,7 +506,7 @@ def _extra_cases(source):
         pos('cache-'+str(sync),'Dataset.map',lambda r,v=sync:_cache(r,v))
     neg('cache-invalid-capacity','Dataset.map',lambda r:_ds().map(_inc, cache={'cache_dir': r/'cache', 'version': 'v1', 'max_entries': 0}),'max_entries')
     pos('kv-lookup','Dataset.map_lookup',_kv_lookup)
-    neg('lookup-invalid-concurrency','Dataset.map_lookup',lambda r:_ds().map_lookup({'uri':'/absent','version':1},on='id',concurrency=0),'concurrency|lookup source')
+    neg('lookup-invalid-concurrency','Dataset.map_lookup',lambda r:_ds().map_lookup({'uri':'/absent','version':1},on='id',concurrency=0),'INVALID_CONTRACT: Execution control: integer outside its finite range')
     pos('durable-admission','Dataset.admit_rows',lambda r:_admission(r,False))
     pos('durable-deduplication','Dataset.deduplicate',lambda r:_admission(r,True))
     neg('admission-empty-key','Dataset.admit_rows',lambda r:_ds().admit_rows(path=r/'db',key=''),'fields must be nonempty')
@@ -490,9 +515,9 @@ def _extra_cases(source):
     neg('lookup-zero-matches','Dataset.map_lookup',lambda r:_ds().map_lookup({'uri':str(source/'rows.lance'),'version':1},on='id',max_matches=0),'Invalid lookup bounds')
     pos('ordered-union','Dataset.union',lambda r:_same([{'id':0}]+ROWS,(data.from_items([{'id':0}])).union(_ds(), ordered=True).take_all(max_rows=1_000_000, max_bytes=1024**3)))
     neg('union-invalid-order','Dataset.union',lambda r:_ds().union(_ds(),ordered=1),'bool')
-    pos('native-stream-write','Dataset.save_lance,Dataset.run_stream',_save_stream)
-    neg('save-invalid-batch','Dataset.save_lance',lambda r:_ds().save_lance(r/'out.lance',schema=pa.Table.from_pylist(ROWS).schema,key='id',stage='out',max_batch=0),'max_batch')
-    neg('run-stream-negative-log','Dataset.run_stream',lambda r:_ds().map(_ainc).run_stream(log_every=-1),'log_every')
+    pos('native-batch-write','Dataset.write,Dataset.run',_save_stream)
+    neg('write-invalid-scope','Dataset.write',lambda r:_ds().write(data.FileWriteTarget('json',str(r/'out.jsonl')),mode='create',commit_scope='invalid'),'commit_scope|scope')
+
     from demiflow.lance import LanceVectorSource
     pos('vector-native-source','Dataset.map_search_vectors',lambda r:_vectors(source,False))
     pos('vector-per-row','Dataset.map_search_vectors',lambda r:_vectors(source,True))
@@ -501,11 +526,9 @@ def _extra_cases(source):
     for kind,api in [('prompt','Dataset.map_prompt'),('async','Dataset.map_prompt'),('embedding','Dataset.map_embeddings'),('agent','Dataset.map_agent')]:
         pos('model-'+kind,api,lambda r,k=kind:_model_case(r,k),group='models')
     neg('prompt-missing-definition','Dataset.map_prompt',lambda r:_ds().map_prompt('missing',config=parse_prompt_pack(PACK),inputs={'payload':'id'},output='answer'),'missing|prompt',group='models')
-    neg('async-zero-concurrency','Dataset.map_prompt',lambda r:_ds().map_prompt('enrich',config=parse_prompt_pack(PACK),inputs={'payload':'id'},output='answer',concurrency=0),'concurrency',group='models')
+    neg('async-zero-concurrency','Dataset.map_prompt',lambda r:_ds().map_prompt('enrich',config=parse_prompt_pack(PACK),inputs={'payload':'id'},output='answer',concurrency=0),'max_connections has an invalid connection/size limit',group='models')
     neg('embedding-zero-batch','Dataset.map_embeddings',lambda r:_embedding_bad(),'batch_size',group='models')
     neg('agent-missing-config','Dataset.map_agent',lambda r:_ds().map_agent('enrich',config=None,inputs={'payload':'id'},output='answer'),'config|AgentConfig',group='models')
-    pos('receipt-source','read_document_receipts',_receipts)
-    neg('receipt-wrong-sha','read_document_receipts',lambda r:_receipts(r,bad=True),'SHA256')
     pos('wiki-native','Dataset.map',_wiki)
     neg('wiki-character-bound','Dataset.map',lambda r:data.from_items([{'text': '[[A]]'}]).map(ParseWikitext(column='text', output='syntax', max_chars=1), execution='thread').take_all(max_rows=1_000_000, max_bytes=1024**3),'max_chars|character')
     for family,apis in [('document','Dataset.map_fetch,Dataset.map'),('image','Dataset.map_fetch,Dataset.map')]:
@@ -559,14 +582,22 @@ def _lance_lookup(source):
 
 def _save_stream(root):
     from demiflow import data
+    from demiflow.lance.model import LanceWriteSpec
     import pyarrow as pa
     import lance
     expected=[{'id':'a','value':1},{'id':'b','value':2}]
-    stats=data.from_items(expected).save_lance(root/'stream.lance',schema=pa.Table.from_pylist(expected).schema,
-        key='id',stage='owned',max_batch=1).run_stream()
-    output=lance.dataset(**stats.outputs['owned']).to_table().to_pylist()
-    _same(expected,output)
-    return {'outputs':stats.outputs,'rows':len(output)}
+    target = LanceWriteSpec(str(root/'stream.lance'), schema=pa.Table.from_pylist(expected).schema, mode='create')
+    result = data.from_items(expected).write(target, mode='create', commit_scope='batch').run()
+    receipt, = result.write_receipts.values()
+    value = receipt['data']
+    if value['no_effect'] is not None:
+        reference = value['reference']
+    else:
+        native = value['native']['data']
+        reference = {'uri': native['uri'], 'version': native['committed_version']}
+    output = lance.dataset(**reference).to_table().to_pylist()
+    _same(expected, output)
+    return {'reference': reference, 'rows': len(output), 'commit_id': receipt['commit_id']}
 
 
 def _vectors(source,per_row):
@@ -597,8 +628,8 @@ def _model_case(root,kind):
         os.environ['DF_V3_NATIVE_TEST_URL']=url+('/agent/v1' if kind=='agent' else '/v1')
         os.environ['DF_V3_NATIVE_TEST_KEY']='owned-local'
         try:
-            if kind=='prompt':
-                ds=data.from_items([{'item':'one'}]).map_prompt('enrich',config=parse_prompt_pack(PACK),inputs={'payload':'item'},output='answer',max_requests=1)
+            if kind in ('prompt','async'):
+                ds=data.from_items([{'item':'one'}]).map_prompt('enrich',config=parse_prompt_pack(PACK),inputs={'payload':'item'},outputs={'result':'answer'},max_requests=1)
             else: ds=_model_pipeline('prompt' if kind=='async' else kind)
             out=ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
             _same([{'item':'one','embedding':[1.,0.,0.]}] if kind=='embedding' else [{'item':'one','answer':'ok'}],out)
@@ -614,15 +645,6 @@ def _embedding_bad():
     from demiflow.embeddings import EmbeddingModel
     return _ds().map_embeddings(model=EmbeddingModel('owned','v1',3,'http://127.0.0.1:1/v1'),inputs={'text':'k'},batch_size=0)
 
-
-def _receipts(root,bad=False):
-    from test_document_receipt_source import snapshot
-    from demiflow import data
-    path,digest=snapshot(root)
-    out=data.read_document_receipts(str(path),sha256='b'*64 if bad else digest).take_all(max_rows=1_000_000, max_bytes=1024**3)
-    assert [r['receipt']['status'] for r in out]==['ok','timeout']
-    assert hashlib.sha256(path.read_bytes()).hexdigest()==digest
-    return {'rows':out,'source_unchanged':True}
 
 
 def _wiki(root):
@@ -663,9 +685,10 @@ def _integration_cases(source):
         cases.append(Case(name,tuple(apis.split(',')),group,run,self_managed=managed))
     def neg(name,api,group,run,match):
         cases.append(Case(name,(api,),group,run,(ValueError,TypeError,DataflowError,RecoveryContractError),match,False,'negative'))
-    pos('document-register','Dataset.register_documents','documents',_register_document)
-    pos('document-register-batch','Dataset.register_documents','documents',_register_document_batch)
-    neg('register-invalid-library','Dataset.register_documents','documents',lambda r:_ds().register_documents(request='r',output='out',library=None),'DocumentLibrary')
+    pos('document-publication','Dataset.write,Dataset.map','documents',_register_document)
+    neg('document-default-wide-window','Dataset.write','documents',_register_document,'RESOURCE_INFEASIBLE')
+    pos('document-fixed-publication','Dataset.write,Dataset.map','documents',_register_document_batch)
+    neg('document-fixed-default-wide-window','Dataset.write','documents',_register_document_batch,'RESOURCE_INFEASIBLE')
     pos('document-read','Dataset.map','documents',_read_documents)
     neg('read-invalid-context','Dataset.map','documents',lambda r:_ds().map(ReadDocuments(request='r',output='out',context=None)),'PromptContext')
     pos('document-embeddings','Dataset.map_embeddings','documents',_document_embeddings)
@@ -675,21 +698,8 @@ def _integration_cases(source):
         args=arguments(max_items=0);prompt=args.pop('prompt');config=root/'prompt.yaml';config.write_text(definition());args['config']=str(config)
         return _ds().map(PackPromptInputs(parse_prompt_pack(config.read_text()), prompt=prompt, **args), execution='thread')
     neg('pack-invalid-size','Dataset.map','documents',bad_pack,'max_items')
-    pos('native-search-http','Dataset.search_web','acquisition',_search)
-    neg('search-empty-binding','Dataset.search_web','acquisition',lambda r:_ds().search_web(requests='',output='found',session=None),'nonempty|session')
-    for explicit in (False,True):
-        pos('queue-explicit-'+str(explicit),'Dataset.enqueue,read_queue,Dataset.fetch,Dataset.ack_queue,read_queue_records' if explicit else 'Dataset.enqueue,read_queue,Dataset.fetch,Dataset.write_datasink,read_queue_records',
-            'queue',lambda r,e=explicit:_queue(r,e),True)
-    pos('legacy-queue-archive','read_legacy_queue_records','queue',_legacy)
-    neg('legacy-wrong-hash','read_legacy_queue_records','queue',lambda r:_legacy(r,True),'SHA256')
-    from demiflow.execution.native_queue.queue import QueueConfig
-    def config(root): return QueueConfig(backend='sqlite',queue_id='owned',path=str(root/'queue.sqlite'))
-    neg('enqueue-invalid-depth','Dataset.enqueue','queue',lambda r:_ds().enqueue(config(r),producer=None,queue_depth=0),'queue_depth|producer')
-    neg('queue-zero-tasks','read_queue','queue',lambda r:data.read_queue(config(r),pool='p',max_tasks=0),'max_tasks')
-    neg('queue-ack-depth','Dataset.ack_queue','queue',lambda r:_ds().ack_queue(config(r),queue_depth=0),'ACK queue depth|queue delivery')
-    neg('history-invalid-boundary','read_queue_records','queue',lambda r:data.read_queue_records(config(r),pool='p',through=-1),'QueueSnapshot')
-    neg('fetch-invalid-store','Dataset.fetch','queue',lambda r:_ds().fetch(store=None),'store')
-    neg('datasink-invalid-adapter','Dataset.write_datasink','queue',lambda r:_ds().write_datasink(object()),'sink|adapter')
+    pos('native-search-http','Dataset.map_search_web','acquisition',_search)
+    neg('search-empty-binding','Dataset.map_search_web','acquisition',lambda r:_ds().map_search_web(requests='',output='found',session=None),'nonempty|session')
     return cases
 
 
@@ -699,7 +709,8 @@ def _register_document(root):
     request={'format':'text','text':'中文正文。\n\nSecond paragraph.',
         'source':{'url':'https://fixture.invalid/a','final_url':'https://fixture.invalid/a','title':'Owned','retrieved_at':''}}
     library=DocumentLibrary(index_path=root/'index.sqlite',object_directory=root/'objects')
-    out=data.from_items([{'request':request}]).register_documents(request='request',output='registration',library=library).take_all(max_rows=1_000_000, max_bytes=1024**3)
+    from _document_write_fixtures import document_rows
+    out=document_rows(data.from_items([{'request':request}]),library,output='registration').take_all(max_rows=1_000_000,max_bytes=1024**3)
     ref=out[0]['registration']['document_ref']
     assert out[0]['registration']['status']=='ok'
     assert library.lookup('https://fixture.invalid/a',max_bytes=1024,max_document_bytes=4096)['document_ref']==ref
@@ -768,53 +779,8 @@ def _search(root):
         out=ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(out)==1 and out[0]['found'][0]['status']=='ok' and out[0]['found'][0]['candidates']
         assert len(srv[1])==1
-        metrics=ds.execution_metadata().diagnostics['resources']['WebSession:0']
-        assert metrics['search_http_requests']==1
-        return {'http_requests':len(srv[1]),'queries':metrics['search_queries']}
-
-
-def _queue(root,explicit):
-    from demiflow import data
-    from demiflow.execution.pipeline.run_context import RunContext
-    from demiflow.execution.native_queue.queue import QueueChannel, QueueConfig, ProducerSourceSpec, task_message
-    from demiflow.execution.native_queue.queue_sinks import QueueResultSink
-    from demiflow.collect import FetchPolicy,HttpSource
-    from demiflow.objects import LocalObjectStore,ObjectRef
-    from test_raw_fetch import origin_server,BODY
-    channel=QueueChannel(QueueConfig(backend='sqlite',queue_id='owned',path=str(root/'queue.sqlite')))
-    producer=channel.open('p',producer_id='fixture',source=ProducerSourceSpec(kind='records',source_id='fixed',uri='memory:fixed',version=1))
-    with origin_server() as (url,calls):
-        with RunContext.start(root/'producer'):
-            rows=[{'messages':[task_message(str(i),{'request':{'uri':url+'/file'}},pool='p')]} for i in range(2)]
-            stats=data.from_items(rows).enqueue(channel.config,producer=producer).run_stream()
-            assert stats.emitted==2
-        assert channel.seal(producer)['actual_tasks']==2
-        with RunContext.start(root/'consumer'):
-            ds=data.read_queue(channel.config,pool='p',max_tasks=2,max_inflight=1,idle_timeout_s=.2,
-                settlement='explicit' if explicit else 'sink').fetch(store=LocalObjectStore(root/'objects'),
-                policy=FetchPolicy(max_object_bytes=128*1024,http=HttpSource(allow_private=True)),concurrency=1)
-            if explicit: ds.ack_queue(channel.config).run_stream()
-            else: assert ds.write_datasink(QueueResultSink(channel.config,pool='p')) is None
-        assert channel.state('p')['queue_drained'] and calls['/file']==2
-        with RunContext.start(root/'history'):
-            history=data.read_queue_records(channel.config,pool='p',through=channel.snapshot('p'),results=True).take_all(max_rows=1_000_000, max_bytes=1024**3)
-            assert len(history)==2 and all(r['verification']['status']=='verified' for r in history)
-            for row in history: assert ObjectRef(**row['result']['raw_ref']).read(max_bytes=len(BODY))==BODY
-        return {'native_scopes':[str(root/name) for name in ('producer','consumer','history')],
-                'http_requests':calls['/file'],'verified_history_rows':len(history),'explicit_settlement':explicit}
-
-
-def _legacy(root,bad=False):
-    from demiflow import data
-    from test_sqlite_channel import archive
-    path,digest=archive(root)
-    for results in (False,True):
-        out=data.read_legacy_queue_records(str(path),sha256='0'*64 if bad else digest,pool='p',through=1,results=results).take_all(max_rows=1_000_000, max_bytes=1024**3)
-        assert len(out)==1 and out[0]['task_id']=='one' and out[0]['verification']['status']=='legacy_not_certified'
-        assert ('old_status' in out[0]['value']) is results
-    assert hashlib.sha256(path.read_bytes()).hexdigest()==digest
-    assert not Path(str(path)+'-wal').exists()
-    return {'archive_unchanged':True,'legacy_not_certified':True}
+        assert srv[1][0]
+        return {'http_requests':len(srv[1]),'candidates':len(out[0]['found'][0]['candidates'])}
 
 
 def _register_document_batch(root):
@@ -822,9 +788,95 @@ def _register_document_batch(root):
     from demiflow.collect.document_library import DocumentLibrary
     from test_runtime_v3_document_batch import rows
     library=DocumentLibrary(index_path=root/'index.sqlite',object_directory=root/'objects')
-    output=data.from_items(rows()).register_documents(request='request',output='registration',
-        library=library,batch_size=2,concurrency=1,prepare_workers=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
+    from _document_write_fixtures import document_rows
+    output=document_rows(data.from_items(rows()),library,output='registration',batch_rows=2).take_all(max_rows=1_000_000,max_bytes=1024**3)
     assert len(output)==2 and all(r['registration']['status']=='ok' for r in output)
     for i,row in enumerate(output):
         assert library.lookup('https://fixture.invalid/'+str(i),max_bytes=1024,max_document_bytes=4096)['document_ref']==row['registration']['document_ref']
     return {'registered':len(output),'batch_size':2}
+
+
+def _management_cases():
+    from demiflow import data
+    from demiflow.execution import RunContext
+    from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+    from test_training_dataset_action import recipe
+    return [
+        Case('run-context-start-resume-report', ('RunContext.start', 'RunContext.resume', 'RunContext.report'),
+             'management', _run_context_lifecycle, self_managed=True),
+        Case('run-context-cancel', ('RunContext.cancel',), 'management', _run_context_cancel,
+             requires_execution=False, self_managed=True),
+        Case('resume-invalid-identity', ('RunContext.resume',), 'management', lambda r: RunContext.resume('not-a-ref'),
+             (TypeError,), 'RunRef', False, 'negative'),
+        Case('cancel-invalid-identity', ('RunContext.cancel',), 'management', _bad_cancel,
+             (RecoveryContractError,), 'identity', False, 'negative'),
+        Case('start-invalid-execution', ('RunContext.start',), 'management', lambda r: RunContext.start(r/'bad',execution=object()),
+             (TypeError,), 'ExecutionConfig', False, 'negative'),
+        Case('training-and-two-selections', ('Dataset.fit', 'FitRef.select'), 'models', _managed_fit,
+             self_managed=True),
+        Case('fit-invalid-recipe', ('Dataset.fit',), 'models', lambda r: _ds().fit(recipe=None),
+             (TypeError, ValueError), 'TrainingRecipe', False, 'negative'),
+        Case('select-unsaved-step', ('FitRef.select',), 'models',
+             lambda r: data.from_items([{'x':1}]).fit(recipe=recipe()).select(steps=[2]),
+             (ValueError,), 'save_steps', False, 'negative'),
+    ]
+
+
+def _run_context_lifecycle(root):
+    import pytest
+    from demiflow import data
+    from demiflow.execution import RunContext
+    from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
+    class Interrupted(Exception):
+        pass
+    original = DataflowCheckpointCoordinator.commit
+    def interrupt(coordinator, *args, **kwargs):
+        result = original(coordinator, *args, **kwargs)
+        if not result.cut.final:
+            raise Interrupted('after original nonfinal ACK')
+        return result
+    limits = {'checkpoint_rows': 2, 'checkpoint_interval_ms': 60000}
+    with pytest.raises(Interrupted):
+        with RunContext.start(root/'run', limits=limits) as run:
+            reference = run.ref
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(DataflowCheckpointCoordinator, 'commit', interrupt)
+                data.range(8).run()
+    before = (run.directory/'run.sqlite').read_bytes()
+    report = run.report(detail='summary')
+    assert report['native_facts']['actions']
+    assert (run.directory/'run.sqlite').read_bytes() == before
+    with RunContext.resume(reference) as resumed:
+        before_commits = resumed.journal.execution_commits('action-1')
+        assert before_commits and all(item['status']=='acked' for item in before_commits)
+        recovered = data.range(8).run()
+        assert resumed.ref == reference and resumed.attempt == 2
+        assert resumed.journal.execution_commits('action-1')[:len(before_commits)] == before_commits
+    assert recovered.completion == 'source_exhausted' and recovered.committed_output_rows == 8
+    return {'native_scopes':[str(root/'run')], 'confirmed_output_rows':8, 'same_run':True}
+
+
+def _run_context_cancel(root):
+    import pytest
+    from demiflow.execution import RunContext
+    from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+    with pytest.raises(RecoveryContractError, match='cancellation'):
+        with RunContext.start(root/'run') as run:
+            assert RunContext.cancel(run.ref)
+            run.check_stop()
+    assert run.journal.execution_status()['status'] == 'cancelled'
+    return {'status':'cancelled', 'business_started':False}
+
+
+def _bad_cancel(root):
+    from dataclasses import replace
+    from demiflow.execution import current_run, RunContext
+    return RunContext.cancel(replace(current_run().ref, run_id='wrong-original-run'))
+
+
+def _managed_fit(root):
+    # The owned training program runs in a real allocated child process; its
+    # original test also verifies model reuse and actual process cleanup proof.
+    from test_training_dataset_action import test_managed_trainer_runs_in_an_allocated_process
+    test_managed_trainer_runs_in_an_allocated_process(root)
+    return {'native_scopes':[str(root/'run')], 'selected_steps':[1,3], 'process_verified':True}

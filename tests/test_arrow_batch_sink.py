@@ -1,3 +1,4 @@
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import lance
 import pyarrow as pa
 import pytest
@@ -20,7 +21,7 @@ def test_arrow_sink_preserves_exact_scan_global_batches_and_nested_values(tmp_pa
         result = batch.append_column('batch_n', values)
         yield result.slice(0, 1).to_batches()[0]
         yield result.slice(1)
-    with data.local_execution(workers=2, worker_mode=mode, batch_rows=3, temp_directory=str(tmp_path)) as session:
+    with _local_execution(workers=2, worker_mode=mode, batch_rows=3, temp_directory=str(tmp_path)) as session:
         data.read_lance(source, version=1, filter='false' if empty else 'id >= 1', limit=6, batch_size=2).map_batches(
             callback, batch_format='pyarrow', fn_kwargs={'factor': 2}).write_lance(target, mode='create', schema=output_schema)
         journal = RunJournal(session.run_ref.directory)
@@ -50,7 +51,7 @@ def test_arrow_callback_failure_does_not_publish_or_retry(tmp_path):
     # Catching the callback locally must not turn its incomplete action into a
     # successful enclosing native run. Preserve both failure boundaries.
     with pytest.raises(RecoveryContractError, match='unconfirmed actions'):
-        with data.local_execution(workers=1, worker_mode='thread', temp_directory=str(tmp_path)) as session:
+        with _local_execution(workers=1, worker_mode='thread', temp_directory=str(tmp_path)) as session:
             with pytest.raises(ValueError, match='deliberate callback failure'):
                 data.read_lance(source, version=1).map_batches(fail, batch_size=2, batch_format='pyarrow').write_lance(
                     target, mode='overwrite', expected_version=1, schema=table.schema)
@@ -114,7 +115,7 @@ def test_v3_public_arrow_batches_cross_fragments_without_row_conversions(tmp_pat
         # Expanded rows inherit the last original position and a distinct ID.
         yield transformed.slice(len(batch) - 1, 1)
 
-    with data.local_execution(workers=2, worker_mode='thread', partitions=2,
+    with _local_execution(workers=2, worker_mode='thread', partitions=2,
                               batch_rows=6, temp_directory=str(tmp_path)):
         receipt = data.read_lance(source, version=1, columns=['id', 'blob'], batch_size=3).map_batches(
             expand, batch_size=6, batch_format='pyarrow', zero_copy_batch=zero_copy).write_lance(
@@ -146,7 +147,7 @@ def test_mapped_arrow_refuses_oversized_output_without_lance_publication(tmp_pat
         return pa.table({'blob': [b'x' * 16384] * len(batch)})
 
     with pytest.raises(DataflowError) as raised:
-        with RunContext.start(tmp_path / 'run', limits={'max_row_bytes': 4096}), data.local_execution():
+        with RunContext.start(tmp_path / 'run', limits={'max_row_bytes': 4096}), _local_execution():
             data.read_lance(source, version=1).map_batches(
                 too_large, batch_size=2, batch_format='pyarrow').write_lance(target, mode='create', schema=schema)
     assert raised.value.code == 'BUDGET_EXCEEDED'

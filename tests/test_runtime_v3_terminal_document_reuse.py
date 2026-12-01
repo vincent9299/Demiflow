@@ -1,4 +1,5 @@
 """One real terminal document feeds the original spool and live transport."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow.execution.contracts import record_codec
 from collections import Counter
 import math
@@ -54,7 +55,7 @@ def test_public_rows_and_final_replay_keep_original_document_and_ack(tmp_path, m
     with pytest.raises(Interrupted, match='after final action ACK'):
         with RunContext.start(tmp_path / 'run', limits=limits) as run:
             reference = run.ref
-            with data.local_execution(workers=2, worker_mode='thread'):
+            with _local_execution(workers=2, worker_mode='thread'):
                 actual = list(flow().iter_rows())
             assert actual == [project(row) for row in rows]
             assert all(type(row['value']) is tuple and type(row['value'][1]) is bytes
@@ -64,7 +65,7 @@ def test_public_rows_and_final_replay_keep_original_document_and_ack(tmp_path, m
             raise Interrupted('after final action ACK, before run completion')
     assert len(documents) == len(rows)
     before = dict(encodings)
-    with RunContext.resume(reference) as run, data.local_execution(workers=2, worker_mode='thread'):
+    with RunContext.resume(reference) as run, _local_execution(workers=2, worker_mode='thread'):
         assert list(flow().iter_rows()) == actual
         assert run.journal.execution_commits('action-1') == commits
     assert dict(encodings) == before and len(documents) == len(rows)

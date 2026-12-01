@@ -2,11 +2,7 @@
 from importlib import import_module as _import_module
 
 __all__ = [
-    'require',
     'schema',
-    'add_lance_columns',
-    'ensure_lance_vector_index',
-    'local_execution',
     'from_items',
     'from_iter',
     'read_records',
@@ -23,7 +19,6 @@ __all__ = [
     'read_sql',
     'read_datasource',
     'read_lance',
-    'read_document_receipts',
     "FitRef",
     "ModelSelection",
     "TrainingRecipe",
@@ -55,15 +50,12 @@ _EXPORTS = {
     **{name: (".aggregate", name) for name in (
         "AbsMax", "AggregateFnV2", "Count", "Max", "Mean", "Min", "Std", "Sum",
     )},
-    "require": (".guards", "require"),
     "schema": ("..lance.schema", "schema"),
-    "local_execution": ('demiflow.execution.pipeline.local_kernel', "local_execution"),
-    **{name: ("..lance", name) for name in ("add_lance_columns", "ensure_lance_vector_index")},
     **{name: (".read_api", name) for name in (
         "from_items", "from_iter", "read_records", "range",
         "from_arrow", "from_numpy", "from_pandas", "read_parquet", "read_json", "read_csv",
         "read_text", "read_binary_files", "read_images", "read_sql", "read_datasource",
-        "read_lance", "read_document_receipts",
+        "read_lance",
     )},
 }
 

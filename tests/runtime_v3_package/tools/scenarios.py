@@ -1,7 +1,7 @@
 # Each row is a real integration test function to implement, not a mock-only gate.
 SCENARIOS = [
 ('no_ray_data','I01,I02,I14','Local与真实Ray公共from/read→map/filter/batch→sort/repartition/shuffle→全部terminal，import hook阻止ray.data且记录execute_action/plan_id','仅函数存在或_new_graph测试绿但默认Pipeline还走旧路径必须失败','local,ray'),
-('api_matrix','I01,I09,I14','枚举plan.api全部公开入口；有效入口有正向语义例和错误参数例，4退役入口拒绝','任何新增公开入口未映射或take_all超过limit却截断均失败','local,ray'),
+('api_matrix','I01,I09,I14','枚举plan.api全部公开入口；有效入口有正向语义例和错误参数例，所有目标退役入口逐项拒绝，保原入口去向与新增入口完整集合','任何新增公开入口未映射或take_all超过limit却截断均失败','local,ray'),
 ('shared_diamond','I05,I07','一个有计数效果的共享上游分两支后union/join；同一函数两次独立调用作对照','共享源一次而union两份输出，独立调用不能被去重','local,ray'),
 ('incremental_first_row','I03,I06','可seek慢来源首行后阻塞后续；下游第一条应在来源耗尽前到达','统一chain仍capture完整来源才启动下游必须失败','local,ray'),
 ('three_exchange_modes','I03,I05','同一图分别memory/durable/sealed，验证发布/读取/成功seal/空scope/失败scope','durable增量不能等finalcut；失败producer不能seal','local,ray'),

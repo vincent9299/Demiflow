@@ -29,14 +29,17 @@ def workspace_bytes(configuration):
 
 
 def with_publication_workspace(kernel, publication_bytes):
-    """Bind the terminal's selected workspace for serial publication."""
+    """Select this occurrence's sealed workspace within the shared serial grant."""
     from dataclasses import replace
     if FIELD not in kernel.configuration:
         return kernel
     from demiflow.execution.contracts.dataflow import thaw_json
     config = thaw_json(kernel.configuration)
     maximum = workspace_bytes(config)
-    if not config.get('publication_min_bytes', maximum) <= publication_bytes <= maximum:
+    if type(publication_bytes) is not int or publication_bytes <= 0:
+        raise DataflowError('INVALID_CONTRACT', 'publication grant must be positive integer bytes')
+    publication_bytes = min(publication_bytes, maximum)
+    if not config.get('publication_min_bytes', maximum) <= publication_bytes:
         raise DataflowError('INVALID_CONTRACT', 'physical publication workspace exceeds declared range')
     config[FIELD]['resident_bytes'] = publication_bytes
     return replace(kernel, configuration=config)
@@ -45,6 +48,21 @@ def with_publication_workspace(kernel, publication_bytes):
 def phased(configuration):
     workspace_bytes(configuration)
     return configuration.get(FIELD, {}).get('schema') == PHASE_SCHEMA
+
+
+def driver_workspace_bytes(graph):
+    """Interpret the sealed peak of serial driver operations, without domain dispatch.
+
+    This grant always coexists with workers and publication. The original run
+    account serializes its borrowers; no phase may reuse these bytes.
+    """
+    maximum = 0
+    for node in graph.nodes:
+        size = node.kernel.configuration.get('driver_workspace_bytes', 0)
+        if type(size) is not int or not 0 <= size < 2**63:
+            raise DataflowError('INVALID_CONTRACT', 'Driver workspace must be finite sealed bytes')
+        maximum = max(maximum, size)
+    return maximum
 
 
 class PublicationReservation:
@@ -62,14 +80,18 @@ class PublicationReservation:
         self.scoped = bool(self.bytes) and all(phased(n.kernel.configuration) for n in terminals)
         occurrences = {n.occurrence_id for n in terminals}
         self.stages = frozenset(s.stage_id for s in stages if occurrences.intersection(s.occurrences))
-        base = max(1, min(bounds.max_control_bytes, bounds.max_resident_bytes // 8))
+        self.operation_bytes = driver_workspace_bytes(graph)
+        base = max(1, min(bounds.max_control_bytes, bounds.max_resident_bytes // 8)) + self.operation_bytes
         if declared is not None and self.bytes:
             # The selected layout seals its driver grant inside control_reserved_bytes.
-            self.bytes = declared - base
+            selected = declared - base
+            if not 0 < selected <= self.bytes:
+                raise DataflowError('INVALID_CONTRACT', 'publication reservation exceeds original graph range')
+            self.bytes = selected
             for node in terminals:
                 with_publication_workspace(node.kernel, self.bytes)
         self.maximum = base + self.bytes if declared is None else declared
-        if self.bytes and self.maximum < base + self.bytes:
+        if self.maximum < base + self.bytes:
             raise DataflowError('INVALID_CONTRACT', 'publication workspace lacks its original reservation')
         self.base = self.maximum - self.bytes
 

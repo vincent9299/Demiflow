@@ -3,6 +3,7 @@
 This is single-host CPU/GPU separation, not a multi-host or throughput claim.
 The gate is reached only after real CUDA computation on every original grant.
 """
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 import os
 from pathlib import Path
@@ -138,7 +139,7 @@ def test_four_physical_gpu_workers_overlap_and_release(tmp_path, four_gpus, mode
     def execute():
         nonlocal thread
         with RunContext.start(tmp_path/'run', limits=_limits(memory_bytes=12*1024**3,
-                timeout_s=120)) as run, data.local_execution(workers=12, worker_mode='process',
+                timeout_s=120)) as run, _local_execution(workers=12, worker_mode='process',
                     partitions=1, memory_bytes=12*1024**3):
             thread = threading.Thread(target=observe_original_grants, args=(run.ref,), daemon=True)
             thread.start()

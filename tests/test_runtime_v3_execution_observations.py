@@ -1,4 +1,5 @@
 """Public diagnostics bind to real worker events, not planned or legacy tasks."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import os
 import threading
 from types import SimpleNamespace
@@ -13,7 +14,7 @@ def identity(row):
 
 
 def test_real_worker_identity_stage_counts_and_admitted_bounds(tmp_path):
-    with data.local_execution(workers=2) as session:
+    with _local_execution(workers=2) as session:
         plan = data.from_items([{'i': i} for i in range(3)]).map(identity)
         result = plan.take_all(max_rows=1_000_000, max_bytes=1024**3)
         facts = plan.execution_metadata().diagnostics
@@ -33,7 +34,7 @@ def test_failed_business_status_is_not_overwritten_by_cleanup_cancel(tmp_path):
     def fail(row):
         raise ValueError('observed business failure')
     with pytest.raises(ValueError, match='observed business failure'):
-        with RunContext.start(tmp_path / 'run') as run, data.local_execution() as session:
+        with RunContext.start(tmp_path / 'run') as run, _local_execution() as session:
             plan = data.from_items([{'i': 1}]).map(fail)
             try:
                 plan.take_all(max_rows=1_000_000, max_bytes=1024**3)
@@ -44,7 +45,7 @@ def test_failed_business_status_is_not_overwritten_by_cleanup_cancel(tmp_path):
 
 
 def test_early_terminal_completion_reports_actual_prefix_stop(tmp_path):
-    with data.local_execution() as session:
+    with _local_execution() as session:
         assert data.range(10000).map(identity).take(1)[0]['id'] == 0
         assert session.stats['status'] == 'closed_early'
         assert session.stats['state'] == 'succeeded'

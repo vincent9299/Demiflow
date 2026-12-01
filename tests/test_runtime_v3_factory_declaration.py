@@ -1,4 +1,5 @@
 """Factory construction bindings cannot hide borrowed caller-owned state."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from collections.abc import Mapping
 
 import pytest
@@ -46,7 +47,7 @@ def test_new_only_factory_constructor_state_is_checked_without_user_code(keyword
 @pytest.mark.parametrize('keyword', [False, True])
 def test_new_only_factory_keeps_actual_shared_identity_and_lifecycle(tmp_path, keyword):
     shared = []
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution(worker_mode='thread'):
+    with RunContext.start(tmp_path / 'run') as run, _local_execution(worker_mode='thread'):
         result = data.from_items([{'id': 1}]).map(NewOnlyFactory, execution='thread',
             callable_scope='worker', **_arguments(shared, keyword)).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert result == [{'id': 1, 'shared_identity': id(shared)}]

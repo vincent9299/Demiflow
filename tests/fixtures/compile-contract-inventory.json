@@ -15,7 +15,7 @@
    "VectorSearch",
    "VectorSearchOp"
   ],
-  "execution.plan_facts": [
+  "execution.operator_bindings.passive_facts": [
    "AgentMapOp",
    "BoundMapOp",
    "Count",
@@ -30,11 +30,11 @@
    "PredictOp",
    "PromptActor",
    "ReadLocalObject",
-   "RegisterDocumentsOp",
    "SearchWeb",
    "SearchWebOp",
    "VectorSearchOp"
   ],
+  "execution.plan_facts": [],
   "planning.compiler": [
    "AggregateOp",
    "BoundMapOp",
@@ -264,6 +264,9 @@
    "descending": [
     "execution/kernels/ordering.py"
    ],
+   "driver_workspace_bytes": [
+    "execution/scheduler/dataflow_publication_budget.py"
+   ],
    "execution": [
     "execution/kernels/operator.py",
     "execution/pipeline/run_context.py",
@@ -279,6 +282,9 @@
     "planning/dataflow_place.py",
     "planning/dataflow_single_worker.py",
     "planning/dataflow_thread_fusion.py"
+   ],
+   "fixed_input_batch_rows": [
+    "planning/dataflow_compile.py"
    ],
    "fixed_worker_min_bytes": [
     "execution/worker/checkpoint_budget.py",
@@ -403,11 +409,13 @@
    ],
    "max_requests": [
     "execution/operator_bindings/dataflow_embedding_journal.py",
-    "execution/operator_bindings/dataflow_prompt_journal.py",
-    "execution/outputs/object_sink.py"
+    "execution/operator_bindings/dataflow_prompt_journal.py"
    ],
    "max_rows": [
     "execution/contracts/relational_region.py"
+   ],
+   "model": [
+    "execution/operator_bindings/driver_model_records.py"
    ],
    "monitor_schemas": [
     "planning/dataflow_training.py"
@@ -439,6 +447,7 @@
     "execution/kernels/relational_region.py",
     "execution/operator_bindings/dataflow_models.py",
     "execution/outputs/write_operator.py",
+    "execution/outputs/write_projection.py",
     "planning/dataflow_configuration.py"
    ],
    "on": [
@@ -452,6 +461,9 @@
     "operators/relational_region.py",
     "planning/dataflow_place.py",
     "planning/dataflow_relational_regions.py"
+   ],
+   "options": [
+    "execution/operator_bindings/driver_model_records.py"
    ],
    "ordered": [
     "execution/action_driver/dataflow.py",
@@ -483,9 +495,6 @@
    ],
    "parent": [
     "planning/dataflow_training.py"
-   ],
-   "partition_id": [
-    "execution/outputs/sinks.py"
    ],
    "payload_columns": [
     "execution/sources/source_readers.py"
@@ -528,6 +537,12 @@
    "reducer_kwargs": [
     "execution/kernels/relational.py"
    ],
+   "reference_kind": [
+    "execution/outputs/write_projection.py"
+   ],
+   "request_budgets": [
+    "execution/operator_bindings/request_budgets.py"
+   ],
    "request_policy_ref": [
     "execution/contracts/request_shares.py",
     "execution/operator_bindings/work.py",
@@ -554,8 +569,7 @@
     "execution/journal/dataflow_model_observations.py",
     "execution/operator_bindings/dataflow_models.py",
     "execution/operator_bindings/dataflow_routed_prompt.py",
-    "execution/operator_bindings/model_request_sender.py",
-    "execution/seal/history.py"
+    "execution/operator_bindings/model_request_sender.py"
    ],
    "row_result": [
     "execution/kernels/operator.py",
@@ -596,8 +610,8 @@
    "sink_id": [
     "execution/action_driver/dataflow.py",
     "execution/checkpoint/coordinator.py",
+    "execution/checkpoint/drained.py",
     "execution/outputs/checkpoint_evidence.py",
-    "execution/outputs/sinks.py",
     "execution/worker/dataflow_graph_runner.py",
     "execution/worker/snapshot.py",
     "planning/dataflow_training.py"
@@ -635,10 +649,12 @@
     "operators/relational_region.py"
    ],
    "target": [
+    "execution/outputs/material_batches.py",
     "execution/outputs/write_batches.py",
     "execution/outputs/write_projection.py"
    ],
    "target_kind": [
+    "execution/outputs/write_batches.py",
     "planning/dataflow_compile.py"
    ],
    "target_num_rows_per_block": [
@@ -840,8 +856,6 @@
    "group_batches",
    "lance_lookup",
    "map_search_web",
-   "register_documents",
-   "register_documents_batch",
    "search_vectors"
   ],
   "registered_operators_without_traits": [],
@@ -849,15 +863,10 @@
    "EmbeddingMapOp": [
     "batch",
     "model"
-   ],
-   "RegisterDocumentsBatchOp": [
-    "batch",
-    "model"
    ]
   },
   "runtime_kinds_not_registered_anywhere": [
    "aggregate",
-   "document",
    "fetch"
   ],
   "runtime_kinds_registered_as_sources": [
@@ -915,10 +924,6 @@
    [
     "map_search_web",
     "map_search_web"
-   ],
-   [
-    "register_documents",
-    "register_documents"
    ]
   ],
   "preflight_result_used": []
@@ -1185,38 +1190,6 @@
    "stream_group": false,
    "task_scoped": false
   },
-  "RegisterDocumentsBatchOp": {
-   "admitted": true,
-   "aggregate_finish": false,
-   "batch_call": true,
-   "input_finite_complete": false,
-   "input_global_ordering": false,
-   "layout_preserving": true,
-   "native_batch_membership": false,
-   "needs_instance": true,
-   "ordering_finish": false,
-   "row_call": false,
-   "row_call_uses_slot_instance": true,
-   "sealable_without_program_as_transform": true,
-   "stream_group": false,
-   "task_scoped": false
-  },
-  "RegisterDocumentsOp": {
-   "admitted": true,
-   "aggregate_finish": false,
-   "batch_call": false,
-   "input_finite_complete": false,
-   "input_global_ordering": false,
-   "layout_preserving": false,
-   "native_batch_membership": false,
-   "needs_instance": true,
-   "ordering_finish": false,
-   "row_call": true,
-   "row_call_uses_slot_instance": true,
-   "sealable_without_program_as_transform": true,
-   "stream_group": false,
-   "task_scoped": false
-  },
   "RenameColumnsOp": {
    "admitted": true,
    "aggregate_finish": false,
@@ -1406,22 +1379,6 @@
    "row_call": false,
    "row_call_uses_slot_instance": false,
    "sealable_without_program_as_transform": true,
-   "stream_group": false,
-   "task_scoped": false
-  },
-  "document": {
-   "admitted": true,
-   "aggregate_finish": false,
-   "batch_call": false,
-   "input_finite_complete": false,
-   "input_global_ordering": false,
-   "layout_preserving": false,
-   "native_batch_membership": false,
-   "needs_instance": true,
-   "ordering_finish": false,
-   "row_call": true,
-   "row_call_uses_slot_instance": true,
-   "sealable_without_program_as_transform": false,
    "stream_group": false,
    "task_scoped": false
   },
@@ -1745,38 +1702,6 @@
    "stream_group": false,
    "task_scoped": false
   },
-  "register_documents": {
-   "admitted": false,
-   "aggregate_finish": false,
-   "batch_call": false,
-   "input_finite_complete": false,
-   "input_global_ordering": false,
-   "layout_preserving": false,
-   "native_batch_membership": false,
-   "needs_instance": false,
-   "ordering_finish": false,
-   "row_call": false,
-   "row_call_uses_slot_instance": false,
-   "sealable_without_program_as_transform": true,
-   "stream_group": false,
-   "task_scoped": false
-  },
-  "register_documents_batch": {
-   "admitted": false,
-   "aggregate_finish": false,
-   "batch_call": false,
-   "input_finite_complete": false,
-   "input_global_ordering": false,
-   "layout_preserving": false,
-   "native_batch_membership": false,
-   "needs_instance": false,
-   "ordering_finish": false,
-   "row_call": false,
-   "row_call_uses_slot_instance": false,
-   "sealable_without_program_as_transform": true,
-   "stream_group": false,
-   "task_scoped": false
-  },
   "run": {
    "admitted": false,
    "aggregate_finish": false,
@@ -1928,18 +1853,6 @@
     "remote_api",
     false
    ],
-   "register_documents": [
-    "adapter",
-    "journaled",
-    "io",
-    false
-   ],
-   "register_documents_batch": [
-    "adapter",
-    "journaled",
-    "io",
-    false
-   ],
    "search_vectors": [
     "adapter",
     "journaled",
@@ -2043,18 +1956,6 @@
     "none",
     "pure",
     "cpu",
-    false
-   ],
-   "RegisterDocumentsBatchOp": [
-    "adapter",
-    "journaled",
-    "io",
-    false
-   ],
-   "RegisterDocumentsOp": [
-    "adapter",
-    "journaled",
-    "io",
     false
    ],
    "RenameColumnsOp": [
@@ -2212,20 +2113,6 @@
     ],
     "kernel_symbol": "demiflow.execution.kernels.ordering:build_sort_runs"
    },
-   "RegisterDocumentsBatchOp": {
-    "compiler_symbol": "demiflow.planning.dataflow_compile:compile_kernel_spec",
-    "inputs": [
-     "main"
-    ],
-    "kernel_symbol": "demiflow.execution.kernels.dataflow:invoke_batch"
-   },
-   "RegisterDocumentsOp": {
-    "compiler_symbol": "demiflow.planning.dataflow_compile:compile_kernel_spec",
-    "inputs": [
-     "main"
-    ],
-    "kernel_symbol": "demiflow.execution.kernels.dataflow:invoke_unary"
-   },
    "RenameColumnsOp": {
     "compiler_symbol": "demiflow.planning.dataflow_compile:compile_kernel_spec",
     "inputs": [
@@ -2330,20 +2217,6 @@
      "main"
     ],
     "kernel_symbol": "demiflow.execution.operator_bindings.dataflow_models:bind_model_services"
-   },
-   "register_documents": {
-    "compiler_symbol": "demiflow.planning.dataflow_compile:compile_kernel_spec",
-    "inputs": [
-     "main"
-    ],
-    "kernel_symbol": "demiflow.execution.kernels.dataflow:invoke_unary"
-   },
-   "register_documents_batch": {
-    "compiler_symbol": "demiflow.planning.dataflow_compile:compile_kernel_spec",
-    "inputs": [
-     "main"
-    ],
-    "kernel_symbol": "demiflow.execution.kernels.dataflow:invoke_batch"
    },
    "search_vectors": {
     "compiler_symbol": "demiflow.planning.dataflow_compile:compile_kernel_spec",
@@ -2463,13 +2336,11 @@
   "runtime.batch_instance_kinds": [
    "EmbeddingMapOp",
    "MapBatchesOp",
-   "RegisterDocumentsBatchOp",
    "embedding"
   ],
   "runtime.batch_kinds": [
    "EmbeddingMapOp",
-   "MapBatchesOp",
-   "RegisterDocumentsBatchOp"
+   "MapBatchesOp"
   ],
   "runtime.batch_membership_kinds": [
    "EmbeddingMapOp",
@@ -2484,12 +2355,9 @@
    "FlatMapOp",
    "MapBatchesOp",
    "MapOp",
-   "RegisterDocumentsBatchOp",
-   "RegisterDocumentsOp",
    "SearchWebOp",
    "VectorSearchOp",
    "agent",
-   "document",
    "embedding",
    "fetch",
    "prompt"
@@ -2509,8 +2377,6 @@
    "RandomSampleOp",
    "RandomShuffleOp",
    "RandomizeBlockOrderOp",
-   "RegisterDocumentsBatchOp",
-   "RegisterDocumentsOp",
    "RenameColumnsOp",
    "RepartitionOp",
    "SearchWebOp",
@@ -2521,7 +2387,6 @@
    "WriteOp",
    "agent",
    "aggregate",
-   "document",
    "embedding",
    "exclude_keys",
    "fetch",
@@ -2543,7 +2408,6 @@
    "RandomSampleOp",
    "RandomShuffleOp",
    "RandomizeBlockOrderOp",
-   "RegisterDocumentsBatchOp",
    "RenameColumnsOp",
    "RepartitionOp",
    "SelectColumnsOp"
@@ -2552,12 +2416,9 @@
    "AgentMapOp",
    "DeduplicateOp",
    "EmbeddingMapOp",
-   "RegisterDocumentsBatchOp",
-   "RegisterDocumentsOp",
    "SearchWebOp",
    "VectorSearchOp",
    "agent",
-   "document",
    "embedding",
    "fetch",
    "prompt"

@@ -1,4 +1,5 @@
 """A durable producer window is not the absent consumer's one-row queue."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 
 from demiflow.execution.action_driver import services as action_services
 import pytest
@@ -50,7 +51,7 @@ def test_two_outputs_park_and_resume_before_single_row_consumer(tmp_path, monkey
     expected = [{'n': n, 'branch': branch} for n in range(2) for branch in range(2)]
     previous = []
     try:
-        with RunContext.start(tmp_path/'run', limits=limits) as run, data.local_execution(workers=1, worker_mode='process'):
+        with RunContext.start(tmp_path/'run', limits=limits) as run, _local_execution(workers=1, worker_mode='process'):
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, '_retire_phase', retire)
@@ -58,7 +59,7 @@ def test_two_outputs_park_and_resume_before_single_row_consumer(tmp_path, monkey
             previous = run.journal.execution_commits('action-1')
     except Interrupted:
         assert interrupt and observed
-        with RunContext.resume(ref) as run, data.local_execution(workers=1, worker_mode='process'):
+        with RunContext.resume(ref) as run, _local_execution(workers=1, worker_mode='process'):
             previous = run.journal.execution_commits('action-1')
             actual = pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
             current = run.journal.execution_commits('action-1')

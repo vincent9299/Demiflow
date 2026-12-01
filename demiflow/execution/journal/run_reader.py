@@ -113,7 +113,7 @@ def open_journal(directory, *, timeout=1.0, max_bytes=JOURNAL_BYTES, cached_stat
 
 
 @contextmanager
-def read_run(directory, *, timeout=1.0, deadline=None, transaction=True):
+def read_run(directory, *, timeout=1.0, deadline=None, transaction=True, cached_statements=None):
     """One short read transaction over a journal, as a :class:`RunReader`.
 
     ``deadline`` (``time.monotonic()`` value) interrupts a long statement.
@@ -125,7 +125,7 @@ def read_run(directory, *, timeout=1.0, deadline=None, transaction=True):
         identity = path.stat(follow_symlinks=False)
     except OSError as exc:
         raise RunReadError('Run journal unavailable') from exc
-    with closing(open_journal(directory, timeout=timeout)) as db:
+    with closing(open_journal(directory, timeout=timeout, cached_statements=cached_statements)) as db:
         opened = path.stat(follow_symlinks=False)
         if (opened.st_dev, opened.st_ino) != (identity.st_dev, identity.st_ino):
             raise RunReadError('Run journal identity changed while opening')
@@ -158,7 +158,10 @@ def read_run_call_evidence(directory, run_id, reference, *, deadline=None):
     with read_run(root, deadline=cutoff if deadline is None else min(deadline, cutoff)) as reader:
         if reader.manifest_identity()['run_id'] != run_id:
             raise RunReadError('Evidence belongs to a different run', code='invalid_request')
-        return ref.stored_document(reader.db, max_bytes=1024**2)
+        from .request_history import HistoryPosition
+        from .request_history_read import read_attempt_component
+        return json.loads(read_attempt_component(reader.db,
+            HistoryPosition(ref.journal_path, ref.request_id, ref.attempt), ref.kind, max_bytes=1024**2))
 
 
 def fit_table_prefix(attempt, action_id):
@@ -670,9 +673,25 @@ class RunReader:
             raise RunReadError('Invalid recorded result reference')
         if result is not None and result.get('write_fact') is not None:
             pointer = result['write_fact']
-            if (type(pointer) is not dict or set(pointer) != {'parent_action_id', 'occurrence_id', 'scope_id', 'commit_id', 'ordinal'}
-                    or pointer['occurrence_id'] != action_id):
+            if type(pointer) is not dict or set(pointer) != {'parent_action_id', 'occurrence_id', 'scope_id', 'commit_id', 'ordinal'}:
                 raise RunReadError('Invalid original graph-write result pointer')
+            occurrence = pointer['occurrence_id']
+            if occurrence != action_id:
+                # A v3 report permission is not a compiled occurrence. Only
+                # the original, immutable target grant may bind those names;
+                # never infer this from a URI, a result pointer or existence.
+                binding = self.db.execute('SELECT substr(CAST(document AS BLOB),1,?) '
+                    'FROM runtime_sources WHERE action_id=?',
+                    (MAX_DOCUMENT_BYTES + 1, pointer['parent_action_id'] + '-write-target-grants')).fetchone()
+                if binding is None or len(binding[0]) > MAX_DOCUMENT_BYTES:
+                    raise RunReadError('Graph-write report permission has no original target grant')
+                grants = _bounded_object(binding[0])
+                grant = grants.get(occurrence) if type(grants) is dict else None
+                output = grant.get('output') if type(grant) is dict else None
+                if (type(output) is not dict or output.get('permission_ref') != action_id
+                        or output.get('occurrence_id') != occurrence or output.get('node_id') != occurrence
+                        or output.get('parent_action_id') != pointer['parent_action_id']):
+                    raise RunReadError('Graph-write report permission differs from its original occurrence')
             fact = _ReadonlyJournal._commit(self.db, pointer['commit_id'])
             row = self.db.execute('SELECT parent_action_id,substr(CAST(declaration AS BLOB),1,65537) '
                 'FROM runtime_commit_scopes WHERE scope_id=?', (pointer['scope_id'],)).fetchone()
@@ -681,7 +700,7 @@ class RunReader:
             scope = _bounded_object(row[1])
             if (fact is None or fact['status'] != 'acked' or fact['action_id'] != pointer['scope_id']
                     or scope is None or scope.get('schema') != 'demiflow.write.v1'
-                    or scope.get('node_id') != action_id or scope['request']['ordinal'] != pointer['ordinal']):
+                    or scope.get('node_id') != occurrence or scope['request']['ordinal'] != pointer['ordinal']):
                 raise RunReadError('Graph-write result has no matching original ACK')
             evidence = dict(kind='graph_write', attempt=retained or selected_attempt, **pointer)
         current_state = self.document('execution_state', _STATE_BYTES) or {}
@@ -1717,3 +1736,87 @@ def gc_recovery_roots(journal, *, max_document_bytes):
             if len(json.dumps(values).encode()) > max_document_bytes:
                 raise UnprovenGC('Recovery root projection exceeds the original control bound')
         yield from values
+
+
+def read_confirmed_write_material(run_ref, reference, *, max_bytes, memory_admission, deadline=None):
+    """Authenticate one exact original graph-write ACK for a read-only material.
+
+    ``run_ref`` explicitly selects the producer run. ``reference`` is the
+    closed per-selected-row descriptor; it supplies no authority by itself.
+    Reads use original primary keys and bounded single documents, not history
+    scans. The caller checks each actual decode peak against its current grant.
+    No writer, recovery attempt, domain factory or publication is constructed.
+    """
+    from demiflow.execution.contracts.recovery_contract import RunRef, identifier
+    from demiflow.execution.contracts.write_material import MATERIAL_SCHEMA, material_reference
+    from demiflow.execution.contracts.record_codec import metadata_bytes, raw_workspace
+    if (type(run_ref) is not RunRef or type(max_bytes) is not int or not 0 < max_bytes <= MAX_DOCUMENT_BYTES
+            or not callable(memory_admission)):
+        raise RunReadError('Invalid original material read contract', code='invalid_request')
+    identifier(run_ref.run_id)
+    ref = material_reference(reference, row=True)
+    if reference['run_id'] != run_ref.run_id:
+        raise RunReadError('Material belongs to a different producer run', code='invalid_request')
+    expected = {key: value for key, value in reference.items() if key != 'index'}
+    expected['schema'] = MATERIAL_SCHEMA
+    # The original reader uses a 2 MiB page cache. Disable statement caching;
+    # its one connection/query frame and the bounded reference metadata remain
+    # charged alongside each raw/decode workspace in the caller's same grant.
+    retained = 2 * 1024**2 + 65536 + 2 * metadata_bytes(reference)
+    memory_admission(retained)
+    with read_run(run_ref.directory, deadline=deadline, cached_statements=0) as reader:
+        def one(sql, args=()):
+            # SQLite's returned BLOB and Python bytes can coexist. This check
+            # precedes execute/fetch; actual decode admission follows below.
+            memory_admission(retained + 2 * (max_bytes + 1))
+            row = reader.db.execute(sql, (max_bytes + 1, *args)).fetchone()
+            if row is None or type(row[0]) is not bytes or len(row[0]) > max_bytes:
+                raise RunReadError('Original material confirmation is absent or exceeds its byte bound')
+            raw = row[0]
+            memory_admission(retained + raw_workspace(raw, typed=False))
+            return _bounded_object(raw)
+        configuration = one('SELECT ' + _TEXT_BYTES + ' FROM runtime_identity WHERE singleton=1')
+        if configuration.get('run_id') != run_ref.run_id:
+            raise RunReadError('Producer journal differs from the original RunRef')
+        del configuration
+        scope = reference['action_id']
+        committed = reader.db.execute('SELECT action_id,status FROM runtime_commits WHERE commit_id=?',
+                                      (reference['origin'],)).fetchone()
+        if committed != (scope, 'acked'):
+            raise RunReadError('Material has no original scope ACK')
+        declaration = one('SELECT substr(CAST(declaration AS BLOB),1,?) FROM runtime_commit_scopes WHERE scope_id=?',
+                          (scope,))
+        if (declaration.get('schema') != 'demiflow.write.v1' or declaration.get('sink_id') != reference['sink_id']
+                or declaration.get('node_id') != reference['sink_id'] or declaration.get('no_effect') is not None
+                or declaration.get('request', {}).get('scope') != 'batch'):
+            raise RunReadError('Material does not belong to an original publishing WriteOp scope')
+        batch = declaration.get('batch')
+        if type(batch) is not dict or batch.get('finish') is not False:
+            raise RunReadError('Material has no original selected batch')
+        rows, members = batch.get('rows'), batch.get('selected')
+        if (type(rows) is not int or not 0 < rows <= 65536
+                or members is not None and type(members) is not list):
+            raise RunReadError('Material has invalid original selected members')
+        previous = -1
+        for index in members or ():
+            if type(index) is not int or not previous < index < rows:
+                raise RunReadError('Material has invalid original selected members')
+            previous = index
+        selected = rows if members is None else len(members)
+        if selected != reference['rows']:
+            raise RunReadError('Material differs from original selected members')
+        request_key = declaration['request_key']
+        del declaration, batch, members
+        receipt = one('SELECT ' + _TEXT_BYTES + ' FROM runtime_receipts WHERE commit_id=? AND sink_id=?',
+                      (reference['origin'], reference['sink_id']))
+        data = receipt.get('data')
+        native = data.get('native') if type(data) is dict else None
+        if (set(receipt) != {'commit_id', 'sink_id', 'status', 'data'}
+                or receipt['commit_id'] != reference['origin'] or receipt['sink_id'] != reference['sink_id']
+                or receipt['status'] != 'committed' or type(native) is not dict
+                or set(native) != {'commit_id', 'sink_id', 'status', 'data'}
+                or native['commit_id'] != receipt['commit_id'] or native['sink_id'] != receipt['sink_id']
+                or native['status'] != 'committed' or native['data'] != expected
+                or receipt['data'].get('request_key') != request_key or receipt['data'].get('no_effect') is not None):
+            raise RunReadError('Material differs from its exact original confirmed receipt')
+    return ref

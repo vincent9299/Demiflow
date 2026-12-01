@@ -1,3 +1,4 @@
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import pytest
 from demiflow.data.api import DataAPI
 
@@ -42,7 +43,7 @@ def test_checkpoint_cached_map_failure_resume(tmp_path):
     limits = {'checkpoint_rows': 1, 'checkpoint_unconfirmed_rows': 1,
               'checkpoint_interval_ms': 60000}
     with pytest.raises(RuntimeError, match='interrupted'):
-        with RunContext.start(tmp_path / 'run', limits=limits) as run, data.local_execution(worker_mode='thread'):
+        with RunContext.start(tmp_path / 'run', limits=limits) as run, _local_execution(worker_mode='thread'):
             plan().materialize()
     assert run.journal.execution_action('action-1')['result'] is None
     assert any(c['status'] == 'acked' for c in run.journal.execution_commits('action-1'))
@@ -52,10 +53,10 @@ def test_checkpoint_cached_map_failure_resume(tmp_path):
     assert errors and any('interrupted' in path.read_text() for path in errors)
     failed_facts, failed_calls = run.journal.execution_commits('action-1'), events(log)
     with pytest.raises(RecoveryContractError, match='identity|differs'):
-        with RunContext.resume(run.ref), data.local_execution(worker_mode='thread'):
+        with RunContext.resume(run.ref), _local_execution(worker_mode='thread'):
             plan('v2').materialize()
     assert events(log) == failed_calls and run.journal.execution_commits('action-1') == failed_facts
-    with RunContext.resume(run.ref), data.local_execution(worker_mode='thread'):
+    with RunContext.resume(run.ref), _local_execution(worker_mode='thread'):
         materialized = plan().materialize()
         result = materialized.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert result == [{'i': i, 'square': i * i} for i in range(4)]
@@ -65,12 +66,12 @@ def test_checkpoint_cached_map_failure_resume(tmp_path):
     calls = events(log)
     # Completed runs are immutable; reuse the original public materialized
     # result rather than inventing another attempt of a completed RunContext.
-    with data.local_execution(worker_mode='thread'):
+    with _local_execution(worker_mode='thread'):
         assert materialized.take_all(max_rows=1_000_000, max_bytes=1024**3) == result
     assert events(log) == calls and run.journal.execution_commits('action-1') == facts
     # A new run really exercises the public result cache, independently of the
     # completed original RunRef shortcut. Existing inputs must not call again.
-    with RunContext.start(tmp_path / 'new-run'), data.local_execution(worker_mode='thread'):
+    with RunContext.start(tmp_path / 'new-run'), _local_execution(worker_mode='thread'):
         assert plan().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3) == result
     assert events(log) == calls
 
@@ -87,15 +88,15 @@ def test_checkpoint_sync_and_mixed_prefix(tmp_path):
     def rows():
         return (data.from_items([{'n': 1}, {'n': 2}])
                 .map(lambda row: {'n': row['n'] + 1}).filter(lambda row: row['n'] > 2))
-    with RunContext.start(tmp_path / 'sync'), data.local_execution(worker_mode='thread'):
+    with RunContext.start(tmp_path / 'sync'), _local_execution(worker_mode='thread'):
         assert rows().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': 3}]
-    with RunContext.start(tmp_path / 'mixed') as run, data.local_execution(worker_mode='thread'):
+    with RunContext.start(tmp_path / 'mixed') as run, _local_execution(worker_mode='thread'):
         materialized = rows().map(double, cache={'cache_dir': tmp_path / 'cache', 'version': 'v1'}).materialize()
         result = materialized.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert result == [{'n': 3, 'doubled': 6}]
     facts = run.journal.execution_commits('action-1')
     assert facts[-1]['status'] == 'acked' and facts[-1]['prepared']['sinks']['materialize']['manifest']['final']
-    with data.local_execution(worker_mode='thread'):
+    with _local_execution(worker_mode='thread'):
         assert materialized.take_all(max_rows=1_000_000, max_bytes=1024**3) == result
     assert run.journal.execution_commits('action-1') == facts
 
@@ -112,7 +113,7 @@ def test_async_checkpoint_preserves_source_context_across_feed_chunks(tmp_path, 
     # The retired stream._FEED_CHUNK hook is replaced by the actual native
     # source/batch window. Seven rows span more than one two-row window.
     with RunContext.start(tmp_path / 'run', limits={'batch_rows': 2, 'checkpoint_rows': 2,
-            'checkpoint_interval_ms': 60000}) as run, data.local_execution(worker_mode='thread', batch_rows=2):
+            'checkpoint_interval_ms': 60000}) as run, _local_execution(worker_mode='thread', batch_rows=2):
         result = (data.from_iter(partial(source_with_context, str(log))).map(echo, cache={'cache_dir': tmp_path / 'cache', 'version': 'v1'})
                   .materialize().take_all(max_rows=1_000_000, max_bytes=1024**3))
         assert current_run() is run and current_action() is None
@@ -154,26 +155,26 @@ def test_checkpoint_async_in_running_loop_resume_and_version(tmp_path):
         with pytest.raises(RuntimeError, match='failure to preserve'):
             with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 1,
                     'checkpoint_unconfirmed_rows': 1, 'checkpoint_interval_ms': 60000}) as run, \
-                    data.local_execution(worker_mode='thread'):
+                    _local_execution(worker_mode='thread'):
                 await asyncio.to_thread(plan().materialize)
         assert run.journal.execution_action('action-1')['result'] is None
         assert current_run() is None and asyncio.get_running_loop() is loop
         failed_facts, failed_calls = run.journal.execution_commits('action-1'), events(log)
         with pytest.raises(RecoveryContractError, match='identity|differs'):
-            with RunContext.resume(run.ref), data.local_execution(worker_mode='thread'):
+            with RunContext.resume(run.ref), _local_execution(worker_mode='thread'):
                 await asyncio.to_thread(plan('v2').materialize)
         assert events(log) == failed_calls and run.journal.execution_commits('action-1') == failed_facts
-        with RunContext.resume(run.ref), data.local_execution(worker_mode='thread'):
+        with RunContext.resume(run.ref), _local_execution(worker_mode='thread'):
             out = await asyncio.to_thread(plan().materialize)
             rows = await asyncio.to_thread(out.take_all, max_rows=128, max_bytes=65536)
         assert rows == [{'n': 1, 'twice': 2}, {'n': 2, 'twice': 4}]
         assert [e['value'] for e in events(log)].count(1) == 1
         calls, facts = events(log), run.journal.execution_commits('action-1')
         assert facts[-1]['status'] == 'acked' and facts[-1]['prepared']['sinks']['materialize']['manifest']['final']
-        with data.local_execution(worker_mode='thread'):
+        with _local_execution(worker_mode='thread'):
             assert await asyncio.to_thread(out.take_all, max_rows=128, max_bytes=65536) == rows
         assert events(log) == calls and run.journal.execution_commits('action-1') == facts
-        with RunContext.start(tmp_path / 'sync'), data.local_execution(worker_mode='thread'):
+        with RunContext.start(tmp_path / 'sync'), _local_execution(worker_mode='thread'):
             sync = await asyncio.to_thread(data.from_items([{'n': 3}]).materialize)
             assert await asyncio.to_thread(sync.take_all, max_rows=128, max_bytes=65536) == [{'n': 3}]
         assert current_run() is None and asyncio.get_running_loop() is loop
@@ -263,7 +264,7 @@ def test_public_sort_preserves_equal_key_order(tmp_path, workers):
     from demiflow import data
     from demiflow.execution import RunContext
     rows = [{'k': i % 7, 'i': i} for i in range(64)]
-    with RunContext.start(tmp_path/'run'), data.local_execution(workers=workers, partitions=1):
+    with RunContext.start(tmp_path/'run'), _local_execution(workers=workers, partitions=1):
         actual = data.from_items(rows).sort('k').take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert actual == sorted(rows, key=lambda row: row['k'])
 
@@ -289,7 +290,7 @@ def test_sort_and_join_cleanup_on_consumer_error(tmp_path, monkeypatch):
     def fail(state, row):
         raise RuntimeError('consumer failed')
     with pytest.raises(RuntimeError, match='consumer failed'):
-        with RunContext.start(tmp_path / 'run') as run, data.local_execution(worker_mode='thread'):
+        with RunContext.start(tmp_path / 'run') as run, _local_execution(worker_mode='thread'):
             (data.from_items([{'k': 1}] * 50).join(data.from_items([{'k': 1}] * 50), on='k', chunk_bytes=1)
              .reduce_by_key('k', fail).take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert scratch, 'real native join/reducer must borrow original store scratch'
@@ -365,7 +366,7 @@ def test_wide_sort_writes_payload_once_across_merge_passes(
 
     limits = {'memory_bytes': 2 << 20, 'max_row_bytes': 210000,
               'max_batch_bytes': 1 << 20, 'checkpoint_interval_ms': 1000000}
-    with RunContext.start(tmp_path/'run', limits=limits), data.local_execution(
+    with RunContext.start(tmp_path/'run', limits=limits), _local_execution(
             workers=1, worker_mode='thread', partitions=1):
         order = []
         for row in data.range(rows).map(wide).sort('k').iter_rows():

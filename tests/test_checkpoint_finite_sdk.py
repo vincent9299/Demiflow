@@ -1,4 +1,5 @@
 """Public finite producer/consumer cuts use one original coordinator and seal."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import replace
 
 import pytest
@@ -42,14 +43,14 @@ def test_finite_producer_ordinary_partial_cut_restores_original_spool(tmp_path, 
             raise InterruptedAfterAcknowledgement()
         return finish(execution, image)
     with pytest.raises(InterruptedAfterAcknowledgement):
-        with RunContext.start(tmp_path / 'run', limits=LIMITS) as run, data.local_execution(
+        with RunContext.start(tmp_path / 'run', limits=LIMITS) as run, _local_execution(
                 workers=1, partitions=1, worker_mode='thread'):
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, '_finish_publication', observe)
                 pipeline().take_all(max_rows=16, max_bytes=65536)
     assert len(interrupted) == 1
-    with RunContext.resume(ref) as run, data.local_execution(workers=1, partitions=1, worker_mode='thread'):
+    with RunContext.resume(ref) as run, _local_execution(workers=1, partitions=1, worker_mode='thread'):
         before = run.journal.execution_commits('action-1')
         assert pipeline().take_all(max_rows=16, max_bytes=65536) == [{'id': i} for i in range(16)]
         assert run.journal.execution_commits('action-1')[:len(before)] == before
@@ -104,7 +105,7 @@ def test_finite_consumer_nonfinal_cut_cold_restores_original_manifest_without_du
                 raise InterruptedAfterAcknowledgement()
         return finish(execution, image)
     with pytest.raises(InterruptedAfterAcknowledgement):
-        with RunContext.start(tmp_path / 'run', limits=LIMITS) as run, data.local_execution(
+        with RunContext.start(tmp_path / 'run', limits=LIMITS) as run, _local_execution(
                 workers=1, partitions=1, worker_mode=worker_mode):
             ref = run.ref
             with monkeypatch.context() as patch:
@@ -115,7 +116,7 @@ def test_finite_consumer_nonfinal_cut_cold_restores_original_manifest_without_du
         for ref, original in materials.items():
             assert b''.join(execution._store.read(ref, max_bytes=ref.size_bytes)) == original
         return finish(execution, image)
-    with RunContext.resume(ref) as run, data.local_execution(workers=1, partitions=1, worker_mode=worker_mode):
+    with RunContext.resume(ref) as run, _local_execution(workers=1, partitions=1, worker_mode=worker_mode):
         before = run.journal.execution_commits('action-1')
         with monkeypatch.context() as patch:
             patch.setattr(DataflowExecution, '_finish_publication', resumed)
@@ -168,7 +169,7 @@ def test_finite_consumer_progresses_during_actual_save_and_stops_at_original_win
     monkeypatch.setattr(RunArtifactStore, 'put', blocked)
     monkeypatch.setattr(DataflowExecution, '_handle_event', observed)
     try:
-        with RunContext.start(tmp_path / 'run', limits=LIMITS), data.local_execution(
+        with RunContext.start(tmp_path / 'run', limits=LIMITS), _local_execution(
                 workers=1, partitions=1, worker_mode='thread'):
             assert pipeline().take_all(max_rows=16, max_bytes=65536) == [{'id': i} for i in range(16)]
         assert windows and entered.is_set() and returned.is_set() and sum(after) > 0

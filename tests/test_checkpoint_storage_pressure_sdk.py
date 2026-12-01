@@ -1,4 +1,5 @@
 """Actual retained output and next-cut storage compete in the original budget."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import pytest
 from contextlib import nullcontext
 from demiflow import data
@@ -47,7 +48,7 @@ def test_actual_checkpoint_capacity_pressure_collects_retired_material_and_conti
     expected = (pytest.raises(DataflowError, match='BUDGET_EXCEEDED: Retained runtime material')
                 if exhausts else nullcontext())
     with expected:
-        with RunContext.start(tmp_path / 'run', limits=limits) as run, data.local_execution(
+        with RunContext.start(tmp_path / 'run', limits=limits) as run, _local_execution(
                 worker_mode=worker_mode, workers=1, partitions=1):
             try:
                 assert pipeline(rows).take_all(max_rows=rows, max_bytes=1024**2) == [{'id': i} for i in range(rows)]

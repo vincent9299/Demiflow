@@ -1,4 +1,5 @@
 """Original SQLite generations, native state files and actual quiescent object GC."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import replace
 
 import pytest
@@ -53,7 +54,7 @@ def test_two_actual_generations_release_old_objects_and_native_state_after_gc(tm
 
     monkeypatch.setattr(DataflowExecution, 'prepare', record_prepare)
     with pytest.raises(AfterAck):
-        with RunContext.start(tmp_path / 'run') as run, data.local_execution(worker_mode='thread'):
+        with RunContext.start(tmp_path / 'run') as run, _local_execution(worker_mode='thread'):
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowCheckpointCoordinator, 'begin', leave_nonfinal)
@@ -82,7 +83,7 @@ def test_two_actual_generations_release_old_objects_and_native_state_after_gc(tm
             rejected.append(commit_id)
         return advance(journal, fence, action_id, previous, commit_id)
 
-    with RunContext.resume(ref) as run, data.local_execution(worker_mode='thread'):
+    with RunContext.resume(ref) as run, _local_execution(worker_mode='thread'):
         with monkeypatch.context() as patch:
             patch.setattr(RunJournal, 'advance_recovery_generation', check_cas)
             assert pipeline().take_all(max_rows=100, max_bytes=1024**2) == [{'id': i} for i in range(8)]
@@ -155,7 +156,7 @@ def test_ack_is_required_and_missing_material_keeps_previous_generation(tmp_path
 
     monkeypatch.setattr(CommitCoordinator, '_finish', require_ack)
     monkeypatch.setattr(RunJournal, 'advance_recovery_generation', missing)
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution(worker_mode='thread'):
+    with RunContext.start(tmp_path / 'run') as run, _local_execution(worker_mode='thread'):
         assert data.range(4).take_all(max_rows=16, max_bytes=65536) == [{'id': i} for i in range(4)]
         assert {'unacked', 'missing'} <= set(failures)
         assert run.journal.recovery_generation('action-1')['revision'] == 1
@@ -170,7 +171,7 @@ def test_failed_prepared_handoff_keeps_actual_pending_cut_holds(tmp_path, monkey
 
     monkeypatch.setattr(commit_module, 'fault_point', fail)
     with pytest.raises(AfterAck):
-        with RunContext.start(tmp_path / 'run') as run, data.local_execution(worker_mode='thread'):
+        with RunContext.start(tmp_path / 'run') as run, _local_execution(worker_mode='thread'):
             data.range(4).take_all(max_rows=16, max_bytes=65536)
     fact = run.journal.execution_commits('action-1')[-1]
     assert fact['status'] == 'pending' and fact['prepared'] is None
@@ -208,7 +209,7 @@ def test_final_completion_evidence_keeps_bytes_without_pinning_old_channel_front
         return image
 
     monkeypatch.setattr(DataflowCheckpointCoordinator, '_project_whole_image', project)
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution(worker_mode='thread', workers=8):
+    with RunContext.start(tmp_path / 'run') as run, _local_execution(worker_mode='thread', workers=8):
         assert data.range(5).map(lambda row: {'id': row['id'] + 1}).take_all(
             max_rows=16, max_bytes=65536) == [{'id': i} for i in range(1, 6)]
         coordinator, image, children = final[-1]
@@ -236,7 +237,7 @@ def test_unknown_sink_publication_cannot_retire_candidate_material(tmp_path, mon
 
     monkeypatch.setattr(commit_module, 'fault_point', fail)
     with pytest.raises(AfterAck):
-        with RunContext.start(tmp_path / 'run') as run, data.local_execution(worker_mode='thread'):
+        with RunContext.start(tmp_path / 'run') as run, _local_execution(worker_mode='thread'):
             data.range(3).take_all(max_rows=8, max_bytes=65536)
     fact = run.journal.execution_commits('action-1')[-1]
     assert fact['status'] == 'prepared' and fact['prepared'] is not None and not fact['receipts']

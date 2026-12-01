@@ -1,4 +1,5 @@
 """A005 · unified providers accept streaming maps; unknown providers fail closed."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import pytest
 
 from demiflow.data.plan import (
@@ -57,7 +58,7 @@ def test_local_relational_streaming_map_uses_real_unified_execution(tmp_path, bo
     from demiflow.execution.pipeline.run_context import RunContext
     for provider in ('local', 'local relational', 'ray', 'ray_core'):
         assert reject_streaming_map_options(_plan(_stream_bound_map() if bound else _stream_map()), provider) is None
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution():
+    with RunContext.start(tmp_path / 'run') as run, _local_execution():
         source = data.from_items([{'x': 1}]).union(data.from_items([{'x': 2}]))
         result = (source.map(lambda x: x + 1, inputs={'x': 'x'}, output='y', execution='thread')
                   if bound else source.map(lambda row: {'x': row['x'] + 1}, execution='thread'))

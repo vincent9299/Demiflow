@@ -1,4 +1,5 @@
 """Late native EOI must receive a real final ACK before completed-result replay."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -135,7 +136,7 @@ def test_late_native_eoi_obtains_final_ack_and_replays_live_result(
             with pytest.raises(InterruptedAfterCompletion):
                 with RunContext.start(tmp_path / 'run', limits={'timeout_s': 25,
                         'checkpoint_rows': 64, 'checkpoint_interval_ms': 100,
-                        'max_requests': 1}) as run, data.local_execution(workers=4, worker_mode='thread'):
+                        'max_requests': 1}) as run, _local_execution(workers=4, worker_mode='thread'):
                     ref = run.ref
                     assert pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3) == expected
                     commits = run.journal.execution_commits('action-1')
@@ -150,7 +151,7 @@ def test_late_native_eoi_obtains_final_ack_and_replays_live_result(
                     raise InterruptedAfterCompletion()
             # Real registry and workers have been retired. Replay must read the
             # original final receipt without reconstructing the live callable.
-            with RunContext.resume(ref) as resumed, data.local_execution(workers=4, worker_mode='thread'):
+            with RunContext.resume(ref) as resumed, _local_execution(workers=4, worker_mode='thread'):
                 assert pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3) == expected
                 assert resumed.journal.execution_commits('action-1') == commits
                 assert len(starts) == 2 and starts[1]._endpoints == {}
@@ -250,7 +251,7 @@ def test_parked_complete_input_replays_without_new_worker_or_commit(
                     'memory_bytes': 40 * 1024, 'max_batch_bytes': 16 * 1024,
                     'max_row_bytes': 8 * 1024, 'max_state_bytes': 128 * 1024,
                     'timeout_s': 30, 'checkpoint_rows': 2,
-                    'checkpoint_interval_ms': 60000}) as run, data.local_execution(worker_mode='thread'):
+                    'checkpoint_interval_ms': 60000}) as run, _local_execution(worker_mode='thread'):
                 ref = run.ref
                 assert data.from_items(expected).take_all(max_rows=1_000_000, max_bytes=1024**3) == expected
                 commits = run.journal.execution_commits('action-1')
@@ -261,7 +262,7 @@ def test_parked_complete_input_replays_without_new_worker_or_commit(
                 assert executions[0]._terminal_result.completion == 'source_exhausted'
                 assert not held_eoi and not held_cut
                 raise InterruptedAfterCompletion()
-        with RunContext.resume(ref) as resumed, data.local_execution(worker_mode='thread'):
+        with RunContext.resume(ref) as resumed, _local_execution(worker_mode='thread'):
             assert data.from_items(expected).take_all(max_rows=1_000_000, max_bytes=1024**3) == expected
             assert resumed.journal.execution_commits('action-1') == commits
             assert len(executions) == 2 and executions[1]._endpoints == {}
@@ -282,7 +283,7 @@ def test_parked_incomplete_take_keeps_original_prefix_receipt(tmp_path, monkeypa
             'memory_bytes': 40 * 1024, 'max_batch_bytes': 16 * 1024,
             'max_row_bytes': 8 * 1024, 'max_state_bytes': 128 * 1024,
             'timeout_s': 30, 'checkpoint_rows': 2,
-            'checkpoint_interval_ms': 60000}) as run, data.local_execution(worker_mode='thread'):
+            'checkpoint_interval_ms': 60000}) as run, _local_execution(worker_mode='thread'):
         assert data.range(10000).take(2) == [{'id': 0}, {'id': 1}]
         assert len(completed) == 1
         execution, image = completed[0]

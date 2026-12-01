@@ -1,4 +1,5 @@
 """Single-machine stage execution: semantics, real worker use, bounded cleanup."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import os
 import time
 from pathlib import Path
@@ -37,10 +38,10 @@ def test_temp_directory_is_accepted_and_left_untouched(tmp_path):
     """The option is documented as unused: the action runs and nothing appears there."""
     scratch = tmp_path / 'scratch'
     scratch.mkdir()
-    with data.local_execution(workers=2, worker_mode='thread', temp_directory=str(scratch)):
+    with _local_execution(workers=2, worker_mode='thread', temp_directory=str(scratch)):
         assert sorted(row['id'] for row in data.range(8).map(lambda row: row).take_all(max_rows=1_000_000, max_bytes=1024**3)) == list(range(8))
     assert list(scratch.iterdir()) == []
-    with data.local_execution(workers=2, worker_mode='thread', temp_directory=str(tmp_path / 'absent')):
+    with _local_execution(workers=2, worker_mode='thread', temp_directory=str(tmp_path / 'absent')):
         assert data.range(3).count() == 3
     assert not (tmp_path / 'absent').exists()
 
@@ -48,7 +49,7 @@ def test_temp_directory_is_accepted_and_left_untouched(tmp_path):
 @pytest.mark.slow
 @pytest.mark.parametrize('mode', ['thread', 'process'])
 def test_fused_map_shuffle_reduce_uses_workers_and_preserves_fold_order(mode):
-    with data.local_execution(workers=3, worker_mode=mode, partitions=7, batch_rows=12,
+    with _local_execution(workers=3, worker_mode=mode, partitions=7, batch_rows=12,
                               memory_bytes=3*65536) as local:
         result = (data.range(120).map(_slow_map).filter(lambda r: r['v'] % 2 == 0)
                   .reduce_by_key('k', lambda a,r: {'k':r['k'], 'values':(a or {}).get('values',[])+[r['v']],
@@ -75,7 +76,7 @@ def test_join_matches_legacy_canonical_semantics(how, mode):
     keys=[None,True,False,1,1.0,'1','中"文',['nested'],{'k':2}]
     left=[{'a':keys[i%len(keys)],'b':i%2,'v':i,'native':datetime(2026,1,1,tzinfo=timezone.utc),'bytes':b'\xff'} for i in range(36)]
     right=[{'x':keys[i%len(keys)],'y':i%2,'v':[i]} for i in range(29)]
-    with data.local_execution(workers=2, worker_mode=mode, partitions=5, batch_rows=7,
+    with _local_execution(workers=2, worker_mode=mode, partitions=5, batch_rows=7,
                               memory_bytes=2*65536) as local:
         result=data.from_items(left).join(data.from_items(right),on=['a','b'],right_on=['x','y'],how=how,chunk_bytes=150).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert_same_rows(result, _oracle_join(left,right,['a','b'],['x','y'],how))
@@ -90,7 +91,7 @@ def test_join_fold_fusion_retains_hidden_key_and_unfuses_after_map():
         return d.reduce_by_key('k',lambda a,r:{'sequence':(a or {}).get('sequence',[])+[(r['v'],r['r'])]})
     for change in [False,True]:
         expected=build(DataAPI(),change).take_all(max_rows=1_000_000, max_bytes=1024**3)
-        with data.local_execution(workers=2,worker_mode='thread',batch_rows=2,partitions=3) as local:
+        with _local_execution(workers=2,worker_mode='thread',batch_rows=2,partitions=3) as local:
             result = build(data,change)
             assert result.take_all(max_rows=1_000_000, max_bytes=1024**3)==expected
             graph, _, _ = sealed_plan(result)
@@ -106,7 +107,7 @@ def test_group_batches_and_initial_state_are_isolated():
     def group(api):
         return api.range(12).map(lambda r:{'k':r['id']%3,'v':r['id']}).group_batches('k',max_rows=2).take_all(max_rows=1_000_000, max_bytes=1024**3)
     expected=group(DataAPI())
-    with data.local_execution(workers=2,worker_mode='thread',partitions=5,batch_rows=3):
+    with _local_execution(workers=2,worker_mode='thread',partitions=5,batch_rows=3):
         assert group(data)==expected
         initial={'values':[]}
         def append(acc,row):
@@ -121,7 +122,7 @@ def test_narrow_chain_batch_boundaries_and_limit_match_serial():
                 .filter(lambda r:r['a']%2==0).map_batches(lambda b:[{'n':len(b),'v':int(b['a'].sum())}],
                     batch_size=5,batch_format='pandas').limit(3).take_all(max_rows=1_000_000, max_bytes=1024**3))
     expected=chain(DataAPI())
-    with data.local_execution(workers=2,worker_mode='thread',batch_rows=7) as local:
+    with _local_execution(workers=2,worker_mode='thread',batch_rows=7) as local:
         assert chain(data)==expected
         assert 0 < local.stats['peak_active_workers'] <= 2
 
@@ -133,7 +134,7 @@ def test_failure_and_early_consumer_close_cleanup_owned_work(tmp_path,mode):
         for n in range(10000):
             emit(path, 'read', n=n)
             yield {'id':n}
-    with data.local_execution(workers=2,worker_mode=mode,batch_rows=5) as local:
+    with _local_execution(workers=2,worker_mode=mode,batch_rows=5) as local:
         assert len(data.from_iter(source).map(lambda r:r).take(1))==1
         assert len(events(path)) <= 25
         assert local.stats['status']=='closed_early'
@@ -144,7 +145,7 @@ def test_failure_and_early_consumer_close_cleanup_owned_work(tmp_path,mode):
     # Let the genuine failed action leave its RunContext. Swallowing it inside
     # that scope would separately request a false successful run completion.
     with pytest.raises(ValueError,match='worker failure'):
-        with data.local_execution(workers=2,worker_mode=mode,batch_rows=5) as local:
+        with _local_execution(workers=2,worker_mode=mode,batch_rows=5) as local:
             try:
                 data.range(20).map(fail).reduce_by_key('id',lambda a,r:r).take_all(max_rows=1_000_000, max_bytes=1024**3)
             finally:
@@ -158,7 +159,7 @@ def test_lance_fixed_version_narrow_columns_and_normal_writer(tmp_path):
     lance.write_dataset(pa.table({'k':[i%3 for i in range(80)],'value':list(range(80)), 'unused':['wide'*100]*80}),uri,
                         max_rows_per_file=11)
     lance.write_dataset(pa.table({'k':[999],'value':[999],'unused':['changed']}),uri,mode='overwrite')
-    with data.local_execution(workers=2,worker_mode='process',batch_rows=7,partitions=5) as local:
+    with _local_execution(workers=2,worker_mode='process',batch_rows=7,partitions=5) as local:
         ds=data.read_lance(uri,version=1,columns=['k','value'])
         result=ds.reduce_by_key('k',lambda a,r:{'k':r['k'],'sum':(a or {}).get('sum',0)+r['value'],
                                               'values':(a or {}).get('values',[])+[r['value']]})
@@ -179,7 +180,7 @@ def test_hash_prefilter_cannot_replace_exact_keys_or_move_across_udf(tmp_path,mo
         hashed.append(value)
         return SimpleNamespace(digest=lambda: b'\0' * 32)
     monkeypatch.setattr(kernel, 'hashlib', SimpleNamespace(sha256=collide))
-    with data.local_execution(workers=2,worker_mode='thread',batch_rows=3,partitions=5) as local:
+    with _local_execution(workers=2,worker_mode='thread',batch_rows=3,partitions=5) as local:
         left=data.range(50).map(lambda r:{'k':r['id']+100,'value':r['id']})
         right=data.from_items([{'k':103},{'k':117}])
         assert_same_rows(left.join(right,on='k').take_all(max_rows=1_000_000, max_bytes=1024**3), [{'k':103,'value':3},{'k':117,'value':17}])
@@ -191,24 +192,24 @@ def test_hash_prefilter_cannot_replace_exact_keys_or_move_across_udf(tmp_path,mo
 def test_context_and_configuration_do_not_silently_change_existing_execution():
     ordinary=data.range(1)
     assert ordinary._executor._local_kernel is None
-    with data.local_execution(workers=2,worker_mode='thread'):
+    with _local_execution(workers=2,worker_mode='thread'):
         d=data.range(10).map(lambda r:r)
         result = d.join(ordinary,on='id')
         assert d._executor is not ordinary._executor
         assert result._source.left.source is d._source and result._source.right.source is ordinary._source
         assert result.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'id': 0}]
         with pytest.raises(ValueError,match='nested'):
-            with data.local_execution(): pass
+            with _local_execution(): pass
     with pytest.raises(RuntimeError,match='closed'):
         d.take_all(max_rows=1_000_000, max_bytes=1024**3)
     with pytest.raises(ValueError,match='worker_mode'):
-        with data.local_execution(worker_mode='magic'): pass
+        with _local_execution(worker_mode='magic'): pass
     assert data.range(1)._executor._local_kernel is None
 
 
 def test_supported_shuffled_child_plan_is_lazy_and_keeps_distinct_sources(tmp_path):
     path = str(tmp_path / 'reads.jsonl')
-    with data.local_execution(workers=2,worker_mode='thread'):
+    with _local_execution(workers=2,worker_mode='thread'):
         def source():
             emit(path, 'read')
             yield {'k':1}
@@ -228,7 +229,7 @@ def test_worker_exception_cannot_publish_partial_lance_output(tmp_path):
         if row['id']==9: raise RuntimeError('do not commit')
         return row
     with pytest.raises(RuntimeError,match='do not commit'):
-        with data.local_execution(workers=2,worker_mode='process',batch_rows=4):
+        with _local_execution(workers=2,worker_mode='process',batch_rows=4):
             data.range(20).map(fail).write_lance(uri,mode='overwrite',schema=pa.schema([('id',pa.int64())]))
     assert lance.dataset(uri).version==1
     assert lance.dataset(uri).to_table().to_pylist()==[{'id':999}]

@@ -1,4 +1,5 @@
 """Recovery rows are original actor inputs, with bounded recoverable cursors."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 from pathlib import Path
 import pytest
@@ -170,7 +171,7 @@ def test_shared_recovery_branch_does_not_wait_for_unrelated_batch_tail(tmp_path)
     actor=TimedSharedRecovery(tmp_path/'events')
     with RunContext.start(tmp_path/'run', limits={'checkpoint_rows':2,
             'max_row_bytes':1024**2,'max_batch_bytes':1024**2}), \
-            data.local_execution(workers=6,partitions=1):
+            _local_execution(workers=6,partitions=1):
         base=data.from_items([{'id':i,'visits':0} for i in range(2)]).map(actor,concurrency=2)
         left=base.map(actor,concurrency=2)
         right=base.map_batches(batch_rows,batch_size=3,concurrency=1,flush_interval=.01, batch_format='rows')

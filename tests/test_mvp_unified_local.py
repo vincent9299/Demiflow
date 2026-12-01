@@ -1,4 +1,5 @@
 """Public Local actions, persisted worker outputs and confirmed recovery effects."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import os
 import sys
 
@@ -35,7 +36,7 @@ def _run_pipeline(root):
         return {**row, "x": row["x"] * 2}
 
     with RunContext.start(root, limits=LIMITS):
-        with data.local_execution(workers=1, partitions=1):
+        with _local_execution(workers=1, partitions=1):
             handle = data.from_items(_items()).map(double, concurrency=1).materialize()
             rows = handle.take_all(max_rows=1_000_000, max_bytes=1024**3)
     return rows
@@ -60,7 +61,7 @@ def test_workbench_unified_take_and_count_read_back_committed_handle(tmp_path):
 
     expected = [{"x": i * 2} for i in range(10)]
     with RunContext.start(tmp_path / "run", limits=LIMITS):
-        with data.local_execution(workers=1, partitions=1):
+        with _local_execution(workers=1, partitions=1):
             handle = data.from_items(_items(10)).map(double, concurrency=1).materialize()
             assert handle.count().take_all(max_rows=1, max_bytes=1 << 20) == [{'count': 10}]
             # take is bounded sampling: at most 3 committed rows, order not guaranteed.
@@ -79,7 +80,7 @@ def test_unified_readback_is_single_committed_handle_authority(tmp_path):
 
     expected = [{"x": i * 2} for i in range(10)]
     with RunContext.start(tmp_path / "run", limits=LIMITS) as run:
-        with data.local_execution(workers=1, partitions=1):
+        with _local_execution(workers=1, partitions=1):
             handle = data.from_items(_items(10)).map(double, concurrency=1).materialize()
             source = handle._source
             assert isinstance(source, MaterializedSource)
@@ -121,7 +122,7 @@ def test_workbench_unified_chain_kill_recovers_acked_prefix_exactly_once(tmp_pat
     with pytest.raises(DataflowError, match="UNKNOWN_EFFECT"):
         with RunContext.start(tmp_path / "run", limits=LIMITS) as run:
             reference = run.ref
-            with data.local_execution(workers=1, worker_mode="process", partitions=1):
+            with _local_execution(workers=1, worker_mode="process", partitions=1):
                 data.from_items(_items(10)).map(double, concurrency=1).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert_worker_killed(crash_marker, tmp_path / "run")
     before_processes = process_records(tmp_path / "run")
@@ -131,7 +132,7 @@ def test_workbench_unified_chain_kill_recovers_acked_prefix_exactly_once(tmp_pat
         pre = [f for f in run2.journal.execution_commits(child) if f["status"] == "acked"]
         assert pre, "no acked prefix survived the worker crash"
         pre_by_id = {f["commit_id"]: f for f in pre}
-        with data.local_execution(workers=1, worker_mode="process", partitions=1):
+        with _local_execution(workers=1, worker_mode="process", partitions=1):
             rows = data.from_items(_items(10)).map(double, concurrency=1).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert sorted(rows, key=lambda r: r["x"]) == expected      # state equality: output
         facts = run2.journal.execution_commits(child)
@@ -190,7 +191,7 @@ def test_public_default_runs_in_managed_workers(tmp_path):
 
     expected = [{"x": i * 2} for i in range(12)]
     with RunContext.start(tmp_path / "default", limits=LIMITS):
-        with data.local_execution(workers=1, partitions=1):
+        with _local_execution(workers=1, partitions=1):
             rows = data.from_items(_items(12)).map(double, concurrency=1).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(rows, key=lambda r: r["x"]) == expected
     default_pids = _managed_worker_pids(tmp_path / "default")

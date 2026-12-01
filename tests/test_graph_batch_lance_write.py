@@ -1,4 +1,5 @@
 """Normal Dataset writes over the fixed original batch protocol."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from pathlib import Path
 
 import pyarrow as pa
@@ -34,7 +35,7 @@ def _receipt(fact):
 def test_create_prefix_uses_one_cas_per_fixed_batch(tmp_path, worker_mode):
     uri = str(tmp_path / 'table.lance')
     spec = LanceWriteSpec(uri, mode='create', schema=_SCHEMA)
-    with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 512*1024**2}) as run, data.local_execution(
+    with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 512*1024**2}) as run, _local_execution(
             workers=3, worker_mode=worker_mode, batch_rows=2, memory_bytes=512*1024**2):
         graph = data.range(5).write(spec, mode='create', commit_scope='batch')
         assert not Path(uri).exists()
@@ -62,7 +63,7 @@ def test_empty_and_initial_overwrite_keep_the_original_scope(tmp_path, mode, cou
     if mode != 'create':
         lance.write_dataset(pa.table({'id': [100]}), uri)
     spec = LanceWriteSpec(uri, mode=mode, schema=_SCHEMA, expected_version=None if mode == 'create' else 1)
-    with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 512*1024**2}) as run, data.local_execution(
+    with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 512*1024**2}) as run, _local_execution(
             workers=2, worker_mode='thread', batch_rows=2, memory_bytes=512*1024**2):
         assert data.range(count).write(spec, mode=mode, commit_scope='batch').take_all(
             max_rows=count, max_bytes=65536) == [{'id': value} for value in range(count)]
@@ -83,7 +84,7 @@ def test_empty_and_initial_overwrite_keep_the_original_scope(tmp_path, mode, cou
 def test_zero_take_leaves_the_batch_target_untouched(tmp_path):
     uri = str(tmp_path / 'table.lance')
     spec = LanceWriteSpec(uri, mode='create', schema=_SCHEMA)
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution(workers=2, worker_mode='thread'):
+    with RunContext.start(tmp_path / 'run') as run, _local_execution(workers=2, worker_mode='thread'):
         assert data.range(5).write(spec, mode='create', commit_scope='batch').take(0) == []
         with run.journal._connection() as db:
             assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_commit_scopes'").fetchone()
@@ -141,7 +142,7 @@ def test_finished_write_allows_exact_repeat_but_rejects_new_ordinal(tmp_path, mo
         return reply
 
     monkeypatch.setattr(GraphWriteService, 'request', try_new_ordinal)
-    with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 512 * 1024**2}) as run, data.local_execution(
+    with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 512 * 1024**2}) as run, _local_execution(
             workers=2, worker_mode='thread', batch_rows=2, memory_bytes=512 * 1024**2):
         assert data.range(count).write(target, mode='create', commit_scope='batch').take_all(
             max_rows=count + 1, max_bytes=65536) == [{'id': number} for number in range(count)]
@@ -190,13 +191,13 @@ def test_selected_batch_recovery_keeps_no_effect_and_native_chain(tmp_path, monk
             raise RuntimeError('selected original batch interrupted')
 
     with pytest.raises(RuntimeError, match='selected original batch'), RunContext.start(tmp_path / 'run') as run, \
-            data.local_execution(workers=2, worker_mode='thread', batch_rows=1):
+            _local_execution(workers=2, worker_mode='thread', batch_rows=1):
         ref = run.ref
         with monkeypatch.context() as patch:
             patch.setattr(commit, 'fault_point', fail)
             plan().take_all(max_rows=4, max_bytes=65536)
     before = _commit_scopes(run)
-    with RunContext.resume(ref) as run, data.local_execution(workers=2, worker_mode='thread', batch_rows=1):
+    with RunContext.resume(ref) as run, _local_execution(workers=2, worker_mode='thread', batch_rows=1):
         result = plan().take_all(max_rows=4, max_bytes=65536)
     assert [row['id'] for row in result] == list(range(4))
     assert [('snapshot' in row) for row in result] == [False, selected, False, selected]
@@ -246,7 +247,7 @@ def test_resume_on_original_cut_uses_confirmed_batch_prefix(tmp_path, monkeypatc
                         raise Interrupted('original parent cut covers a written batch')
         return image
 
-    with pytest.raises(Interrupted), RunContext.start(tmp_path / 'run', limits=limits) as run, data.local_execution(
+    with pytest.raises(Interrupted), RunContext.start(tmp_path / 'run', limits=limits) as run, _local_execution(
             workers=2, worker_mode='thread', batch_rows=2, memory_bytes=limits['memory_bytes']):
         ref = run.ref
         with monkeypatch.context() as patch:
@@ -254,7 +255,7 @@ def test_resume_on_original_cut_uses_confirmed_batch_prefix(tmp_path, monkeypatc
             plan().take_all(max_rows=16, max_bytes=65536)
     before = lance.dataset(uri).to_table().column('id').to_pylist()
     assert 0 < len(before) < 16
-    with RunContext.resume(ref) as run, data.local_execution(
+    with RunContext.resume(ref) as run, _local_execution(
             workers=2, worker_mode='thread', batch_rows=2, memory_bytes=limits['memory_bytes']):
         assert plan().take_all(max_rows=16, max_bytes=65536) == [{'id': value} for value in range(16)]
         scopes = _commit_scopes(run)
@@ -290,7 +291,7 @@ def test_failed_next_batch_reuses_original_publication_and_rejects_foreign_effec
                 raise RuntimeError('fault before second original publication')
 
     with pytest.raises(RuntimeError, match='fault before second original publication'), RunContext.start(
-            tmp_path / 'run', limits=limits) as run, data.local_execution(
+            tmp_path / 'run', limits=limits) as run, _local_execution(
                 workers=2, worker_mode='thread', batch_rows=2, memory_bytes=limits['memory_bytes']):
         ref = run.ref
         with monkeypatch.context() as patch:
@@ -302,7 +303,7 @@ def test_failed_next_batch_reuses_original_publication_and_rejects_foreign_effec
     if competing_write:
         lance.write_dataset(pa.table({'id': [100]}), uri, mode='append')
     if competing_write:
-        with pytest.raises(DataflowError) as failure, RunContext.resume(ref) as run, data.local_execution(
+        with pytest.raises(DataflowError) as failure, RunContext.resume(ref) as run, _local_execution(
                 workers=2, worker_mode='thread', batch_rows=2, memory_bytes=limits['memory_bytes']):
             plan().take_all(max_rows=5, max_bytes=65536)
         assert failure.value.code == 'UNKNOWN_EFFECT'
@@ -311,7 +312,7 @@ def test_failed_next_batch_reuses_original_publication_and_rejects_foreign_effec
         assert [fact['status'] for fact in _commit_scopes(run)] == ['acked', 'prepared']
     else:
         original = _commit_scopes(run)
-        with RunContext.resume(ref) as run, data.local_execution(
+        with RunContext.resume(ref) as run, _local_execution(
                 workers=2, worker_mode='thread', batch_rows=2, memory_bytes=limits['memory_bytes']):
             assert plan().take_all(max_rows=5, max_bytes=65536) == [{'id': i} for i in range(5)]
         final = _commit_scopes(run)
@@ -329,6 +330,7 @@ def test_failed_next_batch_reuses_original_publication_and_rejects_foreign_effec
 def test_cold_resume_keeps_an_acknowledged_finished_write_while_other_work_continues(
         tmp_path, monkeypatch, damage):
     from demiflow.execution.action_driver.dataflow import DataflowExecution
+    from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
     from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     from demiflow.execution.outputs.lance_sink import _BatchSink
@@ -345,6 +347,15 @@ def test_cold_resume_keeps_an_acknowledged_finished_write_while_other_work_conti
     accepted = DataflowExecution._accept_work_completion
     finished = DataflowExecution._finish_publication
     prepares = DataflowExecution._prepare_launch
+    complete_inputs = WorkerGraphRunner._advance_input_completions
+
+    def hold_terminal_finish(runner, **kwargs):
+        # Keep a real downstream work unfinished until this attempt's cut.
+        # Without this scheduling barrier the six-row graph may finish all
+        # workers before the requested checkpoint, yielding only a final cut.
+        if runner.e._node_specs and all(node.kind == 'terminal' for node in runner.e._node_specs.values()):
+            return 0
+        return complete_inputs(runner, **kwargs)
 
     def pipeline():
         return data.range(6).write(target, mode='create', commit_scope='batch').map(
@@ -376,11 +387,12 @@ def test_cold_resume_keeps_an_acknowledged_finished_write_while_other_work_conti
 
     with pytest.raises(Interrupted), RunContext.start(tmp_path / 'run',
             limits={'memory_bytes': scope['memory_bytes'], 'checkpoint_interval_ms': 60000, 'timeout_s': 45}) as run, \
-            data.local_execution(**scope):
+            _local_execution(**scope):
         ref = run.ref
         with monkeypatch.context() as patch:
             patch.setattr(DataflowExecution, '_accept_work_completion', observe_completion)
             patch.setattr(DataflowExecution, '_finish_publication', interrupt_after_write)
+            patch.setattr(WorkerGraphRunner, '_advance_input_completions', hold_terminal_finish)
             pipeline().take_all(max_rows=128, max_bytes=256 * 1024)
     original = _commit_scopes(run)
     assert len(first) == 1
@@ -418,7 +430,7 @@ def test_cold_resume_keeps_an_acknowledged_finished_write_while_other_work_conti
                 assert context.commit_id != fact['commit_id'], 'An unacknowledged completed scope must not be inspected'
             return original_inspect(sink, prepared, context)
 
-        with pytest.raises(DataflowError) as corrupt, RunContext.resume(ref) as run, data.local_execution(**scope):
+        with pytest.raises(DataflowError) as corrupt, RunContext.resume(ref) as run, _local_execution(**scope):
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, '_prepare_launch', no_write)
                 patch.setattr(_BatchSink, 'prepare', no_write)
@@ -429,7 +441,7 @@ def test_cold_resume_keeps_an_acknowledged_finished_write_while_other_work_conti
         assert _commit_scopes(run) == recorded and lance.dataset(uri).version == 3
         return
 
-    with RunContext.resume(ref) as run, data.local_execution(**scope):
+    with RunContext.resume(ref) as run, _local_execution(**scope):
         old = _commit_scopes(run)
         assert old == original and len(old) == 4 and _receipt(old[-1])['no_effect']['reason'] == 'finish'
         with monkeypatch.context() as patch:

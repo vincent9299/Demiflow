@@ -50,7 +50,7 @@ def node_schemas(graph, physical=None, *, bounds):
                 schema = base
             elif kind == 'WriteOp':
                 from demiflow.execution.outputs.write_projection import write_passthrough_schema
-                schema = write_passthrough_schema(base, cfg.get('output_ref'))
+                schema = write_passthrough_schema(base, cfg.get('output_ref'), cfg.get('reference_kind', 'lance'))
                 if schema is not None and cfg.get('output_ref') is not None:
                     metadata_bytes += len(encode_schema(schema, bounds=bounds))
             elif base is not None and kind in ('SelectColumnsOp', 'DropColumnsOp', 'RenameColumnsOp'):

@@ -1,4 +1,5 @@
 """A user closing iteration retains a real non-final prefix receipt."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import pytest
 from demiflow import data
 from demiflow.execution.action_driver.dataflow import DataflowExecution
@@ -14,7 +15,7 @@ def test_user_iterator_close_preserves_nonfinal_source_prefix(tmp_path, monkeypa
         return original(execution)
     monkeypatch.setattr(DataflowExecution, 'start', start)
     with RunContext.start(tmp_path/'run', limits={'timeout_s':20,
-            'checkpoint_interval_ms':60000}) as run, data.local_execution(
+            'checkpoint_interval_ms':60000}) as run, _local_execution(
             workers=workers, worker_mode='thread'):
         rows = data.range(1000).iter_rows()
         assert next(rows) == {'id':0}
@@ -92,7 +93,7 @@ def test_closed_subscription_acknowledges_late_real_output(tmp_path, monkeypatch
     monkeypatch.setattr(TerminalSubscription, 'read_admitted', await_real_envelope)
     monkeypatch.setattr(TerminalSubscription, 'close', release_after_close)
     with RunContext.start(tmp_path/'run', limits={'timeout_s':20,
-            'checkpoint_interval_ms':60000}) as run, data.local_execution(
+            'checkpoint_interval_ms':60000}) as run, _local_execution(
             workers=workers, worker_mode='thread'):
         rows = data.range(1000).iter_rows()
         assert next(rows) == {'id':0}

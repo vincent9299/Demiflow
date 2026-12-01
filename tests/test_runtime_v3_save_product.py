@@ -82,8 +82,8 @@ def test_native_save_prepare_execute_and_fixed_result(root, monkeypatch):
     first=next(d for d in declarations if d.get('schema')=='demiflow.write.v1' and d['request']['ordinal']==0)
     from demiflow.execution.outputs.lance_sink import spec_from_identity
     assert spec_from_identity(first['target']).mode=='create'  # native absence-CAS, not unchecked overwrite
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
-    bundle=load_sealed_plan(runs.directory(root,result['run_id']),commit['parent_action_id'])
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
+    bundle=load_execution_plan(runs.directory(root,result['run_id']),commit['parent_action_id'])
     assert bundle['physical'].policy.max_active_workers==4
     assert bundle['physical'].bounds.max_resident_bytes <= prepared['limits']['memory_bytes']
     assert bundle['physical'].bounds.max_spill_bytes <= prepared['limits']['max_scratch_bytes']
@@ -172,7 +172,7 @@ def test_native_save_prepare_execute_and_fixed_result(root, monkeypatch):
 def test_stage_stays_visible_after_later_failure_and_reconcile_without_events(root):
     body=BODY.replace(
         ").write(\n        LanceWriteSpec(target['uri']",
-        ").run()\n    data.require(False, 'later failure')\n    rows.write(\n        LanceWriteSpec(target['uri']")
+        ").run()\n    raise ValueError('later failure')\n    rows.write(\n        LanceWriteSpec(target['uri']")
     prepared=prepare(root,body=body)
     result=execute(root,prepared)
     assert result['status']=='failed',result
@@ -287,7 +287,7 @@ def test_single_worker_native_adapter_recovery_preserves_microbatch_identity(tmp
     target=root/'output.lance'
     lance.write_dataset(pa.Table.from_pylist([{'id':'old','value':-1}],schema=SCHEMA),str(target))
     (root/'original-target.json').write_text(json.dumps({'mode':'overwrite','version':1}))
-    child=CHILD.replace('data.local_execution(batch_rows=1):','data.local_execution(workers=1,batch_rows=1):')
+    child=CHILD.replace('_local_execution(batch_rows=1):','_local_execution(workers=1,batch_rows=1):')
     worktree=Path(__file__).resolve().parents[1]
     env=dict(os.environ,PYTHONPATH=str(worktree)+':'+str(worktree/'tests'),PYTHONDONTWRITEBYTECODE='1',
         DEMIFLOW_RESOURCE_ROOT=str(tmp_path/'resources'), DEMIFLOW_RESOURCE_HOME=str(tmp_path/'resource-home'))
@@ -303,11 +303,11 @@ def test_single_worker_native_adapter_recovery_preserves_microbatch_identity(tmp
     assert any(f['commit_id']==before['commit_id'] and f['status']=='acked' for f in result['commits'])
     assert result['budgets']['output_rows']==2
     assert lance.dataset(str(target)).to_table().to_pylist()==[{'id':'a','value':1},{'id':'b','value':2}]
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
     journal=RunJournal(root/'run')
     with journal._connection() as db:
         action=db.execute('SELECT action_id FROM runtime_actions').fetchone()[0]
-    physical=load_sealed_plan(root/'run',action)['physical']
+    physical=load_execution_plan(root/'run',action)['physical']
     assert physical.policy.max_active_workers==1
     assert any(e.mode=='durable_incremental' for e in physical.exchanges)
 

@@ -16,11 +16,12 @@ from demiflow.execution.pipeline.run_context import RunContext
 if __name__ == '__main__':
     assert 'demiflow.execution.executors.dataflow_api' not in sys.modules
     from demiflow import data
+    from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
     seen = []
     for index in range(2):
         with _ExecuteActionRecorder() as recorder:
-            with RunContext.start(Path(sys.argv[1]) / str(index)), data.local_execution():
-                assert data.from_items([{'n': index}]).count() == 1
+            with RunContext.start(Path(sys.argv[1]) / str(index)), _local_execution():
+                assert data.from_items([{'n': index}]).count().take(1)[0]['count'] == 1
         import demiflow.execution.action_driver.dataflow as core
         import demiflow.execution.executors.dataflow_api as api
         assert core.execute_action is api.execute_action

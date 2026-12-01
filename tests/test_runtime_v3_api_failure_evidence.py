@@ -2,6 +2,7 @@
 from types import SimpleNamespace
 
 import pytest
+from runtime_v3_api_catalog import api_symbols
 
 
 def test_failed_matrix_exports_original_case_details_before_raising(monkeypatch):
@@ -10,8 +11,8 @@ def test_failed_matrix_exports_original_case_details_before_raising(monkeypatch)
 
     failure = {"type": "ModuleNotFoundError", "message": "missing-dependency"}
     report = {
-        "api_count": 98,
-        "api": {str(index): {} for index in range(98)},
+        "api_count": len(api_symbols()),
+        "api": {symbol: {} for symbol in api_symbols()},
         "failed": {"Dataset.parse_wikitext": {"failed": ["wiki-native"]}},
         "cases": [{"name": "wiki-native", "status": "failed", "error": failure,
                    "traceback": "the original worker traceback"}],

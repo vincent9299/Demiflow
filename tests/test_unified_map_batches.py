@@ -1,4 +1,5 @@
 """Public batch declarations retain one callback, state and recovery protocol."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import asyncio
 import importlib.util
 import sys
@@ -23,7 +24,7 @@ def dynamic_batch(rows):
 @pytest.mark.parametrize('worker_mode', ['thread', 'process'])
 @pytest.mark.parametrize('function', [async_expand, dynamic_batch])
 def test_sync_returned_awaitable_and_async_batches_use_the_same_window(tmp_path, worker_mode, function):
-    with RunContext.start(tmp_path / 'run'), data.local_execution(worker_mode=worker_mode, workers=1):
+    with RunContext.start(tmp_path / 'run'), _local_execution(worker_mode=worker_mode, workers=1):
         result = data.range(5).map_batches(function, batch_size=2, batch_format='rows',
             concurrency=2, node_concurrency=2, queue_depth=2).take_all(max_rows=10, max_bytes=65536)
     assert sorted((row['id'], row['copy']) for row in result) == [(i, copy) for i in range(5) for copy in range(2)]

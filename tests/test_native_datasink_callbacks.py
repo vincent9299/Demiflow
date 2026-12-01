@@ -1,4 +1,5 @@
 """Public Datasink hooks on actual generic native sinks, not KV-specific hooks."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 
 import pytest
@@ -23,7 +24,7 @@ def _events(path):
 def test_callbacks_surround_real_input_and_confirmed_aggregate(tmp_path):
     events = tmp_path/'events'
     sink = CallbackSink(events)
-    with RunContext.start(tmp_path/'run'), data.local_execution(workers=1):
+    with RunContext.start(tmp_path/'run'), _local_execution(workers=1):
         _source(events).write_datasink(sink)
     assert sink.receipt.written_rows == 2
     calls = _events(events)
@@ -36,7 +37,7 @@ def test_callbacks_surround_real_input_and_confirmed_aggregate(tmp_path):
 def test_failure_hook_runs_once_and_cannot_replace_original_error(tmp_path):
     events = tmp_path/'events'
     with pytest.raises(ValueError, match='original native preparation failure') as caught:
-        with RunContext.start(tmp_path/'run'), data.local_execution(workers=1):
+        with RunContext.start(tmp_path/'run'), _local_execution(workers=1):
             _source(events).write_datasink(CallbackSink(events, 'prepare_failure'))
     calls = _events(events)
     assert calls[0] == ['start']
@@ -48,7 +49,7 @@ def test_failure_hook_runs_once_and_cannot_replace_original_error(tmp_path):
 def test_completion_callback_failure_keeps_ack_and_resume_does_not_rewrite(tmp_path):
     events = tmp_path/'events'
     with pytest.raises(RuntimeError, match='completion callback failure') as caught:
-        with RunContext.start(tmp_path/'run') as run, data.local_execution(workers=1):
+        with RunContext.start(tmp_path/'run') as run, _local_execution(workers=1):
             reference = run.ref
             _source(events).write_datasink(CallbackSink(events, 'complete_failure'))
     assert any('after confirmed publication' in note for note in caught.value.__notes__)
@@ -56,7 +57,7 @@ def test_completion_callback_failure_keeps_ack_and_resume_does_not_rewrite(tmp_p
     before = journal.execution_commits('action-1')
     assert before and all(c['status']=='acked' for c in before)
     sink = CallbackSink(events, 'complete_failure')
-    with RunContext.resume(reference), data.local_execution(workers=1):
+    with RunContext.resume(reference), _local_execution(workers=1):
         _source(events).write_datasink(sink)
     assert journal.execution_commits('action-1') == before
     calls = _events(events)

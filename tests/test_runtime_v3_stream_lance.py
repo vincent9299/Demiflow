@@ -1,4 +1,5 @@
 """Actual public streaming writes: original child scopes, CAS and crash recovery."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 import os
 from pathlib import Path
@@ -27,7 +28,7 @@ def test_when_and_output_ref_are_visible_only_from_original_confirmed_receipts(t
     rows=[{'id':'a','value':1,'keep':True},{'id':'b','value':2,'keep':False},{'id':'c','value':3,'keep':True}]
     target=tmp_path/'out.lance'
     spec=LanceWriteSpec(str(target),schema=SCHEMA,mode='create')
-    with RunContext.start(tmp_path/'run') as run,data.local_execution(batch_rows=1):
+    with RunContext.start(tmp_path/'run') as run,_local_execution(batch_rows=1):
         result=data.from_items(rows).write(spec,mode='create',commit_scope='batch',
             when=lambda row:row['keep'],output_ref='snapshot').take_all(max_rows=3,max_bytes=65536)
         assert 'snapshot' not in result[1]
@@ -48,7 +49,7 @@ def test_empty_input_gets_a_confirmed_native_table_receipt(tmp_path,mode):
     target=tmp_path/'empty.lance'
     if mode!='create':lance.write_dataset(pa.Table.from_pylist([],schema=SCHEMA),str(target),mode='create')
     spec=LanceWriteSpec(str(target),schema=SCHEMA,mode=mode,expected_version=None if mode=='create' else 1)
-    with RunContext.start(tmp_path/'run') as run,data.local_execution(batch_rows=1):
+    with RunContext.start(tmp_path/'run') as run,_local_execution(batch_rows=1):
         result=data.from_arrow(pa.Table.from_pylist([],schema=SCHEMA)).write(spec,mode=mode,commit_scope='batch').run()
         receipt,=result.write_receipts.values()
         value=receipt['data']
@@ -69,7 +70,7 @@ def test_overwrite_preparation_failure_preserves_original_table_version_and_byte
     before={str(path.relative_to(target)):path.read_bytes() for path in target.rglob('*') if path.is_file()}
     spec=LanceWriteSpec(str(target),schema=SCHEMA,mode='overwrite',expected_version=1)
     with pytest.raises(DataflowError,match='Overwrite changes existing field type: value'):
-        with RunContext.start(tmp_path/'run'),data.local_execution(batch_rows=1):
+        with RunContext.start(tmp_path/'run'),_local_execution(batch_rows=1):
             data.from_items([{'id':'bad','value':'not an integer'}]).write(spec,mode='overwrite',commit_scope='batch').run()
     assert lance.dataset(str(target)).version==old.version
     assert {str(path.relative_to(target)):path.read_bytes() for path in target.rglob('*') if path.is_file()}==before
@@ -83,13 +84,13 @@ def test_ordinary_append_keeps_duplicates_without_implicit_key_deduplication(tmp
     original=[{'id':'a','value':1}]
     lance.write_dataset(pa.Table.from_pylist(original,schema=SCHEMA),str(target),mode='create')
     added=[{'id':'a','value':1},{'id':'a','value':1},{'id':'b','value':2}]
-    with RunContext.start(tmp_path/'run') as run,data.local_execution(batch_rows=1):
+    with RunContext.start(tmp_path/'run') as run,_local_execution(batch_rows=1):
         spec=LanceWriteSpec(str(target),schema=SCHEMA,mode='append',expected_version=1)
         assert data.from_items(added).write(spec,mode='append',commit_scope='batch').take_all(max_rows=3,max_bytes=65536)==added
         assert all(run.journal.execution_commits(key)[-1]['status']=='acked' for key,_ in scopes(run))
     assert lance.dataset(str(target)).version==4
     assert lance.dataset(str(target)).to_table().to_pylist()==original+added
-    with RunContext.start(tmp_path/'changed'),data.local_execution(batch_rows=1):
+    with RunContext.start(tmp_path/'changed'),_local_execution(batch_rows=1):
         spec=LanceWriteSpec(str(target),schema=SCHEMA,mode='append',expected_version=4)
         data.from_items([{'id':'a','value':9}]).write(spec,mode='append',commit_scope='batch').run()
     assert lance.dataset(str(target)).to_table().to_pylist()==original+added+[{'id':'a','value':9}]
@@ -99,7 +100,7 @@ def test_later_failure_retains_visible_confirmed_microbatch(tmp_path):
     target=tmp_path/'partial.lance'
     spec=LanceWriteSpec(str(target),schema=SCHEMA,mode='create')
     with pytest.raises(DataflowError,match='int64|convert|integer'):
-        with RunContext.start(tmp_path/'run') as run,data.local_execution(batch_rows=1):
+        with RunContext.start(tmp_path/'run') as run,_local_execution(batch_rows=1):
             data.from_items([{'id':'a','value':1},{'id':'b','value':'invalid'}]).write(
                 spec,mode='create',commit_scope='batch').run()
     assert lance.dataset(str(target)).version==1
@@ -112,6 +113,7 @@ import json,os,sys
 from pathlib import Path
 import pyarrow as pa
 from demiflow import data
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow.lance.model import LanceWriteSpec
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.journal.run_journal import RunJournal
@@ -120,7 +122,7 @@ from demiflow.execution.checkpoint import commit
 root=Path(sys.argv[1]);boundary=sys.argv[2];mode=sys.argv[3]
 directory=root/'run';prior=RunJournal(directory).recovery_identity() if directory.exists() else None
 context=RunContext.resume(RunRef(str(directory),prior['run_id'])) if prior else RunContext.start(directory,limits={'timeout_s':45})
-with context as run,data.local_execution(batch_rows=1):
+with context as run,_local_execution(batch_rows=1):
     if mode=='crash':
         def fault(name,commit_id):
             if name!=boundary:return
@@ -219,7 +221,7 @@ def test_changed_record_membership_cannot_reuse_confirmed_invocation(tmp_path,mo
     target = tmp_path / 'membership.lance'
     spec = LanceWriteSpec(str(target), schema=SCHEMA, mode='create')
     with pytest.raises(DataflowError, match='original members or bytes|original scope'):
-        with RunContext.start(tmp_path / 'run') as run, data.local_execution(batch_rows=1):
+        with RunContext.start(tmp_path / 'run') as run, _local_execution(batch_rows=1):
             data.from_items([{'id': 'a', 'value': 1}]).write(spec, mode='create', commit_scope='batch').run()
     assert lance.dataset(str(target)).version == 1
     assert lance.dataset(str(target)).to_table().to_pylist() == [{'id': 'a', 'value': 1}]
@@ -245,7 +247,7 @@ def test_cancel_preserves_only_acknowledged_microbatches_and_releases_workers(tm
     spec = LanceWriteSpec(str(target), schema=SCHEMA, mode='create')
     with RunContext.start(tmp_path / 'run', limits={'timeout_s': 30, 'checkpoint_rows': 1,
             'max_row_bytes': 65536, 'max_batch_bytes': 262144}) as run, \
-            data.local_execution(workers=4, worker_mode='process', batch_rows=1):
+            _local_execution(workers=4, worker_mode='process', batch_rows=1):
         def cancel():
             until = time.monotonic() + 12
             while not ready.exists() and time.monotonic() < until:
@@ -273,7 +275,7 @@ def test_original_publication_byte_caps_reject_before_overwrite(tmp_path):
     # F owns conversion copies through its explicit resident grant. The original
     # narrow caps now reject the authenticated carrier even before conversion.
     with pytest.raises(DataflowError,match='Record carrier exceeds line bound') as failure:
-        with RunContext.start(tmp_path/'run',limits={'max_row_bytes':12288,'max_batch_bytes':16384}),data.local_execution(batch_rows=1):
+        with RunContext.start(tmp_path/'run',limits={'max_row_bytes':12288,'max_batch_bytes':16384}),_local_execution(batch_rows=1):
             spec=LanceWriteSpec(str(target),schema=schema,mode='overwrite',expected_version=1)
             data.from_items([{'id':'a','value':'x'*10000}]).write(spec,mode='overwrite',commit_scope='batch').run()
     assert failure.value.code=='BUDGET_EXCEEDED'
