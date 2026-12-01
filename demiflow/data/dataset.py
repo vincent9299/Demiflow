@@ -1962,12 +1962,17 @@ class Dataset:
 
     def write(self, target, *, mode: str, commit_scope: str = "whole",
               request_policy: str | None = None) -> Dataset:
-        """Declare a write barrier and continue with its original Dataset rows."""
+        """Declare a write barrier and continue with its original Dataset rows.
+
+        Native targets expose their actual create/append/overwrite/merge modes.
+        A custom Datasink uses mode='write' and whole scope: its callback owns
+        destination semantics and does not gain CAS or safe retry by adaptation.
+        """
         from .datasink import _require_graph_write_target
         from .plan import WriteOp
 
         _require_graph_write_target(target)
-        if type(mode) is not str or mode not in {"create", "append", "overwrite", "merge"}:
+        if type(mode) is not str or mode not in {"create", "append", "overwrite", "merge", "write"}:
             raise ValueError("unsupported Dataset.write mode")
         if type(commit_scope) is not str or commit_scope not in {"batch", "whole"}:
             raise ValueError("Dataset.write commit_scope must be batch or whole")

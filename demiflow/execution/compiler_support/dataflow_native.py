@@ -219,7 +219,7 @@ def collect_fixed_residency(operation, *, concurrency):
 
 def graph_write_configuration(operation):
     """Read a sealed write capability without opening any target."""
-    from demiflow.data.datasink import FileWriteTarget
+    from demiflow.data.datasink import Datasink, FileWriteTarget
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     from demiflow.execution.contracts.recovery_contract import document
     from demiflow.execution.outputs.sinks import describe_target
@@ -253,6 +253,8 @@ def graph_write_configuration(operation):
             declaration, kind = describe(target), 'lance_schema_merge'
         else:
             declaration, kind = describe(target), 'lance_whole'
+    elif isinstance(target, Datasink):
+        declaration, kind = target.recovery_identity(), 'datasink'
     else:
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Graph write requires a supported passive target declaration')
     document(declaration)

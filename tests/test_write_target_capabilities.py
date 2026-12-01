@@ -41,7 +41,7 @@ def test_describe_target_is_passive_and_does_not_trust_callback_flags(tmp_path, 
     monkeypatch.setattr(Path, 'is_symlink', forbidden)
     monkeypatch.setattr(LanceSink, '__init__', forbidden)
     assert describe_target(ordinary, mode='append', commit_scope='whole') == {
-        'modes': ('create', 'append', 'overwrite', 'merge'), 'scopes': ('whole',),
+        'modes': ('create', 'append', 'overwrite', 'merge'), 'scopes': ('whole', 'batch'),
         'commit_lookup': 'supported', 'durable_prepare': True, 'output_ref': True,
         'controlled_attempts': False,
     }
@@ -49,14 +49,15 @@ def test_describe_target_is_passive_and_does_not_trust_callback_flags(tmp_path, 
     capabilities = describe_target(file, mode='overwrite', commit_scope='whole')
     assert capabilities['commit_lookup'] == 'supported' and not capabilities['output_ref']
     capabilities = describe_target(Formal(), mode='write', commit_scope='whole')
-    assert capabilities['commit_lookup'] == 'none' and not capabilities['controlled_attempts']
+    assert capabilities['commit_lookup'] == 'limited' and not capabilities['controlled_attempts']
     assert not capabilities['durable_prepare']
-    with pytest.raises(DataflowError, match='legacy write is not recoverable'):
-        describe_target(Callback(), mode='write', commit_scope='whole')
+    callback = describe_target(Callback(), mode='write', commit_scope='whole')
+    assert callback['commit_lookup'] == 'none' and not callback['controlled_attempts']
+    assert not callback['durable_prepare']
 
 
 @pytest.mark.parametrize('bad_options,error', [
-    ({'commit_scope': 'batch'}, 'commit scope'),
+    ({'commit_scope': 'chunk'}, 'commit scope'),
     ({'mode': 'insert'}, 'Write mode'),
     ({'request_policy': {'enabled': True}}, 'actual request attempts'),
 ])

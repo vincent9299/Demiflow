@@ -55,6 +55,7 @@ class CommitCoordinator:
                       requires_ack=acknowledge is not None)
         fact = self.journal.begin_commit(self.run.fence, self.action.action_id, sequence, intent)
         context = self._context(fact["commit_id"])
+        initial_dispatch = False
         fault_point("after_intent", context.commit_id)
         if fact["status"] == "pending":
             if finalize_states is None:
@@ -75,10 +76,11 @@ class CommitCoordinator:
                 state_refs = {key: artifacts.put(key, value) for key, value in final_states.items()}
             fault_point("after_prepare_before_record", context.commit_id)
             descriptor = dict(sinks=prepared, state=state_refs)
-            self.journal.prepare_commit(self.run.fence, context.commit_id, descriptor)
+            initial_dispatch = self.journal.prepare_commit(self.run.fence, context.commit_id, descriptor) is True
             fault_point("after_prepared", context.commit_id)
             fact = self.journal.execution_commit(context.commit_id)
-        result = self._finish(fact, {key: value[0] for key, value in outputs.items()}, acknowledge)
+        result = self._finish(fact, {key: value[0] for key, value in outputs.items()}, acknowledge,
+                              initial_dispatch=initial_dispatch)
         return result
 
     @staticmethod
@@ -113,7 +115,10 @@ class CommitCoordinator:
             for reference in (fact['prepared']['state'].values() if refs is None else refs):
                 self.artifacts.read(reference)
         for sink_id, sink in sinks.items():
-            receipt = sink.inspect(fact['prepared']['sinks'][sink_id], context)
+            from demiflow.execution.outputs.sinks import publication_has_no_lookup, inspect_recorded_publication
+            prepared = fact['prepared']['sinks'][sink_id]
+            receipt = (inspect_recorded_publication(sink, prepared, context, fact['receipts'][sink_id])
+                       if publication_has_no_lookup(sink, prepared) else sink.inspect(prepared, context))
             receipt = validate_receipt(receipt, context, sink_id)
             if receipt != fact['receipts'][sink_id]:
                 raise RecoveryContractError('Completed receipt differs from artifact evidence')
@@ -123,7 +128,7 @@ class CommitCoordinator:
         reader = getattr(self.journal, 'recovery_state_refs', None)
         return reader(self.action.action_id, fact['commit_id']) if reader is not None else None
 
-    def _finish(self, fact, sinks, acknowledge):
+    def _finish(self, fact, sinks, acknowledge, *, initial_dispatch=False):
         context = self._context(fact["commit_id"])
         if set(sinks) != set(fact["intent"]["sinks"]):
             raise RecoveryContractError("Recovery sink set differs")
@@ -141,14 +146,26 @@ class CommitCoordinator:
             self.run.check_stop()
             guard = getattr(self.journal, 'publication_guard', self.journal.execution_guard)
             with guard(self.run.fence) as publication_db:
-                receipt = sink.inspect(prepared["sinks"][sink_id], context)
+                from demiflow.execution.outputs.sinks import publication_has_no_lookup, inspect_recorded_publication
+                no_lookup = publication_has_no_lookup(sink, prepared['sinks'][sink_id])
+                if no_lookup:
+                    recorded = fact['receipts'].get(sink_id)
+                    if recorded is not None:
+                        receipt = inspect_recorded_publication(sink, prepared['sinks'][sink_id], context, recorded)
+                    elif initial_dispatch:
+                        receipt = None
+                    else:
+                        from demiflow.execution.contracts.recovery_contract import UnresolvedCommit
+                        raise UnresolvedCommit('Write callback lost its original first-dispatch qualification')
+                else:
+                    receipt = sink.inspect(prepared["sinks"][sink_id], context)
                 if receipt is None:
                     if sink_id in fact["receipts"]:
                         raise RecoveryContractError("Previously committed sink data disappeared")
                     fault_point("before_sink_commit", context.commit_id)
                     receipt = sink.commit(prepared["sinks"][sink_id], context)
                     fault_point("after_sink_commit_before_receipt", context.commit_id)
-                    verified = sink.inspect(prepared['sinks'][sink_id], context)
+                    verified = receipt if no_lookup else sink.inspect(prepared['sinks'][sink_id], context)
                     if verified is None or verified != receipt:
                         from demiflow.execution.contracts.recovery_contract import UnresolvedCommit
                         raise UnresolvedCommit('Sink publication returned without matching inspect evidence')

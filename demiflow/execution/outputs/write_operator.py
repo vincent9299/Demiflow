@@ -209,6 +209,19 @@ class GraphWriteService:
         elif config['target_kind'] == 'lance_whole':
             target = spec_from_identity(config['target'])
             sink_id = 'lance'
+        elif config['target_kind'] == 'datasink':
+            from demiflow.execution.seal.plan import CODE_PIN_MEDIA, _read_json, verify_dataflow_program
+            pin = _read_json(self.store, self.execution._sealed.code_pin_ref,
+                            max_bytes=bounds.max_control_bytes, media_type=CODE_PIN_MEDIA)
+            if node.program_ref is None:
+                raise DataflowError('INVALID_CONTRACT', 'Custom write has no original sealed target program')
+            program = verify_dataflow_program(node.program_ref,
+                expected_pin=pin['programs'][node.occurrence_id], store=self.store, bounds=bounds)
+            target = program.value
+            if program.kind != 'sink' or target.recovery_identity() != config['target']:
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'Custom target differs from its sealed declaration')
+            from demiflow.execution.outputs.sinks import custom_sink_id
+            sink_id = custom_sink_id(target)
         else:
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Graph write has no bound target adapter')
         options = {key: config[key] for key in ('mode', 'commit_scope', 'request_policy')}

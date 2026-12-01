@@ -1956,10 +1956,13 @@ class RunJournal:
             row = db.execute('SELECT status,prepared FROM runtime_commits WHERE commit_id=?', (commit_id,)).fetchone()
             if row is None or row[0] != 'pending':
                 if row is not None and row[1] == raw:
-                    return
+                    return False
                 raise RecoveryContractError('Commit cannot be prepared in its current state')
             db.execute('UPDATE runtime_artifacts SET protected=1 WHERE reference_commit_id=?', (commit_id,))
             db.execute("UPDATE runtime_commits SET status='prepared',prepared=? WHERE commit_id=?", (raw, commit_id))
+        # Only this caller performed the durable transition. A restarted caller
+        # observes prepared and cannot recover the lost first-dispatch grant.
+        return True
 
     def confirm_commit(self, fence, commit_id, *, expected, status):
         from demiflow.execution.contracts.recovery_contract import COMMIT_STATES, RecoveryContractError

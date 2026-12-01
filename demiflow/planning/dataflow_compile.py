@@ -900,6 +900,13 @@ class _Capture:
                     source_spec=None, action_program=None,
                     code_identity=_plain(_callable_code_identity(callable_spec)),
                 )))
+            elif type(operation) is ops.WriteOp and kernel.configuration['target_kind'] == 'datasink':
+                self.declarations.append((new_index, ProgramDeclaration(
+                    occurrence_id=self.nodes[new_index].occurrence_id,
+                    callable_spec=None, source_spec=None,
+                    action_program=ActionProgram(name='write_target', kind='sink', value=operation.target),
+                    code_identity={'program_kind': 'sink', 'name': 'write_target'},
+                )))
             elif type(operation) is ops.AggregateOp:
                 self.declarations.append((new_index, ProgramDeclaration(
                     occurrence_id=self.nodes[new_index].occurrence_id,

@@ -17,6 +17,108 @@ from demiflow.execution.contracts.dataflow_codec import RECORDS_MEDIA, MANIFEST_
 _DURABLE_METHODS = ("prepare", "commit", "inspect", "abort")
 
 
+def _custom_kind(sink):
+    """Class methods are passive facts; user booleans cannot grant capabilities."""
+    kind = type(sink)
+    if Datasink not in type.__getattribute__(kind, '__mro__'):
+        raise DataflowError('INVALID_CONTRACT', 'Custom write target must be a Datasink')
+    implemented = []
+    for method in (*_DURABLE_METHODS, 'write', 'recovery_identity'):
+        impl = inspect.getattr_static(kind, method, None)
+        if type(impl) in (staticmethod, classmethod):
+            impl = impl.__func__
+        implemented.append(callable(impl) and impl is not getattr(Datasink, method))
+    if not implemented[-1]:
+        raise DataflowError('INVALID_CONTRACT', 'Custom write requires an immutable target identity')
+    if all(implemented[:4]):
+        return 'durable'
+    if any(implemented[:4]) or not implemented[4]:
+        raise DataflowError('INVALID_CONTRACT', 'Custom write must implement write or all four commit methods')
+    return 'callback'
+
+
+class _CallbackSink(Datasink):
+    """A borrowed input scope, with no invented durable publication query."""
+    def __init__(self, target, action, *, sink_id='datasink'):
+        self.target, self.action, self.sink_id = target, action, sink_id
+        self._blocks = None
+        self._prepared = None
+
+    def prepare(self, blocks, context):
+        if self._blocks is not None:
+            raise RecoveryContractError('Callback already holds an original input scope')
+        prepared = dict(schema='demiflow.callback-write.v1', run_id=context.run_id,
+            action_id=context.action_id, commit_id=context.commit_id, sink_id=self.sink_id,
+            target=self.target.recovery_identity(), scope=self.action.declaration)
+        document(prepared, self.action.context.limits['max_state_bytes'])
+        self._blocks, self._prepared = blocks, prepared
+        return prepared
+
+    def commit(self, prepared, context):
+        from dataclasses import asdict
+        from demiflow.data.datasink import WriteResult, validate_write_result
+
+        if (self._blocks is None or prepared != self._prepared
+                or prepared['commit_id'] != context.commit_id):
+            raise UnresolvedCommit('Callback has no borrowed original input for first dispatch')
+        blocks, self._blocks = self._blocks, None
+        try:
+            self.target.on_write_start(None)
+            result = self.target.write(blocks, context)
+            if not isinstance(result, WriteResult):
+                raise RecoveryContractError('Datasink.write must return WriteResult')
+            validate_write_result(result)
+            if result.failed_rows:
+                raise UnresolvedCommit('Datasink.write reported unsuccessful rows')
+            self.target.on_write_complete(result)
+            receipt = dict(commit_id=context.commit_id, sink_id=self.sink_id,
+                           status='committed', data=asdict(result))
+            document(receipt, self.action.context.limits['max_state_bytes'])
+            return receipt
+        except BaseException as error:
+            try:
+                self.target.on_write_failed(error)
+            except BaseException:
+                pass  # A notification cannot replace the publication failure.
+            raise
+        finally:
+            import sys
+            failing = sys.exc_info()[0] is not None
+            close = getattr(blocks, 'close', None)
+            if close is not None:
+                try:
+                    close()
+                except BaseException:
+                    if not failing:
+                        raise
+
+    def inspect(self, prepared, context):
+        raise UnresolvedCommit('Write callback cannot query an uncertain external publication')
+
+    def abort(self, prepared, context):
+        # No private staging was created. An unknown external effect is never undone.
+        return None
+
+
+def publication_has_no_lookup(sink, prepared):
+    """Trusted adapter fact used by 13, never a user-provided capability flag."""
+    return (type(sink) is _CallbackSink or type(sink) is NativeTerminalSink
+            and prepared.get('native') is not None and type(sink.native) is _CallbackSink)
+
+
+def inspect_recorded_publication(sink, prepared, context, receipt):
+    """Keep independently verifiable local material beside a recorded callback receipt."""
+    from demiflow.execution.contracts.recovery_contract import validate_receipt
+    if type(sink) is NativeTerminalSink:
+        artifact = _DataflowArtifactSink.inspect(sink, prepared, context)
+        if artifact is None or any(artifact[key] != receipt[key] for key in ('commit_id', 'sink_id', 'status')):
+            raise RecoveryContractError('Recorded callback publication lost its original result material')
+        if artifact['data'] != {key: value for key, value in receipt['data'].items() if key != 'native_receipt'}:
+            raise RecoveryContractError('Recorded callback result material differs')
+        validate_receipt(receipt['data']['native_receipt'], context, sink.native.sink_id)
+    return receipt
+
+
 def _require_durable(sink) -> None:
     """A legacy write callback is never proof of a recoverable four-method sink."""
     kind = type(sink)
@@ -53,10 +155,11 @@ def describe_target(target, *, mode: str, commit_scope: str) -> Mapping:
     elif type(target) in (FileWriteTarget, FileSink):
         modes, lookup, prepared = ('create', 'overwrite'), 'supported', True
     else:
-        _require_durable(target)
+        custom = _custom_kind(target)
         # Such a sink may prove a particular receipt under the formal
         # protocol. Its Python declarations do not prove backend guarantees.
         modes = ('write',)
+        lookup = 'limited' if custom == 'durable' else 'none'
     scopes = ('whole', 'batch') if type(target) is LanceWriteSpec and mode != 'merge' else ('whole',)
     if mode not in modes or commit_scope not in scopes:
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Write mode or commit scope is not supported by this target',
@@ -111,7 +214,15 @@ def resolve_native_target(action, target_identity, *, write_options, exact_merge
                          schema_merge_disk_bytes=schema_merge_disk_bytes)
     if type(target_identity) is FileWriteTarget:
         return FileSink(action, target_identity, mode=write_options['mode'])
+    if _custom_kind(target_identity) == 'callback':
+        return _CallbackSink(target_identity, action, sink_id=custom_sink_id(target_identity))
     return target_identity
+
+
+def custom_sink_id(target):
+    sink_id = inspect.getattr_static(target, 'sink_id', 'datasink')
+    identifier(sink_id)
+    return sink_id
 
 
 def make_sink_adapter(spec: KernelSpec, *, services: DriverServices) -> Datasink:
@@ -123,8 +234,9 @@ def make_sink_adapter(spec: KernelSpec, *, services: DriverServices) -> Datasink
     candidate = config.get("sink", config.get("datasink"))
     if candidate is not None:
         # A real native/custom Datasink keeps its own recover/commit capability.
-        _require_durable(candidate)
-        return candidate
+        return (candidate if _custom_kind(candidate) == 'durable'
+                else _CallbackSink(candidate, services.action,
+                                   sink_id=config.get('sink_id') or spec.kind))
     sink_id = config.get("sink_id") or spec.kind
     if type(sink_id) is not str:
         raise DataflowError("INVALID_CONTRACT", "Sink id must be a string")
@@ -807,7 +919,8 @@ class NativeTerminalSink(_DataflowArtifactSink):
     def commit(self, prepared, context):
         if prepared['native'] is None:
             return super().commit(prepared, context)
-        native = self.native.inspect(prepared['native'], context)
+        native = (None if type(self.native) is _CallbackSink
+                  else self.native.inspect(prepared['native'], context))
         if native is None:
             with self._native_scope():
                 if 'publication' in prepared['native']:
