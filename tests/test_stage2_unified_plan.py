@@ -482,10 +482,8 @@ def test_reference_pickle_unchanged_but_sealed_worker_refuses_source_edit(sealed
 # --- Gate 5: carrier binds the same sealed plan (functional, queue settlement) ---
 
 def test_carrier_binds_same_sealed_plan(tmp_path, monkeypatch):
-    from test_mvp2_queue_unified import _config, _settle
-    from test_queue_v2_boundaries import seed
+    from demiflow.collect import FetchPolicy,HttpSource
     from test_raw_fetch import origin_server
-    from demiflow.execution.native_queue.queue import QueueChannel
     from demiflow.execution.action_driver import dataflow as driver
     from demiflow.execution.seal.plan import load_dataflow
 
@@ -496,13 +494,13 @@ def test_carrier_binds_same_sealed_plan(tmp_path, monkeypatch):
         sealed_plans.append((action.action_id, graph, physical, sealed, options['store']))
         return sealed
     monkeypatch.setattr(driver, 'seal_dataflow', observe)
-    cfg = _config(tmp_path, "carrier")
     root = tmp_path / "run"
     with origin_server() as (url, calls):
-        seed(QueueChannel(cfg), tmp_path / "seed", url)
-        _settle(cfg, root, url=url)
+        with RunContext.start(root,limits=LIMITS), data.local_execution(workers=1,worker_mode='thread',partitions=1):
+            data.from_items([{'request':url+'/file'}]).map_fetch(concurrency=1,
+                policy=FetchPolicy(max_object_bytes=131072,http=HttpSource(allow_private=True))).take_all(max_rows=1,max_bytes=1024**2)
     assert calls['/file'] == 1
-    assert sealed_plans, "queue action did not use the single driver seal"
+    assert sealed_plans, "ordinary fetch action did not use the single driver seal"
     for action_id, graph, physical, sealed, store in sealed_plans:
         assert sealed.programs
         assert tuple(node.program_ref for node in (*graph.nodes, *graph.jobs)
@@ -511,9 +509,7 @@ def test_carrier_binds_same_sealed_plan(tmp_path, monkeypatch):
         # the retired chain's '-code-pin-' row is not the current seal format.
         assert load_dataflow(root, action_id, store=store, bounds=physical.bounds) == (
             graph, physical, sealed)
-    channel = QueueChannel(cfg)
-    assert channel.state('p')['queue_drained']
-    assert channel.state('p')['counts'] == {'done_ok': 1}
+
 
 
 # --- Gate 3: chain failure / success releases capacity (F6) ---
@@ -759,14 +755,11 @@ def test_f8a_chain_load_failure_identifiable_releases_capacity(tmp_path, monkeyp
 
 
 # F8-b: queue carrier LOAD failure (plan artifact corrupted after seal) -> F8 frame.
-def test_f8b_queue_load_failure_identifiable_releases_capacity(tmp_path, monkeypatch):
-    from test_mvp2_queue_unified import _config, _settle
-    from test_queue_v2_boundaries import seed
+def test_f8b_fetch_load_failure_identifiable_releases_capacity(tmp_path, monkeypatch):
+    from demiflow.collect import FetchPolicy,HttpSource
     from test_raw_fetch import origin_server
     from demiflow.execution.seal import plan as sealing
     from demiflow.execution.contracts.dataflow_errors import DataflowError
-    from demiflow.execution.native_queue.queue import QueueChannel
-    cfg = _config(tmp_path, 'f8b')
     root = tmp_path / "run"
     original_stage = sealing._stage_one_program
 
@@ -778,9 +771,10 @@ def test_f8b_queue_load_failure_identifiable_releases_capacity(tmp_path, monkeyp
 
     monkeypatch.setattr(sealing, "_stage_one_program", stage_then_corrupt)
     with origin_server() as (url, calls):
-        seed(QueueChannel(cfg), tmp_path / "seed", url)
         with pytest.raises((DataflowError, RuntimeError), match="size differs|do not match") as excinfo:
-            _settle(cfg, root, url=url)
+            with RunContext.start(root,limits=LIMITS), data.local_execution(workers=1,worker_mode='thread',partitions=1):
+                data.from_items([{'request':url+'/file'}]).map_fetch(concurrency=1,
+                    policy=FetchPolicy(max_object_bytes=131072,http=HttpSource(allow_private=True))).take_all(max_rows=1,max_bytes=1024**2)
     assert not isinstance(excinfo.value, TimeoutError)
     # The driver verifies the staged artifact before provisioning any worker.
     _assert_capacity_released(root, provisioned=False)

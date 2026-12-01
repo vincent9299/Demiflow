@@ -47,7 +47,6 @@ from demiflow.environment import OperatorEnvironment  # noqa: E402
 from demiflow.objects import LocalObjectStore  # noqa: E402
 from demiflow.collect.document_library import DocumentLibrary  # noqa: E402
 from demiflow.collect.reading import PromptContext  # noqa: E402
-from demiflow.execution.contracts.queue_contract import QueueConfig, ProducerRef, ProducerSourceSpec
 
 PACK = '''
 schema_version: demiflow_prompt_pack_v2
@@ -423,20 +422,14 @@ def test_u020(tmp_path):
 # ---------------------------------------------------------------------------
 # U021 search_web
 # ---------------------------------------------------------------------------
-def test_u021():
+def test_u021(tmp_path):
     _bind()
+    from compile_contract_corpus import Context
+    result=_ds().map_search_web(requests='request',output='o',session=Context(tmp_path).web())
+    assert isinstance(result,Dataset)
+    assert RECORD.native_kinds()==['map_search_web']
+    assert RECORD.native[0].bindings=={'requests':'request'}
 
-    class Session:
-        def search(self, *a, **k):
-            return []
-
-        async def aclose(self):
-            pass
-
-    result = _ds([{"request": "r"}]).search_web(requests="request", output="o", session=Session())
-    assert isinstance(result, Dataset)
-    assert RECORD.native_kinds() == ["search_web"]
-    assert RECORD.native[0].bindings == {"requests": "request"}
 
 
 # ---------------------------------------------------------------------------
@@ -486,10 +479,13 @@ def test_u025():
 # ---------------------------------------------------------------------------
 def test_u026(tmp_path):
     _bind()
-    result = _ds().fetch(store=LocalObjectStore(str(tmp_path / "objs")))
-    assert isinstance(result, Dataset)
-    assert RECORD.native_kinds() == ["fetch"]
-    assert RECORD.native[0].bindings == {"request": "request"}
+    from demiflow.collect.fetch_declaration import FetchFactory
+    result=_ds().map_fetch()
+    operation=result._plan.operations[-1]
+    assert operation.callable.target is FetchFactory
+    assert operation.callable.constructor_args[0].request_field=='request'
+    assert RECORD.native_kinds()==[]
+
 
 
 # ---------------------------------------------------------------------------
@@ -533,11 +529,13 @@ def test_u029():
 # ---------------------------------------------------------------------------
 def test_u030(lance_uri):
     _bind()
-    schema = pa.schema([("k", pa.string()), ("x", pa.int64())])
-    result = _ds().save_lance(lance_uri, schema=schema, key="k", stage="s")
-    assert _op_names(result)[-1] == "SaveLanceOp"
-    assert RECORD.native_kinds() == ["save_lance"]
-    assert RECORD.native[0].bindings == {"stage": "s"}
+    from demiflow.lance.model import LanceWriteSpec
+    schema=pa.schema([('k',pa.string()),('x',pa.int64())])
+    result=_ds().write(LanceWriteSpec(lance_uri,mode='append',schema=schema,expected_version=1),
+                       mode='append',commit_scope='batch')
+    assert _op_names(result)[-1]=='WriteOp'
+    assert RECORD.native_kinds()==[] and RECORD.request_kinds()==[]
+
 
 
 # ---------------------------------------------------------------------------
@@ -560,28 +558,21 @@ def test_u031():
 # ---------------------------------------------------------------------------
 # U032 enqueue
 # ---------------------------------------------------------------------------
-def test_u032(tmp_path):
+def test_u032():
     _bind()
-    qc = QueueConfig(backend="sqlite", queue_id="q", path=str(tmp_path / "q.db"))
-    source = ProducerSourceSpec(kind="records", source_id="src", uri="file:///tmp/x", version=1)
-    producer = ProducerRef(queue_uuid="qu", pool="pool", generation="gen",
-                           producer_id="pid", source=source, epoch=0, token="tok")
-    result = _ds().enqueue(qc, producer=producer)
-    assert isinstance(result, Dataset)
-    assert RECORD.native_kinds() == ["enqueue"]
-    assert RECORD.native[0].configuration["messages"] == "messages"
+    assert not hasattr(_ds(),'enqueue')
+    assert RECORD.native_kinds()==[]
+
 
 
 # ---------------------------------------------------------------------------
 # U033 ack_queue
 # ---------------------------------------------------------------------------
-def test_u033(tmp_path):
+def test_u033():
     _bind()
-    qc = QueueConfig(backend="sqlite", queue_id="q", path=str(tmp_path / "q.db"))
-    result = _ds().ack_queue(qc)
-    assert isinstance(result, Dataset)
-    assert RECORD.native_kinds() == ["ack_queue"]
-    assert RECORD.native[0].configuration["keep_row"] is True
+    assert not hasattr(_ds(),'ack_queue')
+    assert RECORD.native_kinds()==[]
+
 
 
 # ---------------------------------------------------------------------------
@@ -612,7 +603,7 @@ def test_u035():
     RECORD.results["take"] = []
     assert _ds([{"x": 1}]).take(0) == []
     assert RECORD.last_request().arguments == {"limit": 0}
-    with pytest.raises(ValueError, match="take limit must be non-negative"):
+    with pytest.raises(ValueError, match="must be a non-negative integer"):
         _ds().take(-1)
 
 
@@ -689,10 +680,10 @@ def test_u039():
 # ---------------------------------------------------------------------------
 def test_u040():
     _bind()
-    RECORD.results["count"] = 3
-    assert _ds().count() == 3
-    assert RECORD.request_kinds() == ["count"]
-    assert RECORD.last_request().arguments == {}
+    result=_ds().count()
+    assert isinstance(result,Dataset) and _op_names(result)[-1]=='AggregateOp'
+    assert RECORD.request_kinds()==[]
+
 
 
 # ---------------------------------------------------------------------------
@@ -701,16 +692,13 @@ def test_u040():
 def test_u041():
     _bind()
     from demiflow.data import Count
-    RECORD.results["aggregate"] = {"n": 3}
-    agg = Count("x")
-    assert _ds().aggregate(agg) == {"n": 3}
-    assert RECORD.request_kinds() == ["aggregate"]
-    request = RECORD.last_request()
-    assert request.arguments == {"names": [agg.name]}
-    assert len(request.programs) == 1
-    assert request.programs[0].kind == "aggregate"
-    with pytest.raises(ValueError, match="at least one aggregation"):
+    agg=Count('x')
+    result=_ds().aggregate(agg)
+    assert isinstance(result,Dataset) and _op_names(result)[-1]=='AggregateOp'
+    assert RECORD.request_kinds()==[]
+    with pytest.raises(ValueError,match='at least one aggregation'):
         _ds().aggregate()
+
 
 
 # ---------------------------------------------------------------------------

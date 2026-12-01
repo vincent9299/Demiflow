@@ -94,7 +94,7 @@ def test_each_mature_stage_rejects_before_the_next_phase(monkeypatch, stage):
 
 @reports_on_purpose
 def test_unqualified_shapes_unknown_and_task_semantics_still_report(monkeypatch):
-    corrupt_capture(monkeypatch, values={'native_operation': {}, 'native_key': 'x',
+    corrupt_capture(monkeypatch, values={'resource_budget': [], 'native_key': 'x',
         'default_batch_size': 1, 'unregistered-private-key': 'private value', '_configuration_purpose': 'history'})
     compiled = compiler.lower_action(request(), bounds=corpus.bounds())
     codes = {f.code for f in schema._graph_findings(compiled.graph)}

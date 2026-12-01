@@ -1117,33 +1117,15 @@ def test_h037():
 
 
 def test_h056():
-    with driver_env('h056') as e:
-        svc = e.svc
-        binding = df.QueueBinding(action_id='action-1', source_id=None, mode='raw_fetch', contract_digest='d' * 64,
-                                  generation=None, pool=None, source_occurrence=None, fetch_occurrence=oid('f'), final_occurrence=None)
-        with pytest.raises(DataflowError) as ei:
-            svc.queue(df.QueueCommand(operation_id=oid('q1'), operation='drop_table', binding=binding, record_id=None, delivery_ref=None, row_ref=None), lease=None)
-        assert ei.value.code == 'INVALID_CONTRACT'
-        with pytest.raises(DataflowError) as ei:
-            svc.queue(df.QueueCommand(operation_id=oid('q2'), operation='poll', binding=binding, record_id=None, delivery_ref=None, row_ref=None), lease=None)
-        assert ei.value.code == 'INVALID_CONTRACT'
-        native = NS(action_id='action-1', poll=lambda cmd, *, lease: df.QueueReply(operation_id=cmd.operation_id, status='pending', delivery_ref=None, row_ref=None, native_fact_ref=None, retry_after_ms=0))
-        svc.bind_queue(native)
-        rep = svc.queue(df.QueueCommand(operation_id=oid('q3'), operation='poll', binding=binding, record_id=None, delivery_ref=None, row_ref=None), lease=None)
-        assert rep.status == 'pending'
+    with driver_env('test_h056') as e:
+        assert not hasattr(e.svc,'queue') and not hasattr(e.svc,'bind_queue')
+
 
 
 def test_h057():
-    client, t, lease = worker_client(replies={'queue': {'operation_id': 'q1', 'status': 'confirmed', 'delivery_ref': None, 'row_ref': None, 'native_fact_ref': None, 'retry_after_ms': 0}})
-    binding = df.QueueBinding(action_id='action-1', source_id=None, mode='raw_fetch', contract_digest='d' * 64,
-                              generation=None, pool=None, source_occurrence=None, fetch_occurrence=oid('f'), final_occurrence=None)
-    cmd = df.QueueCommand(operation_id=oid('q1'), operation='finalize', binding=binding, record_id=oid('r1'), delivery_ref=aref('delivery'), row_ref=aref('row'))
-    assert client.queue(cmd).status == 'confirmed'
-    assert t.requests[0].kind == 'queue'
-    client2, t2, _ = worker_client(error=DataflowError('UNKNOWN_EFFECT', 'lost'))
-    with pytest.raises(DataflowError) as ei:
-        client2.queue(cmd)
-    assert ei.value.code == 'UNKNOWN_EFFECT'
+    client,t,lease=worker_client()
+    assert not hasattr(client,'queue') and not t.requests
+
 
 
 def test_h066():
@@ -1250,18 +1232,9 @@ def test_h074():
 
 
 def test_h075():
-    with driver_env('h075') as e:
-        svc = e.svc
-        native = NS(action_id='action-1')
-        svc.bind_queue(native)
-        svc.bind_queue(native)
-        with pytest.raises(DataflowError):
-            svc.bind_queue(NS(action_id='other'))
-        with pytest.raises(DataflowError):
-            svc.bind_queue(NS(action_id='action-1', different=True))
-        svc.close(deadline_ms=100)
-        with pytest.raises(DataflowError):
-            svc.bind_queue(native)
+    with driver_env('test_h075') as e:
+        assert not hasattr(e.svc,'queue') and not hasattr(e.svc,'bind_queue')
+
 
 
 # ===== H038-H044, H049-H053, H060 worker host =====

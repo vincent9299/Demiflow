@@ -393,28 +393,26 @@ def test_g6_value_budget_refuses(tmp_path, monkeypatch):
 # --- G4 queue: a capturing closure is eligible, seals the helper end-to-end on a
 #     managed worker through queue_chain's shared stage_plan_artifact seam ---
 
-def test_g4_queue_closure_end_to_end_seals_helper(tmp_path, monkeypatch):
-    from test_mvp2_queue_unified import _config, _make_builder, _seed_tasks
+def test_g4_fetch_closure_end_to_end_seals_helper(tmp_path, monkeypatch):
     from runtime_v3_owned_crash import process_records
     from test_raw_fetch import origin_server
-    from demiflow.execution.native_queue.queue_sinks import QueueResultSink
+    from demiflow.collect import FetchPolicy,HttpSource
 
     helper_mod, paths, helper = _helper_graph(tmp_path, monkeypatch, "f7bg4")
 
     def label_fn(row):
         helper_mod.delta()    # captured + used; discarded so the sink schema is unchanged
-        return {**row, 'label': 'downloaded' if row['status'] == 'ok' else 'failed'}
+        return {**row, 'label': 'downloaded' if row['result']['status'] == 'ok' else 'failed'}
 
-    cfg = _config(tmp_path, 'g4')
     root = tmp_path / 'run'
-    build = _make_builder(1, label_fn=label_fn)
     with origin_server() as (url, calls):
-        channel, _ = _seed_tasks(cfg, tmp_path / 'seed', url, 1)
         with RunContext.start(root, limits=LIMITS) as run:
             with data.local_execution(workers=1, worker_mode="process", partitions=1):
-                build(cfg, root, url).write_datasink(QueueResultSink(cfg, pool='p'))
+                rows=(data.from_items([{'request':url+'/file'}]).map_fetch(concurrency=1,
+                    policy=FetchPolicy(max_object_bytes=131072,http=HttpSource(allow_private=True)))
+                    .map(label_fn).take_all(max_rows=1,max_bytes=1024**2))
+                assert rows[0]['label']=='downloaded' and calls['/file']==1
             _assert_sealed_helper(run, helper, paths[helper])
-    assert channel.state('p')['counts'] == {'done_ok': 1}
     records = process_records(root)
     assert records and all(record['identity']['pid'] != os.getpid() for _, record in records.values())
 
@@ -444,7 +442,7 @@ def _assert_sealed_helper(run, helper, source):
 
 # --- G4 queue: edit the captured helper -> the shared resume seam refuses ---
 
-def test_g4_queue_seam_edit_refuses(sealed, tmp_path, monkeypatch):
+def test_g4_callback_seam_edit_refuses(sealed, tmp_path, monkeypatch):
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     from runtime_v3_program_probe import worker_loader
     helper_mod, paths, helper = _helper_graph(tmp_path, monkeypatch, "f7bg4n")
