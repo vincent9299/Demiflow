@@ -753,6 +753,7 @@ def show(root, run_id, *, include_report=False, attempt=None, compact=False):
 
 def _describe(run_id, value):
     m, state = value['manifest'], value['state']
+    actions = {key: dict(facts) for key, facts in value['actions'].items()}
     outputs = []
     for name, spec in m['outputs'].items():
         facts = value['output_projections'][spec['action_id']]
@@ -773,6 +774,10 @@ def _describe(run_id, value):
                         report_digest=m['report_digest'], attempt=state.get('attempt'),
                         deadline=operation_budget.current_deadline()):
                     status = 'no_effect'
+        if spec.get('publication') == 'graph_write_v1' and result is not None:
+            # The same original verified ACK supplies both views. A stopped
+            # attempt must not change when resume later registers this pointer.
+            actions.setdefault(spec['action_id'], {})['result'] = result
         outputs.append(dict(name=name, **spec, status=status,
             receipt=facts.get('receipt'), commit=facts.get('commit'),
             retained_from_attempt=facts['retained_from_attempt'], result=result,
@@ -780,7 +785,7 @@ def _describe(run_id, value):
     result = dict(run_id=run_id, digest=m['digest'], status=state['status'], state=state,
         attempt=state.get('attempt'),
         entry=m['entry'], created_at=m['created_at'], parameter_path=m['parameter_path'],
-        outputs=outputs, actions=value['actions'], limits=m['limits'], report_digest=m['report_digest'])
+        outputs=outputs, actions=actions, limits=m['limits'], report_digest=m['report_digest'])
     result['observations'] = [dict(item, run_id=run_id,
                                   completeness='incomplete' if state['status'] in TERMINAL and item['state'] in {'pending', 'running'} else 'recorded')
                               for item in value.get('observations', [])]
