@@ -1054,7 +1054,7 @@ def _branch_inputs(node, called):
     return []
 
 
-def _behavior_facts(meta, node, scope, called, modules, package, policy, behavior, budget):
+def _behavior_facts(meta, node, scope, called, modules, package, policy, behavior, budget, exports):
     path = meta["path"]
     owner = _ownership(scope.definition, path, policy)
     role = owner["role"] if owner else None
@@ -1066,7 +1066,8 @@ def _behavior_facts(meta, node, scope, called, modules, package, policy, behavio
             if fields or refs:
                 behavior.append(("identity", path, node.lineno, fields, refs, (), scope.definition))
     if ((common or role in ("common", "authority", "assembly")) and policy["operator_calls"]
-            and isinstance(node, ast.Call) and any(_internal(ref.module) for ref in called)):
+            and isinstance(node, ast.Call) and any(target.text in policy["operator_calls"]
+                for target, _ in _definition_targets(called, modules, exports, budget))):
         fields, refs = _provenance([*node.args, *(kw.value for kw in node.keywords)], scope,
                                    modules, package, policy["authority_fields"], budget,
                                    narrow_ports=policy["narrow_ports"])
@@ -1198,7 +1199,7 @@ def _collect_module(meta, tree, modules, budget, rows, exports, uses, behavior, 
                                  "a mechanically verified closed route, not arbitrary source execution", caller=scope.definition)
                 if not called and isinstance(node.func, (ast.Call, ast.Subscript)):
                     policy["dynamic_calls"].append((meta, node, scope, "computed-call"))
-            _behavior_facts(meta, node, scope, called, modules, package, policy, behavior, budget)
+            _behavior_facts(meta, node, scope, called, modules, package, policy, behavior, budget, exports)
             budget.admit("rows", len(uses) + len(behavior) + sum(map(len, rows.values())))
     return {(path, line) for line in proved}
 
