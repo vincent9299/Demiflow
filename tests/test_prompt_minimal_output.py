@@ -34,6 +34,8 @@ def test_plain_managed_prompt_never_builds_attempts_usage_or_header_copies(serve
     monkeypatch.setattr(AsyncOperatorLLMRuntime, '_exchange', exchange)
     monkeypatch.setattr(AsyncOperatorLLMClient, 'decode', decode)
     monkeypatch.setattr(OperatorLLMRequestUsage, 'from_value', forbidden)
+    import demiflow.operator_llm.client as client_module
+    monkeypatch.setattr(client_module, 'time', SimpleNamespace(monotonic=forbidden))
     with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(worker_mode='thread')):
         assert prompt(data.from_items([{'item': 1}]), max_requests=1).take_all(max_rows=1,max_bytes=65536) == [{'item':1,'answer':'ok'}]
     assert traces == [None] and len(records) == len(server['requests']) == 1
@@ -101,5 +103,33 @@ async def test_plain_decoder_accepts_saved_record_without_elapsed_and_preserves_
         assert failed.value.call['provider_error_code'] == 'quota'
         assert failed.value.call['reused'] is True and failed.value.call['request_sent'] is True
         assert 'elapsed_s' not in failed.value.call
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_real_truncated_http_without_trace_keeps_unknown_without_elapsed(sse_server, tmp_path, monkeypatch):
+    import demiflow.operator_llm.client as client_module
+    from demiflow.operator_llm.call_ref import PromptRecordRef
+    from demiflow.operator_llm.errors import PromptStreamError
+    from demiflow.operator_llm.journal import UncertainPromptCall
+    from demiflow.operator_llm.model import OperatorLLMRequest, TextPart
+    def forbidden():
+        raise AssertionError('No default client diagnostic clock')
+    monkeypatch.setattr(client_module, 'time', SimpleNamespace(monotonic=forbidden))
+    sse_server['done']=False
+    model=parse_prompt_pack(PACK).prompt_definitions['enrich'].model
+    client=AsyncOperatorLLMClient(model, {'stream':True,'trust_env':False,
+        'sqlite_journal':{'path':str(tmp_path/'calls.sqlite')}}, max_requests=1, retain_call_output=False)
+    request=OperatorLLMRequest('enrich','v1',model.name,(TextPart('question'),))
+    try:
+        with pytest.raises(PromptStreamError) as failed:
+            await client.execute(request)
+        saved=PromptRecordRef(**failed.value.call['error_ref']).read()
+        assert 'elapsed_s' not in saved and 'elapsed_s' not in saved['call']
+        assert saved['call']['stream_complete'] is False
+        with pytest.raises(UncertainPromptCall):
+            client.lookup(request)
+        assert len(sse_server['requests'])==1
     finally:
         await client.aclose()

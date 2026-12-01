@@ -596,7 +596,7 @@ class AsyncOperatorLLMClient:
                 return await self._response_pool.run(self.decode, request, saved, True, refs)
         from .http_stream import ChatCompletionStream
         from .errors import PromptStreamError
-        started=time.monotonic()
+        started = time.monotonic() if self._retain_call_output or self.model.provider else None
         assembler = ChatCompletionStream(self.options, sampled=self._retain_call_output,
             retain_call_output=self._retain_call_output) if self.options.get('stream') else None
         metadata = {'transport': 'sse' if assembler else 'json'}
@@ -674,14 +674,17 @@ class AsyncOperatorLLMClient:
             if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
                 metadata['timeout_phase'] = {'ReadTimeout': 'read_idle', 'ConnectTimeout': 'connect',
                     'PoolTimeout': 'pool', 'WriteTimeout': 'write'}.get(type(exc).__name__, 'total')
-            metadata.update(elapsed_s=time.monotonic()-started, model=self.model.name, reused=False)
+            elapsed = time.monotonic() - started if started is not None else None
+            metadata.update(model=self.model.name, reused=False)
+            if elapsed is not None:
+                metadata['elapsed_s'] = elapsed
             if self.journal and hasattr(self.journal, 'references'):
                 from .call_ref import PromptRecordRef
                 metadata.update(await self._journal_pool.run(self.journal.references, source))
                 metadata['error_ref'] = {**metadata['request_ref'], 'kind':'error'}
             exc.call = metadata
             exc.http_status = metadata.get('http_status')
-            if self.journal:await self._journal_pool.run(self.journal.failed,source,exc,time.monotonic()-started)
+            if self.journal:await self._journal_pool.run(self.journal.failed,source,exc,elapsed)
             if self.journal:
                 # Large failure evidence lives in the native journal, not in every Dataset row.
                 exc.call = {key: value for key, value in metadata.items()
