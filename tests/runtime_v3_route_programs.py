@@ -26,4 +26,3 @@ def _native_consumer(row):
     import time
     time.sleep(.01)
     return {**row,'consumer_pid':os.getpid()}
-
