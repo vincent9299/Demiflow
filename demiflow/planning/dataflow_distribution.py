@@ -111,7 +111,8 @@ def infer_layouts(graph, stages, exchanges, *, optimize=False):
                     and producer.keys == original.keys
                     and producer.key_encoding_version == requirement.get('key_encoding_version')
                     and producer.partition_function == requirement.get('partition_function')):
-                original = replace(original, routing='forward', keys=(), distribution=None)
+                original = replace(original, routing='forward', keys=(),
+                                   distribution=replace(producer, partitions=original.consumer_partitions))
                 channels[edge.edge_id] = original
             layout = routed_distribution(producer, original, requirement)
             inputs[edge.input_port] = routed[edge.edge_id] = layout
