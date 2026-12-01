@@ -348,3 +348,25 @@ def test_operator_cannot_import_authority_under_a_two_hop_alias_even_if_edge_lis
     result = check(repos, bad, policy_commit=protected)
     assert any(i["chain"] == ["demiflow.relay_second:Public", "demiflow.relay_first:FarSide",
                                     "demiflow.authority:RunJournal"] for i in violations(result, "operator_authority"))
+
+
+def test_data_schema_identifiers_are_not_imports_but_same_spelling_import_is_rejected(repos):
+    candidate, _, _, _, _ = repos
+    data_only = candidate.commit({COMMON: "SCHEMA = 'demiflow.runtime_wire.v6'\n"})
+    assert check(repos, data_only)['status'] == 'passed'
+    for text in ("__import__('demiflow.runtime_wire.v6')\n",
+                 "TARGET = 'demiflow.runtime_wire.v6'\n__import__(TARGET)\n",
+                 "TARGET = 'demiflow.runtime_wire:Unknown'\n"):
+        bad = candidate.commit({COMMON: text})
+        observed = check(repos, bad)
+        assert observed['status'] == 'failed', observed
+        assert any(item['rule'] in ('unresolved_export', 'unresolved_dynamic')
+                   for item in observed['violations']), observed
+
+
+def test_literal_known_module_still_requires_its_actual_dependency_permission(repos):
+    candidate, _, _, _, _ = repos
+    bad = candidate.commit({COMMON: "TARGET = 'demiflow.feature'\n"})
+    observed = check(repos, bad)
+    assert observed['status'] == 'failed'
+    assert violations(observed, 'common_domain_dependency')

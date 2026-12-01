@@ -509,7 +509,14 @@ def _scan(repository, fixed, policy, findings, budget):
                              "literal runtime import with a resolvable identity")
             else:
                 if category == "symbols":
-                    name, _, symbol = row["raw"].partition(":")
+                    name, separator, symbol = row["raw"].partition(":")
+                    # A plain dotted data identifier (for example a wire schema)
+                    # is not a code reference. Explicit module:symbol values
+                    # and actual module names still resolve through the same
+                    # boundary. Imports/getattr above remain fail-closed even
+                    # when the missing target happens to resemble a schema.
+                    if not separator and name not in modules:
+                        continue
                 else:
                     name = row["raw"] if _internal(row["raw"]) else row["dst"] or row["raw"]
                     symbol = next(iter(row.get("names", ())), "")
