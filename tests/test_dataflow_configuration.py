@@ -45,7 +45,11 @@ def graphs(context):
 
 
 def test_every_compiled_graph_of_the_corpus_fits_the_schema(graphs):
-    assert len(graphs) >= 320
+    # D15 removes 18 successful business-queue/stream-writer case graphs;
+    # ordinary fetch/search and every retained kind remain in the pinned corpus.
+    assert len(graphs) >= 316
+    assert {'case map_fetch', 'case map_fetch_bytes', 'case map_search_web',
+            'captured map_fetch', 'captured map_search_web'} <= set(graphs)
     found = {name: configuration_findings(graph) for name, graph in graphs.items()}
     assert {name: value for name, value in found.items() if value} == {}
 
@@ -163,8 +167,8 @@ def _set(name, value):
     ('case limit', 'LimitOp', _set('task_group', 'g'), 'key task_group is not admitted'),
     ('case map_batches', 'MapBatchesOp', _set('default_batch_size', 0), 'key default_batch_size does not have the shape'),
     ('case map_batches_sized', 'MapBatchesOp', _set('default_batch_size', 8), 'default_batch_size beside a declared batch_size'),
-    ('case fetch', 'AsyncMapOp', _set('native_operation', 'download'), 'key native_operation does not have the shape'),
-    ('case ack_queue', 'AsyncMapOp', _set('native_key', 'k'), 'native_key without an acquire or search declaration'),
+    ('case map_fetch', 'AsyncMapOp', _set('resource_budget', []), 'key resource_budget does not have the shape'),
+    ('case map_fetch', 'AsyncMapOp', _set('native_key', 'k'), 'is not admitted on this node'),
     ('case map', 'take', _set('kind', 'count'), 'terminal kind differs from its kernel kind'),
     ('case map', 'take', _set('terminal_memory', {'payload_bytes': 1}), 'key terminal_memory does not have the shape'),
     ('case terminal_write_lance', 'write_lance', _set('publication_workspace', {'schema': 'v0', 'resident_bytes': 1}),

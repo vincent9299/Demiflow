@@ -46,6 +46,10 @@ GUARDS = (
     'tests/test_architecture_boundaries.py',
     'tests/test_native_queue_retirement.py',
     'tests/test_retired_domain_contracts.py',
+    'tests/test_search_request_shares.py',
+    'tests/test_search_predicate_state.py',
+    'tests/test_search_ordinary_kernel.py',
+    'tests/test_operator_metrics.py',
     'tests/test_forge_release_boundaries.py',
     'tests/test_release_gate.py',
 )

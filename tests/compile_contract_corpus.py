@@ -103,15 +103,11 @@ class Context:
         from demiflow import data
         return data.read_lance(self.lance_uri, **options)
 
-    def queue(self):
-        from demiflow.execution.contracts.queue_contract import QueueConfig
-        return QueueConfig(backend='sqlite', queue_id='q', path=self.path('q.db'))
 
-    def producer(self):
-        from demiflow.execution.contracts.queue_contract import ProducerRef, ProducerSourceSpec
-        source = ProducerSourceSpec(kind='records', source_id='src', uri='file:///corpus/x', version=1)
-        return ProducerRef(queue_uuid='qu', pool='pool', generation='gen', producer_id='pid', source=source,
-                           epoch=0, token='tok')
+
+    def fetch(self, *, layout='reference'):
+        return self.rows([{'request': 'https://example.test/object'}]).map_fetch(
+            layout=layout, max_bytes=65536, concurrency=1, queue_depth=1)
 
     def library(self):
         from demiflow.collect.document_library import DocumentLibrary
@@ -139,7 +135,7 @@ class Context:
     def web(self):
         from demiflow.collect import SearchConfig
         from demiflow.collect.session import WebSession
-        engine = {'name': 'alpha', 'module': 'adapter', 'revision': 'fixture-v1', 'base_url': 'http://127.0.0.1:1/alpha',
+        engine = {'name': 'alpha', 'module': 'tests.native_search_fixtures.adapter', 'revision': 'fixture-v1', 'base_url': 'http://127.0.0.1:1/alpha',
                   'enable_http': True, 'weight': 1}
         return WebSession(cache_path=self.root / 'web-cache.sqlite', object_directory=self.root / 'web-objects',
                           search=SearchConfig(engines=(engine,), language='en', host_interval_s=0, workers=1,
@@ -158,9 +154,6 @@ class Context:
         from demiflow.operator_llm.parser import parse_prompt_pack
         return parse_prompt_pack(PACK.replace('base_url_env: TEST_PROMPT_URL', 'base_url: http://127.0.0.1:59999/v1'))
 
-    def snapshot(self):
-        from demiflow.execution.contracts.queue_contract import QueueSnapshot
-        return QueueSnapshot(queue_uuid='qu', pool='default', generation='gen', kind='tasks', cursor=1)
 
 
 # -- stand-ins for the two ambient inputs of the compiler -----------------------
@@ -303,9 +296,6 @@ def _lance_write_case(context, dataset):
                 programs=(ActionProgram(name='write_lance', kind='sink', value=spec),))
 
 
-def _queue_sink(c):
-    from demiflow.execution.native_queue.queue_sinks import QueueResultSink
-    return QueueResultSink(c.queue(), pool='default', result='result')
 
 
 def _graph(c, routing, **options):
@@ -396,8 +386,6 @@ CASES = {
     'source_sql': lambda c: case(_data().read_sql('select 1', connection)),
     'source_iter': lambda c: case(_data().from_iter(rows_factory)),
     'source_datasource': lambda c: case(_data().read_datasource(FixedDatasource())),
-    'source_queue': lambda c: case(_data().read_queue(c.queue()), kind='run_stream'),
-    'source_queue_records': lambda c: case(_data().read_queue_records(c.queue(), pool='default', through=c.snapshot())),
     'source_arrow': lambda c: case(_data().from_arrow(__import__('pyarrow').table({'x': [1, 2]}))),
     # -- relational sources -------------------------------------------------
     'join': lambda c: case(c.rows().join(c.rows(), on='k')),
@@ -448,20 +436,15 @@ CASES = {
     'lookup_lance': lambda c: case(c.rows().lookup_lance({'uri': c.lance_uri, 'version': 1}, on='k')),
     'search_vectors': lambda c: case(c.rows([{'vec': [1.0, 2.0]}]).search_vectors(
         query='vec', output='hits', uri=c.lance_uri, vector_column='vec', columns=['x'])),
-    'search_web': lambda c: case(c.rows([{'queries': [{'query': 'oak'}]}]).search_web(
-        requests='queries', output='found', session=c.web(), request_concurrency=1, concurrency=1, queue_depth=1)),
-    'search_web_foreign_session': lambda c: case(c.rows([{'request': 'r'}]).search_web(
+    'map_search_web': lambda c: case(c.rows([{'queries': [{'query': 'oak'}]}]).map_search_web(
+        requests='queries', output='found', session=c.web(), query_concurrency=1, concurrency=1, queue_depth=1)),
+    'map_search_web_foreign_session': lambda c: case(c.rows([{'request': 'r'}]).map_search_web(
         requests='request', output='o', session=Session())),
-    'fetch': lambda c: case(c.rows().fetch(store=c.store())),
-    'enqueue': lambda c: case(c.rows().enqueue(c.queue(), producer=c.producer()), kind='run_stream'),
-    'ack_queue': lambda c: case(c.rows().ack_queue(c.queue())),
-    'ack_queue_drop_row': lambda c: case(c.rows().ack_queue(c.queue(), keep_row=False)),
+    'map_fetch': lambda c: case(c.fetch()),
+    'map_fetch_bytes': lambda c: case(c.fetch(layout='bytes')),
     'admit_rows': lambda c: case(c.rows().admit_rows(path=c.path('admit'), key='k')),
     'deduplicate': lambda c: case(c.rows().deduplicate('k', path=c.path('dedup'), key='k')),
     'prepend': lambda c: case(c.rows().prepend(c.rows([{'x': 0}]), max_rows=10)),
-    'save_lance': lambda c: case(c.rows().save_lance(c.path('saved.lance'), schema=c.schema(), key='k', stage='s')),
-    'save_lance_when': lambda c: case(c.rows().save_lance(c.path('saved.lance'), schema=c.schema(), key='k', stage='s',
-                                                          when=keep)),
     'register_documents': lambda c: case(c.rows([{'request': 'r'}]).register_documents(
         request='request', output='o', library=c.library())),
     'register_documents_batch': lambda c: case(c.rows([{'request': 'r'}]).register_documents(
@@ -505,7 +488,6 @@ CASES = {
     'terminal_run_stream': lambda c: case(c.rows().map_async(identity_async, concurrency=1), 'run_stream'),
     'terminal_write_datasink': lambda c: case(c.rows().map(identity), 'write_datasink', sink=FixedSink()),
     'terminal_write_datasink_missing': lambda c: case(c.rows().map(identity), 'write_datasink'),
-    'terminal_write_datasink_queue': lambda c: case(c.rows().map(identity), 'write_datasink', sink=_queue_sink(c)),
     'terminal_write_lance': lambda c: _lance_write_case(c, c.rows().map(identity)),
     'terminal_write_lance_sorted': lambda c: _lance_write_case(c, c.rows().sort('x')),
     'terminal_write_lance_join': lambda c: _lance_write_case(c, c.rows().join(c.rows(), on='k')),
@@ -541,12 +523,16 @@ def _direct_native(c, name):
                 kind='take', arguments={'limit': 1})
 
 
-NATIVE_NAMES = ('prompt', 'embedding', 'agent', 'raw_fetch', 'queue_produce', 'queue_ack', 'lance_lookup',
-                'search_vectors', 'search_web', 'deduplicate', 'group_batches', 'stream_prepend', 'save_lance',
+NATIVE_NAMES = ('prompt', 'embedding', 'agent', 'lance_lookup',
+                'search_vectors', 'map_search_web', 'deduplicate', 'group_batches', 'stream_prepend',
                 'register_documents', 'register_documents_batch', 'read_documents', 'pack_prompt_inputs',
                 'read_local_object', 'decode_document', 'encode_image', 'parse_wikitext')
 for _name in NATIVE_NAMES:
     CASES['native/' + _name] = lambda c, name=_name: _direct_native(c, name)
+
+# D15 names remain explicit refusal cases; they must never regain a factory.
+for _name in ('fetch', 'raw_fetch', 'enqueue', 'queue_produce', 'ack_queue', 'queue_ack', 'save_lance', 'search_web'):
+    CASES['retired_native/' + _name] = lambda c, name=_name: _direct_native(c, name)
 
 # Executor defaults: the same plans with and without each stand-in executor.
 for _name, _plan in {
@@ -593,7 +579,7 @@ _BUDGET_PLANS = {
     'prompt_async': lambda c: case(c.rows().map_prompt_async('enrich', config=c.pack, inputs={'payload': 'item'},
                                                              output='answer', concurrency=2), 'take_all', {'max_rows': 1000, 'max_bytes': 65536}),
     'embeddings': lambda c: case(c.rows().map_embeddings(model=c.model, inputs={'text': 'text'}), 'take_all', {'max_rows': 1000, 'max_bytes': 65536}),
-    'fetch': lambda c: case(c.rows().fetch(store=c.store()), 'take_all', {'max_rows': 1000, 'max_bytes': 65536}),
+    'map_fetch': lambda c: case(c.fetch(), 'take_all', {'max_rows': 1000, 'max_bytes': 65536}),
     'write_lance': lambda c: _lance_write_case(c, c.rows().map(identity)),
     'write_lance_items': lambda c: _lance_write_case(c, c.rows()),
     'write_lance_sorted': lambda c: _lance_write_case(c, c.rows().sort('x')),
@@ -604,7 +590,6 @@ _BUDGET_PLANS = {
     'write_file': lambda c: case(c.rows().map(identity), 'write_file',
                                  {'format': 'parquet', 'path': c.path('out.parquet'), 'options': {}}),
     'write_datasink': lambda c: case(c.rows().map(identity), 'write_datasink', sink=FixedSink()),
-    'write_datasink_queue': lambda c: case(c.rows().map(identity), 'write_datasink', sink=_queue_sink(c)),
     'graph': lambda c: _graph(c, 'broadcast'),
     'graph_literal_prefix': lambda c: _graph(c, 'broadcast', base=_data().range(5)),
 }
@@ -653,8 +638,9 @@ CAPTURED = {
     'map_embeddings': lambda c: c.rows().map_embeddings(model=c.model, inputs={'text': 'text'}).take(2),
     'join': lambda c: c.rows().join(c.rows(), on='k').take(2),
     'lance_exclude_keys': lambda c: c.lance().exclude_keys(c.lance(), on='k').take(2),
-    'save_lance': lambda c: c.rows().save_lance(c.path('captured-saved.lance'), schema=c.schema(), key='k', stage='s').run_stream(),
-    'fetch': lambda c: c.rows().fetch(store=c.store()).run_stream(),
+    'map_fetch': lambda c: c.fetch().run_stream(),
+    'map_search_web': lambda c: c.rows([{'queries': [{'query': 'oak'}]}]).map_search_web(
+        requests='queries', output='found', session=c.web(), concurrency=1, query_concurrency=1).run_stream(),
 }
 
 

@@ -4,7 +4,8 @@
   "basis": [
     "docs/unified-runtime-v3-20261114/MIGRATION.md「替换与退出」「历史结果与恢复」",
     "_demiflow/shared-review/2026-11-18-p8-pre-v3-code-retirement-design.md",
-    "GPT 评审 2026-11-18（兼容入口保留；队列载体按符号清理；打包命令行本轮保留）"
+    "GPT 评审 2026-11-18（兼容入口保留；队列载体按符号清理；打包命令行本轮保留）",
+    "D15/W17 2026-12-01: business queues, acquisition services and stream-write authority retired; ordinary output history remains readable"
   ],
   "modules": {
     "demiflow.cli": {
@@ -286,22 +287,6 @@
         "called_only_by_tests": 0,
         "ran_only_at_import": 0,
         "never_ran": 1
-      }
-    },
-    "demiflow.execution.native_queue.queue_execution": {
-      "status": "frozen",
-      "reason": "受保护的原生队列结算、确认和恢复入口。按授权删除了无调用方的 write_queue_datasink。",
-      "measured": {
-        "at": "74d2f99",
-        "test_files_that_load_it": {
-          "v3_set_276_files": 211,
-          "historical_set_139_files": 70
-        },
-        "functions": 8,
-        "reached_through_a_product_entry": 5,
-        "called_only_by_tests": 1,
-        "ran_only_at_import": 0,
-        "never_ran": 2
       }
     },
     "demiflow.execution.seal.requirements": {
@@ -648,6 +633,10 @@
     {
       "module": "demiflow.execution.operator_checkpoint",
       "reason": "④删除无人调用且构造仅拒绝的旧检查点占位器；同职责现行13检查点协调和提交校验保留。"
+    },
+    {
+      "module": "demiflow.execution.native_queue.queue_execution",
+      "reason": "D15/W17 explicitly retires the business queue entry, settlement and recovery authority; ordinary kernels, request budget and explicit writes replace live execution."
     }
   ]
 }

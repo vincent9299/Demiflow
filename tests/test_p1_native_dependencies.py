@@ -15,12 +15,10 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / 'tests/fixtures/p1-native-uses.json'
 NATIVE_METHODS = {
     'map_cached': ('CachedMap', 'CachedSyncMap'),
-    'enqueue': ('QueueProducer',),
-    'ack_queue': ('QueueAcknowledge',),
-    'fetch': ('RawFetch',),
+    'map_fetch': ('FetchFactory', 'declare_fetch'),
+    'map_search_web': ('SearchWeb',),
     'lookup_lance': ('LanceLookup',),
     'admit_rows': ('StreamAdmission',),
-    'save_lance': ('StreamLanceSink',),
 }
 
 
@@ -141,8 +139,8 @@ def test_retained_native_classes_only_have_original_construction_and_uses():
     # Pure preflight rename plus D12's common call limits. Native constructor
     # arguments and instance uses remain exact, including lookup forwarding.
     assert fixture['approved_native_delta'] == (
-        'save_lance: make_native_operation -> validate_native_operation; '
-        'lookup_lance: forward node_concurrency and concurrency_group to map_async')
+        'D15: retire queue/fetch/save_lance; ordinary map_fetch and map_search_web declarations; '
+        'lookup_lance: retain node_concurrency and concurrency_group forwarding')
     assert_native_boundary((ROOT / 'demiflow/data/dataset.py').read_text(), fixture['native_uses'])
 
 
@@ -157,7 +155,7 @@ def test_guard_rejects_added_native_runtime_calls_and_method_references(added):
     source = (ROOT / 'demiflow/data/dataset.py').read_text()
     expected = json.loads(FIXTURE.read_text())['native_uses']
     tree = ast.parse(source)
-    method = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == 'enqueue')
+    method = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == 'map_search_web')
     method.body.insert(-1, ast.parse(added).body[0])
     with pytest.raises(AssertionError, match='constructor/instance use changed'):
         assert_native_boundary(ast.unparse(tree), expected)
@@ -168,8 +166,8 @@ def test_guard_rejects_changed_native_constructor_options():
     expected = json.loads(FIXTURE.read_text())['native_uses']
     tree = ast.parse(source)
     constructor = next(node for node in ast.walk(tree) if isinstance(node, ast.Call)
-                       and isinstance(node.func, ast.Name) and node.func.id == 'QueueProducer')
-    next(keyword for keyword in constructor.keywords if keyword.arg == 'queue_depth').value = ast.Constant(999)
+                       and isinstance(node.func, ast.Name) and node.func.id == 'SearchWeb')
+    constructor.args[5] = ast.Constant(999)
     with pytest.raises(AssertionError, match='constructor/instance use changed'):
         assert_native_boundary(ast.unparse(tree), expected)
 

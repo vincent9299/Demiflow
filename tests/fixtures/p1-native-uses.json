@@ -1,23 +1,11 @@
 {
   "native_baseline": "568d55c90b696ad6b76fc34bb080b9f5aa2a408a",
-  "approved_native_delta": "save_lance: make_native_operation -> validate_native_operation; lookup_lance: forward node_concurrency and concurrency_group to map_async",
+  "approved_native_delta": "D15: retire queue/fetch/save_lance; ordinary map_fetch and map_search_web declarations; lookup_lance: retain node_concurrency and concurrency_group forwarding",
   "native_uses": {
     "imports": [
       [
-        "Dataset.ack_queue",
-        "from demiflow.execution.native_queue.queue_ack import QueueAcknowledge"
-      ],
-      [
         "Dataset.admit_rows",
         "from demiflow.operators.admission import StreamAdmission"
-      ],
-      [
-        "Dataset.enqueue",
-        "from demiflow.execution.native_queue.queue_producer import QueueProducer"
-      ],
-      [
-        "Dataset.fetch",
-        "from demiflow.execution.native_queue.raw_fetch import RawFetch"
       ],
       [
         "Dataset.lookup_lance",
@@ -28,8 +16,12 @@
         "from .result_cache import CachedMap, CachedSyncMap"
       ],
       [
-        "Dataset.save_lance",
-        "from demiflow.execution.native_queue.stream_lance import StreamLanceSink"
+        "Dataset.map_fetch",
+        "from demiflow.collect.fetch_declaration import FetchFactory, declare_fetch"
+      ],
+      [
+        "Dataset.map_search_web",
+        "from ..collect.operators import SearchWeb"
       ]
     ],
     "map_cached": [
@@ -48,34 +40,24 @@
         "return self.map_async(CachedMap(fn, cache_dir, version, **options), concurrency=concurrency, queue_depth=queue_depth)"
       ]
     ],
-    "enqueue": [
+    "map_fetch": [
       [
         [],
-        "actor = QueueProducer(config, producer=producer, messages=messages, queue_depth=queue_depth)"
+        "plan, depth = declare_fetch(request=request, output=output, policy=policy, layout=layout, max_bytes=max_bytes, concurrency=concurrency, queue_depth=queue_depth, label=label, node_concurrency=node_concurrency, concurrency_group=concurrency_group, request_policy=request_policy)"
       ],
       [
         [],
-        "return self.map_async(actor, concurrency=1, queue_depth=queue_depth, label='enqueue')"
+        "operation = AsyncMapOp(CallableSpec.create(FetchFactory, fn_constructor_args=(plan,)), concurrency, depth, (), label, node_concurrency=node_concurrency, concurrency_group=concurrency_group)"
       ]
     ],
-    "ack_queue": [
+    "map_search_web": [
       [
         [],
-        "actor = QueueAcknowledge(config, result=result, queue_depth=queue_depth, keep_row=keep_row)"
+        "actor = SearchWeb(requests, output, session, when, max_candidates, query_concurrency, request_policy_ref=request_policy)"
       ],
       [
         [],
-        "return self.map_async(actor, concurrency=1, queue_depth=queue_depth, label='ack_queue')"
-      ]
-    ],
-    "fetch": [
-      [
-        [],
-        "actor = RawFetch(request=request, output=output, store=store, policy=policy, concurrency=concurrency, queue_depth=queue_depth, label=label)"
-      ],
-      [
-        [],
-        "return self.map_async(actor, concurrency=concurrency, queue_depth=queue_depth, label=label)"
+        "return self._native_web_node(actor, SearchWebOp, dict(requests=requests, output=output, request_policy=request_policy), concurrency, queue_depth, label, node_concurrency=node_concurrency, concurrency_group=concurrency_group)"
       ]
     ],
     "lookup_lance": [
@@ -92,24 +74,6 @@
       [
         [],
         "return self.map_async(actor, concurrency=1, queue_depth=queue_depth, label='admit_' + output)"
-      ]
-    ],
-    "save_lance": [
-      [
-        [],
-        "actor = StreamLanceSink(uri, schema, key=key, stage=stage, output_ref=output_ref, mode=mode, when=when, max_rows=max_rows, max_row_bytes=max_row_bytes, max_key_bytes=max_key_bytes, max_index_bytes=max_index_bytes)"
-      ],
-      [
-        [],
-        "declared = self.batch_map(actor.__call__, max_batch=max_batch, flush_interval=flush_interval, concurrency=1, queue_depth=queue_depth, label='save_' + stage)"
-      ],
-      [
-        [],
-        "validate_native_operation('save_lance', configuration={'uri': actor.uri, 'stage': stage, 'mode': mode, 'max_batch': max_batch, 'queue_depth': queue_depth}, bindings={'stage': stage})"
-      ],
-      [
-        [],
-        "return Dataset(self._source, self._plan.append(SaveLanceOp(**vars(op), uri=actor.uri, stage=stage, key=key, output_ref=output_ref, mode=mode)), self._executor, self._stages + (actor,))"
       ]
     ]
   },
@@ -145,33 +109,9 @@
     "demiflow/data/read_api.py": {
       "imports": [
         [
-          "",
-          "demiflow.execution.executors",
-          "queue_flow",
-          "_queue_flow"
-        ],
-        [
           "from_items",
           "demiflow.execution.executors.base",
           "prepare_public_items",
-          null
-        ],
-        [
-          "read_legacy_queue_records",
-          "demiflow.execution.sources.legacy_queue",
-          "LegacyQueueHistoryDatasource",
-          null
-        ],
-        [
-          "read_queue",
-          "demiflow.execution.native_queue.queue_source",
-          "QueueDatasource",
-          null
-        ],
-        [
-          "read_queue_records",
-          "demiflow.execution.sources.queue_history",
-          "QueueHistoryDatasource",
           null
         ]
       ],
@@ -179,58 +119,6 @@
         [
           "from_items",
           "prepare_public_items(InputSpec('public_items', items), select_executor=lambda: _select_executor(_current_executor.get()))"
-        ],
-        [
-          "read_legacy_queue_records",
-          "LegacyQueueHistoryDatasource(path, sha256=sha256, pool=pool, through=through, results=results, limits=limits, max_journal_bytes=max_journal_bytes, after=after)"
-        ],
-        [
-          "read_legacy_queue_records",
-          "source"
-        ],
-        [
-          "read_legacy_queue_records",
-          "source"
-        ],
-        [
-          "read_queue",
-          "QueueDatasource(config, pool=pool, settlement=settlement, max_inflight=max_inflight, idle_timeout_s=idle_timeout_s, lease_s=lease_s, max_tasks=max_tasks, stop=stop)"
-        ],
-        [
-          "read_queue",
-          "_queue_flow.analyze_untyped"
-        ],
-        [
-          "read_queue",
-          "_queue_flow.normalize_source"
-        ],
-        [
-          "read_queue",
-          "source"
-        ],
-        [
-          "read_queue",
-          "source"
-        ],
-        [
-          "read_queue_records",
-          "QueueHistoryDatasource(config, pool=pool, through=through, results=results, verify=verify, limits=limits, after=after)"
-        ],
-        [
-          "read_queue_records",
-          "_queue_flow.analyze_untyped"
-        ],
-        [
-          "read_queue_records",
-          "_queue_flow.normalize_history"
-        ],
-        [
-          "read_queue_records",
-          "source"
-        ],
-        [
-          "read_queue_records",
-          "source"
         ]
       ]
     },

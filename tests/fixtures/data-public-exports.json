@@ -4,9 +4,6 @@
     "schema",
     "open_checkpoint",
     "read_checkpoint",
-    "read_queue",
-    "read_queue_records",
-    "read_legacy_queue_records",
     "add_lance_columns",
     "ensure_lance_vector_index",
     "local_execution",
@@ -65,18 +62,6 @@
     "read_checkpoint": [
       "demiflow.execution.executors.stream_checkpoint",
       "read_checkpoint"
-    ],
-    "read_queue": [
-      "demiflow.data.read_api",
-      "read_queue"
-    ],
-    "read_queue_records": [
-      "demiflow.data.read_api",
-      "read_queue_records"
-    ],
-    "read_legacy_queue_records": [
-      "demiflow.data.read_api",
-      "read_legacy_queue_records"
     ],
     "add_lance_columns": [
       "demiflow.lance",

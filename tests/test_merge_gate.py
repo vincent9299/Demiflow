@@ -220,3 +220,8 @@ def test_staged_tree_binds_the_index_and_rejects_unstaged_inputs(tmp_path):
     subprocess.run(['git', 'add', 'candidate.py'], cwd=root, check=True)
     (root / 'untracked.py').write_text('value = 3\n')
     assert merge_gate.staged_tree(root) is None
+
+
+def test_original_search_sender_state_and_observation_contracts_are_mandatory():
+    assert {'tests/test_search_request_shares.py', 'tests/test_search_predicate_state.py',
+            'tests/test_search_ordinary_kernel.py', 'tests/test_operator_metrics.py'} <= set(merge_gate.GUARDS)

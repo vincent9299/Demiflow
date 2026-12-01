@@ -80,16 +80,18 @@ def test_coverage_is_stated_not_assumed(result):
     typed = {kind for kind in tables['registry.operators'] if kind[:1].isupper()}
     assert exercised == typed                      # every typed operation is lowered by some case
     kinds = lambda role: {node['kernel_kind'] for node in nodes if node['node_kind'] == role}
-    # 'producer' is registered as a source but source classification never yields it.
-    assert set(tables['registry.sources']) - kinds('source') - kinds('relational') == {'producer'}
+    assert set(tables['registry.sources']) == kinds('source') | kinds('relational')
     assert kinds('terminal') == set(tables['registry.terminals'])
     # Transform kernels carry either a typed operation name or one of three model kinds; the other
     # eighteen registered native names are never a kernel kind (see the inventory's differences).
     assert kinds('transform') - typed == {'prompt', 'embedding', 'agent'}
-    assert {node.get('native_operation') for node in nodes} - {None} == {'acquire', 'finalize', 'producer', 'search'}
+    assert all('native_operation' not in node and 'native_key' not in node['configuration'] for node in nodes)
+    retired = {name: item for name, item in result['cases'].items() if name.startswith('retired_native/')}
+    assert len(retired) == 8 and all(not item['ok'] and item['error'].startswith(
+        'DataflowError:UNSUPPORTED_CAPABILITY') for item in retired.values())
     keys = {key for node in nodes for key in node['configuration']}
     for branch in ('default_batch_size', 'task_group', 'task_origin', 'task_batch_rows', 'streaming_map',
-                   'shuffle_order_version', 'native_key', 'lance_key_source', 'reducer_program', 'reducer_memory_v1',
+                   'shuffle_order_version', 'resource_budget', 'material_output', 'lance_key_source', 'reducer_program', 'reducer_memory_v1',
                    'publication_workspace', 'input_carrier', 'output_carrier', 'terminal_memory',
                    'graph_route', 'graph_reader', 'graph_observe', 'graph_private_tag', 'graph_result',
                    'graph_literal_prefix', 'managed_http_service_digest'):
