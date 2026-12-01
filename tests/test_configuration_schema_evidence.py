@@ -61,11 +61,11 @@ class RecoveryActor:
         return []
 
 
-def test_shared_binding_is_observed_in_final_with_all_optional_keys(context, monkeypatch):
+def test_shared_binding_is_observed_in_final_with_all_optional_keys(context, monkeypatch, tmp_path):
     from demiflow.execution.contracts.dataflow import ActionRequest
     from demiflow.planning.dataflow_compile import lower_action
     actor = RecoveryActor()
-    dataset = context.rows().map(actor).map(actor)
+    dataset = context.rows().map(actor, cache={'cache_dir': tmp_path / 'cache', 'version': 'v1'}).map(actor)
     seen = {}
     original = schema.report_configuration_stage
     def observe(nodes, connections, **kwargs):
@@ -87,14 +87,14 @@ def test_shared_binding_is_observed_in_final_with_all_optional_keys(context, mon
 
 @reports_on_purpose
 def test_unknown_stage_warns_but_compilation_remains_enabled(context, monkeypatch):
-    from demiflow.planning.dataflow_compile import _Capture
+    from demiflow.planning.dataflow_compile import _Capture, _plain
     original = _Capture.capture_terminal
     def defect(capture, producer):
         result = original(capture, producer)
         for i, node in enumerate(capture.nodes):
             if node.kernel.kind == 'MapOp':
                 capture.nodes[i] = replace(node, kernel=replace(node.kernel, configuration={
-                    **node.kernel.configuration, 'unregistered-private-key': 'secret-value'}))
+                    **_plain(node.kernel.configuration), 'unregistered-private-key': 'secret-value'}))
         return result
     monkeypatch.setattr(_Capture, 'capture_terminal', defect)
     observer = ProcessEvidence(source_binding(TREE), {'map': 'compiled'})

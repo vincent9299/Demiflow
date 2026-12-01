@@ -291,7 +291,7 @@ if __name__=='__main__':
     observer=ProcessEvidence(source_binding(Path(__file__).resolve().parents[1]),
                              {'qualified_shape':'DataflowError:INVALID_CONTRACT'})
     with observer, observer.case('qualified_shape') as case, pytest.MonkeyPatch.context() as patch:
-        corrupt_capture(patch)
+        corrupt_capture(patch, kind='take', values={'terminal_memory': {}})
         try:compiler.lower_action(request(),bounds=corpus.bounds())
         except DataflowError as exc:
             case['outcome']='DataflowError:'+exc.code
