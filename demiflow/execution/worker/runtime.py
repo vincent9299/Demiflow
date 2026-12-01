@@ -545,11 +545,9 @@ def make_runtime_services(assignment: WorkerAssignment, *, transport: "ControlTr
                 pass  # Only optional allocation; original grant/program checks ran above.
             if hasattr(programs, 'diagnostic_plan'):
                 del programs.diagnostic_plan
-        if diagnostics is not None:
-            from dataclasses import replace
-            from demiflow.execution.contracts.dataflow import stage_resident_bytes
-            bounds = replace(bounds, max_resident_bytes=min(bounds.max_resident_bytes,
-                stage_resident_bytes(assignment)) - diagnostics.capacity_bytes)
+        # Runtime kernel/frame allocations lend the diagnostic capacity. The
+        # protocol Bounds remain the original assignment's credit contract;
+        # narrowing them here would change saved channel credit on resume.
         return RuntimeServices(store=store, journal=journal, bounds=bounds, assignment=assignment,
                                clock_ms=lambda: int(time.time() * 1000), check_stop=check_stop,
                                constants=constants, programs=programs,

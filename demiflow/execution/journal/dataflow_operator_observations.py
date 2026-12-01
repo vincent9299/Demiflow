@@ -109,14 +109,17 @@ class CallbackObservations:
             return False
 
     def callback(self, batch_size=1):
-        if not self.should_sample('callback_timing'):
+        return self.sample('callback_timing', batch_size)
+
+    def sample(self, category, batch_size=1):
+        if not self.should_sample(category):
             return None
         binding, epoch = self._diagnostics, self._epoch
         index = binding.occurrences.get(self._occurrence)
         if index is None or epoch is None:
             return None
         def observe(duration_ns, error_kind=0):
-            binding.buffer.offer(index, 'callback_timing', duration_ns, batch_size, error_kind, epoch)
+            binding.buffer.offer(index, category, duration_ns, batch_size, error_kind, epoch)
         return observe
 
     def hold_output(self, encoded_bytes):

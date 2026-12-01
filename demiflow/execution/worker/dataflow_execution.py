@@ -147,8 +147,12 @@ class DataflowWorkerExecutor:
         from demiflow.execution.worker.frame_workspace import FrameWorkspace
         from demiflow.execution.contracts.dataflow import stage_resident_bytes
         resident = stage_resident_bytes(services.assignment)
-        self._frame_workspace = FrameWorkspace(min(services.bounds.max_resident_bytes,
-            services.bounds.max_resident_bytes if resident is None else resident), self._wake_frame_workspace)
+        frame_bytes = min(services.bounds.max_resident_bytes,
+                          services.bounds.max_resident_bytes if resident is None else resident)
+        diagnostics = getattr(services, 'diagnostics', None)
+        if diagnostics is not None:
+            frame_bytes -= diagnostics.capacity_bytes
+        self._frame_workspace = FrameWorkspace(frame_bytes, self._wake_frame_workspace)
         self._business_active = False
         self._admit_open = False
         self._closed = False

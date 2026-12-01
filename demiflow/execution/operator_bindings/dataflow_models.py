@@ -104,6 +104,8 @@ def bind_model_services(instance: CallableInstance, spec: KernelSpec, *, service
         instance._effect_transport = make_effect_transport(services.journal, actor_id=node_id, bounds=services.bounds)
     else:
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Unknown model kernel kind: ' + str(kind))
+    from .request_diagnostics import bind_model_diagnostics
+    bind_model_diagnostics(instance, services=services, node_id=node_id)
     return instance
 
 

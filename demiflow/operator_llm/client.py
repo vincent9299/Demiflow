@@ -246,6 +246,7 @@ class AsyncOperatorLLMClient:
         self.options=validate_http_options(options);self.model=model;self.checked=False
         self.transport_context = None
         self._batch_transport = None
+        self._diagnostics = None
         self._create_service_task = None
         self._batch_capability = None
         self._batch_capability_lock = asyncio.Lock()
@@ -713,16 +714,19 @@ class AsyncOperatorLLMClient:
                         raise ValueError('Batch requires matching model revision and validated service capability')
                     self._batch_capability=capability
             wire=b'{"model":'+json.dumps(self.model.name).encode()+b',"requests":['+b','.join(payloads)+b']}'
-            async with self.client.stream('POST',base+'/systemone_batch',content=wire,
-                                         headers={'Content-Type':'application/json'}) as response:
-                raw=bytearray()
-                async for chunk in response.aiter_bytes(chunk_size=65536):
-                    if len(raw)+len(chunk)>self.options.get('max_response_bytes',8*1024**2):
-                        raise PromptStreamError('Batch response exceeds max_response_bytes')
-                    raw.extend(chunk)
-                body=_response_body(raw)
-                status=response.status_code
-                request=response.request
+            from demiflow.execution.operator_bindings.request_diagnostics import request_sample
+            with request_sample(self._diagnostics, len(payloads)) as sample:
+                async with self.client.stream('POST',base+'/systemone_batch',content=wire,
+                                             headers={'Content-Type':'application/json'}) as response:
+                    raw=bytearray()
+                    async for chunk in response.aiter_bytes(chunk_size=65536):
+                        if len(raw)+len(chunk)>self.options.get('max_response_bytes',8*1024**2):
+                            raise PromptStreamError('Batch response exceeds max_response_bytes')
+                        raw.extend(chunk)
+                    body=_response_body(raw)
+                    status=response.status_code
+                    request=response.request
+                sample.status(status)
         if status==200:
             if (not isinstance(body,dict) or body.get('model')!=self.model.name
                     or body.get('evidence_sha256')!=self._batch_capability['batch']['evidence_sha256']
@@ -778,49 +782,52 @@ class AsyncOperatorLLMClient:
         else:
             url = url or self.url
             wire = {'json': {**source['payload'], **self._gateway_credentials}}
-        async with self.client.stream('POST', url, params=self.params, **wire) as response:
-            if self.model.provider and response.headers.get('content-encoding','identity').lower() not in {'','identity'}:
-                raise PromptStreamError('Compressed image response is not supported by the bounded image contract')
-            metadata['http_status'] = response.status_code
-            metadata['headers_received_s'] = time.monotonic() - started
-            metadata['response_headers'] = {key: value for key, value in response.headers.items()
-                if key.lower() in {'content-type', 'content-encoding', 'cf-ray', 'x-request-id', 'request-id',
-                    'x-litellm-call-id', 'x-litellm-attempted-retries', 'x-litellm-attempted-fallbacks', 'x-litellm-timeout'}}
-            is_sse = (assembler is not None and response.status_code == 200
-                      and response.headers.get('content-type', '').split(';')[0].strip().lower() == 'text/event-stream')
-            chunks = bytearray()
-            iterator=response.aiter_raw(chunk_size=65536) if self.model.provider else response.aiter_bytes()
-            async for chunk in iterator:
+        from demiflow.execution.operator_bindings.request_diagnostics import request_sample
+        with request_sample(self._diagnostics) as sample:
+            async with self.client.stream('POST', url, params=self.params, **wire) as response:
+                if self.model.provider and response.headers.get('content-encoding','identity').lower() not in {'','identity'}:
+                    raise PromptStreamError('Compressed image response is not supported by the bounded image contract')
+                metadata['http_status'] = response.status_code
+                metadata['headers_received_s'] = time.monotonic() - started
+                metadata['response_headers'] = {key: value for key, value in response.headers.items()
+                    if key.lower() in {'content-type', 'content-encoding', 'cf-ray', 'x-request-id', 'request-id',
+                        'x-litellm-call-id', 'x-litellm-attempted-retries', 'x-litellm-attempted-fallbacks', 'x-litellm-timeout'}}
+                is_sse = (assembler is not None and response.status_code == 200
+                          and response.headers.get('content-type', '').split(';')[0].strip().lower() == 'text/event-stream')
+                chunks = bytearray()
+                iterator=response.aiter_raw(chunk_size=65536) if self.model.provider else response.aiter_bytes()
+                async for chunk in iterator:
+                    if is_sse:
+                        if raw_log_path is not None:
+                            # Logging is opt-in and subject to the same bounded wire budget.
+                            remaining = assembler.max_bytes - assembler.metrics['bytes_received']
+                            def append_log(data):
+                                with raw_log_path.open('ab') as log:
+                                    log.write(data)
+                            await self._journal_pool.run(append_log, chunk[:max(0, remaining)])
+                        assembler.feed(chunk, time.monotonic() - started)
+                    else:
+                        if len(chunks) + len(chunk) > self.options.get('max_response_bytes', 8 * 1024 * 1024):
+                            metadata['partial_body'] = bytes(chunks).decode('utf-8', errors='replace')
+                            raise PromptStreamError('HTTP response exceeds max_response_bytes')
+                        chunks.extend(chunk)
                 if is_sse:
-                    if raw_log_path is not None:
-                        # Logging is opt-in and subject to the same bounded wire budget.
-                        remaining = assembler.max_bytes - assembler.metrics['bytes_received']
-                        def append_log(data):
-                            with raw_log_path.open('ab') as log:
-                                log.write(data)
-                        await self._journal_pool.run(append_log, chunk[:max(0, remaining)])
-                    assembler.feed(chunk, time.monotonic() - started)
+                    body = assembler.complete()
+                    metadata.update(transport='sse', stream=dict(assembler.metrics), stream_complete=True)
                 else:
-                    if len(chunks) + len(chunk) > self.options.get('max_response_bytes', 8 * 1024 * 1024):
-                        metadata['partial_body'] = bytes(chunks).decode('utf-8', errors='replace')
-                        raise PromptStreamError('HTTP response exceeds max_response_bytes')
-                    chunks.extend(chunk)
-            if is_sse:
-                body = assembler.complete()
-                metadata.update(transport='sse', stream=dict(assembler.metrics), stream_complete=True)
-            else:
-                body = await self._response_pool.run(_response_body, chunks)
-                if assembler is not None and response.status_code == 200:
-                    metadata['partial_body'] = body
-                    raise PromptStreamError('Expected text/event-stream for stream=True; no automatic non-stream fallback')
-                # aiter_bytes already decoded Content-Encoding. The detached
-                # response contains decoded bytes, so do not decompress twice
-                # or retain the compressed Content-Length/transfer framing.
-                decoded_headers = {key: value for key, value in response.headers.items()
-                    if key.lower() not in {'content-encoding', 'content-length', 'transfer-encoding'}}
-                # Keep the ordinary HTTPStatusError contract without retaining an open response.
-                response = httpx.Response(response.status_code, content=bytes(chunks),
-                                          headers=decoded_headers, request=response.request)
+                    body = await self._response_pool.run(_response_body, chunks)
+                    if assembler is not None and response.status_code == 200:
+                        metadata['partial_body'] = body
+                        raise PromptStreamError('Expected text/event-stream for stream=True; no automatic non-stream fallback')
+                    # aiter_bytes already decoded Content-Encoding. The detached
+                    # response contains decoded bytes, so do not decompress twice
+                    # or retain the compressed Content-Length/transfer framing.
+                    decoded_headers = {key: value for key, value in response.headers.items()
+                        if key.lower() not in {'content-encoding', 'content-length', 'transfer-encoding'}}
+                    # Keep the ordinary HTTPStatusError contract without retaining an open response.
+                    response = httpx.Response(response.status_code, content=bytes(chunks),
+                                              headers=decoded_headers, request=response.request)
+            sample.status(response.status_code)
         return response, body
 
     async def aclose(self):

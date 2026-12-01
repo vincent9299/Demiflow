@@ -570,6 +570,8 @@ def rebind_prompt_work(actor, *, services, node_id):
     # budget and all request facts still belong to the same journal authority.
     runtime.coordinator = InProcessOperatorLLMCoordinator(runtime.coordinator.max_requests)
     bind_prompt_adapter(actor, services=services, node_id=node_id)
+    from .request_diagnostics import bind_model_diagnostics
+    bind_model_diagnostics(actor, services=services, node_id=node_id)
 
 
 def bind_embedding_adapter(actor, *, services: RuntimeServices, node_id: str) -> None:

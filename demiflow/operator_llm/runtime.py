@@ -322,6 +322,7 @@ class AsyncOperatorLLMRuntime(OperatorLLMRuntime):
     def __init__(self, config, coordinator, options=None, *, service=None):
         super().__init__(config, coordinator)
         self._clients = {}
+        self._diagnostics = None
         self._create_service_task = None
         self.options=options
         self._service = service
@@ -390,6 +391,7 @@ class AsyncOperatorLLMRuntime(OperatorLLMRuntime):
                 from .client import AsyncOperatorLLMClient
                 if type(client) is AsyncOperatorLLMClient:
                     client._create_service_task = self._create_service_task
+                    client._diagnostics = self._diagnostics
                 configure = getattr(client, 'configure_capacity', None)
                 if self.artifact_store is not None:client.artifact_store=self.artifact_store
                 if configure is not None:

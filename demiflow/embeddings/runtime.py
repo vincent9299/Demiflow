@@ -103,7 +103,11 @@ class EmbeddingActor:
         return await pool.run(fn, *args, **kwargs)
 
     async def _http(self, encoded):
-        return await asyncio.wait_for(self._read_http(encoded), self.options['timeout_s'])
+        from demiflow.execution.operator_bindings.request_diagnostics import request_sample
+        with request_sample(self._diagnostics) as sample:
+            response = await asyncio.wait_for(self._read_http(encoded), self.options['timeout_s'])
+            sample.status(response[0])
+            return response
 
     async def _read_http(self, encoded):
         async with self._client.stream('POST', self.model.base_url.rstrip('/') + '/embeddings',
