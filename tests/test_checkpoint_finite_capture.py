@@ -126,3 +126,37 @@ def test_finite_reader_needs_no_racing_live_frontier_after_its_fixed_capture():
     round = NS(execution=execution, cut=NS(work_specs={'consumer': NS(partition_id='c')}))
     # No endpoint/control send: the immutable finite gap is already complete.
     CaptureRound._forward(round, 'consumer', 'producer')
+
+
+@pytest.mark.parametrize('fault', [None, 'missing', 'changed_ref', 'changed_stage', 'unconfirmed'])
+def test_cold_incremental_forward_uses_original_validated_completion_coordinates(fault):
+    from demiflow.execution.action_driver.checkpoint_capture import CaptureRound
+    from demiflow.execution.contracts.dataflow import ArtifactRef
+    from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
+    ref = ArtifactRef(store_id='store', key='f' * 64, digest='f' * 64, size_bytes=1, media_type='application/json')
+    producer_id = compute_whole_work_id('action', 1, 'producer-stage', 'p')
+    prior = {producer_id: ref}
+    coordinates = {producer_id: (ref, 'producer-stage', 'p')}
+    if fault == 'missing': coordinates.clear()
+    elif fault == 'changed_ref': coordinates[producer_id] = (ArtifactRef(store_id='store', key='e' * 64, digest='e' * 64, size_bytes=1, media_type='application/json'), 'producer-stage', 'p')
+    elif fault == 'changed_stage': coordinates[producer_id] = (ref, 'other-stage', 'p')
+    elif fault == 'unconfirmed': prior.clear()
+    sent = []
+    execution = NS(_works={}, _action=NS(action_id='action'),
+        _restore_image=NS(completed_work=prior), _completed_frontier_coordinates=coordinates,
+        _physical=NS(plan_revision=1, stages=(NS(stage_id='producer-stage', partitions=('p',)),),
+            exchanges=(NS(mode='memory_incremental', routing='forward',
+                producer_partitions=('p',), consumer_partitions=('c',)),)),
+        _endpoints={'receiver-allocation': NS(send_checkpoint_frontier=sent.append)})
+    round = NS(execution=execution, completion_frontiers={producer_id: ref},
+        registrations={'consumer': NS(capture_id='capture')},
+        cut=NS(cut_id='cut', work_specs={'consumer': NS(partition_id='c')},
+            work_assignments={'consumer': ('receiver-allocation', 'boot', 2)}))
+    if fault is not None:
+        with pytest.raises(DataflowError, match='Completed frontier'):
+            CaptureRound._forward(round, 'consumer', producer_id)
+        assert sent == []
+    else:
+        CaptureRound._forward(round, 'consumer', producer_id)
+        assert sent[0]['completion_ref'] == artifact_reference_fields(ref)
+        assert execution._works == {}

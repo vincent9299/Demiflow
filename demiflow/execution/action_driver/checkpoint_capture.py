@@ -141,15 +141,39 @@ class CaptureRound:
         if receiver_id == producer_id:
             return
         e = self.execution
-        receiver, producer = self.cut.work_specs[receiver_id], e._works[producer_id]
+        receiver = self.cut.work_specs[receiver_id]
         from ..exchange.streams import exchange_stream_targets
         # A finite reader already owns its authenticated immutable seal. Its
         # gap extent never waits for a live producer frontier; 13 proves the
-        # original completion in the aggregate candidate.
-        if not any(edge.mode != 'finite_sealed'
-                   and producer.partition_id in edge.producer_partitions
-                   and receiver.partition_id in exchange_stream_targets(edge, producer.partition_id)
-                   for edge in e._physical.exchanges):
+        # original completion in the aggregate candidate. Cold recovery need
+        # not reconstruct any completed finite producer WorkSpec.
+        edges = [edge for edge in e._physical.exchanges if edge.mode != 'finite_sealed'
+                 and receiver.partition_id in edge.consumer_partitions]
+        if not edges:
+            return
+        producer = e._works.get(producer_id)
+        if producer is not None:
+            partition = producer.partition_id
+        else:
+            # A completed producer is deliberately absent from live work. Only
+            # the original ACK's exact completion reference can supply its
+            # sealed coordinates; no worker/assignment/owner is recreated.
+            prior = getattr(e._restore_image, 'completed_work', {})
+            coordinates = e._completed_frontier_coordinates.get(producer_id)
+            if coordinates is None:
+                raise DataflowError('FENCED', 'Completed frontier lacks its original validated coordinates')
+            ref, stage_id, partition = coordinates
+            if (producer_id not in prior or prior[producer_id] != ref
+                    or self.completion_frontiers.get(producer_id) != ref):
+                raise DataflowError('FENCED', 'Completed frontier lacks its original acknowledged work')
+            from ..contracts.dataflow_codec import compute_whole_work_id
+            if (compute_whole_work_id(e._action.action_id, e._physical.plan_revision,
+                                     stage_id, partition) != producer_id
+                    or not any(stage.stage_id == stage_id and partition in stage.partitions
+                               for stage in e._physical.stages)):
+                raise DataflowError('FENCED', 'Completed frontier has no original sealed work coordinates')
+        if not any(partition in edge.producer_partitions
+                   and receiver.partition_id in exchange_stream_targets(edge, partition) for edge in edges):
             return
         allocation, _, epoch = self.cut.work_assignments[receiver_id]
         frontier = ({'completion_ref': artifact_reference_fields(self.completion_frontiers[producer_id])}

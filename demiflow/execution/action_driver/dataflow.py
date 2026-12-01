@@ -174,6 +174,7 @@ class DataflowExecution:
         self._checkpoint: DataflowCheckpointCoordinator | None = None
         self._endpoints: dict[str, object] = {}
         self._works = {}
+        self._completed_frontier_coordinates = {}
         self._phase_work_assignments = {}
         self._work_restore_refs = {}
         self._started_works = set()
@@ -1997,6 +1998,10 @@ class DataflowExecution:
                 max_bytes=self._bounds.max_control_bytes)), type_name='WorkCompletion', bounds=self._bounds)
             channels = read_completion_frontiers(completed, physical=self._physical,
                                                   store=self._store, bounds=self._bounds)
+            if image.completed_work.get(completed.work_id) != ref:
+                raise DataflowError('FENCED', 'Completed frontier differs from its original acknowledged work')
+            self._completed_frontier_coordinates[completed.work_id] = (
+                ref, completed.stage_id, completed.partition_id)
             for channel_id, frontier in channels.items():
                 spec = specs[channel_id]
                 if frontier['closed_inputs']:
