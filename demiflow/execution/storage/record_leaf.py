@@ -53,9 +53,9 @@ class ReservedRecordLeaf:
         """Encode one actual original value, using only the approved Record codec."""
         if self._scratch is None or self._ref is not None or self.count >= self.rows:
             raise DataflowError('INVALID_CONTRACT', 'Fixed record leaf has no remaining admitted member')
-        size = row_bytes(value, max_bytes=self.payload_bytes)
         admit_row_copies(value, self.bounds, resident_bytes=self.bounds.max_resident_bytes,
                          retained=self.retained)
+        size = row_bytes(value, max_bytes=self.payload_bytes)
         record = Record(record_id=identity([self.origin, self.count]),
                         source_position={'scope': self.origin, 'ordinal': self.count},
                         inline=value, payload_ref=None, encoded_bytes=size, sequence=self.count)

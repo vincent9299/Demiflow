@@ -18,19 +18,29 @@ class DocumentError(ValueError):
     pass
 
 
-def read_document(ref, *, max_bytes=8 * 1024 * 1024):
+def read_document(ref, *, max_bytes=8 * 1024 * 1024, memory_admission=None):
+    """Verify original object bytes and structure within the caller's grant.
+
+    ``memory_admission`` checks read/decode coexistence before allocation;
+    omitting it keeps the existing standalone read contract.
+    """
     reference = ObjectRef(**ref)
+    if memory_admission is not None:
+        memory_admission(max_bytes + 1)
     with open_object(reference.uri) as stream:
         payload = stream.read(max_bytes + 1)
     if len(payload) > max_bytes:
         raise DocumentError('normalized_document_too_large')
     if hashlib.sha256(payload).hexdigest() != reference.sha256:
         raise DocumentError('document_sha256_mismatch')
-    return decode_document(payload)
+    return decode_document(payload, memory_admission=memory_admission)
 
 
-def decode_document(payload):
+def decode_document(payload, *, memory_admission=None):
     """Decode the existing normalized document format without object I/O."""
+    if memory_admission is not None:
+        from demiflow.execution.contracts.record_codec import raw_workspace
+        memory_admission(raw_workspace(payload, typed=False))
     try:
         doc = json.loads(payload)
         if doc.get('schema_version') != SCHEMA_VERSION:

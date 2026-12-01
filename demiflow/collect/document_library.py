@@ -47,8 +47,10 @@ def timestamp(value):
         raise DocumentError('retrieved_at_requires_timezone_aware_iso_timestamp') from exc
 
 
-def verified_bytes(ref, limit):
+def verified_bytes(ref, limit, *, memory_admission=None):
     reference = ObjectRef(**ref)
+    if memory_admission is not None:
+        memory_admission(limit + 1)
     with open_object(reference.uri) as stream:
         body = stream.read(limit + 1)
     if len(body) > limit:
@@ -204,25 +206,42 @@ class DocumentLibrary:
         return self.publish([self.prepare(request,max_bytes=max_bytes,
                             max_document_bytes=max_document_bytes,origin=origin)])[0]
 
-    def prepare(self, request, *, max_bytes, max_document_bytes, origin='import'):
+    def prepare(self, request, *, max_bytes, max_document_bytes, origin='import', memory_admission=None):
         """Verify and copy a normalized document and its raw snapshot, then publish.
 
         request: document_ref, optional exact aliases, source_id and revision.
+        memory_admission, when supplied by the publication adapter, checks
+        additional allocation against its existing grant; it cannot grant
+        capacity. Refusal remains fatal and does not become an invalid row.
         The original source timestamp is retained; import time never means source
         freshness. Old imports do not supersede snapshots with a later timestamp.
         """
         if origin not in {'download', 'import'}:
             raise ValueError('Invalid document origin')
+        request_workspace = 0
+        if memory_admission is not None:
+            from demiflow.execution.contracts.record_codec import json_encoding_shape
+            # URL normalization, aliases and sorted indexes retain bounded
+            # copies of the original input. The caller still owns that input.
+            request_workspace = 8 * json_encoding_shape(request)[0] + 4096
+            memory_admission(request_workspace)
         if isinstance(request,dict) and request.get('format')=='redirect':
             return self._prepare_redirect(request)
         try:
             if not isinstance(request, dict):
                 raise TypeError('request must be a mapping')
             if 'document_ref' in request:
-                doc = read_document(request['document_ref'], max_bytes=max_document_bytes)
-                body = verified_bytes(doc['raw_ref'], max_bytes)
+                doc = read_document(request['document_ref'], max_bytes=max_document_bytes,
+                                    memory_admission=memory_admission)
+                if memory_admission is not None:
+                    from demiflow.execution.contracts.record_codec import json_encoding_shape
+                    held = json_encoding_shape(doc)[0]
+                    read_admission = lambda amount: memory_admission(held + amount)
+                else:
+                    read_admission = None
+                body = verified_bytes(doc['raw_ref'], max_bytes, memory_admission=read_admission)
             else:
-                doc,body=normalize_material(request,max_bytes=max_bytes)
+                doc,body=normalize_material(request,max_bytes=max_bytes, memory_admission=memory_admission)
         except (KeyError, TypeError, ValueError) as exc:
             # Invalid input is a row receipt. Storage/IO errors remain fatal;
             # in particular, never treat a disk failure during publication as
@@ -231,6 +250,8 @@ class DocumentLibrary:
         if doc['parser']['version'] not in self.parser_versions:
             raise DocumentError('unaccepted_document_parser')
         source = doc['source']
+        if memory_admission is not None:
+            memory_admission(request_workspace + json_encoding_shape(doc)[0] + len(body))
         # Unknown historical acquisition time remains blank in the receipt.
         # Such entries are eligible only when no max_age_s was requested, and
         # never outrank a dated snapshot merely because they were imported now.
@@ -244,6 +265,10 @@ class DocumentLibrary:
             raise DocumentError('source_id_and_revision_must_be_strings')
         store = LocalObjectStore(self.object_directory)
         doc['raw_ref'] = store.put(body).to_dict()
+        if memory_admission is not None:
+            from demiflow.execution.contracts.record_codec import json_encoding_shape
+            native, encoded, width = json_encoding_shape(doc)
+            memory_admission(request_workspace + native + len(body) + (width + 1) * encoded)
         payload = canonical(doc).encode('utf-8')
         if len(payload) > max_document_bytes:
             raise DocumentError('normalized_document_too_large')

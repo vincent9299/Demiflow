@@ -122,3 +122,52 @@ def test_closed_receipt_bound_covers_real_typed_payload_and_unicode(tmp_path):
     value['surprise'] = {'nested': ['untrusted']}
     with pytest.raises(DataflowError, match='fields differ'):
         validate_document_receipt(value, declared.max_receipt_bytes)
+
+
+@pytest.mark.parametrize('form', ['text', 'reference', 'redirect'])
+def test_preparation_memory_refusal_is_fatal_before_object_or_index_io(tmp_path, monkeypatch, form):
+    from demiflow.objects import LocalObjectStore
+    from demiflow.collect.documents import DocumentError
+    declared = target(tmp_path)
+    request = (text_request() if form == 'text' else
+               dict(document_ref=dict(uri='not-opened', sha256='0' * 64)) if form == 'reference' else
+               dict(format='redirect', url='https://example.test/from', target_url='https://example.test/to'))
+    observed = []
+    def refuse(amount):
+        observed.append(amount)
+        raise DataflowError('BUDGET_EXCEEDED', 'original preparation grant refused')
+    def forbidden(*args, **kwargs):
+        raise AssertionError('memory refusal must precede object/publication I/O')
+    monkeypatch.setattr(LocalObjectStore, 'put', forbidden)
+    monkeypatch.setattr(DocumentLibrary, '_db', forbidden)
+    with pytest.raises(DataflowError, match='original preparation grant refused') as caught:
+        declared.library.prepare(request, max_bytes=declared.max_bytes,
+                                 max_document_bytes=declared.max_document_bytes, memory_admission=refuse)
+    assert not isinstance(caught.value, DocumentError)
+    assert len(observed) == 1 and observed[0] > 0
+    assert not Path(declared.library.index_path).exists()
+
+
+def test_preparation_admits_text_and_verified_document_peak_before_allocating(tmp_path, monkeypatch):
+    from demiflow.collect import documents
+    declared = target(tmp_path)
+    holds = []
+    first = declared.library.prepare(text_request('中🌐\n\nsecond paragraph'),
+        max_bytes=declared.max_bytes, max_document_bytes=declared.max_document_bytes,
+        memory_admission=holds.append)
+    assert len(holds) >= 4
+    decode = documents.json.loads
+    seen = []
+    def observed(raw, *args, **kwargs):
+        from demiflow.execution.contracts.record_codec import raw_workspace
+        assert holds[-1] >= raw_workspace(raw, typed=False)
+        seen.append(True)
+        return decode(raw, *args, **kwargs)
+    holds.clear()
+    monkeypatch.setattr(documents.json, 'loads', observed)
+    second = declared.library.prepare(dict(document_ref=first['receipt']['document_ref']),
+        max_bytes=declared.max_bytes, max_document_bytes=declared.max_document_bytes,
+        memory_admission=holds.append)
+    assert seen == [True]
+    assert first['identity'] == second['identity']
+    assert not Path(declared.library.index_path).exists()  # Preparation is not publication.
