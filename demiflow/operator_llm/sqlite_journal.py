@@ -703,6 +703,7 @@ class _SQLiteJournalShard:
                 count = int(db.execute("SELECT value FROM journal_state WHERE name='request_count'").fetchone()[0])
                 if count >= self.limit:
                     raise PromptBudgetExceededError('Persistent prompt request budget exhausted')
+                self._reserve_http_retry_budget(db, request, metadata)
                 db.execute('INSERT INTO recovery_events (operation_id,request_key,actor,reason,recovered_at,request_json,error_json,attempt,response_json) VALUES (?,?,?,?,?,?,?,?,?)',
                     (f'http-retry:{key}:{attempt}', key, 'native-http-retry',
                      f'Explicit HTTP {expected_status} retry policy; max_attempts={max_attempts}',
@@ -715,6 +716,13 @@ class _SQLiteJournalShard:
             self._leases[key] = lease
             stack.pop_all()
         return True
+
+    def _reserve_http_retry_budget(self, db, request, metadata):
+        """Reserve any native run quota in the original retry transaction.
+
+        Standalone SQLite has only its already-checked persistent request
+        ceiling, so no additional run authority is available in this base.
+        """
 
     def _save(self, request, column, value):
         self._require_writable()

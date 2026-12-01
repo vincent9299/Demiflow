@@ -107,11 +107,7 @@ class EmbeddingActor:
         return await pool.run(fn, *args, **kwargs)
 
     async def _http(self, encoded):
-        from demiflow.execution.operator_bindings.request_diagnostics import request_sample
-        with request_sample(self._diagnostics) as sample:
-            response = await asyncio.wait_for(self._read_http(encoded), self.options['timeout_s'])
-            sample.status(response[0])
-            return response
+        return await asyncio.wait_for(self._read_http(encoded), self.options['timeout_s'])
 
     from contextlib import asynccontextmanager
 
@@ -119,11 +115,15 @@ class EmbeddingActor:
     async def _http_stream(self, encoded):
         url = self.model.base_url.rstrip('/') + '/embeddings'
         if self._request_sender is None:
-            async with self._client.stream('POST', url, content=encoded) as response:
-                yield response
+            from demiflow.execution.operator_bindings.request_diagnostics import request_sample
+            with request_sample(self._diagnostics) as sample:
+                async with self._client.stream('POST', url, content=encoded) as response:
+                    sample.status(response.status_code)
+                    yield response
             return
         async with self._request_sender.stream(self._client, 'POST', url, content=encoded,
-                timeout=self.options['timeout_s'], select=lambda: service_request_slot(self._owner),
+                timeout=self.options['timeout_s'], observations=self._diagnostics, sample_rows=1,
+                select=lambda: service_request_slot(self._owner),
                 rewrite=lambda endpoint: endpoint.rstrip('/') + '/embeddings' if endpoint else url) as response:
             yield response
 

@@ -41,7 +41,15 @@ def model_server(monkeypatch):
                 else:
                     value={'choices':[{'message':{'content':'{"result":"ok"}'}}]}
                 raw=json.dumps(value).encode()
-                self.send_response(200)
+                status = 200
+                if self.command=='POST':
+                    if state.get('failures_remaining',0):
+                        state['failures_remaining']-=1
+                        status=429
+                    elif state.get('retry_once') and not state['failed_once']:
+                        state['failed_once']=True
+                        status=429
+                self.send_response(status)
                 self.send_header('Content-Type','application/json')
                 self.send_header('Content-Length',str(len(raw)))
                 self.end_headers()
@@ -134,3 +142,15 @@ def test_named_batch_has_one_actual_post_per_vector_and_original_row_budget(mode
     assert 1 <= len(posts)<6 and sum(len(call[3]['requests']) for call in posts)==6
     assert len([call for call in state['calls'] if call[0]=='GET'])==1
     assert state['peak']==1
+
+
+def test_named_retry_reacquires_original_http_share_and_charges_each_attempt(model_server,tmp_path):
+    state=model_server;state['retry_once']=True
+    with RunContext.start(tmp_path/'run',execution=configuration(state),limits={'max_requests':2}) as run:
+        rows=data.from_items([{'item':'x'}]).map_prompt('enrich',config=parse_prompt_pack(PACK),
+            inputs={'payload':'item'},output='answer',max_requests=2,request_policy='p',
+            options={'verify_model':True,'http_error_retry':{'statuses':[429],'max_retries':1,'backoff_s':[0]}}).take_all(max_rows=1,max_bytes=65536)
+        assert rows==[{'item':'x','answer':'ok'}]
+        assert run.journal.budget_consumed('requests')==2
+    assert [call[0] for call in state['calls']]==['GET','POST','POST']
+    assert state['calls'][2][4]-state['calls'][1][4]>=.025

@@ -117,3 +117,51 @@ async def test_expired_selected_member_settles_unsent_without_extending_call_dea
             await transport.submit(b'one',context=context)
         assert not sent and settled==[False]
     finally:await transport.aclose()
+
+
+@pytest.mark.asyncio
+async def test_capability_probe_releases_service_slot_and_only_actual_post_is_sampled(server):
+    from types import SimpleNamespace
+    base,adapter=server
+    client=AsyncOperatorLLMClient(PromptModel('fixture','systemone',base_url=base),
+        {'model_revision':'r1','systemone_batch':{'max_size':2,'wait_ms':100},'trust_env':False})
+    active=0;seen=[];samples=[]
+    @asynccontextmanager
+    async def service():
+        nonlocal active
+        active+=1
+        try:yield base
+        finally:active-=1
+    client.transport_context=service
+    client._diagnostics=SimpleNamespace(sample=lambda kind,size:lambda duration,error:samples.append((kind,size,error)))
+    send=client.client.send
+    async def observe(request,**kwargs):
+        seen.append((request.method,active))
+        return await send(request,**kwargs)
+    client.client.send=observe
+    try:
+        values=await asyncio.gather(*(client.execute(request(i)) for i in range(2)))
+        assert len(values)==2
+        assert seen==[('GET',0),('POST',1)]
+        assert samples==[('request_timing',2,0)]
+    finally:await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_confirmed_direct_replay_precedes_capability_probe_and_reservation(server,tmp_path):
+    base,adapter=server
+    options={'trust_env':False,'verify_model':True,'sqlite_journal':{'path':str(tmp_path/'calls.sqlite'),'max_requests':1}}
+    model=PromptModel('fixture','systemone',base_url=base)
+    first=AsyncOperatorLLMClient(model,options)
+    try:await first.execute(request(1))
+    finally:await first.aclose()
+    second=AsyncOperatorLLMClient(model,options)
+    @asynccontextmanager
+    async def forbidden(*args,**kwargs):
+        raise AssertionError('confirmed replay must not start HTTP or metadata probes')
+        yield
+    second._http_stream=forbidden
+    try:
+        response=await second.execute(request(1))
+        assert response.metadata['reused'] is True and len(adapter.singles)==1
+    finally:await second.aclose()

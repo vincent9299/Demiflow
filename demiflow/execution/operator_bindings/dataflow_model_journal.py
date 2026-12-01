@@ -41,11 +41,16 @@ from demiflow.operator_llm.stream_recovery import CALL_RESERVATION
 _MAX_RECORD_BYTES = 16 * 1024**2
 
 
-def _rpc_operation_id(action_id, node_id, key, operation):
-    # IDENTITY item 9: the generic RPC operation binds action/occurrence/record/
-    # operation/original request digest. The native request_key IS the original
-    # paid-effect digest, so retries and recovery keep the same operation_id.
-    return identity(['native-journal-rpc', action_id, node_id, key, operation])
+def _rpc_operation_id(action_id, node_id, key, operation, *, reservation_id=None):
+    # One original budget reservation identifies one admitted attempt. An RPC
+    # retransmission keeps it; a new HTTP retry cannot alias an earlier charge.
+    # Non-budget record operations keep their original stable request identity.
+    fields = ['native-journal-rpc', action_id, node_id, key, operation]
+    if operation in {'reserve', 'reserve_http_retry'}:
+        if reservation_id is None:
+            raise DataflowError('INVALID_CONTRACT', 'Native budget command requires its original reservation identity')
+        fields.append(reservation_id)
+    return identity(fields)
 
 
 from demiflow.execution.contracts.dataflow import PromptJournalPort
@@ -113,7 +118,8 @@ class RemotePromptJournal(PromptJournalPort):
     def _command(self, operation, request, *, value_ref=None, reservation=None, options=None):
         key = request_key(request)
         return NativeJournalCommand(
-            operation_id=_rpc_operation_id(self._action.action_id, self._node_id, key, operation),
+            operation_id=_rpc_operation_id(self._action.action_id, self._node_id, key, operation,
+                reservation_id=reservation[0] if reservation is not None else None),
             operation=operation,
             action_id=self._action.action_id,
             node_id=self._node_id,
@@ -323,17 +329,20 @@ class NativePromptRecovery:
             return RequestRecord({**record(request), 'native_response_bytes': bound, 'native_occurrence': identity([
                 self.action.action_id, self.node_id, scope.occurrence])})
         client.record = scoped
-        execute = client.execute
-        async def admitted(request):
-            while True:
-                self.action.context.check_stop()
-                try:
-                    return await execute(request)
-                except _CapacityPending:
-                    # The failed admission wrote no intent and made no HTTP
-                    # call. Release the journal pool slot so responses can save.
-                    await asyncio.sleep(.01)
-        client.execute = admitted
+        def admit(execute):
+            async def admitted(request):
+                while True:
+                    self.action.context.check_stop()
+                    try:
+                        return await execute(request)
+                    except _CapacityPending:
+                        # No intent/HTTP was started; retain the same original
+                        # reservation while real response writers free space.
+                        await asyncio.sleep(.01)
+            return admitted
+        client.execute = admit(client.execute)
+        if hasattr(client, 'execute_retry'):
+            client.execute_retry = admit(client.execute_retry)
         decode = client.decode
         def saved(request, value, reused=False, refs=None):
             if reused:

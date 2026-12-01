@@ -248,6 +248,11 @@ def create_operator_llm_client(model: PromptModel, *, retain_call_output=True):
     return OpenAICompatibleOperatorLLMClient(model, retain_call_output=retain_call_output)
 
 
+class _BatchCapabilityNeeded(Exception):
+    def __init__(self, endpoint):
+        self.endpoint = endpoint
+
+
 class AsyncOperatorLLMClient:
     """Async HTTP with optional durable request/response journaling."""
     def __init__(self, model: PromptModel, options=None, max_requests=None, *, native_journal=None,
@@ -264,7 +269,7 @@ class AsyncOperatorLLMClient:
         self._request_sender = None
         self._batch_binding = None
         self._create_service_task = None
-        self._batch_capability = None
+        self._batch_capabilities = {}
         self._batch_capability_lock = asyncio.Lock()
         if self.options.get('systemone_batch') and model.transport != 'systemone':
             raise ValueError('systemone_batch requires SystemOne transport')
@@ -580,6 +585,10 @@ class AsyncOperatorLLMClient:
         source = (request.source if isinstance(request, _PreparedCall)
                   else await self._prepare_pool.run(self.record, request))
         use_batch = bool(self.options.get('systemone_batch')) and retry is None
+        if self.journal and retry is None:
+            saved, refs = await self._journal_pool.run(self._lookup_record, _PreparedCall(source))
+            if saved is not None:
+                return await self._response_pool.run(self.decode, request, saved, True, refs)
         if self.options.get('verify_model') and not self.checked and self.model.deployment is None:
             async with self._verification_lock:
                 if not self.checked:
@@ -669,6 +678,8 @@ class AsyncOperatorLLMClient:
             if input_ref is not None:
                 record['input_ref'] = input_ref
         except BaseException as exc:
+            metadata.update({key: value for key, value in (getattr(exc, 'call', None) or {}).items()
+                             if key in _CONTROL_METADATA})
             if getattr(exc,'batch_cancelled_before_dispatch',False):
                 metadata['batch_cancelled_before_dispatch']=True
                 metadata['request_sent']=False
@@ -784,56 +795,40 @@ class AsyncOperatorLLMClient:
             deadline = dispatch.deadline
             await stack.enter_async_context(asyncio.timeout_at(deadline) if deadline is not None
                 else asyncio.timeout(self.options.get('timeout_s',120)))
-            base = self.base
-            if self.transport_context is not None and self._request_sender is None:
-                base = await stack.enter_async_context(self.transport_context()) or base
-            if self.model.deployment is not None and base == self.base and self._request_sender is None:
-                raise ValueError('Managed batch requires the operator service lifecycle')
-            base=base.rstrip('/')
-            async with self._batch_capability_lock:
-                if self._batch_capability is None:
-                    async with self._http_stream('GET',base+'/models') as response:
-                        response.raise_for_status()
-                        raw=bytearray()
-                        async for chunk in response.aiter_bytes(chunk_size=65536):
-                            if len(raw)+len(chunk)>65536: raise ValueError('Capabilities exceed 64 KiB')
-                            raw.extend(chunk)
-                    models=json.loads(raw)['data']
-                    matches=[m for m in models if m['id']==self.model.name]
-                    if len(matches)!=1: raise ValueError('Batch endpoint model differs')
-                    capability=matches[0].get('capabilities',{})
-                    batch=capability.get('batch',{})
-                    revision=(self.model.deployment['revision'] if self.model.deployment is not None
-                              else self.options.get('model_revision'))
-                    if (not revision or capability.get('model_revision')!=revision
-                            or batch.get('supported') is not True or batch.get('quality_verified') is not True
-                            or not batch.get('evidence_sha256')
-                            or type(batch.get('max_size')) is not int
-                            or self.options['systemone_batch']['max_size']>batch['max_size']):
-                        raise ValueError('Batch requires matching model revision and validated service capability')
-                    self._batch_capability=capability
+            capability = None
+            def check_endpoint(url):
+                nonlocal capability
+                endpoint = url.removesuffix('/systemone_batch')
+                capability = self._batch_capabilities.get(endpoint)
+                if capability is None:
+                    raise _BatchCapabilityNeeded(endpoint)
             def prepare_send():
                 nonlocal payloads
                 payloads = dispatch.prepare()
                 wire=b'{"model":'+json.dumps(self.model.name).encode()+b',"requests":['+b','.join(payloads)+b']}'
                 return {'content': wire}
-            from demiflow.execution.operator_bindings.request_diagnostics import request_sample
-            with request_sample(self._diagnostics, len(payloads)) as sample:
-                async with self._http_stream('POST',base+'/systemone_batch',
-                                             prepare_send=prepare_send, before_send=dispatch.started,
-                                             headers={'Content-Type':'application/json'}) as response:
-                    raw=bytearray()
-                    async for chunk in response.aiter_bytes(chunk_size=65536):
-                        if len(raw)+len(chunk)>self.options.get('max_response_bytes',8*1024**2):
-                            raise PromptStreamError('Batch response exceeds max_response_bytes')
-                        raw.extend(chunk)
-                    body=_response_body(raw)
-                    status=response.status_code
-                    request=response.request
-                sample.status(status)
+            while True:
+                try:
+                    async with self._http_stream('POST',self.base+'/systemone_batch', select_service=True,
+                            check_endpoint=check_endpoint, prepare_send=prepare_send, sample_rows=lambda:len(payloads),
+                            before_send=dispatch.started, headers={'Content-Type':'application/json'}) as response:
+                        raw=bytearray()
+                        async for chunk in response.aiter_bytes(chunk_size=65536):
+                            if len(raw)+len(chunk)>self.options.get('max_response_bytes',8*1024**2):
+                                raise PromptStreamError('Batch response exceeds max_response_bytes')
+                            raw.extend(chunk)
+                        body=_response_body(raw)
+                        status=response.status_code
+                        request=response.request
+                    break
+                except _BatchCapabilityNeeded as needed:
+                    # The attempted service selection has exited. Its local
+                    # inference slot is never held while probing or waiting.
+                    dispatch.prepare()
+                    await self._probe_batch_capability(needed.endpoint)
         if status==200:
             if (not isinstance(body,dict) or body.get('model')!=self.model.name
-                    or body.get('evidence_sha256')!=self._batch_capability['batch']['evidence_sha256']
+                    or body.get('evidence_sha256')!=capability['batch']['evidence_sha256']
                     or not isinstance(body.get('responses'),list) or len(body['responses'])!=len(payloads)
                     or any(not isinstance(item,dict) for item in body['responses'])):
                 raise PromptStreamError('Invalid or incomplete batch response')
@@ -849,9 +844,41 @@ class AsyncOperatorLLMClient:
                     raise PromptStreamError('Invalid batch item error status')
             metadata={'http_status':row_status,'transport':'systemone_batch',
                       'batch':{'id':batch_id,'index':index,'size':len(payloads),
-                               'http_status':status,'evidence_sha256':self._batch_capability['batch']['evidence_sha256']}}
+                               'http_status':status,'evidence_sha256':capability['batch']['evidence_sha256']}}
             results.append((httpx.Response(row_status,json=item,request=request),item,metadata))
         return results
+
+    async def _probe_batch_capability(self, endpoint):
+        async with self._batch_capability_lock:
+            if endpoint in self._batch_capabilities:
+                return
+            sender = self._request_sender
+            maximum = len(sender.route.replicas) if sender is not None else 1
+            if len(self._batch_capabilities) >= max(1, maximum):
+                raise ValueError('Batch capability endpoints exceed the declared service candidates')
+            # This endpoint came from the original service selection. The
+            # request sender still verifies actual credentials/egress/replica.
+            async with self._http_stream('GET',endpoint+'/models',service=False) as response:
+                response.raise_for_status()
+                raw=bytearray()
+                async for chunk in response.aiter_bytes(chunk_size=65536):
+                    if len(raw)+len(chunk)>65536:
+                        raise ValueError('Capabilities exceed 64 KiB')
+                    raw.extend(chunk)
+            models=json.loads(raw)['data']
+            matches=[m for m in models if m['id']==self.model.name]
+            if len(matches)!=1:
+                raise ValueError('Batch endpoint model differs')
+            capability=matches[0].get('capabilities',{})
+            batch=capability.get('batch',{})
+            revision=(self.model.deployment['revision'] if self.model.deployment is not None
+                      else self.options.get('model_revision'))
+            if (not revision or capability.get('model_revision')!=revision
+                    or batch.get('supported') is not True or batch.get('quality_verified') is not True
+                    or not batch.get('evidence_sha256') or type(batch.get('max_size')) is not int
+                    or self.options['systemone_batch']['max_size']>batch['max_size']):
+                raise ValueError('Batch requires matching model revision and validated service capability')
+            self._batch_capabilities[endpoint]=capability
 
     async def _materialize_media(self, body):
         import httpx
@@ -876,32 +903,47 @@ class AsyncOperatorLLMClient:
     from contextlib import asynccontextmanager
 
     @asynccontextmanager
-    async def _http_stream(self, method, url, *, service=True, detached=False, before_send=None, prepare_send=None, **kwargs):
-        if self._request_sender is None:
-            import httpx
-            kwargs = {**kwargs, **(prepare_send() if prepare_send is not None else {})}
-            request = (httpx.Request(method, url, **kwargs) if detached
-                       else self.client.build_request(method, url, **kwargs))
-            if before_send is not None:
-                before_send()
-            response = await self.client.send(request, stream=True, auth=None, follow_redirects=False)
-            try:
-                yield response
-            finally:
-                await response.aclose()
-            return
+    async def _http_stream(self, method, url, *, service=True, detached=False, before_send=None,
+                           prepare_send=None, select_service=False, check_endpoint=None, sample_rows=None, **kwargs):
         def rewrite(endpoint):
             if self.model.deployment is not None and not endpoint and service:
                 raise ValueError('Managed model requires its actual service endpoint')
+            actual = url
             if endpoint and service:
                 if not url.startswith(self.base):
                     raise ValueError('Model request URL differs from its sealed base')
-                return endpoint.rstrip('/') + url[len(self.base):]
-            return url
+                actual = endpoint.rstrip('/') + url[len(self.base):]
+            if check_endpoint is not None:
+                check_endpoint(actual)
+            return actual
+        if self._request_sender is None:
+            import httpx
+            from contextlib import AsyncExitStack
+            async with AsyncExitStack() as stack:
+                endpoint = (await stack.enter_async_context(self.transport_context())
+                            if select_service and self.transport_context is not None else None)
+                actual = rewrite(endpoint) if select_service else url
+                kwargs = {**kwargs, **(prepare_send() if prepare_send is not None else {})}
+                request = (httpx.Request(method, actual, **kwargs) if detached
+                           else self.client.build_request(method, actual, **kwargs))
+                if before_send is not None:
+                    before_send()
+                from demiflow.execution.operator_bindings.request_diagnostics import request_sample
+                count = sample_rows() if callable(sample_rows) else sample_rows
+                sample = stack.enter_context(request_sample(self._diagnostics, count)) if count is not None else None
+                response = await self.client.send(request, stream=True, auth=None, follow_redirects=False)
+                if sample is not None:
+                    sample.status(response.status_code)
+                try:
+                    yield response
+                finally:
+                    await response.aclose()
+            return
         async with self._request_sender.stream(self.client, method, url,
                 timeout=self.options.get('timeout_s', 120), detached=detached,
                 select=self.transport_context if service else None, rewrite=rewrite,
-                before_send=before_send, prepare_send=prepare_send, **kwargs) as response:
+                before_send=before_send, prepare_send=prepare_send, observations=self._diagnostics,
+                sample_rows=sample_rows, **kwargs) as response:
             yield response
 
     async def _exchange_http(self, source, metadata, assembler, raw_log_path, started, *, url=None):
@@ -914,53 +956,50 @@ class AsyncOperatorLLMClient:
         else:
             url = url or self.url
             wire = {'json': {**source['payload'], **self._gateway_credentials}}
-        from demiflow.execution.operator_bindings.request_diagnostics import request_sample
-        with request_sample(self._diagnostics) as sample:
-            async with self._http_stream('POST', url, params=self.params, **wire) as response:
-                if self.model.provider and response.headers.get('content-encoding','identity').lower() not in {'','identity'}:
-                    raise PromptStreamError('Compressed image response is not supported by the bounded image contract')
-                metadata['http_status'] = response.status_code
-                if self._retain_call_output:
-                    metadata['headers_received_s'] = time.monotonic() - started
-                    metadata['response_headers'] = {key: value for key, value in response.headers.items()
-                        if key.lower() in {'content-type', 'content-encoding', 'cf-ray', 'x-request-id', 'request-id',
-                            'x-litellm-call-id', 'x-litellm-attempted-retries', 'x-litellm-attempted-fallbacks', 'x-litellm-timeout'}}
-                is_sse = (assembler is not None and response.status_code == 200
-                          and response.headers.get('content-type', '').split(';')[0].strip().lower() == 'text/event-stream')
-                chunks = bytearray()
-                iterator=response.aiter_raw(chunk_size=65536) if self.model.provider else response.aiter_bytes()
-                async for chunk in iterator:
-                    if is_sse:
-                        if raw_log_path is not None:
-                            # Logging is opt-in and subject to the same bounded wire budget.
-                            remaining = assembler.max_bytes - assembler.metrics['bytes_received']
-                            def append_log(data):
-                                with raw_log_path.open('ab') as log:
-                                    log.write(data)
-                            await self._journal_pool.run(append_log, chunk[:max(0, remaining)])
-                        assembler.feed(chunk, time.monotonic() - started if assembler.sampled else None)
-                    else:
-                        if len(chunks) + len(chunk) > self.options.get('max_response_bytes', 8 * 1024 * 1024):
-                            metadata['partial_body'] = bytes(chunks).decode('utf-8', errors='replace')
-                            raise PromptStreamError('HTTP response exceeds max_response_bytes')
-                        chunks.extend(chunk)
+        async with self._http_stream('POST', url, params=self.params, sample_rows=1, **wire) as response:
+            if self.model.provider and response.headers.get('content-encoding','identity').lower() not in {'','identity'}:
+                raise PromptStreamError('Compressed image response is not supported by the bounded image contract')
+            metadata['http_status'] = response.status_code
+            if self._retain_call_output:
+                metadata['headers_received_s'] = time.monotonic() - started
+                metadata['response_headers'] = {key: value for key, value in response.headers.items()
+                    if key.lower() in {'content-type', 'content-encoding', 'cf-ray', 'x-request-id', 'request-id',
+                        'x-litellm-call-id', 'x-litellm-attempted-retries', 'x-litellm-attempted-fallbacks', 'x-litellm-timeout'}}
+            is_sse = (assembler is not None and response.status_code == 200
+                      and response.headers.get('content-type', '').split(';')[0].strip().lower() == 'text/event-stream')
+            chunks = bytearray()
+            iterator=response.aiter_raw(chunk_size=65536) if self.model.provider else response.aiter_bytes()
+            async for chunk in iterator:
                 if is_sse:
-                    body = assembler.complete()
-                    metadata.update(transport='sse', stream=dict(assembler.metrics), stream_complete=True)
+                    if raw_log_path is not None:
+                        # Logging is opt-in and subject to the same bounded wire budget.
+                        remaining = assembler.max_bytes - assembler.metrics['bytes_received']
+                        def append_log(data):
+                            with raw_log_path.open('ab') as log:
+                                log.write(data)
+                        await self._journal_pool.run(append_log, chunk[:max(0, remaining)])
+                    assembler.feed(chunk, time.monotonic() - started if assembler.sampled else None)
                 else:
-                    body = await self._response_pool.run(_response_body, chunks)
-                    if assembler is not None and response.status_code == 200:
-                        metadata['partial_body'] = body
-                        raise PromptStreamError('Expected text/event-stream for stream=True; no automatic non-stream fallback')
-                    # aiter_bytes already decoded Content-Encoding. The detached
-                    # response contains decoded bytes, so do not decompress twice
-                    # or retain the compressed Content-Length/transfer framing.
-                    decoded_headers = {key: value for key, value in response.headers.items()
-                        if key.lower() not in {'content-encoding', 'content-length', 'transfer-encoding'}}
-                    # Keep the ordinary HTTPStatusError contract without retaining an open response.
-                    response = httpx.Response(response.status_code, content=bytes(chunks),
-                                              headers=decoded_headers, request=response.request)
-            sample.status(response.status_code)
+                    if len(chunks) + len(chunk) > self.options.get('max_response_bytes', 8 * 1024 * 1024):
+                        metadata['partial_body'] = bytes(chunks).decode('utf-8', errors='replace')
+                        raise PromptStreamError('HTTP response exceeds max_response_bytes')
+                    chunks.extend(chunk)
+            if is_sse:
+                body = assembler.complete()
+                metadata.update(transport='sse', stream=dict(assembler.metrics), stream_complete=True)
+            else:
+                body = await self._response_pool.run(_response_body, chunks)
+                if assembler is not None and response.status_code == 200:
+                    metadata['partial_body'] = body
+                    raise PromptStreamError('Expected text/event-stream for stream=True; no automatic non-stream fallback')
+                # aiter_bytes already decoded Content-Encoding. The detached
+                # response contains decoded bytes, so do not decompress twice
+                # or retain the compressed Content-Length/transfer framing.
+                decoded_headers = {key: value for key, value in response.headers.items()
+                    if key.lower() not in {'content-encoding', 'content-length', 'transfer-encoding'}}
+                # Keep the ordinary HTTPStatusError contract without retaining an open response.
+                response = httpx.Response(response.status_code, content=bytes(chunks),
+                                          headers=decoded_headers, request=response.request)
         return response, body
 
     async def aclose(self):

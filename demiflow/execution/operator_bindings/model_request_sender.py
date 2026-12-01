@@ -64,7 +64,7 @@ class ModelRequestSender:
 
     @asynccontextmanager
     async def stream(self, client, method, url, *, timeout, select=None, rewrite=None,
-                     detached=False, before_send=None, prepare_send=None, **kwargs):
+                     detached=False, before_send=None, prepare_send=None, observations=None, sample_rows=None, **kwargs):
         """Wait outside the service slot, admit, send, then release after real close.
 
         select is the original model service context. rewrite receives its actual
@@ -73,50 +73,61 @@ class ModelRequestSender:
         """
         import asyncio
         import httpx
-        if self.route is None:
-            raise DataflowError('FENCED', 'Model request sender has not attached to its original work')
-        route = self.route
-        deadline = asyncio.get_running_loop().time() + timeout
-        while True:
-            route.access.check_active()
-            if self.failed_send:
-                raise DataflowError('FENCED', 'An earlier HTTP send has not proved its transport closed')
-            selected = None
-            async with AsyncExitStack() as stack:
-                await stack.enter_async_context(asyncio.timeout_at(deadline))
-                endpoint = await stack.enter_async_context(select()) if select is not None else None
-                actual_url = rewrite(endpoint) if rewrite is not None else url
-                actual_kwargs = {**kwargs, **(prepare_send() if prepare_send is not None else {})}
-                request = (httpx.Request(method, actual_url, **actual_kwargs) if detached
-                           else client.build_request(method, actual_url, **actual_kwargs))
-                selected = self._identity(request)
-                permit = route.control.try_start(route.access, selected, deadline)
-                if permit is not None:
-                    self.pending_close.add(permit)
-                    response = None
-                    try:
-                        if before_send is not None:
-                            before_send()
-                        # No await between the original permit and actual send.
-                        response = await client.send(request, stream=True, auth=None, follow_redirects=False)
-                        yield response
-                    finally:
-                        if response is not None:
-                            try:
-                                await response.aclose()
-                            except BaseException:
-                                self.failed_send = True
-                                raise
+        request_started = False
+        try:
+            if self.route is None:
+                raise DataflowError('FENCED', 'Model request sender has not attached to its original work')
+            route = self.route
+            deadline = asyncio.get_running_loop().time() + timeout
+            while True:
+                route.access.check_active()
+                if self.failed_send:
+                    raise DataflowError('FENCED', 'An earlier HTTP send has not proved its transport closed')
+                selected = None
+                async with AsyncExitStack() as stack:
+                    await stack.enter_async_context(asyncio.timeout_at(deadline))
+                    endpoint = await stack.enter_async_context(select()) if select is not None else None
+                    actual_url = rewrite(endpoint) if rewrite is not None else url
+                    actual_kwargs = {**kwargs, **(prepare_send() if prepare_send is not None else {})}
+                    request = (httpx.Request(method, actual_url, **actual_kwargs) if detached
+                               else client.build_request(method, actual_url, **actual_kwargs))
+                    selected = self._identity(request)
+                    permit = route.control.try_start(route.access, selected, deadline)
+                    if permit is not None:
+                        self.pending_close.add(permit)
+                        response = None
+                        try:
+                            if before_send is not None:
+                                before_send()
+                            from .request_diagnostics import request_sample
+                            count = sample_rows() if callable(sample_rows) else sample_rows
+                            sample = stack.enter_context(request_sample(observations, count)) if count is not None else None
+                            # No await between the original permit and actual send.
+                            request_started = True
+                            response = await client.send(request, stream=True, auth=None, follow_redirects=False)
+                            if sample is not None:
+                                sample.status(response.status_code)
+                            yield response
+                        finally:
+                            if response is not None:
+                                try:
+                                    await response.aclose()
+                                except BaseException:
+                                    self.failed_send = True
+                                    raise
+                                else:
+                                    route.control.local_closed(permit)
+                                    self.pending_close.remove(permit)
                             else:
-                                route.control.local_closed(permit)
-                                self.pending_close.remove(permit)
-                        else:
-                            self.failed_send = True
-                        # A failed send without a response retains its permit
-                        # until the original client pool has actually closed.
-                    return
-            # Both service selection and local slot have exited before waiting.
-            await route.control.wait_ready(route.access, selected, deadline)
+                                self.failed_send = True
+                            # A failed send without a response retains its permit
+                            # until the original client pool has actually closed.
+                        return
+                # Both service selection and local slot have exited before waiting.
+                await route.control.wait_ready(route.access, selected, deadline)
+        except BaseException as error:
+            error.call = {**(getattr(error, 'call', None) or {}), 'request_sent': request_started}
+            raise
 
     async def close(self):
         """Called only after all original HTTP clients have actually closed."""

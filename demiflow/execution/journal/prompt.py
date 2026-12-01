@@ -86,6 +86,35 @@ class RunPromptJournal(_SQLiteJournalShard):
             payload = _ProtectedPayload(payload, self.media_references(json.loads(payload[2])))
         return super()._enqueue(operation, payload, size)
 
+    def _reserve_http_retry_budget(self, db, request, metadata):
+        from demiflow.execution.journal.run_journal import ExecutionConflict
+        if db.execute('SELECT attempt,fence FROM runtime_owner').fetchone() != (self.run.attempt, self.run.fence):
+            raise ExecutionConflict('Stale execution owner cannot reserve a model retry')
+        reservation = CALL_RESERVATION.get()
+        if reservation is None:
+            raise RecoveryContractError('Native HTTP retry has no execution budget reservation')
+        bound = request.get('native_response_bytes', self.max_record_bytes)
+        if type(bound) is not int or not 1 <= bound <= self.max_record_bytes:
+            raise RecoveryContractError('Native response admission exceeds record budget')
+        db.execute("INSERT OR IGNORE INTO journal_state VALUES ('native_response_reserved','0')")
+        reserved = int(db.execute("SELECT value FROM journal_state WHERE name='native_response_reserved'").fetchone()[0])
+        size = len(metadata.encode('utf-8'))
+        page_size = db.execute('PRAGMA page_size').fetchone()[0]
+        pages = db.execute('PRAGMA page_count').fetchone()[0]
+        if pages * page_size + reserved + size * 2 + bound > self.run.limits['max_control_bytes']:
+            if reserved and self._leases:
+                raise _CapacityPending()
+            raise RecoveryContractError('Native request/result control budget exhausted before retry')
+        from demiflow.execution.contracts.errors import ExecutionBudgetExceeded
+        try:
+            self.run.journal.reserve_budgets_in_transaction(db, reservation[0], reservation[1])
+        except ExecutionBudgetExceeded as error:
+            if error.budget != 'requests' and not error.budget.startswith('requests-'):
+                raise
+            from demiflow.operator_llm.errors import PromptBudgetExceededError
+            raise PromptBudgetExceededError('Operator LLM request budget exhausted') from error
+        db.execute("UPDATE journal_state SET value=? WHERE name='native_response_reserved'", (str(reserved + bound),))
+
     def _apply_operation(self, db, item, effects):
         from demiflow.execution.journal.run_journal import ExecutionConflict
         owner = db.execute('SELECT attempt,fence FROM runtime_owner').fetchone()

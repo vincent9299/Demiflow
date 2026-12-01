@@ -70,7 +70,7 @@ async def test_batch_keeps_row_journal_identity_and_takes_one_slot_per_http(serv
     try:
         results=await asyncio.gather(*(client.execute(request(i)) for i in range(16)))
         assert len(results)==16 and len(adapter.batches)<16
-        assert slots==len(adapter.batches)
+        assert slots==len(adapter.batches)+1  # first selection releases before capability GET
         assert sum(map(len,adapter.batches))==16 and not adapter.singles
         plain=AsyncOperatorLLMClient(model,{k:v for k,v in options.items() if k!='systemone_batch'})
         try:
