@@ -35,7 +35,11 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 
-from demiflow.collect import DecodeDocument, EncodeImage, ParseWikitext
+from demiflow.collect.documents import DecodeDocument
+from demiflow.collect.image_resize import EncodeImage
+from demiflow.collect.wiki_syntax import ParseWikitext
+from demiflow.operator_llm.packing import PackPromptInputs
+from demiflow.operator_llm import load_prompt_pack
 
 from compile_contract_functions import (
     Counter, FixedDatasource, FixedSink, Session, batch, batch_async, build_inputs, connection, double, fold,
@@ -369,7 +373,7 @@ CASES = {
     'batch_map': lambda c: case(c.rows().map_batches(batch_async, batch_size=4)),
     'batch_map_flush': lambda c: case(c.rows().map_batches(batch_async, batch_size=4, flush_interval=1.0, concurrency=2)),
     'select_drop_rename': lambda c: case(c.rows().select_columns(['x', 'k']).rename_columns({'x': 'y'})),
-    'add_column': lambda c: case(c.rows().map(identity, output='z')),
+    'add_column': lambda c: case(c.rows().map(lambda row: {**row, 'z': identity(row)}, label='identity')),
     'drop_columns': lambda c: case(c.rows().drop_columns(['text'])),
     'limit': lambda c: case(c.rows().limit(1)),
     'random_sample': lambda c: case(c.rows().random_sample(0.5, seed=1)),
@@ -436,9 +440,9 @@ CASES = {
         model=__import__('demiflow.embeddings', fromlist=['x']).EmbeddingModel('fixture', 'fixed', 3, 'http://127.0.0.1:59999/v1'),
         inputs={'text': 'text'}, service=c.service())),
     'document_embeddings': lambda c: case(c.rows([{'document_input': 'hi'}]).map_embeddings(model=c.model, inputs={'document': 'document_input'})),
-    'pack_prompt_inputs': lambda c: case(c.rows([{'items': [{'x': 1}]}]).pack_prompt_inputs(
-        'enrich', config=c.path('prompt.yaml'), inputs={'payload': 'items'}, item_argument='payload', output='packed', max_items=4,
-        max_input_chars=4096, max_request_bytes=65536, max_expansion_bytes=65536)),
+    'pack_prompt_inputs': lambda c: case(c.rows([{'items': [{'x': 1}]}]).map(PackPromptInputs(
+        load_prompt_pack(c.path('prompt.yaml')), prompt='enrich', inputs={'payload': 'items'}, item_argument='payload', output='packed', max_items=4,
+        max_input_chars=4096, max_request_bytes=65536, max_expansion_bytes=65536), execution='thread')),
     # -- SDK native entries (typed operation + passive factory) -------------
     'map_cached': lambda c: case(c.rows().map(identity, cache={'cache_dir': c.path('cache'), 'version': 'v1'})),
     'map_cached_sync': lambda c: case(c.rows().map(identity, cache={'cache_dir': c.path('cache'), 'version': 'v1'})),

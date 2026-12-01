@@ -699,7 +699,8 @@
       "graph": "opaque:compiled_wire",
       "outputs": "seq:record:NativeOutput",
       "object_roots": "value",
-      "credential_names": "value"
+      "credential_names": "value",
+      "local_read_roots": "value"
     },
     "record:NativeOutput": {
       "node_id": "value",

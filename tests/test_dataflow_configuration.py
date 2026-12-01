@@ -294,8 +294,11 @@ def test_full_scan_is_total_for_compiler_fields_and_nested_json(graphs):
             try:
                 changed = _mutate(graph, node.kernel.kind, _set(key, value))
             except DataflowError as error:
-                assert key in {'execution_contract', 'ordered_output', 'binding_adapter'}
+                assert key in {'execution_contract', 'ordered_output', 'binding_adapter', 'local_read_roots'}
                 assert error.code == 'INVALID_CONTRACT'
+                if key == 'local_read_roots':
+                    assert 'local_read_roots requires' in str(error)
+                    continue
                 assert 'Invalid sealed operator execution contract' in str(error)
                 if key == 'ordered_output':
                     assert type(value) is not bool
