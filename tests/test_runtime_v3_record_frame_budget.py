@@ -97,7 +97,7 @@ def test_decoder_separates_document_and_actual_payload_and_admits_before_parse(m
 def test_real_nonfinal_ack_resume_and_stored_handle_keep_wide_typed_rows(tmp_path, monkeypatch):
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     from demiflow.execution.storage.state_artifacts import StateArtifacts
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
     from demiflow.execution.contracts.dataflow_codec import decode_wire_document
     import json
     import time
@@ -129,7 +129,7 @@ def test_real_nonfinal_ack_resume_and_stored_handle_keep_wide_typed_rows(tmp_pat
     with RunContext.resume(reference) as run, _local_execution(workers=2):
         before = run.journal.execution_commits('action-1')
         assert before and all(c['status']=='acked' for c in before)
-        physical = load_sealed_plan(run.directory, 'action-1')['physical']
+        physical = load_execution_plan(run.directory, 'action-1')['physical']
         def image(fact):
             carrier = StateArtifacts(run).read(fact['prepared']['state']['dataflow-cut-v3'])
             saved = decode_wire_document(carrier['image'], type_name='RecoveryImage', bounds=physical.bounds)
@@ -226,7 +226,7 @@ def test_real_ray_core_near_limit_frame_preserves_original_ack_and_no_ray_data(t
     from demiflow.data.api import DataAPI
     from demiflow.execution.executors.ray import RayDatasetExecutor
     from runtime_v3_support import _RayDataBlocker
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
     assert Path(ray.__file__).is_file() and not ray.is_initialized()
     executor = RayDatasetExecutor(workers=2, resource_root=tmp_path)
     rows = _rows()
@@ -236,7 +236,7 @@ def test_real_ray_core_near_limit_frame_preserves_original_ack_and_no_ray_data(t
                      object_store_memory=128*1024**2, _temp_dir=scratch)
             with RunContext.start(tmp_path/'run', limits=record_limits(rows, provider='ray_core')) as run:
                 assert DataAPI(executor).from_items(rows).map(lambda row:row).take_all(max_rows=1_000_000, max_bytes=1024**3) == rows
-                assert load_sealed_plan(run.directory,'action-1',version='v3')['physical'].policy.provider == 'ray_core'
+                assert load_execution_plan(run.directory,'action-1')['physical'].policy.provider == 'ray_core'
                 assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
             assert not blocked.attempts
         finally:

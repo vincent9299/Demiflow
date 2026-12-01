@@ -96,3 +96,49 @@ def test_typed_closure_accounts_actual_members_and_reports_exhaustion_as_budget(
         with pytest.raises(UnprovenGC, match='retained metadata workspace'):
             reader.add(refs[0])
         assert not (reader.refs or reader.sizes or reader.pending or reader._strings)
+
+
+@pytest.mark.parametrize('with_material', [False, True])
+def test_record_closure_uses_original_frame_bound_and_keeps_materials(tmp_path, with_material):
+    from demiflow.execution.contracts.dataflow import Record
+    from demiflow.execution.contracts.record_codec import row_bytes, frame_parts, line_limit
+    from demiflow.execution.storage.gc import material_closure_members
+    from demiflow.execution.storage.segments import RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA
+    from test_runtime_v3_artifact_accounting import store_fixture
+    from test_runtime_v3_published_gc import put
+    with store_fixture(tmp_path) as (run, store, _):
+        bounds = replace(store._bounds, max_row_bytes=4096, max_batch_bytes=8192,
+                         max_control_bytes=2048, max_resident_bytes=1024**2)
+        row = {'value':'"\\' * 1000}
+        material = put(store, b'original typed material') if with_material else None
+        record = Record('a'*64, {'source':'original'}, None, row,
+                        row_bytes(row, max_bytes=4096), 0,
+                        material_refs=() if material is None else (material,))
+        size, parts = frame_parts(record, bounds)
+        raw = b''.join(parts)
+        assert size == len(raw) and bounds.max_batch_bytes < len(raw) < line_limit(bounds)
+        ref = put(store, raw, MATERIAL_RECORDS_MEDIA if with_material else RECORDS_MEDIA)
+        members = material_closure_members(run, bounds, (ref,))
+        assert set(members) == ({ref, material} if with_material else {ref})
+        assert b''.join(store.read(ref, max_bytes=ref.size_bytes)) == raw
+
+
+@pytest.mark.parametrize('limit', ['frame', 'resident'])
+def test_record_closure_rejects_oversize_line_before_decode(tmp_path, monkeypatch, limit):
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.execution.contracts.record_codec import line_limit
+    from demiflow.execution.storage.gc import material_closure_members
+    from demiflow.execution.storage.segments import RECORDS_MEDIA
+    from test_runtime_v3_artifact_accounting import store_fixture
+    from test_runtime_v3_published_gc import put
+    with store_fixture(tmp_path) as (run, store, _):
+        bounds = replace(store._bounds, max_row_bytes=4096, max_batch_bytes=8192,
+                         max_control_bytes=2048, max_resident_bytes=1024**2)
+        if limit == 'resident':
+            bounds = replace(bounds, max_resident_bytes=128*1024)
+        maximum = line_limit(bounds) if limit == 'frame' else bounds.max_resident_bytes//16
+        ref = put(store, b'"'+b'x'*maximum+b'"\n', RECORDS_MEDIA)
+        monkeypatch.setattr(_Trace, 'decode', lambda *a: pytest.fail('oversize line decoded'))
+        with pytest.raises(DataflowError, match='line bound') as error:
+            material_closure_members(run, bounds, (ref,))
+        assert error.value.code == 'BUDGET_EXCEEDED'
