@@ -2873,7 +2873,7 @@ class NativeJournalCommand:
         if self.operation == "resource_budget":
             if self.request_ref is not None or self.value_ref is not None or self.reservation is not None:
                 raise _err("resource_budget carries only its closed options")
-        else:
+        elif self.reservation is None:
             _ref(self.request_ref, "NativeJournalCommand.request_ref")
         _opt_ref(self.value_ref, "NativeJournalCommand.value_ref")
         if self.reservation is not None:
@@ -2881,6 +2881,9 @@ class NativeJournalCommand:
         object.__setattr__(self, "options", _json_map(self.options, "NativeJournalCommand.options"))
         if self.operation == "resource_budget":
             _resource_budget_options(self, self.options)
+        elif self.reservation is not None:
+            from .request_budget import validate_budget_command
+            validate_budget_command(self)
 
 
 def _freeze_reservation(value):

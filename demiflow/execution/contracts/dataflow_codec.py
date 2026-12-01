@@ -755,7 +755,8 @@ def _wire_fields(type_name, payload, *, wire_schema=None):
         if payload['work'] is None:
             return (("work", ("lit", None)), *original)
         return (("work", _dto('PartitionWork')), ("resident_bytes", _i()))
-    if type_name == "NativeJournalCommand" and payload.get("operation") == "resource_budget":
+    if type_name == "NativeJournalCommand" and (payload.get("operation") == "resource_budget"
+            or payload.get('reservation') is not None):
         return tuple((name, ("lit", None) if name == "request_ref" else spec) for name, spec in original)
     from .chunk_checkpoint import CUT_SCHEMA, CONTRIBUTION_SCHEMA, IMAGE_SCHEMA
     if type_name == 'CutRequest' and payload.get('schema') == CUT_SCHEMA:
@@ -801,6 +802,8 @@ def _wire_fields(type_name, payload, *, wire_schema=None):
 
 
 def _frame_schema(type_name, payload):
+    if type_name == 'NativeJournalCommand' and payload.get('reservation') is not None:
+        return 'demiflow.runtime_wire.v5'
     from .chunk_checkpoint import CUT_SCHEMA, CONTRIBUTION_SCHEMA, IMAGE_SCHEMA
     if (type_name, payload.get('schema')) in {
             ('CutRequest', CUT_SCHEMA), ('CutContribution', CONTRIBUTION_SCHEMA),
@@ -1043,8 +1046,7 @@ def _cross_journalreply(p):
 
 
 def _cross_native_command(p):
-    if p["operation"] == "resource_budget":
-        decode_native_command(p)
+    decode_native_command(p)
 
 
 def _cross_schedulechoice(p):
@@ -1936,10 +1938,10 @@ def decode_artifact_command(payload, *, work_wire=False) -> ArtifactCommand:
                            **{name: payload.get(name) for name in _ARTIFACT_SCOPE_FIELDS})
 
 def decode_native_command(payload) -> NativeJournalCommand:
-    if payload.get("operation") == "resource_budget" and set(payload) != {
+    if type(payload) is not dict or set(payload) != {
             "operation_id", "operation", "action_id", "node_id", "request_key",
             "request_ref", "value_ref", "reservation", "options"}:
-        raise _err("resource_budget native command fields are not closed")
+        raise _err("Native command fields are not closed")
     return NativeJournalCommand(operation_id=payload["operation_id"], operation=payload["operation"],
                                 action_id=payload["action_id"], node_id=payload["node_id"],
                                 request_key=payload["request_key"],

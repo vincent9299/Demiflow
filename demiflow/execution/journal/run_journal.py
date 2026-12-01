@@ -277,7 +277,7 @@ class RunJournal:
           CREATE TABLE IF NOT EXISTS runtime_commits (commit_id TEXT PRIMARY KEY, action_id TEXT NOT NULL, sequence INTEGER NOT NULL, status TEXT NOT NULL, intent TEXT NOT NULL, prepared TEXT, UNIQUE(action_id,sequence));
           CREATE TABLE IF NOT EXISTS runtime_receipts (commit_id TEXT NOT NULL, sink_id TEXT NOT NULL, document TEXT NOT NULL, PRIMARY KEY(commit_id,sink_id));
           CREATE TABLE IF NOT EXISTS runtime_budgets (name TEXT PRIMARY KEY, consumed INTEGER NOT NULL, ceiling INTEGER NOT NULL);
-          CREATE TABLE IF NOT EXISTS runtime_reservations (name TEXT NOT NULL, reservation_id TEXT NOT NULL, amount INTEGER NOT NULL, PRIMARY KEY(name,reservation_id));
+          CREATE TABLE IF NOT EXISTS runtime_reservations (name TEXT NOT NULL, reservation_id TEXT NOT NULL, amount INTEGER NOT NULL, request_binding TEXT, PRIMARY KEY(name,reservation_id));
           CREATE TABLE IF NOT EXISTS artifact_owner (digest TEXT NOT NULL, store_id TEXT NOT NULL, key TEXT NOT NULL, owner TEXT NOT NULL, operation_id TEXT NOT NULL, direct INTEGER NOT NULL DEFAULT 1, worker_origin TEXT, PRIMARY KEY(digest,store_id,key,owner));
           CREATE TABLE IF NOT EXISTS runtime_artifact_closures (
               operation_id TEXT PRIMARY KEY, store_id TEXT NOT NULL, digest TEXT NOT NULL, key TEXT NOT NULL,
@@ -310,6 +310,8 @@ class RunJournal:
         for name in ('checkpoint_cut_key', 'checkpoint_capture_id'):
             if name not in staging_columns:
                 db.execute('ALTER TABLE runtime_dataflow_staging ADD COLUMN ' + name + ' TEXT')
+        from demiflow.execution.journal.request_budget import migrate as migrate_request_budget
+        migrate_request_budget(db)
         source_columns = {r[1] for r in db.execute('PRAGMA table_info(runtime_sources)')}
         if 'checkpoint_cut_key' not in source_columns:
             db.execute('ALTER TABLE runtime_sources ADD COLUMN checkpoint_cut_key TEXT')
@@ -2562,17 +2564,20 @@ class RunJournal:
         """Cumulative admission. Unknown consumed work is never refunded."""
         return self.reserve_budgets(fence, reservation_id, {name: (amount, ceiling)})[name]
 
-    def reserve_budgets(self, fence, reservation_id, charges):
+    def reserve_budgets(self, fence, reservation_id, charges, *, request_binding=None):
         """Atomically admit components and their existing aggregate budget.
 
         Payload and metadata remain separate counters in this same control DB;
         no component can consume capacity while the aggregate rejects it.
         """
         with self.execution_guard(fence) as db:
-            return self.reserve_budgets_in_transaction(db, reservation_id, charges)
+            if request_binding is None:
+                return self.reserve_budgets_in_transaction(db, reservation_id, charges)
+            return self.reserve_budgets_in_transaction(db, reservation_id, charges,
+                                                       request_binding=request_binding)
 
     @staticmethod
-    def reserve_budgets_in_transaction(db, reservation_id, charges):
+    def reserve_budgets_in_transaction(db, reservation_id, charges, *, request_binding=None):
         from demiflow.execution.contracts.recovery_contract import identifier, RecoveryContractError, identity
         identifier(reservation_id)
         if type(charges) is not dict or not 1 <= len(charges) <= 4:
@@ -2582,18 +2587,39 @@ class RunJournal:
             if type(pair) not in (tuple, list) or len(pair) != 2 or any(
                     type(v) is not int or not 0 <= v < 2**63 for v in pair):
                 raise RecoveryContractError('Invalid execution budget reservation')
-        if len(charges) > 1:
+        if request_binding is not None and (type(request_binding) is not str
+                or len(request_binding) != 64 or any(c not in '0123456789abcdef' for c in request_binding)):
+            raise RecoveryContractError('Request budget binding must be a SHA-256 identity')
+        legacy_id = (identity({'reservation': reservation_id, 'components': sorted(charges)})
+                     if len(charges) > 1 else reservation_id)
+        if request_binding is not None:
+            # Bind the complete component set as well as the authenticated
+            # identity. A changed component set must not select a fresh key.
+            request_binding = identity({'request_binding': request_binding, 'charges': charges})
+            previous = db.execute('SELECT name,amount,request_binding FROM runtime_reservations '
+                'WHERE reservation_id=? LIMIT 5', (reservation_id,)).fetchall()
+            if previous and (set(charges) != {row[0] for row in previous}
+                    or any(row[1] != charges[row[0]][0] or row[2] != request_binding for row in previous)):
+                raise RecoveryContractError('Request budget identity or components changed')
+            if legacy_id != reservation_id and any(db.execute(
+                    'SELECT 1 FROM runtime_reservations WHERE name=? AND reservation_id=?',
+                    (name, legacy_id)).fetchone() for name in charges):
+                raise RecoveryContractError('Historical budget has no request identity proof')
+        else:
+            if db.execute('SELECT 1 FROM runtime_reservations WHERE reservation_id=? '
+                          'AND request_binding IS NOT NULL LIMIT 1', (reservation_id,)).fetchone():
+                raise RecoveryContractError('Request budget cannot be reused without its identity')
             # A different component set is a different reservation, so adding
             # a component cannot reuse the already charged aggregate entry.
-            reservation_id = identity({'reservation': reservation_id, 'components': sorted(charges)})
+            reservation_id = legacy_id
         pending, totals = {}, {}
         for name, (amount, ceiling) in charges.items():
-            old = db.execute('SELECT amount FROM runtime_reservations WHERE name=? AND reservation_id=?', (name, reservation_id)).fetchone()
+            old = db.execute('SELECT amount,request_binding FROM runtime_reservations WHERE name=? AND reservation_id=?', (name, reservation_id)).fetchone()
             budget = db.execute('SELECT consumed,ceiling FROM runtime_budgets WHERE name=?', (name,)).fetchone()
             if budget is not None and budget[1] != ceiling:
                 raise RecoveryContractError('Budget ceiling differs across attempts')
             if old is not None:
-                if old[0] != amount or budget is None:
+                if old[0] != amount or old[1] != request_binding or budget is None:
                     raise RecoveryContractError('Budget reservation changed')
                 totals[name] = budget[0]
                 continue
@@ -2607,7 +2633,8 @@ class RunJournal:
             raise RecoveryContractError('Reservation count exceeds budget')
         for name, (consumed, ceiling, amount) in pending.items():
             db.execute('INSERT OR REPLACE INTO runtime_budgets VALUES (?,?,?)', (name, consumed, ceiling))
-            db.execute('INSERT INTO runtime_reservations VALUES (?,?,?)', (name, reservation_id, amount))
+            db.execute('INSERT INTO runtime_reservations(name,reservation_id,amount,request_binding) VALUES (?,?,?,?)',
+                       (name, reservation_id, amount, request_binding))
         if 'artifact_staging_bytes' in charges:
             RunJournal._storage_usage(db)
         return totals

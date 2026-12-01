@@ -107,6 +107,8 @@ class DriverJournalService:
         self._recovery_policy = None
         self._graph_write = None
         self._resource_budget = None
+        self._request_budget_scope = None
+        self._request_budget_declarations = {}
         self._leases = {}
         self._worker_occurrences = {}
         # Transport receipts only: the native journal remains the sole effect
@@ -337,6 +339,39 @@ class DriverJournalService:
         if self._action.replaying and self._journal.source_binding(
                 self._action.action_id + '-native-model-journal') is not None:
             self._native_journal().check_recovery()
+
+    def bind_request_budget_declarations(self, declarations, *, scope_id, plan_revision):
+        """Bind passive component ceilings before admitting any worker.
+
+        Each occurrence may have bounded alternatives with distinct component
+        sets. The original trusted adapter supplies these sealed values; this
+        port does not interpret model classes, request bodies or result records.
+        """
+        from demiflow.execution.contracts.request_budget import RequestBudgetDeclaration
+        identifier(scope_id)
+        if (type(plan_revision) is not int or not 0 <= plan_revision < 2**63
+                or not isinstance(declarations, Mapping) or not 1 <= len(declarations) <= self._bounds.max_nodes):
+            raise DataflowError('INVALID_CONTRACT', 'Request budget declarations must be sealed and bounded')
+        bound, count = {}, 0
+        for occurrence, variants in declarations.items():
+            identifier(occurrence)
+            if type(variants) is not tuple or not 1 <= len(variants) <= self._bounds.max_nodes:
+                raise DataflowError('INVALID_CONTRACT', 'Request budget alternatives must be bounded')
+            count += len(variants)
+            if count > self._bounds.max_nodes or any(type(item) is not RequestBudgetDeclaration for item in variants):
+                raise DataflowError('INVALID_CONTRACT', 'Request budget declaration count exceeds its bound')
+            if (len({tuple(sorted(item.components)) for item in variants}) != len(variants)
+                    or any(item.components['requests'] != self._action.context.limits['max_requests'] for item in variants)):
+                raise DataflowError('FENCED', 'Request components must be unique and preserve the run ceiling')
+            bound[occurrence] = variants
+        document({node: [dict(declaration=item.declaration_digest, components=dict(item.components),
+            retry_statuses=list(item.retry_statuses), max_attempts=item.max_attempts) for item in variants]
+            for node, variants in bound.items()}, self._bounds.max_control_bytes)
+        with self._lock:
+            if self._closed or self._leases or self._request_budget_scope is not None:
+                raise DataflowError('FENCED', 'Request declarations must precede original worker admission')
+            self._request_budget_scope = (scope_id, plan_revision)
+            self._request_budget_declarations = bound
 
     def bind_recovery_policy(self, policy):
         """Bind the authenticated physical policy before any worker can call."""
@@ -1183,7 +1218,8 @@ class DriverJournalService:
                     raise DataflowError('FENCED', 'Worker does not own the native request occurrence')
                 if command.operation == 'reserve':
                     reply = self._native_reserve_reply(event, command, lease=lease)
-                elif command.operation in {'resource_budget', 'batch_membership', 'write'}:
+                elif (command.operation in {'resource_budget', 'batch_membership', 'write'}
+                      or command.operation == 'reserve_http_retry' and command.reservation is not None):
                     reply = self.native_request(command, lease=lease, event=event)
                 else:
                     reply = self.native_request(command, lease=lease)
@@ -1228,7 +1264,8 @@ class DriverJournalService:
                     raise DataflowError('INVALID_CONTRACT', 'Operation id reused for a different native reserve')
                 self._native_reserve_replies.move_to_end(event.operation_id)
                 return reply
-            reply = self.native_request(command, lease=lease)
+            reply = (self.native_request(command, lease=lease, event=event) if command.reservation is not None
+                     else self.native_request(command, lease=lease))
             if not self._closed:
                 self._native_reserve_replies[event.operation_id] = (signature, reply)
                 self._native_reserve_owners[event.operation_id] = (event.allocation_id, event.boot_id)
@@ -1314,6 +1351,9 @@ class DriverJournalService:
         identifier(command.node_id)
         if command.action_id != self._action.action_id:
             raise DataflowError("FENCED", "native command belongs to another action")
+        if command.reservation is not None:
+            from demiflow.execution.journal.request_budget import reserve
+            return reserve(self, command, event=event, lease=lease)
         if command.operation == 'resource_budget':
             if event is None:
                 raise DataflowError('FENCED', 'Resource budget requires an authenticated worker event')
