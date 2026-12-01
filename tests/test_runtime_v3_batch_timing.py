@@ -78,15 +78,17 @@ root=Path(sys.argv[1]);mode=sys.argv[2];kind=sys.argv[3]
 os.environ['DF_BATCH_TIMING_MODE']=mode
 ready=root/'ready'
 if ready.exists():ready.unlink()
+def slow(row):
+    if row['id']=='a':
+        deadline=time.monotonic()+20
+        while not ready.exists() and time.monotonic()<deadline:time.sleep(.01)
+        assert ready.exists()
+    elif os.environ['DF_BATCH_TIMING_MODE']=='crash':time.sleep(1.2)
+    if kind != 'embedding' and os.environ['DF_BATCH_TIMING_MODE']=='resume_drift':
+        return {**row,'value':99,'text':'changed'}
+    return row
 class Slow:
-    def __call__(self,row):
-        if row['id']=='a':
-            deadline=time.monotonic()+20
-            while not ready.exists() and time.monotonic()<deadline:time.sleep(.01)
-            assert ready.exists()
-        elif os.environ['DF_BATCH_TIMING_MODE']=='crash':time.sleep(1.2)
-        if os.environ['DF_BATCH_TIMING_MODE']=='resume_drift':return {**row,'value':99,'text':'changed'}
-        return row
+    def __call__(self,row):return slow(row)
 from demiflow.execution.action_driver.dataflow import DataflowExecution
 original_start=DataflowExecution.start
 def started(execution):
@@ -138,22 +140,75 @@ if mode=='crash':
         commit.fault_point=fault
     else:
         from demiflow.embeddings.runtime import EmbeddingActor
+        import asyncio, threading
+        received = threading.Event()
         original=EmbeddingActor._exchange
         async def response(actor,*args,**kwargs):
             result=await original(actor,*args,**kwargs)
-            run=run_holder[0]
-            (root/'boundary.json').write_text(json.dumps({'native':_native_calls(run.journal),'fence':run.fence}))
-            os._exit(77)
+            received.set()
+            # A paid response is held at its actual consumer. Only a real ACK
+            # of the original pending input authorizes this fault boundary.
+            while True: await asyncio.sleep(.01)
         EmbeddingActor._exchange=response
+        from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
+        from demiflow.execution.contracts import state_codec
+        from demiflow.execution.kernels.operator import IMAGE_MEDIA_TYPE
+        original_commit = DataflowCheckpointCoordinator.commit
+        def committed(coordinator,*args,**kwargs):
+            image = original_commit(coordinator,*args,**kwargs)
+            pending=[]
+            for contribution in image.contributions:
+                for ref in contribution.operator_states.values():
+                    if ref.media_type == IMAGE_MEDIA_TYPE:
+                        maximum=coordinator._physical.bounds.max_state_bytes
+                        state=state_codec.loads(b''.join(coordinator._store.read(ref,max_bytes=maximum)),max_bytes=maximum)
+                        if state.get('kind') == 'embedding':
+                            pending.extend(state['inflight_calls'])
+            if received.is_set() and pending:
+                run=run_holder[0]
+                assert run.journal.execution_commit(image.commit_id)['status']=='acked'
+                assert len(pending)==1 and len(pending[0]['input'])==1
+                assert pending[0]['input'][0].inline['id']=='a'
+                (root/'boundary.json').write_text(json.dumps({'native':_native_calls(run.journal),
+                    'fence':run.fence,'commit_id':image.commit_id,'scope':pending[0]['scope'],
+                    'members':[item.record_id for item in pending[0]['input']]}))
+                os._exit(77)
+            return image
+        DataflowCheckpointCoordinator.commit=committed
+if kind=='embedding' and mode=='resume_drift':
+    # The ACK already fixed A, so upstream user code is correctly not rerun.
+    # Fault the live restored request at the original membership guard, without
+    # editing history or its input identity, then prove no second HTTP escapes.
+    from demiflow.execution.kernels.operator import OperatorKernel
+    from demiflow.execution.contracts.record_codec import row_bytes
+    from dataclasses import replace
+    original_apply=OperatorKernel._apply_image
+    def changed(kernel,image):
+        if kernel._spec.kind=='embedding' and image.get('inflight_calls'):
+            image=dict(image)
+            changed_calls=[]
+            for item in image['inflight_calls']:
+                records=[]
+                for record in item['input']:
+                    value={**record.inline,'value':99,'text':'changed'}
+                    records.append(replace(record,inline=value,
+                        encoded_bytes=row_bytes(value,max_bytes=kernel._services.bounds.max_row_bytes)))
+                changed_calls.append({**item,'input':tuple(records)})
+            image['inflight_calls']=changed_calls
+            (root/'changed-live-input.json').write_text(json.dumps({
+                'scope':changed_calls[0]['scope'],
+                'members':[record.record_id for record in changed_calls[0]['input']]}))
+        return original_apply(kernel,image)
+    OperatorKernel._apply_image=changed
 directory=root/'run'
 prior=RunJournal(directory).recovery_identity() if directory.exists() else None
 context=RunContext.resume(RunRef(str(directory),prior['run_id'])) if prior else RunContext.start(directory,
-    limits={'timeout_s':60,'max_row_bytes':262144,'max_batch_bytes':524288,'max_requests':3,'checkpoint_rows':1 if kind=='timer' else 64},
+    limits={'timeout_s':60,'max_row_bytes':262144,'max_batch_bytes':524288,'max_requests':3,'checkpoint_rows':1 if kind in {'timer','embedding'} else 64},
     execution=ExecutionConfig(batch_rows=1) if kind=='write' else None)
 with context as run,_local_execution(workers=8,**({'worker_mode':os.environ['DF_BATCH_TIMER_WORKER']}
         if 'DF_BATCH_TIMER_WORKER' in os.environ else {'worker_mode':'thread'} if kind=='embedding' else {})):
     run_holder.append(run)
-    ds=data.from_items([{'id':'a','value':1,'text':'one'},{'id':'b','value':2,'text':'two'}]).map(Slow,concurrency=1)
+    ds=data.from_items([{'id':'a','value':1,'text':'one'},{'id':'b','value':2,'text':'two'}]).map(slow if kind=='embedding' else Slow,concurrency=1)
     if kind=='write':
         ds=ds.write(LanceWriteSpec(str(root/'table.lance'),
             schema=pa.schema([('id',pa.string()),('value',pa.int64())]),mode='create'),
@@ -214,8 +269,14 @@ def test_recovery_rejects_changed_native_batch_payload_before_another_effect(tmp
     with (_http_fixture(tmp_path) if kind=='embedding' else nullcontext(([],''))) as (requests,url):
         first=child('crash',url+'/v1');assert first.returncode==77,first.stderr
         second=child('resume_drift',url+'/v1')
-        assert second.returncode!=0 and 'changed original record membership or payload' in second.stderr,second.stderr
-        if kind=='embedding':assert len(requests)==1
+        expected = ('Fixed source binding differs' if kind=='embedding' else
+                    'changed original record membership or payload')
+        assert second.returncode!=0 and expected in second.stderr,second.stderr
+        if kind=='embedding':
+            before=json.loads((tmp_path/'boundary.json').read_text())
+            changed=json.loads((tmp_path/'changed-live-input.json').read_text())
+            assert changed=={key:before[key] for key in ('scope','members')}
+            assert len(requests)==1
         else:
             import lance
             table=lance.dataset(str(tmp_path/'table.lance'))
