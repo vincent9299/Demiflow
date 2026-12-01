@@ -3,7 +3,7 @@ import time
 
 from ..contracts.checkpoint_control import (checkpoint_capture_command, decode_checkpoint_captured,
                                           decode_checkpoint_saved, decode_checkpoint_completed)
-from ..contracts.dataflow import thaw_json
+from ..contracts.dataflow import ArtifactRef, thaw_json
 from ..contracts.dataflow_codec import artifact_reference_fields, compute_participant_id
 from ..contracts.dataflow_errors import DataflowError
 
@@ -49,14 +49,22 @@ class CaptureRound:
                     if key != producer_id and work.partition_id in targets)
         from ..contracts.chunk_checkpoint import participant
         handoffs = dict(completed)
+        inherited = ()
+        global_works, global_owners = dict(works), dict(owners)
         if self.chunk:
             handoffs.update(execution._checkpoint.confirmed_chunk_handoffs(works, chunk_frontiers))
+            inherited = execution._checkpoint.confirmed_chunk_sources(works, chunk_frontiers)
+            for work, owner, value in inherited:
+                global_works[work.work_id], global_owners[work.work_id] = work, owner
         self.cut = execution._checkpoint.begin(final=False, residency=residency,
-            participants=tuple(participant(w) for w in works.values()),
-            work_specs=works, work_assignments=owners, completed_work={},
+            participants=tuple(participant(w) for w in global_works.values()),
+            work_specs=global_works, work_assignments=global_owners, completed_work={},
             chunk_frontiers=chunk_frontiers or {}, handoff_completions=handoffs if self.chunk else {},
             logical_units=tuple(dict.fromkeys((w.stage_id, w.partition_id) for w in works.values())),
-            checkpoint_storage_bytes=execution._physical.checkpoint_storage_bytes)
+            checkpoint_storage_bytes=execution._physical.checkpoint_storage_bytes,
+            inherited_sources=tuple(value for _, _, value in inherited))
+        for _, _, value in inherited:
+            execution._contributions[value.participant_id] = value
         for work_id in self.work_order:
             if work_id in self.anchor_by_work:
                 continue
@@ -76,13 +84,14 @@ class CaptureRound:
             for key in members:
                 self.anchor_by_work[key] = anchor
                 self.registrations[key] = registration
-            if not self.chunk and work_id in completed:
-                value = execution._checkpoint.contribute_completion(self.cut.cut_id, completed[work_id])
-                execution._contributions[value.participant_id] = value
-                # Ordinary durable completion needs no material saver. Chunk
-                # memory completion still has actual held output to save.
-                self.saved.add(work_id)
-                self.released.add(work_id)
+            for key in members:
+                if key in completed and type(completed[key]) is ArtifactRef:
+                    value = execution._checkpoint.contribute_completion(self.cut.cut_id, completed[key])
+                    execution._contributions[value.participant_id] = value
+                    # Reliable output already has an actual producer handoff.
+                    # No saver/receipt is invented for this completed member.
+                    self.saved.add(key)
+                    self.released.add(key)
 
     def _downstream_first(self, works):
         graph, physical = self.execution._graph, self.execution._physical

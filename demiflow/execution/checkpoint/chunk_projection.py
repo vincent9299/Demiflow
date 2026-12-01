@@ -105,9 +105,15 @@ def project_candidate(coordinator, pending, *, store):
     cut, physical = pending.request, coordinator._physical
     bounds = physical.bounds
     if (coordinator._pending.get(cut.cut_id) is not pending or pending.aborted
-            or cut.schema != CUT_SCHEMA or pending.inherited or pending.storage_key is None):
+            or cut.schema != CUT_SCHEMA or pending.storage_key is None):
         _fail('projection requires the live original registered cut', 'FENCED')
-    contributions = tuple(pending.contributions[key] for key in cut.participants)
+    from .chunk_sources import project as project_sources
+    sources, source_boundaries, source_digests = project_sources(coordinator, pending, store=store)
+    inherited_sources = {value.work_id for value in sources}
+    contributions = sources + tuple(pending.contributions[key] for key in cut.participants
+                                   if key not in {value.participant_id for value in sources})
+    pending.local_boundaries.update(source_boundaries)
+    pending.boundary_digests.update(source_digests)
     by_work = {value.work_id: value for value in contributions}
     if set(by_work) != set(cut.work_specs) or set(pending.local_boundaries) != set(by_work):
         _fail('projection lacks exact saved capture membership', 'FENCED')
@@ -134,13 +140,16 @@ def project_candidate(coordinator, pending, *, store):
     for work_id, value in by_work.items():
         work, local = cut.work_specs[work_id], pending.local_boundaries[work_id]
         captured = pending.captured_events.get(work_id)
+        completed_value = (coordinator._read_completion(cut, value.completion_ref)
+            if pending.completion_contributions.get(value.participant_id) == value else None)
         if (value.schema != CONTRIBUTION_SCHEMA or value.local_boundary_ref is None
-                or captured is None or pending.boundary_digests.get(work_id) != captured.payload['boundary_digest']
+                or work_id not in inherited_sources and completed_value is None and (captured is None
+                    or pending.boundary_digests.get(work_id) != captured.payload['boundary_digest'])
                 or local['schema'] != 'demiflow.local_boundary.v3'
                 or thaw_json(local['chunk_state']['work_identity']) != work_identity(work)):
             _fail('saved capture differs from its original fixed boundary', 'FENCED')
         verified, digest = read_saved_boundary(value, work=work, graph=graph, physical=physical,
-            store=store, bounds=bounds, completion=cut.handoff_completions.get(work_id))
+            store=store, bounds=bounds, completion=completed_value or cut.handoff_completions.get(work_id))
         if verified != local or digest != pending.boundary_digests[work_id]:
             _fail('original saved bytes or capture digest changed', 'FENCED')
         state = local['chunk_state']
@@ -178,7 +187,7 @@ def project_candidate(coordinator, pending, *, store):
             for original, saved in zip(work.input_refs, cursor['input_refs']):
                 material.adopt(original, ArtifactRef(**saved))
         else:
-            completion = cut.handoff_completions.get(work_id)
+            completion = completed_value or cut.handoff_completions.get(work_id)
             if type(completion) is not WorkCompletion or state['completed_digest'] != wire_digest(completion, 'WorkCompletion', bounds):
                 _fail('completed saver lacks its original authenticated completion', 'FENCED')
             output = next(iter(completion.channels.values()), None)
@@ -211,6 +220,9 @@ def project_candidate(coordinator, pending, *, store):
     for work_id, original in cut.handoff_completions.items():
         if work_id in inherited:
             continue
+        original_ref = original if type(original) is ArtifactRef else None
+        if original_ref is not None:
+            original = coordinator._read_completion(cut, original_ref)
         if work_id not in works or type(original) is not WorkCompletion:
             _fail('handoff requires this cut\'s original captured completion', 'FENCED')
         local = pending.local_boundaries[work_id]
@@ -224,8 +236,11 @@ def project_candidate(coordinator, pending, *, store):
                 _fail('reliable handoff changed output row count')
             channels[channel] = dict(value, root_ref=ref, encoded_bytes=size)
         value = replace(original, chunk=works[work_id].chunk, channels=channels)
-        raw = encode_wire(value, type_name='WorkCompletion', bounds=bounds)
-        ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=WORK_COMPLETION_MEDIA)
+        if original_ref is not None and value == original:
+            ref = original_ref
+        else:
+            raw = encode_wire(value, type_name='WorkCompletion', bounds=bounds)
+            ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=WORK_COMPLETION_MEDIA)
         if ref not in pending.owned_refs:
             pending.owned_refs[ref] = coordinator._store.retain_closure(ref, owner=cut.cut_id)
         completed[work_id], completion_refs[work_id] = value, ref
