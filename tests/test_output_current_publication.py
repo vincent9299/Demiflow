@@ -10,7 +10,7 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import UnresolvedCommit
 from demiflow.execution.outputs.file_sink import FileSink
 from demiflow.execution.outputs.manifests import PUBLICATION_SCHEMA
-from demiflow.execution.outputs.sinks import _DataflowArtifactSink, NativeTerminalSink
+from demiflow.execution.outputs.sinks import _DataflowArtifactSink
 from test_output_combine_v4 import add, blocks, combine, prepared, whole
 from test_runtime_v3_artifact_accounting import consumed, store_fixture
 
@@ -122,23 +122,38 @@ def test_internal_committed_or_unknown_publication_keeps_its_closure(tmp_path, s
 
 
 @pytest.mark.parametrize('state', ['published-before-marker', 'unknown-effect'])
-def test_native_abort_does_not_release_material_after_effect_or_unknown(tmp_path, monkeypatch, state):
-    with store_fixture(tmp_path) as (run, store, port):
-        native = FileSink(port._action, FileWriteTarget('json', str(tmp_path/'rows.jsonl')))
-        sink = NativeTerminalSink(native=native, sink_id='sink', store=store,
-            action=port._action, bounds=port._bounds, configuration={})
-        context = CommitCoordinator(port._action)._context('native-output')
-        value = sink.prepare(current_output(store, port._bounds), context)
-        root = ArtifactRef(**value['ref'])
-        if state == 'published-before-marker':
-            native.commit(value['native'], context)
-            assert not sink._marker(context).exists()
-            sink.abort(value, context)
-            assert native.inspect(value['native'], context) is not None
-        else:
-            def unknown(*args):
-                raise UnresolvedCommit('native result unknown')
-            monkeypatch.setattr(native, 'inspect', unknown)
-            with pytest.raises(UnresolvedCommit):
-                sink.abort(value, context)
-        assert run.journal.recoverable_driver_closure(root, owner=context.commit_id)
+def test_native_failure_keeps_original_finite_input_after_effect_or_unknown(tmp_path, monkeypatch, state):
+    from demiflow import data
+    from demiflow.execution import RunContext
+    from demiflow.execution.pipeline.local_kernel import local_execution
+    from demiflow.execution.checkpoint import commit
+    from demiflow.execution.outputs.write_operator import GraphWriteService
+    from demiflow.execution.journal.run_journal import RunJournal
+    observed = {}
+    original = GraphWriteService._commit
+    def inspect_input(service, command, body, *args, **kwargs):
+        ref = ArtifactRef(**body['manifest'])
+        observed.update(ref=ref, path=service.store._object_path(ref), scope=command.operation_id)
+        try:
+            return original(service, command, body, *args, **kwargs)
+        finally:
+            assert service.store.inspect(ref)
+    monkeypatch.setattr(GraphWriteService, '_commit', inspect_input)
+    target = tmp_path/'rows.jsonl'
+    def unknown(*args):
+        raise UnresolvedCommit('native result unknown')
+    with pytest.raises(RuntimeError, match='after actual file effect'), RunContext.start(tmp_path/'run') as run, \
+            local_execution(worker_mode='thread', workers=3):
+        def fault(where, commit_id):
+            fact = run.journal.execution_commit(commit_id)
+            if where == 'after_sink_commit_before_receipt' and fact['action_id'] != 'action-1':
+                if state == 'unknown-effect':
+                    monkeypatch.setattr(FileSink, 'inspect', unknown)
+                raise RuntimeError('after actual file effect')
+        monkeypatch.setattr(commit, 'fault_point', fault)
+        data.range(2).write(FileWriteTarget('json', str(target)), mode='overwrite').run()
+    assert target.exists() and observed['path'].exists()
+    journal = RunJournal(tmp_path/'run')
+    fact = journal.latest_execution_commit(observed['scope'])
+    assert fact['status'] == 'prepared' and fact['receipts'] == {}
+    assert all(c['status'] == 'acked' for c in journal.execution_commits('action-1'))

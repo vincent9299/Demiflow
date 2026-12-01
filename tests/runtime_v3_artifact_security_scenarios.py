@@ -6,6 +6,7 @@ compiler, allocator, store, worker and commit authorities. Component attacks
 are explicitly distinguished from the hosted Dataset positive control.
 """
 from __future__ import annotations
+from runtime_v3_artifact_programs import _summarize
 
 from dataclasses import asdict, replace
 import hashlib
@@ -14,7 +15,6 @@ import json
 from pathlib import Path
 import time
 from unittest.mock import patch
-import zipfile
 
 
 REQUIRED_CASES = frozenset({
@@ -25,8 +25,6 @@ REQUIRED_CASES = frozenset({
 })
 
 
-def _summarize(row):
-    return {'value': row['value'] + 1, 'payload_bytes': len(row['payload'])}
 
 
 def _rejection(call, *, code, text, **facts):
@@ -45,19 +43,11 @@ def _read(store, ref, bounds):
     return b''.join(store.read(ref, max_bytes=bounds.max_state_bytes))
 
 
-def _put(store, raw, media='application/zip'):
+def _put(store, raw, media='application/octet-stream'):
     return store.put(iter((raw,)), max_bytes=max(1, len(raw)), media_type=media)
 
 
-def _zip(name, payload, *, symlink=False):
-    raw = io.BytesIO()
-    with zipfile.ZipFile(raw, 'w') as archive:
-        entry = zipfile.ZipInfo(name)
-        entry.create_system = 3
-        if symlink:
-            entry.external_attr = 0o120777 << 16
-        archive.writestr(entry, payload)
-    return raw.getvalue()
+
 
 
 def _mutate(store, ref, invoke, *, replacement=None):
@@ -80,7 +70,6 @@ def _mutate(store, ref, invoke, *, replacement=None):
 
 
 def _artifact_attacks(execution, root):
-    from demiflow.execution.seal.runtime_bundle import fetch_runtime_bundle
     from demiflow.execution.seal.plan import verify_dataflow_program, load_dataflow
     from demiflow.execution.contracts.dataflow_codec import artifact_reference_from_fields
     from demiflow.execution.seal.business_sources import mount_sources
@@ -99,15 +88,20 @@ def _artifact_attacks(execution, root):
     result['cross_domain'] = _rejection(lambda: _read(store,
         replace(node.program_ref, store_id='unrelated-domain'), bounds),
         code='INVALID_CONTRACT', text='another store domain')
-    for name, member, symlink, message in (
-            ('path_traversal', '../escaped.py', False, 'escapes its root'),
-            ('symlink', 'linked.py', True, 'is a symlink')):
-        ref = _put(store, _zip(member, b'never executed', symlink=symlink))
-        cache = root / name
-        result[name] = _rejection(lambda: fetch_runtime_bundle(ref, cache=cache,
-            store=store, bounds=bounds), code='INVALID_CONTRACT', text=message, ref=asdict(ref))
-        assert not list(cache.iterdir()), 'failed extraction published or leaked a bundle'
-        assert not (root / 'escaped.py').exists()
+    source_name, source_fields = next(iter(manifest['business_sources'].items()))
+    source_fact = expected['imports'][source_name]
+    escaped_name = 'sealed_package:../escaped.data'
+    result['path_traversal'] = _rejection(lambda: mount_sources(
+        {escaped_name: source_fields}, {escaped_name: {**source_fact, 'package': False}},
+        store=store, cache=root/'bad-path-cache'), code='INVALID_CONTRACT', text='canonical relative file')
+    outside = root/'outside-code'
+    outside.mkdir()
+    linked = root/'linked-code-cache'
+    linked.symlink_to(outside, target_is_directory=True)
+    result['symlink'] = _rejection(lambda: mount_sources(
+        {source_name: source_fields}, {source_name: source_fact}, store=store, cache=linked),
+        code='CORRUPT_ARTIFACT', text='Business code cache contains a symlink')
+    assert not list(outside.iterdir()) and not (root/'escaped.data').exists()
     payload_ref = artifact_reference_from_fields(manifest['payload_ref'])
     original_payload = _read(store, payload_ref, bounds)
     changed_payload = bytes((original_payload[0] ^ 1,)) + original_payload[1:]
@@ -211,12 +205,23 @@ def _bootstrap_attack(root):
     path.write_bytes(b' '*(_MAX_LAUNCH_BYTES+1))
     command = [sys.executable, '-B', '-m', 'demiflow.execution.hosts.worker_bootstrap']
     tree = str(Path(__file__).resolve().parents[1])
-    result = subprocess.run(command, cwd=tree, env={**os.environ, 'PYTHONPATH':tree,
-        LAUNCH_ENV: str(path), CONTROL_FD_ENV:'-1'}, capture_output=True, text=True, timeout=20)
-    assert result.returncode != 0 and 'Worker launch spec exceeds byte budget' in result.stderr
+    import socket
+    attempted_bytes = path.stat().st_size
+    # The launch guard executes inside its real inherited control channel.
+    # An invalid fd would fail before the size check and prove nothing.
+    driver_sock, child_sock = socket.socketpair()
+    try:
+        result = subprocess.run(command, cwd=tree, env={**os.environ, 'PYTHONPATH':tree,
+            LAUNCH_ENV: str(path), CONTROL_FD_ENV:str(child_sock.fileno())},
+            pass_fds=(child_sock.fileno(),), capture_output=True, text=True, timeout=20)
+    finally:
+        driver_sock.close()
+        child_sock.close()
+    assert result.returncode != 0 and 'Worker launch spec exceeds byte budget' in result.stderr, result.stderr
+    assert not path.exists(), 'the original bootstrap must retire its launch file'
     return {'status':'rejected', 'returncode':result.returncode, 'stderr':result.stderr,
             'command':command, 'original_bound':_MAX_LAUNCH_BYTES,
-            'attempted_bytes':path.stat().st_size}
+            'attempted_bytes':attempted_bytes}
 
 
 def validate_evidence(evidence):

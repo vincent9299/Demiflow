@@ -318,24 +318,6 @@ def materialized_handle(result: "TerminalResult", *, execution: "DataflowExecuti
                                     bounds=execution.services.bounds)
 
 
-def write_result(result: "TerminalResult", *, kind: str) -> "WriteResult":
-    """Convert a confirmed sink result to the legacy return shape. An unconfirmed or
-    failed commit is never a success just because written_rows is non-zero."""
-    from demiflow.data.datasink import validate_write_result
-
-    if result.kind != kind:
-        raise _error("INVALID_CONTRACT", "terminal kind mismatch", context={"expected": kind, "actual": result.kind})
-    if result.write_result is None:
-        raise _error("INVALID_CONTRACT", "terminal result has no write result")
-    if not result.complete:
-        if result.completion == "cancelled":
-            raise _error("CANCELLED", "write cancelled before commit")
-        raise _error("UNKNOWN_EFFECT", "write result is not confirmed complete", retryable=False)
-    checked = validate_write_result(result.write_result)
-    if kind == "write_lance":
-        from demiflow.lance.model import LanceWriteReceipt
-        return LanceWriteReceipt.from_dict(checked.metadata["native_receipt"]["data"])
-    return checked
 
 
 def _columns_from_schema(schema):
@@ -877,20 +859,15 @@ def result_schema_ref(result, *, services):
     return ref
 
 
-def published_result(kind, publication, *, result_ref, source_exhausted, native_receipt,
+def published_result(kind, publication, *, result_ref, source_exhausted,
                      write_receipts=None, completion=None):
     """Deliver the public result from an already confirmed original publication."""
     from demiflow.execution.contracts.dataflow import TerminalResult
-    from demiflow.data.datasink import WriteResult
     rows = publication['manifest']['total_rows']
-    write = None
-    if kind in ('write_lance', 'write_datasink', 'write_file'):
-        write = WriteResult(written_rows=rows, blocks_written=len(publication['manifest']['partitions']),
-            metadata={'native_receipt': native_receipt})
     completion = completion or ('source_exhausted' if source_exhausted else 'terminal_satisfied')
     return TerminalResult(kind=kind, rows=rows,
         scalar=rows if kind == 'count' else publication['manifest']['partitions'][0].get('scalar'),
-        result_ref=result_ref, write_result=write,
+        result_ref=result_ref, write_result=None,
         complete=completion in {'source_exhausted', 'terminal_satisfied'},
         completion=completion, write_receipts=write_receipts if write_receipts is not None else {})
 

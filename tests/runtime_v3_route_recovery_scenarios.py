@@ -5,6 +5,7 @@ source reads, worker executions, channel snapshots, leases and commits belong
 to the original engine. An actual worker is killed after a nonfinal native ACK.
 """
 from __future__ import annotations
+from runtime_v3_route_programs import _shared, _echo, _model_result, _identity, _native_consumer
 from collections import Counter
 from contextlib import contextmanager
 from dataclasses import asdict
@@ -17,30 +18,12 @@ import time
 from unittest.mock import patch
 
 
-def _shared(row, *, directory):
-    import json
-    import os
-    from pathlib import Path
-    path = Path(directory)/('source-'+str(os.getpid())+'.jsonl')
-    with path.open('a') as stream:
-        stream.write(json.dumps({'i':row['i'],'pid':os.getpid()})+'\n')
-        stream.flush()
-        os.fsync(stream.fileno())
-    return {**row,'source_pid':os.getpid()}
 
 
-async def _echo(row):
-    import os
-    return {**row,'branch':'echo','consumer_pid':os.getpid()}
 
 
-def _model_result(row):
-    import os
-    return {**row,'branch':'model','consumer_pid':os.getpid()}
 
 
-async def _identity(row):
-    return row
 
 
 @contextmanager
@@ -370,11 +353,6 @@ def public_hash_rebalance(fx):
     return result
 
 
-def _native_consumer(row):
-    import os
-    import time
-    time.sleep(.01)
-    return {**row,'consumer_pid':os.getpid()}
 
 
 def _first_native_action(fx,dataset,run,routing,evidence):
@@ -395,7 +373,6 @@ def _first_native_action(fx,dataset,run,routing,evidence):
         solve_residency)
     from demiflow.execution.seal.plan import (stage_dataflow_programs,resolve_execution_constants,seal_dataflow)
     from demiflow.execution.sources.snapshots import snapshot_source, plan_source_splits
-    from demiflow.execution.seal.runtime_bundle import stage_runtime_bundle
     from demiflow.execution.contracts.dataflow_codec import compute_physical_digest
     from runtime_v3_residency_scenarios import _provider
     from demiflow.execution.outputs.terminals import open_terminal, collect_rows
@@ -419,7 +396,10 @@ def _first_native_action(fx,dataset,run,routing,evidence):
         physical=compile_physical_dataflow(graph,tuple(snapshots),tuple(splits),policy=policy,
             hosts=services.hosts,bounds=bounds,constants_ref=constants)
         consumer=next(n.occurrence_id for n in graph.nodes if n.kind=='transform')
-        stages=tuple(replace(s,partitions=('r0','r1'),replica_min=2,replica_target=2,replica_max=2)
+        stages=tuple(replace(s,partitions=('r0','r1'),replica_min=2,replica_target=2,replica_max=2,
+            output_distributions={occ:replace(layout,kind='unknown',partitions=('r0','r1'),
+                                                 keys=(),key_encoding_version=None,partition_function=None)
+                                  for occ,layout in s.output_distributions.items()})
             if consumer in s.occurrences else s for s in physical.stages)
         owner={o:s for s in stages for o in s.occurrences}
         edges={e.edge_id:e for e in graph.edges}
@@ -430,17 +410,17 @@ def _first_native_action(fx,dataset,run,routing,evidence):
             exchanges.append(replace(spec,producer_partitions=owner[edge.producer].partitions,
                 consumer_partitions=owner[edge.consumer].partitions,routing=route,
                 keys=('target',) if route=='target' else ('k',) if route=='hash' else (),credit_rows=2,
-                reason='explicit native contract fixture: '+route))
-        exchanges=tuple(exchanges)
+                distribution=None,reason='explicit native contract fixture: '+route))
+        from demiflow.planning.dataflow_distribution import bind_layouts
+        stages,exchanges=bind_layouts(graph,stages,tuple(exchanges))
         residency=solve_residency(stages,exchanges,hosts=services.hosts,bounds=bounds,
             max_active_workers=policy.max_active_workers)
         physical=replace(physical,stages=stages,exchanges=exchanges,residency=residency)
         physical=replace(physical,plan_id=compute_physical_digest(physical))
         validate_physical_dataflow(graph,physical)
         sealed=seal_dataflow(request.action,graph,physical,store=services.store)
-        bundle=stage_runtime_bundle(sealed,store=services.store,bounds=bounds)
         prepared={'attempt':run.attempt,'fence':run.fence,'plan_id':physical.plan_id,
-            'dag_id':graph.dag_id,'sealed':asdict(sealed),'runtime_bundle':asdict(bundle),
+            'dag_id':graph.dag_id,'sealed':asdict(sealed),
             'exchanges':[asdict(e) for e in physical.exchanges],
             'scope':'explicit original native physical contract; no public Dataset lowering claim'}
         evidence.update(prepared)

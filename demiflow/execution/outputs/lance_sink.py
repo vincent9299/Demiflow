@@ -195,37 +195,6 @@ class LanceSink(Datasink):
                 batch_rows=self.run.limits['batch_rows'])
         return result
 
-    def prepare_publication(self, blocks, context, publication):
-        """A pinned merge already owns durable, authenticated terminal segments."""
-        if self.spec.mode != 'merge' or self.spec.schema is not None:
-            raise RecoveryContractError('Only an uncast merge can consume its upstream publication')
-        target = inspect_lance(self.spec.uri, None, self.spec.storage_options)
-        if self.spec.expected_version is not None and target.resolved_version != self.spec.expected_version:
-            raise LanceWriteConflict('Lance CAS baseline changed')
-        rows = size = 0
-        schema = None
-        for block in blocks:
-            self.run.check_stop()
-            rows += block.num_rows
-            size += block.nbytes
-            if rows > self.run.limits['max_output_rows']:
-                raise ExecutionBudgetExceeded('max_output_rows', 'Merge publication exceeds the row budget')
-            if size > self.run.limits['max_output_bytes']:
-                raise ExecutionBudgetExceeded('max_output_bytes', 'Merge publication exceeds the byte budget')
-            if schema is not None and schema != block.schema:
-                raise RecoveryContractError('Merge publication schema changed')
-            schema = block.schema
-        self.run.reserve('output_rows', rows, ceiling=self.run.limits['max_output_rows'],
-            reservation_id=identity({'commit': context.commit_id, 'sink': self.sink_id,
-                                     'component': 'output_rows'}))
-        self.run.reserve_output('row_bytes', size,
-            reservation_id=identity({'commit': context.commit_id, 'sink': self.sink_id,
-                                     'component': 'row_bytes'}))
-        self.root.mkdir(parents=True, exist_ok=True)
-        self.run.allocate_artifact(self._marker(context), commit_id=context.commit_id)
-        return dict(publication=publication, rows=rows, bytes=size,
-                    schema_hash=schema_hash(schema if schema is not None else target.schema),
-                    base_version=target.resolved_version)
 
     def _path(self, prepared):
         relative = Path(prepared["path"])
@@ -308,12 +277,12 @@ class LanceSink(Datasink):
             schema_hash=prepared["schema_hash"], status="committed")
         return self._receipt(native, context)
 
-    def commit(self, prepared, context, *, blocks=None, batch_rows=None):
+    def commit(self, prepared, context):
         import pyarrow as pa
         from demiflow.lance.write import write_lance
-        if ('publication' in prepared) != (blocks is not None):
-            raise RecoveryContractError('Prepared input differs from the native merge publication')
-        path = self._path(prepared) if blocks is None else None
+        if 'publication' in prepared:
+            raise RecoveryContractError('Retired terminal publication is inspection-only')
+        path = self._path(prepared)
         effective = self.spec
         if self.spec.mode in {"append", "overwrite"}:
             effective = replace(self.spec, mode="create" if prepared["base_version"] is None else self.spec.mode,
@@ -336,10 +305,6 @@ class LanceSink(Datasink):
                 check_stop=self.run.check_stop, commit_timeout=timeout)
             if receipt.status != 'committed':
                 raise UnresolvedCommit('Native Lance schema merge returned an indeterminate effect')
-        elif blocks is not None:
-            limits = dict(self.run.limits, batch_rows=batch_rows)
-            receipt = write_lance(effective, blocks, limits=limits, check_stop=self.run.check_stop,
-                                  _source_row_count=prepared['rows'])
         elif (self.spec.mode == 'append' and self.spec.expected_version is None
                 and prepared['base_version'] is not None and prepared['rows'] == 0):
             # Preserve default empty-append semantics using a native empty CAS

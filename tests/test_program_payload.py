@@ -34,14 +34,21 @@ def test_private_large_unicode_does_not_duplicate_program_buffer():
 
 
 @pytest.mark.parametrize('private', [False, True])
-def test_payload_roundtrip_preserves_local_exception_qualified_name(private):
+def test_payload_roundtrip_preserves_local_exception_qualified_name(private, tmp_path):
     class LocalFailure(Exception):
         pass
     stream = io.BytesIO()
     ProgramPickler(stream).dump(LocalFailure)
     raw = stream.getvalue()
     ref = SimpleNamespace(size_bytes=len(raw), digest=hashlib.sha256(raw).hexdigest())
-    decoded = load_private_payload(OriginalStore(raw), ref) if private else load_payload([raw])
+    if private:
+        decoded = load_private_payload(OriginalStore(raw), ref)
+    else:
+        from test_runtime_v3_artifact_accounting import store_fixture
+        with store_fixture(tmp_path) as (_, store, _):
+            ref = store.put(iter((raw,)), max_bytes=len(raw), media_type='application/octet-stream')
+            decoded = load_payload(store.read(ref, max_bytes=ref.size_bytes),
+                                   store=store, payload_ref=ref, bounds=store._bounds)
     assert decoded.__qualname__ == LocalFailure.__qualname__
     assert issubclass(decoded, Exception)
 
@@ -67,6 +74,9 @@ def test_chunk_verification_finishes_before_pickle_can_execute(tmp_path):
     def corrupt_chunks():
         yield raw
         raise DataflowError('CORRUPT_ARTIFACT', 'chunk digest differs')
-    with pytest.raises(DataflowError, match='chunk digest differs'):
-        load_payload(corrupt_chunks())
+    from test_runtime_v3_artifact_accounting import store_fixture
+    with store_fixture(tmp_path/'run') as (_, store, _):
+        ref = store.put(iter((raw,)), max_bytes=len(raw), media_type='application/octet-stream')
+        with pytest.raises(DataflowError, match='chunk digest differs'):
+            load_payload(corrupt_chunks(), store=store, payload_ref=ref, bounds=store._bounds)
     assert not marker.exists()

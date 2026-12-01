@@ -190,6 +190,7 @@ class FakeSubscription:
         self._execution = execution
         self.closed = False
         self.read_calls = 0
+        self.consumed = 0
 
     def read(self, *, max_records, deadline_ms):
         self.read_calls += 1
@@ -203,6 +204,9 @@ class FakeSubscription:
         batch = tuple(ex._records[start:end])
         ex._index = end
         return batch
+
+    def mark_consumed(self, count):
+        self.consumed += count
 
     def close(self):
         self.closed = True
@@ -521,21 +525,19 @@ def test_t005():
 
 # --- T006 write_result -----------------------------------------------------
 def test_t006():
-    wr = WriteResult(written_rows=3, failed_rows=0, blocks_written=1, target="t")
-    ok = TerminalResult(write_receipts={}, kind="write_datasink", rows=3, scalar=None, result_ref=None, write_result=wr,
-                        complete=True, completion="source_exhausted")
-    assert terminals.write_result(ok, kind="write_datasink") is wr
+    from demiflow.execution.contracts.dataflow import TerminalResult
+    from demiflow.execution.contracts.recovery_contract import RunRef
+    receipts = {'write-occurrence': {'commit_id': 'a'*64, 'sink_id': 'sink',
+        'status': 'committed', 'data': {'rows': 3}}}
+    confirmed = TerminalResult(write_receipts=receipts, kind='run', rows=3, scalar=None,
+        result_ref=None, write_result=None, complete=True, completion='source_exhausted')
+    value = terminals.run_result(confirmed, run_ref=RunRef('/run', 'run-id'), action_id='action-1')
+    assert value.committed_output_rows == 3 and value.write_receipts == receipts
+    wrong = TerminalResult(write_receipts={}, kind='take', rows=3, scalar=None,
+        result_ref=None, write_result=None, complete=False, completion='cancelled')
+    with pytest.raises(DataflowError, match='original run terminal result'):
+        terminals.run_result(wrong, run_ref=RunRef('/run', 'run-id'), action_id='action-1')
 
-    # commit failure with non-zero written_rows is never a success
-    bad = TerminalResult(write_receipts={}, kind="write_datasink", rows=3, scalar=None, result_ref=None, write_result=wr,
-                         complete=False, completion="incomplete")
-    with pytest.raises(DataflowError) as ei:
-        terminals.write_result(bad, kind="write_datasink")
-    assert ei.value.code == "UNKNOWN_EFFECT" and ei.value.retryable is False
-
-    with pytest.raises(DataflowError) as ei:
-        terminals.write_result(ok, kind="take")
-    assert ei.value.code == "INVALID_CONTRACT"
 
 
 # --- T007 inspect_result ---------------------------------------------------

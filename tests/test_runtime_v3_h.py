@@ -9,14 +9,12 @@ carrier and never contact a cluster.
 """
 import contextlib
 import hashlib
-import io
 import json
 import sqlite3
 import sys
 import tempfile
 import threading
 import time
-import zipfile
 from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -30,7 +28,6 @@ import _runtime_v3_h_doubles as D
 
 D.assert_tree()
 df = D.install()
-D.install_fake_seal()
 
 
 @pytest.fixture(autouse=True)
@@ -53,7 +50,6 @@ sys.modules['ray.exceptions'] = _RAY.exceptions
 
 from demiflow.execution.journal import dataflow_authority as AUTH
 from demiflow.execution.storage import staging as ARTIFACT_PORT
-from demiflow.execution.seal import runtime_bundle as ART
 from demiflow.execution.hosts import configuration as HOST_DOMAIN
 from demiflow.execution.hosts import dataflow_control as CTRL
 from demiflow.execution.hosts import endpoints as HOSTS
@@ -580,63 +576,51 @@ def test_h010():
 
 # ===== H011-H014 artifacts =====
 
-def test_h011():
-    tmp = newtmp()
-    store = make_store(tmp)
-    p1 = store.put(iter([json.dumps({'name': 'mod_a', 'code': 'x'}).encode()]), max_bytes=1 << 20, media_type='application/json')
-    p2 = store.put(iter([json.dumps({'name': 'mod_b', 'code': 'y'}).encode()]), max_bytes=1 << 20, media_type='application/json')
-    pin = store.put(iter([b'pin']), max_bytes=100, media_type='x')
-    sealed = df.SealedExecution(logical_ref=pin, physical_ref=pin, programs=(p1, p2), code_pin_ref=pin,
-                                identity_bridge_ref=pin, source_refs=(), constants_ref=pin)
-    bundle = ART.stage_runtime_bundle(sealed, store=store, bounds=BIG)
-    raw = b''.join(store.read(bundle, max_bytes=1 << 20))
-    with zipfile.ZipFile(io.BytesIO(raw)) as z:
-        man = json.loads(z.read('manifest.json'))
-        assert man['modules'] == {'mod_a': p1.digest, 'mod_b': p2.digest}
-        assert man['schema'] == ART.BUNDLE_SCHEMA
-    p3 = store.put(iter([json.dumps({'name': 'mod_a', 'code': 'DIFF'}).encode()]), max_bytes=1 << 20, media_type='application/json')
-    sealed2 = df.SealedExecution(logical_ref=pin, physical_ref=pin, programs=(p1, p3), code_pin_ref=pin,
-                                 identity_bridge_ref=pin, source_refs=(), constants_ref=pin)
-    with pytest.raises(DataflowError) as ei:
-        ART.stage_runtime_bundle(sealed2, store=store, bounds=BIG)
-    assert ei.value.code == 'INVALID_CONTRACT'
+def test_h011(tmp_path, monkeypatch):
+    """The actual business-source loader verifies the sealed module bytes and pin."""
+    from demiflow.execution.seal.business_sources import mount_sources, source_media
+    from demiflow.execution.contracts.recovery_contract import identity
+    from test_runtime_v3_artifact_accounting import store_fixture
+    with store_fixture(tmp_path/'run') as (_, store, _):
+        raw = b'VALUE = 7\n'
+        ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=source_media('sealed_module'))
+        refs = {'sealed_module': asdict(ref)}
+        expected = {'sealed_module': {'sha256': ref.digest, 'bytes': len(raw), 'package': False}}
+        monkeypatch.setattr(sys, 'path', list(sys.path))
+        mount_sources(refs, expected, store=store, cache=tmp_path/'cache')
+        assert (tmp_path/'cache'/'business'/identity(expected)/'sealed_module.py').read_bytes() == raw
+        with pytest.raises(DataflowError, match='Business source differs from the program pin'):
+            mount_sources(refs, {'sealed_module': {**expected['sealed_module'], 'sha256': '0'*64}},
+                          store=store, cache=tmp_path/'bad-pin')
 
 
-def test_h012():
-    tmp = newtmp()
-    store = make_store(tmp)
-    p1 = store.put(iter([json.dumps({'name': 'm'}).encode()]), max_bytes=1 << 20, media_type='application/json')
-    pin = store.put(iter([b'pin']), max_bytes=100, media_type='x')
-    sealed = df.SealedExecution(logical_ref=pin, physical_ref=pin, programs=(p1,), code_pin_ref=pin,
-                                identity_bridge_ref=pin, source_refs=(), constants_ref=pin)
-    bundle = ART.stage_runtime_bundle(sealed, store=store, bounds=BIG)
-    cache = tmp / 'cache'
-    out = ART.fetch_runtime_bundle(bundle, cache=cache, store=store, bounds=BIG)
-    assert out == cache / bundle.digest and (out / 'manifest.json').exists()
-    assert not list(cache.glob('.bundle-*'))
-    b = io.BytesIO()
-    with zipfile.ZipFile(b, 'w') as z:
-        z.writestr('../escape', 'x')
-    evil = store.put(iter([b.getvalue()]), max_bytes=1 << 20, media_type='application/zip')
-    with pytest.raises(DataflowError) as ei:
-        ART.fetch_runtime_bundle(evil, cache=tmp / 'c2', store=store, bounds=BIG)
-    assert ei.value.code == 'INVALID_CONTRACT'
-    assert not list((tmp / 'c2').glob('.bundle-*'))
-    b = io.BytesIO()
-    with zipfile.ZipFile(b, 'w') as z:
-        zi = zipfile.ZipInfo('link')
-        zi.external_attr = (0o120777 << 16)
-        z.writestr(zi, 't')
-    sym = store.put(iter([b.getvalue()]), max_bytes=1 << 20, media_type='application/zip')
-    with pytest.raises(DataflowError):
-        ART.fetch_runtime_bundle(sym, cache=tmp / 'c3', store=store, bounds=BIG)
+
+def test_h012(tmp_path):
+    """Retired ZIP extraction attacks are exercised against the real source cache."""
+    from demiflow.execution.seal.business_sources import mount_sources, source_media
+    from test_runtime_v3_artifact_accounting import store_fixture
+    with store_fixture(tmp_path/'run') as (_, store, _):
+        raw = b'VALUE = 7\n'
+        ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=source_media('sealed_module'))
+        fact = {'sha256': ref.digest, 'bytes': len(raw), 'package': False}
+        with pytest.raises(DataflowError, match='canonical relative file'):
+            mount_sources({'sealed_module:../escape': asdict(ref)}, {'sealed_module:../escape': fact},
+                          store=store, cache=tmp_path/'cache')
+        outside = tmp_path/'outside'
+        outside.mkdir()
+        cache = tmp_path/'linked-cache'
+        cache.symlink_to(outside, target_is_directory=True)
+        with pytest.raises(DataflowError, match='Business code cache contains a symlink'):
+            mount_sources({'sealed_module': asdict(ref)}, {'sealed_module': fact}, store=store, cache=cache)
+        assert list(outside.iterdir()) == [] and not (tmp_path/'escape').exists()
+
 
 
 def test_h013():
     tmp = newtmp()
     store = make_store(tmp)
     challenge = store.put(iter([b'challenge-bytes']), max_bytes=100, media_type='x')
-    host = df.HostDescriptor(host_id='host-1', provider='local', runtime_revision='r',
+    host = df.HostDescriptor(host_id='local', provider='local', runtime_revision='r',
                              store_domains=('store-1',), logical_resources={}, isolation_capabilities=())
     proof = HOST_DOMAIN.verify_host_domain(host, store=store, challenge=challenge, bounds=BIG)
     assert proof.durable and proof.challenge_digest == challenge.digest
@@ -646,7 +630,7 @@ def test_h013():
         HOST_DOMAIN.verify_host_domain(host, store=store, challenge=wrong, bounds=BIG)
     with pytest.raises(DataflowError) as ei:
         HOST_DOMAIN.verify_host_domain(host, store=store, challenge=aref('absent'), bounds=BIG)
-    assert ei.value.code == 'UNKNOWN_EFFECT'
+    assert ei.value.code == 'RESOURCE_INFEASIBLE'  # Missing proof cannot admit this host.
     host2 = df.HostDescriptor(host_id='h2', provider='local', runtime_revision='r',
                               store_domains=('other',), logical_resources={}, isolation_capabilities=())
     with pytest.raises(DataflowError):
@@ -676,7 +660,7 @@ def test_h015():
     with driver_env('h015') as e:
         rayh = df.HostDescriptor(host_id='ray-1', provider='ray_core', runtime_revision='r',
                                  store_domains=('store-1',), logical_resources={}, isolation_capabilities=())
-        services = NS(action=e.action, policy=POLICY, bounds=BIG, hosts=(LOCAL_HOST, rayh), resources=FakeManager())
+        services = NS(journal_service=NS(_control_ingress=None), action=e.action, policy=POLICY, bounds=BIG, hosts=(LOCAL_HOST, rayh), resources=FakeManager())
         ep = HOSTS.make_host_endpoint(mklease('local'), services=services)
         assert isinstance(ep, HOSTS.LocalHostEndpoint)
         ep2 = HOSTS.make_host_endpoint(mklease('ray-1'), services=services)
@@ -693,7 +677,7 @@ def test_h016(monkeypatch):
     import demiflow.execution.hosts.endpoints as W
     import demiflow.execution.hosts.worker_bootstrap as B
     with driver_env('h016') as e:
-        services = NS(action=e.action, policy=POLICY, bounds=BIG, hosts=(LOCAL_HOST,))
+        services = NS(journal_service=NS(_control_ingress=None), action=e.action, policy=POLICY, bounds=BIG, hosts=(LOCAL_HOST,))
         ep = doubled_endpoint(HOSTS.LocalHostEndpoint, services)
         assignment = mkassignment()
         calls = []
@@ -730,6 +714,7 @@ def test_h017(monkeypatch):
     sender, ep._sock = socket.socketpair()
     ep._control_reader = B.ControlFrameReader(ep._sock, timeout_s=1)
     ep._services = NS(bounds=BIG, policy=POLICY)
+    ep._frame_admission = None
     ep._events = deque()
     try:
         B.send_messages(sender, [{'type': 'worker_event', 'event': payload} for _ in range(5)])
@@ -746,7 +731,7 @@ def test_h017(monkeypatch):
 
 def test_h018():
     with driver_env('h018') as e:
-        services = NS(action=e.action, policy=POLICY, bounds=BIG, hosts=(LOCAL_HOST,))
+        services = NS(journal_service=NS(_control_ingress=None), action=e.action, policy=POLICY, bounds=BIG, hosts=(LOCAL_HOST,))
         ep = doubled_endpoint(HOSTS.LocalHostEndpoint, services)
         cut = NS(cut_id='cut-1', sequence=1, plan_revision=1, route_epoch=0, participants=('s:p0',), final=False,
                  work_assignments={oid('work'): (ep._allocation_id, ep._boot_id, 1)})
@@ -768,7 +753,7 @@ def test_h018():
 
 def test_h019():
     with driver_env('h019') as e:
-        services = NS(action=e.action, policy=POLICY, bounds=BIG, hosts=(LOCAL_HOST,))
+        services = NS(journal_service=NS(_control_ingress=None), action=e.action, policy=POLICY, bounds=BIG, hosts=(LOCAL_HOST,))
         ep = doubled_endpoint(HOSTS.LocalHostEndpoint, services, phase='RUNNING')
         ep._scope_id = 'scope-1'
         sent = []
@@ -783,7 +768,7 @@ def test_h019():
 
 def test_h020():
     with driver_env('h020') as e:
-        services = NS(action=e.action, policy=POLICY, bounds=BIG, hosts=(LOCAL_HOST,))
+        services = NS(journal_service=NS(_control_ingress=None), action=e.action, policy=POLICY, bounds=BIG, hosts=(LOCAL_HOST,))
         ep = doubled_endpoint(HOSTS.LocalHostEndpoint, services, phase='RUNNING')
         ep._scope_id = 'scope-1'
         assert ep.closed() is False
@@ -795,7 +780,7 @@ def test_h021(monkeypatch):
     with driver_env('h021') as e:
         rayh = df.HostDescriptor(host_id='local', provider='ray_core', runtime_revision='r',
                                  store_domains=('store-1',), logical_resources={}, isolation_capabilities=())
-        services = NS(action=e.action, policy=POLICY, bounds=BIG, hosts=(rayh,))
+        services = NS(journal_service=NS(_control_ingress=None), action=e.action, policy=POLICY, bounds=BIG, hosts=(rayh,))
         ep = doubled_endpoint(RAY_HOSTS.RayHostEndpoint, services)
         # This is the K3 staging-order unit, with no artifact store/real program.
         # Credential selection is exercised through real Ray native API cases.
@@ -825,7 +810,8 @@ def test_h021(monkeypatch):
             assert not ep._connector.handled
         selected_binding[0] = {'spec_hash':oid('resource-spec'), 'observation':observed}
         ep.activate(assignment)
-        assert ep._allocation_envelope == {'allocation_id':ep._allocation_id,
+        assert ep._allocation_envelope == {'schema':'demiflow.allocation_envelope.v2',
+            'scratch_bytes':0, 'control_reserved':None, 'allocation_id':ep._allocation_id,
             'spec_hash':oid('resource-spec'), 'cpu_millis':1000, 'memory_bytes':1048576,
             'resource_directory':str(e.ctx.directory/'worker-cache'/ep._allocation_id)}
         assert ep._activated
@@ -837,7 +823,7 @@ def test_h022():
     with driver_env('h022') as e:
         rayh = df.HostDescriptor(host_id='local', provider='ray_core', runtime_revision='r',
                                  store_domains=('store-1',), logical_resources={}, isolation_capabilities=())
-        services = NS(action=e.action, policy=POLICY, bounds=BIG, hosts=(rayh,))
+        services = NS(journal_service=NS(_control_ingress=None), action=e.action, policy=POLICY, bounds=BIG, hosts=(rayh,))
         ep = doubled_endpoint(RAY_HOSTS.RayHostEndpoint, services)
         ev = mk_event('e')
         ep._connector.pulled = [ev, ev, ev]
@@ -857,7 +843,7 @@ def test_h023():
     with driver_env('h023') as e:
         rayh = df.HostDescriptor(host_id='local', provider='ray_core', runtime_revision='r',
                                  store_domains=('store-1',), logical_resources={}, isolation_capabilities=())
-        services = NS(action=e.action, policy=POLICY, bounds=BIG, hosts=(rayh,))
+        services = NS(journal_service=NS(_control_ingress=None), action=e.action, policy=POLICY, bounds=BIG, hosts=(rayh,))
         ep = doubled_endpoint(RAY_HOSTS.RayHostEndpoint, services)
         cut = NS(cut_id='cut-1', sequence=1, plan_revision=1, route_epoch=0, participants=('s:p0',), final=False,
                  work_assignments={oid('work'): (ep._allocation_id, ep._boot_id, 1)})
@@ -877,7 +863,7 @@ def test_h024():
     with driver_env('h024') as e:
         rayh = df.HostDescriptor(host_id='local', provider='ray_core', runtime_revision='r',
                                  store_domains=('store-1',), logical_resources={}, isolation_capabilities=())
-        services = NS(action=e.action, policy=POLICY, bounds=BIG, hosts=(rayh,))
+        services = NS(journal_service=NS(_control_ingress=None), action=e.action, policy=POLICY, bounds=BIG, hosts=(rayh,))
         ep = doubled_endpoint(RAY_HOSTS.RayHostEndpoint, services)
         ep._scope_id = 'scope-1'
         ep._send_k3 = lambda kind, payload, **options: {}
@@ -890,7 +876,7 @@ def test_h025():
     with driver_env('h025') as e:
         rayh = df.HostDescriptor(host_id='local', provider='ray_core', runtime_revision='r',
                                  store_domains=('store-1',), logical_resources={}, isolation_capabilities=())
-        services = NS(action=e.action, policy=POLICY, bounds=BIG, hosts=(rayh,))
+        services = NS(journal_service=NS(_control_ingress=None), action=e.action, policy=POLICY, bounds=BIG, hosts=(rayh,))
         ep = doubled_endpoint(RAY_HOSTS.RayHostEndpoint, services, phase='RUNNING')
         ep._scope_id = 'scope-1'
         assert ep.closed() is False
@@ -901,7 +887,7 @@ def test_h025():
 def test_h028():
     with driver_env('h028') as e:
         resources = FakeManager()
-        services = NS(action=e.action, policy=POLICY, bounds=BIG, hosts=(LOCAL_HOST,), resources=resources)
+        services = NS(journal_service=NS(_control_ingress=None), action=e.action, policy=POLICY, bounds=BIG, hosts=(LOCAL_HOST,), resources=resources)
         ep = HOSTS.LocalHostEndpoint(mklease('local'), services=services)
         ep2 = HOSTS.LocalHostEndpoint(mklease('local'), services=services)
         assert not ep._activated and ep._scope_id is None
@@ -915,7 +901,7 @@ def test_h029():
         rayh = df.HostDescriptor(host_id='local', provider='ray_core', runtime_revision='r',
                                  store_domains=('store-1',), logical_resources={}, isolation_capabilities=())
         resources = FakeManager()
-        services = NS(action=e.action, policy=POLICY, bounds=BIG, hosts=(rayh,), resources=resources)
+        services = NS(journal_service=NS(_control_ingress=None), action=e.action, policy=POLICY, bounds=BIG, hosts=(rayh,), resources=resources)
         ep = RAY_HOSTS.RayHostEndpoint(mklease('local'), services=services)
         ep2 = RAY_HOSTS.RayHostEndpoint(mklease('local'), services=services)
         assert ep._activated is False and ep._scope_id is None
@@ -959,10 +945,6 @@ def test_h027(monkeypatch):
         program_ref = s1.store.put(iter([prog_raw]), max_bytes=1 << 20, media_type='application/json')
         constants_ref = s1.store.put(iter([json.dumps({'k': 1}).encode()]), max_bytes=1 << 20, media_type='application/json')
         placeholder = aref('pin')
-        sealed_stage = df.SealedExecution(logical_ref=placeholder, physical_ref=placeholder, programs=(program_ref,),
-                                          code_pin_ref=placeholder, identity_bridge_ref=placeholder, source_refs=(),
-                                          constants_ref=constants_ref)
-        bundle_ref = ART.stage_runtime_bundle(sealed_stage, store=s1.store, bounds=BIG)
         grant_doc = {'run_id': ctx.ref.run_id, 'attempt': ctx.attempt, 'fence': ctx.fence,
                      'plan_revision': 2, 'controller_epoch': ctx.attempt, 'scope_id': 'scope-1'}
         grant_ref = s1.store.put(iter([json.dumps(grant_doc).encode()]), max_bytes=1 << 20, media_type='application/json')
@@ -970,9 +952,8 @@ def test_h027(monkeypatch):
                                host_id='local', endpoint_ref='ep', grant_ref=grant_ref, expires_at_ms=10 ** 13)
         plan_id = oid('plan')
         sealed_assign = df.SealedExecution(logical_ref=placeholder, physical_ref=placeholder, programs=(program_ref,),
-                                           code_pin_ref=bundle_ref, identity_bridge_ref=placeholder, source_refs=(),
+                                           code_pin_ref=placeholder, identity_bridge_ref=placeholder, source_refs=(),
                                            constants_ref=constants_ref)
-        D.SEAL_STATE.update(sealed=sealed_assign, plan_id=plan_id, plan_revision=2, program_ref=program_ref)
         assignment = df.WorkerAssignment(schema='demiflow.dataflow_assignment.v3', run_id=ctx.ref.run_id,
                                          action_id='action-a', attempt=ctx.attempt, fence=ctx.fence, plan_id=plan_id,
                                          plan_revision=2, lease=lease, sealed=sealed_assign, stages=(), inputs=(),
@@ -1600,7 +1581,7 @@ def test_h055():
 
 def test_h058():
     with driver_env('h058') as e:
-        services = NS(action=e.action, policy=POLICY, bounds=BIG, hosts=(LOCAL_HOST,))
+        services = NS(journal_service=NS(_control_ingress=None), action=e.action, policy=POLICY, bounds=BIG, hosts=(LOCAL_HOST,))
         ep = doubled_endpoint(HOSTS.LocalHostEndpoint, services)
         r = mk_reply('r')
         ep.deliver_reply(r)

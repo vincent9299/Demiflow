@@ -169,11 +169,6 @@ def publishes_natively(sink) -> bool:
     return True
 
 
-def validate_terminal_write_declaration(request) -> None:
-    """Check the output module's passive target declaration before opening input."""
-    from demiflow.execution.outputs.sinks import terminal_write_target
-
-    terminal_write_target(request)
 
 
 # A typed row encodes each JSON value as {"t": kind, "v": value}: at most nine times

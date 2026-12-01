@@ -34,7 +34,6 @@ def _prepared(tmp_path,*,thread=False,wrong_program_pin=False):
             from demiflow.planning.dataflow_compile import lower_action
             from demiflow.execution.seal.plan import stage_dataflow_programs,resolve_execution_constants,seal_dataflow
             from demiflow.execution.sources.snapshots import snapshot_source, plan_source_splits
-            from demiflow.execution.seal.runtime_bundle import stage_runtime_bundle
             from demiflow.planning.dataflow_place import compile_physical_dataflow
             try:
                 compiled=lower_action(request,bounds=bounds)
@@ -63,7 +62,6 @@ def _prepared(tmp_path,*,thread=False,wrong_program_pin=False):
                 physical=compile_physical_dataflow(graph,tuple(snapshots),tuple(splits),policy=policy,
                     hosts=services.hosts,bounds=bounds,constants_ref=constants)
                 sealed=seal_dataflow(request.action,graph,physical,store=services.store)
-                stage_runtime_bundle(sealed,store=services.store,bounds=bounds)
                 yield run,ds,{'graph':graph,'physical':physical,'sealed':sealed,'services':services},second,shared
             finally:second.close()
 

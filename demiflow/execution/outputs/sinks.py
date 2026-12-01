@@ -6,7 +6,7 @@ import inspect
 import json
 from collections.abc import Mapping
 from demiflow.data.datasink import Datasink, WriteContext
-from demiflow.execution.contracts.dataflow import FIXED_SCAN_BATCHES, ArtifactRef, DriverServices, KernelSpec
+from demiflow.execution.contracts.dataflow import ArtifactRef, DriverServices, KernelSpec
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError, UnresolvedCommit, document, identifier, identity
 from demiflow.execution.storage.state_artifacts import atomic_bytes
@@ -115,8 +115,7 @@ def publication_has_no_lookup(sink, prepared):
     from demiflow.collect.document_publication import DocumentPublicationSink
     from .material_batches import MaterialBatchSink
     return (type(sink) in (_CallbackSink, DocumentPublicationSink)
-            or type(sink) is MaterialBatchSink and sink.native is not None or type(sink) is NativeTerminalSink
-            and prepared.get('native') is not None and type(sink.native) is _CallbackSink)
+            or type(sink) is MaterialBatchSink and sink.native is not None)
 
 
 def inspect_recorded_publication(sink, prepared, context, receipt):
@@ -124,36 +123,15 @@ def inspect_recorded_publication(sink, prepared, context, receipt):
     from .object_sink import ObjectRowsSink, is_object_write_preparation
     if type(sink) is ObjectRowsSink and is_object_write_preparation(prepared):
         return sink.inspect_recorded(prepared, context, receipt)
-    from demiflow.execution.contracts.recovery_contract import validate_receipt
     from demiflow.collect.document_publication import DocumentPublicationSink
     from .material_batches import MaterialBatchSink
     if type(sink) in (DocumentPublicationSink, MaterialBatchSink):
         return sink.inspect_recorded(prepared, context, receipt)
-    if type(sink) is NativeTerminalSink:
-        artifact = _DataflowArtifactSink.inspect(sink, prepared, context)
-        if artifact is None or any(artifact[key] != receipt[key] for key in ('commit_id', 'sink_id', 'status')):
-            raise RecoveryContractError('Recorded callback publication lost its original result material')
-        if artifact['data'] != {key: value for key, value in receipt['data'].items() if key != 'native_receipt'}:
-            raise RecoveryContractError('Recorded callback result material differs')
-        validate_receipt(receipt['data']['native_receipt'], context, sink.native.sink_id)
-    elif type(sink) is _CallbackSink:
+    if type(sink) is _CallbackSink:
         return sink.inspect_recorded(prepared, context, receipt)
     return receipt
 
 
-def _require_durable(sink) -> None:
-    """A legacy write callback is never proof of a recoverable four-method sink."""
-    kind = type(sink)
-    if Datasink not in type.__getattribute__(kind, '__mro__'):
-        raise DataflowError("INVALID_CONTRACT",
-                            "Sink declaration is not a native Datasink; a write callback cannot commit durably")
-    for method in _DURABLE_METHODS:
-        impl = inspect.getattr_static(kind, method, None)
-        if type(impl) in (staticmethod, classmethod):
-            impl = impl.__func__
-        if not callable(impl) or impl is getattr(Datasink, method):
-            raise DataflowError("INVALID_CONTRACT",
-                                "Sink lacks native durable " + method + "; legacy write is not recoverable")
 
 
 def describe_target(target, *, mode: str, commit_scope: str) -> Mapping:
@@ -164,8 +142,6 @@ def describe_target(target, *, mode: str, commit_scope: str) -> Mapping:
 
     if type(mode) is not str or type(commit_scope) is not str:
         raise DataflowError('INVALID_CONTRACT', 'Write mode and commit scope must be strings')
-    if type(target) is NativeTerminalSink:
-        return describe_target(target.native, mode=mode, commit_scope=commit_scope)
     if type(target) is LanceSink:
         target = target.spec
     from demiflow.collect.document_library_target import DocumentLibraryTarget
@@ -197,29 +173,6 @@ def describe_target(target, *, mode: str, commit_scope: str) -> Mapping:
                 output_ref=output_ref, controlled_attempts=False)
 
 
-def terminal_write_target(request):
-    """Project the actual target declaration of an existing write action."""
-    from demiflow.execution.outputs.file_sink import FileWriteTarget
-    from demiflow.lance.model import LanceWriteSpec
-
-    if request.kind == 'write_lance':
-        programs = [program for program in request.programs if program.name == 'write_lance']
-        if (len(programs) != 1 or programs[0].kind != 'sink'
-                or type(programs[0].value) is not LanceWriteSpec):
-            raise DataflowError('INVALID_CONTRACT', 'write_lance requires its sealed LanceWriteSpec')
-        target = programs[0].value
-        mode = target.mode
-    elif request.kind == 'write_file':
-        target, mode = FileWriteTarget.from_arguments(request.arguments), 'overwrite'
-    elif request.kind == 'write_datasink':
-        target, mode = request.sink, 'write'
-    else:
-        raise DataflowError('INVALID_CONTRACT', 'unknown native terminal adapter')
-    options = dict(mode=request.arguments.get('mode', mode),
-                   commit_scope=request.arguments.get('commit_scope', 'whole'),
-                   request_policy=request.arguments.get('request_policy'))
-    _check_target_options(target, options)
-    return target, options
 
 
 def _check_target_options(target, options):
@@ -236,8 +189,6 @@ def resolve_native_target(action, target_identity, *, write_options, exact_merge
     from demiflow.execution.outputs.lance_sink import LanceSink
     from demiflow.lance.model import LanceWriteSpec
 
-    if type(target_identity) is NativeTerminalSink:
-        raise DataflowError('INVALID_CONTRACT', 'Native target binding requires the underlying target declaration')
     _check_target_options(target_identity, write_options)
     from demiflow.collect.document_library_target import DocumentLibraryTarget
     if type(target_identity) is DocumentLibraryTarget:
@@ -764,87 +715,32 @@ def publication_blocks(manifest, *, store, bounds, batch_rows, publication_works
     finally:
         arrow.close()
 
-class NativeTerminalSink(_DataflowArtifactSink):
-    """Bind a published result manifest and a native destination to one commit.
 
-    Staging streams bounded Arrow batches from worker-produced data. Native
-    prepare/inspect/commit/abort retain all destination CAS and recovery rules.
-    """
-    def __init__(self, *, native, batch_rows=256, native_limits=None, admit_publication=None, **kwargs):
-        super().__init__(**kwargs)
-        self.native = native
-        self._batch_rows = batch_rows
-        self._native_limits = dict(native_limits or {})
-        self._admit_publication = admit_publication
-        from demiflow.execution.scheduler.dataflow_publication_budget import workspace_bytes, phased
-        self._publication_workspace = workspace_bytes(self._configuration)
-        self._publication_metadata = phased(self._configuration)
-        if self._publication_workspace:
-            from dataclasses import replace
-            self._bounds = replace(self._bounds,
-                max_resident_bytes=min(self._bounds.max_resident_bytes, self._publication_workspace))
 
-    def _native_scope(self):
-        from demiflow.execution.pipeline.run_context import payload_scope
-        limits = dict(self._native_limits, memory_bytes=self._bounds.max_resident_bytes,
-                      max_row_bytes=self._bounds.max_row_bytes,
-                      max_batch_bytes=self._bounds.max_batch_bytes, batch_rows=self._batch_rows)
-        return payload_scope(self._action.context, None, owner_limits=limits)
 
-    def prepare(self, manifest, context):
-        result = super().prepare(manifest, context)
-        # An intermediate cut commits the durable result prefix, while the
-        # external destination publishes exactly once when all inputs finish.
-        with self._native_scope():
-            if manifest.get('final', True) and self._admit_publication is not None:
-                self._admit_publication()
-            result['native'] = None
-            if manifest.get('final', True):
-                blocks = self._batches(manifest)
-                if self._has_staged_batches(manifest):
-                    result['native'] = self.native.prepare_publication(blocks, context, result['ref'])
-                else:
-                    result['native'] = self.native.prepare(blocks, context)
-        return result
-
-    def _has_staged_batches(self, manifest):
-        if (self._sink_id != 'write_lance' or self._configuration.get('input_carrier') != FIXED_SCAN_BATCHES
-                or self.native.spec.schema is not None or not manifest['total_rows']
-                or len(manifest['partitions']) != 1):
-            return False
-        from demiflow.execution.storage.segments import ARROW_STREAM_MEDIA, segment_refs
-        root = _artifact_from_json(manifest['partitions'][0]['data_ref'])
-        entries = segment_refs(self._store, root, self._bounds)
-        try:
-            leaf = next(entries, None)
-            return leaf is not None and leaf.media_type == ARROW_STREAM_MEDIA
-        finally:
-            entries.close()
-
-    def _batches(self, manifest):
-        return publication_blocks(manifest, store=self._store, bounds=self._bounds,
-            batch_rows=self._batch_rows, publication_workspace=self._publication_workspace,
-            publication_metadata=self._publication_metadata,
-            fixed_scan_batches=self._configuration.get('input_carrier') == FIXED_SCAN_BATCHES,
-            declared_schema=getattr(getattr(self.native, "spec", None), "schema", None))
+class _HistoricalNativePublication:
+    """Inspect original terminal material and its native receipt without write methods."""
+    def __init__(self, native, artifact):
+        self.native, self.artifact = native, artifact
+        self.sink_id = artifact._sink_id
 
     def inspect(self, prepared, context):
-        artifact = super().inspect(prepared, context)
+        artifact = self.artifact.inspect(prepared, context)
         if prepared['native'] is None:
             return artifact
         if 'publication' in prepared['native']:
             from demiflow.execution.storage.segments import segment_refs
             if (prepared['native']['publication'] != prepared['ref']
                     or prepared['native']['rows'] != prepared['manifest']['total_rows']
-                    or hashlib.sha256(self._publication_bytes(prepared['manifest'], context)).hexdigest()
+                    or hashlib.sha256(self.artifact._publication_bytes(prepared['manifest'], context)).hexdigest()
                         != prepared['ref']['digest']):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Native merge input differs from the sealed publication')
-            witness = self._store.object_signature(_artifact_from_json(prepared['ref']))
+            witness = self.artifact._store.object_signature(_artifact_from_json(prepared['ref']))
             for part in prepared['manifest']['partitions']:
                 # Traversal authenticates each index; leaves use the same
                 # inode proof as prepare, including a cold checksum on reopen.
-                for ref in segment_refs(self._store, _artifact_from_json(part['data_ref']), self._bounds):
-                    if not self._leaf_present(ref, witness):
+                for ref in segment_refs(self.artifact._store, _artifact_from_json(part['data_ref']), self.artifact._bounds):
+                    if not self.artifact._leaf_present(ref, witness):
                         raise DataflowError('CORRUPT_ARTIFACT', 'Native merge input segment disappeared')
         native = self.native.inspect(prepared['native'], context)
         if native is None and artifact is not None:
@@ -856,109 +752,14 @@ class NativeTerminalSink(_DataflowArtifactSink):
             return None
         return {**artifact, 'data': {**artifact['data'], 'native_receipt': native}}
 
-    def commit(self, prepared, context):
-        if prepared['native'] is None:
-            return super().commit(prepared, context)
-        native = (None if type(self.native) is _CallbackSink
-                  else self.native.inspect(prepared['native'], context))
-        if native is None:
-            with self._native_scope():
-                if 'publication' in prepared['native']:
-                    native = self.native.commit(prepared['native'], context,
-                        blocks=self._batches(prepared['manifest']), batch_rows=self._batch_rows)
-                else:
-                    native = self.native.commit(prepared['native'], context)
-        artifact = super().commit(prepared, context)
-        return {**artifact, 'data': {**artifact['data'], 'native_receipt': native}}
-
-    def abort(self, prepared, context):
-        if prepared['native'] is not None:
-            # Native publication may precede the artifact marker. Preserve its
-            # original material even when the composite receipt is unfinished.
-            # A failed or unavailable lookup remains unknown and also retains it.
-            if self.native.inspect(prepared['native'], context) is not None:
-                return
-            self.native.abort(prepared['native'], context)
-        super().abort(prepared, context)
-
-def make_native_terminal_sink(spec, *, request, services, publication_reserved_bytes=None, admit_publication=None):
-    from demiflow.execution.scheduler.dataflow_publication_budget import workspace_bytes
-    declaration, write_options = terminal_write_target(request)
-    workspace = workspace_bytes(spec.configuration)
-    if workspace:
-        control = max(1, min(services.bounds.max_control_bytes, services.bounds.max_resident_bytes // 8))
-        if (type(publication_reserved_bytes) is not int
-                or workspace + control > publication_reserved_bytes
-                or publication_reserved_bytes > services.bounds.max_resident_bytes):
-            raise DataflowError('INVALID_CONTRACT', 'native publication workspace lacks sealed residency reservation')
-    if request.kind == 'write_lance':
-        if declaration.expected_version is not None and not services.action.replaying:
-            from demiflow.lance.storage import inspect_lance
-            from demiflow.errors import LanceWriteConflict
-            current = inspect_lance(declaration.uri, None, declaration.storage_options)
-            if current.resolved_version != declaration.expected_version:
-                raise LanceWriteConflict('Lance CAS baseline changed before source execution')
-        # Historical final ACKs are inspected at their original committed
-        # version. A later destination head must not reject that replay.
-        # Native prepare and commit still enforce the actual publication CAS.
-        from demiflow.data.sources import LanceSource
-        from demiflow.lance.model import LanceScanSpec
-        # The sealed request identifies an exact scan; its already staged
-        # output supplies the count. Never rescan source data during commit.
-        # Unknown/transformed/filtered streams retain the existing auto mode.
-        exact_merge_source = (type(request.source) is LanceSource
-            and isinstance(request.source.query, LanceScanSpec)
-            and not request.source.query.filter and not request.source.query.projection
-            and not request.plan.operations)
-        native = resolve_native_target(services.action, declaration,
-                                       write_options=write_options, exact_merge_source=exact_merge_source)
-        if declaration.mode == 'create':
-            from demiflow.lance.storage import inspect_lance
-            from demiflow.errors import LanceResourceNotFound, LanceWriteConflict
-            action = services.action
-            # Before any model call, retain the same absent-target admission
-            # fact used by workbench recovery. Actual prepare still checks CAS.
-            if not action.replaying:
-                try:
-                    inspect_lance(declaration.uri, None, declaration.storage_options)
-                except LanceResourceNotFound:
-                    from demiflow.execution.outputs.lance_sink import create_target_absent_binding
-                    view = action.context.journal.execution_view(detail='summary', action_ids=[action.action_id])
-                    intent = next((e['value'] for e in view['events'] if e['kind'] == 'intent'), None)
-                    if intent is None and action.record['declaration']['kind'] == 'write_table':
-                        from demiflow.execution.contracts.recovery_contract import identity
-                        intent = {'kind': 'write_table', 'spec': declaration.to_dict(),
-                                  'request_hash': declaration.content_hash,
-                                  'operation_id': identity([action.context.ref.run_id, action.action_id, 1])}
-                        action.context.journal.action_event(action.action_id, 'intent', intent)
-                    binding = create_target_absent_binding(action.context.ref.run_id,
-                        action.action_id, action.record['declaration'], intent)
-                    if binding is not None:
-                        action.context.journal.bind_source(action.context.fence,
-                            action.action_id + '-create-target-absent', binding)
-                else:
-                    raise LanceWriteConflict('Create target already exists')
-    else:
-        native = resolve_native_target(services.action, declaration, write_options=write_options)
-    batch_rows = min(256, (services.policy.native_limits or {}).get("batch_rows", 256),
-                     services.action.context.limits['batch_rows'])
-    if spec.configuration.get('input_carrier') == FIXED_SCAN_BATCHES:
-        requested = request.source.query.batch_size or batch_rows
-        batch_rows = min(requested, (services.policy.native_limits or {}).get('batch_rows', requested))
-        if 'batch_rows' in services.action.context.explicit_limits:
-            batch_rows = min(batch_rows, services.action.context.limits['batch_rows'])
-    return NativeTerminalSink(native=native, batch_rows=batch_rows, native_limits=services.policy.native_limits,
-        admit_publication=admit_publication,
-        sink_id=request.kind, store=services.store,
-        action=services.action, bounds=services.bounds, configuration=dict(spec.configuration))
-
 
 def inspect_native_publication(native_action, prepared, *, store, bounds, make_context):
     """Inspect the original terminal target and composite receipt without selecting history."""
     from demiflow.execution.outputs.lance_sink import LanceSink, spec_from_identity
     native = LanceSink(native_action, spec_from_identity(native_action.declaration['sink']))
-    sink = NativeTerminalSink(native=native, sink_id='write_lance', store=store,
+    artifact = _DataflowArtifactSink(sink_id='write_lance', store=store,
         action=native_action, bounds=bounds, configuration={})
+    sink = _HistoricalNativePublication(native, artifact)
     composite = type(prepared) is dict and {'objects', 'rows'} <= set(prepared)
     if composite:
         from demiflow.execution.outputs.object_sink import ObjectRowsSink

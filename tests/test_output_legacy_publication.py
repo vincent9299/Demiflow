@@ -93,3 +93,24 @@ def test_original_unfinished_v3_execution_cannot_be_revived(tmp_path, legacy_sea
         store.close()
     assert journal.execution_commits('action-1') == facts
     assert _file_digests(root) == before
+
+
+def test_retired_native_writer_remains_readonly_without_loading_its_write_class(tmp_path, legacy_seal_writer):
+    """Actual released terminal-write bytes remain inspectable after retirement."""
+    from demiflow.execution.journal.publication_facts import inspect_native_write_receipt
+    from demiflow.execution.outputs import sinks
+    root = tmp_path/'native-published'
+    script = ORIGINAL_WRITER.replace(
+        "rows = data.from_items([{'x': 1}, {'x': None}, {'x': 1}]).take_all()\n        assert rows == [{'x': 1}, {'x': None}, {'x': 1}]",
+        "data.from_items([{'x': 1}, {'x': None}, {'x': 1}]).write_lance(str(root/'output.lance'), mode='create')")
+    result = subprocess.run([sys.executable, '-B', '-c', script, str(legacy_seal_writer), str(root), 'complete'],
+        cwd=tmp_path, env=dict(os.environ, PYTHONPATH=str(legacy_seal_writer)), capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stdout+result.stderr
+    before = _file_digests(root)
+    journal = _ReadonlyJournal(root)
+    facts = journal.execution_commits('action-1')
+    assert facts[-1]['intent']['sinks'] == ['write_lance']
+    receipt = inspect_native_write_receipt(journal, 'action-1')
+    assert receipt['committed_version'] == 1 and receipt['written_rows'] == 3
+    assert not hasattr(sinks, 'NativeTerminalSink') and not hasattr(sinks, 'make_native_terminal_sink')
+    assert journal.execution_commits('action-1') == facts and _file_digests(root) == before

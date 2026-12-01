@@ -173,7 +173,7 @@ def test_actual_new_execution_rejects_before_staging_source_seal_worker_or_sink(
             touched.append(name)
             raise AssertionError(name+' reached after rejected compilation')
         return call
-    for name in ('stage_dataflow_programs','snapshot_source','seal_dataflow','stage_runtime_bundle'):
+    for name in ('stage_dataflow_programs','snapshot_source','seal_dataflow'):
         monkeypatch.setattr(engine,name,forbidden(name))
     monkeypatch.setattr(engine.DataflowExecution,'_prepare_launch',forbidden('worker'))
     def source():

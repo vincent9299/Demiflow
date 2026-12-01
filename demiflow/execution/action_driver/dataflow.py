@@ -34,7 +34,6 @@ from ..seal.plan import (
     seal_dataflow, stage_dataflow_programs, resolve_execution_constants,
 )
 from demiflow.execution.sources.snapshots import snapshot_source, plan_source_splits
-from demiflow.execution.seal.runtime_bundle import stage_runtime_bundle
 from demiflow.execution.hosts.endpoints import make_host_endpoint
 from ..exchange.dataflow_channels import close_channels
 from ..exchange.deliveries import DeliveryExchange
@@ -877,7 +876,6 @@ class DataflowExecution:
                         bindings=[thaw_record_value(b) for b in compiled.report_bindings])
             sealed = seal_dataflow(self._action, graph, physical, store=self._store, identity_bridge=bridge,
                                    observation_labels=compiled.observation_labels)
-            stage_runtime_bundle(sealed, store=self._store, bounds=self._bounds)
         # Preserve the sealed plan; current execution budgets only intersect
         # its original ceilings. The same store/journal/allocator retain ownership.
         from dataclasses import replace
@@ -912,7 +910,7 @@ class DataflowExecution:
                 self._checked.bind_observation_scope(
                     report_key, plan_id=physical.plan_id, dag_id=graph.dag_id,
                     plan_revision=physical.plan_revision, occurrence_id=occurrence)
-        from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation, with_publication_workspace
+        from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
         publication_reservation = PublicationReservation(graph, physical.stages, physical.bounds,
             declared=physical.residency.control_reserved_bytes)
         from demiflow.execution.outputs.sinks import make_sink_adapter
@@ -921,13 +919,6 @@ class DataflowExecution:
                 if node.kernel.kind == "fixed_dataset":
                     self._sinks[node.kernel.configuration['sink_id']] = make_sink_adapter(
                         node.kernel, services=self._services)
-                elif self._request.kind in ("write_lance", "write_datasink", "write_file"):
-                    from demiflow.execution.outputs.sinks import make_native_terminal_sink
-                    self._sinks[node.kernel.kind] = make_native_terminal_sink(
-                        with_publication_workspace(node.kernel, publication_reservation.bytes),
-                        request=self._request, services=self._services,
-                        publication_reserved_bytes=physical.residency.control_reserved_bytes,
-                        admit_publication=lambda: self._scheduler.admit_publication())
                 else:
                     self._sinks[node.kernel.kind] = make_sink_adapter(node.kernel, services=self._services)
         self._graph = graph
@@ -3011,9 +3002,6 @@ class DataflowExecution:
         options = {}
         if self._fit:
             options['model_bindings'] = self._fit.checkpoint_bindings(self._restore_image)
-            if self._cut.final and self._request.kind == 'write_lance':
-                spec = next(p.value for p in self._request.programs if p.name == 'write_lance')
-                self._fit.retain_table(spec.uri)
 
         future = Future()
 
@@ -3152,15 +3140,6 @@ class DataflowExecution:
         self._confirmed_rows = rows
         self._source_exhausted = image.cut.final and all(c.end_of_input
             for contribution in image.contributions for c in contribution.sources)
-        receipt = None
-        if self._request.kind in ("write_lance", "write_datasink", "write_file"):
-            fact = self._action.context.journal.execution_commit(image.commit_id)
-            receipt_data = fact["receipts"][self._request.kind]["data"]
-            if getattr(self._action, "object_sinks", None):
-                receipt_data = receipt_data["rows"]
-            receipt = receipt_data.get("native_receipt")
-            if self._fit and self._request.kind == 'write_lance' and receipt:
-                self._fit.retain_table(receipt['data']['uri'], receipt=receipt)
         from demiflow.execution.outputs.terminals import published_result
         from demiflow.execution.journal.dataflow_stage_facts import confirmed_write_receipts
         if self._graph_write is not None:
@@ -3173,7 +3152,7 @@ class DataflowExecution:
                 self._fit.confirm_graph_output(occurrence, write_receipt)
         self._terminal_result = published_result(self._request.kind, publication,
             result_ref=image.confirmed_sinks[self._request.kind], source_exhausted=self._source_exhausted,
-            native_receipt=receipt, write_receipts=write_receipts,
+            write_receipts=write_receipts,
             completion='cancelled' if getattr(self, '_terminal_completion', None) == 'cancelled' else None)
         self._state = "succeeded"
 
