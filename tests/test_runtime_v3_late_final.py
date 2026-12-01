@@ -171,10 +171,40 @@ def test_late_native_eoi_obtains_final_ack_and_replays_live_result(
         assert not server_thread.is_alive()
 
 
+def _parked_runtime(monkeypatch):
+    # Thread control needs 8*64KiB+20KiB inside its original run/8 share.
+    # 8MiB supplies 1MiB to that share. The explicit one-worker, unfused
+    # physical policy still forces genuine parking instead of hiding it by
+    # making the original two stages co-resident at the larger control floor.
+    from dataclasses import replace
+    from demiflow.execution.action_driver import services
+    original = services.resolve_action_runtime
+    def resolve(request):
+        policy, bounds = original(request)
+        return replace(policy, fusion=False, max_active_workers=1), bounds
+    monkeypatch.setattr(services, 'resolve_action_runtime', resolve)
+
+
+def test_parked_original_tiny_control_budget_refuses_before_worker(tmp_path, monkeypatch):
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.execution.worker.dataflow_execution import DataflowWorkerExecutor
+    monkeypatch.setattr(DataflowWorkerExecutor, '__init__',
+        lambda *args, **kwargs: pytest.fail('An infeasible control budget started a Worker'))
+    with pytest.raises(DataflowError, match='RESOURCE_INFEASIBLE'):
+        with RunContext.start(tmp_path/'run', limits={
+                'memory_bytes':40*1024, 'max_batch_bytes':16*1024,
+                'max_row_bytes':8*1024, 'max_state_bytes':128*1024,
+                'timeout_s':30, 'checkpoint_rows':2, 'checkpoint_interval_ms':60000}) as run, \
+                _local_execution(worker_mode='thread'):
+            data.from_items([{'n':0}]).take_all(max_rows=1_000_000,max_bytes=1024**3)
+    assert run.journal.execution_commits('action-1') == []
+
+
 @pytest.mark.parametrize('stop_when_complete', [False, True])
 def test_parked_complete_input_replays_without_new_worker_or_commit(
         tmp_path, monkeypatch, stop_when_complete):
     from demiflow.execution.hosts.thread import ThreadHostEndpoint
+    _parked_runtime(monkeypatch)
 
     original_send = ThreadHostEndpoint.send_business
     original_begin = DataflowCheckpointCoordinator.begin
@@ -251,7 +281,8 @@ def test_parked_complete_input_replays_without_new_worker_or_commit(
         patch.setattr(DataflowExecution, 'start', start)
         with pytest.raises(InterruptedAfterCompletion):
             with RunContext.start(tmp_path / 'run', limits={
-                    'memory_bytes': 40 * 1024, 'max_batch_bytes': 16 * 1024,
+                    'memory_bytes': 8 * 1024**2, 'max_batch_bytes': 16 * 1024,
+                    'checkpoint_unconfirmed_rows': 2,
                     'max_row_bytes': 8 * 1024, 'max_state_bytes': 128 * 1024,
                     'timeout_s': 30, 'checkpoint_rows': 2,
                     'checkpoint_interval_ms': 60000}) as run, _local_execution(worker_mode='thread'):
@@ -274,6 +305,7 @@ def test_parked_complete_input_replays_without_new_worker_or_commit(
 
 
 def test_parked_incomplete_take_keeps_original_prefix_receipt(tmp_path, monkeypatch):
+    _parked_runtime(monkeypatch)
     original = DataflowExecution._set_result
     completed = []
 
@@ -283,7 +315,8 @@ def test_parked_incomplete_take_keeps_original_prefix_receipt(tmp_path, monkeypa
 
     monkeypatch.setattr(DataflowExecution, '_set_result', record_result)
     with RunContext.start(tmp_path / 'run', limits={
-            'memory_bytes': 40 * 1024, 'max_batch_bytes': 16 * 1024,
+            'memory_bytes': 8 * 1024**2, 'max_batch_bytes': 16 * 1024,
+                    'checkpoint_unconfirmed_rows': 2,
             'max_row_bytes': 8 * 1024, 'max_state_bytes': 128 * 1024,
             'timeout_s': 30, 'checkpoint_rows': 2,
             'checkpoint_interval_ms': 60000}) as run, _local_execution(worker_mode='thread'):
