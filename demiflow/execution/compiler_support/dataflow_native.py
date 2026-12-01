@@ -528,6 +528,13 @@ def operator_execution_fields(spec, *, operation=None, facts=None):
     fetch_declaration = _ordinary_fetch_declaration(operation)
     if fetch_declaration is not None and fetch_declaration.policy.local is not None:
         fields['local_read_roots'] = [fetch_declaration.policy.local.root]
+    from demiflow.data.plan import actor_owner
+    from sys import modules
+    receipts = modules.get('demiflow.collect.document_receipts')
+    actor = actor_owner(getattr(getattr(operation, 'callable', None), 'target', None))
+    if receipts is not None and type(actor) is receipts.ReadDocumentReceipt and actor.run_ref is not None:
+        fields['local_read_roots'] = [actor.run_ref.directory]
+
     return fields, effect
 
 

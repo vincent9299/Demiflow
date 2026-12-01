@@ -1,9 +1,9 @@
 """Read original document business receipts through trusted material dependencies."""
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 from demiflow.execution.contracts.dataflow import thaw_record_value
 from demiflow.execution.contracts.dataflow_errors import DataflowError
-from demiflow.execution.contracts.record_codec import admit_row_copies, json_encoding_shape
+from demiflow.execution.contracts.record_codec import admit_row_copies, admit_workspace, json_encoding_shape
 from demiflow.execution.contracts.write_material import material_reference
 from demiflow.execution.storage.record_leaf import read_record_leaf
 from .document_library_target import receipt_shape_bound, validate_document_receipt
@@ -16,18 +16,29 @@ class ReadDocumentReceipt:
     its original business value. Unselected/missing references leave the row
     unchanged. The trusted current-row dependency supplies storage authority;
     copying a reference dictionary into another Dataset does not grant access.
+    Cross-run reads require explicit run_ref and its exact original WriteOp ACK.
     Each read authenticates the finite original leaf, with no unbounded cache.
     """
-    def __init__(self, *, column, output, max_receipt_bytes=64*1024):
+    def __init__(self, *, column, output, max_receipt_bytes=64*1024, run_ref=None):
         if any(type(value) is not str or not value for value in (column, output)):
             raise ValueError('Receipt column and output must be nonempty names')
         receipt_shape_bound(max_receipt_bytes)
+        if run_ref is not None:
+            from pathlib import Path
+            from demiflow.execution.contracts.recovery_contract import RunRef, identifier
+            if (type(run_ref) is not RunRef or type(run_ref.directory) is not str
+                    or len(run_ref.directory) > 4096 or not Path(run_ref.directory).is_absolute()
+                    or '..' in Path(run_ref.directory).parts):
+                raise ValueError('Receipt run_ref must select an absolute original run directory')
+            identifier(run_ref.run_id)
+        self.run_ref = run_ref
         self.column, self.output, self.max_receipt_bytes = column, output, max_receipt_bytes
         self._binding = None
 
     def recovery_identity(self):
         """Only passive columns and the sealed receipt ceiling enter program identity."""
-        return dict(column=self.column, output=self.output, max_receipt_bytes=self.max_receipt_bytes)
+        return dict(column=self.column, output=self.output, max_receipt_bytes=self.max_receipt_bytes,
+                    run_ref=None if self.run_ref is None else asdict(self.run_ref))
 
     def bind_materials(self, *, store, bounds, run_id, check_stop):
         """Install current admitted work services, without a second reader owner."""
@@ -52,8 +63,26 @@ class ReadDocumentReceipt:
         store, bounds, run_id, check_stop = self._binding
         ref = material_reference(reference, row=True)
         scope = current_row_scope()
+        if self.run_ref is not None:
+            from time import monotonic
+            from demiflow.execution.journal.run_reader import read_confirmed_write_material
+            from demiflow.execution.storage.objects import readonly_run_store
+            retained = json_encoding_shape(row)[0]
+            check_stop()
+            read_confirmed_write_material(self.run_ref, reference,
+                max_bytes=min(1024**2, bounds.max_control_bytes),
+                memory_admission=lambda amount: admit_workspace(amount, bounds, retained=retained),
+                deadline=monotonic() + bounds.timeout_ms / 1000)
+            original = readonly_run_store(self.run_ref.directory, store_id=ref.store_id, bounds=bounds)
+            try:
+                return self._read(row, reference, ref, original, bounds, check_stop)
+            finally:
+                original.close()
         if reference['run_id'] != run_id or scope is None or ref not in scope.material_refs:
             raise DataflowError('FENCED', 'Receipt reference lacks its original trusted material dependency')
+        return self._read(row, reference, ref, store, bounds, check_stop)
+
+    def _read(self, row, reference, ref, store, bounds, check_stop):
         shape = receipt_shape_bound(self.max_receipt_bytes)
         bounds = replace(bounds, max_row_bytes=min(bounds.max_row_bytes, shape['payload_bytes']))
         retained = json_encoding_shape(row)[0] + shape['resident_bytes']

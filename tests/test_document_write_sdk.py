@@ -185,3 +185,56 @@ def test_reader_passive_identity_excludes_current_work_services():
                     dict(column='ref', output='other', max_receipt_bytes=2048),
                     dict(column='ref', output='receipt', max_receipt_bytes=4096)):
         assert describe(ReadDocumentReceipt(**options)) != before
+
+
+def test_explicit_original_runref_reads_only_its_confirmed_material_without_mutation(tmp_path):
+    import hashlib
+    from demiflow.execution.contracts.recovery_contract import RunRef
+    from demiflow.execution.journal.run_reader import read_confirmed_write_material, RunReadError
+    target = declaration(tmp_path, batch_rows=1)
+    with RunContext.start(tmp_path/'original', limits=LIMITS) as run, data.local_execution(workers=4, worker_mode='thread'):
+        producer = run.ref
+        row, = pipeline(target, rows=1).take_all(max_rows=1, max_bytes=65536)
+    journal = Path(producer.directory)/'run.sqlite'
+    before = hashlib.sha256(journal.read_bytes()).hexdigest()
+    with RunContext.start(tmp_path/'consumer', limits=LIMITS), data.local_execution(workers=2, worker_mode='process'):
+        actual, = data.from_items([row]).map(ReadDocumentReceipt(column='receipt_ref', output='copy',
+            max_receipt_bytes=2048, run_ref=producer)).take_all(max_rows=1, max_bytes=256*1024)
+    assert actual['copy'] == row['receipt']
+    assert hashlib.sha256(journal.read_bytes()).hexdigest() == before
+    holds = []
+    for changed in (RunRef(producer.directory, 'another-run'), RunRef(str(tmp_path/'consumer'), producer.run_id)):
+        with pytest.raises(RunReadError, match='different producer|differs from'):
+            read_confirmed_write_material(changed, row['receipt_ref'], max_bytes=1024**2,
+                                          memory_admission=holds.append)
+    def refuse(amount):
+        raise DataflowError('BUDGET_EXCEEDED', 'original read grant refused')
+    with pytest.raises(DataflowError, match='original read grant refused'):
+        read_confirmed_write_material(producer, row['receipt_ref'], max_bytes=1024**2,
+                                      memory_admission=refuse)
+
+
+def test_present_material_without_original_ack_cannot_be_read_with_runref(tmp_path, monkeypatch):
+    from demiflow.collect.document_publication import DocumentPublicationSink
+    from demiflow.execution.checkpoint import commit
+    from demiflow.execution.contracts.write_material import selected_material_reference
+    from demiflow.execution.journal.run_reader import read_confirmed_write_material, RunReadError
+    original, actual = DocumentPublicationSink.commit, []
+    def observed(self, prepared, context):
+        receipt = original(self, prepared, context)
+        actual.append(receipt)
+        return receipt
+    def lost(name, commit_id):
+        if name == 'after_sink_commit_before_receipt':
+            raise RuntimeError('no original ACK')
+    monkeypatch.setattr(DocumentPublicationSink, 'commit', observed)
+    monkeypatch.setattr(commit, 'fault_point', lost)
+    target = declaration(tmp_path, batch_rows=1)
+    with pytest.raises(Exception, match='no original ACK'):
+        with RunContext.start(tmp_path/'producer', limits=LIMITS) as run, data.local_execution(workers=4, worker_mode='thread'):
+            producer = run.ref
+            pipeline(target, rows=1).run()
+    assert len(actual) == 1
+    ref = selected_material_reference(actual[0]['data'], 0)
+    with pytest.raises(RunReadError, match='no original scope ACK'):
+        read_confirmed_write_material(producer, ref, max_bytes=1024**2, memory_admission=lambda amount: None)
