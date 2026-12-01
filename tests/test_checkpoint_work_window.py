@@ -13,7 +13,7 @@ def identity_row(row):
 
 
 @contextmanager
-def prepared(tmp_path, dataset, *, limits=None):
+def prepared(tmp_path, dataset, *, limits=None, options=None):
     from demiflow.execution.pipeline.run_context import RunContext
     from demiflow.execution.executors.dataflow_api import make_action_request
     from demiflow.execution.action_driver.dataflow import DataflowExecution
@@ -27,7 +27,7 @@ def prepared(tmp_path, dataset, *, limits=None):
                 **(limits or {})}) as run:
             request = make_action_request(dataset._executor, dataset._source, dataset._plan,
                 kind='take_all', arguments={'max_rows': 100, 'max_bytes': 1048576})
-            policy, bounds = resolve_runtime_policy({'fusion': False, 'max_active_workers': 8},
+            policy, bounds = resolve_runtime_policy({'fusion': False, 'max_active_workers': 8, **(options or {})},
                 run.limits, provider='local')
             services = make_driver_services(request.action, policy=policy, bounds=bounds)
             execution = DataflowExecution(request, services=services)
@@ -144,3 +144,57 @@ def test_terminal_deliveries_use_same_whole_entry_vector(tmp_path):
         bound, = query(execution)[stage.stage_id].entries.values()
         assert not bound.outputs and bound.terminal_rows == 1
         assert bound.terminal_payload_bytes == execution._physical.bounds.max_row_bytes
+
+
+def test_real_partition_writers_divide_window_and_sum_global_snapshot_bytes(tmp_path):
+    from demiflow.execution.worker.checkpoint_budget import work_snapshot_bounds
+    from demiflow.execution.checkpoint.coordinator import checkpoint_storage_bound
+    from demiflow.execution.exchange.streams import exchange_stream_producers
+    with prepared(tmp_path, data.range(32).select_columns(['id']), options={'default_partitions': 2}) as execution:
+        graph, p = execution._graph, execution._physical
+        assert sum(len(stage.partitions) > 1 for stage in p.stages) >= 2
+        assert p.checkpoint_storage_bytes
+        windows = query(execution)
+        owners = {occ: stage for stage in p.stages for occ in stage.occurrences}
+        edges = {edge.edge_id: edge for edge in graph.edges}
+        for stage in p.stages:
+            assert windows[stage.stage_id].admission_units * len(stage.partitions) <= 2 * p.policy.checkpoint_rows
+            for edge_id, ingress in windows[stage.stage_id].ingress.items():
+                producer = owners[edges[edge_id].producer]
+                spec = next(value for value in p.exchanges if value.edge_id == edge_id)
+                assert ingress.rows == 2 * windows[producer.stage_id].admission_units * max(
+                    len(exchange_stream_producers(spec, partition)) for partition in stage.partitions)
+        args = dict(exchanges=p.exchanges, splits=p.splits, policy=p.policy, bounds=p.bounds)
+        proof = work_snapshot_bounds(graph, p.stages, **args)
+        total = sum(proof[stage.stage_id].state_bytes * len(stage.partitions) for stage in p.stages)
+        assert total <= p.bounds.max_state_bytes
+        assert total > sum(value.state_bytes for value in proof.values())
+        assert checkpoint_storage_bound(graph, p.stages, **{**args,
+            'bounds': replace(p.bounds, max_state_bytes=total - 1)}) is None
+        # A smaller trigger still divides the stage window among its two
+        # logical owners; no per-worker minimum expands that total.
+        smaller = query(execution, policy=replace(p.policy, checkpoint_rows=1))
+        assert smaller is not None
+        assert all(smaller[stage.stage_id].admission_units * len(stage.partitions) <= 2
+                   for stage in p.stages)
+
+
+def test_capture_cohort_uses_actual_partition_members_not_memory_or_worker_grants(tmp_path):
+    from demiflow.execution.worker.checkpoint_budget import checkpoint_capture_cohort
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    with prepared(tmp_path, data.range(32).select_columns(['id']),
+                  options={'default_partitions': 2, 'durability': 'durable'},
+                  limits={'max_row_bytes': 512}) as execution:
+        graph, physical = execution._graph, execution._physical
+        assert physical.checkpoint_storage_bytes
+        members = tuple(sorted(p for stage in physical.stages for p in stage.partitions))
+        assert checkpoint_capture_cohort(graph, physical, members) == members
+        assert checkpoint_capture_cohort(graph, physical, members[:-1]) == ()
+        assert checkpoint_capture_cohort(graph, physical, ()) == ()
+        with pytest.raises(DataflowError, match='unsealed'):
+            checkpoint_capture_cohort(graph, physical, (*members, 'foreign-partition'))
+        # Even unlimited declarations do not turn an absent receiver into a
+        # material/gap proof. Actual phase membership is a deployment fact.
+        larger = replace(physical, bounds=replace(physical.bounds,
+                         max_resident_bytes=physical.bounds.max_resident_bytes * 4))
+        assert checkpoint_capture_cohort(graph, larger, members[:-1]) == ()

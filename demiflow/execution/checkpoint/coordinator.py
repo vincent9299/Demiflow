@@ -83,23 +83,27 @@ def checkpoint_storage_bound(graph, stages, *, bounds, exchanges=(), residency=N
             return None
         # These are sums before any writer starts. The existing global state
         # ceiling cannot be reused once per Worker or clipped after saving.
-        states = sum(value.state_bytes for value in works.values())
-        local = sum(value.local_bytes + 68 for value in works.values()) + 2
+        # Uniform per-stage bounds apply to every original logical writer,
+        # including partitions that cycle through fewer physical instances.
+        members = [works[stage.stage_id] for stage in stages if stage.stage_id in works
+                   for _ in stage.partitions]
+        states = sum(value.state_bytes for value in members)
+        local = sum(value.local_bytes + 68 for value in members) + 2
         if states > bounds.max_state_bytes or local > bounds.max_state_bytes:
             return None
-        channels = sum(value.channel_bytes for value in works.values())
-        gaps = sum(value.gap_bytes for value in works.values())
+        channels = sum(value.channel_bytes for value in members)
+        gaps = sum(value.gap_bytes for value in members)
         # All savers may coexist. Each original put retains its settled body
         # and may request its next staging extent before settlement. Driver
         # publication follows those savers, but using their sum is safe for
         # both phases and includes atomic RecoveryImage/native-carrier copies.
-        staging = len(works) * staging_growth_step(bounds.max_spill_bytes)
+        staging = len(members) * staging_growth_step(bounds.max_spill_bytes)
         # Prefix completions already own their durable bodies. Adoption only
         # writes the original bind_completion_channels wrappers, whose total
         # per work is enforced by one shared metadata limit, plus a staging
         # extent while that synchronous original writer is active.
         prefix = [stage for stage in stages if stage.stage_id not in works]
-        completion_wrappers = len(prefix) * min(bounds.max_control_bytes, bounds.max_state_bytes)
+        completion_wrappers = sum(len(stage.partitions) for stage in prefix) * min(bounds.max_control_bytes, bounds.max_state_bytes)
         if prefix:
             staging += staging_growth_step(bounds.max_spill_bytes)
         return (states + local + channels + gaps + publication + completion_wrappers

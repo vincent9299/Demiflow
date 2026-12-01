@@ -635,15 +635,7 @@ def _prefix_outputs(prefix, outputs):
             end = output['end_output']
 
 
-def decode_logical_output_frontier(value, *, bounds):
-    """Validate captured logical output identities without claiming material durability.
-
-    This is the original producer's fixed frontier, not a new output summary:
-    descriptors and block membership retain their original identity and ranges.
-    Cross-edge coverage and terminal publication still require 11/13 proof.
-    """
-    budget = _Budget(bounds)
-    original = budget.copy(value)
+def _logical_output_frontier(original, budget):
     versioned = original.get('schema') == LOGICAL_FRONTIER_SCHEMA_V2
     _fields(original, ('schema', 'work_id', 'outputs', 'prefix') if versioned else ('work_id', 'outputs'))
     prefix = _prefix(original['prefix'], budget) if versioned else None
@@ -656,6 +648,25 @@ def decode_logical_output_frontier(value, *, bounds):
     if versioned:
         _prefix_outputs(prefix, outputs)
         result.update(schema=LOGICAL_FRONTIER_SCHEMA_V2, prefix=prefix)
+    return result
+
+
+def normalize_logical_output_frontier(value, *, bounds):
+    """Canonicalize a producer-constructed frontier using its original identities.
+
+    This does not repair wire/history input or re-key an output. The producer
+    must already carry the descriptor ID computed from these same logical
+    members; duplicates, changed IDs and invalid ranges remain errors.
+    """
+    budget = _Budget(bounds)
+    return _freeze(_logical_output_frontier(budget.copy(value), budget))
+
+
+def decode_logical_output_frontier(value, *, bounds):
+    """Read only canonical producer frontiers, preserving exact member identity."""
+    budget = _Budget(bounds)
+    original = budget.copy(value)
+    result = _logical_output_frontier(original, budget)
     if result != original:
         _fail('output frontier is not in its unique canonical order/range form')
     return _freeze(result)

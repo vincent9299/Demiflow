@@ -514,3 +514,30 @@ def test_v2_prefix_cannot_overlap_new_output_block_or_claim_non_edge_source():
     cert['outputs'][0]['stream'] = source()
     with pytest.raises(DataflowError, match='previously confirmed routed'):
         contract.decode_checkpoint_prefix(cert, bounds=BOUNDS)
+
+
+def test_constructed_multi_stream_frontier_normalizes_without_accepting_old_unordered_wire():
+    from demiflow.execution.contracts.dataflow import thaw_json
+    first = input_(source(), covered=dict(kind='source', through=2, complete=[]), states=())
+    second = input_({**source(), 'split_id': '2' * 64},
+                    covered=dict(kind='source', through=2, complete=[]), states=())
+    output = zero_output(first)
+    output.pop('data_ref')
+    output.update(rows=2, end_output=2)
+    output['input_slices'].append(dict(input_id=second['input_id'], coverage=second['coverage']))
+    output['input_slices'].sort(key=lambda value: value['input_id'], reverse=True)
+    output['blocks'] = [dict(stream={**edge(), 'producer_partition': 'downstream', 'target_partition': target},
+        block=block(delivery_id=identity(target), first_route_sequence=index, last_route_sequence=index,
+                    row_count=1, rows=[[0, 1]])) for index, target in enumerate(('target-a', 'target-b'))]
+    output['blocks'].sort(key=lambda value: contract.checkpoint_stream_id(value['stream']), reverse=True)
+    output['output_id'] = contract.checkpoint_output_id(output, work_id=WORK, bounds=BOUNDS)
+    value = dict(work_id=WORK, outputs=[output])
+    with pytest.raises(DataflowError, match='canonical'):
+        contract.decode_logical_output_frontier(value, bounds=BOUNDS)
+    constructed = contract.normalize_logical_output_frontier(value, bounds=BOUNDS)
+    assert constructed['outputs'][0]['output_id'] == output['output_id']
+    assert contract.decode_logical_output_frontier(thaw_json(constructed), bounds=BOUNDS) == constructed
+    assert value['outputs'][0] == output  # The restored original input was not mutated.
+    changed = deepcopy(value); changed['outputs'][0]['output_id'] = '0' * 64
+    with pytest.raises(DataflowError, match='identity'):
+        contract.normalize_logical_output_frontier(changed, bounds=BOUNDS)

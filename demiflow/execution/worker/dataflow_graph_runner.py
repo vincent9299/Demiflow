@@ -120,8 +120,11 @@ class WorkerGraphRunner:
         # sealed local-capture plan or an existing LocalBoundary needs the
         # exact block table; without a local ACK that table cannot retire.
         # A legacy whole contribution still cannot be promoted to exact proof.
+        from demiflow.execution.worker.checkpoint_budget import checkpoint_capture_cohort
+        cohort = checkpoint_capture_cohort(executor._graph, executor._physical,
+            getattr(executor.assignment, 'capture_cohort', ()))
         self._checkpoint_exact = (boundary is not None or
-            executor._physical.checkpoint_storage_bytes is not None and self._restore_contribution is None)
+            work.partition_id in cohort and self._restore_contribution is None)
         self._restored_finite_boundary = boundary
         if boundary is not None:
             from demiflow.execution.exchange.boundary_prefix import next_boundary_prefix
@@ -148,7 +151,7 @@ class WorkerGraphRunner:
         windows = (checkpoint_work_windows(executor._graph, physical.stages,
             exchanges=physical.exchanges, splits=physical.splits, policy=physical.policy, bounds=self.bounds)
             if physical.checkpoint_storage_bytes is not None else None)
-        if windows is not None and work.stage_id in windows:
+        if windows is not None and work.stage_id in windows and work.partition_id in cohort:
             self._checkpoint_window = CheckpointWindow(windows[work.stage_id], wake=self.wake)
         from demiflow.planning.dataflow_place import batch_carrier
         carrier = batch_carrier(executor._graph, physical)

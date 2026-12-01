@@ -36,6 +36,15 @@ class CaptureRound:
         self.completion_frontiers.update(completed)
         self.sent = set()
         self.work_order = self._downstream_first(works)
+        from ..exchange.streams import exchange_stream_targets
+        self.downstream = {key: set() for key in works}
+        for producer_id, producer in works.items():
+            for spec in execution._physical.exchanges:
+                if spec.mode == 'finite_sealed' or producer.partition_id not in spec.producer_partitions:
+                    continue
+                targets = exchange_stream_targets(spec, producer.partition_id)
+                self.downstream[producer_id].update(key for key, work in works.items()
+                    if key != producer_id and work.partition_id in targets)
         self.cut = execution._checkpoint.begin(final=False, residency=residency,
             participants=tuple(compute_participant_id(w.stage_id, w.partition_id) for w in works.values()),
             work_specs=works, work_assignments=owners, completed_work={}, chunk_frontiers={}, handoff_completions={},
@@ -81,7 +90,8 @@ class CaptureRound:
             for receiver_id in self.captured:
                 self._forward(receiver_id, work_id)
         for work_id in self.work_order:
-            if work_id in self.captured or work_id in self.saved:
+            if (work_id in self.captured or work_id in self.saved or work_id in self.sent
+                    or not self.downstream[work_id] <= self.captured.keys() | self.saved):
                 continue
             if work_id not in self.sent:
                 registration = self.registrations[work_id]
@@ -91,7 +101,9 @@ class CaptureRound:
                     capture_id=registration.capture_id, role='business', work_id=work_id,
                     assignment_epoch=epoch, deadline_ms=deadline, gap_binding=None, bounds=e._bounds))
                 self.sent.add(work_id)
-            return  # Advance at capture, independently of the background save.
+            # Independent partitions are dispatched in this same original
+            # control turn. Only a real downstream capture blocks its producer;
+            # an unrelated slow capture or background save is not a barrier.
 
     def observe(self, event):
         e = self.execution

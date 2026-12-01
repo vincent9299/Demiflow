@@ -275,6 +275,10 @@ class DataflowWorkerExecutor:
                     raise _dataflow_error("CODE_MISMATCH", "loaded plan_id differs from assignment")
                 if physical.plan_revision != assignment.plan_revision:
                     raise _dataflow_error("FENCED", "loaded plan_revision differs from assignment")
+                from .checkpoint_budget import checkpoint_capture_cohort
+                if (assignment.capture_cohort and checkpoint_capture_cohort(graph, physical,
+                        assignment.capture_cohort) != assignment.capture_cohort):
+                    raise _dataflow_error('FENCED', 'Capture cohort lacks its complete sealed peer membership')
                 sealed_stages = {s.stage_id: s for s in physical.stages}
                 if any(sealed_stages.get(stage.stage_id) != stage for stage in assignment.stages):
                     raise _dataflow_error("CODE_MISMATCH", "worker stage differs from its sealed physical plan")
@@ -400,7 +404,7 @@ class DataflowWorkerExecutor:
 
     def _validate_assignment(self, assignment):
         if assignment.schema not in ("demiflow.dataflow_assignment.v3", "demiflow.dataflow_assignment.v4",
-                                      "demiflow.dataflow_assignment.v5", "demiflow.dataflow_assignment.v6"):
+                                      "demiflow.dataflow_assignment.v5", "demiflow.dataflow_assignment.v6", "demiflow.dataflow_assignment.v7"):
             raise _dataflow_error("INVALID_CONTRACT", "unsupported assignment schema")
         if not assignment.stages:
             raise _dataflow_error("INVALID_CONTRACT", "assignment has no stages")

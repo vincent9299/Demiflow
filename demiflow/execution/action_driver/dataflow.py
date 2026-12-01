@@ -177,6 +177,7 @@ class DataflowExecution:
         self._works = {}
         self._completed_frontier_coordinates = {}
         self._phase_work_assignments = {}
+        self._phase_capture_cohort = ()
         self._work_restore_refs = {}
         self._started_works = set()
         self._pending_completions = {}
@@ -401,7 +402,7 @@ class DataflowExecution:
                                                      if s.source_id == source_id)
                        if stage.partitions[index % len(stage.partitions)] in lease.partition_ids)
         return WorkerAssignment(
-            schema="demiflow.dataflow_assignment.v6" if self.services.diagnostics else "demiflow.dataflow_assignment.v5",
+            schema="demiflow.dataflow_assignment.v7", capture_cohort=self._phase_capture_cohort,
             diagnostics=self.services.diagnostics, diagnostic_buffer_bytes=self.services.diagnostic_buffer_bytes,
             model_bindings=({o: self._fit.bindings[o] for o in stage.occurrences if o in self._fit.bindings}
                             if self._fit else None), run_id=self._run_id(),
@@ -496,9 +497,11 @@ class DataflowExecution:
         windows = (checkpoint_work_windows(self._graph, physical.stages, exchanges=physical.exchanges,
             splits=physical.splits, policy=physical.policy, bounds=self._bounds)
             if physical.checkpoint_storage_bytes is not None else None)
+        from ..worker.checkpoint_budget import checkpoint_capture_cohort
+        cohort = checkpoint_capture_cohort(self._graph, physical, self._phase_capture_cohort)
         self._exchange.bind_admission(physical, self._graph, works,
             checkpoint_work_ids=tuple(work.work_id for work in works
-                if windows is not None and work.stage_id in windows))
+                if work.partition_id in cohort and windows is not None and work.stage_id in windows))
         def remaining():
             value = int((deadline - time.monotonic()) * 1000)
             if value <= 0:
@@ -1114,6 +1117,11 @@ class DataflowExecution:
                    for stage in stages for partition in stage.partitions
                    if partition in members and not self._work_completed(stage, partition)]
         hosts = self._scheduler.place_hosts(pending)
+        from ..worker.checkpoint_budget import checkpoint_capture_cohort
+        # Placement is still the original scheduler's decision. This bounded
+        # descriptor cannot turn a planned-but-absent peer into a live owner;
+        # capture starts only after _await_work_starts confirms this phase.
+        self._phase_capture_cohort = checkpoint_capture_cohort(self._graph, self._physical, members)
         ready = []
         from demiflow.execution.scheduler.native_limits import admission_timeout_ms
         started = time.monotonic()
@@ -1202,11 +1210,14 @@ class DataflowExecution:
         needed = {stage.stage_id: sum(p in next_members and not self._work_completed(stage, p)
                                      for p in stage.partitions)
                   for stage in self._physical.stages if stage.stage_id in self._phases[next_index]}
+        from ..worker.checkpoint_budget import checkpoint_capture_cohort
+        next_cohort = checkpoint_capture_cohort(self._graph, self._physical, next_members)
         keep = set()
         for allocation_id, endpoint in self._endpoints.items():
             stage_id = endpoint._assignment.lease.stage_id
             last = self._last_released_work.get(allocation_id)
-            if (needed.get(stage_id, 0) > 0 and endpoint._work_binding is None and last is not None
+            if (endpoint._assignment.capture_cohort == next_cohort
+                    and needed.get(stage_id, 0) > 0 and endpoint._work_binding is None and last is not None
                     and image.completed_work.get(last[0]) == last[2]):
                 keep.add(allocation_id)
                 needed[stage_id] -= 1
@@ -2172,7 +2183,8 @@ class DataflowExecution:
         original input. Before that fact, the same coordinator uses ordinary
         whole/spool cuts and their existing business-storage ownership.
         """
-        if self._physical.checkpoint_storage_bytes is None:
+        from ..worker.checkpoint_budget import checkpoint_capture_cohort
+        if not checkpoint_capture_cohort(self._graph, self._physical, self._phase_capture_cohort):
             return False
         finite = [spec for spec in self._physical.exchanges if spec.mode == 'finite_sealed']
         if not finite:

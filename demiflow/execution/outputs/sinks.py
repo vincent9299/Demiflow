@@ -445,7 +445,7 @@ def publication_storage_bound(graph, stages, *, bounds):
                    for n in graph.nodes)):
         return None
     owners = [stage for stage in stages if terminals[0].occurrence_id in stage.occurrences]
-    if len(owners) != 1 or len(owners[0].partitions) != 1:
+    if len(owners) != 1:
         return None
     # These readers create no BlockPartition tag and these adapters preserve
     # that fact. Project only this forest-cardinality fact into 14's query;
@@ -467,9 +467,11 @@ def publication_storage_bound(graph, stages, *, bounds):
     # one partition manifest, one publication
     # envelope, one existing native receipt with its atomic temporary. Schema
     # bytes use RecordSchemas' original bounded encoding if newly encountered.
-    return (record_tail_storage_bound(bounds=bounds) + forest_seal_storage_bound(bounds=forest_bounds)
-            + 2 * bounds.max_control_bytes
-            + 2 * MAX_DOCUMENT_BYTES + min(65536, bounds.max_control_bytes, bounds.max_batch_bytes))
+    writers = len(owners[0].partitions)
+    return (writers * (record_tail_storage_bound(bounds=bounds)
+                      + forest_seal_storage_bound(bounds=forest_bounds) + bounds.max_control_bytes
+                      + min(65536, bounds.max_control_bytes, bounds.max_batch_bytes))
+            + bounds.max_control_bytes + 2 * MAX_DOCUMENT_BYTES)
 
 
 def completion_business_minimum(*, bounds):

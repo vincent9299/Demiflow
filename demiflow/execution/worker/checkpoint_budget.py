@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 from demiflow.execution.contracts.record_codec import metadata_structure_bound as metadata_bytes
-from demiflow.execution.contracts.recovery_contract import document
+from demiflow.execution.contracts.recovery_contract import RecoveryContractError, document
 
 
 @dataclass(frozen=True)
@@ -193,6 +193,45 @@ def _row_shape_options(graph, exchanges):
                            for part in spec.consumer_partitions), key=len, default=None))
 
 
+def checkpoint_capture_cohort(graph, physical, active_partitions):
+    """Qualify only a complete original capture cohort, without issuing admission.
+
+    03 supplies its actual placed phase before activation; the same frozen
+    deployment descriptor reaches 09. Old deployments supply no members. A
+    finite prefix is proved separately by 13; an absent incremental peer can
+    never be replaced by a guessed consumer gap.
+    """
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    active = frozenset(active_partitions)
+    known = {partition for stage in physical.stages for partition in stage.partitions}
+    if not active <= known or len(active) > physical.bounds.max_partitions:
+        raise DataflowError('INVALID_CONTRACT', 'Capture cohort contains unsealed or excess partitions')
+    if not active or physical.checkpoint_storage_bytes is None:
+        return ()
+    if len(physical.stages) == 1:
+        selected = {physical.stages[0].stage_id}
+    else:
+        windows = checkpoint_work_windows(graph, physical.stages,
+            exchanges=physical.exchanges, splits=physical.splits,
+            policy=physical.policy, bounds=physical.bounds)
+        if not windows:
+            return ()
+        selected = set(windows)
+    required = {partition for stage in physical.stages if stage.stage_id in selected
+                for partition in stage.partitions}
+    if not required <= active:
+        return ()
+    from demiflow.execution.exchange.streams import exchange_stream_targets
+    for spec in physical.exchanges:
+        if spec.mode == 'finite_sealed':
+            continue
+        for producer in spec.producer_partitions:
+            targets = set(exchange_stream_targets(spec, producer))
+            if (producer in required or targets & required) and not ({producer} | targets) <= required:
+                return ()
+    return tuple(sorted(required))
+
+
 def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds):
     """Derive the same hard window from sealed facts for planning and execution.
 
@@ -212,7 +251,7 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds)
         return None
     nodes = {node.occurrence_id: node for node in graph.nodes}
     owners = {occ: stage for stage in stages for occ in stage.occurrences}
-    if set(owners) != set(nodes) or any(len(stage.partitions) != 1 for stage in stages):
+    if set(owners) != set(nodes):
         return None
     for node in nodes.values():
         spec = node.kernel
@@ -317,7 +356,9 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds)
         # Keep the trigger separate from this enforced capacity: an admitted
         # suffix needs a second trigger-sized window. Original hard limits may
         # reduce that overlap; they never grow to satisfy this preference.
-        size = min(2 * policy.checkpoint_rows,
+        # Partition owners divide the stage's original overlap window. Extra
+        # logical partitions do not duplicate that window per physical Worker.
+        size = min(2 * policy.checkpoint_rows // len(stage.partitions),
             64 // max(1, deliveries),
             bounds.max_pending_events // max(1, 2 * deliveries),
             bounds.max_pending_events // max(1, per_entry))
@@ -328,7 +369,7 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds)
     try:
         frame, body, _, layout = _closed_row_sizes(bounds=bounds, policy=policy,
             **_row_shape_options(graph, exchanges))
-    except (ValueError, OverflowError):
+    except (ValueError, OverflowError, RecoveryContractError):
         return None
     result = {}
     for stage in stages:
@@ -346,8 +387,10 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds)
             # Current producer window and the preceding ACK's not-yet-consumed
             # original gap coexist. This is a hard aggregate ingress cap, not
             # an allowance refreshed on each ACK. Runtime must keep old use.
-            count *= 2
-            descriptor = _block_description(output=False, spec=ex[key], partition=stage.partitions[0])
+            from demiflow.execution.exchange.streams import exchange_stream_producers
+            count *= 2 * max(len(exchange_stream_producers(ex[key], target))
+                             for target in stage.partitions)
+            descriptor = _block_description(output=False, spec=ex[key], partition=max(stage.partitions, key=len))
             from demiflow.execution.exchange.gap_capture import checkpoint_transfer_metadata_bound
             _, payload_metadata = checkpoint_transfer_metadata_bound(spec=ex[key], store_id=policy.store_id,
                 layout_bytes=layout.encoded_bytes, layout_memory=layout.metadata_bytes)
@@ -361,11 +404,11 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds)
                 count = max(sum(value.deliveries for value in entry.outputs if value.edge_id == key)
                             for entry in entries[stage.stage_id].values()) * units[stage.stage_id]
                 metadata += count * metadata_bytes(_block_description(output=True, spec=ex[key],
-                    partition=stage.partitions[0]))
+                    partition=max(stage.partitions, key=len)))
             if (owners[edge.consumer].stage_id == stage.stage_id
                     and ex[key].mode != 'finite_sealed'):
                 metadata += units[stage.stage_id] * metadata_bytes(_block_description(output=False,
-                    spec=ex[key], partition=stage.partitions[0]))
+                    spec=ex[key], partition=max(stage.partitions, key=len)))
         if metadata > bounds.max_control_bytes or sum(v.descriptor_limit for v in incoming.values()) > bounds.max_pending_events:
             return None
         result[stage.stage_id] = WorkCheckpointWindow(stage.stage_id, units[stage.stage_id],
@@ -480,171 +523,193 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds):
         size_bytes=maximum, media_type='\U0010ffff' * 256)
     frame, _, codec, _ = _closed_row_sizes(bounds=bounds, policy=policy,
         **_row_shape_options(graph, exchanges))
-    result = {}
+    members = {}
     for stage in stages:
         if stage.stage_id not in windows:
             continue
         window = windows[stage.stage_id]
-        partition = stage.partitions[0]
-        local_nodes = [nodes[occ] for occ in stage.occurrences]
-        kernels = [node for node in local_nodes if node.kind not in {'source', 'terminal'}]
-        state_ids = [node.occurrence_id for node in kernels]
-        images = sum(checkpoint_kernel_image_bounds(graph, stage, exchanges=exchanges,
-            policy=policy, bounds=bounds).values())
-        packed = images + len(kernels) * (_HEADER_BYTES + len(_MAGIC) + 3)
-        incoming = [edge for edge in cross.values() if owners[edge.consumer] == stage.stage_id]
-        outgoing = [edge for edge in cross.values() if owners[edge.producer] == stage.stage_id]
-        inputs, pending, gaps, channels = [], [], [], []
-        finite_reads = {}
-        prefix = dict(inputs=[], outputs=[], output_positions=[])
-        source_bytes = 0
-        for node in local_nodes:
-            if node.kind != 'source':
-                continue
-            offset = {'next' if node.kernel.kind == 'range' else 'index': maximum}
-            cursor = dict(split_id='f' * 64, offset=offset, next_sequence=maximum,
-                          end_of_input=False, lease_ref=None, pending_refs=[])
-            inputs.append(dict(input_id='f' * 64,
-                port=dict(occurrence_id=node.occurrence_id, input_port=None),
-                stream=dict(kind='source', source_id=node.occurrence_id, split_id='f' * 64,
-                            source_version='f' * 64),
-                coverage=dict(kind='source', through=maximum, complete=[]),
-                cursor=cursor, state_ids=state_ids))
-            source_bytes += _frozen_size((node.occurrence_id, offset, (), None))
-        for edge in incoming:
-            spec = specs[edge.edge_id]
-            if spec.mode == 'finite_sealed':
-                finite_reads[edge.edge_id] = dict(seal_ref=reference,
-                    positions={producer: maximum for producer in spec.producer_partitions})
-                for producer in spec.producer_partitions:
+        for partition in stage.partitions:
+            local_nodes = [nodes[occ] for occ in stage.occurrences]
+            kernels = [node for node in local_nodes if node.kind not in {'source', 'terminal'}]
+            state_ids = [node.occurrence_id for node in kernels]
+            images = sum(checkpoint_kernel_image_bounds(graph, stage, exchanges=exchanges,
+                policy=policy, bounds=bounds).values())
+            packed = images + len(kernels) * (_HEADER_BYTES + len(_MAGIC) + 3)
+            incoming = [edge for edge in cross.values() if owners[edge.consumer] == stage.stage_id]
+            outgoing = [edge for edge in cross.values() if owners[edge.producer] == stage.stage_id]
+            inputs, pending, gaps, channels = [], [], [], []
+            finite_reads = {}
+            prefix = dict(inputs=[], outputs=[], output_positions=[])
+            source_bytes = 0
+            for node in local_nodes:
+                if node.kind != 'source':
+                    continue
+                assigned_splits = [split for index, split in enumerate(
+                    value for value in splits if value.source_id == node.occurrence_id)
+                    if stage.partitions[index % len(stage.partitions)] == partition]
+                for split in assigned_splits:
+                    offset = {'next' if node.kernel.kind == 'range' else 'index': maximum}
+                    cursor = dict(split_id='f' * 64, offset=offset, next_sequence=maximum,
+                                  end_of_input=False, lease_ref=None, pending_refs=[])
+                    inputs.append(dict(input_id='f' * 64,
+                        port=dict(occurrence_id=node.occurrence_id, input_port=None),
+                        stream=dict(kind='source', source_id=node.occurrence_id, split_id='f' * 64,
+                                    source_version='f' * 64),
+                        coverage=dict(kind='source', through=maximum, complete=[]),
+                        cursor=cursor, state_ids=state_ids))
+                    source_bytes += _frozen_size((node.occurrence_id, offset, (), None))
+            for edge in incoming:
+                spec = specs[edge.edge_id]
+                if spec.mode == 'finite_sealed':
+                    finite_reads[edge.edge_id] = dict(seal_ref=reference,
+                        positions={producer: maximum for producer in spec.producer_partitions})
+                    for producer in spec.producer_partitions:
+                        stream = dict(kind='edge', edge_id=edge.edge_id,
+                            producer_partition=producer, target_partition=partition, route_epoch=maximum)
+                        inputs.append(dict(input_id='f' * 64,
+                            port=dict(occurrence_id=edge.consumer, input_port=edge.input_port), stream=stream,
+                            coverage=dict(kind='finite', manifest_ref=reference, ranges=[[0, maximum - 1]]),
+                            cursor=None, state_ids=state_ids))
+                        gaps.append(dict(stream=stream, downstream_boundary='f' * 64,
+                            coverage=dict(kind='finite', manifest_ref=reference, ranges=[[maximum - 1, maximum]]),
+                            recovery=dict(kind='material', materials=[dict(kind='finite', data_ref=reference,
+                                frame_start=maximum - 1, frame_end=maximum)])))
+                    continue
+                ingress = window.ingress[edge.edge_id]
+                from demiflow.execution.exchange.streams import exchange_stream_producers
+                producers = exchange_stream_producers(spec, partition)
+                for producer in producers:
                     stream = dict(kind='edge', edge_id=edge.edge_id,
                         producer_partition=producer, target_partition=partition, route_epoch=maximum)
-                    inputs.append(dict(input_id='f' * 64,
-                        port=dict(occurrence_id=edge.consumer, input_port=edge.input_port), stream=stream,
-                        coverage=dict(kind='finite', manifest_ref=reference, ranges=[[0, maximum - 1]]),
+                    # Each upstream partition owns the same sealed per-work
+                    # window. Its old gap and current output are already in
+                    # the aggregate ingress cap; do not repeat that whole cap
+                    # for every producer stream.
+                    gap = checkpoint_gap_template(stream,
+                        blocks=ingress.descriptor_limit // len(producers), reference=reference)
+                    gaps.append(gap)
+                    port = dict(occurrence_id=edge.consumer, input_port=edge.input_port)
+                    pending.append(dict(input_id='f' * 64, port=port, stream=stream,
+                        coverage=gap['coverage'], materials=gap['recovery']['materials']))
+                    blocks = [_block_description(output=False, spec=spec, partition=partition, index=index)
+                              for index in range(window.admission_units)]
+                    inputs.append(dict(input_id='f' * 64, port=port, stream=stream,
+                        coverage=dict(kind='edge', through_route=maximum, blocks=blocks),
                         cursor=None, state_ids=state_ids))
-                    gaps.append(dict(stream=stream, downstream_boundary='f' * 64,
-                        coverage=dict(kind='finite', manifest_ref=reference, ranges=[[maximum - 1, maximum]]),
-                        recovery=dict(kind='material', materials=[dict(kind='finite', data_ref=reference,
-                            frame_start=maximum - 1, frame_end=maximum)])))
-                continue
-            ingress = window.ingress[edge.edge_id]
-            stream = dict(kind='edge', edge_id=edge.edge_id,
-                producer_partition=spec.producer_partitions[0], target_partition=partition, route_epoch=maximum)
-            gap = checkpoint_gap_template(stream, blocks=ingress.descriptor_limit, reference=reference)
-            gaps.append(gap)
-            # Recovered pending rows and a new gap may coexist. Reserving each
-            # complete ingress cap is conservative without counting ACK as a
-            # release or inventing a generation multiplier.
-            port = dict(occurrence_id=edge.consumer, input_port=edge.input_port)
-            pending.append(dict(input_id='f' * 64, port=port, stream=stream,
-                coverage=gap['coverage'], materials=gap['recovery']['materials']))
-            blocks = [_block_description(output=False, spec=spec, partition=partition, index=index)
-                      for index in range(window.admission_units)]
-            inputs.append(dict(input_id='f' * 64, port=port, stream=stream,
-                coverage=dict(kind='edge', through_route=maximum, blocks=blocks),
-                cursor=None, state_ids=state_ids))
-            prefix['inputs'].append(dict(stream=stream, through_route=maximum, rows=maximum))
-        selections = [dict(input_id=value['input_id'], coverage=value['coverage']) for value in inputs]
-        ports, counts = {}, {}
-        for edge in outgoing:
-            spec = specs[edge.edge_id]
-            count = window.admission_units * max(sum(output.deliveries for output in entry.outputs
-                if output.edge_id == edge.edge_id) for entry in window.entries.values())
-            counts[edge.edge_id] = count
-            blocks = [_block_description(output=True, spec=spec, partition=partition, index=index)
-                      for index in range(count)]
-            ports.setdefault((edge.producer, edge.output_port), []).extend(blocks)
-            for target in spec.consumer_partitions:
-                prefix['outputs'].append(dict(stream=dict(kind='edge', edge_id=edge.edge_id,
-                    producer_partition=partition, target_partition=target, route_epoch=maximum),
-                    through_route=maximum, rows=maximum))
-        for node in local_nodes:
-            if node.kind == 'terminal':
-                ports.setdefault((node.occurrence_id, 'main'), [])
-        outputs = []
-        for (occurrence, port), blocks in ports.items():
-            outputs.append(dict(output_id='f' * 64, occurrence_id=occurrence, partition_id=partition,
-                output_port=port, start_output=maximum, end_output=maximum, rows=maximum,
-                input_slices=selections, blocks=[{**block, 'material': None} for block in blocks],
-                data_ref=reference if nodes[occurrence].kind == 'terminal' else None))
-            prefix['output_positions'].append(dict(occurrence_id=occurrence, partition_id=partition,
-                output_port=port, end_output=maximum))
-        local = dict(schema=LOCAL_BOUNDARY_SCHEMA_V2, cut_id='f' * 64, work_id='f' * 64,
-            plan_revision=maximum, inputs=inputs, outputs=outputs, pending_inputs=pending,
-            gaps=gaps, state_ids=state_ids, prefix=prefix)
-        durable, consumed = {}, {}
-        for edge in outgoing:
-            spec = specs[edge.edge_id]
-            if spec.mode != 'durable_incremental':
-                continue
-            for index in range(counts[edge.edge_id]):
-                delivery = f'{len(durable):064x}'
-                durable[delivery] = dict(delivery_id=delivery, producer_partition=partition,
-                    target_partition=spec.consumer_partitions[0], edge_id=edge.edge_id,
-                    route_epoch=maximum, first_route_sequence=maximum, last_route_sequence=maximum,
-                    block=dict(schema='demiflow.transfer_block.v1', block_id='f' * 64,
-                        row_count=1, encoded_bytes=maximum, peer=None,
-                        artifact={**reference, 'media_type': RECORD_FRAMES_MEDIA_TYPE}))
-        for edge in incoming:
-            if specs[edge.edge_id].mode == 'durable_incremental':
-                for index in range(window.admission_units + window.ingress[edge.edge_id].descriptor_limit):
-                    consumed[f'{len(consumed):064x}'] = specs[edge.edge_id].channel_id
-        for edge in (*incoming, *outgoing):
-            channels.append(checkpoint_channel_template(specs[edge.edge_id], leases=counts.get(edge.edge_id, 0),
-                finite_seal=reference if specs[edge.edge_id].mode == 'finite_sealed' else None))
-        frontier = dict(schema='demiflow.worker-frontier.v5', nodes=list(stage.occurrences),
-            splits=[split.split_id for split in splits],
-            inputs=[[edge.edge_id, producer] for edge in graph.edges if edge.consumer in stage.occurrences
-                for producer in (specs[edge.edge_id].producer_partitions if edge.edge_id in cross else (partition,))],
-            finished_ports=[edge.edge_id for edge in graph.edges],
-            closed_inputs=[edge.edge_id for edge in graph.edges if edge.consumer in stage.occurrences],
-            closed_outputs=[edge.edge_id for edge in graph.edges if edge.producer in stage.occurrences],
-            durable_deliveries=durable, emitted_eoi=[edge.edge_id for edge in outgoing],
-            metrics={node.occurrence_id: dict(rows_input=maximum, rows_output=maximum) for node in local_nodes},
-            event_sequence=maximum, consumed_deliveries=consumed,
-            memory_frontiers={edge.edge_id: {producer: maximum for producer in specs[edge.edge_id].producer_partitions}
-                              for edge in incoming if specs[edge.edge_id].mode != 'finite_sealed'},
-            transport_tails={edge.edge_id: {target: maximum for target in specs[edge.edge_id].consumer_partitions}
-                             for edge in outgoing}, finite_reads=finite_reads)
-        try:
-            local_wire = len(document(local, min(bounds.max_state_bytes, bounds.max_control_bytes)))
-            frontier_wire = len(document(frontier, bounds.max_state_bytes))
-            channel_wire = sum(len(document(channel, min(bounds.max_state_bytes, bounds.max_control_bytes)))
-                               for channel in channels)
-        except (ValueError, OverflowError):
-            return None
-        local_memory = _frozen_size(local)
-        channel_memory = metadata_bytes(channels)
-        forest = bounds.max_state_bytes  # Original capture_record_blocks hard retained ceiling.
-        # The queue's original payload and GapCapture's closed thawed copy can
-        # coexist. They share physical body holds, not their metadata trees.
-        ingress_memory = sum(value.body_bytes + 2 * value.metadata_bytes for value in window.ingress.values())
-        # GapCapture also retains the complete producer frontier. Each local
-        # saved gap, pending recovery and prefix template is counted separately
-        # above; one full original metadata ceiling bounds that fixed frontier.
-        gap_metadata = sum(specs[edge.edge_id].mode != 'finite_sealed' for edge in incoming) * bounds.max_control_bytes
-        encoding = checkpoint_kernel_capture_workspace(graph, stage, exchanges=exchanges,
-            policy=policy, bounds=bounds)
-        captured = (images + frontier_wire + forest + source_bytes + local_memory
-                    + channel_memory + ingress_memory + gap_metadata + encoding)
-        index_bytes = min(bounds.max_control_bytes,
-            forest_seal_storage_bound(bounds=replace(bounds, max_partitions=1)))
-        refs_memory = (len(state_ids) + len(inputs) + len(channels) + 2) * _frozen_size(reference)
-        scratch = 2 * min(65536, max(0, (bounds.max_batch_bytes - 1) // 2)) + 512
-        saving = max(2 * forest + 2 * index_bytes + scratch + refs_memory,
-            4 * local_memory + refs_memory, 4 * channel_memory + 65536 + refs_memory,
-            codec + 2 * frame + gap_metadata + refs_memory,
-            _IMAGE_WORKSPACE + 4 * _MAX_MEMBERS * _HEADER_BYTES + refs_memory,
-            metadata_bytes(frontier) + 2 * frontier_wire,
-            # Original finite-manifest verification reads one bounded frame
-            # and one bounded forest index; material bodies are never copied.
-            (bounds.max_state_bytes + codec + 2 * frame + 4 * metadata_bytes(finite_reads))
-                if finite_reads else 0)
-        gap_bytes = sum(window.ingress[edge.edge_id].rows * frame for edge in incoming
-                        if specs[edge.edge_id].mode == 'memory_incremental')
-        result[stage.stage_id] = WorkSnapshotBound(packed + frontier_wire, local_wire,
-            channel_wire, gap_bytes, CheckpointMemory(captured, saving))
+                    prefix['inputs'].append(dict(stream=stream, through_route=maximum, rows=maximum))
+            selections = [dict(input_id=value['input_id'], coverage=value['coverage']) for value in inputs]
+            ports, counts = {}, {}
+            for edge in outgoing:
+                spec = specs[edge.edge_id]
+                count = window.admission_units * max(sum(output.deliveries for output in entry.outputs
+                    if output.edge_id == edge.edge_id) for entry in window.entries.values())
+                counts[edge.edge_id] = count
+                blocks = [_block_description(output=True, spec=spec, partition=partition, index=index)
+                          for index in range(count)]
+                ports.setdefault((edge.producer, edge.output_port), []).extend(blocks)
+                from demiflow.execution.exchange.streams import exchange_stream_targets
+                for target in exchange_stream_targets(spec, partition):
+                    prefix['outputs'].append(dict(stream=dict(kind='edge', edge_id=edge.edge_id,
+                        producer_partition=partition, target_partition=target, route_epoch=maximum),
+                        through_route=maximum, rows=maximum))
+            for node in local_nodes:
+                if node.kind == 'terminal':
+                    ports.setdefault((node.occurrence_id, 'main'), [])
+            outputs = []
+            for (occurrence, port), blocks in ports.items():
+                outputs.append(dict(output_id='f' * 64, occurrence_id=occurrence, partition_id=partition,
+                    output_port=port, start_output=maximum, end_output=maximum, rows=maximum,
+                    input_slices=selections, blocks=[{**block, 'material': None} for block in blocks],
+                    data_ref=reference if nodes[occurrence].kind == 'terminal' else None))
+                prefix['output_positions'].append(dict(occurrence_id=occurrence, partition_id=partition,
+                    output_port=port, end_output=maximum))
+            local = dict(schema=LOCAL_BOUNDARY_SCHEMA_V2, cut_id='f' * 64, work_id='f' * 64,
+                plan_revision=maximum, inputs=inputs, outputs=outputs, pending_inputs=pending,
+                gaps=gaps, state_ids=state_ids, prefix=prefix)
+            durable, consumed = {}, {}
+            for edge in outgoing:
+                spec = specs[edge.edge_id]
+                if spec.mode != 'durable_incremental':
+                    continue
+                for index in range(counts[edge.edge_id]):
+                    delivery = f'{len(durable):064x}'
+                    durable[delivery] = dict(delivery_id=delivery, producer_partition=partition,
+                        target_partition=max(spec.consumer_partitions, key=len), edge_id=edge.edge_id,
+                        route_epoch=maximum, first_route_sequence=maximum, last_route_sequence=maximum,
+                        block=dict(schema='demiflow.transfer_block.v1', block_id='f' * 64,
+                            row_count=1, encoded_bytes=maximum, peer=None,
+                            artifact={**reference, 'media_type': RECORD_FRAMES_MEDIA_TYPE}))
+            for edge in incoming:
+                if specs[edge.edge_id].mode == 'durable_incremental':
+                    for index in range(window.admission_units + window.ingress[edge.edge_id].descriptor_limit):
+                        consumed[f'{len(consumed):064x}'] = specs[edge.edge_id].channel_id
+            for edge in (*incoming, *outgoing):
+                channels.append(checkpoint_channel_template(specs[edge.edge_id], leases=counts.get(edge.edge_id, 0),
+                    finite_seal=reference if specs[edge.edge_id].mode == 'finite_sealed' else None))
+            frontier = dict(schema='demiflow.worker-frontier.v5', nodes=list(stage.occurrences),
+                splits=[split.split_id for split in splits],
+                inputs=[[edge.edge_id, producer] for edge in graph.edges if edge.consumer in stage.occurrences
+                    for producer in (specs[edge.edge_id].producer_partitions if edge.edge_id in cross else (partition,))],
+                finished_ports=[edge.edge_id for edge in graph.edges],
+                closed_inputs=[edge.edge_id for edge in graph.edges if edge.consumer in stage.occurrences],
+                closed_outputs=[edge.edge_id for edge in graph.edges if edge.producer in stage.occurrences],
+                durable_deliveries=durable, emitted_eoi=[edge.edge_id for edge in outgoing],
+                metrics={node.occurrence_id: dict(rows_input=maximum, rows_output=maximum) for node in local_nodes},
+                event_sequence=maximum, consumed_deliveries=consumed,
+                memory_frontiers={edge.edge_id: {producer: maximum for producer in specs[edge.edge_id].producer_partitions}
+                                  for edge in incoming if specs[edge.edge_id].mode != 'finite_sealed'},
+                transport_tails={edge.edge_id: {target: maximum for target in specs[edge.edge_id].consumer_partitions}
+                                 for edge in outgoing}, finite_reads=finite_reads)
+            try:
+                local_wire = len(document(local, min(bounds.max_state_bytes, bounds.max_control_bytes)))
+                frontier_wire = len(document(frontier, bounds.max_state_bytes))
+                channel_wire = sum(len(document(channel, min(bounds.max_state_bytes, bounds.max_control_bytes)))
+                                   for channel in channels)
+            except (ValueError, OverflowError, RecoveryContractError):
+                return None
+            local_memory = _frozen_size(local)
+            channel_memory = metadata_bytes(channels)
+            forest = bounds.max_state_bytes  # Original capture_record_blocks hard retained ceiling.
+            # The queue's original payload and GapCapture's closed thawed copy can
+            # coexist. They share physical body holds, not their metadata trees.
+            ingress_memory = sum(value.body_bytes + 2 * value.metadata_bytes for value in window.ingress.values())
+            # GapCapture also retains the complete producer frontier. Each local
+            # saved gap, pending recovery and prefix template is counted separately
+            # above; one full original metadata ceiling bounds that fixed frontier.
+            from demiflow.execution.exchange.streams import exchange_stream_producers
+            gap_metadata = sum(len(exchange_stream_producers(specs[edge.edge_id], partition))
+                for edge in incoming if specs[edge.edge_id].mode != 'finite_sealed') * bounds.max_control_bytes
+            encoding = checkpoint_kernel_capture_workspace(graph, stage, exchanges=exchanges,
+                policy=policy, bounds=bounds)
+            captured = (images + frontier_wire + forest + source_bytes + local_memory
+                        + channel_memory + ingress_memory + gap_metadata + encoding)
+            index_bytes = min(bounds.max_control_bytes,
+                forest_seal_storage_bound(bounds=replace(bounds, max_partitions=1)))
+            refs_memory = (len(state_ids) + len(inputs) + len(channels) + 2) * _frozen_size(reference)
+            scratch = 2 * min(65536, max(0, (bounds.max_batch_bytes - 1) // 2)) + 512
+            saving = max(2 * forest + 2 * index_bytes + scratch + refs_memory,
+                4 * local_memory + refs_memory, 4 * channel_memory + 65536 + refs_memory,
+                codec + 2 * frame + gap_metadata + refs_memory,
+                _IMAGE_WORKSPACE + 4 * _MAX_MEMBERS * _HEADER_BYTES + refs_memory,
+                metadata_bytes(frontier) + 2 * frontier_wire,
+                # Original finite-manifest verification reads one bounded frame
+                # and one bounded forest index; material bodies are never copied.
+                (bounds.max_state_bytes + codec + 2 * frame + 4 * metadata_bytes(finite_reads))
+                    if finite_reads else 0)
+            gap_bytes = sum(window.ingress[edge.edge_id].rows * frame for edge in incoming
+                            if specs[edge.edge_id].mode == 'memory_incremental')
+            members[stage.stage_id, partition] = WorkSnapshotBound(packed + frontier_wire, local_wire,
+                channel_wire, gap_bytes, CheckpointMemory(captured, saving))
+    result = {}
+    for stage in stages:
+        values = [members[stage.stage_id, partition] for partition in stage.partitions
+                  if (stage.stage_id, partition) in members]
+        if values:
+            result[stage.stage_id] = WorkSnapshotBound(
+                *(max(getattr(value, field) for value in values)
+                  for field in ('state_bytes', 'local_bytes', 'channel_bytes', 'gap_bytes')),
+                CheckpointMemory(max(value.memory.capture_bytes for value in values),
+                                 max(value.memory.save_bytes for value in values)))
     return MappingProxyType(result)
 
 

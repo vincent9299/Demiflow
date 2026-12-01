@@ -1286,7 +1286,7 @@ class WorkerLease:
 
 @dataclass(frozen=True)
 class WorkerAssignment:
-    schema: Literal["demiflow.dataflow_assignment.v3", "demiflow.dataflow_assignment.v4", "demiflow.dataflow_assignment.v5", "demiflow.dataflow_assignment.v6"]
+    schema: Literal["demiflow.dataflow_assignment.v3", "demiflow.dataflow_assignment.v4", "demiflow.dataflow_assignment.v5", "demiflow.dataflow_assignment.v6", "demiflow.dataflow_assignment.v7"]
     run_id: str
     action_id: str
     attempt: int
@@ -1308,19 +1308,26 @@ class WorkerAssignment:
     chunk_policies: Mapping[str, Json] | None = None
     diagnostics: tuple[tuple[str, float], ...] = ()
     diagnostic_buffer_bytes: int = 0
+    capture_cohort: tuple[str, ...] = ()
 
     def __post_init__(self):
+        cohort = _str_tuple(self.capture_cohort, "WorkerAssignment.capture_cohort")
+        if cohort != tuple(sorted(set(cohort))) or len(cohort) > self.bounds.max_partitions:
+            raise _err("capture cohort must be bounded unique canonical partitions")
+        if cohort and self.schema != "demiflow.dataflow_assignment.v7":
+            raise _err("capture cohort requires assignment v7")
+        object.__setattr__(self, "capture_cohort", cohort)
         from .diagnostics import diagnostic_selection
         object.__setattr__(self, 'diagnostics', diagnostic_selection(self.diagnostics, self.diagnostic_buffer_bytes))
-        if self.schema != 'demiflow.dataflow_assignment.v6' and self.diagnostics:
+        if self.schema not in ('demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7') and self.diagnostics:
             raise _err('diagnostic deployment configuration requires assignment v6')
         if self.model_bindings is not None:
             object.__setattr__(self, "model_bindings", _json_map(self.model_bindings, "WorkerAssignment.model_bindings"))
         version = "v4" if self.model_bindings is not None else "v3"
-        if self.schema not in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6') and self.schema != "demiflow.dataflow_assignment." + version:
+        if self.schema not in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7') and self.schema != "demiflow.dataflow_assignment." + version:
             raise _err("assignment model bindings differ from its schema")
         _int(self.exchange_shared_min_bytes, 'WorkerAssignment.exchange_shared_min_bytes', minimum=1, maximum=2**63 - 1)
-        if self.schema not in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6'):
+        if self.schema not in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7'):
             if self.exchange_shared_min_bytes != 1 << 20 or self.chunk_policies is not None:
                 raise _err('transport configuration requires explicit assignment v5')
         if self.chunk_policies is not None:
@@ -2193,8 +2200,15 @@ class DriverServices:
     exchange_shared_min_bytes: int = 1 << 20
     diagnostics: tuple[tuple[str, float], ...] = ()
     diagnostic_buffer_bytes: int = 0
+    capture_cohort: tuple[str, ...] = ()
 
     def __post_init__(self):
+        cohort = _str_tuple(self.capture_cohort, "WorkerAssignment.capture_cohort")
+        if cohort != tuple(sorted(set(cohort))) or len(cohort) > self.bounds.max_partitions:
+            raise _err("capture cohort must be bounded unique canonical partitions")
+        if cohort and self.schema != "demiflow.dataflow_assignment.v7":
+            raise _err("capture cohort requires assignment v7")
+        object.__setattr__(self, "capture_cohort", cohort)
         from .diagnostics import diagnostic_selection
         object.__setattr__(self, 'diagnostics', diagnostic_selection(self.diagnostics, self.diagnostic_buffer_bytes))
         _int(self.exchange_shared_min_bytes, 'DriverServices.exchange_shared_min_bytes', minimum=1, maximum=2**63 - 1)

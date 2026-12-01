@@ -256,6 +256,16 @@ def _capture_snapshot(runner, command, *, deadline, captures):
             input_slices=selections, blocks=list(blocks))
         output['output_id'] = boundary_contract.checkpoint_output_id(output, work_id=work.work_id, bounds=bounds)
         outputs.append(output)
+    # Restored dictionaries and multiple producer streams need not have the
+    # contract's canonical order. Fix this constructed frontier once, using
+    # the same neutral algorithm that computed every original output ID.
+    # Receivers still reject noncanonical wire/history rather than repairing it.
+    logical = dict(work_id=work.work_id, outputs=outputs)
+    if prefix is not None:
+        logical.update(schema=boundary_contract.LOGICAL_FRONTIER_SCHEMA_V2, prefix=prefix)
+    logical = boundary_contract.normalize_logical_output_frontier(logical, bounds=bounds)
+    outputs = [thaw_json(value) for value in logical['outputs']]
+    prefix = thaw_json(logical['prefix']) if 'prefix' in logical else None
     digest = boundary_contract.local_boundary_digest(cut_id=command.cut.cut_id, work_id=work.work_id,
         plan_revision=command.cut.plan_revision, inputs=inputs, outputs=outputs, pending_inputs=pending_inputs,
         state_digests={key: hashlib.sha256(raw).hexdigest() for key, raw in images.items()}, bounds=bounds,

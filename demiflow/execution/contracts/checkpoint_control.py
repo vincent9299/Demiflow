@@ -281,6 +281,8 @@ def validate_checkpoint_capture_owner(command, *, assignment, work, assignment_e
     root = checkpoint_storage_key(assignment.action_id, cut.cut_id)
     unit = dict(plan_revision=cut.plan_revision, stage_id=work.stage_id, partition_id=work.partition_id)
     if command.role == 'business':
+        if work.partition_id not in assignment.capture_cohort:
+            raise DataflowError('FENCED', 'Business capture has no original deployed cohort')
         expected = checkpoint_capture_key(root, **unit)
     else:
         gap = command.gap_binding

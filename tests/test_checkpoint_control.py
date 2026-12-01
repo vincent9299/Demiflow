@@ -21,7 +21,8 @@ def case():
     assignment = make('WorkerAssignment')
     lease = replace(assignment.lease, allocation_id=value.allocation_id, boot_id=value.boot_id,
                     stage_id=work.stage_id, partition_ids=(work.partition_id,))
-    assignment = replace(assignment, lease=lease, action_id=value.action_id, plan_revision=0)
+    assignment = replace(assignment, lease=lease, action_id=value.action_id, plan_revision=0,
+                         schema='demiflow.dataflow_assignment.v7', capture_cohort=(work.partition_id,))
     capture_id = checkpoint_capture_key(checkpoint_storage_key(value.action_id, cut.cut_id),
         plan_revision=0, stage_id=work.stage_id, partition_id=work.partition_id)
     command = checkpoint_capture_command(cut, capture_id=capture_id, role='business',
@@ -193,3 +194,19 @@ def test_release_event_requires_exact_capture_and_no_business_result():
     assert dict(decode_checkpoint_released(released, bounds=make_bounds())) == payload
     with pytest.raises(DataflowError):
         replace(released, payload={**payload, 'result': 'success'})
+
+
+def test_business_capture_requires_original_cohort_and_current_work_epoch():
+    command, assignment, work, bounds = case()
+    decoded = decode_checkpoint_capture_command(command, bounds=bounds)
+    for changed in (replace(assignment, capture_cohort=()),
+                    replace(assignment, capture_cohort=('another-partition',)),
+                    replace(assignment, schema='demiflow.dataflow_assignment.v5', capture_cohort=())):
+        with pytest.raises(DataflowError, match='deployed cohort'):
+            validate_checkpoint_capture_owner(decoded, assignment=changed, work=work, assignment_epoch=3)
+    with pytest.raises(DataflowError, match='original physical or logical'):
+        validate_checkpoint_capture_owner(decoded, assignment=assignment, work=work, assignment_epoch=4)
+    with pytest.raises(DataflowError, match='original physical or logical'):
+        validate_checkpoint_capture_owner(decoded,
+            assignment=replace(assignment, lease=replace(assignment.lease, boot_id='new-birth')),
+            work=work, assignment_epoch=3)

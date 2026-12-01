@@ -431,3 +431,24 @@ def test_record_frame_stream_uses_original_codec_and_preserves_materials(bounds)
         tuple(iter_record_frames((raw[:-1],), bounds, max_bytes=len(raw), max_rows=1))
     with pytest.raises(DataflowError, match='row ceiling'):
         tuple(iter_record_frames((raw + raw,), bounds, max_bytes=2 * len(raw), max_rows=1))
+
+
+def test_assignment_v7_cohort_is_bounded_canonical_and_absent_from_old_wire(bounds):
+    from dataclasses import replace
+    from test_runtime_v3_c import make
+    assignment = make('WorkerAssignment', schema='demiflow.dataflow_assignment.v7', bounds=bounds,
+                      capture_cohort=('partition-a', 'partition-b'))
+    raw = encode_wire(assignment, type_name='WorkerAssignment', bounds=bounds)
+    assert decode_wire(raw, type_name='WorkerAssignment', bounds=bounds).capture_cohort == assignment.capture_cohort
+    with pytest.raises(DataflowError, match='canonical'):
+        replace(assignment, capture_cohort=('partition-b', 'partition-a'))
+    with pytest.raises(DataflowError, match='canonical'):
+        replace(assignment, capture_cohort=('partition-a', 'partition-a'))
+    with pytest.raises(DataflowError, match='v7'):
+        replace(assignment, schema='demiflow.dataflow_assignment.v6')
+    with pytest.raises(DataflowError, match='bounded'):
+        replace(assignment, bounds=replace(assignment.bounds, max_partitions=1))
+    old = replace(assignment, schema='demiflow.dataflow_assignment.v5', capture_cohort=())
+    old_raw = encode_wire(old, type_name='WorkerAssignment', bounds=bounds)
+    assert b'capture_cohort' not in old_raw
+    assert decode_wire(old_raw, type_name='WorkerAssignment', bounds=bounds).capture_cohort == ()
