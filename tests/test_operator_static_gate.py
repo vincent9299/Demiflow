@@ -1,6 +1,7 @@
 """Exercise the D15 checker on separate, real candidate and policy Git stores."""
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -56,7 +57,7 @@ def repos(tmp_path):
         "schema": gate.POLICY_SCHEMA,
         "owners": {"demiflow/__init__.py": owner("other"), COMMON: owner("common"), FIRST: owner("other"),
                    SECOND: owner("other"), OPERATOR: owner("operator"), CONTRACT: owner("contract"), AUTHORITY: owner("authority")},
-        "definitions": {}, "ports": [],
+        "definitions": {}, "ports": [], "capabilities": {},
         "allowed_edges": [[caller(COMMON), "demiflow.ports:Narrow"], [caller(FIRST), "demiflow.feature:Nimbus"],
                           [caller(SECOND), "demiflow.feature:Nimbus"], [caller(COMMON), "demiflow.relay_second"]],
         "identity_fields": [], "identity_symbols": [], "authority_fields": [], "operator_calls": [],
@@ -759,3 +760,331 @@ def test_policy_alias_paths_compare_original_targets_without_accumulating_paths(
                    for row in violations(result, 'invalid_policy_definition')), result
     else:
         assert result['status'] == 'passed', result
+
+
+LITERAL = {'kind': 'literal'}
+BOUND = {'kind': 'capability', 'name': 'work_bound'}
+CALLBACK = {'kind': 'callback', 'result': LITERAL}
+PORT_PROVIDER = '''class Narrow:
+    def value(self):
+        return 1
+def make_bound():
+    return Narrow()
+'''
+PORT_OPERATOR = '''class Nimbus: pass
+def install(capability, *, callback):
+    callback()
+    return capability
+def different(capability, *, callback):
+    return capability
+'''
+PORT_CALLER = '''from .feature import install
+from .ports import make_bound
+def assemble():
+    current = make_bound()
+    def status():
+        return "ready"
+    return install(current, callback=status)
+'''
+
+
+def proof_identity(source, qualified):
+    parts = qualified.split('.')
+    nodes = ast.parse(source).body
+    for part in parts:
+        selected = next(node for node in nodes if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name == part)
+        nodes = selected.body
+    return {'ast_sha256': hashlib.sha256(ast.dump(selected, include_attributes=False).encode()).hexdigest(),
+            'module_sha256': hashlib.sha256(source.encode()).hexdigest()}
+
+
+def port_fixture(repos, *, common=PORT_CALLER, operator=PORT_OPERATOR, provider=PORT_PROVIDER):
+    candidate, policy, _, _, rules = repos
+    fixed = candidate.commit({COMMON: common, OPERATOR: operator, CONTRACT: provider})
+    selected = {**rules,
+        'definitions': {caller(COMMON, 'assemble'): {'module_id': '03', 'role': 'assembly', 'phase': 'bind'}},
+        'allowed_edges': [*rules['allowed_edges'],
+            [caller(COMMON), 'demiflow.ports:make_bound'],
+            [caller(COMMON, 'assemble'), 'demiflow.ports:make_bound'],
+            [caller(COMMON, 'assemble'), 'demiflow.core:assemble.status'],
+            [caller(CONTRACT, 'make_bound'), 'demiflow.ports:Narrow']],
+        'ports': [{'caller': caller(COMMON, 'assemble'), 'callee': 'demiflow.feature:install', 'phase': 'bind',
+                   'arguments': {'capability': BOUND, 'callback': CALLBACK}, 'result': BOUND,
+                   **proof_identity(operator, 'install')}],
+        'capabilities': {'demiflow.ports:make_bound': {
+            'arguments': {}, 'result': BOUND, **proof_identity(provider, 'make_bound')}}}
+    protected = policy.commit({gate.POLICY_PATH: json.dumps(selected)})
+    return fixed, protected, selected
+
+
+def test_exact_port_proves_original_callee_phase_arguments_and_closed_callback(repos):
+    fixed, protected, _ = port_fixture(repos)
+    result = check(repos, fixed, policy_commit=protected)
+    assert result['status'] == 'passed', result
+
+
+@pytest.mark.parametrize('fault', ['run', 'services', 'database', 'annotation', 'reassigned', 'kwargs', 'missing', 'unknown_factory'])
+def test_port_rejects_actual_unproved_argument_origins(repos, fault):
+    candidate, _, _, _, _ = repos
+    fixed, protected, _ = port_fixture(repos)
+    source = PORT_CALLER
+    if fault in {'run', 'services', 'database', 'annotation'}:
+        parameter = 'value: Narrow' if fault == 'annotation' else fault
+        source = source.replace('def assemble():', 'def assemble(' + parameter + '):')
+        source = source.replace('install(current,', 'install(' + ('value' if fault == 'annotation' else fault) + ',')
+        if fault == 'annotation':
+            source = 'from .ports import Narrow\n' + source
+    elif fault == 'reassigned':
+        source = source.replace('    def status():', '    current = unknown()\n    def status():')
+    elif fault == 'kwargs':
+        source = source.replace('    return install(current, callback=status)',
+                                '    args = {"callback": status}\n    return install(current, **args)')
+    elif fault == 'missing':
+        source = source.replace('install(current, callback=status)', 'install(current)')
+    else:
+        source = source.replace('current = make_bound()', 'current = unknown_factory()')
+    fixed = candidate.commit({COMMON: source})
+    result = check(repos, fixed, policy_commit=protected)
+    assert violations(result, 'unproved_port_argument'), result
+    assert not violations(result, 'invalid_port_proof'), result
+
+
+@pytest.mark.parametrize('fault', ['capture_run', 'capture_services', 'side_effect', 'parameter', 'dynamic'])
+def test_port_callback_requires_proved_capture_and_result(repos, fault):
+    candidate, _, _, _, _ = repos
+    _, protected, _ = port_fixture(repos)
+    source = PORT_CALLER
+    if fault.startswith('capture_'):
+        value = fault.removeprefix('capture_')
+        source = source.replace('def assemble():', f'def assemble({value}):').replace('return "ready"', 'return ' + value)
+    elif fault == 'side_effect':
+        source = source.replace('return "ready"', 'unknown_io()\n        return "ready"')
+    elif fault == 'parameter':
+        source = source.replace('def status():', 'def status(value):')
+    else:
+        source = source.replace('return "ready"', 'return getattr(current, input())')
+    fixed = candidate.commit({COMMON: source})
+    result = check(repos, fixed, policy_commit=protected)
+    assert violations(result, 'unproved_port_argument'), result
+    assert not violations(result, 'invalid_port_proof'), result
+
+
+@pytest.mark.parametrize('fault', ['callee', 'phase', 'caller', 'new_nested', 'return_escape'])
+def test_an_approved_port_does_not_grant_another_call_or_phase(repos, fault):
+    candidate, policy, _, _, _ = repos
+    fixed, protected, selected = port_fixture(repos)
+    source = PORT_CALLER
+    if fault == 'phase':
+        selected['ports'][0]['phase'] = 'invoke'
+        protected = policy.commit({gate.POLICY_PATH: json.dumps(selected)})
+    elif fault == 'callee':
+        source = source.replace('from .feature import install', 'from .feature import install, different')
+        source = source.replace('return install(', 'return different(')
+    elif fault == 'caller':
+        source += '\ndef hot():\n    return install(unknown, callback=unknown)\n'
+    elif fault == 'new_nested':
+        source = source.replace('    return install(current, callback=status)',
+            '    def hot():\n        return install(current, callback=status)\n    return hot()')
+    else:
+        source += '\ndef escape():\n    return install\n'
+    if fault != 'phase':
+        fixed = candidate.commit({COMMON: source})
+    result = check(repos, fixed, policy_commit=protected)
+    if fault == 'phase':
+        assert violations(result, 'invalid_port_proof'), result
+    else:
+        assert violations(result, 'common_domain_dependency'), result
+
+
+@pytest.mark.parametrize('fault', ['producer_body', 'producer_binding', 'callee_result'])
+def test_independently_reviewed_proof_pins_actual_return_implementation_and_bindings(repos, fault):
+    candidate, _, _, _, _ = repos
+    _, protected, _ = port_fixture(repos)
+    if fault == 'producer_body':
+        changed = {CONTRACT: PORT_PROVIDER.replace('return Narrow()', 'return dangerous_service')}
+    elif fault == 'producer_binding':
+        # The reviewed factory AST is unchanged; replacing its dependency still fails.
+        changed = {CONTRACT: PORT_PROVIDER.replace('return 1', 'return dangerous_service')}
+    else:
+        changed = {OPERATOR: PORT_OPERATOR.replace('return capability', 'return dangerous_service')}
+    fixed = candidate.commit(changed)
+    result = check(repos, fixed, policy_commit=protected)
+    assert violations(result, 'invalid_port_proof'), result
+
+
+@pytest.mark.parametrize('fault', ['fake_name', 'missing_callee', 'missing_producer', 'bad_signature', 'default_phase'])
+def test_even_unused_ports_and_producers_require_original_definitions(repos, fault):
+    candidate, policy, _, _, _ = repos
+    fixed, _, selected = port_fixture(repos)
+    if fault in {'fake_name', 'missing_callee'}:
+        selected['ports'][0]['callee'] = 'demiflow.feature:missing'
+    elif fault == 'missing_producer':
+        selected['capabilities']['demiflow.ports:absent'] = selected['capabilities'].pop('demiflow.ports:make_bound')
+    elif fault == 'bad_signature':
+        selected['ports'][0]['arguments']['service'] = selected['ports'][0]['arguments'].pop('capability')
+    else:
+        selected['owners'][COMMON]['phase'] = 'bind'
+    fixed = candidate.commit({COMMON: PORT_CALLER.replace('return install(current, callback=status)', 'return current')})
+    protected = policy.commit({gate.POLICY_PATH: json.dumps(selected)})
+    result = check(repos, fixed, policy_commit=protected)
+    assert result['status'] == 'failed', result
+    if fault == 'default_phase':
+        assert result['error']['code'] == 'static_policy'
+    else:
+        assert violations(result, 'invalid_port_proof'), result
+
+
+def test_port_can_use_proved_literal_lambda_and_returned_capability(repos):
+    source = PORT_CALLER.replace('    return install(current, callback=status)',
+        '    first = install(current, callback=lambda: "ready")\n    return install(first, callback=status)')
+    fixed, protected, _ = port_fixture(repos, common=source)
+    result = check(repos, fixed, policy_commit=protected)
+    assert result['status'] == 'passed', result
+
+
+@pytest.mark.parametrize('origin', ['contract', 'operator'])
+def test_port_never_overrides_absolute_contract_or_operator_authority_denial(repos, origin):
+    candidate, policy, _, _, _ = repos
+    fixed, _, selected = port_fixture(repos)
+    if origin == 'contract':
+        selected['definitions'][caller(COMMON, 'assemble')] = {**owner('contract'), 'phase': 'bind'}
+        expected = 'contract_runtime_dependency'
+    else:
+        selected['definitions'][caller(COMMON, 'assemble')] = {**owner('operator'), 'phase': 'bind'}
+        selected['owners'][OPERATOR] = owner('authority')
+        expected = 'operator_authority'
+    protected = policy.commit({gate.POLICY_PATH: json.dumps(selected)})
+    result = check(repos, fixed, policy_commit=protected)
+    assert violations(result, expected), result
+
+
+@pytest.mark.parametrize('change', [
+    '    current.store = wide\n',
+    '    alias = current\n    alias.store = wide\n',
+    '    box = {"cap": current}\n    box["cap"].store = wide\n',
+    '    unknown_mutator(current)\n',
+    '    def mutate():\n        current.store = wide\n    mutate()\n',
+])
+def test_capability_origin_is_invalidated_by_mutation_or_unknown_escape(repos, change):
+    candidate, _, _, _, _ = repos
+    _, protected, _ = port_fixture(repos)
+    source = PORT_CALLER.replace('    def status():', change + '    def status():')
+    fixed = candidate.commit({COMMON: source})
+    result = check(repos, fixed, policy_commit=protected)
+    assert violations(result, 'unproved_port_argument'), result
+
+
+@pytest.mark.parametrize('projection', ['bundle.cap', 'bundle["cap"]'])
+def test_exact_producer_result_fields_are_projected_from_actual_origin(repos, projection):
+    candidate, policy, _, _, _ = repos
+    provider = PORT_PROVIDER + 'def make_record():\n    return {"cap": make_bound()}\n'
+    source = PORT_CALLER.replace('from .ports import make_bound', 'from .ports import make_bound, make_record')
+    source = source.replace('current = make_bound()', 'bundle = make_record()\n    current = ' + projection)
+    fixed, _, selected = port_fixture(repos, common=source, provider=provider)
+    selected['capabilities']['demiflow.ports:make_record'] = {
+        'arguments': {}, 'result': {'kind': 'record', 'fields': {'cap': BOUND}},
+        **proof_identity(provider, 'make_record')}
+    selected['allowed_edges'].extend([
+        [caller(COMMON), 'demiflow.ports:make_record'],
+        [caller(COMMON, 'assemble'), 'demiflow.ports:make_record'],
+        [caller(CONTRACT, 'make_record'), 'demiflow.ports:make_bound']])
+    protected = policy.commit({gate.POLICY_PATH: json.dumps(selected)})
+    result = check(repos, fixed, policy_commit=protected)
+    assert result['status'] == 'passed', result
+    bad = candidate.commit({COMMON: source.replace(projection, 'bundle.store')})
+    result = check(repos, bad, policy_commit=protected)
+    assert violations(result, 'unproved_port_argument'), result
+
+
+def test_exact_port_proves_literal_arguments_and_original_defaults(repos):
+    candidate, policy, _, _, _ = repos
+    operator = PORT_OPERATOR.replace('def install(capability, *, callback):', 'def install(capability, *, callback, label="known"):')
+    fixed, _, selected = port_fixture(repos, operator=operator)
+    selected['ports'][0]['arguments']['label'] = LITERAL
+    protected = policy.commit({gate.POLICY_PATH: json.dumps(selected)})
+    result = check(repos, fixed, policy_commit=protected)
+    assert result['status'] == 'passed', result
+    bad = candidate.commit({COMMON: PORT_CALLER.replace('callback=status)', 'callback=status, label=unknown)')})
+    assert violations(check(repos, bad, policy_commit=protected), 'unproved_port_argument')
+
+
+def test_port_callee_reexport_keeps_the_original_proof_identity(repos):
+    candidate, policy, _, _, _ = repos
+    fixed, _, selected = port_fixture(repos)
+    fixed = candidate.commit({FIRST: 'from .feature import Nimbus as FarSide, install as Bind\n',
+        COMMON: PORT_CALLER.replace('from .feature import install', 'from .relay_first import Bind as install')})
+    selected['allowed_edges'].append([caller(FIRST), 'demiflow.feature:install'])
+    protected = policy.commit({gate.POLICY_PATH: json.dumps(selected)})
+    result = check(repos, fixed, policy_commit=protected)
+    assert result['status'] == 'passed', result
+
+
+def test_callee_rebinding_cannot_keep_only_the_known_half_of_its_origin(repos):
+    candidate, _, _, _, _ = repos
+    _, protected, _ = port_fixture(repos)
+    source = PORT_CALLER.replace('def assemble():', 'def assemble(unknown):\n    install = unknown')
+    # A local import plus unknown reassignment used to leave the known import
+    # visible to dependency tracing while erasing the other runtime origin.
+    source = source.replace('    install = unknown', '    from .feature import install\n    install = unknown')
+    fixed = candidate.commit({COMMON: source})
+    result = check(repos, fixed, policy_commit=protected)
+    assert violations(result, 'unproved_port_argument'), result
+
+
+def test_nested_lifecycle_port_is_bound_to_its_actual_qualified_caller(repos):
+    candidate, policy, _, _, _ = repos
+    source = '''from .feature import install
+from .ports import make_bound
+class Worker:
+    def make(self):
+        def bind():
+            current = make_bound()
+            def status():
+                return "ready"
+            return install(current, callback=status)
+        return bind()
+'''
+    fixed, _, selected = port_fixture(repos, common=source)
+    selected['definitions'] = {caller(COMMON, 'Worker.make.bind'):
+        {'module_id': '09', 'role': 'common', 'phase': 'bind'}}
+    selected['ports'][0]['caller'] = caller(COMMON, 'Worker.make.bind')
+    selected['allowed_edges'] = [edge for edge in selected['allowed_edges']
+                                 if edge[0] != caller(COMMON, 'assemble')]
+    selected['allowed_edges'].extend([
+        [caller(COMMON, 'Worker.make.bind'), 'demiflow.ports:make_bound'],
+        [caller(COMMON, 'Worker.make.bind'), 'demiflow.core:Worker.make.bind.status'],
+        [caller(COMMON, 'Worker.make'), 'demiflow.core:Worker.make.bind']])
+    protected = policy.commit({gate.POLICY_PATH: json.dumps(selected)})
+    result = check(repos, fixed, policy_commit=protected)
+    assert result['status'] == 'passed', result
+
+
+def test_legacy_narrow_symbol_does_not_supply_a_new_port_origin_proof(repos):
+    candidate, policy, _, _, _ = repos
+    _, _, selected = port_fixture(repos)
+    selected['narrow_ports'] = [['demiflow.ports:Narrow']]
+    selected['allowed_edges'].append([caller(COMMON, 'assemble'), 'demiflow.ports:Narrow'])
+    source = PORT_CALLER.replace('from .ports import make_bound', 'from .ports import make_bound, Narrow')
+    source = source.replace('def assemble():', 'def assemble(run):').replace('current = make_bound()', 'current = Narrow(run)')
+    fixed = candidate.commit({COMMON: source})
+    protected = policy.commit({gate.POLICY_PATH: json.dumps(selected)})
+    result = check(repos, fixed, policy_commit=protected)
+    assert violations(result, 'unproved_port_argument'), result
+
+
+@pytest.mark.parametrize('fault', ['duplicate', 'recursive_shape', 'unknown_shape'])
+def test_port_proof_language_remains_closed_and_bounded(repos, fault):
+    _, policy, _, _, _ = repos
+    fixed, _, selected = port_fixture(repos)
+    if fault == 'duplicate':
+        selected['ports'].append(dict(selected['ports'][0]))
+    elif fault == 'unknown_shape':
+        selected['ports'][0]['arguments']['capability'] = {'kind': 'any_runtime_value'}
+    else:
+        shape = LITERAL
+        for _ in range(gate._MAX_TRACE):
+            shape = {'kind': 'record', 'fields': {'next': shape}}
+        selected['ports'][0]['result'] = shape
+    protected = policy.commit({gate.POLICY_PATH: json.dumps(selected)})
+    result = check(repos, fixed, policy_commit=protected)
+    assert result['status'] == 'failed' and result['error']['code'] == 'static_policy', result
