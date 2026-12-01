@@ -1473,6 +1473,12 @@ class DataflowExecution:
             self._scheduler.retire_worker(self._scheduler.leases[allocation_id],
                                           deadline_ms=self._policy.control_timeout_ms)
             self._services.journal_service.retire_worker(endpoint._assignment.lease)
+            # The provider has now joined/retired this physical host. Sibling
+            # Drain progress must not poll its already removed connector unit.
+            # Remove it only after both original retirement owners confirm.
+            del self._endpoints[allocation_id]
+            self._active_worker_allocations.discard(allocation_id)
+            self._current_worker_observations.pop(allocation_id, None)
         from ..storage.staging import recover_staging
         recover_staging(self._request.action, bounds=self._bounds)
         self._active_worker_allocations.intersection_update(keep)
