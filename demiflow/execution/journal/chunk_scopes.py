@@ -39,6 +39,10 @@ def migrate(db):
       CREATE INDEX IF NOT EXISTS artifact_scope_object ON runtime_artifact_scope_members(store_id,digest,scope_id);
       CREATE INDEX IF NOT EXISTS artifact_scope_member_owner ON runtime_artifact_scope_members(digest,store_id,key,owner,status);
     ''')
+    member_columns = {row[1] for row in db.execute('PRAGMA table_info(runtime_artifact_scope_members)')}
+    for name in ('takeover_operation_id', 'takeover_commit_id'):
+        if name not in member_columns:
+            db.execute('ALTER TABLE runtime_artifact_scope_members ADD COLUMN ' + name + ' TEXT')
     db.execute('CREATE TABLE IF NOT EXISTS runtime_artifact_scope_roots '
                '(scope_id TEXT NOT NULL,owner TEXT NOT NULL,root_document TEXT NOT NULL,operation_id TEXT NOT NULL,'
                'PRIMARY KEY(scope_id,owner))')

@@ -902,6 +902,8 @@ def collect_retired_chunks(action, *, bounds, max_objects=64):
                     # this candidate, not the other bounded page candidates.
                     result['blocked'] = result['blocked'] or str(exc)
         _check_time(deadline)
+        from demiflow.execution.journal.chunk_settlement import reconcile as reconcile_scopes
+        reconcile_scopes(journal, fence, action.action_id, limit=max_objects, deadline=deadline)
         settled, after = journal.settled_artifact_scopes(fence, action.action_id,
             after=getattr(action, '_chunk_gc_scope_after', ''), limit=max_objects)
         action._chunk_gc_scope_after = after or ''
