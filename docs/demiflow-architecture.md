@@ -518,7 +518,7 @@ sequenceDiagram
 | 14　运行产物存储 | 按 ArtifactRef 保存和校验有界字节，管理引用、租约、释放与安全回收。 | 存储对字节与引用负责，ResultRef、ArtifactRef 保留生产者、输入、程序和环境来源。sink、Notebook 和查询分别确认自己的结果发布，产品核验后登记引用。 状态制品与 dataflow 字节对象沿各自存储写入。 | [对象存储](../demiflow/execution/storage/objects.py)、[引用与租约](../demiflow/execution/storage/lease.py)、[回收](../demiflow/execution/storage/gc.py) |
 | 15　运行账本、观测与历史接口 | 沿原事务记录运行事实、观测和用量，按 run/attempt 提供只读历史与 P4 读取接口。 | 观测由事件生产者记录，历史按指定 attempt 返回有界日志、指标、节点映射与新鲜度。取消及恢复仍经有授权的控制入口。 运行与故障信息标明来源、版本、时间与覆盖范围。 | [账本](../demiflow/execution/journal/run_journal.py)、[观测](../demiflow/execution/journal/run_telemetry.py)、[历史读取](../demiflow/execution/journal/run_reader.py)、[P4 端口](../demiflow/execution/host/) |
 | 16　声明、协议与编码 | 定义逻辑声明、跨模块消息与身份、受支持的编码和解码。 | 公共协议表达中立身份和可校验的值。引擎通过绑定核验 fence，各领域自行授权、执行和确认。 | [逻辑声明](../demiflow/data/plan.py)、[引擎协议](../demiflow/execution/contracts/)、[恢复协议](../demiflow/execution/contracts/recovery_contract.py)、[资源协议](../demiflow/resources/contracts.py) |
-| 17　原生队列、获取和流式写入 | 在原生路径领取和结算源单元，管理外部效果、分区写入与确认，提供原生回执及可继续位置。 | 领域确认归原生队列或写端，向 driver 和 checkpoint 提供可核实的事实。 | [原生 producer](../demiflow/execution/native_queue/dataflow_queue.py)、[队列](../demiflow/execution/native_queue/queue_producer.py)、[流式写出](../demiflow/execution/native_queue/dataflow_stream_lance.py) |
+| 17　原专用执行模块已退役 | 获取、搜索等领域实现归 10 的普通算子；输出由下游显式 write 声明交 12。 | 交换与背压归 11，检查点及发布确认归 13，存储和原运行账分别归 14/15；不保留业务队列、专用调度或另一套确认协议。 | [普通获取](../demiflow/execution/operator_bindings/dataflow_fetch.py)、[普通搜索](../demiflow/execution/operator_bindings/dataflow_search.py)、[统一写入](../demiflow/execution/outputs/write_operator.py)、[原提交协调](../demiflow/execution/checkpoint/commit.py) |
 
 #### 2.3.2 子模块时序图
 

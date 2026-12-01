@@ -317,7 +317,7 @@ def publication_storage_bound(graph, stages, *, bounds):
         return None
     terminals = [node for node in graph.nodes if node.kind == 'terminal']
     ordinary = {'take', 'take_all', 'iter_rows', 'iter_batches', 'count', 'aggregate',
-                'schema', 'columns', 'size_bytes', 'materialize', 'run_stream'}
+                'schema', 'columns', 'size_bytes', 'materialize', 'run_stream', 'run'}
     if (len(terminals) != 1 or terminals[0].kernel.kind not in ordinary
             or any(n.kernel.kind == 'prompt' and n.kernel.configuration.get('response_format') == 'image'
                    for n in graph.nodes)):
