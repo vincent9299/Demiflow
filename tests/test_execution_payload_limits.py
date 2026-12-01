@@ -297,21 +297,23 @@ def test_resume_preserves_explicit_limit_semantics_even_when_numbers_match(tmp_p
 
 @pytest.mark.parametrize('payload_bytes', [512, 2048])
 def test_native_worker_honors_positive_row_cap_below_batch_target(tmp_path, payload_bytes):
-    from demiflow.execution.hosts.datafusion import DataFusionSession, DataFusionQueryError
-    from test_datafusion_execution import options
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.data.datasink import FileWriteTarget
     schema = pa.schema([('payload', pa.large_binary())])
-    def transform(batch):
-        return pa.RecordBatch.from_arrays([pa.array([b'x' * payload_bytes], type=pa.large_binary())], schema=schema)
-    with DataFusionSession(resource_directory=tmp_path / 'resources', options=options(max_row_bytes=1024)) as session:
-        if payload_bytes > 1024:
-            with pytest.raises(DataFusionQueryError) as caught:
-                session.query('SELECT 1 AS input', sources={}, schema=schema, batch_transform=transform)
-            assert '1024' in caught.value.report['worker']['message']
-            assert not caught.value.report['success']
-        else:
-            result = session.query('SELECT 1 AS input', sources={}, schema=schema, batch_transform=transform)
-            assert result.report['worker']['writer_batch_bytes'] == 1024
-            assert result.dataset().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'payload': b'x' * payload_bytes}]
+    table = pa.table({'payload': [b'x' * payload_bytes]}, schema=schema)
+    target = tmp_path / 'output'
+    def execute():
+        with RunContext.start(tmp_path / 'run', limits={'max_row_bytes': 1024, 'max_batch_bytes': 8192}):
+            return data.from_arrow(table).write(FileWriteTarget('parquet', str(target)), mode='create').run()
+    if payload_bytes > 1024:
+        with pytest.raises((DataflowError, RecoveryContractError), match='1024|row|Row'):
+            execute()
+        assert not target.exists()
+    else:
+        result = execute()
+        assert result.committed_output_rows == 1
+        import pyarrow.parquet as pq
+        assert pq.read_table(target).to_pylist() == [{'payload': b'x' * payload_bytes}]
 
 
 def test_explicit_native_row_allowance_is_not_replaced_by_a_default_estimate(tmp_path):

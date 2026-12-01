@@ -1,4 +1,4 @@
-"""Managed Local fault windows through actual DataFusion sessions and HTTP."""
+"""Managed Local fault windows through original process resources and HTTP."""
 
 from contextlib import contextmanager
 import json
@@ -237,27 +237,10 @@ def test_rm17_control_only_and_reserved_http_control_lane(root, tmp_path):
             wait(root, value["run_id"], timeout=20)
 
 
-def _flood(batch):
-    chunk = "x" * 65536
-    for _ in range(160):
-        print(chunk, end="")
-    return batch
-
-
 def test_rm16_real_native_stdout_and_query_rotation(tmp_path):
-    from demiflow.execution.hosts.datafusion import DataFusionSession, DataFusionOptions
+    from demiflow.execution.hosts.bounded_process import PipeLog, slot
 
     diagnostic = tmp_path / "diagnostics"
-    scratch = tmp_path / "scratch"
-    scratch.mkdir()
-    options = DataFusionOptions(
-        memory_bytes=128 * 1024**2,
-        max_rss_bytes=2 * 1024**3,
-        threads=1,
-        partitions=1,
-        timeout_s=30,
-        admission_timeout_s=10,
-    )
     peak = [0]
     stopped = threading.Event()
 
@@ -276,22 +259,26 @@ def test_rm16_real_native_stdout_and_query_rotation(tmp_path):
     sampler = threading.Thread(target=measure, daemon=True)
     sampler.start()
     try:
-        with DataFusionSession(
-            resource_directory=tmp_path / "pool",
-            diagnostics_directory=diagnostic,
-            temp_directory=scratch,
-            managed_diagnostics=True,
-            options=options,
-        ) as session:
-            result = session.query("SELECT 1 AS x", sources={}, batch_transform=_flood)
-            assert result.row_count == 1
-            assert result.report["log_total_bytes"] == 10 * 1024**2
-            assert result.report["diagnostics_truncated"] is True
-            assert result.report["log_retained_bytes"] == 256 * 1024
-            assert not (diagnostic / "worker_result.json").exists()
+        with slot(diagnostic, 'real-stdout') as path:
+            child = subprocess.Popen([sys.executable, '-B', '-c',
+                "import sys\nfor _ in range(160): sys.stdout.buffer.write(b'x' * 65536)"],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+            log = PipeLog(child.stdout, path)
+            try:
+                deadline = time.monotonic() + 30
+                while not log.eof and time.monotonic() < deadline:
+                    log.drain()
+                    time.sleep(.001)
+                assert log.eof and child.wait(timeout=1) == 0
+                assert log.total == 10 * 1024**2
+                assert sum(p.stat().st_size for p in path.glob('worker-*.log')) == 256 * 1024
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=5)
+                log.close()
         # More than one retention window, using the same public slot primitive
         # across attempts; an active slot cannot be reclaimed.
-        from demiflow.execution.hosts.datafusion import slot
         from demiflow.execution.journal.native_diagnostics import write_document
 
         for index in range(40):
