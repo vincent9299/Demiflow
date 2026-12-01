@@ -898,13 +898,16 @@ class RunJournal:
             raise RecoveryContractError('Invalid artifact reference identity')
 
     def release_work_binding(self, fence, *, run_id, action_id, allocation_id, boot_id,
-                             work_id, assignment_epoch, completion_ref, pending):
+                             work_id, assignment_epoch, completion_ref, pending, memory_proof=None):
         """Clear the original work after control and material ownership have drained."""
         from dataclasses import asdict
         from demiflow.execution.contracts.dataflow_errors import DataflowError
         from demiflow.execution.contracts.recovery_contract import document, identity
 
-        completion = asdict(completion_ref)
+        memory = type(completion_ref) is str
+        completion = completion_ref if memory else asdict(completion_ref)
+        if memory != (memory_proof is not None):
+            raise DataflowError('FENCED', 'Memory release lacks original authenticated completion proof')
         released = {'work_id': work_id, 'assignment_epoch': assignment_epoch, 'completion_ref': completion}
         with self.execution_guard(fence) as db:
             row = db.execute('SELECT revision,document FROM runtime_worker_bindings WHERE allocation_id=?',
@@ -928,26 +931,42 @@ class RunJournal:
             origin = json.dumps((allocation_id, boot_id, work_id, assignment_epoch), separators=(',', ':'))
             owner = identity(['work-completion-owner-v1', run_id, action_id, allocation_id, boot_id,
                               work_id, assignment_epoch])
-            root = document(completion).decode()
-            producer_operation = identity(['retain_closure', completion, owner, None])
-            release_operation = identity(['release_closure', completion, owner, None])
-            producer = db.execute(
-                'SELECT members_digest,member_count FROM runtime_artifact_closures '
-                "WHERE operation_id=? AND root_document=? AND owner=? AND worker_origin=? "
-                "AND status='released' AND release_operation_id=? "
-                'AND NOT EXISTS (SELECT 1 FROM runtime_artifact_closure_members WHERE operation_id=?)',
-                (producer_operation, root, owner, origin, release_operation, producer_operation)).fetchone()
-            if producer is None:
-                raise DataflowError('FENCED', 'Work has no exact released producer completion closure')
-            digest, store_id, key = self._artifact_ref_key(completion_ref)
-            if not db.execute(
-                    'SELECT 1 FROM runtime_artifact_closures c WHERE c.store_id=? AND c.digest=? AND c.key=? '
-                    "AND c.root_document=? AND c.worker_origin IS NULL AND c.status='complete' "
-                    'AND c.members_digest=? AND c.member_count=? AND c.member_count > 0 '
-                    'AND (SELECT count(*) FROM runtime_artifact_closure_members WHERE operation_id=c.operation_id) '
-                    '= c.member_count',
-                    (store_id, digest, key, root, *producer)).fetchone():
-                raise DataflowError('FENCED', 'Work completion has no live driver handoff')
+            if memory:
+                from demiflow.execution.journal.chunk_release import check_memory_release
+                check_memory_release(db, memory_proof, action_id=action_id,
+                    partition_id=binding['partition_id'], completion_digest=completion_ref)
+            else:
+                root = document(completion).decode()
+                scoped = db.execute('SELECT p.scope_id,p.status,p.transfer_operation_id,r.operation_id '
+                    'FROM runtime_artifact_scope_producers p JOIN runtime_artifact_scope_roots r '
+                    'ON p.scope_id=r.scope_id AND p.owner=r.owner '
+                    'WHERE p.owner=? AND p.worker_origin=? AND r.root_document=? LIMIT 2',
+                    (owner, origin, root)).fetchall()
+                if scoped:
+                    if len(scoped) != 1 or scoped[0][1] != 'retired' or scoped[0][2] is None:
+                        raise DataflowError('FENCED', 'Chunk completion lacks its original retired producer')
+                    scope, _, transfer, producer_operation = scoped[0]
+                    release_operation = identity(['retire-chunk-producer-root-v1', scope, owner, transfer])
+                else:
+                    producer_operation = identity(['retain_closure', completion, owner, None])
+                    release_operation = identity(['release_closure', completion, owner, None])
+                producer = db.execute(
+                    'SELECT members_digest,member_count FROM runtime_artifact_closures '
+                    "WHERE operation_id=? AND root_document=? AND owner=? AND worker_origin=? "
+                    "AND status='released' AND release_operation_id=? "
+                    'AND NOT EXISTS (SELECT 1 FROM runtime_artifact_closure_members WHERE operation_id=?)',
+                    (producer_operation, root, owner, origin, release_operation, producer_operation)).fetchone()
+                if producer is None:
+                    raise DataflowError('FENCED', 'Work has no exact released producer completion closure')
+                digest, store_id, key = self._artifact_ref_key(completion_ref)
+                if not db.execute(
+                        'SELECT 1 FROM runtime_artifact_closures c WHERE c.store_id=? AND c.digest=? AND c.key=? '
+                        "AND c.root_document=? AND c.worker_origin IS NULL AND c.status='complete' "
+                        'AND c.members_digest=? AND c.member_count=? AND c.member_count > 0 '
+                        'AND (SELECT count(*) FROM runtime_artifact_closure_members WHERE operation_id=c.operation_id) '
+                        '= c.member_count',
+                        (store_id, digest, key, root, *producer)).fetchone():
+                    raise DataflowError('FENCED', 'Work completion has no live driver handoff')
             if db.execute(
                     'SELECT 1 FROM runtime_dataflow_staging s WHERE s.worker_origin=? AND NOT EXISTS '
                     '(SELECT 1 FROM runtime_dataflow_settlements d WHERE d.reservation_id=s.reservation_id)',

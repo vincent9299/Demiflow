@@ -148,9 +148,14 @@ class DataflowScheduler:
             raise DataflowError("INVALID_CONTRACT", "resident_bytes must be a positive int")
         if work.resident_bytes > self._bounds.max_resident_bytes:
             raise DataflowError("BUDGET_EXCEEDED", "work exceeds resident budget")
-        payload_bytes = sum(ref.size_bytes for ref in work.input_refs)
-        if payload_bytes > self._bounds.max_batch_bytes:
-            raise DataflowError("BUDGET_EXCEEDED", "work payload exceeds batch budget")
+        if work.work is not None and work.work.chunk is not None:
+            from ..contracts.chunk_work import validate_chunk_work
+            validate_chunk_work(work.work, action_id=self._action_id, plan_revision=self._physical.plan_revision,
+                stages=self._physical.stages, splits=self._physical.splits, policies=self._physical.chunk_policies)
+        else:
+            payload_bytes = sum(ref.size_bytes for ref in work.input_refs)
+            if payload_bytes > self._bounds.max_batch_bytes:
+                raise DataflowError("BUDGET_EXCEEDED", "work payload exceeds batch budget")
         existing = self._ready_index.get(work.operation_id)
         if existing is not None:
             if existing != work:
@@ -640,8 +645,12 @@ class DataflowScheduler:
         if self._action_id is not None:
             from ..contracts.dataflow_codec import compute_whole_work_id
 
-            if work.work_id != compute_whole_work_id(self._action_id, self._physical.plan_revision,
-                                                     lease.stage_id, work.partition_id):
+            if work.chunk is not None:
+                from ..contracts.chunk_work import validate_chunk_work
+                validate_chunk_work(work, action_id=self._action_id, plan_revision=self._physical.plan_revision,
+                    stages=self._physical.stages, splits=self._physical.splits, policies=self._physical.chunk_policies)
+            elif work.work_id != compute_whole_work_id(self._action_id, self._physical.plan_revision,
+                                                       lease.stage_id, work.partition_id):
                 raise DataflowError('FENCED', 'Work identity differs from the sealed partition')
         previous = self._work_assignments.get(lease.allocation_id)
         if previous is not None:
@@ -758,8 +767,7 @@ class DataflowScheduler:
     # -- E013 complete ----------------------------------------------------
     def complete(self, work_id: str, *, assignment_epoch: int, completion_ref: ArtifactRef) -> None:
         """Release a logical work slot only for its exact cleanup confirmation."""
-        if (type(assignment_epoch) is not int or not 0 < assignment_epoch < 2**63
-                or not isinstance(completion_ref, ArtifactRef)):
+        if type(assignment_epoch) is not int or not 0 < assignment_epoch < 2**63:
             raise DataflowError('INVALID_CONTRACT', 'Logical completion requires epoch and original work evidence')
         released = (work_id, assignment_epoch, completion_ref)
         if released in self._released_works.values():
@@ -769,8 +777,15 @@ class DataflowScheduler:
         allocation = self._allocation_by_work.get(work_id)
         if allocation is None or self._work_assignments[allocation][1] != assignment_epoch:
             raise DataflowError('FENCED', 'Work release does not own an occupied logical slot')
-        if len(self._released_for_phase) >= self._bounds.max_partitions:
-            raise DataflowError('BUDGET_EXCEEDED', 'Unacknowledged work releases exceed the partition budget')
+        work = self._work_assignments[allocation][0]
+        from ..contracts.chunk_work import validate_chunk_work, validate_work_completion_identity
+        policy = (validate_chunk_work(work, action_id=self._action_id, plan_revision=self._physical.plan_revision,
+            stages=self._physical.stages, splits=self._physical.splits, policies=self._physical.chunk_policies)
+            if work.chunk is not None else None)
+        validate_work_completion_identity(completion_ref, chunk_policy=policy)
+        maximum = self._bounds.max_pending_events if self._physical.chunk_policies else self._bounds.max_partitions
+        if len(self._released_for_phase) >= maximum:
+            raise DataflowError('BUDGET_EXCEEDED', 'Unacknowledged work releases exceed the original metadata window')
         if self._execution_shares is not None:
             lease = self.leases[allocation]
             self._execution_shares.complete_work((allocation, lease.boot_id),
@@ -783,7 +798,8 @@ class DataflowScheduler:
     def complete_phase(self, *, receipt_ref: ArtifactRef, completed_work_ids) -> None:
         """Compress released logical work covered by the original phase ACK."""
         members = tuple(completed_work_ids)
-        if (not isinstance(receipt_ref, ArtifactRef) or len(members) > self._bounds.max_partitions
+        maximum = self._bounds.max_pending_events if self._physical.chunk_policies else self._bounds.max_partitions
+        if (not isinstance(receipt_ref, ArtifactRef) or len(members) > maximum
                 or len(set(members)) != len(members) or self._allocation_by_work.keys() & set(members)):
             raise DataflowError('INVALID_CONTRACT', 'Phase ACK does not match released logical work')
         self._released_for_phase.difference_update(members)

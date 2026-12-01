@@ -424,6 +424,12 @@ class _EndpointBase:
                 or work.partition_id not in assignment.lease.partition_ids
                 or not set(work.source_split_ids) <= {split.split_id for split in assignment.source_splits}):
             raise DataflowError('FENCED', 'Work dispatch exceeds the original physical assignment')
+        if work.chunk is not None:
+            from ..contracts.chunk_work import validate_chunk_work
+            if assignment.schema != 'demiflow.dataflow_assignment.v9':
+                raise DataflowError('FENCED', 'Chunk dispatch requires its explicit deployed domain')
+            validate_chunk_work(work, action_id=assignment.action_id, plan_revision=assignment.plan_revision,
+                stages=assignment.stages, splits=assignment.source_splits, policies=assignment.chunk_policies)
         wire = encode_wire(work, type_name='PartitionWork', bounds=assignment.bounds).decode()
         self._work_binding = binding
         self._work_dispatch = dispatch
@@ -438,8 +444,15 @@ class _EndpointBase:
         released = (work_id, assignment_epoch, completion_ref)
         if self._last_released_work == released:
             return
-        if self._work_binding != released[:2] or not isinstance(completion_ref, ArtifactRef):
+        if self._work_binding != released[:2] or self._work_dispatch is None:
             raise DataflowError('FENCED', 'Logical release differs from this endpoint work')
+        from ..contracts.chunk_work import validate_chunk_work, validate_work_completion_identity
+        work, _, _ = self._work_dispatch
+        assignment = self._assignment
+        policy = (validate_chunk_work(work, action_id=assignment.action_id, plan_revision=assignment.plan_revision,
+            stages=assignment.stages, splits=assignment.source_splits, policies=assignment.chunk_policies)
+            if work.chunk is not None else None)
+        validate_work_completion_identity(completion_ref, chunk_policy=policy)
         self._last_released_work = released
         self._work_binding = None
         self._work_dispatch = None

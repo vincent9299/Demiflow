@@ -408,18 +408,30 @@ class DriverJournalService:
             self._leases[lease.allocation_id] = lease
             self._worker_occurrences[(lease.allocation_id, lease.boot_id)] = occurrences
 
-    def release_work(self, lease, *, work_id, assignment_epoch, completion_ref) -> None:
+    def release_work(self, lease, *, work_id, assignment_epoch, completion_ref,
+                     completion=None, released_event=None) -> None:
         """Revoke one released logical work without retiring its physical worker."""
         from demiflow.execution.contracts.dataflow import ArtifactRef, WorkerLease, WORK_COMPLETION_MEDIA
 
         if (type(lease) is not WorkerLease or type(work_id) is not str or len(work_id) != 64
                 or any(char not in '0123456789abcdef' for char in work_id)
                 or type(assignment_epoch) is not int or not 0 < assignment_epoch < 2**63
-                or type(completion_ref) is not ArtifactRef or completion_ref.media_type != WORK_COMPLETION_MEDIA):
-            raise DataflowError('INVALID_CONTRACT', 'Work release requires its exact whole completion reference')
+                or not (type(completion_ref) is str or type(completion_ref) is ArtifactRef
+                        and completion_ref.media_type == WORK_COMPLETION_MEDIA)):
+            raise DataflowError('INVALID_CONTRACT', 'Work release requires its exact completion identity')
         owner = (lease.allocation_id, lease.boot_id, work_id, assignment_epoch)
+        memory_proof = None
+        if type(completion_ref) is str:
+            from demiflow.execution.journal.chunk_release import prepare_memory_release
+            memory_proof = prepare_memory_release(self._journal, bounds=self._bounds, completion=completion,
+                completion_digest=completion_ref, run_id=self._action.context.ref.run_id,
+                action_id=self._action.action_id, attempt=self._action.context.attempt, fence=self._fence,
+                allocation_id=lease.allocation_id, boot_id=lease.boot_id, work_id=work_id,
+                assignment_epoch=assignment_epoch, released_event=released_event)
+        elif completion is not None or released_event is not None:
+            raise DataflowError('INVALID_CONTRACT', 'Artifact release cannot replace its original closure proof')
         try:
-            self._release_work_binding(lease, owner, completion_ref)
+            self._release_work_binding(lease, owner, completion_ref, memory_proof=memory_proof)
         except DataflowError as error:
             if error.code != 'CAPACITY_PENDING' or error.context.get('ownership') != 'staging':
                 raise
@@ -429,9 +441,9 @@ class DriverJournalService:
             from demiflow.execution.storage.staging import recover_staging
 
             recover_staging(self._action, bounds=self._bounds, released_work=owner)
-            self._release_work_binding(lease, owner, completion_ref)
+            self._release_work_binding(lease, owner, completion_ref, memory_proof=memory_proof)
 
-    def _release_work_binding(self, lease, owner, completion_ref):
+    def _release_work_binding(self, lease, owner, completion_ref, *, memory_proof=None):
         _, _, work_id, assignment_epoch = owner
         with self._lock:
             current = self._leases.get(lease.allocation_id)
@@ -441,7 +453,8 @@ class DriverJournalService:
                           for event in self._pending_payloads.values())
             self._journal.release_work_binding(self._fence, run_id=self._action.context.ref.run_id,
                 action_id=self._action.action_id, allocation_id=lease.allocation_id, boot_id=lease.boot_id,
-                work_id=work_id, assignment_epoch=assignment_epoch, completion_ref=completion_ref, pending=pending)
+                work_id=work_id, assignment_epoch=assignment_epoch, completion_ref=completion_ref,
+                pending=pending, memory_proof=memory_proof)
 
     def retire_worker(self, lease):
         """Forget only active authority after original-provider confirmed exit."""

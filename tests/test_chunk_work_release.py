@@ -208,6 +208,12 @@ def test_durable_retirement_requires_actual_same_root_receipt_and_keeps_charges(
             assert db.execute('SELECT status FROM runtime_artifact_scope_producers WHERE scope_id=? AND owner=?',
                               (scope, owner)).fetchone() == ('retired',)
         assert ex.services.store.inspect(ref)
+        # The original logical authority must recognize the scoped retirement,
+        # without asking for a second unscoped release operation.
+        service.register_worker(lease, stage.occurrences, work=w, assignment_epoch=1, business_enabled=False)
+        service.release_work(lease, work_id=wid, assignment_epoch=1, completion_ref=ref)
+        assert service._worker_binding(lease.allocation_id)['work_id'] is None
+        assert amounts(ex, scope)[0] == before and service._leases[lease.allocation_id] == lease
 
 
 def test_whole_original_command_and_closure_release_stay_unchanged(tmp_path):
