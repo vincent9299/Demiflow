@@ -22,7 +22,11 @@ def action_permissions(report):
                          site=dict(path=row['source'], line=row['line'], column=row['column']),
                          arguments={key: value for key, value in row['parameters'].items()
                                     if not (type(value) is dict and set(value) == {'dataset_node'})},
-                         inputs=parents[row['id']], value_inputs=values[row['id']]) for row in report['nodes']]
+                         inputs=parents[row['id']], value_inputs=values[row['id']],
+                         admission=dict(capability=row['capability_fact'],
+                             arguments=row['analysis'].get('stream_arguments', row['normalized_parameters']),
+                             native=row['analysis'].get('native'), operator=row['operator'],
+                             callbacks=row['callbacks'])) for row in report['nodes']]
     actions = []
     for ordinal, reference in enumerate(report['actions'], 1):
         reached, pending = set(), [reference]

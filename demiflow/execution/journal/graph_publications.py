@@ -14,21 +14,35 @@ from demiflow.execution.journal.run_reader import _ReadonlyJournal, _check_deadl
 def _facts(journal, output, report_digest):
     from demiflow.execution.journal.dataflow_stage_facts import stage_binding, iter_graph_write_facts
     from demiflow.execution.seal.sealed_plans import sealed_read_bounds
-    parent, node = output['parent_action_id'], output['occurrence_id']
+    parent = output['parent_action_id']
     grants = journal.source_binding(parent + '-write-target-grants')
     if grants is None:
         return None, None
+    if output.get('publication') == 'graph_write_permission_v1':
+        matches = [(key, grant) for key, grant in grants.items()
+                   if grant['output'].get('permission_ref') == output['permission_ref']]
+        if len(matches) != 1:
+            raise PublicationMismatch('Output permission has no unique original compiled occurrence')
+        node, grant = matches[0]
+        actual = grant['output']
+        if (actual.get('occurrence_id') != node or actual.get('node_id') != node
+                or any(output.get(key) != value for key, value in actual.items()
+                       if key not in {'node_id', 'occurrence_id'})):
+            raise PublicationMismatch('Output permission differs from its sealed host target grant')
+    else:
+        node = output['occurrence_id']
+        actual = output
     grant = grants.get(node)
-    if (grant is None or any(output.get(k) != v for k, v in grant['output'].items())
-            or output['node_id'] != node):
+    if (grant is None or any(actual.get(k) != v for k, v in grant['output'].items())
+            or actual['node_id'] != node):
         raise PublicationMismatch('Output differs from its sealed host target grant')
     if (journal.source_binding(parent + '-dataflow-sealed') is None
             or journal.source_binding(parent + '-identity-bridge') is None):
         return grant, None  # Preparation is not yet an execution/publication fact.
     _, bridge = stage_binding(journal, journal.directory, parent, node, report_digest)
-    if bridge['report_node_id'] != node:
+    if bridge['report_node_id'] != output.get('permission_ref', node):
         raise PublicationMismatch('Graph write report occurrence changed')
-    entries = iter_graph_write_facts(journal, parent, {node: output['commit_scope']}, bounds=sealed_read_bounds())
+    entries = iter_graph_write_facts(journal, parent, {node: actual['commit_scope']}, bounds=sealed_read_bounds())
     return grant, entries
 
 
@@ -43,7 +57,7 @@ def _verified_graph_write(directory, output, *, report_digest, attempt=None,
                               metadata_reader=None):
     """Verify one original ACK, preserving a historical attempt's fixed pointer."""
     from demiflow.execution.outputs.target_grants import verify_write_fact
-    node = output['occurrence_id']
+    node = output.get('permission_ref') or output['occurrence_id']
     before, _, selected = _publication_snapshot(directory, node, attempt, deadline)
     stored = selected.get('recovered_result') or selected.get('result')
     historical = before['current_attempt'] is not None and before['attempt'] != before['current_attempt']
@@ -51,14 +65,15 @@ def _verified_graph_write(directory, output, *, report_digest, attempt=None,
     if historical and pointer is None:
         return None
     journal = _ReadonlyJournal(directory, attempt=before['attempt'], deadline=deadline)
-    _, entries = _facts(journal, output, report_digest)
+    grant, entries = _facts(journal, output, report_digest)
     if entries is None:
         return None
+    actual = grant['output']
     latest = None
     try:
         for entry in entries:
             _check_deadline(deadline)
-            if entry['status'] == 'acked' and (pointer is None or _pointer(output, entry) == pointer):
+            if entry['status'] == 'acked' and (pointer is None or _pointer(actual, entry) == pointer):
                 latest = entry
     finally:
         entries.close()
@@ -70,7 +85,7 @@ def _verified_graph_write(directory, output, *, report_digest, attempt=None,
     if fact is None or fact['status'] != 'acked' or fact['action_id'] != latest['scope_id']:
         raise PublicationMismatch('Graph write lost its original ACK')
     action = observation_action(journal, latest['scope_id'], latest['declaration'])
-    result = verify_write_fact(action, output, latest, fact, require_current_head=require_current_head,
+    result = verify_write_fact(action, actual, latest, fact, require_current_head=require_current_head,
                                deadline=deadline, metadata_reader=metadata_reader, check_deadline=_check_deadline)
     # The selected ACK and prepared proof are immutable. Other nodes may
     # progress while target metadata is read; a global event revision is not
@@ -84,8 +99,8 @@ def _verified_graph_write(directory, output, *, report_digest, attempt=None,
         if (declaration['request']['scope'] != 'whole'
                 and not declaration['batch']['finish']):
             return None
-        return dict(kind='no_effect', write_fact=_pointer(output, latest))
-    return dict(result, action_id=node, write_fact=_pointer(output, latest),
+        return dict(kind='no_effect', write_fact=_pointer(actual, latest))
+    return dict(result, action_id=node, write_fact=_pointer(actual, latest),
                 receipt=latest['receipt'], recording=None, result_kind='result')
 
 
@@ -116,6 +131,7 @@ def admit_graph_write_target(directory, output, *, report_digest, attempt=None, 
     grant, entries = _facts(journal, output, report_digest)
     if entries is None:
         return False
+    actual = grant['output']
     latest = None
     try:
         for entry in entries:
@@ -128,13 +144,13 @@ def admit_graph_write_target(directory, output, *, report_digest, attempt=None, 
         if fact is not None and fact['prepared'] is not None:
             action = observation_action(journal, latest['scope_id'], latest['declaration'])
             try:
-                receipt = inspect_write_fact(action, output, latest, fact, check_stop=lambda: _check_deadline(deadline))
+                receipt = inspect_write_fact(action, actual, latest, fact, check_stop=lambda: _check_deadline(deadline))
             except RecoveryContractError as exc:
                 raise PreparedPublicationUnresolved(str(exc)) from exc
             if receipt is not None:
                 # Still only admission: a prepared effect does not become an ACK.
                 observed = dict(latest, receipt=receipt)
-                result = verify_write_fact(action, output, observed, fact, require_current_head=True,
+                result = verify_write_fact(action, actual, observed, fact, require_current_head=True,
                                   deadline=deadline, metadata_reader=metadata_reader, check_deadline=_check_deadline)
                 if result is not None:
                     return True

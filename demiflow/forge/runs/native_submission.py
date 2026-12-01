@@ -199,8 +199,8 @@ def prepare(root, entry, *, parameters, limits, metadata, declared_outputs=None,
         uri = ws.no_symlinks(Path(output['uri']))
         from demiflow.execution.host.inspection import prepare_write_target
         grant = prepare_write_target(output)
-        # The compiled occurrence owns the target and grant. Explicit names,
-        # catalog metadata and allowed location remain the host's presentation.
+        # A v3 target permission has no compiled occurrence yet. Explicit
+        # names, catalog metadata and allowed location remain host facts.
         declared=declared_by_uri.get(str(uri))
         if declared is not None:
             name,spec=declared
@@ -226,7 +226,7 @@ def prepare(root, entry, *, parameters, limits, metadata, declared_outputs=None,
         if any(type(v) is not str or not v or v!=v.strip() or len(v)>128 for v in info.values()):
             raise ForgeError('Invalid native output metadata')
         outputs[name] = {**info, **output, **location,
-            'action_id': output['parent_action_id'] if sequence else output['node_id'],
+            'action_id': output['permission_ref'] if sequence else output['node_id'],
             'allocation_root': str(uri if uri.parent.exists() else uri.parent),
             'publication': 'graph_write_permission_v1' if sequence else 'graph_write_v1'}
         report['binding']['targets'][str(uri)] = grant

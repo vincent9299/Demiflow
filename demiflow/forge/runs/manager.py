@@ -328,9 +328,13 @@ def prepare(root, entry, *, params, outputs=None, new_outputs=True, limits=None,
 
 
 def _fact_actions(report, outputs):
-    # WriteOp publications keep their compiled node identity, distinct from
-    # the enclosing consumer action. Reserve both original identities upfront.
-    return list(dict.fromkeys([*report['actions'],*(o['action_id'] for o in outputs.values())]))
+    # Reserve original consumers and report publication slots once. A v3
+    # permission is bound to its actual WriteOp occurrence at native admission.
+    contract = report.get('native_contract') or {}
+    permissions = contract.get('permissions')
+    actions = ([row['action_id'] for row in permissions['actions']]
+               if permissions is not None else report['actions'])
+    return list(dict.fromkeys([*actions,*(o['action_id'] for o in outputs.values())]))
 
 
 _OUTPUT_PREFIX_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}(?:/[A-Za-z0-9_-]{1,64}){0,3}$')
@@ -655,7 +659,7 @@ def _describe(run_id, value):
         if status == 'unknown' and state['status'] in ACTIVE and not facts['failed']:
             status = 'writing'
         result = facts['result']
-        if spec.get('publication') == 'graph_write_v1' and (result is None
+        if spec.get('publication') in {'graph_write_v1', 'graph_write_permission_v1'} and (result is None
                 or facts['retained_from_attempt'] is not None and state['status'] in ACTIVE):
             verified = _verified_output(directory(m['root'], run_id), m, spec,
                 attempt=state.get('attempt'), deadline=operation_budget.current_deadline())
@@ -668,7 +672,7 @@ def _describe(run_id, value):
                         report_digest=m['report_digest'], attempt=state.get('attempt'),
                         deadline=operation_budget.current_deadline(), metadata_reader=_output_metadata):
                     status = 'no_effect'
-        if spec.get('publication') == 'graph_write_v1' and result is not None:
+        if spec.get('publication') in {'graph_write_v1', 'graph_write_permission_v1'} and result is not None:
             # The same original verified ACK supplies both views. A stopped
             # attempt must not change when resume later registers this pointer.
             actions.setdefault(spec['action_id'], {})['result'] = result
@@ -1060,7 +1064,7 @@ def _output_metadata(uri, version):
 def _verified_output(target, manifest, output, *, attempt, recover=False,
                      require_current_head=False, deadline=None):
     from demiflow.execution.host.inspection import verify_write_receipt, verify_published_output
-    if output.get('publication') == 'graph_write_v1':
+    if output.get('publication') in {'graph_write_v1', 'graph_write_permission_v1'}:
         from demiflow.execution.host.inspection import verify_graph_write_output
         return verify_graph_write_output(target, output, report_digest=manifest['report_digest'],
             attempt=attempt, recover=recover, require_current_head=require_current_head,
@@ -1088,7 +1092,7 @@ def validate_output_targets(value, *, deadline=None):
     for output in details['outputs']:
         operation_budget.check(deadline)
         ws.no_symlinks(Path(output['uri']))
-        if output.get('publication') == 'graph_write_v1':
+        if output.get('publication') in {'graph_write_v1', 'graph_write_permission_v1'}:
             from demiflow.execution.host.inspection import admit_graph_write_target, prepare_write_target
             if not admit_graph_write_target(target, output, report_digest=manifest['report_digest'],
                     attempt=value['state'].get('attempt'), deadline=deadline, metadata_reader=_output_metadata):
@@ -1422,7 +1426,7 @@ def register_results(root, run_id, *, recover=False, attempt=None, maintenance_d
     for name, output in value['manifest']['outputs'].items():
         projection = value['output_projections'][output['action_id']]
         evidence = projection['evidence']
-        if output.get('publication') == 'graph_write_v1':
+        if output.get('publication') in {'graph_write_v1', 'graph_write_permission_v1'}:
             try:
                 verified = _verified_output(target, value['manifest'], output,
                     attempt=selected, recover=recover, deadline=deadline)

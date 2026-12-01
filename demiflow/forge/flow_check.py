@@ -493,6 +493,41 @@ class FlowChecker:
                 return False
         return True
 
+    def _single_write_receipt(self, node, env, module):
+        """Recognize one actual RunResult ACK selection, not general iteration."""
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id == 'next' and len(node.args) == 1 and not node.keywords):
+            return None
+        iterator = node.args[0]
+        if not (isinstance(iterator, ast.Call) and isinstance(iterator.func, ast.Name)
+                and iterator.func.id == 'iter' and len(iterator.args) == 1 and not iterator.keywords):
+            return None
+        members = iterator.args[0]
+        if not (isinstance(members, ast.Call) and not members.args and not members.keywords
+                and isinstance(members.func, ast.Attribute) and members.func.attr == 'values'
+                and isinstance(members.func.value, ast.Attribute)
+                and members.func.value.attr == 'write_receipts'):
+            return None
+        if any(name in env or name in self.tree.load(module) for name in ('next', 'iter')):
+            self.fail('FL-07', 'Receipt selection requires the original Python builtins', node, module)
+        result = self._expr(members.func.value.value, env, module)
+        if not isinstance(result, Action) or self.node_index[result.node]['kind'] != 'run':
+            self.fail('FL-07', 'Receipt selection requires a native run result', node, module)
+        pending, visited, writes = [result.node], set(), []
+        while pending:
+            identity = pending.pop()
+            if identity in visited:
+                continue
+            visited.add(identity)
+            source = self.node_index[identity]
+            if source['kind'] == 'write':
+                writes.append(identity)
+            if source['kind'] != 'materialize':
+                pending.extend(self.parent_index[identity])
+        if len(writes) != 1 or self.node_index[writes[0]]['parameters']['commit_scope'] != 'whole':
+            self.fail('FL-07', 'Receipt value selection requires one original whole WriteOp', node, module)
+        return RuntimeValue({'runtime_value': {'node': result.node, 'write_ref': writes[0]}}, scalar('write_receipt'))
+
     def _expr(self, node, env, module):
         self.tree.guard()
 
@@ -501,6 +536,9 @@ class FlowChecker:
 
         if isinstance(node, ast.Constant):
             return self.tree.literal(node, module)
+        receipt = self._single_write_receipt(node, env, module)
+        if receipt is not None:
+            return receipt
         if isinstance(node, ast.Name):
             if node.id in env:
                 return self._resolve(env[node.id])
@@ -569,6 +607,15 @@ class FlowChecker:
             )
         if isinstance(node, ast.Subscript):
             parent, key = visit(node.value), visit(node.slice)
+            if isinstance(parent, RuntimeValue) and type(key) is str:
+                reference = parent.expression.get('runtime_value', {})
+                if parent.type == scalar('write_receipt') and key == 'data':
+                    return RuntimeValue(parent.expression, scalar('write_receipt_data'))
+                if parent.type == scalar('write_receipt_data') and key in {'uri', 'committed_version', 'written_rows', 'input_rows'}:
+                    writer = self.node_index[reference['write_ref']]
+                    if key == 'uri':
+                        return writer['parameters']['target']['value']['uri']
+                    return RuntimeValue({'runtime_value': {**reference, 'field': key}}, scalar('int'))
             if isinstance(parent, RuntimeValue) and isinstance(node.slice, ast.Constant):
                 ref = parent.expression.get('runtime_value')
                 if ref is not None and set(ref) == {'node'} and type(key) is int and key == 0:
@@ -1138,7 +1185,16 @@ class FlowChecker:
             if isinstance(version, RuntimeValue):
                 reference = version.expression.get('runtime_value', {})
                 receipt_origin = self.node_index.get(reference.get('node'))
-                if (set(version.expression) != {'runtime_value'} or reference.get('field') != 'committed_version'
+                if set(reference) == {'node', 'write_ref', 'field'}:
+                    producer = receipt_origin
+                    receipt_origin = self.node_index.get(reference['write_ref'])
+                    if (producer is None or producer['kind'] != 'run' or receipt_origin is None
+                            or receipt_origin['kind'] != 'write' or reference['field'] != 'committed_version'
+                            or receipt_origin['parameters']['target']['value']['uri'] != uri
+                            or runtime_values != {producer['id']}
+                            or self._runtime_values({k: v for k, v in values.items() if k != 'version'})):
+                        self.fail('FL-05', 'Derived table version requires its matching original run write receipt', node, module)
+                elif (set(version.expression) != {'runtime_value'} or reference.get('field') != 'committed_version'
                         or receipt_origin is None or receipt_origin['kind'] != 'write_table'
                         or receipt_origin['parameters']['uri'] != uri or runtime_values != {receipt_origin['id']}
                         or self._runtime_values({k: v for k, v in values.items() if k != 'version'})):

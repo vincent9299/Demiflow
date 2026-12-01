@@ -169,7 +169,8 @@ def test_readonly_native_inspection_captures_first_graph_and_pins_later_permissi
         metadata={}, inspector_op=lambda *args, **kwargs: deepcopy(report))
     output = next(iter(outputs.values()))
     assert output['publication'] == 'graph_write_permission_v1'
-    assert output['action_id'] == 'action-2' and 'occurrence_id' not in output
+    assert output['parent_action_id'] == 'action-2' and output['action_id'] == output['permission_ref']
+    assert 'occurrence_id' not in output
     grant = prepared['binding']['targets'][output['uri']]
     assert grant['baseline'] is None and grant['output']['permission_ref'] == output['permission_ref']
     assert not Path(output['uri']).exists()

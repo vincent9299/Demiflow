@@ -751,6 +751,7 @@
       "permissions": "record:ActionPermissions"
     },
     "record:PassiveDeclaration": {
+      "admission": "opaque:passive_admission",
       "api": "value",
       "arguments": "opaque:wiring_arguments",
       "id": "value",

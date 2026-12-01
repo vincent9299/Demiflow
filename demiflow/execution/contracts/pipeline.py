@@ -296,13 +296,20 @@ def validate_action_permissions(value):
         raise ValueError('Managed action permission input exceeds its bound')
     indexed, edges = {}, 0
     for row in declarations:
-        if type(row) is not dict or set(row) != {'id', 'api', 'kind', 'role', 'site', 'arguments', 'inputs', 'value_inputs'}:
+        if type(row) is not dict or set(row) != {'id', 'api', 'kind', 'role', 'site', 'arguments', 'inputs', 'value_inputs', 'admission'}:
             raise ValueError('Invalid passive API declaration')
         if (any(type(row[key]) is not str or not 1 <= len(row[key]) <= 512
                 for key in ('id', 'api', 'kind', 'role')) or row['id'] in indexed
                 or type(row['arguments']) is not dict
                 or any(type(row[key]) is not list or len(row[key]) > 1024 for key in ('inputs', 'value_inputs'))):
             raise ValueError('Invalid passive API identity/arguments')
+        admission = row['admission']
+        if (type(admission) is not dict or set(admission) != {
+                'capability', 'arguments', 'native', 'operator', 'callbacks'}
+                or type(admission['capability']) is not dict or type(admission['arguments']) is not dict
+                or type(admission['callbacks']) is not dict
+                or admission['operator'] is not None and type(admission['operator']) is not dict):
+            raise ValueError('Invalid original passive admission facts')
         site = row['site']
         if (type(site) is not dict or set(site) != {'path', 'line', 'column'}
                 or type(site['path']) is not str or not 1 <= len(site['path']) <= 4096

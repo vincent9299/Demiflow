@@ -88,7 +88,7 @@ def prepare_write_target(output):
     return dict(output=output, baseline=baseline)
 
 
-def bind_write_grants(action, outputs, targets):
+def bind_write_grants(action, outputs, targets, *, permission_refs=None):
     """Keep prepared host grants in the original action's source-binding ledger."""
     if targets is None:
         prior = action.context.journal.source_binding(action.action_id + '-write-target-grants')
@@ -99,11 +99,51 @@ def bind_write_grants(action, outputs, targets):
     grants = {}
     for output in outputs:
         grant = targets[output['uri']]
-        if type(grant) is not dict or set(grant) != {'output', 'baseline'} or grant['output'] != output:
+        expected = ({**output, 'permission_ref': permission_refs[output['occurrence_id']]}
+                    if permission_refs is not None else output)
+        if type(grant) is not dict or set(grant) != {'output', 'baseline'} or grant['output'] != expected:
             raise DataflowError('FENCED', 'Host write grant differs from its original declaration')
         grants[output['occurrence_id']] = grant
     document(grants, action.context.limits['max_control_bytes'])
     action.context.journal.bind_source(action.context.fence, action.action_id + '-write-target-grants', grants)
+
+
+def completed_write_values(journal, result):
+    """Project permitted scalar values from the original parent/occurrence ACKs.
+
+    No target inspection or publication happens here. A no-effect ACK remains a
+    valid completion but supplies no table version for a later read.
+    """
+    from demiflow.execution.journal.dataflow_stage_facts import confirmed_write_receipts
+    from demiflow.execution.seal.sealed_plans import sealed_read_bounds
+    from demiflow.lance.model import LanceWriteReceipt
+    grants = journal.source_binding(result.action_id + '-write-target-grants') or {}
+    occurrences = {}
+    for occurrence, grant in grants.items():
+        output = grant['output']
+        if (output.get('occurrence_id') != occurrence or output.get('node_id') != occurrence
+                or output.get('parent_action_id') != result.action_id or 'permission_ref' not in output):
+            raise DataflowError('FENCED', 'Run receipt has no original sequential target binding')
+        occurrences[occurrence] = output['commit_scope']
+    actual = thaw_json(result.write_receipts)
+    confirmed = confirmed_write_receipts(journal, result.action_id, occurrences, bounds=sealed_read_bounds())
+    if set(actual) != set(grants) or actual != confirmed:
+        raise DataflowError('FENCED', 'Run receipts differ from the original parent/occurrence ACKs')
+    values = {}
+    for occurrence, receipt in confirmed.items():
+        output = grants[occurrence]['output']
+        if (output['target_kind'] != 'lance_whole' or receipt['status'] != 'committed'
+                or receipt['data'].get('no_effect')):
+            continue
+        parsed = LanceWriteReceipt.from_dict(receipt['data'])
+        if parsed.uri != output['uri']:
+            raise DataflowError('FENCED', 'Run receipt changed its permitted target')
+        reference = output['permission_ref']
+        if reference in values:
+            raise DataflowError('FENCED', 'Receipt permission is not a unique original occurrence')
+        values[reference] = {name: getattr(parsed, name)
+                            for name in ('committed_version', 'written_rows', 'input_rows')}
+    return values
 
 
 def check_write_grant(run, action_id, occurrence, binding, *, kind):

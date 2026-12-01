@@ -15,11 +15,30 @@ from demiflow.forge.flow_check import FlowChecker
 from demiflow.forge.platform import inspect_modules, LIMITS
 from demiflow.forge.runs.manager import DEFAULT_LIMITS
 from test_forge_native_semantics import native
+from contextlib import contextmanager, nullcontext
+from demiflow.execution.host.control import NativeExecution, RunContext, local_execution
+from test_managed_sequential_execution import prepare_flow
+
+
+@contextmanager
+def sequential_native(tmp_path):
+    with RunContext(tmp_path / 'sequence-run', limits=DEFAULT_LIMITS), local_execution(
+            worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows']):
+        yield
+
+
+def sequence(tmp_path, catalog, minimum, body, *, record=lambda *event: None):
+    module, arguments, contract, view, grants = prepare_flow(tmp_path, catalog, minimum, body=body)
+    checked = NativeExecution(contract=contract,
+        **{key: view[key] for key in ('nodes', 'edges', 'actions', 'operators')},
+        source_root=tmp_path, resource_root=tmp_path, limits=DEFAULT_LIMITS,
+        targets=grants, report_digest='a' * 64, record=record, check_stop=lambda: None)
+    return module, arguments, checked
 
 
 @pytest.fixture(scope='module')
 def catalog():
-    result = inspect_modules(['demiflow.data'], Path(data.__file__).resolve().parents[1], LIMITS)
+    result = inspect_modules(['demiflow.data', 'demiflow.lance'], Path(data.__file__).resolve().parents[1], LIMITS)
     assert result['inspection_complete'], result['diagnostics']
     return result
 
@@ -43,25 +62,20 @@ def fixture(tmp_path, catalog, *, minimum=1, body=None):
 
 @pytest.mark.parametrize('minimum', [1, 3])
 def test_query_guard_checks_actual_values_before_commit(tmp_path, catalog, minimum):
-    path, report, arguments = fixture(tmp_path, catalog, minimum=minimum)
-    assert report['status'] == 'checked', report['diagnostics']
-    assert len(report['value_edges']) == 1 and len(report['action_edges']) == 2
-    spec = importlib.util.spec_from_file_location('flows.values', path)
-    flow = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(flow)
+    body = ('    rows = data.range(2)\n'
+        '    total = rows.count().take_all(max_rows=1, max_bytes=65536)[0]["count"]\n'
+        '    if total < minimum:\n'
+        '        raise ValueError("insufficient rows")\n'
+        '    return rows.write(LanceWriteSpec(target, mode="create"), mode="create").run()\n')
     events = []
-    checked = CheckedExecution(**{key: report[key] for key in ('nodes', 'edges', 'actions', 'operators')}, source_root=tmp_path,
-                               limits=DEFAULT_LIMITS, record=lambda *args: events.append(args), check_stop=lambda: None)
-    if minimum == 3:
-        with pytest.raises(ValueError, match='insufficient rows'), native(tmp_path), checked.bind_context():
-            flow.run(**arguments)
-        assert not Path(arguments['target']).exists()
-        assert [event[1] for event in events] == ['intent', 'value', 'intent', 'failed']
-    else:
-        with native(tmp_path), checked.bind_context():
-            receipt = flow.run(**arguments)
-        assert receipt.written_rows == 2
-        assert events[1][2] == {'value': [{'count': 2}]}
+    flow, arguments, checked = sequence(tmp_path, catalog, minimum, body, record=lambda *event: events.append(event))
+    expectation = pytest.raises(ValueError, match='insufficient rows') if minimum == 3 else nullcontext()
+    with expectation, sequential_native(tmp_path), checked.bind_context():
+        result = flow.run(**arguments)
+        assert result.committed_output_rows == 2
+    assert ('action-1', 'consumed', {'rows': 1}) in events
+    assert Path(arguments['target']).exists() == (minimum == 1)
+    assert [e[0] for e in events if e[1] == 'intent'] == (['action-1'] if minimum == 3 else ['action-1', 'action-2'])
 
 
 @pytest.mark.parametrize('columns,exact,valid', [(['x'], True, True), (['absent'], True, False), (['x', 'extra'], False, False)])
@@ -248,38 +262,27 @@ def test_reducer_actual_state_is_checked_on_each_step(tmp_path, catalog, monkeyp
 
 @pytest.mark.parametrize('drift', [False, True])
 def test_read_after_commit_uses_receipt_version(tmp_path, catalog, monkeypatch, drift):
-    body = ('    receipt = rows.write_lance(target, mode="create", return_receipt=True)\n'
-            '    committed = data.read_lance(receipt.uri, version=receipt.committed_version)\n'
-            '    total = committed.count().take_all(max_rows=1, max_bytes=65536)[0]["count"]\n'
-            '    data.require(total == receipt.written_rows, "receipt mismatch")\n')
-    path, report, arguments = fixture(tmp_path, catalog, body=body)
-    assert report['status'] == 'checked', report['diagnostics']
-    assert any(n['kind'] == 'read_table' and isinstance(n['parameters']['version'], dict) for n in report['nodes'])
-    spec = importlib.util.spec_from_file_location('flows.values', path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    body = ('    written = data.range(2).write(LanceWriteSpec(target, mode="create"), mode="create").run()\n'
+        '    receipt = next(iter(written.write_receipts.values()))\n'
+        '    committed = data.read_lance(receipt["data"]["uri"], version=receipt["data"]["committed_version"])\n'
+        '    total = committed.count().take_all(max_rows=1, max_bytes=65536)[0]["count"]\n'
+        '    if total != receipt["data"]["written_rows"]:\n'
+        '        raise ValueError("receipt mismatch")\n'
+        '    return total\n')
+    events = []
+    module, arguments, checked = sequence(tmp_path, catalog, 1, body, record=lambda *event: events.append(event))
     if drift:
         original = data.read_lance
         def wrong(uri, **kwargs):
-            if uri == arguments['target']:
-                kwargs['version'] += 1
-            return original(uri, **kwargs)
+            return original(uri, **{**kwargs, 'version': kwargs['version'] + 1})
         monkeypatch.setattr(data, 'read_lance', wrong)
-    events = []
-    checked = CheckedExecution(**{key: report[key] for key in ('nodes', 'edges', 'actions', 'operators')}, source_root=tmp_path,
-                               limits=DEFAULT_LIMITS, record=lambda *event: events.append(event), check_stop=lambda: None)
-    with native(tmp_path):
-        if drift:
-            with pytest.raises(RuntimeContractError, match='version'):
-                with checked.bind_context():
-                    module.run(**arguments)
-            # A later read failure cannot erase the earlier actual commit.
-            assert lance.dataset(arguments['target']).version == 1
-            assert any(e[1] == 'receipt' for e in events)
-        else:
-            with checked.bind_context():
-                module.run(**arguments)
-            assert [event[1] for event in events] == ['intent', 'receipt', 'intent', 'value', 'intent', 'value']
+    expectation = pytest.raises(DataflowError, match='source differs') if drift else nullcontext()
+    with expectation, sequential_native(tmp_path), checked.bind_context():
+        assert module.run(**arguments) == 2
+    # The later read cannot erase or repeat the original actual commit.
+    assert lance.dataset(arguments['target']).version == 1
+    assert any(e[0:2] == ('action-1', 'consumed') for e in events)
 
 
 def test_count_cannot_forge_a_table_version(tmp_path, catalog):
@@ -374,17 +377,11 @@ def test_bounded_summary_never_truncates_and_can_be_written(tmp_path, catalog, b
 
 
 def test_summary_row_can_combine_runtime_counts_and_config(tmp_path, catalog):
-    body = ('    total = rows.count().take_all(max_rows=1, max_bytes=65536)[0]["count"]\n'
+    body = ('    total = data.range(2).count().take_all(max_rows=1, max_bytes=65536)[0]["count"]\n'
             '    summary = data.from_items([{"total": total, "remaining": total - minimum, "label": "summary"}])\n'
-            '    return summary.write_lance(target, mode="create", return_receipt=True)\n')
-    path, report, arguments = fixture(tmp_path, catalog, body=body)
-    assert report['status'] == 'checked', report['diagnostics']
-    spec = importlib.util.spec_from_file_location('flows.values', path)
-    flow = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(flow)
-    checked = CheckedExecution(**{key: report[key] for key in ('nodes', 'edges', 'actions', 'operators')}, source_root=tmp_path,
-                               limits=DEFAULT_LIMITS, record=lambda *event: None, check_stop=lambda: None)
-    with native(tmp_path), checked.bind_context():
+            '    return summary.write(LanceWriteSpec(target, mode="create"), mode="create").run()\n')
+    flow, arguments, checked = sequence(tmp_path, catalog, 1, body)
+    with sequential_native(tmp_path), checked.bind_context():
         flow.run(**arguments)
     assert lance.dataset(arguments['target']).to_table().to_pylist() == [{'total': 2, 'remaining': 1, 'label': 'summary'}]
 

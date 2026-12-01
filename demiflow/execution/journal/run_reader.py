@@ -673,9 +673,25 @@ class RunReader:
             raise RunReadError('Invalid recorded result reference')
         if result is not None and result.get('write_fact') is not None:
             pointer = result['write_fact']
-            if (type(pointer) is not dict or set(pointer) != {'parent_action_id', 'occurrence_id', 'scope_id', 'commit_id', 'ordinal'}
-                    or pointer['occurrence_id'] != action_id):
+            if type(pointer) is not dict or set(pointer) != {'parent_action_id', 'occurrence_id', 'scope_id', 'commit_id', 'ordinal'}:
                 raise RunReadError('Invalid original graph-write result pointer')
+            occurrence = pointer['occurrence_id']
+            if occurrence != action_id:
+                # A v3 report permission is not a compiled occurrence. Only
+                # the original, immutable target grant may bind those names;
+                # never infer this from a URI, a result pointer or existence.
+                binding = self.db.execute('SELECT substr(CAST(document AS BLOB),1,?) '
+                    'FROM runtime_sources WHERE action_id=?',
+                    (MAX_DOCUMENT_BYTES + 1, pointer['parent_action_id'] + '-write-target-grants')).fetchone()
+                if binding is None or len(binding[0]) > MAX_DOCUMENT_BYTES:
+                    raise RunReadError('Graph-write report permission has no original target grant')
+                grants = _bounded_object(binding[0])
+                grant = grants.get(occurrence) if type(grants) is dict else None
+                output = grant.get('output') if type(grant) is dict else None
+                if (type(output) is not dict or output.get('permission_ref') != action_id
+                        or output.get('occurrence_id') != occurrence or output.get('node_id') != occurrence
+                        or output.get('parent_action_id') != pointer['parent_action_id']):
+                    raise RunReadError('Graph-write report permission differs from its original occurrence')
             fact = _ReadonlyJournal._commit(self.db, pointer['commit_id'])
             row = self.db.execute('SELECT parent_action_id,substr(CAST(declaration AS BLOB),1,65537) '
                 'FROM runtime_commit_scopes WHERE scope_id=?', (pointer['scope_id'],)).fetchone()
@@ -684,7 +700,7 @@ class RunReader:
             scope = _bounded_object(row[1])
             if (fact is None or fact['status'] != 'acked' or fact['action_id'] != pointer['scope_id']
                     or scope is None or scope.get('schema') != 'demiflow.write.v1'
-                    or scope.get('node_id') != action_id or scope['request']['ordinal'] != pointer['ordinal']):
+                    or scope.get('node_id') != occurrence or scope['request']['ordinal'] != pointer['ordinal']):
                 raise RunReadError('Graph-write result has no matching original ACK')
             evidence = dict(kind='graph_write', attempt=retained or selected_attempt, **pointer)
         current_state = self.document('execution_state', _STATE_BYTES) or {}
