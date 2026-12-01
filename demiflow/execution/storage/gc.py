@@ -311,15 +311,15 @@ class _Trace:
         if self.steps > self.maximum * 256 or self.bytes > self.bounds.max_spill_bytes:
             raise _TraceBudget('Complete root trace exceeds scan budget')
 
-    def decode(self, raw):
-        self._admit_decode(raw)
+    def decode(self, raw, *, retained=0):
+        self._admit_decode(raw, retained=retained)
         return json.loads(raw)
 
-    def _admit_decode(self, raw):
+    def _admit_decode(self, raw, *, retained=0):
         # Bound Python container/string amplification *before* json.loads.
         # This is collector metadata, not the business row/batch admission.
         maximum = self.bounds.max_resident_bytes // 4
-        estimate = 8 * len(raw)
+        estimate = retained + 8 * len(raw)
         if estimate > maximum:
             raise _TraceBudget('JSON carrier exceeds collector decode workspace')
         depth_limit = min(64, self.bounds.max_depth)
@@ -693,7 +693,8 @@ class _Trace:
                 for chunk in store.read(ref, max_bytes=max(1, ref.size_bytes)):
                     self.check(len(chunk))
             elif media in (RECORD_FRAMES_MEDIA_TYPE, RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA):
-                from ..contracts.record_codec import iter_record_dependencies, read_chunk_bytes, line_limit
+                from ..contracts.record_codec import (iter_record_dependencies, read_chunk_bytes, line_limit,
+                                                       metadata_bytes, admit_workspace)
                 resident = self.bounds.max_resident_bytes // 4
                 chunk_bytes = read_chunk_bytes(self.bounds, resident)
                 # The original store iterator can hold its preceding chunk
@@ -709,7 +710,8 @@ class _Trace:
                 sidecar = False
                 frames = iter_record_dependencies(chunks(), self.bounds,
                     max_bytes=ref.size_bytes, max_rows=ref.size_bytes,
-                    resident_bytes=decode_resident, max_line_bytes=maximum_line)
+                    resident_bytes=decode_resident, max_line_bytes=maximum_line,
+                    allow_target=media != RECORD_FRAMES_MEDIA_TYPE)
                 try:
                     for original, materials, legacy, has_sidecar in frames:
                         self.check()
@@ -719,7 +721,14 @@ class _Trace:
                         if legacy is not None:
                             if len(legacy) > self.bounds.max_control_bytes:
                                 raise _TraceBudget('Legacy queue delivery reference exceeds its bound')
-                            value = self.decode(legacy.encode())
+                            # The suspended frame reader still owns its chunk,
+                            # empty pending buffer and returned reference facts.
+                            # Admit the UTF-8 copy before constructing it, then
+                            # retain those same owners during the old JSON read.
+                            held = 3 * chunk_bytes + 512 + metadata_bytes((original, materials, legacy))
+                            admit_workspace(held + 4 * len(legacy) + 64, self.bounds,
+                                            resident_bytes=resident)
+                            value = self.decode(legacy.encode(), retained=held)
                             if type(value) is not dict or set(value) != _REF_FIELDS:
                                 raise UnprovenGC('Legacy queue delivery reference has an unknown shape')
                             self.add(value)
