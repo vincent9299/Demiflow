@@ -168,7 +168,7 @@ class FitDependencies:
         node, = (node for node in self.graph.nodes if node.occurrence_id == occurrence)
         if node.kernel.kind != 'WriteOp':
             raise DataflowError('INVALID_CONTRACT', 'Model retention requires a sealed write occurrence')
-        if node.kernel.configuration['target_kind'] not in ('lance_whole', 'lance_schema_merge'):
+        if node.kernel.configuration['target_kind'] not in ('lance_whole', 'lance_schema_merge', 'lance_batch'):
             return {}
         parents = {}
         for edge in self.graph.edges:
