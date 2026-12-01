@@ -68,6 +68,7 @@ GUARDS = (
     'tests/test_checkpoint_rpc_read_admission.py',
     'tests/test_independent_source_residency.py',
     'tests/test_source_domain_candidates.py',
+    'tests/test_whole_replica_targets.py',
     'tests/test_incremental_suffix_capabilities.py',
     'tests/test_runtime_v3_codec_profile_groups.py',
     'tests/test_stream_threads.py',

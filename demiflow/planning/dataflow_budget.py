@@ -387,7 +387,10 @@ def allocate_workspace_slack(graph, floor_graph, stages, residency, *, hosts, bo
     for ids in residency.simultaneous_groups:
         group = [by_id[name] for name in ids]
         def replicas(stage):
-            return min(len(stage.partitions), stage.replica_target) if len(group) == 1 else len(stage.partitions)
+            count = min(len(stage.partitions), stage.replica_target)
+            if len(group) > 1 and count != len(stage.partitions):
+                raise _error('INVALID_CONTRACT', 'Whole codec slack requires finalized actual replica targets')
+            return count
         footprint = sum(max(s.resident_bytes, s.profile.requests['memory_bytes']) * replicas(s) for s in group)
         # Aggregate cluster headroom may strand an indivisible worker. Only
         # grow optional windows from room safe under any existing placement.

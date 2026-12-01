@@ -504,7 +504,34 @@ def _source_hosts(hosts, occurrences, source_domains):
     return tuple(host for host in hosts if required <= set(host.source_domains))
 
 
-def _prove_host_groups(ordered_components, *, hosts, source_domains, transport_groups=None):
+def _resident_replicas(stage, group, *, chunk_stages=()):
+    """Count the actual whole cohort; only isolated stages have proven waves."""
+    if len(group) == 1:
+        return min(len(stage.partitions), stage.replica_target)
+    required = len(stage.partitions)
+    # Chunk W/instance scheduling has its own sealed proof. This whole-work
+    # constraint must not rewrite that domain's target or pending-work bound.
+    if stage.stage_id not in chunk_stages and required > stage.replica_max:
+        raise _error('RESOURCE_INFEASIBLE', 'Whole memory cohort exceeds the original replica ceiling',
+                     resource='replica_max', required=required, available=stage.replica_max,
+                     group_first_stage=group[0].stage_id, group_size=len(group), stage_id=stage.stage_id)
+    return required
+
+
+def _seal_whole_replica_targets(stages, residency):
+    """Freeze actual whole-cohort concurrency before optional grant allocation."""
+    by_id = {stage.stage_id: stage for stage in stages}
+    targets = {}
+    for ids in residency.simultaneous_groups:
+        group = tuple(by_id[key] for key in ids)
+        if len(group) > 1:
+            targets.update((stage.stage_id, _resident_replicas(stage, group)) for stage in group)
+    return tuple(replace(stage, replica_target=targets[stage.stage_id])
+                 if stage.stage_id in targets and stage.replica_target != targets[stage.stage_id]
+                 else stage for stage in stages)
+
+
+def _prove_host_groups(ordered_components, *, hosts, source_domains, transport_groups=None, chunk_stages=()):
     # A cluster sum cannot prove that one real instance fits on any real host,
     # nor that all fused source capabilities coexist on that host. This is a
     # conservative deterministic packing witness, not a placement authority.
@@ -522,7 +549,7 @@ def _prove_host_groups(ordered_components, *, hosts, source_domains, transport_g
                 if set(_isolation_tokens(stage.profile)) <= set(host.isolation_capabilities)))
             need = (stage.profile.requests['cpu_millis'],
                     max(stage.resident_bytes, stage.profile.requests['memory_bytes']), gpu_count(stage.profile))
-            count = min(len(stage.partitions), stage.replica_target) if len(group) == 1 else len(stage.partitions)
+            count = _resident_replicas(stage, group, chunk_stages=chunk_stages)
             demands.extend((eligible, need, stage.stage_id, index, required_domains) for index in range(count))
         bundles = {}
         for demand in demands:
@@ -581,6 +608,8 @@ def solve_residency(
     for key, chunk in chunk_policies.items():
         if not isinstance(chunk, ChunkPolicy) or key != chunk.domain_id:
             raise _error('INVALID_CONTRACT', 'Residency chunk policy must bind its original domain')
+    chunk_occurrences = {occ for chunk in chunk_policies.values() for occ in chunk.occurrences}
+    chunk_stages = {stage.stage_id for stage in stages if chunk_occurrences.intersection(stage.occurrences)}
     for exchange in exchanges:
         if exchange.chunk_domain_id is not None:
             chunk = chunk_policies.get(exchange.chunk_domain_id)
@@ -635,7 +664,7 @@ def solve_residency(
     for group in ordered_components:
         # Only an isolated stage can cycle partitions. A memory-connected
         # cohort still needs every live producer and consumer simultaneously.
-        count = lambda s: min(len(s.partitions), s.replica_target) if len(group) == 1 else len(s.partitions)
+        count = lambda s: _resident_replicas(s, group, chunk_stages=chunk_stages)
         if max_active_workers is not None and sum(count(s) for s in group) > max_active_workers:
             raise _error("RESOURCE_INFEASIBLE", "memory-connected group exceeds active worker budget",
                          resource="max_active_workers", required=sum(count(s) for s in group),
@@ -680,7 +709,7 @@ def solve_residency(
     gpu_capacity = sum(host.logical_resources.get("gpu", 0.0) for host in hosts)
     isolation: set[str] = set()
     for group in ordered_components:
-        count = lambda s: min(len(s.partitions), s.replica_target) if len(group) == 1 else len(s.partitions)
+        count = lambda s: _resident_replicas(s, group, chunk_stages=chunk_stages)
         cpu_needed = sum(s.profile.requests["cpu_millis"] * count(s) for s in group)
         memory_needed = sum(s.profile.requests["memory_bytes"] * count(s) for s in group)
         gpu_needed = sum(gpu_count(s.profile) * count(s) for s in group)
@@ -704,7 +733,7 @@ def solve_residency(
 
     from demiflow.execution.contracts.transport_requirements import transport_stage_groups
     _prove_host_groups(ordered_components, hosts=hosts, source_domains=source_domains,
-                       transport_groups=transport_stage_groups(stages, exchanges))
+                       transport_groups=transport_stage_groups(stages, exchanges), chunk_stages=chunk_stages)
 
     return ResidencyPlan(
         simultaneous_groups=tuple(simultaneous),
@@ -1210,8 +1239,10 @@ def _narrower_source_plan(graph, snapshots, splits, selected, arguments):
     counts = {}
     for split in splits:
         counts[split.source_id] = counts.get(split.source_id, 0) + 1
-    width = min(max(counts.values(), default=1), policy.max_replicas,
-                policy.max_active_workers or policy.max_replicas)
+    # The full proposal retains logical P, even above simultaneous replicas.
+    # Start from that actual width; pre-capping then halving skipped the widest
+    # legal candidate when a replica ceiling first forced a whole-cohort split.
+    width = max(counts.values(), default=1)
     best, parked = None, (_parked_edges(selected) if selected is not None else None)
     while width > 1 and parked != 0:
         width //= 2
@@ -1714,6 +1745,7 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
                 _allow_specialized_relations=_allow_specialized_relations,
                 _measured_relational=_measured_relational, _source_width=_source_width,
                 _ordered_finite=True, source_domains=source_domains)
+    stages = _seal_whole_replica_targets(stages, residency)
     stages, reserved = allocate_workspace_slack(declared_graph, graph, stages, residency,
                                                 hosts=hosts, bounds=bounds, source_domains=source_domains)
     # Validate the exact grants and the original (not floor) publication contract.
