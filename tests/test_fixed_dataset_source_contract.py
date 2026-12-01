@@ -1,5 +1,5 @@
-from training_capacity import managed_training_capacity
 """One passive source contract through schema, capture, fixed facts and real training."""
+from training_capacity import managed_training_capacity
 from dataclasses import replace
 import json
 import os

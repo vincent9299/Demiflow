@@ -1,6 +1,6 @@
-from training_capacity import managed_training_capacity
 """End-to-end and contract tests for the zero-internal-import public trainer API."""
 from __future__ import annotations
+from training_capacity import managed_training_capacity
 
 from dataclasses import replace
 import json

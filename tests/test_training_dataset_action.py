@@ -1,5 +1,5 @@
-from training_capacity import managed_training_capacity
 """Exercise job value edges through public Dataset actions and real Lance writes."""
+from training_capacity import managed_training_capacity
 import pyarrow as pa
 import pytest
 
