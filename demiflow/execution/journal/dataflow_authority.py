@@ -201,7 +201,7 @@ class DriverJournalService:
             from demiflow.execution.contracts.control_memory import ControlMemory, FAILURE_REPLY_BYTES, SMALL_REPLY_BYTES, json_memory
             body = json_memory(event.payload, maximum=self._control_budget.capacity_bytes)
             completion = event.kind in {'request_share_return', 'execution_share_return'}
-            reply = SMALL_REPLY_BYTES if shared and not completion else FAILURE_REPLY_BYTES
+            reply = SMALL_REPLY_BYTES if shared else FAILURE_REPLY_BYTES
             demand = ControlMemory(body + 8192, 4 * body, reply, completion)
         hold = self._control_budget.acquire(
             ('journal', self._action.action_id, event.operation_id), demand.peak_bytes,
@@ -226,12 +226,13 @@ class DriverJournalService:
         return self._control_budget is not None
 
     def _failure_reply(self, event, error):
-        from demiflow.execution.contracts.dataflow_failures import failure_memory_bound, failure_payload
+        from demiflow.execution.contracts.dataflow_failures import failure_code, failure_memory_bound, failure_payload
         budget = self._control_budget
         hold = self._control_holds.get(event.operation_id)
-        if budget is not None and 'failure' in budget.capacities and hold is not None and hold.lane != 'completion':
+        fallback = 'UNKNOWN_EFFECT' if failure_code(error) == 'UNKNOWN_EFFECT' else 'BUDGET_EXCEEDED'
+        if budget is not None and 'failure' in budget.capacities and hold is not None:
             size = failure_memory_bound(error)
-            if event.operation_id in self._control_inline_executing:
+            if hold.lane == 'completion' or event.operation_id in self._control_inline_executing:
                 # The actual K3 path uses submit. Preserve the old direct port
                 # for trusted callers without ever blocking their driver pump.
                 try:
@@ -240,14 +241,14 @@ class DriverJournalService:
                     admitted = False
                 if not admitted:
                     return ControlReply(operation_id=event.operation_id, status='error', payload=None,
-                                        payload_ref=None, error_code='BUDGET_EXCEEDED')
+                                        payload_ref=None, error_code=fallback)
             else:
                 try:
                     failure = budget.acquire_failure(
                         ('failure', self._action.action_id, event.operation_id), size, stop=self._stop)
                 except DataflowError:
                     return ControlReply(operation_id=event.operation_id, status='error', payload=None,
-                                        payload_ref=None, error_code='BUDGET_EXCEEDED')
+                                        payload_ref=None, error_code=fallback)
                 if failure is None:
                     # close already owns the original UNKNOWN response. No
                     # full payload is allocated without the original workspace.

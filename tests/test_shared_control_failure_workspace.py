@@ -164,3 +164,71 @@ def test_existing_endpoint_queue_retries_full_control_lane_without_losing_return
         endpoint.deliver_pending_journal_replies()
         assert not endpoint._events and delivered[1].operation_id == first.operation_id
         assert not any(budget.usage().values())
+
+
+def test_oversized_unknown_failure_keeps_original_unknown_classification(tmp_path, monkeypatch):
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    with service_env(tmp_path) as env:
+        budget = ControlBudget(capacity_bytes=1 << 20, completion_bytes=256 << 10,
+                               failure_bytes=4096)
+        env.service.bind_control_budget(budget)
+        def uncertain(*args, **kwargs):
+            raise DataflowError('UNKNOWN_EFFECT', 'Original send cannot be confirmed')
+        monkeypatch.setattr(env.service, 'reserve', uncertain)
+        assert env.service.submit(event(env, 1))
+        wait_dispatched(env.service)
+        result, = env.service.poll_replies(max_replies=8)
+        assert result.reply.status == 'error' and result.reply.error_code == 'UNKNOWN_EFFECT'
+        assert result.reply.payload is None
+        env.service.acknowledge_reply(result)
+        assert not any(budget.usage().values())
+
+
+def test_completion_failure_uses_own_actual_room_while_normal_failure_waits(tmp_path, monkeypatch):
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    with service_env(tmp_path) as env:
+        budget = ControlBudget(capacity_bytes=2 << 20, completion_bytes=512 << 10,
+                               failure_bytes=512 << 10)
+        env.service.bind_control_budget(budget)
+        def fail(*args, **kwargs):
+            raise ValueError('ordinary original failure')
+        monkeypatch.setattr(env.service, 'reserve', fail)
+        assert env.service.submit(event(env, 1))
+        wait_dispatched(env.service)
+        normal, = env.service.poll_replies(max_replies=8)
+        original = budget.usage()['failure']
+        returned = completion(env, 2)
+        def fail_cleanup(*args, **kwargs):
+            raise DataflowError('UNKNOWN_EFFECT', 'Actual cleanup outcome unknown')
+        monkeypatch.setattr(env.service, 'effect', fail_cleanup)
+        assert env.service.submit(returned)
+        wait_dispatched(env.service)
+        done = next(item for item in env.service.poll_replies(max_replies=8) if item is not normal)
+        assert done.reply.error_code == 'UNKNOWN_EFFECT'
+        assert done.reply.payload['message'] == 'Actual cleanup outcome unknown'
+        assert budget.usage()['failure'] == original
+        assert 65536 < budget.usage()['completion'] < budget.capacities['completion']
+        env.service.acknowledge_reply(done)
+        env.service.acknowledge_reply(normal)
+        assert not any(budget.usage().values())
+
+
+def test_same_original_account_can_narrow_between_actions_but_keeps_unexited_tail():
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    import pytest
+    budget = ControlBudget(capacity_bytes=4096, completion_bytes=512, optional_bytes=256,
+                           failure_bytes=512, ingress_bytes=512)
+    tail = budget.acquire(('diagnostic', 'action-1'), 256, lane='optional')
+    raw = budget.acquire(('frame', 'action-1'), 128, lane='ingress')
+    assert budget.transfer(raw, lane='control', size=256)
+    with pytest.raises(DataflowError, match='not actually retired'):
+        budget.rebind(capacity_bytes=2048, completion_bytes=512, optional_bytes=256,
+                      failure_bytes=256, ingress_bytes=256)
+    raw.release()
+    budget.rebind(capacity_bytes=2048, completion_bytes=512, optional_bytes=256,
+                  failure_bytes=256, ingress_bytes=256)
+    assert budget.usage()['optional'] == 256 and tail._budget is budget
+    assert budget.acquire(('diagnostic', 'action-2'), 1, lane='optional') is None
+    assert sum(budget.capacities.values()) == 2048
+    tail.release()
+    assert budget.usage()['optional'] == 0

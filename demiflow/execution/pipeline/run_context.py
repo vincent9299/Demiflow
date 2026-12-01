@@ -299,6 +299,7 @@ class RunContext:
         self._draining = False
         self._quarantined_workers = []
         self._diagnostic_owner = None
+        self._driver_control_budget = None
 
     @property
     def limits(self):

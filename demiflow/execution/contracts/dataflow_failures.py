@@ -259,6 +259,14 @@ def failure_memory_bound(exc):
     return visit(exc, 0)
 
 
+def failure_code(exc):
+    """Original data-only classification without user formatting/attributes."""
+    if isinstance(exc, (UncertainPromptCall, UnresolvedCommit)):
+        return 'UNKNOWN_EFFECT'
+    code = _exception_data(exc, 'code', 'INTERNAL_PROTOCOL')
+    return code if type(code) is str and code in DATAFLOW_ERROR_CODES else 'INTERNAL_PROTOCOL'
+
+
 def failure_payload(exc, *, builtin_base=False, _depth=0, _budget=None):
     """The bounded, data-only description of a failure.
 
@@ -276,9 +284,7 @@ def failure_payload(exc, *, builtin_base=False, _depth=0, _budget=None):
     name = next((name for name, cls in _KNOWN.items() if type(exc) is cls),
                 _exception_name(exc))
     message = _bounded_message(exc)
-    code = _exception_data(exc, 'code', 'INTERNAL_PROTOCOL')
-    if type(code) is not str or code not in DATAFLOW_ERROR_CODES:
-        code = 'INTERNAL_PROTOCOL'
+    code = failure_code(exc)
     payload = {'code': code,
             'error_type': name if name in _KNOWN or name in {_RECOVERY_TYPE, _UNRESOLVED_TYPE, _BUDGET_TYPE} else None,
             'message': message[:2048], 'traceback': _frame_traceback(exc, maximum=8000 if not _depth else 2048)}

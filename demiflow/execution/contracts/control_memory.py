@@ -148,6 +148,6 @@ def journal_request_memory(event, *, maximum, shared_failures=False):
     # Reserve/effect/artifact successful replies contain only fixed scalar
     # fields and at most two original bounded ArtifactRefs. Their encoding,
     # immutable copy and outgoing frame fit 64 KiB. Failures use one original
-    # shared workspace; returns keep their independent full failure room.
-    reply = SMALL_REPLY_BYTES if shared_failures and not completion else FAILURE_REPLY_BYTES
+    # shared workspace; returns grow only their independent original hold.
+    reply = SMALL_REPLY_BYTES if shared_failures else FAILURE_REPLY_BYTES
     return ControlMemory(retained, 4 * body, reply, completion)

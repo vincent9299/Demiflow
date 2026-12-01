@@ -40,17 +40,19 @@ class ControlBudget:
     Unknown demand is not represented by zero or by a current queue size.
     """
 
-    def __init__(self, *, capacity_bytes, completion_bytes, optional_bytes=0, failure_bytes=0):
-        values = (capacity_bytes, completion_bytes, optional_bytes, failure_bytes)
+    def __init__(self, *, capacity_bytes, completion_bytes, optional_bytes=0, failure_bytes=0, ingress_bytes=0):
+        values = (capacity_bytes, completion_bytes, optional_bytes, failure_bytes, ingress_bytes)
         if (any(type(v) is not int or not 0 <= v < 2**63 for v in values)
                 or not 0 < completion_bytes < capacity_bytes
-                or completion_bytes + optional_bytes + failure_bytes >= capacity_bytes):
+                or completion_bytes + optional_bytes + failure_bytes + ingress_bytes >= capacity_bytes):
             raise ValueError('Control lanes must fit the original reservation')
         self.capacity_bytes = capacity_bytes
-        lanes = {'control': capacity_bytes - completion_bytes - optional_bytes - failure_bytes,
+        lanes = {'control': capacity_bytes - completion_bytes - optional_bytes - failure_bytes - ingress_bytes,
                  'completion': completion_bytes, 'optional': optional_bytes}
         if failure_bytes:
             lanes['failure'] = failure_bytes
+        if ingress_bytes:
+            lanes['ingress'] = ingress_bytes
         self.capacities = MappingProxyType(lanes)
         self._used = dict.fromkeys(self.capacities, 0)
         self._holds = {}
@@ -86,6 +88,38 @@ class ControlBudget:
             self._holds[key] = hold
             self._used[lane] += size
             return hold
+
+    def transfer(self, hold, *, lane, size):
+        """Move an existing receive hold to its actual retained consumer."""
+        if (type(hold) is not ControlHold or hold._budget is not self
+                or lane not in self.capacities or type(size) is not int or size <= 0):
+            raise DataflowError('FENCED', 'Control transfer requires its original owner')
+        with self._lock:
+            if hold._released or self._holds.get(hold.key) is not hold:
+                raise DataflowError('FENCED', 'Control transfer cannot revive a retired owner')
+            size = max(size, hold.size)
+            if size > self.capacities[lane]:
+                raise DataflowError('BUDGET_EXCEEDED', 'Control transfer exceeds original resident room')
+            retained = self._used[lane] - (hold.size if lane == hold.lane else 0)
+            if retained + size > self.capacities[lane]:
+                return False
+            self._used[hold.lane] -= hold.size
+            hold.lane, hold.size = lane, size
+            self._used[lane] += size
+            self._changed.notify_all()
+            return True
+
+    def rebind(self, *, capacity_bytes, completion_bytes, optional_bytes, failure_bytes, ingress_bytes):
+        """Reuse this run's account between actions, preserving its optional owner."""
+        replacement = ControlBudget(capacity_bytes=capacity_bytes, completion_bytes=completion_bytes,
+            optional_bytes=optional_bytes, failure_bytes=failure_bytes, ingress_bytes=ingress_bytes)
+        with self._lock:
+            if any(value for lane, value in self._used.items() if lane != 'optional'):
+                raise DataflowError('CAPACITY_PENDING', 'Previous control consumers have not actually retired')
+            if self.capacities['optional'] != optional_bytes:
+                raise DataflowError('FENCED', 'Original optional tail cannot change across actions')
+            self.capacity_bytes, self.capacities = replacement.capacity_bytes, replacement.capacities
+            self._used = {lane: self._used.get(lane, 0) for lane in self.capacities}
 
     def acquire_failure(self, key, size, *, stop):
         """One encoding/reply workspace, retained until its real delivery ACK.
