@@ -1355,7 +1355,10 @@ class WorkerGraphRunner:
         # These bodies were published before the pause. Keep their producer
         # FIFO moving without executing a receiver callback or new input. A
         # later control-thread fallback must not overtake this original queue.
-        processed = int(self._advance_local_delivery(material_only=True))
+        transport_only = (self._storage_pause_id is not None or self._paused
+                          or self._sealed_cut is not None or self._inputs_sealed
+                          or self._checkpoint_window is not None)
+        processed = int(self._advance_local_delivery(material_only=True)) if transport_only else 0
         if self._storage_pause_id is not None:
             drained = self._drain_storage_pause(max_records=max_records, deadline_ms=deadline_ms)
             return WorkerStep(processed + drained.processed, drained.blocked and not processed,
