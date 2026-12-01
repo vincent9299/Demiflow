@@ -3,6 +3,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 import gc
 import tracemalloc
+import weakref
 
 import pytest
 
@@ -107,3 +108,28 @@ def test_caller_facts_are_admitted_before_reading_any_original_manifest(tmp_path
                 value.restore(publication, store=store, work_outputs=facts)
         finally:
             value.close()
+
+
+def test_closed_restore_readers_release_callbacks_without_cycle_gc(tmp_path, monkeypatch):
+    from demiflow.execution.outputs.replay import PublishedRecordReader
+    with original_control_store(tmp_path) as (store, bounds):
+        publication, facts = wide_confirmed_material(store, bounds)
+        original = PublishedRecordReader.__init__
+        readers = []
+        def observed(self, *args, **kwargs):
+            original(self, *args, **kwargs)
+            readers.append(weakref.ref(self))
+        monkeypatch.setattr(PublishedRecordReader, '__init__', observed)
+        enabled = gc.isenabled()
+        gc.disable()
+        try:
+            value = TerminalSubscription(bounds, None, batch_commands=nullcontext, store=store)
+            try:
+                value.restore(publication, store=store, work_outputs=facts)
+            finally:
+                value.close()
+            assert len(readers) >= 3  # Both comparison readers plus the one replay reader.
+            assert all(ref() is None for ref in readers)
+        finally:
+            if enabled:
+                gc.enable()

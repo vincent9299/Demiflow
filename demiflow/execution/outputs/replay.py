@@ -188,4 +188,10 @@ class PublishedRecordReader:
     def close(self):
         self._pending = self._arrow_record = None
         self._raw_bytes = 0
-        self._frames.close()
+        try:
+            self._frames.close()
+        finally:
+            # The range callback can close over this reader and its peer.
+            # Physical close must end that hold without waiting for cycle GC.
+            self._retained = None
+            self._metadata_bytes = self._index_bytes = 0
