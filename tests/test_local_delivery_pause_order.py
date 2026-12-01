@@ -61,3 +61,26 @@ def test_released_producer_material_uses_original_transport_without_new_runner_a
     DataflowWorkerExecutor._receive_local_delivery(executor, dict(kind='deliver_local', delivery_id=1,
         producer_work_id='released-work', producer_assignment_epoch=7))
     assert sent == [(1, False)]
+
+
+@pytest.mark.parametrize('tail', ['closed', 'fused', 'unknown', 'unfinished', 'missing_eoi'])
+def test_sealed_work_accepts_only_its_already_finished_output_tail(tail):
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    runner = WorkerGraphRunner.__new__(WorkerGraphRunner)
+    runner._condition, runner._inputs_sealed = Condition(), True
+    runner._queue = deque()
+    runner.partition = 'p0'
+    runner._closed_outputs = {'edge'} if tail == 'closed' else set()
+    runner._emitted_eoi = runner._reported_output_stops = set()
+    edge = SimpleNamespace(edge_id='edge', producer='producer', consumer='consumer')
+    runner.e = SimpleNamespace(_graph=SimpleNamespace(edges=(edge,)),
+                               _node_specs={'producer': None, 'consumer': None})
+    runner._finished = {'producer'} if tail == 'unfinished' else {'producer', 'consumer'}
+    runner._finished_inputs = set() if tail == 'missing_eoi' else {('edge', 'p0')}
+    command = dict(kind='close_output', edge_id='unknown' if tail == 'unknown' else 'edge')
+    if tail in {'closed', 'fused'}:
+        runner.receive(command)
+    else:
+        with pytest.raises(DataflowError, match='FENCED'):
+            runner.receive(command)
+    assert not runner._queue and runner._inputs_sealed

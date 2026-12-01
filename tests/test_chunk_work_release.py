@@ -161,7 +161,10 @@ def test_durable_retirement_requires_actual_same_root_receipt_and_keeps_charges(
     from demiflow.execution.worker.chunk_completion import release_chunk_completion
     from test_chunk_scope_accounting import original_source, amounts
     from test_chunk_scope_custody import source_ready, command, assign_object
-    with original_source(tmp_path, monkeypatch) as (ex, original, scope, proposal, cp):
+    from demiflow.execution.hosts.capacity import local_capacity_domain
+    from test_host_domain_proofs import declaration
+    with local_capacity_domain(str(tmp_path/'capacity'), store_capabilities=declaration(tmp_path)), \
+            original_source(tmp_path, monkeypatch) as (ex, original, scope, proposal, cp):
         chunk, source_ref, source_owner = source_ready(ex, original, scope, proposal, cp)
         command(ex, original, scope, 'retain_closure', source_ref, source_owner)
         _, source_receipt = command(ex, None, scope, 'retain_closure', source_ref, 'source-receiver')

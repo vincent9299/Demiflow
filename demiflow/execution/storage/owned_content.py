@@ -3,7 +3,6 @@
 The receipt is a real small ArtifactRef, never a substitute for file bytes.
 It binds the existing file registration to the ordinary material closure.
 """
-from dataclasses import asdict
 import hashlib
 import os
 import stat
@@ -33,9 +32,17 @@ def inspect_owned_content(journal, ref, value, *, check):
         raise DataflowError('CORRUPT_ARTIFACT', 'Owned material descriptor differs from its run')
     fact = {k: value[k] for k in ('path', 'bytes', 'sha256')}
     path = journal.inspect_owned_content(ref, fact=fact)
-    from .objects import _no_symlink
-    _no_symlink(path)
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    # Preserve the original object verifier's held-directory walk. Checking
+    # ancestors then opening an absolute path would admit a substituted parent.
+    parent = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in path.parts[1:-1]:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    finally:
+        os.close(parent)
     with os.fdopen(fd, 'rb') as stream:
         before = os.fstat(stream.fileno())
         if not stat.S_ISREG(before.st_mode) or before.st_size != value['bytes']:
