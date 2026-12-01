@@ -37,6 +37,7 @@ from demiflow.forge.runtime.sandbox import (
     authorized_read_roots,
     build_development_sandbox_spec,
     build_review_sandbox_spec,
+    development_write_scope,
     default_runtime_paths,
     link_resolves_inside,
     model_channel_capabilities,
@@ -88,6 +89,14 @@ def _deployment_shared_sources(root: Path) -> dict[str, str] | None:
         return None
 
 
+def _write_scope_facts(options: SessionOptions) -> list[Any] | None:
+    if options.mode != 'restricted' or options.role != 'developer':
+        return None
+    policy, paths = development_write_scope(
+        options.project_root, writes=options.writes, kind=options.project_kind, phase=options.project_phase)
+    return [policy, sorted(str(path) for path in paths)]
+
+
 def _compute_compatibility_fingerprint(options: SessionOptions, agent_name: str) -> str:
     py_path = _normalize_python_path(options.project_python)
     payload = {
@@ -106,6 +115,9 @@ def _compute_compatibility_fingerprint(options: SessionOptions, agent_name: str)
         'extra_read_paths': sorted({str(Path(p).absolute()) for p in options.extra_read_paths}),
         'project_kind': options.project_kind,
         'project_phase': options.project_phase,
+        # What the sandbox may write, resolved when it starts: a scoped grant's path that appears or disappears
+        # later makes a warm session incompatible rather than serving a turn with a stale write scope.
+        'write_scope': _write_scope_facts(options),
         'host_state_root': str(Path(options.host_state_root).absolute()) if options.host_state_root else None,
         'limits': [options.rss_bytes, options.processes, options.file_bytes, options.private_bytes],
     }
@@ -975,9 +987,9 @@ def open_session(
         shims = SandboxShims(
             {
                 'root': str(project_root),
-                'kind': 'pipeline' if options.role == 'developer' else 'review',
-                'phase': 'implementation' if options.role == 'developer' else 'review',
-                'writes': [],
+                'kind': options.project_kind if options.role == 'developer' else 'review',
+                'phase': options.project_phase if options.role == 'developer' else 'review',
+                'writes': list(options.writes) if options.role == 'developer' else [],
                 'dev_network': bool(options.direct_network),
             },
             execution_mode=options.mode,

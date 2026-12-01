@@ -24,6 +24,7 @@ from .rules_meta import (
     read_skill_text,
     rules_basis,
 )
+from .session_update import changes_cursor, grant_basis, grant_notice, skill_basis
 
 
 @dataclass(frozen=True)
@@ -116,11 +117,18 @@ def assemble(
     allowed_roots=None,
     denied_paths=(),
     rules_update=None,
+    write_scope=None,
+    session_update=None,
 ):
     """Assemble authoritative project guidance, Turn-1 overview (P1-1), Forge Skill, and SDK manifest.
 
     ``rules_update`` records the authoring-rule update a resumed agent receives with this turn's message
     (``rules_meta.rules_update`` summary); ``coding_guidance.rules_basis`` is what the agent holds afterwards.
+
+    ``write_scope`` (``runtime.session.session_write_scope`` facts) closes the instructions with what the turn may
+    change (``session_update.grant_notice``); ``grant_basis`` records it. ``session_update`` records what a resumed
+    agent was told before its message (``session_update.session_update`` summary); ``coding_guidance`` also records
+    the skill parts and the platform-change cursor the agent holds afterwards.
     """
     if limits is None:
         limits = ContextLimits()
@@ -169,6 +177,8 @@ def assemble(
             catalog_id=sdk['catalog_id'],
             rules_id=facts['rules_id'],
             rules_basis=rules_basis(),
+            skill_basis=skill_basis(),
+            changes_cursor=changes_cursor(),
             symbols=[item['id'] for item in sdk['apis']],
             sources=[{key: item[key] for key in ('origin', 'path', 'sha256')}
                      for item in facts['sources']],
@@ -186,12 +196,18 @@ def assemble(
                 '本会话上次独立评审，当时的源码及报告仅供本轮复核：\n' + wire(previous_review).decode(),
                 origin='forge_review_result',
             )
+    if write_scope is not None:
+        append('forge-write-scope', root, grant_notice(write_scope), origin='forge_grant')
     grant = {key: project[key] for key in ('kind', 'phase', 'writes', 'watch', 'non_goals', 'authorization')}
     manifest = dict(kind=project['kind'], grant=grant, requirement=requirement, sources=sources, bytes=used)
     if guidance_summary is not None:
         manifest['coding_guidance'] = guidance_summary
     if rules_update is not None:
         manifest['rules_update'] = rules_update
+    if write_scope is not None:
+        manifest['grant_basis'] = grant_basis(write_scope)
+    if session_update is not None:
+        manifest['session_update'] = session_update
     if input_access:
         manifest['input_access'] = 'conversation_readonly'
     prompt = '\n\n'.join(pages) if pages else ('实际项目目录：' + str(root) + '\n')

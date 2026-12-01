@@ -22,6 +22,8 @@ from ..runtime.session import (
     session_agent_capabilities,
     session_agent_settings,
     session_read_scope,
+    session_write_scope,
+    session_write_scope_enforced,
     validate_session_agent,
 )
 from ..schema import ForgeError
@@ -177,6 +179,22 @@ def read_scope(root, *, read_roots=(), denied_paths=()) -> tuple[str, ...] | Non
     return session_read_scope(root, read_roots=read_roots, denied_paths=denied_paths)
 
 
+def turn_write_scope(project: Mapping[str, Any], *, mode: str) -> dict[str, Any]:
+    """What a development turn on `project` may change under its grant, as the session enforces it.
+
+    The facts behind the turn's grant notice (``runtime.context.session_update.grant_notice``): the same grant
+    fields ``session_options`` hands the session, through the derivation its sandbox uses.
+    """
+    return session_write_scope(
+        project['root'], mode=mode, writes=project.get('writes', ()), kind=project.get('kind', 'pipeline'),
+        phase=project.get('phase', 'implementation'), protected=project.get('protected', ()))
+
+
+def write_scope_enforced(session: Any, scope: Mapping[str, Any]) -> bool:
+    """Whether the started `session` enforces the write scope its turn is about to describe (``turn_write_scope``)."""
+    return session_write_scope_enforced(session, dict(scope))
+
+
 def is_client_helper_link(relative: Path, target: Path, executables: dict[str, str | None]) -> bool:
     """Whether a link in a client's private state is one of that client's own helper links."""
     return is_session_helper_symlink(relative, target, executables)
@@ -198,5 +216,7 @@ __all__ = [
     'registered_agents',
     'session_options',
     'session_private_paths',
+    'turn_write_scope',
     'validate_agent',
+    'write_scope_enforced',
 ]

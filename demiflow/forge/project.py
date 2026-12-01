@@ -403,6 +403,15 @@ def discover_project_sources(root, *, exclude=(), include_roles=True, role_names
     return dict(control=control, roles=roles, entries=entries)
 
 
+# A new project's own pytest configuration: pytest then roots at the project and reads no configuration or
+# conftest.py above it. It declares no dependencies, so dependency management stays off until the project adds some.
+PYTEST_TEMPLATE = (
+    '# 业务测试：pytest 以本项目为根，不读取项目以外的 pytest 配置与 conftest.py。\n'
+    '[tool.pytest.ini_options]\n'
+    'testpaths = ["tests"]\n'
+)
+
+
 def _init_result(root, value, created):
     return dict(status='created' if created else 'unchanged', root=str(root), project_id=value['id'],
                 manifest_path='workspace.json', manifest_sha256=sha256(read_bounded(root/'workspace.json', 1024**2)).hexdigest(),
@@ -468,6 +477,8 @@ def initialize_project(root, *, name=None, existing=False, extras=None, modules=
         if not existing:
             if ensure_gitignore_env(root):
                 created.append('.gitignore')
+            publish_bytes(relative_path(root, 'pyproject.toml'), PYTEST_TEMPLATE.encode())
+            created.append('pyproject.toml')
         return _init_result(root, value, [*created, 'workspace.json'])
 
 

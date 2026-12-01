@@ -5,7 +5,7 @@ description: 用 DemiFlow 公开 SDK 解读、新建或修改 Pipeline 项目中
 
 # DemiForge 项目开发
 
-本技能只说明**每一步用什么工具**。必须遵守的开发规则和平台如何运行项目，以开发指南 `standards/pipeline-authoring.md` 为准：受管会话首轮已内联其核心条款，之后条款有更新时，下一轮消息前会附上变化的条款；细节用 `demiflow forge context --root . --topic rules|flow|operator|prompt|workflow` 查看。
+本技能只说明**每一步用什么工具**。必须遵守的开发规则和平台如何运行项目，以开发指南 `standards/pipeline-authoring.md` 为准：开始写代码前先用 `demiflow forge context --root . --topic rules` 读强制条款，各角色的细节用 `--topic flow|operator|prompt|workflow`。受管会话首轮带有本技能、项目概览和"本轮写权限"；之后条款、本技能或平台有影响开发的变化时，下一轮消息前会附上变化的部分（`--topic changes` 查看平台变化，`--topic skill` 查看本技能全文）。
 
 ## 按步骤选工具
 
@@ -24,14 +24,14 @@ description: 用 DemiFlow 公开 SDK 解读、新建或修改 Pipeline 项目中
 4. **依赖**：直接编辑 `pyproject.toml` 声明。外部源码包用 `demiflow forge dep vendor <包名> <来源目录> --root .` 获取、`dep remove` 解除、`dep list` / `dep verify` 查看与校验，完成后下一条 `python` / `pytest` 立即生效。分发包安装（`demiflow forge dep install --root . --python <项目Python>`）由项目所有者在受信终端执行。
 5. **整理目录与受保护文件**：同步 `.env.example`、规范化 `workspace.json`、移动或清理非规范与废弃的非数据文件，统一用 `demiflow forge layout ... --root .`。
 6. **自查**：每次修改后运行 `demiflow forge check --root . --path REL`（指定入口加 `--entry REL.py:SYMBOL --params REL.json`，此时还会像正式运行一样解析执行计划），全项目验收运行 `demiflow forge check --root . --json`。按诊断说明修正后复查，不要写临时 `_probe.py` 试探检查器。编排文件另用 `demiflow forge workflow validate --root . --path workflows/<name>.json` 解析其中的项目路径、确认能否运行。
-7. **业务测试**：用 `forge context` 报告的项目业务 Python，在项目根目录直接运行 `python` / `pytest`。测试里调用 Flow 时用 `from demiflow.forge.testing import bind` 取得平台实际传给 `run()` 的入参（`run(**bind('flows/x.py:run', 'configs/x.json', outputs=tmp_path))`），不要拿参数文件原文调用。项目未配置业务 Python 时，不要在宿主机寻找解释器；完成修改与 `forge check` 后，提示用户在项目设置中配置。
+7. **业务测试**：在项目根目录直接运行 PATH 上的 `python` / `pytest`：受管会话已把 `forge context` 报告的项目业务 Python 接入 PATH，并接通项目依赖与测试设置（pytest 以项目为根）；不要写解释器的绝对路径，否则这些设置都不生效。测试里调用 Flow 时用 `from demiflow.forge.testing import bind` 取得平台实际传给 `run()` 的入参（`run(**bind('flows/x.py:run', 'configs/x.json', outputs=tmp_path))`），不要拿参数文件原文调用。项目未配置业务 Python 时，不要在宿主机寻找解释器；完成修改与 `forge check` 后，提示用户在项目设置中配置。
 8. **评审与交付**：受管闭环在轮末自动核验受保护文件、运行关联的 `forge check` 并独立评审；需要时也可运行 `demiflow forge review --root . --entry REL.py:SYMBOL --goal "本次业务目标"`。修正影响交付的阻断项后复核。结束时分别报告实际修改、静态检查、测试结果与尚待解决的限制。
 
 用户要求先讨论时，先交付拆分、数据缺口和待确认项，确认后再改代码或启动作业。
 
 ## 红线
 
-- 只写本项目目录和 `$TMPDIR`；临时文件写 `$TMPDIR`，不写宿主机 `/tmp`。
+- 只写"本轮写权限"允许的范围和 `$TMPDIR`，写入被拒绝就是超出了范围；临时文件写 `$TMPDIR`，不写宿主机 `/tmp`。
 - 受保护文件只能经对应的 `demiflow forge` 命令更新，不直接修改：`.env` 与 `.env.*`、`.forge/`、`workspace.json`、`AGENTS.md`、`PIPELINE_SPEC.md`、`packages/`。
 - 只结束自己启动的进程，不用 `pkill`、`killall` 或 `kill -1`。
 - 不全盘盲搜平台源码，不对含 `runs/`、`datasets/`、`reviews/` 或 `*.lance/` 的目录做无过滤递归 `grep` / `rg` / `find` / `du`；不导入平台内部实现去猜测接口。

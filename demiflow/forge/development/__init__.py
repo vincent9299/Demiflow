@@ -60,7 +60,9 @@ from .sessions import (
     registered_agents,
     session_options,
     session_private_paths,
+    turn_write_scope,
     validate_agent,
+    write_scope_enforced,
 )
 
 __all__ = [
@@ -113,8 +115,10 @@ __all__ = [
     'session_options',
     'session_private_paths',
     'start_writer',
+    'turn_write_scope',
     'validate_agent',
     'verify_check_inputs',
+    'write_scope_enforced',
     'writer_domain',
     'writer_key',
 ]

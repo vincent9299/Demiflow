@@ -25,6 +25,7 @@ import sys
 import tempfile
 
 from demiflow.forge.io import no_symlinks
+from demiflow.forge.runtime.sandbox.policy import development_write_scope
 from demiflow.forge.platform_environment import read_bounded
 from demiflow.forge.schema import ForgeError
 
@@ -287,9 +288,23 @@ def _install():
         os.environ.setdefault('DEMIFLOW_RESOURCE_ROOT', str(Path(_priv_home) / 'resources'))
 
     # 6. Keep pytest config discovery inside project_root so Landlock-blocked
-    #    ancestor pytest.ini/pyproject.toml files never crash collection.
+    #    ancestor pytest.ini/pyproject.toml files never crash collection. Run from
+    #    inside the project, the rootdir and the conftest boundary are the project
+    #    too: pytest otherwise starts collecting at an ancestor (the directory of
+    #    an ancestor config, or one holding setup.py) the sandbox cannot list.
     _argv = getattr(sys, 'orig_argv', None) or sys.argv
     if project_root is not None and any('pytest' in str(a) for a in _argv[:4]):
+        try:
+            if Path.cwd().resolve().is_relative_to(project_root):
+                import shlex as _shlex
+                _opts = os.environ.get('PYTEST_ADDOPTS', '')
+                _given = ' '.join([_opts, *map(str, _argv)])
+                _bounds = ['--' + _name + '=' + _shlex.quote(str(project_root))
+                           for _name in ('rootdir', 'confcutdir') if '--' + _name not in _given]
+                if _bounds:
+                    os.environ['PYTEST_ADDOPTS'] = ' '.join([_opts, *_bounds]).strip()
+        except OSError:
+            pass
         try:
             from _pytest.config import findpaths as _fp
             _orig_load = _fp.load_config_dict_from_file
@@ -369,11 +384,14 @@ class SandboxShims:
 
         # 1. Always write Forge runtime configuration + restricted `demiflow` CLI shim.
         runtime_cfg_path = self.directory / 'forge_runtime.json'
-        project_root_write = (
-            not self.readonly
-            and project.get('kind', 'pipeline') == 'pipeline'
-            and project.get('phase', 'implementation') == 'implementation'
+        write_policy, write_paths = development_write_scope(
+            self.root,
+            writes=project.get('writes') or (),
+            kind=project.get('kind', 'pipeline'),
+            phase=project.get('phase', 'implementation'),
+            readonly=self.readonly,
         )
+        project_root_write = write_policy == 'project_root'
         runtime_cfg = {
             'root': str(self.root),
             'execution_mode': execution_mode,
@@ -383,7 +401,7 @@ class SandboxShims:
             'python': None if self.readonly else self.project_python,
             'allowed_read_roots': list(self.allowed_read_roots) if self.allowed_read_roots is not None else None,
             'denied_paths': list(self.denied_paths),
-            'writes': [] if (self.readonly or project_root_write) else list(project.get('writes') or []),
+            'writes': [] if project_root_write else [path.relative_to(self.root).as_posix() for path in write_paths],
             'shared_sources': shared_roots,
             'input_access': bool(input_access),
             'dev_network': False if self.readonly else bool(project.get('dev_network', False)),

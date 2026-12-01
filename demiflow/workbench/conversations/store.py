@@ -595,6 +595,47 @@ class Store:
                 return {'basis': json.loads(basis)}
         return {'rules_id': rows[0][1] if rows else None}
 
+    def delivered_guidance(self, session):
+        """What this session's agent holds of the platform guidance (input of ``session_update.session_update``).
+
+        From the session's acknowledged turns, the latest record winning:
+
+        - ``rules``: as ``delivered_rules``;
+        - ``skill``: ``{'basis': ...}``, the per-part digests a guided turn recorded; for sessions recorded before skill
+          bases existed ``{'sha256': ...}``, the skill the first guided turn carried; ``{}`` when unknown;
+        - ``changes``: ``{'cursor': ...}``, the latest platform change a guided turn recorded; else ``{'since': ...}``,
+          the local date the session started;
+        - ``grant``: the write-scope digest the latest turn recorded, or None.
+        """
+        with self.connect() as db:
+            started = db.execute('SELECT created FROM sessions WHERE id=?', (session,)).fetchone()
+            rows = db.execute(
+                """SELECT json_extract(context,'$.coding_guidance') IS NOT NULL,
+                json_extract(context,'$.coding_guidance.skill_basis'),
+                json_type(context,'$.coding_guidance.changes_cursor'),
+                json_extract(context,'$.coding_guidance.changes_cursor'),
+                json_extract(context,'$.grant_basis'),
+                (SELECT json_extract(value,'$.sha256') FROM json_each(context,'$.sources')
+                 WHERE json_extract(value,'$.source_id')='forge-skill' LIMIT 1)
+                FROM turns WHERE session=? AND dispatch='acknowledged' AND context IS NOT NULL
+                ORDER BY created,id""",
+                (session,),
+            ).fetchall()
+        skill = changes = grant = None
+        for guided, skill_basis, cursor_type, cursor, grant_basis, _ in reversed(rows):
+            if guided and skill is None and skill_basis is not None:
+                skill = {'basis': json.loads(skill_basis)}
+            if guided and changes is None and cursor_type is not None:
+                changes = {'cursor': cursor}
+            if grant is None and grant_basis is not None:
+                grant = grant_basis
+        if skill is None:
+            first = next((row[5] for row in rows if row[0] and row[5]), None)
+            skill = {'sha256': first} if first else {}
+        if changes is None:
+            changes = {'since': time.strftime('%Y-%m-%d', time.localtime(started[0]))} if started else {}
+        return dict(rules=self.delivered_rules(session), skill=skill, changes=changes, grant=grant)
+
     def submission(self, sid, key):
         with self.connect() as db:
             row = db.execute('SELECT * FROM turns WHERE session=? AND submission=?', (sid, identifier(key))).fetchone()

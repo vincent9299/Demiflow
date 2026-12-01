@@ -76,10 +76,11 @@ demiflow forge add flow --root ./experiment --register --entry flows/counts.py:r
 
 | 命令 | 作用 |
 |---|---|
-| `forge init --root DIR` | 创建项目声明和 SDK 快照 |
+| `forge init --root DIR` | 创建项目声明、SDK 快照和 `pyproject.toml`（其中的 pytest 配置让测试以项目为根） |
 | `forge context --root DIR` | 查看编码规则、SDK 签名和这个项目的现状 |
 | `forge context --root DIR --api demiflow.data:Dataset.filter` | 查询某个接口的签名和来源 |
 | `forge context --root DIR --topic prompt` | 查看某一类主题的规则 |
+| `forge context --root DIR --topic changes` | 查看影响开发方式的平台变化说明；`--topic skill` 查看 Forge 技能说明全文 |
 | `forge add flow NAME --root DIR` | 新建一个 Flow 文件 |
 | `forge add operator NAME --root DIR` | 新建一个算子；加 `--actor` 创建有状态的算子 |
 | `forge add prompt NAME --root DIR --from FILE` | 新建一个提示词定义；`FILE` 为 `-` 时读标准输入 |

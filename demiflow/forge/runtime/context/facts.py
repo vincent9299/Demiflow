@@ -15,6 +15,7 @@ from demiflow.forge.platform import content_digest
 from demiflow.forge.platform_environment import read_bounded
 from demiflow.forge.project_io import relative_path
 from demiflow.forge.schema import ForgeError, canonical
+from .session_update import CHANGES_RESOURCE, platform_changes, skill_text
 from .rules_meta import GUIDE_DIGEST, GUIDE_RESOURCE, ROLE_DIRS, ROLE_TOPICS, RULES_ID, TOPICS, guidance
 from .sdk import (
     api_markdown,
@@ -30,7 +31,7 @@ from .sdk import (
 CONTEXT_BYTES = 64 * 1024
 SOURCE_LIMIT = 32
 FILE_BYTES = 256 * 1024
-SECTION_TOPICS = ('sdk', 'rules', 'files')
+SECTION_TOPICS = ('sdk', 'rules', 'files', 'changes', 'skill')
 CONTEXT_TOPICS = (*SECTION_TOPICS, *TOPICS)
 
 
@@ -418,6 +419,10 @@ def build_context(
         view=dict(topic=topic, api=view_api, has_paths=bool(paths), has_sources=bool(sources)),
         sdk=dict(sdk_revision=None, catalog_id=None, apis=[]),
     )
+    if topic == 'changes':
+        result['changes'] = platform_changes()
+    elif topic == 'skill':
+        result['skill'] = skill_text()
     try:
         if reference is None:
             reference = build_reference()
@@ -693,10 +698,15 @@ def render_context(result):
         rows.append('\n## 项目运行与沙箱配置')
         if env_cfg.get('execution_mode'):
             net_label = '已开启项目联网' if env_cfg.get('dev_network') else '默认断网（可在项目设置中开启联网）'
-            rows.append('执行模式：' + (f'受限开发沙箱（写入限于本项目目录及 $TMPDIR，受保护文件由 Forge 钩子守护；读权限继承当前用户操作系统权限，{net_label}）'
+            if env_cfg.get('write_policy') == 'scoped':
+                write_label = '只可写授权列出的路径（见下）及 $TMPDIR' if env_cfg.get('writes') else '项目目录只读，只有 $TMPDIR 可写'
+            else:
+                write_label = '写入限于本项目目录及 $TMPDIR'
+            rows.append('执行模式：' + (f'受限开发沙箱（{write_label}，受保护文件由 Forge 钩子守护；读权限继承当前用户操作系统权限，{net_label}）'
                                      if env_cfg['execution_mode'] == 'restricted' else env_cfg['execution_mode']))
         if env_cfg.get('python'):
-            rows.append('业务 Python 环境（只读）：' + env_cfg['python'] + '（已加入 PATH，可直接运行 python / pytest，已自动接通只读 demiflow SDK 与 pytest 沙箱参数）')
+            rows.append('业务 Python 环境（只读）：' + env_cfg['python'] + '（受管会话中已加入 PATH：直接运行 `python` / `pytest`，'
+                        '即接通项目依赖、只读 demiflow SDK 与 pytest 沙箱参数；写这个解释器的绝对路径会绕过这些设置）')
         else:
             rows.append('业务 Python 环境：未配置（工作台不默认继承平台环境；请勿在宿主机搜索 Python/pytest，如需运行测试请提示用户在项目设置中配置业务 Python）')
         if env_cfg.get('writes'):
@@ -763,6 +773,12 @@ def render_context(result):
         append_sdk(full=True)
     elif topic == 'rules':
         append_rules(include_notes=True)
+    elif topic == 'changes':
+        rows.append('\n## 平台变化说明（' + CHANGES_RESOURCE + '）')
+        rows.extend(f"\n### {item['id']} · {item['date']} · {item['version']}\n{item['text']}"
+                    for item in result.get('changes') or ())
+    elif topic == 'skill':
+        rows.append(result.get('skill') or '')
     elif topic == 'files':
         append_project_header()
         append_registered_flows()
