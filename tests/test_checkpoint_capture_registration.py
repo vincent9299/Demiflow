@@ -371,7 +371,7 @@ def test_native_state_never_writes_when_p_cannot_cover_atomic_double_hold(tmp_pa
             assert db.execute('SELECT count(*) FROM runtime_artifacts').fetchone() == (0,)
 
 
-def _coordinator(parent, service, work):
+def _coordinator(parent, service, work, *, partitions=None):
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     from demiflow.execution.contracts.dataflow_codec import compute_physical_digest, compute_graph_digest
     from demiflow.execution.seal.plan import seal_dataflow
@@ -383,8 +383,9 @@ def _coordinator(parent, service, work):
         graph.nodes[0].kernel, kind='take_all')),), sources=())
     graph = replace(graph, dag_id=compute_graph_digest(graph))
     physical = make_physical(service._action.action_id, graph, parent,
-                             partitions=(work.partition_id,), plan_revision=0)
-    physical = replace(physical, stages=(replace(physical.stages[0], stage_id=work.stage_id),), bounds=service._bounds)
+                             partitions=(work.partition_id,) if partitions is None else partitions, plan_revision=0)
+    physical = replace(physical, schema='demiflow.physical_dataflow.v5',
+        stages=(replace(physical.stages[0], stage_id=work.stage_id),), bounds=service._bounds)
     physical = replace(physical, plan_id=compute_physical_digest(physical))
     seal_dataflow(service._action, graph, physical, store=parent)
     return DataflowCheckpointCoordinator(service._action, physical, store=parent)
@@ -456,7 +457,7 @@ def test_coordinator_new_saved_path_retires_after_original_candidate_cleanup(tmp
 def test_actual_coordinator_sink_state_and_ack_share_p_without_polluting_original_sink(tmp_path):
     from demiflow.execution.storage.state_artifacts import StateArtifacts
     from test_runtime_v3_d import make_adapter, make_kernel, runtime_services, SINK_ID
-    from demiflow.execution.outputs.sinks import prepare_sink_partition
+    from demiflow.execution.outputs.terminal_blocks import TerminalBlocks
     with _bound_worker(tmp_path) as (parent, service, lease, work, _, _):
         coordinator = _coordinator(parent, service, work)
         physical = coordinator._physical
@@ -464,8 +465,16 @@ def test_actual_coordinator_sink_state_and_ack_share_p_without_polluting_origina
         services = runtime_services(service._action, physical, parent)
         services = replace(services, assignment=replace(services.assignment,
             lease=replace(services.assignment.lease, partition_ids=(work.partition_id,))))
-        partition = prepare_sink_partition(iter(()),
-            spec=make_kernel(configuration={'sink_id': SINK_ID, 'partition_id': work.partition_id}), services=services)
+        from demiflow.execution.outputs.manifests import build_work_manifest, MANIFEST_MEDIA
+        from demiflow.execution.contracts.recovery_contract import document
+        blocks = TerminalBlocks(services, work.partition_id, reconcile_tail=True)
+        try:
+            raw = document(build_work_manifest(action_id=service._action.action_id, sink_id=SINK_ID,
+                work=work, partitions=blocks.manifest_partitions(), columns=None, schema_ref=None,
+                non_mapping_values=False, bounds=physical.bounds))
+        finally:
+            blocks.close()
+        partition = parent.put(iter((raw,)), max_bytes=len(raw), media_type=MANIFEST_MEDIA)
         original_store = sink._store
         original_cache = sink._verified_leaves
         cut = coordinator.begin(final=False, checkpoint_storage_bytes=1 << 20)
@@ -572,3 +581,49 @@ def test_additive_cut_index_preserves_native_batch_membership_writer(tmp_path):
         record = make_record(0, {'original': 1}, parent._bounds)
         membership.bind(0, (record,))
         assert membership.expected(0) == [[record.record_id, hashlib.sha256(encode_document(record, parent._bounds)).hexdigest()]]
+
+
+def test_global_material_context_does_not_authorize_another_unit_capture(tmp_path):
+    """Real local P registration sees a closed global context but owns one unit."""
+    from demiflow.execution.contracts.dataflow import PartitionWork, WorkerEvent
+    from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id, compute_participant_id
+    from demiflow.execution.contracts.chunk_checkpoint import CUT_SCHEMA
+    with _bound_worker(tmp_path) as (parent, service, lease, work, _, _):
+        coordinator = _coordinator(parent, service, work, partitions=(work.partition_id, 'second'))
+        foreign = PartitionWork('demiflow.partition_work.v1', compute_whole_work_id(
+            service._action.action_id, 0, work.stage_id, 'second'), work.stage_id, 'second', (), (), None)
+        works = {item.work_id: item for item in (work, foreign)}
+        owners = {work.work_id: (lease.allocation_id, lease.boot_id, 3),
+                  foreign.work_id: ('foreign-allocation', 'foreign-boot', 9)}
+        original = coordinator.begin(final=False, work_specs=works, work_assignments=owners,
+            completed_work={}, chunk_frontiers={}, handoff_completions={}, checkpoint_storage_bytes=4096)
+        # This component isolates the already-frozen v5 context representation.
+        # It does not add a chunk policy or enable ordinary SDK selection.
+        request = replace(original, schema=CUT_SCHEMA)
+        pending = coordinator._pending[request.cut_id]
+        pending.request = pending.initial_request = request
+        registration = coordinator.register_capture(request.cut_id,
+            logical_unit=(work.stage_id, work.partition_id), works={work.work_id: work},
+            assignments={work.work_id: owners[work.work_id]}, completed={})
+        assert registration.request is request and pending.request is request
+        assert registration.work_ids == frozenset((work.work_id,))
+        binding = service._journal.source_binding(registration.capture_id)
+        assert [item['work_id'] for item in binding['works']] == [work.work_id]
+        assert binding['request_digest'] == wire_digest(request, 'CutRequest', service._bounds)
+        def event(item):
+            allocation, boot, epoch = owners[item.work_id]
+            return WorkerEvent('demiflow.dataflow_event.v4', 'checkpoint_released', identity(item.work_id),
+                service._action.context.ref.run_id, service._action.context.attempt, service._fence,
+                allocation, boot, 0, 'scope', 1, None,
+                {'cut_id': request.cut_id, 'capture_id': registration.capture_id}, item.work_id, epoch)
+        assert coordinator._capture_event(event(work)) == (pending, registration)
+        with pytest.raises(DataflowError, match='registered original owner'):
+            coordinator._capture_event(event(foreign))
+        value = _contribution({'cut_id': request.cut_id}, lease, work)
+        foreign_value = replace(value, work_id=foreign.work_id,
+            participant_id=compute_participant_id(foreign.stage_id, foreign.partition_id),
+            allocation_id='foreign-allocation', boot_id='foreign-boot', assignment_epoch=9)
+        with pytest.raises(DataflowError, match='original business capture'):
+            coordinator.contribute_saved(registration.capture_id, foreign_value)
+        assert not pending.saved_captures and not pending.contributions
+        coordinator.abort_pending(request, reason='scope rejection proof')
