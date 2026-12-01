@@ -1,25 +1,39 @@
-"""Generic observations remain bounded and separate from billing and recovery."""
-from types import SimpleNamespace
+"""D13 has one optional sampler; retired per-operator reports stay retired."""
+from dataclasses import fields
 
-import pytest
-
-from demiflow.execution.contracts.dataflow_errors import DataflowError
-from demiflow.execution.contracts.operator_metrics import validated_operator_metrics
-from demiflow.execution.operator_bindings.work import OperatorAdapter, worker_operator_metrics
-
-
-@pytest.mark.parametrize('value', [dict(value=float('nan')), dict(value=float('inf')),
-    dict(value=-1), dict(value=True), dict(value='secret'), dict(value={'nested': 1}),
-    {'x' * 65: 1}, {f'c{i}': 1 for i in range(33)}, dict(value=2**63)])
-def test_text_unbounded_and_nonfinite_observations_are_rejected(value):
-    with pytest.raises(DataflowError):
-        validated_operator_metrics(value)
+from demiflow.execution.operator_bindings import work
+from demiflow.execution.operator_bindings.dataflow_search import NativeSearchCall
+from demiflow.execution.journal import dataflow_operator_observations as observations
+from demiflow.execution.kernels.concurrent_calls import ConcurrentCalls
+from demiflow.execution.kernels.operator import OperatorKernel
 
 
-def test_generic_owner_counters_survive_close_without_calling_closed_owners():
-    owners = [dict(requests=2, seconds=.25), dict(requests=3, seconds=.5)]
-    kernel = SimpleNamespace(_adapter=OperatorAdapter(metrics=dict), _closed=False,
-                             pending_calls=0, _instances=owners, _state_owner=lambda value: value)
-    assert worker_operator_metrics(kernel, final=True) == dict(requests=5, seconds=.75)
-    kernel._closed, kernel._instances = True, []
-    assert worker_operator_metrics(kernel) == dict(requests=5, seconds=.75)
+def test_no_trusted_adapter_or_domain_bridge_recreates_default_metrics():
+    assert 'metrics' not in {field.name for field in fields(work.OperatorAdapter)}
+    assert not hasattr(work, '_trusted_metrics')
+    assert not hasattr(work, 'worker_operator_metrics')
+    assert not hasattr(NativeSearchCall, 'metrics')
+    for name in ('operator_metrics', 'call_concurrency', 'validated_call_concurrency'):
+        assert not hasattr(observations, name)
+
+
+def test_real_call_controls_do_not_construct_retired_peak_report_state():
+    calls = ConcurrentCalls(2, check_stop=lambda: None, byte_limit=8192, output_reserve=1024)
+    try:
+        assert calls.count == 2 and len(calls.slots) == 2
+        assert not calls.pending and calls.bytes_in_flight == 0
+        assert (calls.byte_limit, calls.output_reserve) == (8192, 1024)
+        for name in ('peak', 'byte_waits', 'concurrency'):
+            assert not hasattr(calls, name)
+        assert not hasattr(OperatorKernel, 'call_concurrency')
+    finally:
+        calls.close(timeout=1)
+
+
+def test_cleanup_does_not_accept_retired_report_frames_as_exit_evidence():
+    import pytest
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.execution.hosts.endpoints import _EndpointBase
+    endpoint = _EndpointBase.__new__(_EndpointBase)
+    with pytest.raises(DataflowError, match='retired operator reports'):
+        endpoint._accept_final_observations({'final_progress': [{'actor_lifecycle': {'closed': 1}}]})

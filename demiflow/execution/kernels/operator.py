@@ -998,11 +998,6 @@ class OperatorKernel:
         return self._calls is not None and self._calls.pending
 
     @property
-    def call_concurrency(self):
-        """Attempt-local concurrency facts of the call slots; None without concurrent calls."""
-        return self._calls.concurrency() if self._calls is not None else None
-
-    @property
     def can_snapshot_pending(self):
         # The native journal owns request effects for these row-local actors.
         # Arbitrary mutable UDFs/agents still drain before a state snapshot.

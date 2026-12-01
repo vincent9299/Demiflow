@@ -233,13 +233,11 @@ def test_calls_share_the_window_by_actual_input_bytes_and_one_reserved_output(sl
         out += list(kernel.finish('input'))
         assert sorted(row['i'] for row in rows_of(out)) == [0, 1, 2]
         assert seen['peak'] == peak
-        facts = kernel.call_concurrency
-        assert (facts['capacity'], facts['peak']) == (3, peak)
-        assert facts['byte_limit'] == size + reserve + slack_calls * (size + reserve)
-        assert facts['output_reserve'] == reserve
-        # Each of the three rows found a free slot; those that found no room for
-        # their bytes waited, which is what limited the concurrency.
-        assert facts['byte_waits'] == 3 - peak
+        calls = kernel._calls
+        assert calls.count == 3
+        assert calls.byte_limit == size + reserve + slack_calls * (size + reserve)
+        assert calls.output_reserve == reserve
+        assert calls.bytes_in_flight == 0 and not calls.pending
     finally:
         kernel.close()
 
@@ -253,8 +251,10 @@ def test_without_a_window_concurrency_is_limited_only_by_slots():
         out = [record for row in rows for record in kernel.push('input', row)]
         out += list(kernel.finish('input'))
         assert len(out) == 4
-        facts = kernel.call_concurrency
-        assert facts == {'capacity': 2, 'peak': 2, 'byte_waits': 0, 'byte_limit': None, 'output_reserve': 0}
+        assert seen['peak'] == 2
+        calls = kernel._calls
+        assert (calls.count, calls.byte_limit, calls.output_reserve) == (2, None, 0)
+        assert calls.bytes_in_flight == 0 and not calls.pending
     finally:
         kernel.close()
 

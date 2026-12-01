@@ -46,11 +46,6 @@ class NativeSearchCall:
     async def restore_state(self, image):
         await self.predicate_state.restore(image)
 
-    def metrics(self):
-        value = self.actor.session.snapshot_metrics().get('native_search', {})
-        return {'search.' + name: value.get(name, 0) for name in (
-            'search_requests', 'source_attempts', 'http_requests', 'reused', 'worker_starts')}
-
     def bind_tasks(self, create_task):
         if self.create_task is not None:
             raise DataflowError('FENCED', 'Search task owner was already bound')

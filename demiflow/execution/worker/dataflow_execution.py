@@ -174,7 +174,6 @@ class DataflowWorkerExecutor:
         self._last_released_work = None
         self._last_work_receipts = {}
         self._last_delivery_acks = {}
-        self._final_progress = []
         self._final_transport_acks = ()
         bounds = services.bounds
         self._max_pending = max(1, int(bounds.max_pending_events))
@@ -1295,7 +1294,6 @@ class DataflowWorkerExecutor:
                 if aclose is not None:
                     aclose()
             del self._kernels[key]
-        self._final_progress = self._closed_kernel_progress(kernels, runner)
         for split_id, reader in tuple(self._readers.items()):
             with source_run_scope(self._source_run):
                 reader.close()
@@ -1368,27 +1366,6 @@ class DataflowWorkerExecutor:
             self._last_released_work = binding[0]
             self._state = 'loaded'
         self._mailbox.send(event)
-
-    def _closed_kernel_progress(self, kernels, runner):
-        if runner is None:
-            return []
-        from demiflow.execution.contracts.dataflow_codec import encode_wire
-
-        progress = []
-        size = 2
-        for key, _ in kernels:
-            payload = runner._metrics_payload(key[0])
-            if not any(payload.get(field) is not None for field in (
-                    'actor_lifecycle', 'callback_observations', 'output_handoff',
-                    'call_concurrency', 'prompt_usage', 'model_observations')):
-                continue
-            raw = encode_wire(self._event('progress', payload=payload),
-                              type_name='WorkerEvent', bounds=self.assignment.bounds)
-            size += len(raw) + 1
-            if size > self.assignment.bounds.max_control_bytes:
-                raise _dataflow_error('BUDGET_EXCEEDED', 'final worker observations exceed control budget')
-            progress.append(json.loads(raw)['payload'])
-        return progress
 
     def receive(self, command):
         from demiflow.execution.contracts.transport import validate_transport_business_command
@@ -1815,14 +1792,6 @@ class DataflowWorkerExecutor:
             errors.append(exc)
         else:
             self._pool_close_failure = None
-        # Shared owner close occurs at its last borrower; collect all final
-        # observations only after every kernel has released its lifecycle.
-        try:
-            final = self._closed_kernel_progress(kernels, getattr(self, '_runner', None))
-            if final:
-                self._final_progress = final
-        except BaseException as exc:
-            errors.append(exc)
         for split_id, reader in list(self._readers.items()):
             try:
                 view = getattr(self, '_source_run', None) or source_run_view(self._services)
@@ -1845,8 +1814,7 @@ class DataflowWorkerExecutor:
             # A real late view can still release through this mailbox/store.
             # Do not turn a failed first Drain into a successful second Drain.
             raise BaseExceptionGroup("worker cleanup failed", errors)
-        retained = len(_canonical({'final_progress': self._final_progress,
-                                   'final_transport_acks': self._final_transport_acks}).encode('utf-8'))
+        retained = len(_canonical({'final_transport_acks': self._final_transport_acks}).encode('utf-8'))
         final_acks = self._mailbox.take_transport_acks(
             max_bytes=self._instance_services.bounds.max_control_bytes - retained - 1024)
         self._final_transport_acks += final_acks

@@ -401,8 +401,7 @@ class WorkerRuntime:
     def _final_observations(self, message, executor):
         if message.get('kind') not in ('Drain', 'Quiesce', 'Cancel'):
             return {}
-        events = getattr(executor, '_final_progress', ())
-        result = {'final_progress': list(events)} if events else {}
+        result = {}
         acknowledgements = getattr(executor, '_final_transport_acks', ())
         if acknowledgements:
             result['final_transport_acks'] = list(acknowledgements)

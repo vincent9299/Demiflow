@@ -587,20 +587,9 @@ class _EndpointBase:
                 control.acknowledge_inline_reply(event)
 
     def _accept_final_observations(self, result):
-        raw = result.get('final_progress', [])
+        if result.get('final_progress'):
+            raise DataflowError('INVALID_CONTRACT', 'Cleanup cannot publish retired operator reports')
         from demiflow.execution.contracts.recovery_contract import document
-        document(raw, self._services.bounds.max_control_bytes)
-        if type(raw) is not list:
-            raise DataflowError('INVALID_CONTRACT', 'final observations must be a bounded list')
-        for item in raw:
-            event = _event_from_dict(item, bounds=self._services.bounds)
-            if event.kind != 'progress' or not any(event.payload.get(field) is not None
-                    for field in ('actor_lifecycle', 'callback_observations', 'output_handoff',
-                                  'call_concurrency', 'prompt_usage', 'model_observations')):
-                raise DataflowError('INVALID_CONTRACT', 'cleanup only carries actual worker progress')
-            if getattr(self, '_control_residency', None) is not None and not self._control_residency.admit_event(event):
-                raise DataflowError('BUDGET_EXCEEDED', 'Final observation has no original receive room')
-            self._early_event(event)
         transport = result.get('final_transport_acks', [])
         document(transport, self._services.bounds.max_control_bytes)
         if type(transport) is not list or len(transport) > self._services.bounds.max_pending_events:

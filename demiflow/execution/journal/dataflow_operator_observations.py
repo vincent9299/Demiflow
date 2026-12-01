@@ -101,33 +101,6 @@ class CallbackObservations:
             return {'current': int(self._held is not None), 'encoded_bytes': self._held or 0}
 
 
-def validated_call_concurrency(value):
-    fields = {'capacity', 'peak', 'byte_waits', 'byte_limit', 'output_reserve'}
-    counts = ('capacity', 'peak', 'byte_waits', 'output_reserve')
-    if (type(value) is not dict or set(value) != fields
-            or any(type(value[k]) is not int or value[k] < 0 for k in counts)
-            or not 1 <= value['peak'] <= value['capacity']
-            or value['byte_limit'] is not None and (type(value['byte_limit']) is not int or value['byte_limit'] < 1)
-            or value['byte_limit'] is None and (value['byte_waits'] or value['output_reserve'])):
-        raise DataflowError('INVALID_CONTRACT', 'invalid call concurrency observation')
-    return dict(value)
-
-
-def call_concurrency(execution, labels):
-    """Per stage and partition: declared slots, the most calls in flight, and admissions that waited for memory."""
-    return [{'stage': labels.get(occurrence, occurrence), 'occurrence_id': occurrence,
-             'partition_id': partition, 'scope': 'attempt', **value,
-             'limited_by': 'memory' if value['byte_waits'] else None}
-            for (occurrence, partition), (_, value) in getattr(execution, '_operator_calls', {}).items()]
-
-
-def operator_metrics(execution, labels):
-    """Project the latest original worker observation, without replay accumulation."""
-    return [{'stage': labels.get(occurrence, occurrence), 'occurrence_id': occurrence,
-             'partition_id': partition, 'scope': 'attempt', 'counters': value}
-            for (occurrence, partition), (_, value) in getattr(execution, '_operator_metrics', {}).items()]
-
-
 def validated_node_counters(metrics, *, allow_missing_input=True):
     if (type(metrics) is not dict or set(metrics) != {'rows_input', 'rows_output'}
             or type(metrics.get('rows_output')) is not int or metrics['rows_output'] < 0

@@ -169,9 +169,6 @@ class ConcurrentCalls:
         self._call_states = {}
         self._call_lock = threading.RLock()
         self._restoring = False
-        # Attempt-local observations, changed only on the business thread.
-        self.peak = 0
-        self.byte_waits = 0
         self.slots = deque(range(count))
         self.jobs = deque()
         self.stop = threading.Event()
@@ -181,11 +178,6 @@ class ConcurrentCalls:
     def pending(self):
         return bool(self.jobs)
 
-    def concurrency(self):
-        """Attempt-local facts: declared slots, most calls in flight, admissions that waited for bytes."""
-        return {'capacity': self.count, 'peak': self.peak, 'byte_waits': self.byte_waits,
-                'byte_limit': self.byte_limit, 'output_reserve': self.output_reserve}
-
     def _charge(self, input):
         return input.encoded_bytes + self.output_reserve if self.byte_limit is not None else 0
 
@@ -193,16 +185,10 @@ class ConcurrentCalls:
         charge = self._charge(input)
         if self.byte_limit is not None and charge > self.byte_limit:
             raise DataflowError('BUDGET_EXCEEDED', 'call input exceeds the sealed worker call window')
-        waited = False
         while True:
             short = self.byte_limit is not None and self.bytes_in_flight + charge > self.byte_limit
             if self.slots and not short:
                 break
-            if self.slots and not waited:
-                # A free slot, but earlier calls hold the bytes: the window, not
-                # the declared concurrency, is what limits this admission.
-                self.byte_waits += 1
-                waited = True
             yield from self.poll(wait_for=True, max_records=1)
         slot = self.slots.popleft()
         self._launch(slot, compute, input=input, scope=scope(slot), emitted=0)
@@ -256,7 +242,6 @@ class ConcurrentCalls:
         for thread in tuple(self.pool._threads):
             track_owned_thread(thread)
         self.jobs.append((slot, output, future, metadata))
-        self.peak = max(self.peak, len(self.jobs))
         if self.byte_limit is not None:
             self._charges[slot] = self._charge(input)
             self.bytes_in_flight += self._charges[slot]
@@ -268,7 +253,6 @@ class ConcurrentCalls:
             self._call_states[slot] = dict(compute=compute, started=False, scheduled=False,
                                            generation=None, callback_finished=False)
             self.jobs.append((slot, output, future, metadata))
-            self.peak = max(self.peak, len(self.jobs))
             if self.byte_limit is not None:
                 self._charges[slot] = self._charge(input)
                 self.bytes_in_flight += self._charges[slot]
