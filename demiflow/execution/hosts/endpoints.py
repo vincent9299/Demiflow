@@ -556,8 +556,15 @@ class _EndpointBase:
                 raise DataflowError("BUDGET_EXCEEDED", "activation event queue exceeds bound")
             self._events.append(event)
         else:
-            self.deliver_reply(self._services.journal_service.dispatch_reply(event))
-            self._services.journal_service.acknowledge_inline_reply(event)
+            control = self._services.journal_service
+            if control.control_account_bound():
+                if not control.submit(event):
+                    if len(self._events) >= self._services.bounds.max_pending_events:
+                        raise DataflowError('BUDGET_EXCEEDED', 'activation event queue exceeds bound')
+                    self._events.append(event)
+            else:
+                self.deliver_reply(control.dispatch_reply(event))
+                control.acknowledge_inline_reply(event)
 
     def _accept_final_observations(self, result):
         raw = result.get('final_progress', [])
@@ -722,6 +729,14 @@ class _EndpointBase:
         # K3 cleanup consumes only this endpoint's boot; other workers keep
         # their original replies and readiness notification in place.
         control = self._services.journal_service
+        if control.control_account_bound():
+            from demiflow.execution.contracts.dataflow import JOURNAL_EVENT_KINDS
+            # Reuse the original retained endpoint queue. Do not consume K3
+            # replies or business events, and allow returns behind a full lane.
+            for _ in range(len(self._events)):
+                event = self._events.popleft()
+                if event.kind not in JOURNAL_EVENT_KINDS or not control.submit(event):
+                    self._events.append(event)
         for completed in control.poll_worker_replies(
                 max_replies=self._services.bounds.max_pending_events,
                 allocation_id=self._allocation_id, boot_id=self._boot_id):

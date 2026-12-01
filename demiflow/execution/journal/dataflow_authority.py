@@ -95,6 +95,7 @@ class DriverJournalService:
         self._pending_payloads: dict[str, WorkerEvent] = {}
         self._control_budget = None
         self._control_holds = {}
+        self._control_failures = {}
         self._control_pending_execution = set()
         self._control_shapes_known = True
         self._control_local = threading.local()
@@ -188,17 +189,20 @@ class DriverJournalService:
         if self._control_budget is None:
             return True
         from demiflow.execution.contracts.control_memory import journal_request_memory
-        demand = journal_request_memory(event, maximum=self._control_budget.capacity_bytes)
+        shared = 'failure' in self._control_budget.capacities
+        demand = journal_request_memory(event, maximum=self._control_budget.capacity_bytes,
+                                        shared_failures=shared)
         if demand is None:
             # An unknown reply shape cannot enable diagnostics, but it cannot
             # bypass the run's mandatory account either. Start with the actual
             # request plus failure reply; original decoders grow this SAME hold
             # before reading raw values or allocating their decoded trees.
             self._control_shapes_known = False
-            from demiflow.execution.contracts.control_memory import ControlMemory, FAILURE_REPLY_BYTES, json_memory
+            from demiflow.execution.contracts.control_memory import ControlMemory, FAILURE_REPLY_BYTES, SMALL_REPLY_BYTES, json_memory
             body = json_memory(event.payload, maximum=self._control_budget.capacity_bytes)
             completion = event.kind in {'request_share_return', 'execution_share_return'}
-            demand = ControlMemory(body + 8192, 4 * body, FAILURE_REPLY_BYTES, completion)
+            reply = SMALL_REPLY_BYTES if shared and not completion else FAILURE_REPLY_BYTES
+            demand = ControlMemory(body + 8192, 4 * body, reply, completion)
         hold = self._control_budget.acquire(
             ('journal', self._action.action_id, event.operation_id), demand.peak_bytes,
             lane='completion' if demand.completion else 'control')
@@ -213,6 +217,48 @@ class DriverJournalService:
         hold = self._control_holds.pop(operation_id, None)
         if hold is not None:
             hold.release()
+        failure = self._control_failures.pop(operation_id, None)
+        if failure is not None:
+            failure.release()
+
+    def control_account_bound(self):
+        """Whether K3 must use the original asynchronous bounded RPC lane."""
+        return self._control_budget is not None
+
+    def _failure_reply(self, event, error):
+        from demiflow.execution.contracts.dataflow_failures import failure_memory_bound, failure_payload
+        budget = self._control_budget
+        hold = self._control_holds.get(event.operation_id)
+        if budget is not None and 'failure' in budget.capacities and hold is not None and hold.lane != 'completion':
+            size = failure_memory_bound(error)
+            if event.operation_id in self._control_inline_executing:
+                # The actual K3 path uses submit. Preserve the old direct port
+                # for trusted callers without ever blocking their driver pump.
+                try:
+                    admitted = hold.grow(size)
+                except DataflowError:
+                    admitted = False
+                if not admitted:
+                    return ControlReply(operation_id=event.operation_id, status='error', payload=None,
+                                        payload_ref=None, error_code='BUDGET_EXCEEDED')
+            else:
+                try:
+                    failure = budget.acquire_failure(
+                        ('failure', self._action.action_id, event.operation_id), size, stop=self._stop)
+                except DataflowError:
+                    return ControlReply(operation_id=event.operation_id, status='error', payload=None,
+                                        payload_ref=None, error_code='BUDGET_EXCEEDED')
+                if failure is None:
+                    # close already owns the original UNKNOWN response. No
+                    # full payload is allocated without the original workspace.
+                    return ControlReply(operation_id=event.operation_id, status='error', payload=None,
+                                        payload_ref=None, error_code='UNKNOWN_EFFECT')
+                with self._lock:
+                    self._control_failures[event.operation_id] = failure
+        payload = failure_payload(error)
+        code = payload['code']
+        return ControlReply(operation_id=event.operation_id, status='error', payload=payload,
+                            payload_ref=None, error_code=code if code != 'INTERNAL_PROTOCOL' or isinstance(error, DataflowError) else 'UNKNOWN_EFFECT')
 
     def _take_control_event(self, worker_index):
         """Borrow the original single queue; keep one existing worker for returns.
@@ -896,9 +942,7 @@ class DriverJournalService:
             try:
                 return self.dispatch(event)
             except Exception as exc:
-                from demiflow.execution.contracts.dataflow_failures import failure_payload
-                return ControlReply(operation_id=event.operation_id, status="error", payload=failure_payload(exc),
-                                    payload_ref=None, error_code=getattr(exc, 'code', 'UNKNOWN_EFFECT'))
+                return self._failure_reply(event, exc)
         finally:
             self._control_local.decode = previous
             if inline:
@@ -1095,9 +1139,7 @@ class DriverJournalService:
                 self._check_grant()
                 value = {"operation_id": inner_id}
         except DataflowError as exc:
-            from demiflow.execution.contracts.dataflow_failures import failure_payload
-            return ControlReply(operation_id=event.operation_id, status="error", payload=failure_payload(exc),
-                                payload_ref=None, error_code=exc.code)
+            return self._failure_reply(event, exc)
         return ControlReply(operation_id=event.operation_id, status="ok", payload=value,
                             payload_ref=None, error_code=None)
 

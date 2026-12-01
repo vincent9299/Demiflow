@@ -101,7 +101,10 @@ class ControlMemory:
 FAILURE_REPLY_BYTES = 32 * (4096 + 4 * (16384 + 8000 + 4096 + 2048)) * 3
 
 
-def journal_request_memory(event, *, maximum):
+SMALL_REPLY_BYTES = 64 << 10
+
+
+def journal_request_memory(event, *, maximum, shared_failures=False):
     """Query proven small-reply journal commands; None means unproven shape.
 
     Artifact storage/content and effect results are references under these
@@ -142,4 +145,9 @@ def journal_request_memory(event, *, maximum):
     # pending_payloads after dispatch while its result and temporary encodings
     # coexist. Four copies cover thaw, validation and encoding, not four queues.
     retained = body + 8192
-    return ControlMemory(retained, 4 * body, FAILURE_REPLY_BYTES, completion)
+    # Reserve/effect/artifact successful replies contain only fixed scalar
+    # fields and at most two original bounded ArtifactRefs. Their encoding,
+    # immutable copy and outgoing frame fit 64 KiB. Failures use one original
+    # shared workspace; returns keep their independent full failure room.
+    reply = SMALL_REPLY_BYTES if shared_failures and not completion else FAILURE_REPLY_BYTES
+    return ControlMemory(retained, 4 * body, reply, completion)

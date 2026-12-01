@@ -139,7 +139,8 @@ def test_rpc_after_failed_event_in_same_poll_still_receives_its_reply():
     driver._polled_events = deque()
     driver._bounds = SimpleNamespace(max_pending_events=4)
     driver._services = SimpleNamespace(execution_shares=None, journal_service=SimpleNamespace(
-        poll_replies=lambda **kwargs: (), dispatch_reply=lambda event: ('reply', event)))
+        poll_replies=lambda **kwargs: (), dispatch_reply=lambda event: ('reply', event),
+        control_account_bound=lambda: False, acknowledge_inline_reply=lambda event: None))
     driver._endpoints = {'worker': SimpleNamespace(
         poll=lambda **kwargs: [failed, worker_eoi, edge_eoi, finished, released, rpc],
         deliver_reply=returned.append)}

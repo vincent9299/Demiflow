@@ -5,7 +5,7 @@ for memory while the original owner still retains it. The capacities are fixed
 before any optional diagnostic selection; diagnostics never borrow the control
 or completion lanes. No object here is serialized or written to a journal.
 """
-from threading import Lock
+from threading import Condition, Lock
 from types import MappingProxyType
 
 from demiflow.execution.contracts.dataflow_errors import DataflowError
@@ -40,19 +40,22 @@ class ControlBudget:
     Unknown demand is not represented by zero or by a current queue size.
     """
 
-    def __init__(self, *, capacity_bytes, completion_bytes, optional_bytes=0):
-        values = (capacity_bytes, completion_bytes, optional_bytes)
+    def __init__(self, *, capacity_bytes, completion_bytes, optional_bytes=0, failure_bytes=0):
+        values = (capacity_bytes, completion_bytes, optional_bytes, failure_bytes)
         if (any(type(v) is not int or not 0 <= v < 2**63 for v in values)
                 or not 0 < completion_bytes < capacity_bytes
-                or completion_bytes + optional_bytes >= capacity_bytes):
+                or completion_bytes + optional_bytes + failure_bytes >= capacity_bytes):
             raise ValueError('Control lanes must fit the original reservation')
         self.capacity_bytes = capacity_bytes
-        self.capacities = MappingProxyType({
-            'control': capacity_bytes - completion_bytes - optional_bytes,
-            'completion': completion_bytes, 'optional': optional_bytes})
+        lanes = {'control': capacity_bytes - completion_bytes - optional_bytes - failure_bytes,
+                 'completion': completion_bytes, 'optional': optional_bytes}
+        if failure_bytes:
+            lanes['failure'] = failure_bytes
+        self.capacities = MappingProxyType(lanes)
         self._used = dict.fromkeys(self.capacities, 0)
         self._holds = {}
         self._lock = Lock()
+        self._changed = Condition(self._lock)
 
     def acquire(self, key, size, *, lane='control'):
         """Admit a known peak or return None for ordinary byte backpressure.
@@ -76,12 +79,27 @@ class ControlBudget:
                 if (previous.lane, previous.size) != (lane, size):
                     raise DataflowError('FENCED', 'Original control hold changed its byte demand')
                 return previous
-            if self._used[lane] + size > self.capacities[lane]:
+            if (lane == 'failure' and self._used[lane]
+                    or self._used[lane] + size > self.capacities[lane]):
                 return None
             hold = ControlHold(self, key, lane, size)
             self._holds[key] = hold
             self._used[lane] += size
             return hold
+
+    def acquire_failure(self, key, size, *, stop):
+        """One encoding/reply workspace, retained until its real delivery ACK.
+
+        Only original service threads wait here. The completion lane never
+        waits for this workspace, and no driver/control pump may call it.
+        """
+        while not stop.is_set():
+            hold = self.acquire(key, size, lane='failure')
+            if hold is not None:
+                return hold
+            with self._changed:
+                self._changed.wait(.05)
+        return None
 
     def release(self, hold):
         """Release an exact local hold; clearing a queue does not call this."""
@@ -95,6 +113,7 @@ class ControlBudget:
             del self._holds[hold.key]
             self._used[hold.lane] -= hold.size
             hold._released = True
+            self._changed.notify_all()
 
     def grow(self, hold, amount):
         """Admit additional coexistence before allocation, never a new grant."""

@@ -1565,9 +1565,14 @@ class DataflowExecution:
                 if event.kind in EXECUTION_SHARE_EVENTS:
                     self._handle_execution_control(event)
                 elif event.kind in JOURNAL_EVENT_KINDS:
-                    reply = self._services.journal_service.dispatch_reply(event)
-                    self._endpoints[event.allocation_id].deliver_reply(reply)
-                    self._services.journal_service.acknowledge_inline_reply(event)
+                    control = self._services.journal_service
+                    if control.control_account_bound():
+                        if not control.submit(event):
+                            self._polled_events.append(event)
+                    else:
+                        reply = control.dispatch_reply(event)
+                        self._endpoints[event.allocation_id].deliver_reply(reply)
+                        control.acknowledge_inline_reply(event)
                 elif (event.kind in {'progress', 'work_finished', 'work_released',
                                      'checkpoint_storage_quiesced', 'checkpoint_storage_resumed'}
                       or event.kind == 'ack' and event.payload.get('phase') in ('consumer', 'producer_released')
