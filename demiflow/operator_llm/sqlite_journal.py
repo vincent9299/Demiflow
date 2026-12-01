@@ -556,15 +556,33 @@ class _SQLiteJournalShard:
                 self._metrics.add('save_committed')
             self._finish_item(item, result=result)
 
-    def lookup(self, request):
-        return self._lookup(request, with_references=False)[0]
+    def lookup(self, request, *, memory_admission=None):
+        return self._lookup(request, with_references=False, memory_admission=memory_admission)[0]
 
-    def lookup_with_references(self, request):
+    def lookup_with_references(self, request, *, memory_admission=None):
         """Read the result and its attempt in one SQLite statement snapshot."""
-        return self._lookup(request, with_references=True)
+        return self._lookup(request, with_references=True, memory_admission=memory_admission)
 
-    def _lookup(self, request, *, with_references, max_bytes=None):
+    def _lookup(self, request, *, with_references, max_bytes=None, memory_admission=None):
         key = request_key(request)
+        if memory_admission is not None:
+            if max_bytes is not None and (type(max_bytes) is not int or max_bytes < 1):
+                raise ValueError('Journal lookup max_bytes must be a positive integer')
+            # The probe returns integers only. The second statement still has
+            # its CASE guard, so a concurrently replaced/growing value cannot
+            # escape the exact raw byte reservation before Python receives it.
+            size = '+'.join('COALESCE(length(CAST(' + column + ' AS BLOB)),0)'
+                            for column in ('response_json', 'legacy_refs_json', 'error_json'))
+            with self._lock:
+                lengths = self._connect().execute(
+                    'SELECT (' + size + ') FROM calls WHERE request_key=?', (key,)).fetchone()
+            if lengths is None:
+                return None, None
+            observed = lengths[0]
+            if max_bytes is not None and observed > max_bytes:
+                raise ValueError('Journal lookup exceeds max_bytes before JSON decoding')
+            memory_admission.reserve_raw(observed)
+            max_bytes = max(1, observed) if max_bytes is None else min(max_bytes, max(1, observed))
         fields = 'response_json, legacy_refs_json, request_json IS NULL, error_json'
         parameters = ()
         if max_bytes is not None:
@@ -604,7 +622,8 @@ class _SQLiteJournalShard:
         refs = self._references_at(key, row[4]) if with_references else None
         if row[0] is None:
             error = UncertainPromptCall('Request reserved without complete response: ' + key)
-            saved = json.loads(row[3]) if row[3] else {}
+            decode = json.loads if memory_admission is None else memory_admission.decode
+            saved = decode(row[3]) if row[3] else {}
             error.call = {key: value for key, value in (saved.get('call') or {}).items()
                           if key not in {'partial_response', 'partial_body', 'pending_event', 'provider_error', 'last_event'}}
             if refs is None:
@@ -612,9 +631,10 @@ class _SQLiteJournalShard:
             error.call.update(refs, reused=True,
                 error_ref={**refs['request_ref'],'kind':'error'})
             raise error
-        result = json.loads(row[0])
+        decode = json.loads if memory_admission is None else memory_admission.decode
+        result = decode(row[0])
         if row[1]:
-            result = {**result, '_legacy_refs': json.loads(row[1])}
+            result = {**result, '_legacy_refs': decode(row[1])}
         return result, refs
 
     def registered_keys(self, *, max_keys=100000):
@@ -1235,18 +1255,18 @@ class SQLitePromptJournal:
         with self._budget_lock:
             self._budget_active.discard(key)
 
-    def lookup(self, request):
-        return self._for_request(request).lookup(request)
+    def lookup(self, request, *, memory_admission=None):
+        return self._for_request(request).lookup(request, memory_admission=memory_admission)
 
-    def lookup_with_references(self, request):
-        return self._for_request(request).lookup_with_references(request)
+    def lookup_with_references(self, request, *, memory_admission=None):
+        return self._for_request(request).lookup_with_references(request, memory_admission=memory_admission)
 
-    def lookup_bounded(self, request, *, max_bytes, with_references=False):
+    def lookup_bounded(self, request, *, max_bytes, with_references=False, memory_admission=None):
         """Bound the combined stored JSON before returning it from SQLite."""
         if type(with_references) is not bool:
             raise ValueError('Journal with_references must be boolean')
         value, references = self._for_request(request)._lookup(
-            request, with_references=with_references, max_bytes=max_bytes)
+            request, with_references=with_references, max_bytes=max_bytes, memory_admission=memory_admission)
         return (value, references) if with_references else value
 
     def reserve(self, request):

@@ -557,6 +557,7 @@ class _EndpointBase:
             self._events.append(event)
         else:
             self.deliver_reply(self._services.journal_service.dispatch_reply(event))
+            self._services.journal_service.acknowledge_inline_reply(event)
 
     def _accept_final_observations(self, result):
         raw = result.get('final_progress', [])

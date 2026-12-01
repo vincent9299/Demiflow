@@ -97,6 +97,9 @@ class DriverJournalService:
         self._control_holds = {}
         self._control_pending_execution = set()
         self._control_shapes_known = True
+        self._control_local = threading.local()
+        self._control_inline = {}
+        self._control_inline_executing = set()
         self._lock = threading.Lock()
         self._closed = False
         self._recovery_policy = None
@@ -187,10 +190,15 @@ class DriverJournalService:
         from demiflow.execution.contracts.control_memory import journal_request_memory
         demand = journal_request_memory(event, maximum=self._control_budget.capacity_bytes)
         if demand is None:
-            # Unsupported owner shapes do not receive a fictitious zero-cost
-            # reservation. The diagnostic caller must treat this as unavailable.
+            # An unknown reply shape cannot enable diagnostics, but it cannot
+            # bypass the run's mandatory account either. Start with the actual
+            # request plus failure reply; original decoders grow this SAME hold
+            # before reading raw values or allocating their decoded trees.
             self._control_shapes_known = False
-            return True
+            from demiflow.execution.contracts.control_memory import ControlMemory, FAILURE_REPLY_BYTES, json_memory
+            body = json_memory(event.payload, maximum=self._control_budget.capacity_bytes)
+            completion = event.kind in {'request_share_return', 'execution_share_return'}
+            demand = ControlMemory(body + 8192, 4 * body, FAILURE_REPLY_BYTES, completion)
         hold = self._control_budget.acquire(
             ('journal', self._action.action_id, event.operation_id), demand.peak_bytes,
             lane='completion' if demand.completion else 'control')
@@ -200,7 +208,7 @@ class DriverJournalService:
         return True
 
     def _release_control_locked(self, operation_id):
-        if operation_id in self._control_pending_execution:
+        if operation_id in self._control_pending_execution or operation_id in self._control_inline_executing:
             return  # A close-generated UNKNOWN reply is not actual thread exit.
         hold = self._control_holds.pop(operation_id, None)
         if hold is not None:
@@ -392,7 +400,9 @@ class DriverJournalService:
         with self._lock:
             replies = [completed for completed in self._completed
                        if (completed.allocation_id, completed.boot_id) == owner]
-            if not replies:
+            inline = [event for event in self._control_inline.values()
+                      if (event.allocation_id, event.boot_id) == owner]
+            if not replies and not inline:
                 return
             if self._closed and not self.physically_stopped():
                 raise DataflowError('CAPACITY_PENDING', 'Journal still owns the original RPC work', retryable=True)
@@ -409,13 +419,19 @@ class DriverJournalService:
             if (observation.get('boot_id') not in (None, registered.boot_id)
                     or not evidence or evidence.startswith('never-spawned:')
                     or any(self._pending_payloads[completed.reply.operation_id].scope_id != row[1]
-                           for completed in replies)):
+                           for completed in replies)
+                    or any(event.scope_id != row[1] for event in inline)):
                 raise DataflowError('FENCED', 'Reply cleanup lacks original worker exit evidence')
             self._completed = [completed for completed in self._completed
                                if (completed.allocation_id, completed.boot_id) != owner]
             for completed in replies:
                 self._pending_payloads.pop(completed.reply.operation_id, None)
                 self._release_control_locked(completed.reply.operation_id)
+            for event in inline:
+                if event.operation_id in self._control_inline_executing:
+                    raise DataflowError('CAPACITY_PENDING', 'Inline control dispatch still owns its response', retryable=True)
+                del self._control_inline[event.operation_id]
+                self._release_control_locked(event.operation_id)
             if not self._completed:
                 self._drain_reply_waitable_locked()
 
@@ -856,12 +872,61 @@ class DriverJournalService:
         propagating ServiceStopped out of the control loop strands that RPC
         and can prevent other admitted responses from being drained.
         """
+        previous = getattr(self._control_local, 'decode', None)
+        inline = False
+        if self._control_budget is not None:
+            with self._lock:
+                prior = self._pending_payloads.get(event.operation_id, self._control_inline.get(event.operation_id))
+                if prior is not None and prior != event:
+                    raise DataflowError('FENCED', 'Control decode differs from its original request')
+                hold = self._control_holds.get(event.operation_id)
+                if hold is None:
+                    if not self._reserve_control_locked(event):
+                        raise DataflowError('BUDGET_EXCEEDED', 'Inline control reply has no original resident room')
+                    hold = self._control_holds[event.operation_id]
+                    self._control_inline[event.operation_id] = event
+                inline = event.operation_id in self._control_inline
+                if inline:
+                    if event.operation_id in self._control_inline_executing:
+                        raise DataflowError('FENCED', 'Original inline control is still executing')
+                    self._control_inline_executing.add(event.operation_id)
+            from .control_decode import ControlDecode
+            self._control_local.decode = ControlDecode(hold)
         try:
-            return self.dispatch(event)
-        except Exception as exc:
-            from demiflow.execution.contracts.dataflow_failures import failure_payload
-            return ControlReply(operation_id=event.operation_id, status="error", payload=failure_payload(exc),
-                                payload_ref=None, error_code=getattr(exc, 'code', 'UNKNOWN_EFFECT'))
+            try:
+                return self.dispatch(event)
+            except Exception as exc:
+                from demiflow.execution.contracts.dataflow_failures import failure_payload
+                return ControlReply(operation_id=event.operation_id, status="error", payload=failure_payload(exc),
+                                    payload_ref=None, error_code=getattr(exc, 'code', 'UNKNOWN_EFFECT'))
+        finally:
+            self._control_local.decode = previous
+            if inline:
+                with self._lock:
+                    self._control_inline_executing.remove(event.operation_id)
+
+    def control_memory_port(self):
+        """Borrow only this original dispatch's raw/JSON admission operations."""
+        return getattr(self._control_local, 'decode', None)
+
+    def acknowledge_inline_reply(self, event):
+        """Retire a K3 inline response only after its actual transport send."""
+        with self._lock:
+            if event.operation_id in self._control_inline:
+                if self._control_inline[event.operation_id] != event:
+                    raise DataflowError('FENCED', 'Inline reply acknowledgement differs from its original request')
+                if event.operation_id in self._control_inline_executing:
+                    raise DataflowError('CAPACITY_PENDING', 'Inline response has not actually completed', retryable=True)
+                del self._control_inline[event.operation_id]
+                self._release_control_locked(event.operation_id)
+
+    def read_control_json(self, ref):
+        """Read original control artifacts after admitting raw and JSON copies."""
+        port = self.control_memory_port()
+        if port is not None:
+            port.reserve_raw(ref.size_bytes)
+        raw = b''.join(self._store.read(ref, max_bytes=self._bounds.max_control_bytes))
+        return json.loads(raw) if port is None else port.decode(raw)
 
     # -- validation + fixed dispatch (H002) ---------------------------------
     def _authorize_worker_rpc(self, event, payload, *, execution_cleanup=False):
@@ -1240,8 +1305,7 @@ class DriverJournalService:
         from demiflow.operator_llm.journal import RequestRecord
         if command.request_ref is None:
             raise DataflowError("INVALID_CONTRACT", "native command needs a request ref")
-        raw = b"".join(self._store.read(command.request_ref, max_bytes=self._bounds.max_control_bytes))
-        body = json.loads(raw)
+        body = self.read_control_json(command.request_ref)
         return RequestRecord(body)
 
     def _read_action(self, action_id):
@@ -1313,10 +1377,10 @@ def _native_reserve_context(command):
 
 def _native_lookup(service, journal, command, request):
     if command.options.get('with_references', False):
-        response, references = journal.lookup_with_references(request)
+        response, references = journal.lookup_with_references(request, memory_admission=service.control_memory_port())
         value = None if response is None else {'response': response, 'references': references}
     else:
-        value = journal.lookup(request)
+        value = journal.lookup(request, memory_admission=service.control_memory_port())
     return NativeJournalReply(operation_id=command.operation_id, value=value, value_ref=None)
 
 
@@ -1347,8 +1411,7 @@ def _native_reserve_http_retry(service, journal, command, request):
 def _native_response(service, journal, command, request):
     if command.value_ref is None:
         raise DataflowError("INVALID_CONTRACT", "response needs a value ref")
-    raw = b"".join(service._store.read(command.value_ref, max_bytes=service._bounds.max_control_bytes))
-    references = journal.response(request, json.loads(raw))
+    references = journal.response(request, service.read_control_json(command.value_ref))
     # The native client needs the same request/response references on first
     # execution and replay. Dropping them changes call metadata and Arrow schema.
     return NativeJournalReply(operation_id=command.operation_id, value=references, value_ref=None)
@@ -1358,8 +1421,7 @@ def _native_failed(service, journal, command, request):
     import math
     if command.value_ref is None:
         raise DataflowError("INVALID_CONTRACT", "failed needs a value ref")
-    raw = b"".join(service._store.read(command.value_ref, max_bytes=service._bounds.max_control_bytes))
-    error = json.loads(raw)
+    error = service.read_control_json(command.value_ref)
     if (not isinstance(error, dict) or type(error.get('type')) is not str
             or len(error['type']) > 128 or type(error.get('detail')) is not str):
         raise DataflowError('INVALID_CONTRACT', 'Malformed native failure record')

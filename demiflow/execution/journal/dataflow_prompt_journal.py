@@ -113,14 +113,16 @@ def private_prompt_request(service, command, request):
     journal = _journal(service, command.node_id, route)
     if command.operation == 'lookup':
         refs = options.get('with_references', False)
-        value = journal.lookup_bounded(request, max_bytes=service._bounds.max_control_bytes, with_references=refs)
+        value = journal.lookup_bounded(request, max_bytes=service._bounds.max_control_bytes, with_references=refs,
+                                       memory_admission=service.control_memory_port())
         if refs:
             response, references = value
             value = None if response is None else {'response': response, 'references': references}
         return NativeJournalReply(command.operation_id, value, None)
     if command.operation not in {'reserve', 'reserve_http_retry'}:
         return _NATIVE_HANDLERS[command.operation](service, journal, replace(command, options=options), request)
-    if command.operation == 'reserve' and journal.lookup_bounded(request, max_bytes=service._bounds.max_control_bytes) is not None:
+    if command.operation == 'reserve' and journal.lookup_bounded(request, max_bytes=service._bounds.max_control_bytes,
+            memory_admission=service.control_memory_port()) is not None:
         return NativeJournalReply(command.operation_id, False, None)
     if journal.read_only:
         raise PermissionError('Read-only private Prompt cache cannot send provider requests')

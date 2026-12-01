@@ -26,6 +26,10 @@ class ControlHold:
     def released(self):
         return self._released
 
+    def grow(self, amount):
+        """Keep additional actual decode/retained bytes on this same hold."""
+        return self._budget.grow(self, amount)
+
 
 class ControlBudget:
     """A byte account inside one already reserved driver-control envelope.
@@ -91,6 +95,22 @@ class ControlBudget:
             del self._holds[hold.key]
             self._used[hold.lane] -= hold.size
             hold._released = True
+
+    def grow(self, hold, amount):
+        """Admit additional coexistence before allocation, never a new grant."""
+        if (type(hold) is not ControlHold or hold._budget is not self
+                or type(amount) is not int or not 0 <= amount < 2**63):
+            raise DataflowError('FENCED', 'Control growth requires its original owner')
+        with self._lock:
+            if hold._released or self._holds.get(hold.key) is not hold:
+                raise DataflowError('FENCED', 'Retired control owner cannot grow')
+            if hold.size + amount > self.capacities[hold.lane]:
+                raise DataflowError('BUDGET_EXCEEDED', 'Control response exceeds its original resident lane')
+            if self._used[hold.lane] + amount > self.capacities[hold.lane]:
+                return False
+            hold.size += amount
+            self._used[hold.lane] += amount
+            return True
 
     def usage(self):
         """Return current charged bytes, including completed but unread replies."""

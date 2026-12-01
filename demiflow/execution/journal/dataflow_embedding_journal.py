@@ -83,7 +83,7 @@ def private_embedding_request(service, command, request):
     if command.operation == 'lookup':
         with_references = command.options.get('with_references', False)
         value = journal.lookup_bounded(request, max_bytes=service._bounds.max_control_bytes,
-                                       with_references=with_references)
+                                       with_references=with_references, memory_admission=service.control_memory_port())
         if with_references:
             response, references = value
             value = None if response is None else {'response': response, 'references': references}
@@ -92,7 +92,8 @@ def private_embedding_request(service, command, request):
         return _NATIVE_HANDLERS[command.operation](service, journal, command, request)
     # Confirmed cache replay consumes no fresh request budget. Pending/failed
     # intent remains an error in the ORIGINAL journal, never a cache miss.
-    if journal.lookup_bounded(request, max_bytes=service._bounds.max_control_bytes) is not None:
+    if journal.lookup_bounded(request, max_bytes=service._bounds.max_control_bytes,
+                              memory_admission=service.control_memory_port()) is not None:
         return NativeJournalReply(command.operation_id, False, None)
     if journal.read_only:
         raise LookupError('Embedding request missing from read-only journal: ' + command.request_key)

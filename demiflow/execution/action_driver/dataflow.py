@@ -1558,6 +1558,7 @@ class DataflowExecution:
                 elif event.kind in JOURNAL_EVENT_KINDS:
                     reply = self._services.journal_service.dispatch_reply(event)
                     self._endpoints[event.allocation_id].deliver_reply(reply)
+                    self._services.journal_service.acknowledge_inline_reply(event)
                 elif (event.kind in {'progress', 'work_finished', 'work_released',
                                      'checkpoint_storage_quiesced', 'checkpoint_storage_resumed'}
                       or event.kind == 'ack' and event.payload.get('phase') in ('consumer', 'producer_released')
