@@ -38,6 +38,31 @@ def test_real_items_durable_source_fills_original_W_before_capture(tmp_path, mon
 
         saved_sequence = image.source_vector[0].next_sequence
         births = {endpoint._boot_id for endpoint in ex._endpoints.values()}
+        # Preserve the detached-reader guard independently of placement. A
+        # full durable W now cold-starts its ready consumer, so a new source
+        # Worker is deliberately absent from that phase.
+        from demiflow.execution.sources.source_readers import ItemsReader
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        reader = ItemsReader(ex._physical.sources[0], services=ex.services)
+        reader.restore_chunk_position(ex._physical.splits[0], image.source_vector[0])
+        try:
+            assert reader._chunk_setup_pending and reader._next_sequence == saved_sequence
+            with pytest.raises(DataflowError, match='Detached source'):
+                reader.next_record()
+            with pytest.raises(DataflowError, match='admitted chunk scope'):
+                reader.resume_chunk_setup()
+        finally:
+            reader.close()
+    reopened = []
+    original_setup, original_next = ItemsReader._setup, ItemsReader.next_record
+    def setup(reader, split):
+        reopened.append('setup')
+        return original_setup(reader, split)
+    def pull(reader):
+        reopened.append('pull')
+        return original_next(reader)
+    monkeypatch.setattr(ItemsReader, '_setup', setup)
+    monkeypatch.setattr(ItemsReader, 'next_record', pull)
     with resumed(reference, items(), 'thread', workers=1) as ex:
         ex.start()
         assert not births.intersection(endpoint._boot_id for endpoint in ex._endpoints.values())
@@ -45,20 +70,14 @@ def test_real_items_durable_source_fills_original_W_before_capture(tmp_path, mon
         assert len(state['ready']) == policy.max_pending_chunks
         endpoint, = ex._endpoints.values()
         executor = endpoint._connector._host(endpoint._allocation_id)._runtime._v3_executor
-        reader, = executor._readers.values()
-        assert reader.reader._chunk_setup_pending
-        assert reader.reader._next_sequence == saved_sequence
-        assert reader._view is None and reader._blocks is None
-        from demiflow.execution.contracts.dataflow_errors import DataflowError
-        with pytest.raises(DataflowError, match='Detached source'):
-            reader.reader.next_record()
-        with pytest.raises(DataflowError, match='admitted chunk scope'):
-            reader.reader.resume_chunk_setup()
+        assert not executor._readers
+        assert executor.assignment.lease.stage_id != state['stages'][0]
+        assert state['source_cursors'][image.source_vector[0].split_id].next_sequence == saved_sequence
         with ex._action.context.journal._connection() as db:
-            scopes_before = db.execute('SELECT scope_id,status FROM runtime_artifact_scopes ORDER BY scope_id').fetchall()
+            scopes_before = db.execute('SELECT scope_id FROM runtime_artifact_scopes ORDER BY scope_id').fetchall()
         for _ in range(20):
             ex.pump(deadline_ms=2)
         with ex._action.context.journal._connection() as db:
-            assert db.execute('SELECT scope_id,status FROM runtime_artifact_scopes ORDER BY scope_id').fetchall() == scopes_before
-        assert reader.reader._chunk_setup_pending and reader.reader._next_sequence == saved_sequence
-        assert reader._view is None and reader._blocks is None
+            assert db.execute('SELECT scope_id FROM runtime_artifact_scopes ORDER BY scope_id').fetchall() == scopes_before
+        assert reopened == []
+        assert state['source_cursors'][image.source_vector[0].split_id].next_sequence == saved_sequence
