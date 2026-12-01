@@ -33,8 +33,10 @@ def supports_prompt_residency(operation, settings):
     from demiflow.operator_llm.model import PromptPack, PromptDefinition, PromptModel
 
     if (type(operation) is not PromptCallSpec or type(operation.config) is not PromptPack
-            or any(settings.get(name) is not None for name in ('when', 'environment', 'service', 'request_policy'))):
+            or any(settings.get(name) is not None for name in ('when', 'environment', 'service'))):
         return False
+    from demiflow.inference import request_policy_reference
+    request_policy_reference(settings.get('request_policy'))
     prompt = operation.config.prompt_definitions[operation.prompt_name]
     if type(prompt) is not PromptDefinition or type(prompt.model) is not PromptModel:
         return False

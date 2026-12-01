@@ -552,16 +552,26 @@ async def detach_prompt_work(actor, *, deadline):
     for client in runtime._clients.values():
         await client.aclose()
     runtime._clients.clear()
+    # A work's named sender cannot travel with a resident Python instance.
+    # Only actual HTTP client exit permits returning its original shares.
+    if runtime._request_sender is not None:
+        await runtime._request_sender.close()
+    runtime._request_sender = None
+    runtime.request_gate = None
+    runtime._batch_binding = None
+    runtime._diagnostics = None
     runtime.coordinator.release_execution()
     runtime.native_recovery = None
     runtime.artifact_store = None
 
 
-def rebind_prompt_work(actor, *, services, node_id):
+async def rebind_prompt_work(actor, *, spec, services, node_id):
     from demiflow.operator_llm.runtime import InProcessOperatorLLMCoordinator
 
     runtime = actor._runtime
-    if runtime.native_recovery is not None or runtime._clients or runtime._service_owners:
+    if (runtime.native_recovery is not None or runtime._clients or runtime._service_owners
+            or runtime._service_owner is not None or runtime._request_sender is not None
+            or runtime._batch_binding is not None or runtime.request_gate is not None):
         raise DataflowError('FENCED', 'Resident Prompt still has a previous work binding')
     # The original action/node
     # budget and all request facts still belong to the same journal authority.
@@ -569,6 +579,12 @@ def rebind_prompt_work(actor, *, services, node_id):
     bind_prompt_adapter(actor, services=services, node_id=node_id)
     from .request_diagnostics import bind_model_diagnostics
     bind_model_diagnostics(actor, services=services, node_id=node_id)
+    from .model_request_sender import bind_model_request_sender
+    bind_model_request_sender(actor, spec, services=services, node_id=node_id)
+    sender = runtime._request_sender
+    if sender is not None:
+        await sender.start()
+        runtime.request_gate = sender.adaptive_gate()
 
 
 def bind_embedding_adapter(actor, *, services: RuntimeServices, node_id: str) -> None:

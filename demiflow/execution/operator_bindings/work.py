@@ -86,8 +86,7 @@ def bind_work(instance, spec: KernelSpec, *, occurrence: str, services: RuntimeS
               rebind=False):
     """Install the original narrow services, including on a drained resident instance."""
     if rebind:
-        adapter.rebind(instance, services=services, node_id=occurrence)
-        return instance
+        return adapter.rebind(instance, spec=spec, services=services, node_id=occurrence)
     if spec.kind in {'prompt', 'embedding', 'agent', 'fetch', 'document'}:
         from demiflow.execution.operator_bindings.dataflow_models import bind_model_services
 

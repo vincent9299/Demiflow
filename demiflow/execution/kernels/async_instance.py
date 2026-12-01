@@ -408,7 +408,9 @@ class AsyncInstance:
 
         async def install():
             self.check_lifecycle()
-            bind(self.target)
+            bound = bind(self.target)
+            if inspect.isawaitable(bound):
+                await bound
 
         timeout = self._remaining(deadline)
         self.resolve(install(), closing=True, timeout=timeout)

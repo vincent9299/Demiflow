@@ -112,9 +112,11 @@ def test_successful_owner_keeps_one_loop_and_never_inherits_first_work_context()
         with pytest.raises(DataflowError, match='no current work'):
             owner('stale')
         active.set('next')
-        owner.rebind_work(services('next'),
-                          lambda target: events.append(('bind', get_ident(), active.get())),
-                          deadline=monotonic() + 1)
+        async def bind_next(target):
+            assert not owner._work_open
+            await asyncio.sleep(0)
+            events.append(('bind', get_ident(), active.get()))
+        owner.rebind_work(services('next'), bind_next, deadline=monotonic() + 1)
         owner.start()
         new = owner('next')
         assert old[0::2] == ('old', 'old') and new[0::2] == ('next', 'next')
@@ -160,14 +162,15 @@ def test_public_prompt_detaches_authenticated_work_before_physical_close(tmp_pat
     assert len({event[1] for event in events}) == 1
 
 
+@pytest.mark.parametrize('named', [False, True])
 def test_bounded_materialization_reuses_two_actual_owners_across_eight_logical_partitions(
-        tmp_path, native_server, monkeypatch):
+        tmp_path, native_server, monkeypatch, named):
     from demiflow.execution.operator_bindings import dataflow_model_journal
     from demiflow.execution.operator_bindings.dataflow_model_factory import PromptFactory
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
     from demiflow.operator_llm.runtime import PromptActor
 
-    factories, starts, closes, bindings, detaches = [], [], [], [], []
+    factories, starts, closes, bindings, detaches, senders = [], [], [], [], [], []
     construct = PromptFactory.__new__
     start, close = PromptActor.astart, PromptActor.aclose
     bind = dataflow_model_journal.bind_prompt_adapter
@@ -191,8 +194,15 @@ def test_bounded_materialization_reuses_two_actual_owners_across_eight_logical_p
         bindings.append((actor, services.assignment.lease.boot_id, services.work.work_id))
 
     async def detached(actor, *, deadline):
+        sender = actor._runtime._request_sender
         await detach(actor, deadline=deadline)
         assert actor._runtime.native_recovery is None and not actor._runtime._clients
+        assert actor._runtime._request_sender is None
+        assert actor._runtime.request_gate is None and actor._runtime._batch_binding is None
+        if named:
+            assert sender is not None and sender.route is sender.pool is None
+            assert not sender.pending_close
+            senders.append(sender)
         detaches.append(actor)
 
     monkeypatch.setattr(PromptFactory, '__new__', staticmethod(constructed))
@@ -204,18 +214,35 @@ def test_bounded_materialization_reuses_two_actual_owners_across_eight_logical_p
     # every row would make a valid checkpoint pause deadlock the test server.
     native_server.barrier = Barrier(2, action=lambda: setattr(native_server, 'barrier', None))
     config = ExecutionConfig(workers=2, partitions=8, worker_mode='thread', memory_bytes=512 * 1024**2)
+    if named:
+        import os
+        from demiflow.secrets import Secret
+        from demiflow.execution.contracts.request_shares import (
+            QuotaLimit, RequestPolicyDeclaration, RequestResourceDeclaration,
+        )
+        endpoint = os.environ['DF_V3_NATIVE_TEST_URL']
+        origin = endpoint.removesuffix('/v1')
+        config = replace(config,
+            request_policies={'p': RequestPolicyDeclaration(accounts=('account',),
+                egresses=('direct',), services=('replica',))}, request_resources={
+                'account': RequestResourceDeclaration('account', 'original',
+                    credential_ref=Secret('DF_V3_NATIVE_TEST_KEY'), origins=(origin,)),
+                'direct': RequestResourceDeclaration('egress', 'direct', egress_identity_kind='entry'),
+                'replica': RequestResourceDeclaration('replica', 'original', endpoint=endpoint),
+                'target': RequestResourceDeclaration('target', 'original', origins=(origin,), limit=QuotaLimit(2))})
     # Whole-spool reuse needs a trustworthy source count and explicit finite
     # codec bounds. A collector's output cap cannot prove those input facts.
     limits = {'memory_bytes': config.memory_bytes, 'max_row_bytes': 65536,
               'max_control_bytes': 8 * 1024**2, 'max_scratch_bytes': 16 * 1024**3}
     with RunContext.start(tmp_path / 'run', execution=config, limits=limits) as run:
         result = _prompt(source=data.range(_ROWS), input_column='id',
-            options={'max_response_bytes': 65536, 'max_event_bytes': 65536}).materialize()
+            options={'max_response_bytes': 65536, 'max_event_bytes': 65536},
+            **({'request_policy': 'p'} if named else {})).materialize()
         rows = result.take_all(max_rows=_ROWS, max_bytes=65536)
         assert sorted(rows, key=lambda row: row['id']) == [
             {'id': i, 'answer': 'ok'} for i in range(_ROWS)
         ]
-        sealed = load_sealed_plan(run.directory, 'action-1')
+        sealed = load_execution_plan(run.directory, 'action-1')
         prompt = next(node for node in sealed['graph'].nodes if node.kernel.kind == 'prompt')
         physical = sealed['physical']
         stage = next(stage for stage in physical.stages if prompt.occurrence_id in stage.occurrences)
@@ -225,6 +252,8 @@ def test_bounded_materialization_reuses_two_actual_owners_across_eight_logical_p
         with run.journal._connection() as db:
             assert db.execute("SELECT consumed FROM runtime_budgets WHERE name='requests'").fetchone() == (_ROWS,)
             assert db.execute('SELECT count(*) FROM calls WHERE response_json IS NOT NULL').fetchone() == (_ROWS,)
+        if named:
+            assert not run.request_shares._senders
     assert len(native_server) == _ROWS
     assert native_server.barrier is None
     assert len(factories) == len(starts) == len(closes) == 2
@@ -232,6 +261,16 @@ def test_bounded_materialization_reuses_two_actual_owners_across_eight_logical_p
     assert len(bindings) == len(detaches) == 8
     assert len({work for _, _, work in bindings}) == 8 and len({boot for _, boot, _ in bindings}) == 2
     assert set(detaches) == set(factories)
+    if named:
+        assert len(senders) == len({id(sender) for sender in senders}) == 8
+        assert len({sender.services.work.work_id for sender in senders}) == 8
+        # A saved previous attachment cannot acquire or send on the next work.
+        async def stale_send(sender):
+            async with sender.stream(None, 'POST', endpoint, timeout=1):
+                pytest.fail('retired sender obtained a response')
+        for sender in senders:
+            with pytest.raises(DataflowError, match='has not attached'):
+                asyncio.run(stale_send(sender))
 
 
 @pytest.mark.parametrize('case', ['row_cap', 'byte_cap', 'unknown_count', 'small_disk', 'downstream_callback'])
