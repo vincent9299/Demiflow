@@ -246,7 +246,7 @@ def artifact_security(fx, fault=None):
     from demiflow import data
     from demiflow.execution.action_driver.dataflow import DataflowExecution
     from demiflow.execution.action_driver import dataflow as dataflow_module
-    from demiflow.execution.hosts.endpoints import _EndpointBase, LocalHostEndpoint, RayHostEndpoint
+    from demiflow.execution.hosts.endpoints import _EndpointBase, LocalHostEndpoint
     from demiflow.execution.contracts.dataflow_codec import encode_wire
     from demiflow.execution.worker.runtime import _decode_v3_assignment
     from demiflow.execution.contracts.recovery_contract import document
@@ -311,6 +311,8 @@ def artifact_security(fx, fault=None):
             'bound':bounds.max_control_bytes,'business_payload_matches':0})
         facts['count'] += 1
         facts['maximum_bytes'] = max(facts['maximum_bytes'], len(raw))
+    if fx.provider != 'local':
+        from demiflow.execution.hosts.ray_endpoints import RayHostEndpoint
     endpoint_type = LocalHostEndpoint if fx.provider == 'local' else RayHostEndpoint
     original_poll, original_reply = endpoint_type.poll, endpoint_type.deliver_reply
     def poll(endpoint, **kwargs):

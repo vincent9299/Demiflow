@@ -39,10 +39,10 @@ def _ray_carrier_double(monkeypatch):
     monkeypatch.setitem(sys.modules, 'ray', ray)
     monkeypatch.setitem(sys.modules, 'ray.exceptions', ray.exceptions)
     monkeypatch.setattr(WH, 'WorkerRuntime', FakeRuntime)
-    monkeypatch.setattr(HOSTS, '_RAY_AVAILABLE', True)
-    monkeypatch.setattr(HOSTS, 'ray', ray, raising=False)
-    monkeypatch.setattr(HOSTS, 'RayActorError', ray.exceptions.RayActorError, raising=False)
-    monkeypatch.setattr(HOSTS, 'GetTimeoutError', ray.exceptions.GetTimeoutError, raising=False)
+    monkeypatch.setattr(RAY_HOSTS, '_RAY_AVAILABLE', True)
+    monkeypatch.setattr(RAY_HOSTS, 'ray', ray, raising=False)
+    monkeypatch.setattr(RAY_HOSTS, 'RayActorError', ray.exceptions.RayActorError, raising=False)
+    monkeypatch.setattr(RAY_HOSTS, 'GetTimeoutError', ray.exceptions.GetTimeoutError, raising=False)
     yield
 
 # dataflow_hosts defines RayHostEndpoint only when the carrier imports, so bind
@@ -57,6 +57,7 @@ from demiflow.execution.seal import runtime_bundle as ART
 from demiflow.execution.hosts import configuration as HOST_DOMAIN
 from demiflow.execution.hosts import dataflow_control as CTRL
 from demiflow.execution.hosts import endpoints as HOSTS
+from demiflow.execution.hosts import ray_endpoints as RAY_HOSTS
 from demiflow.execution.action_driver import services as DRIVER_SERVICES
 from demiflow.execution.worker import runtime as WORKER_SERVICES
 from demiflow.execution.contracts.dataflow_errors import DataflowError
@@ -418,7 +419,7 @@ def doubled_endpoint(cls, services, phase='TERMINATED'):
     if not hasattr(services, 'resources'):
         services.resources = FakeManager(phase)
     HOSTS._EndpointBase.__init__(ep, mklease('local'), services=services)
-    if cls is HOSTS.RayHostEndpoint:
+    if cls is RAY_HOSTS.RayHostEndpoint:
         ep._pending_pull = None
         ep._pull_limit = 0
         ep._pull_started = 0.0
@@ -674,7 +675,7 @@ def test_h015():
         ep = HOSTS.make_host_endpoint(mklease('local'), services=services)
         assert isinstance(ep, HOSTS.LocalHostEndpoint)
         ep2 = HOSTS.make_host_endpoint(mklease('ray-1'), services=services)
-        assert isinstance(ep2, HOSTS.RayHostEndpoint)
+        assert isinstance(ep2, RAY_HOSTS.RayHostEndpoint)
         with pytest.raises(DataflowError) as ei:
             HOSTS.make_host_endpoint(mklease('nope'), services=services)
         assert ei.value.code == 'INVALID_CONTRACT'
@@ -786,7 +787,7 @@ def test_h021(monkeypatch):
         rayh = df.HostDescriptor(host_id='local', provider='ray_core', runtime_revision='r',
                                  store_domains=('store-1',), logical_resources={}, isolation_capabilities=())
         services = NS(action=e.action, policy=POLICY, bounds=BIG, hosts=(rayh,))
-        ep = doubled_endpoint(HOSTS.RayHostEndpoint, services)
+        ep = doubled_endpoint(RAY_HOSTS.RayHostEndpoint, services)
         # This is the K3 staging-order unit, with no artifact store/real program.
         # Credential selection is exercised through real Ray native API cases.
         import demiflow.execution.hosts.environment as envs
@@ -828,7 +829,7 @@ def test_h022():
         rayh = df.HostDescriptor(host_id='local', provider='ray_core', runtime_revision='r',
                                  store_domains=('store-1',), logical_resources={}, isolation_capabilities=())
         services = NS(action=e.action, policy=POLICY, bounds=BIG, hosts=(rayh,))
-        ep = doubled_endpoint(HOSTS.RayHostEndpoint, services)
+        ep = doubled_endpoint(RAY_HOSTS.RayHostEndpoint, services)
         ev = mk_event('e')
         ep._connector.pulled = [ev, ev, ev]
         got = ep.poll(max_events=2, deadline_ms=100)
@@ -836,7 +837,7 @@ def test_h022():
 
         class DeadConn(FakeConn):
             def pull(self, aid, limit):
-                raise HOSTS.RayActorError('actor died')
+                raise RAY_HOSTS.RayActorError('actor died')
 
         ep._connector = DeadConn()
         with pytest.raises(DataflowError, match='UNKNOWN_EFFECT'):
@@ -848,7 +849,7 @@ def test_h023():
         rayh = df.HostDescriptor(host_id='local', provider='ray_core', runtime_revision='r',
                                  store_domains=('store-1',), logical_resources={}, isolation_capabilities=())
         services = NS(action=e.action, policy=POLICY, bounds=BIG, hosts=(rayh,))
-        ep = doubled_endpoint(HOSTS.RayHostEndpoint, services)
+        ep = doubled_endpoint(RAY_HOSTS.RayHostEndpoint, services)
         cut = NS(cut_id='cut-1', sequence=1, plan_revision=1, route_epoch=0, participants=('s:p0',), final=False)
         with pytest.raises(DataflowError) as ei:
             ep.request_cut(cut)
@@ -864,7 +865,7 @@ def test_h024():
         rayh = df.HostDescriptor(host_id='local', provider='ray_core', runtime_revision='r',
                                  store_domains=('store-1',), logical_resources={}, isolation_capabilities=())
         services = NS(action=e.action, policy=POLICY, bounds=BIG, hosts=(rayh,))
-        ep = doubled_endpoint(HOSTS.RayHostEndpoint, services)
+        ep = doubled_endpoint(RAY_HOSTS.RayHostEndpoint, services)
         ep._scope_id = 'scope-1'
         ep._send_k3 = lambda kind, payload: {}
         ep.cancel('actor died', deadline_ms=100)
@@ -877,7 +878,7 @@ def test_h025():
         rayh = df.HostDescriptor(host_id='local', provider='ray_core', runtime_revision='r',
                                  store_domains=('store-1',), logical_resources={}, isolation_capabilities=())
         services = NS(action=e.action, policy=POLICY, bounds=BIG, hosts=(rayh,))
-        ep = doubled_endpoint(HOSTS.RayHostEndpoint, services, phase='RUNNING')
+        ep = doubled_endpoint(RAY_HOSTS.RayHostEndpoint, services, phase='RUNNING')
         ep._scope_id = 'scope-1'
         assert ep.closed() is False
         ep._manager = FakeManager('TERMINATED')
@@ -902,8 +903,8 @@ def test_h029():
                                  store_domains=('store-1',), logical_resources={}, isolation_capabilities=())
         resources = FakeManager()
         services = NS(action=e.action, policy=POLICY, bounds=BIG, hosts=(rayh,), resources=resources)
-        ep = HOSTS.RayHostEndpoint(mklease('local'), services=services)
-        ep2 = HOSTS.RayHostEndpoint(mklease('local'), services=services)
+        ep = RAY_HOSTS.RayHostEndpoint(mklease('local'), services=services)
+        ep2 = RAY_HOSTS.RayHostEndpoint(mklease('local'), services=services)
         assert ep._activated is False and ep._scope_id is None
         assert ep._manager is ep2._manager is resources
         assert ep._connector is ep2._connector is resources.provider._control
@@ -1558,7 +1559,7 @@ def test_h065():
 # ===== H054-H055, H058-H059 connectors / deliver =====
 
 def test_h054():
-    conn = object.__new__(HOSTS.DataflowRayConnector)
+    conn = object.__new__(RAY_HOSTS.DataflowRayConnector)
     host = conn.host_class()
     assert host.remote_options == {'max_restarts': 0, 'max_task_retries': 0, 'max_concurrency': 8}
     assert host._cls is WH.HostedDataflowWorker
@@ -1594,7 +1595,7 @@ def test_h058():
 
 
 def test_h059():
-    ep = HOSTS.RayHostEndpoint.__new__(HOSTS.RayHostEndpoint)
+    ep = RAY_HOSTS.RayHostEndpoint.__new__(RAY_HOSTS.RayHostEndpoint)
     ep._allocation_id = 'a'
     ep._connector = FakeConn()
     r = mk_reply('r')

@@ -4,7 +4,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from demiflow.execution.hosts import endpoints as hosts
+from demiflow.execution.hosts import ray_endpoints as hosts
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 
@@ -37,6 +37,7 @@ def endpoint(monkeypatch):
     ep = hosts.RayHostEndpoint.__new__(hosts.RayHostEndpoint)
     ep._pending_pull, ep._pull_limit, ep._pull_started = None, 0, 0.0
     ep._pending_work_send = None
+    ep._transport_endpoint = None
     ep._events, ep._allocation_id = deque(), 'owned'
     ep._services = NS(bounds=NS(max_pending_events=4), policy=NS(control_timeout_ms=1000),
                       journal_service=NS(poll_worker_replies=lambda **options: ()))

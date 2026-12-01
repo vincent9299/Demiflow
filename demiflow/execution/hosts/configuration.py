@@ -10,14 +10,12 @@ from demiflow.execution.contracts.recovery_contract import identifier
 if TYPE_CHECKING:
     from demiflow.execution.contracts.dataflow import ArtifactRef, ArtifactStore
 
-import importlib.util
 import os
 import time
 from demiflow.execution.contracts.dataflow import Bounds, HostDescriptor, RuntimePolicy
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.storage.objects import RunArtifactStore
 from demiflow.execution.contracts.recovery_contract import identity
-_RAY_AVAILABLE = importlib.util.find_spec('ray') is not None
 
 
 def resource_scope_binding(resources, policy, *, attempt):
@@ -92,10 +90,9 @@ def driver_resources(action: "RunAction", policy: RuntimePolicy, *, store=None, 
         else:
             provider = LocalResourceProvider(pool, unit, control=DataflowLocalConnector(), device_pool=devices)
     elif policy.provider == "ray_core":
-        if not _RAY_AVAILABLE:
-            raise DataflowError("UNSUPPORTED_CAPABILITY", "Ray Core provider requires the ray package")
+        from demiflow.execution.hosts.ray_endpoints import DataflowRayConnector, require_ray_core
+        require_ray_core()
         from demiflow.resources.ray import RayResourceProvider
-        from demiflow.execution.hosts.endpoints import DataflowRayConnector
         provider = RayResourceProvider(
             DataflowRayConnector(command_timeout_s=policy.control_timeout_ms / 1000.0,
                                  device_topology=device_topology), device_pool=devices,
@@ -150,9 +147,8 @@ def driver_hosts(action: "RunAction", policy: RuntimePolicy, store: RunArtifactS
     return hosts
 
 def _ray_hosts(policy: RuntimePolicy, revision: str, *, provider=None) -> tuple[HostDescriptor, ...]:
-    if not _RAY_AVAILABLE:
-        raise DataflowError("UNSUPPORTED_CAPABILITY", "Ray Core provider requires the ray package")
-    import ray
+    from demiflow.execution.hosts.ray_endpoints import require_ray_core
+    ray = require_ray_core()
     if not ray.is_initialized():
         raise DataflowError("UNSUPPORTED_CAPABILITY", "Ray Core cluster is not initialized")
     hosts = []

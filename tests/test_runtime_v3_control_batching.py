@@ -268,7 +268,7 @@ def test_lifecycle_response_and_events_share_one_reader_and_keep_fencing():
 def test_real_ray_terminal_acks_use_bounded_batch_rpcs(tmp_path, monkeypatch, private_ray_provider):
     import sys
     from demiflow import data
-    from demiflow.execution.hosts.endpoints import RayHostEndpoint
+    from demiflow.execution.hosts.ray_endpoints import RayHostEndpoint
     from demiflow.execution.pipeline.run_context import RunContext
     original = _EndpointBase.flush_business
     terminal = []
