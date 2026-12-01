@@ -653,7 +653,7 @@ class RecordBlocks:
             self.blocks.clear()
             self._layouts.clear()
             for part in manifest.get('partitions', [manifest]):
-                tag = BlockPartition(**part['block_partition']) if 'block_partition' in part else None
+                tag = BlockPartition(**part['block_partition']) if part.get('block_partition') is not None else None
                 key = self._block(tag)
                 self.blocks[key][1].restore(ArtifactRef(**part['data_ref']), rows=part['rows'], size=part['bytes'])
                 self._check_workspace()

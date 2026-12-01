@@ -328,7 +328,7 @@ def _put(store, raw, media):
 
 def _persist_terminal(handle, retained):
     from demiflow.execution.outputs.terminal_blocks import TerminalBlocks
-    from demiflow.execution.contracts.dataflow_codec import MANIFEST_MEDIA
+    from demiflow.execution.outputs.manifests import build_work_manifest, MANIFEST_MEDIA
     if handle.terminal_spec is None:
         return {}
     handle.frame_call(admit_workspace, 2 * handle.terminal_blocks.retained_bytes, handle.services.bounds)
@@ -339,21 +339,13 @@ def _persist_terminal(handle, retained):
         sink = spec.configuration.get('sink_id', spec.kind)
         with blocks.hold_metadata(retained):
             partitions = blocks.manifest_partitions()
-            manifest = dict(schema='demiflow.dataflow_sink_manifest.v3', sink_id=sink,
-                partition_id=handle.work.partition_id, rows=capture.rows, bytes=capture.size,
-                columns=None if capture.columns is None else list(capture.columns), partitions=partitions)
-            if handle.terminal_schema_ref is not None:
-                manifest['schema_ref'] = artifact_reference_fields(handle.terminal_schema_ref)
-            if handle.terminal_non_mapping_values:
-                manifest['non_mapping_values'] = True
-            if handle.command.cut.final:
-                # User aggregation belongs to the business thread's real whole
-                # completion. A background saver must not execute it again.
-                if spec.kind == 'aggregate':
-                    raise DataflowError('CAPACITY_PENDING', 'Final aggregate awaits original work completion')
-                from demiflow.execution.outputs.terminal_scalar import terminal_scalar
-                manifest['scalar'] = terminal_scalar(blocks.stream(), spec=spec,
-                    services=handle.services, schema_ref=handle.terminal_schema_ref)
+            manifest = build_work_manifest(action_id=handle.services.assignment.action_id,
+                sink_id=sink, work=handle.work, partitions=partitions,
+                columns=None if capture.columns is None else list(capture.columns),
+                schema_ref=handle.terminal_schema_ref,
+                non_mapping_values=handle.terminal_non_mapping_values, bounds=handle.services.bounds)
+            if (manifest['rows'], manifest['bytes']) != (capture.rows, capture.size):
+                raise DataflowError('CORRUPT_ARTIFACT', 'Captured terminal totals differ from original leaves')
             with blocks.hold_metadata(manifest):
                 size, chunks = blocks.manifest_chunks(manifest)
                 try:

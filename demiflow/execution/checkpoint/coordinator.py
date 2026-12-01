@@ -1026,7 +1026,7 @@ class DataflowCheckpointCoordinator:
                 raise DataflowError('CORRUPT_ARTIFACT', 'Cut model digest differs from original action binding')
 
     def commit(self, cut_id: str, *, sinks, model_bindings=None) -> RecoveryImage:
-        from demiflow.execution.outputs.sinks import combine_prepared_sinks
+        from demiflow.execution.outputs.combine import combine_prepared_sinks
         with self._lock:
             self._check_open()
             pending = self._pending.get(cut_id)
@@ -1101,8 +1101,12 @@ class DataflowCheckpointCoordinator:
             # manifests. A retired worker still owns its original part.
             sink_contributions = contributions if use_cumulative else fresh
             for sink_id, sink in sinks.items():
-                refs = tuple(c.sinks[sink_id] for c in sink_contributions if sink_id in c.sinks)
-                manifest = combine_prepared_sinks(refs, sink_id=sink_id, store=publication_store, bounds=self._physical.bounds)
+                members = tuple(c for c in sink_contributions if sink_id in c.sinks)
+                expected_work = self._publication_work(request, members)
+                refs = tuple(c.sinks[sink_id] for c in members)
+                prefix = None if self._last_image is None else self._last_image.confirmed_sinks.get(sink_id)
+                manifest = combine_prepared_sinks(refs, sink_id=sink_id, store=publication_store,
+                    bounds=self._physical.bounds, expected_work=expected_work, confirmed_prefix=prefix)
                 outputs[sink_id] = (sink, {**manifest, "final": request.final})
             if not outputs:
                 raise DataflowError("INVALID_CONTRACT", "A commit requires at least one sink")
@@ -1173,6 +1177,39 @@ class DataflowCheckpointCoordinator:
             self._last_image = image
             self._last_boundary_proof = boundary_proof
             return image
+
+    def _publication_work(self, request, contributions):
+        """Project authenticated work membership for 12; never infer new work.
+
+        A completed earlier phase may no longer occur in the immediately prior
+        active cut. Its original verified completion is the remaining identity
+        witness; no current allocation or executable assignment is recreated.
+        """
+        from demiflow.execution.contracts.dataflow import PartitionWork
+        result = {}
+        for value in contributions:
+            work = (request.work_specs or {}).get(value.work_id)
+            if work is None and self._last_image is not None:
+                work = (self._last_image.cut.work_specs or {}).get(value.work_id)
+            if work is None:
+                if value.completion_ref is None:
+                    raise DataflowError('INCOMPATIBLE_HISTORY', 'Output has no authenticated original work')
+                completed = self._read_boundary_completion(value)
+                if completed.chunk is not None:
+                    raise DataflowError('FENCED', 'Chunk output lacks its original frozen work projection')
+                work = PartitionWork('demiflow.partition_work.v1', completed.work_id,
+                    completed.stage_id, completed.partition_id,
+                    tuple(cursor.split_id for cursor in completed.sources), ())
+            if work.work_id != value.work_id or (work.chunk is None) != (value.chunk is None):
+                raise DataflowError('FENCED', 'Output contribution differs from its original work')
+            if work.work_id in result and result[work.work_id] != work:
+                raise DataflowError('FENCED', 'Output repeats a conflicting original work')
+            result[work.work_id] = work
+        return dict(sorted(result.items(), key=lambda pair: (
+            '' if pair[1].chunk is None else pair[1].chunk.domain_id,
+            -1 if pair[1].chunk is None else pair[1].chunk.split_ordinal,
+            -1 if pair[1].chunk is None else pair[1].chunk.chunk_ordinal,
+            pair[1].stage_id, pair[1].partition_id)))
 
     def _adopt_recovery_generation(self, image, expected_previous):
         try:

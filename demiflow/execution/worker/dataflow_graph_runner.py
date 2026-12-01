@@ -2885,17 +2885,14 @@ class WorkerGraphRunner:
             with blocks.hold_metadata(partitions):
                 blocks._check_workspace(2048)
                 sink_id = self._terminal_spec.configuration.get('sink_id', self._terminal_spec.kind)
-                manifest = {'schema': 'demiflow.dataflow_sink_manifest.v3', 'sink_id': sink_id,
-                            'partition_id': self.partition, 'rows': self._terminal_rows,
-                            'bytes': self._terminal_bytes, 'columns': self._terminal_columns,
-                            'partitions': partitions}
-                if self._terminal_schema_ref is not None:
-                    manifest['schema_ref'] = _artifact_json(self._terminal_schema_ref)
-                if self._terminal_non_mapping_values:
-                    manifest['non_mapping_values'] = True
+                from demiflow.execution.outputs.manifests import build_work_manifest, MANIFEST_MEDIA
+                manifest = build_work_manifest(action_id=self.services.assignment.action_id,
+                    sink_id=sink_id, work=self.services.work, partitions=partitions,
+                    columns=self._terminal_columns, schema_ref=self._terminal_schema_ref,
+                    non_mapping_values=self._terminal_non_mapping_values, bounds=self.bounds)
+                if (manifest['rows'], manifest['bytes']) != (self._terminal_rows, self._terminal_bytes):
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Original terminal totals differ from its output leaves')
                 with blocks.hold_metadata(manifest):
-                    if final:
-                        manifest['scalar'] = self._final_scalar(blocks, partitions)
                     size, chunks = blocks.manifest_chunks(manifest)
                     try:
                         sinks[sink_id] = self.services.store.put(chunks, max_bytes=size, media_type=MANIFEST_MEDIA)
