@@ -6,7 +6,6 @@ import json
 import math
 import re
 import struct
-import time
 import zlib
 
 from demiflow.objects import ObjectRef, open_object
@@ -22,11 +21,6 @@ class EmbeddingProtocolError(ValueError):
     """Provider vectors violate the declared contract; abort the whole action."""
 
 
-def _add(timings, key, value):
-    if timings is not None:
-        timings[key] = timings.get(key, 0) + value
-
-
 class _LimitedBuffer(io.BytesIO):
     """Reject a PNG write before growing beyond the configured encoded budget."""
     def __init__(self, limit):
@@ -39,7 +33,7 @@ class _LimitedBuffer(io.BytesIO):
         return super().write(value)
 
 
-def image_content(value, options, *, transport='png', timings=None, image_metadata=None):
+def image_content(value, options, *, transport='png', image_metadata=None):
     """One ObjectRef, or alternate ObjectRefs for the same SHA (not a collage)."""
     from PIL import Image, ImageOps, PngImagePlugin
     refs = value if isinstance(value, (list, tuple)) else [value]
@@ -52,7 +46,6 @@ def image_content(value, options, *, transport='png', timings=None, image_metada
     errors = []
     for ref in refs:
         try:
-            started = time.perf_counter()
             if 'object_read' in options:
                 from .object_input import read_bound_object
                 raw = read_bound_object(ref, binding=options['object_read'], max_bytes=options['max_image_bytes'])
@@ -63,9 +56,6 @@ def image_content(value, options, *, transport='png', timings=None, image_metada
                 raise ValueError('Image exceeds max_image_bytes')
             if hashlib.sha256(raw).hexdigest() != ref['sha256']:
                 raise ValueError('Image content differs from declared SHA256')
-            _add(timings, 'image_read_sha_s', time.perf_counter() - started)
-            _add(timings, 'image_input_bytes', len(raw))
-            started = time.perf_counter()
             with Image.open(io.BytesIO(raw)) as original:
                 pixels = original.width * original.height
                 if pixels > options['max_decode_pixels']:
@@ -98,11 +88,8 @@ def image_content(value, options, *, transport='png', timings=None, image_metada
                     and 'transparency' not in original.info)
                 # An RGB ICC profile alone does not require pixel conversion:
                 # the normalized PNG path preserves that same profile too.
-                _add(timings, 'image_decode_s', time.perf_counter() - started)
-                started = time.perf_counter()
                 if passthrough:
                     media_type, payload = mime[original.format], raw
-                    _add(timings, 'original_images', 1)
                 else:
                     try:
                         if invalid_exif:
@@ -119,7 +106,6 @@ def image_content(value, options, *, transport='png', timings=None, image_metada
                         oriented = original.transpose(method) if method is not None else original.copy()
                         oriented.info.pop('exif', None)
                         oriented.info.pop('Raw profile type exif', None)
-                        _add(timings, 'invalid_exif_omitted', 1)
                     try:
                         with oriented.convert('RGB') as rgb:
                             # Some monochrome PNGs retain a scalar tRNS value
@@ -136,24 +122,18 @@ def image_content(value, options, *, transport='png', timings=None, image_metada
                                 save_options = {}
                                 if len(rgb.info.get('icc_profile') or b'') > PngImagePlugin.MAX_TEXT_CHUNK:
                                     save_options['icc_profile'] = None
-                                    _add(timings, 'oversized_png_profiles_omitted', 1)
                                 rgb.save(encoded, format='PNG', compress_level=options.get('png_compress_level', 6),
                                          **save_options)
                                 payload = encoded.getvalue()
                         media_type = 'image/png'
-                        _add(timings, 'png_images', 1)
                     finally:
                         if oriented is not original:
                             oriented.close()
-                _add(timings, 'image_normalize_encode_s', time.perf_counter() - started)
             # Bound the base64 expansion before allocating it, in addition to
             # prepare()'s aggregate batch check. JSON envelope is checked there.
             if 4 * ((len(payload) + 2) // 3) + len(media_type) + 13 > options['max_request_bytes']:
                 raise ValueError('Image data URI exceeds max_request_bytes')
-            started = time.perf_counter()
             url = 'data:' + media_type + ';base64,' + base64.b64encode(payload).decode()
-            _add(timings, 'image_base64_s', time.perf_counter() - started)
-            _add(timings, 'image_transport_bytes', len(payload))
             if image_metadata is not None:
                 image_metadata['image_pixels'] = pixels
             return {'type': 'image_url', 'image_url': {'url': url}}, ref['uri']
@@ -163,14 +143,14 @@ def image_content(value, options, *, transport='png', timings=None, image_metada
     raise EmbeddingInputError('; '.join(errors))
 
 
-def prepare(rows, *, model, inputs, options, error_output, timings=None, document_reader=None):
+def prepare(rows, *, model, inputs, options, error_output, document_reader=None):
     """Prepare one exact request (legacy strict batch admission)."""
     return next(prepare_batches(rows, model=model, inputs=inputs, options=options,
-                               error_output=error_output, timings=timings, split=False,
+                               error_output=error_output, split=False,
                                document_reader=document_reader))
 
 
-def prepare_batches(rows, *, model, inputs, options, error_output, timings=None, split=True,
+def prepare_batches(rows, *, model, inputs, options, error_output, split=True,
                     document_reader=None):
     """Lazy byte-bounded requests; at most one group's payload plus one carry item.
 
@@ -197,7 +177,7 @@ def prepare_batches(rows, *, model, inputs, options, error_output, timings=None,
             pixels = 0
             if modality == 'image':
                 meta = {}
-                content, uri = image_content(value, options, transport=model.image_transport, timings=timings,
+                content, uri = image_content(value, options, transport=model.image_transport,
                                              image_metadata=meta)
                 meta['image_uri'] = uri
                 pixels = meta['image_pixels']
@@ -207,19 +187,16 @@ def prepare_batches(rows, *, model, inputs, options, error_output, timings=None,
                     from .documents import DocumentInputReader
                     if document_reader is None:
                         document_reader = DocumentInputReader(options)
-                    started = time.perf_counter()
                     try:
                         value, meta = document_reader(value)
                     except (OSError, ValueError, KeyError, TypeError) as error:
                         raise EmbeddingInputError(str(error)) from error
-                    _add(timings, 'document_read_prepare_s', time.perf_counter() - started)
                 if not isinstance(value, str) or not value.strip():
                     raise EmbeddingInputError('Text input must be a nonempty string')
                 if len(value) > hard_limit:
                     raise EmbeddingInputError('Text exceeds max_request_bytes')
                 content = {'type': 'text', 'text': value}
             prepared_value = value if model.input_format == 'text' else [{'role': 'user', 'content': [content]}]
-            started = time.perf_counter()
             if modality == 'image' and model.input_format == 'chat':
                 # image_content constructs an ASCII data URI from a fixed MIME
                 # and base64 alphabet: none of its characters needs JSON escaping.
@@ -233,7 +210,6 @@ def prepare_batches(rows, *, model, inputs, options, error_output, timings=None,
                 encoded_value = b''.join((prefix, url.encode('ascii'), suffix))
             else:
                 encoded_value = canonical(prepared_value).encode()
-            _add(timings, 'serialize_s', time.perf_counter() - started)
             if envelope + len(encoded_value) > hard_limit:
                 raise EmbeddingInputError('Single input with JSON envelope exceeds max_request_bytes')
         except EmbeddingInputError as error:
@@ -243,7 +219,7 @@ def prepare_batches(rows, *, model, inputs, options, error_output, timings=None,
             continue
         if valid and split and (prepared_bytes + 1 + len(encoded_value) > target or
                                 (pixel_target is not None and prepared_pixels + pixels > pixel_target)):
-            yield _pack(valid, invalid, values, metadata, encoded_values, input_key, model, options, timings)
+            yield _pack(valid, invalid, values, metadata, encoded_values, input_key, model, options)
             valid, invalid, values, metadata, encoded_values = [], [], [], [], []
             prepared_bytes = envelope
             prepared_pixels = 0
@@ -257,15 +233,14 @@ def prepare_batches(rows, *, model, inputs, options, error_output, timings=None,
         prepared_bytes += added
         prepared_pixels += pixels
     if valid or invalid:
-        yield _pack(valid, invalid, values, metadata, encoded_values, input_key, model, options, timings)
+        yield _pack(valid, invalid, values, metadata, encoded_values, input_key, model, options)
 
 
-def _pack(valid, invalid, values, metadata, encoded_values, input_key, model, options, timings):
+def _pack(valid, invalid, values, metadata, encoded_values, input_key, model, options):
     if not valid:
         return valid, invalid, metadata, None, None
     body = {'model': model.name, 'encoding_format': 'float', **model.request_options,
             input_key: values}
-    started = time.perf_counter()
     # Each input was serialized once for byte admission. Reuse those fragments
     # instead of serializing the full base64 body twice more for HTTP and hashing.
     parts = [b'{']
@@ -286,15 +261,11 @@ def _pack(valid, invalid, values, metadata, encoded_values, input_key, model, op
     if sum(map(len, parts)) > options['max_request_bytes']:
         raise EmbeddingInputError('Batch exceeds max_request_bytes; lower batch_size or image limits')
     encoded = b''.join(parts)
-    _add(timings, 'serialize_s', time.perf_counter() - started)
-    _add(timings, 'request_bytes', len(encoded))
     if len(encoded) > options['max_request_bytes']:
         raise EmbeddingInputError('Batch exceeds max_request_bytes; lower batch_size or image limits')
     # Hashing large inline images must also stay off the shared event loop.
-    started = time.perf_counter()
     request = RequestRecord._from_canonical_body(protocol='embeddings-v1',
         model_contract=model.contract(), body=body, encoded_body=encoded)
-    _add(timings, 'request_hash_s', time.perf_counter() - started)
     return valid, invalid, metadata, encoded, request
 
 

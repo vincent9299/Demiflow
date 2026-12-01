@@ -316,7 +316,7 @@ def test_cooperative_stop_drains_only_admitted_calls(server, tmp_path, monkeypat
     server['on_request'] = stop_after_two
     ds = node(server, tmp_path, batch_size=1, concurrency=2, queue_depth=1, prefetch_batches=prefetch)
     with pytest.raises(ServiceStopped, match='operator_stop_file'):
-        ds.run_stream(stop_file=stop)
+        ds.run(stop_file=stop)
     assert len(server['bodies']) == 2
     with sqlite3.connect(tmp_path / 'calls.sqlite') as db:
         assert db.execute('SELECT count(*) FROM calls WHERE response_json IS NOT NULL').fetchone()[0] == 2
@@ -348,11 +348,10 @@ def test_original_transport_preserves_bytes_and_normalized_pixels(tmp_path, form
         **({'icc_profile': profile} if profile else {}))
     raw = image.read_bytes()
     ref = dict(uri=image.as_uri(), sha256=hashlib.sha256(raw).hexdigest())
-    timings = {}
-    optimized, _ = image_content(ref, runtime_options(None), transport='original_if_compatible', timings=timings)
+    optimized, _ = image_content(ref, runtime_options(None), transport='original_if_compatible')
     legacy, _ = image_content(ref, runtime_options(None))
     direct = base64.b64decode(optimized['image_url']['url'].split(',')[1])
-    assert direct == raw and timings['original_images'] == 1
+    assert direct == raw
     with Image.open(io.BytesIO(direct)) as a, Image.open(io.BytesIO(
             base64.b64decode(legacy['image_url']['url'].split(',')[1]))) as b:
         assert a.size == b.size and a.convert('RGB').tobytes() == b.tobytes()
@@ -376,11 +375,9 @@ def test_original_transport_falls_back_without_changing_pixels(tmp_path, kind):
     pic.close()
     raw = image.read_bytes()
     ref = dict(uri=image.as_uri(), sha256=hashlib.sha256(raw).hexdigest())
-    timings = {}
     optimized, _ = image_content(ref, runtime_options({'png_compress_level': 1}),
-                                 transport='original_if_compatible', timings=timings)
+                                 transport='original_if_compatible')
     legacy, _ = image_content(ref, runtime_options(None))
-    assert timings['png_images'] == 1
     with Image.open(io.BytesIO(base64.b64decode(optimized['image_url']['url'].split(',')[1]))) as a, \
          Image.open(io.BytesIO(base64.b64decode(legacy['image_url']['url'].split(',')[1]))) as b:
         assert a.mode == 'RGB' and a.size == b.size and a.tobytes() == b.tobytes()
@@ -411,16 +408,14 @@ def test_png_fallback_omits_oversized_profile_without_changing_rgb(tmp_path):
     Image.new('CMYK', (31, 17), (12, 65, 103, 17)).save(path,
         icc_profile=b'x' * (PngImagePlugin.MAX_TEXT_CHUNK + 1))
     raw = path.read_bytes()
-    timings = {}
     content, _ = image_content({'uri': path.as_uri(), 'sha256': hashlib.sha256(raw).hexdigest()},
-        runtime_options(None), transport='original_if_compatible', timings=timings)
+        runtime_options(None), transport='original_if_compatible')
     with Image.open(path) as original, Image.open(io.BytesIO(
             base64.b64decode(content['image_url']['url'].split(',')[1]))) as normalized:
         normalized.load()
         assert normalized.mode == 'RGB'
         assert normalized.tobytes() == ImageOps.exif_transpose(original).convert('RGB').tobytes()
         assert 'icc_profile' not in normalized.info
-    assert timings['oversized_png_profiles_omitted'] == 1
 
 
 def test_monochrome_transparency_fallback_is_valid_rgb(tmp_path):
@@ -447,17 +442,15 @@ def test_invalid_exif_preserves_stored_pixels_and_does_not_pass_bad_metadata(tmp
     Image.new('RGB', (31, 17), (81, 36, 199)).save(path,
         exif=b'Exif\x00\x00not-tiff-at-all', **({'dpi': dpi} if dpi else {}))
     raw = path.read_bytes()
-    timings = {}
     content, _ = image_content({'uri': path.as_uri(), 'sha256': hashlib.sha256(raw).hexdigest()},
-        runtime_options(None), transport='original_if_compatible', timings=timings)
+        runtime_options(None), transport='original_if_compatible')
     with Image.open(path) as original, Image.open(io.BytesIO(
             base64.b64decode(content['image_url']['url'].split(',')[1]))) as normalized:
         assert normalized.tobytes() == original.convert('RGB').tobytes()
         assert not normalized.getexif()
-    assert timings['invalid_exif_omitted'] == 1
 
 
-def test_prefetch_overlaps_cpu_http_and_profiles_without_exceeding_request_limit(server, tmp_path, monkeypatch):
+def test_prefetch_overlaps_cpu_http_without_diagnostic_report_or_exceeding_request_limit(server, tmp_path, monkeypatch):
     from demiflow.embeddings import runtime
     original = runtime.prepare
     http_started, second_prepared = threading.Event(), threading.Event()
@@ -489,13 +482,11 @@ def test_prefetch_overlaps_cpu_http_and_profiles_without_exceeding_request_limit
         ds = data.from_items([{'text': 'first'}, {'text': 'second'}, {'text': 'third'}]).map_embeddings(
             model=server['model'], inputs={'text': 'text'}, batch_size=1, concurrency=1,
             prefetch_batches=1, call_output='call', options={'prepare_workers': 1, 'io_workers': 1,
-                'profile_path': str(profile), 'sqlite_journal': {'path': str(tmp_path / 'calls.sqlite')}})
+                'sqlite_journal': {'path': str(tmp_path / 'calls.sqlite')}})
         rows = ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert overlaps == [True] and server['peak'] == 1 and len(rows) == 3
-    assert all(row['call']['timings']['prepare_s'] >= 0 for row in rows)
-    report = json.loads(profile.read_text())
-    assert report['profiled_batches'] == 3 and report['call_records'] == 3
-    assert report['phases']['journal_s']['total'] > 0
+    assert all('timings' not in row['call'] for row in rows)
+    assert not profile.exists()
     # The action closed every actor that ran, and closing released its pools.
     assert closed and all(closed)
 
@@ -523,13 +514,13 @@ def test_single_serialization_keeps_exact_http_bytes_and_journal_key(server, for
     assert request.request_key == RequestRecord(request).request_key
 
 
-def test_profile_write_failure_still_closes_owned_resources(server, tmp_path):
-    path = tmp_path / 'directory'; path.mkdir()
-    ds = data.from_items([{'text': 'a'}]).map_embeddings(model=server['model'], inputs={'text': 'text'},
-        options={'profile_path': str(path)})
-    with pytest.raises(ExceptionGroup): ds.materialize()
-    actor = ds._stages[-1]
-    assert actor._pool is actor._prepare_pool is actor._response_pool is actor._client is None and not actor._started
+def test_retired_profile_path_rejects_at_declaration_before_requests_or_files(server, tmp_path):
+    path = tmp_path / 'profile.json'
+    before = len(server['bodies'])
+    with pytest.raises(ValueError, match='profile_path.*RunContext.*diagnostics'):
+        data.from_items([{'text': 'a'}]).map_embeddings(model=server['model'], inputs={'text': 'text'},
+            options={'profile_path': str(path)})
+    assert not path.exists() and len(server['bodies']) == before
 
 
 @pytest.mark.asyncio
@@ -660,7 +651,7 @@ def test_fast_image_serialization_preserves_exact_canonical_request(tmp_path, tr
     assert request.request_key==request_key(dict(request))
 
 
-def test_history_audit_can_be_skipped_without_losing_action_metrics(server, tmp_path, monkeypatch):
+def test_history_audit_is_not_needed_for_explicit_call_output_or_result_reuse(server, tmp_path, monkeypatch):
     from demiflow.operator_llm import call_ref
     def forbidden(path):
         raise AssertionError('Must not scan historical response bodies at action drain')
@@ -668,12 +659,10 @@ def test_history_audit_can_be_skipped_without_losing_action_metrics(server, tmp_
     ds=data.from_items([{'text':'one'},{'text':'two'}]).map_embeddings(
         model=server['model'],inputs={'text':'text'},batch_size=1,call_output='call',
         options={'collect_journal_totals':False,'sqlite_journal':{'path':str(tmp_path/'history.sqlite')}})
-    for reused in [0,2]:
-        stats=ds.run_stream();metrics=stats.metrics
-        model=next(iter(metrics['models'].values()))
-        assert model['call_records']==2 and model['reused']==reused
-        assert metrics['native_journal_totals']=={}
-        assert metrics['native_journal_totals_skipped'][0]['reason']=='collect_journal_totals=False'
+    for reused in (False, True):
+        rows = ds.take_all(max_rows=2, max_bytes=65536)
+        assert len(rows) == 2 and all(row['embedding'] for row in rows)
+        assert all(row['call']['reused'] is reused for row in rows)
     assert len(server['bodies'])==2
 
 

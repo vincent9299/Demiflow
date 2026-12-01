@@ -566,10 +566,9 @@ def rebind_prompt_work(actor, *, services, node_id):
     runtime = actor._runtime
     if runtime.native_recovery is not None or runtime._clients or runtime._service_owners:
         raise DataflowError('FENCED', 'Resident Prompt still has a previous work binding')
-    # Runtime-local metrics start with each work. The original action/node
+    # The original action/node
     # budget and all request facts still belong to the same journal authority.
     runtime.coordinator = InProcessOperatorLLMCoordinator(runtime.coordinator.max_requests)
-    actor.call_metrics.reset()
     bind_prompt_adapter(actor, services=services, node_id=node_id)
 
 

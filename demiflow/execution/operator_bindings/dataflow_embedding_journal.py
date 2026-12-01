@@ -24,7 +24,7 @@ def bind_private_embedding_adapter(actor, *, services, node_id, configuration):
     from demiflow.execution.operator_bindings.dataflow_model_journal import _PRIVATE_EMBEDDING_SCOPE
     maximum = int(configuration.get('max_batch') or 256)
     exchange = actor._exchange
-    async def scoped_exchange(request, encoded, timings, *, request_part=0):
+    async def scoped_exchange(request, encoded, *, request_part=0):
         # _invoke_batch already bound its real members and invocation cursor.
         # Original byte packing yields at least one input per part, so part is
         # bounded by the declared batch. Do not add it to the HTTP request.
@@ -34,7 +34,7 @@ def bind_private_embedding_adapter(actor, *, services, node_id, configuration):
             raise DataflowError('INVALID_CONTRACT', 'Private embedding batch/request scope is invalid')
         token = _PRIVATE_EMBEDDING_SCOPE.set((scope.occurrence, request_part))
         try:
-            return await exchange(request, encoded, timings, request_part=request_part)
+            return await exchange(request, encoded, request_part=request_part)
         finally:
             _PRIVATE_EMBEDDING_SCOPE.reset(token)
     actor._exchange = scoped_exchange

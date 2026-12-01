@@ -530,32 +530,6 @@ class LatencySummary:
         return result
 
 
-class CallMetrics:
-    def __init__(self): self.reset()
-    def reset(self):
-        self.counts = dict(call_records=0,reused=0,input_tokens=0,output_tokens=0,records_without_usage=0,errors=0)
-        self.latency = LatencySummary()
-        self.stream_timings = {name: LatencySummary() for name in ('first_byte_s', 'first_event_s', 'first_content_s', 'max_body_gap_s')}
-    def observe(self, call, *, error=False):
-        self.counts['errors'] += int(error)
-        if not call: return
-        self.counts['call_records'] += 1
-        reused = bool(call.get('reused'))
-        self.counts['reused'] += int(reused)
-        usage = call.get('usage') or {}
-        self.counts['records_without_usage'] += int(not usage)
-        if not reused:
-            self.counts['input_tokens'] += usage.get('prompt_tokens', usage.get('input_tokens',0)) or 0
-            self.counts['output_tokens'] += usage.get('completion_tokens', usage.get('output_tokens',0)) or 0
-            if call.get('elapsed_s') is not None: self.latency.observe(call['elapsed_s'])
-            for name, histogram in self.stream_timings.items():
-                value = (call.get('stream') or {}).get(name)
-                if value is not None: histogram.observe(value)
-    def summary(self):
-        return {**self.counts,'latency':self.latency.summary(),
-                'stream_timings':{name:histogram.summary() for name,histogram in self.stream_timings.items()}}
-
-
 def observe_graph_progress(observations, graph, bounds, payload):
     """Read-only first completion evidence after original worker authentication."""
     if payload.get('node_finished') is not True:

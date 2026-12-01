@@ -47,9 +47,7 @@ def embedding_options(options=None):
     if type(result['png_compress_level']) is not int or not 0 <= result['png_compress_level'] <= 9:
         raise ValueError('png_compress_level must be an integer from 0 to 9')
     if result['profile_path'] is not None:
-        if not isinstance(result['profile_path'], (str, Path)) or not str(result['profile_path']).strip():
-            raise ValueError('profile_path must be a nonempty path or None')
-        result['profile_path'] = str(result['profile_path'])
+        raise ValueError('profile_path has retired; configure RunContext execution diagnostics instead')
     journal = result['sqlite_journal']
     target = result['batch_request_bytes']
     if target is not None and (type(target) is not int or not 1 <= target <= result['max_request_bytes']):

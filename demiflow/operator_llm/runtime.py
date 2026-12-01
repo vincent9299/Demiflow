@@ -550,8 +550,6 @@ class PromptActor(BoundOperatorLLMMap):
         self._call_validations = {}
         self.environment = None
         self.label = operation.prompt_name
-        from demiflow.execution.journal.run_telemetry import CallMetrics
-        self.call_metrics = CallMetrics()
 
     async def __call__(self, row):
         try:
@@ -571,14 +569,12 @@ class PromptActor(BoundOperatorLLMMap):
                 result, trace = await call_in_environment(self._runtime, self._operation.prompt_name,
                     self.values(row), row[self.environment.resources] if self.environment.resources else {},
                     self.environment)
-            self._observe_call(trace)
             out=self.merge(row,result)
             if self.call_output:out[self.call_output]=self._delivery_trace(trace)
             if self._prompt.response_format == 'image' and self.error_output:
                 out[self.error_output] = None
             return out
         except Exception as exc:
-            self._observe_call(getattr(exc,'call',{}), error=True)
             from ..services import ModelServiceError
             from demiflow.services.request_limits import ServiceStopped
             import sqlite3
@@ -621,24 +617,10 @@ class PromptActor(BoundOperatorLLMMap):
 
     def _delivery_trace(self, trace):
         # Single-completion native Prompt rows carry original call facts;
-        # monitoring above retains this attempt's true reuse/token counts.
         # Agent interaction traces and external-cache contracts are unchanged.
         recovery = getattr(self._runtime, 'native_recovery', None)
         project = getattr(recovery, 'delivery_trace', None)
         return project(trace) if trace is not None and self.environment is None and callable(project) else trace
-
-    def _observe_call(self, trace, *, error=False):
-        if 'environment' not in trace:
-            self.call_metrics.observe(trace, error=error)
-            return
-        # Account each real model exchange; a row may mix reused/new rounds.
-        self.call_metrics.observe({}, error=error)
-        for turn in trace['environment']['turns']:
-            for attempt in turn.get('attempts') or [turn]:
-                self.call_metrics.observe(attempt)
-
-    async def astart(self):
-        self.call_metrics.reset()
 
     async def aclose(self):
         await self._runtime.aclose()

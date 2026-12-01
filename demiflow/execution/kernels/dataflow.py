@@ -526,16 +526,14 @@ def _mapped_arrow_output(result, *, binding, schemas, services, budget, retained
             close()
 
 
-def _invoke_batch_value(instance, batch, configuration, *, rows=None, observe_dead=None, max_diagnostic_bytes=16384):
+def _invoke_batch_value(instance, batch, configuration, *, observe=None):
     """Apply business-miss policy once at the original callback boundary."""
     try:
-        return invoke_callback(instance, batch)
+        return _observed_call(invoke_callback, instance, batch, observe=observe)
     except Exception as exc:
         miss = _business_miss(exc, configuration)
         if miss is None:
             raise
-        if rows is not None and observe_dead is not None:
-            observe_dead(rows, miss, max_bytes=max_diagnostic_bytes)
         return _MISSING
 
 
@@ -600,7 +598,7 @@ def invoke_batch(
         if all(is_arrow_record(record) for record in records):
             table = _callback_table(records, services, zero_copy=cfg.get('zero_copy_batch', False))
             if table is not None:
-                result = _invoke_batch_value(instance, table, cfg)
+                result = _invoke_batch_value(instance, table, cfg, observe=observe)
                 if result is None or result is _MISSING:
                     return
                 yield from _mapped_arrow_output(result, binding=binding, schemas=schemas,
@@ -649,8 +647,7 @@ def invoke_batch(
                 input_bytes=input_bytes,
                 converted_bytes=extra,
             )
-        result = _invoke_batch_value(instance, batch, cfg, rows=rows, observe_dead=observe_dead,
-            max_diagnostic_bytes=min(16384, services.bounds.max_control_bytes // 16))
+        result = _invoke_batch_value(instance, batch, cfg, observe=observe)
         if result is _MISSING:
             return
         out_rows = iter(()) if result is None else _batch_to_rows(result, batch_format, on_schema=output_schema)

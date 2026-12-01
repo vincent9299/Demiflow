@@ -123,15 +123,10 @@ def run_stream_action(request, *, on_progress=None, on_drain=None, log_every=0,
                 from demiflow.execution.journal.run_telemetry import record_execution_metadata
                 record_execution_metadata(request, handle._execution)
 
-            def finish_audit():
-                from demiflow.execution.journal.dataflow_model_observations import finish_journal_audit
-                finish_journal_audit(handle._execution, stats)
-
             cleanup(observe)
             cleanup(handle.close)
             cleanup(observe)
             cleanup(record_metadata)
-            cleanup(finish_audit)
         if on_drain is not None:
             cleanup(lambda: callbacks.resolve(on_drain(stats), closing=True))
         cleanup(callbacks.close)
