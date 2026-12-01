@@ -174,7 +174,7 @@ def test_default_fused_actor_preserves_stage_state_and_closes_original_instance(
     monkeypatch.setattr(DataflowExecution, 'prepare', preparing)
     path = str(tmp_path / 'actor-calls')
     limits = {'max_row_bytes': 65536, 'max_batch_bytes': 65536}
-    with RunContext.start(tmp_path / 'run', limits=limits), _local_execution(batch_rows=3):
+    with RunContext.start(tmp_path / 'run', limits=limits) as run, _local_execution(batch_rows=3):
         dataset = (data.range(7).map(lambda row: {'i': row['id']})
             .map(Number, fn_constructor_args=[path]).map(lambda row: row)
             .map(lambda row: row).limit(7))
