@@ -480,7 +480,8 @@ def test_known_inflight_model_response_crosses_barrier_and_recovers_once(tmp_pat
                         state = state_codec.loads(b''.join(coordinator._store.read(ref,
                             max_bytes=coordinator._physical.bounds.max_state_bytes)),
                             max_bytes=coordinator._physical.bounds.max_state_bytes)
-                        pending.extend(state['inflight_calls'])
+                        if state.get('kind') == 'prompt':
+                            pending.extend(state['inflight_calls'])
             cuts.append(fact)
             if pending:
                 captured_pending.append((image.commit_id, image.cut.final, pending))

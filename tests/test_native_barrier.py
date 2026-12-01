@@ -527,8 +527,9 @@ def test_native_inflight_cut_allows_free_slots_past_slow_call(tmp_path, monkeypa
 
         def received_response(client, request, *args, **kwargs):
             result = original_response(client, request, *args, **kwargs)
-            received.append(result.content['answer'])
-            if result.content['answer'] == 0 and not interrupted:
+            answer = json.loads(result.content)['answer']
+            received.append(answer)
+            if answer == 0 and not interrupted:
                 # HTTP returned, but the pending cut still has no result proof.
                 # Hold actual decode delivery to expose that precise gap.
                 fixture.zero_saved.set()

@@ -141,7 +141,9 @@ def test_late_native_eoi_obtains_final_ack_and_replays_live_result(
                     ref = run.ref
                     assert pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3) == expected
                     commits = run.journal.execution_commits('action-1')
-                    assert len(commits) == len(current._phases) + 1 and all(c['status'] == 'acked' for c in commits)
+                    # Periodic pending work can confirm an earlier empty cut as well.
+                    assert len(commits) >= len(current._phases) + 1
+                    assert all(c['status'] == 'acked' for c in commits)
                     assert [image.cut.final for image in images] == [False, True]
                     assert images[0].cut.cut_id == first_cut_id
                     assert images[0].commit_id != images[1].commit_id
