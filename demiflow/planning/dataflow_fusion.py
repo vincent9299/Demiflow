@@ -14,7 +14,8 @@ _TERMINALS = frozenset({'take', 'take_all', 'iter_rows', 'iter_batches',
     'count', 'columns', 'schema', 'size_bytes', 'materialize'})
 
 
-def fuse_single_worker_pipeline(graph, stages, *, policy, bounds, hosts=None):
+def fuse_single_worker_pipeline(graph, stages, *, policy, bounds, hosts=None, source_domains=None):
+    from .dataflow_place import _source_hosts
     if not policy.fusion:
         return stages
     # Preserve independently runnable CPU pipelines when the requested ceiling
@@ -85,7 +86,7 @@ def fuse_single_worker_pipeline(graph, stages, *, policy, bounds, hosts=None):
             return stages
     elif not any(requests['cpu_millis'] <= host.logical_resources.get(
             'cpu_millis', host.logical_resources.get('cpu', 0) * 1000)
-            and resident <= host.logical_resources.get('memory_bytes', 0) for host in hosts):
+            and resident <= host.logical_resources.get('memory_bytes', 0) for host in _source_hosts(hosts, chain, source_domains)):
         return stages
     refs = tuple(dict.fromkeys(ref for s in members for ref in s.kernel_refs))
     return (replace(members[0], occurrences=tuple(chain), profile=ResourceProfile(requests=requests),

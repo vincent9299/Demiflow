@@ -207,7 +207,7 @@ def decorate_graph_capture(capture, request, *, terminal):
     return merge
 
 
-def specialize_graph_stages(graph, stages, *, policy, bounds, hosts=None):
+def specialize_graph_stages(graph, stages, *, policy, bounds, hosts=None, source_domains=None):
     routers = {node.occurrence_id: node.kernel.configuration['graph_route']
                for node in graph.nodes if 'graph_route' in node.kernel.configuration}
     if not routers:
@@ -229,12 +229,12 @@ def specialize_graph_stages(graph, stages, *, policy, bounds, hosts=None):
         concurrency = min(len(readers), policy.max_active_workers or len(readers))
         result.append(replace(stage, partitions=readers, replica_min=1,
                               replica_target=concurrency, replica_max=len(readers)))
-    result = _colocate_literal_prefix(graph, tuple(result), policy=policy, bounds=bounds, hosts=hosts)
-    return _colocate_private_tags(graph, result, policy=policy, bounds=bounds)
+    result = _colocate_literal_prefix(graph, tuple(result), policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
+    return _colocate_private_tags(graph, result, policy=policy, bounds=bounds, source_domains=source_domains, hosts=hosts)
 
 
 
-def _colocate_literal_prefix(graph, stages, *, policy, bounds, hosts):
+def _colocate_literal_prefix(graph, stages, *, policy, bounds, hosts, source_domains=None):
     """A literal pull and plain maps share one original bounded worker.
 
     Keep every kernel/cursor and its full input/output/state window. This only
@@ -292,10 +292,11 @@ def _colocate_literal_prefix(graph, stages, *, policy, bounds, hosts):
     # original CPU requests instead of claiming sequential CPU deduplication.
     cpu = sum(stage.profile.requests['cpu_millis'] for stage in members)
     control = max(1, min(bounds.max_control_bytes, bounds.max_resident_bytes // 8))
+    from .dataflow_place import _source_hosts
     if resident + control > bounds.max_resident_bytes or not any(
             resident <= host.logical_resources.get('memory_bytes', 0)
             and cpu <= host.logical_resources.get('cpu_millis', host.logical_resources.get('cpu', 0) * 1000)
-            for host in hosts):
+            for host in _source_hosts(hosts, chain, source_domains)):
         return stages
     from ..resources.contracts import ResourceProfile
     first = owners[chain[0]]
@@ -310,7 +311,7 @@ def _colocate_literal_prefix(graph, stages, *, policy, bounds, hosts):
                  for stage in stages if stage.stage_id == first.stage_id or stage.stage_id not in removed)
 
 
-def _colocate_private_tags(graph, stages, *, policy, bounds):
+def _colocate_private_tags(graph, stages, *, policy, bounds, hosts=None, source_domains=None):
     """Run each private tag after its own plain target in the same worker.
 
     This does not merge reader branches, router partitions, or explicit graph
@@ -361,6 +362,13 @@ def _colocate_private_tags(graph, stages, *, policy, bounds):
         profile = ResourceProfile(requests={
             'cpu_millis': max(s.profile.requests['cpu_millis'] for s in (head, tail)),
             'memory_bytes': resident})
+        from .dataflow_place import _source_hosts
+        if hosts is not None and not any(
+                profile.requests['cpu_millis'] <= host.logical_resources.get('cpu_millis',
+                    host.logical_resources.get('cpu', 0) * 1000)
+                and resident <= host.logical_resources.get('memory_bytes', 0)
+                for host in _source_hosts(hosts, head.occurrences + tail.occurrences, source_domains)):
+            continue
         merged[head.stage_id] = replace(head,
             occurrences=head.occurrences + tail.occurrences, profile=profile,
             resident_bytes=resident, output_bytes=head.output_bytes + tail.output_bytes,
@@ -539,7 +547,7 @@ def tighten_graph_credits(graph, exchanges, *, bounds):
         if explicit or exchange.edge_id in routed else exchange for exchange in exchanges)
 
 
-def pack_graph_residency(graph, stages, exchanges, residency, *, requested, hosts, bounds, policy):
+def pack_graph_residency(graph, stages, exchanges, residency, *, requested, hosts, bounds, policy, source_domains=None):
     """Keep affordable original memory edges under the sole native solver.
 
     The fallback first proves a legal durable plan. Deterministic, bounded
@@ -566,7 +574,7 @@ def pack_graph_residency(graph, stages, exchanges, residency, *, requested, host
         try:
             candidate = solve_residency(stages, proposed, hosts=hosts, bounds=bounds,
                 max_active_workers=policy.max_active_workers,
-                max_cpu_millis=sealed_execution_ceilings(graph).get('cpu_millis'))
+                max_cpu_millis=sealed_execution_ceilings(graph).get('cpu_millis'), source_domains=source_domains)
         except DataflowError as error:
             if error.code != 'RESOURCE_INFEASIBLE':
                 raise

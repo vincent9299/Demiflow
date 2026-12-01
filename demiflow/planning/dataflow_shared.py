@@ -46,12 +46,13 @@ def bind_shared_actors(nodes, edges, declarations):
         if n.occurrence_id in marked else n for n in nodes)
 
 
-def colocate_shared_actors(graph, stages, *, bounds, hosts):
+def colocate_shared_actors(graph, stages, *, bounds, hosts, source_domains=None):
     """Contract each topologically convex closure, never just its endpoints.
 
     Mandatory ownership is independent of optional fusion. Keep every original
     resource request and state allowance; incompatible profiles fail admission.
     """
+    from .dataflow_place import _source_hosts
     from ..resources.contracts import ResourceProfile
     groups = {b['owner']: set(b['members']) for n in graph.nodes
               if (b := shared_binding(n.kernel.configuration, n.occurrence_id))}
@@ -155,7 +156,7 @@ def colocate_shared_actors(graph, stages, *, bounds, hosts):
                     state_bytes -= stage.state_bytes
         if resident > bounds.max_resident_bytes - max(1, min(bounds.max_control_bytes, bounds.max_resident_bytes // 8)) or not any(
                 cpu <= h.logical_resources.get('cpu_millis', h.logical_resources.get('cpu', 0)*1000)
-                and resident <= h.logical_resources.get('memory_bytes', 0) for h in hosts):
+                and resident <= h.logical_resources.get('memory_bytes', 0) for h in _source_hosts(hosts, selected, source_domains)):
             raise DataflowError('BUDGET_EXCEEDED', 'Shared actor closure does not fit one original host grant')
         first = members[0]
         replacements[first.stage_id] = replace(first,

@@ -273,6 +273,8 @@ def select_fusion_groups(
     stages: tuple[StageSpec, ...],
     *,
     policy: RuntimePolicy,
+    hosts=None,
+    source_domains=None,
 ) -> tuple[StageSpec, ...]:
     if not policy.fusion:
         return stages
@@ -313,6 +315,14 @@ def select_fusion_groups(
             ceiling = current.profile.requests["memory_bytes"]
             combined = sum(item.resident_bytes for item in group) + downstream.resident_bytes
             if combined > ceiling:
+                break
+            if hosts is not None and not any(
+                    combined <= host.logical_resources.get('memory_bytes', 0)
+                    and current.profile.requests['cpu_millis'] <= host.logical_resources.get(
+                        'cpu_millis', host.logical_resources.get('cpu', 0) * 1000)
+                    and set(_isolation_tokens(current.profile)) <= set(host.isolation_capabilities)
+                    for host in _source_hosts(hosts,
+                        (occ for item in (*group, downstream) for occ in item.occurrences), source_domains)):
                 break
             group.append(downstream)
             consumed.add(downstream.stage_id)
@@ -484,14 +494,22 @@ def _partition_owner(stages: tuple[StageSpec, ...]) -> dict[str, StageSpec]:
     return owner
 
 
+def _source_hosts(hosts, occurrences, source_domains):
+    """Filter original host facts for only the sources owned by this candidate."""
+    domains = {} if source_domains is None else source_domains
+    if not isinstance(domains, Mapping) or any(type(source) is not str or type(domain) is not str or not domain
+            for source, domain in domains.items()):
+        raise _error('INVALID_CONTRACT', 'Source access domains must be original source-to-domain facts')
+    required = {domains[occ] for occ in occurrences if occ in domains}
+    return tuple(host for host in hosts if required <= set(host.source_domains))
+
+
 def _prove_host_groups(ordered_components, *, hosts, source_domains, transport_groups=None):
     # A cluster sum cannot prove that one real instance fits on any real host,
     # nor that all fused source capabilities coexist on that host. This is a
     # conservative deterministic packing witness, not a placement authority.
+    _source_hosts(hosts, (), source_domains)  # Validate even an empty stage group.
     source_domains = {} if source_domains is None else source_domains
-    if not isinstance(source_domains, Mapping) or any(type(source) is not str or type(domain) is not str or not domain
-           for source, domain in source_domains.items()):
-        raise _error('INVALID_CONTRACT', 'Source access domains must be original source-to-domain facts')
     for group in ordered_components:
         available_hosts = {host.host_id: [host.logical_resources.get('cpu_millis',
                 host.logical_resources.get('cpu', 0.0) * 1000),
@@ -500,9 +518,8 @@ def _prove_host_groups(ordered_components, *, hosts, source_domains, transport_g
         demands = []
         for stage in group:
             required_domains = {source_domains[occ] for occ in stage.occurrences if occ in source_domains}
-            eligible = tuple(sorted(host.host_id for host in hosts
-                if required_domains <= set(host.source_domains)
-                and set(_isolation_tokens(stage.profile)) <= set(host.isolation_capabilities)))
+            eligible = tuple(sorted(host.host_id for host in _source_hosts(hosts, stage.occurrences, source_domains)
+                if set(_isolation_tokens(stage.profile)) <= set(host.isolation_capabilities)))
             need = (stage.profile.requests['cpu_millis'],
                     max(stage.resident_bytes, stage.profile.requests['memory_bytes']), gpu_count(stage.profile))
             count = min(len(stage.partitions), stage.replica_target) if len(group) == 1 else len(stage.partitions)
@@ -1026,7 +1043,7 @@ def _bounded_resident_handoffs(graph, snapshots, stages, exchanges, bounds, fini
 
 
 def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bounds, policy,
-                              finite_spool_bound=None):
+                              finite_spool_bound=None, source_domains=None):
     """Choose new-plan transport; never reinterpret an already sealed exchange.
 
     Memory connectivity is a placement preference for ordinary Dataset plans.
@@ -1044,7 +1061,7 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
         return exchanges, solve_residency(stages, exchanges, hosts=hosts, bounds=bounds,
                                          max_active_workers=policy.max_active_workers,
                                          max_cpu_millis=cpu_ceiling, publication_workspace_bytes=publication,
-                                         publication_reservation=reservation)
+                                         publication_reservation=reservation, source_domains=source_domains)
     except DataflowError as original:
         if original.code != "RESOURCE_INFEASIBLE":
             raise
@@ -1054,7 +1071,7 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
         try:
             solve_residency(stages, (), hosts=hosts, bounds=bounds,
                             max_active_workers=policy.max_active_workers, max_cpu_millis=cpu_ceiling,
-                            publication_workspace_bytes=publication, publication_reservation=reservation)
+                            publication_workspace_bytes=publication, publication_reservation=reservation, source_domains=source_domains)
         except DataflowError:
             raise
         eligible = (all(s.replay != "attempt_only" for s in snapshots)
@@ -1084,7 +1101,7 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
                 try:
                     selected = solve_residency(stages, proposal, hosts=hosts, bounds=bounds,
                         max_active_workers=policy.max_active_workers, max_cpu_millis=cpu_ceiling,
-                        publication_workspace_bytes=publication, publication_reservation=reservation)
+                        publication_workspace_bytes=publication, publication_reservation=reservation, source_domains=source_domains)
                 except DataflowError as failure:
                     if failure.code != 'RESOURCE_INFEASIBLE':
                         raise
@@ -1163,7 +1180,7 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
                 return selected, solve_residency(stages, selected, hosts=hosts, bounds=bounds,
                                                 max_active_workers=policy.max_active_workers,
                                                 max_cpu_millis=cpu_ceiling, publication_workspace_bytes=publication,
-                                                publication_reservation=reservation)
+                                                publication_reservation=reservation, source_domains=source_domains)
             except DataflowError as exc:
                 if exc.code != "RESOURCE_INFEASIBLE":
                     raise
@@ -1277,7 +1294,7 @@ def compile_physical_dataflow(
     if not graph.terminals:
         raise _error('INVALID_CONTRACT', 'A static schema graph has no executable terminal')
     physical = _select_physical_dataflow(graph, snapshots, splits, policy=policy,
-        hosts=hosts, bounds=bounds, constants_ref=constants_ref, finite_spool_bound=finite_spool_bound)
+        hosts=hosts, bounds=bounds, constants_ref=constants_ref, finite_spool_bound=finite_spool_bound, source_domains=source_domains)
     if source_domains is not None:
         # Source access is a current deployment proof. Recheck the actual
         # final groups after every optional fusion/parking choice; no fallback
@@ -1411,6 +1428,7 @@ def _bind_execution_progress(graph, physical, *, node_groups):
 
 def _select_physical_dataflow(
     graph, snapshots, splits, *, policy, hosts, bounds, constants_ref, finite_spool_bound=None,
+    source_domains=None,
 ) -> PhysicalDataflow:
     """Select and seal one physical layout.
 
@@ -1425,7 +1443,7 @@ def _select_physical_dataflow(
     allocation. Without it, optional finite residency is not provable.
     """
     arguments = dict(policy=policy, hosts=hosts, bounds=bounds, constants_ref=constants_ref,
-                     finite_spool_bound=finite_spool_bound)
+                     finite_spool_bound=finite_spool_bound, source_domains=source_domains)
     selected = refused = None
     try:
         selected = _compile_physical(graph, snapshots, splits, **arguments, _measured_relational=False)
@@ -1528,7 +1546,7 @@ def _ordered_union_material_edges(graph, snapshots, *, all_ordered=False):
 def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, constants_ref,
                       finite_spool_bound=None,
                       _allow_specialized_relations=True, _measured_relational=False,
-                      _source_width=None, _ordered_finite=False, _measured_terminal=False) -> PhysicalDataflow:
+                      _source_width=None, _ordered_finite=False, _measured_terminal=False, source_domains=None) -> PhysicalDataflow:
     _check_bounds(bounds)
     snapshot_ids = {snapshot.source_id for snapshot in snapshots}
     if snapshot_ids != set(graph.sources):
@@ -1556,30 +1574,30 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
             'cpu_millis': min(host.logical_resources.get('cpu_millis',
                 host.logical_resources.get('cpu', 0) * 1000), cpu_ceiling)}) for host in hosts)
     from .dataflow_shared import colocate_shared_actors
-    stages = colocate_shared_actors(graph, stages, bounds=bounds, hosts=hosts)
+    stages = colocate_shared_actors(graph, stages, bounds=bounds, hosts=hosts, source_domains=source_domains)
     # Whole-row-region shortcuts assume a single action sink. A v4 job or
     # materialization boundary may not be swallowed by one such region.
     if not graph.jobs:
         from .dataflow_single_worker import fuse_single_worker_dag
-        stages = fuse_single_worker_dag(graph, stages, policy=policy, bounds=bounds, hosts=hosts)
+        stages = fuse_single_worker_dag(graph, stages, policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
         from .dataflow_fusion import fuse_single_worker_pipeline
-        stages = fuse_single_worker_pipeline(graph, stages, policy=policy, bounds=bounds, hosts=hosts)
+        stages = fuse_single_worker_pipeline(graph, stages, policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
         from .dataflow_thread_fusion import fuse_thread_suffix
-        stages = fuse_thread_suffix(graph, stages, policy=policy, bounds=bounds, hosts=hosts)
+        stages = fuse_thread_suffix(graph, stages, policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
         from .dataflow_relational_regions import fuse_relational_regions
         stages = fuse_relational_regions(graph, stages, policy=policy, bounds=bounds, hosts=hosts,
-                                        snapshots=snapshots if _allow_specialized_relations else ())
+                                        snapshots=snapshots if _allow_specialized_relations else (), source_domains=source_domains)
         from .dataflow_finite_fusion import fuse_finite_suffix
-        stages = fuse_finite_suffix(graph, stages, policy=policy, bounds=bounds, hosts=hosts)
-    stages = select_fusion_groups(graph, stages, policy=policy)
+        stages = fuse_finite_suffix(graph, stages, policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
+    stages = select_fusion_groups(graph, stages, policy=policy, source_domains=source_domains, hosts=hosts)
     from .dataflow_graph_adapter import specialize_graph_stages, specialize_graph_exchanges
-    stages = specialize_graph_stages(graph, stages, policy=policy, bounds=bounds, hosts=hosts)
+    stages = specialize_graph_stages(graph, stages, policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
     stages = tuple(stage for stage in stages if not refs.intersection(stage.occurrences))
     if _allow_specialized_relations:
         from .dataflow_relational_regions import place_key_exclusion, place_join_probe, place_typed_join
-        stages = place_join_probe(graph, snapshots, splits, stages, policy=policy, bounds=bounds, hosts=hosts)
-        stages = place_key_exclusion(graph, snapshots, splits, stages, policy=policy, bounds=bounds, hosts=hosts)
-        stages = place_typed_join(graph, snapshots, splits, stages, policy=policy, bounds=bounds, hosts=hosts)
+        stages = place_join_probe(graph, snapshots, splits, stages, policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
+        stages = place_key_exclusion(graph, snapshots, splits, stages, policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
+        stages = place_typed_join(graph, snapshots, splits, stages, policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
     jobs, values = physical_values(graph, stages)
     stages, exchanges = plan_exchanges(graph, stages, policy=policy, bounds=bounds)
     ordered_material = _ordered_union_material_edges(graph, snapshots, all_ordered=_ordered_finite)
@@ -1597,7 +1615,7 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
     try:
         exchanges, residency = _select_budgeted_residency(
             graph, snapshots, stages, exchanges, hosts=hosts, bounds=bounds, policy=policy,
-            finite_spool_bound=finite_spool_bound)
+            finite_spool_bound=finite_spool_bound, source_domains=source_domains)
     except DataflowError as exc:
         from ..execution.contracts.relational_region import (
             JOIN_PROBE_SUFFIX, KEY_BATCH_ARROW_SUFFIX, OFFSET_PREFIX, TYPED_JOIN_SUFFIX,
@@ -1612,10 +1630,10 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
                                  constants_ref=constants_ref, finite_spool_bound=finite_spool_bound,
                                  _allow_specialized_relations=False,
                                  _measured_relational=_measured_relational, _source_width=_source_width,
-                                 _ordered_finite=_ordered_finite)
+                                 _ordered_finite=_ordered_finite, source_domains=source_domains)
     from .dataflow_graph_adapter import pack_graph_residency
     exchanges, residency = pack_graph_residency(graph, stages, exchanges, residency,
-        requested=graph_requested_exchanges, hosts=hosts, bounds=bounds, policy=policy)
+        requested=graph_requested_exchanges, hosts=hosts, bounds=bounds, policy=policy, source_domains=source_domains)
     from .dataflow_graph_adapter import tighten_graph_credits
     exchanges = tighten_graph_credits(graph, exchanges, bounds=bounds)
     from .dataflow_graph_adapter import constrain_graph_storage
@@ -1627,7 +1645,7 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
         from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
         residency = solve_residency(stages, exchanges, hosts=hosts, bounds=bounds,
             max_active_workers=policy.max_active_workers, max_cpu_millis=cpu_ceiling,
-            publication_reservation=PublicationReservation(graph, stages, bounds))
+            publication_reservation=PublicationReservation(graph, stages, bounds), source_domains=source_domains)
     # The saver and its immutable capture coexist with business. Keep their
     # proven owner windows in the same original Worker grant before allocating
     # optional codec slack; do not enlarge a kernel's per-call business window.
@@ -1671,7 +1689,7 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
         try:
             checkpoint_residency = solve_residency(checkpoint_stages, checkpoint_exchanges, hosts=hosts, bounds=bounds,
                 max_active_workers=policy.max_active_workers, max_cpu_millis=cpu_ceiling,
-                publication_reservation=PublicationReservation(graph, checkpoint_stages, bounds))
+                publication_reservation=PublicationReservation(graph, checkpoint_stages, bounds), source_domains=source_domains)
         except DataflowError as error:
             if error.code != 'RESOURCE_INFEASIBLE':
                 raise
@@ -1695,14 +1713,14 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
                 bounds=bounds, constants_ref=constants_ref, finite_spool_bound=finite_spool_bound,
                 _allow_specialized_relations=_allow_specialized_relations,
                 _measured_relational=_measured_relational, _source_width=_source_width,
-                _ordered_finite=True)
+                _ordered_finite=True, source_domains=source_domains)
     stages, reserved = allocate_workspace_slack(declared_graph, graph, stages, residency,
-                                                hosts=hosts, bounds=bounds)
+                                                hosts=hosts, bounds=bounds, source_domains=source_domains)
     # Validate the exact grants and the original (not floor) publication contract.
     from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
     residency = solve_residency(stages, exchanges, hosts=hosts, bounds=bounds,
         max_active_workers=policy.max_active_workers, max_cpu_millis=cpu_ceiling,
-        publication_reservation=PublicationReservation(declared_graph, stages, bounds, declared=reserved))
+        publication_reservation=PublicationReservation(declared_graph, stages, bounds, declared=reserved), source_domains=source_domains)
     graph = declared_graph
     capability = infer_recovery(graph, snapshots, policy=policy)
     if not capability.supported:

@@ -7,7 +7,8 @@ from ..execution.contracts.relational_region import (
 from ..resources.contracts import ResourceProfile
 
 
-def fuse_relational_regions(graph, stages, *, policy, bounds, hosts, snapshots=()):
+def fuse_relational_regions(graph, stages, *, policy, bounds, hosts, snapshots=(), source_domains=None):
+    from .dataflow_place import _source_hosts
     if not policy.fusion:
         return stages
     nodes = {n.occurrence_id: n for n in graph.nodes}
@@ -67,12 +68,12 @@ def fuse_relational_regions(graph, stages, *, policy, bounds, hosts, snapshots=(
                 if requested + control <= bounds.max_resident_bytes and any(
                         requested <= h.logical_resources.get('memory_bytes', 0)
                         and cpu_needed <= h.logical_resources.get('cpu_millis', h.logical_resources.get('cpu', 0)*1000)
-                        for h in hosts):
+                        for h in _source_hosts(hosts, members, source_domains)):
                     plan, resident, cpu = native, requested, cpu_needed
         if resident + control > bounds.max_resident_bytes or not any(
                 resident <= h.logical_resources.get('memory_bytes', 0)
                 and cpu <= h.logical_resources.get('cpu_millis', h.logical_resources.get('cpu', 0) * 1000)
-                for h in hosts):
+                for h in _source_hosts(hosts, members, source_domains)):
             continue
         first = selected[0]
         replacements[first.stage_id] = replace(first, stage_id=plan.region_id,
@@ -86,7 +87,8 @@ def fuse_relational_regions(graph, stages, *, policy, bounds, hosts, snapshots=(
                  for s in stages if s.stage_id in replacements or not any(o in used for o in s.occurrences))
 
 
-def place_join_probe(graph, snapshots, splits, stages, *, policy, bounds, hosts):
+def place_join_probe(graph, snapshots, splits, stages, *, policy, bounds, hosts, source_domains=None):
+    from .dataflow_place import _source_hosts
     from ..execution.contracts.relational_region import JOIN_PROBE_SUFFIX, JOIN_PROBE_WINDOW, fixed_join_inputs
     shape = fixed_join_inputs(graph)
     if not policy.fusion or not shape or len(splits) != 2 or {s.source_id for s in splits} != set(shape[:2]):
@@ -106,7 +108,7 @@ def place_join_probe(graph, snapshots, splits, stages, *, policy, bounds, hosts)
     control = min(bounds.max_control_bytes, bounds.max_resident_bytes // 8)
     if resident + control > bounds.max_resident_bytes or not any(
             h.logical_resources.get('memory_bytes', 0) >= resident and
-            h.logical_resources.get('cpu_millis', h.logical_resources.get('cpu', 0)*1000) >= cpu for h in hosts):
+            h.logical_resources.get('cpu_millis', h.logical_resources.get('cpu', 0)*1000) >= cpu for h in _source_hosts(hosts, (o for stage in stages for o in stage.occurrences), source_domains)):
         return stages
     marker = stages[0].stage_id + JOIN_PROBE_SUFFIX
     return (replace(stages[0], stage_id=marker, partitions=(marker + '-p0',),
@@ -213,8 +215,9 @@ def exclusion_read_bindings(graph, scan_columns):
     return bindings
 
 
-def place_key_exclusion(graph, snapshots, splits, stages, *, policy, bounds, hosts):
+def place_key_exclusion(graph, snapshots, splits, stages, *, policy, bounds, hosts, source_domains=None):
     """Reserve key workspace for the proved co-located, fixed-source selection."""
+    from .dataflow_place import _source_hosts
     import pyarrow as pa
     from ..execution.contracts.record_schema import KEY, decode
     from ..execution.contracts.relational_region import (
@@ -249,7 +252,7 @@ def place_key_exclusion(graph, snapshots, splits, stages, *, policy, bounds, hos
     if total + control > bounds.max_resident_bytes or not any(
             host.logical_resources.get('memory_bytes', 0) >= total
             and host.logical_resources.get('cpu_millis', host.logical_resources.get('cpu', 0) * 1000) >= cpu
-            for host in hosts):
+            for host in _source_hosts(hosts, (o for stage in stages for o in stage.occurrences), source_domains)):
         return stages
     marker = stages[0].stage_id + KEY_BATCH_ARROW_SUFFIX
     return (replace(stages[0], stage_id=marker, partitions=(marker + '-p0',),
@@ -262,8 +265,9 @@ def place_key_exclusion(graph, snapshots, splits, stages, *, policy, bounds, hos
                         ref for stage in stages for ref in stage.kernel_refs))),)
 
 
-def place_typed_join(graph, snapshots, splits, stages, *, policy, bounds, hosts):
+def place_typed_join(graph, snapshots, splits, stages, *, policy, bounds, hosts, source_domains=None):
     """Choose the bounded typed join from fixed source declarations."""
+    from .dataflow_place import _source_hosts
     from ..execution.contracts.record_schema import KEY, decode
     from ..execution.contracts.relational_region import TYPED_JOIN_SUFFIX, TYPED_JOIN_WINDOW
     from ..operators.typed_join import supports_typed_join_key
@@ -322,7 +326,7 @@ def place_typed_join(graph, snapshots, splits, stages, *, policy, bounds, hosts)
     control = min(bounds.max_control_bytes, bounds.max_resident_bytes // 8)
     if resident + control > bounds.max_resident_bytes or not any(
             h.logical_resources.get('memory_bytes', 0) >= resident and
-            h.logical_resources.get('cpu_millis', h.logical_resources.get('cpu', 0) * 1000) >= cpu for h in hosts):
+            h.logical_resources.get('cpu_millis', h.logical_resources.get('cpu', 0) * 1000) >= cpu for h in _source_hosts(hosts, (o for stage in stages for o in stage.occurrences), source_domains)):
         return stages
     marker = stages[0].stage_id + TYPED_JOIN_SUFFIX
     return (replace(stages[0], stage_id=marker, partitions=(marker + '-p0',),

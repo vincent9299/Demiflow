@@ -7,7 +7,8 @@ from dataclasses import replace
 from ..resources.contracts import ResourceProfile
 
 
-def fuse_single_worker_dag(graph, stages, *, policy, bounds, hosts):
+def fuse_single_worker_dag(graph, stages, *, policy, bounds, hosts, source_domains=None):
+    from .dataflow_place import _source_hosts
     if not policy.fusion or policy.max_active_workers != 1 or len(stages) < 2:
         return stages
     if any(node.kernel.kind == 'union' and node.kernel.configuration.get('ordered')
@@ -46,7 +47,7 @@ def fuse_single_worker_dag(graph, stages, *, policy, bounds, hosts):
     cpu = cpu_fn(s.profile.requests['cpu_millis'] for s in stages)
     if hosts is None or not any(cpu <= host.logical_resources.get('cpu_millis',
             host.logical_resources.get('cpu',0)*1000)
-            and resident <= host.logical_resources.get('memory_bytes',0) for host in hosts):
+            and resident <= host.logical_resources.get('memory_bytes',0) for host in _source_hosts(hosts, (o for stage in stages for o in stage.occurrences), source_domains)):
         return stages
     return (replace(stages[0],occurrences=tuple(o for s in stages for o in s.occurrences),
         profile=ResourceProfile(requests={'cpu_millis':cpu,'memory_bytes':resident}),

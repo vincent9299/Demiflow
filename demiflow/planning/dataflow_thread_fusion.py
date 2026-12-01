@@ -28,7 +28,8 @@ def _incremental_commit(kernel):
             and kernel.inputs and all(port.requirement == 'incremental' for port in kernel.inputs))
 
 
-def fuse_thread_suffix(graph, stages, *, policy, bounds, hosts):
+def fuse_thread_suffix(graph, stages, *, policy, bounds, hosts, source_domains=None):
+    from .dataflow_place import _source_hosts
     if not policy.fusion:
         return stages
     if any('graph_route' in node.kernel.configuration for node in graph.nodes):
@@ -159,7 +160,7 @@ def fuse_thread_suffix(graph, stages, *, policy, bounds, hosts):
         if not any(cpu <= host.logical_resources.get('cpu_millis',
                        host.logical_resources.get('cpu', 0) * 1000)
                    and resident <= host.logical_resources.get('memory_bytes', 0)
-                   for host in hosts):
+                   for host in _source_hosts(hosts, selected, source_domains)):
             continue
         merged = replace(members[0], occurrences=tuple(suffix),
             profile=ResourceProfile(requests={'cpu_millis': cpu,

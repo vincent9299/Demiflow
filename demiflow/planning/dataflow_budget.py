@@ -328,7 +328,7 @@ def minimum_workspace_graph(graph, bounds, *, allow_measured_terminal=False, mea
     return replace(graph, nodes=tuple(nodes))
 
 
-def allocate_workspace_slack(graph, floor_graph, stages, residency, *, hosts, bounds):
+def allocate_workspace_slack(graph, floor_graph, stages, residency, *, hosts, bounds, source_domains=None):
     """Expand optional codec capacity inside each selected co-resident group.
 
     A worker in a phased group need not share its slack with unrelated phases.
@@ -369,7 +369,18 @@ def allocate_workspace_slack(graph, floor_graph, stages, residency, *, hosts, bo
                 values[occ] = target - minimum
         extras[stage.stage_id] = values
 
-    smallest_host = min(int(host.logical_resources.get('memory_bytes', 0)) for host in hosts)
+    from .dataflow_place import _source_hosts, _isolation_tokens
+    eligible_hosts = {}
+    for stage in stages:
+        eligible = tuple(host for host in _source_hosts(hosts, stage.occurrences, source_domains)
+            if set(_isolation_tokens(stage.profile)) <= set(host.isolation_capabilities)
+            and stage.profile.requests['cpu_millis'] <= host.logical_resources.get(
+                'cpu_millis', host.logical_resources.get('cpu', 0) * 1000)
+            and max(stage.resident_bytes, stage.profile.requests['memory_bytes'])
+                <= host.logical_resources.get('memory_bytes', 0))
+        if not eligible:
+            raise _error('RESOURCE_INFEASIBLE', 'No source-capable host can hold the original stage floor')
+        eligible_hosts[stage.stage_id] = eligible
     shares = {}
     publication_share = Fraction(1)
     priority_growth = {}
@@ -380,6 +391,8 @@ def allocate_workspace_slack(graph, floor_graph, stages, residency, *, hosts, bo
         footprint = sum(max(s.resident_bytes, s.profile.requests['memory_bytes']) * replicas(s) for s in group)
         # Aggregate cluster headroom may strand an indivisible worker. Only
         # grow optional windows from room safe under any existing placement.
+        smallest_host = min(int(host.logical_resources.get('memory_bytes', 0))
+                            for stage in group for host in eligible_hosts[stage.stage_id])
         capacity = min(bounds.max_resident_bytes - reservation.reserved(ids), smallest_host)
         remaining = max(0, capacity - footprint)
         # Share room between the terminal's normal codec/index workspace and
