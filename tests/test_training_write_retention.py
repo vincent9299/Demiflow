@@ -59,7 +59,8 @@ def test_native_write_retains_model_before_publish_and_confirms_only_original_ac
             train = data.read_lance(source, version=1)
             fitted = train.fit(recipe=recipe()).select(steps=[1, 3])
             scores = data.from_items([{'x': 7}, {'x': 8}]).map_batches(fitted)
-            scores.write(LanceWriteSpec(target, mode='create'), mode='create', commit_scope=scope).run()
+            schema = pa.schema([('x', pa.int64()), ('step', pa.int64())])
+            scores.write(LanceWriteSpec(target, mode='create', schema=schema), mode='create', commit_scope=scope).run()
     run = None
     if failure:
         with pytest.raises(Exception, match='original publication lost its receipt'):

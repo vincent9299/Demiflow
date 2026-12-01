@@ -44,11 +44,11 @@ def test_initial_fit_proof_requires_original_request_route_and_found_job(tmp_pat
         original = runtime.index.read(request.instance_id)
         assert len(provider.sends) == 1
         if change == 'pin':
-            runtime.request = replace(request, semantics={**request.semantics, 'trainer_digest': identity('different code')})
+            runtime.request = replace(request, semantics={**request.to_dict()['semantics'], 'trainer_digest': identity('different code')})
         elif change == 'input':
             runtime.request = replace(request, inputs={'train': replace(request.inputs['train'], version=2)})
         elif change == 'request':
-            runtime.request = replace(request, semantics={**request.semantics, 'parameters': {'seed': 124}})
+            runtime.request = replace(request, semantics={**request.to_dict()['semantics'], 'parameters': {'seed': 124}})
         elif change == 'binding':
             runtime.binding = replace(binding, provider_scope='another/account')
         elif change == 'route':
