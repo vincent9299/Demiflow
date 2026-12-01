@@ -427,11 +427,13 @@ class TerminalSubscription:
                 or self._drained_work is not None or self._read_rows != self._consumed_rows):
             raise DataflowError('CAPACITY_PENDING', 'Terminal still owns its previous read or consumption window')
 
-    def append_publication(self, publication, *, work_id, start_row=0):
+    def append_publication(self, publication, *, work, action_id, sink_id, start_row=0):
         """Install one authenticated consecutive work; prefetch is not consumption."""
         from .replay import PublishedRecordReader, work_publication
         self._require_empty_reader()
-        publication, total = work_publication(publication, work_id=work_id, bounds=self._bounds)
+        publication, total = work_publication(publication, work=work, action_id=action_id,
+                                              sink_id=sink_id, bounds=self._bounds)
+        work_id = work.work_id
         if type(start_row) is not int or not 0 <= start_row <= total:
             raise DataflowError('INVALID_CONTRACT', 'Terminal start row exceeds its original work output')
         reader = PublishedRecordReader(publication, store=self._store, bounds=self._bounds)

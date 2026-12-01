@@ -7,8 +7,8 @@ from types import SimpleNamespace
 import pytest
 
 from demiflow import data
-from demiflow.execution.contracts.dataflow import ArtifactRef, SourceCursor, WorkChunk
-from demiflow.execution.contracts.dataflow_codec import _project_payload
+from demiflow.execution.contracts.dataflow import ArtifactRef, SourceCursor, WorkChunk, PartitionWork
+from demiflow.execution.contracts.dataflow_codec import _project_payload, decode_wire_document
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import identity
 from demiflow.execution.outputs.terminals import TerminalSubscription
@@ -28,17 +28,27 @@ def publication(store, bounds, *, rows=3, ordinal=0):
             item = replace(record({'id': index}, bounds), sequence=index)
             blocks.append(item, encode_frame(item, bounds))
         parts = blocks.manifest_partitions()
-        manifest = dict(schema='demiflow.dataflow_sink_manifest.v3', sink_id='take', partition_id='partition',
-            rows=rows, bytes=sum(p['bytes'] for p in parts), columns=['id'], partitions=parts)
         start = SourceCursor('f' * 64, {'next': 0}, 0, False, None, ())
         chunk = WorkChunk('demiflow.work_chunk.v1', 'a' * 64, 0, ordinal,
             ArtifactRef(**parts[0]['data_ref']), start,
             replace(start, offset={'next': rows}, next_sequence=rows, end_of_input=True),
-            rows, manifest['bytes'], True)
+            rows, sum(p['bytes'] for p in parts), True)
+        from demiflow.execution.outputs.manifests import build_work_manifest
+        work = PartitionWork('demiflow.partition_work.v1', identity(['terminal-test', ordinal]),
+            'terminal-stage', 'partition', (chunk.start_cursor.split_id,), (chunk.input_ref,), chunk)
+        manifest = build_work_manifest(action_id='action-1', sink_id='take', work=work,
+            partitions=parts, columns=['id'], schema_ref=None, non_mapping_values=False, bounds=bounds)
         return dict(work_id=identity(['terminal-test', ordinal]),
                     chunk=_project_payload(chunk, 'WorkChunk'), manifest=manifest)
     finally:
         blocks.close()
+
+
+def authenticated_work(value, bounds):
+    chunk = decode_wire_document(dict(schema='demiflow.runtime_wire.v6', type='WorkChunk', payload=value['chunk']),
+                                 type_name='WorkChunk', bounds=bounds)
+    return PartitionWork('demiflow.partition_work.v1', value['work_id'], 'terminal-stage', 'partition',
+                         (chunk.start_cursor.split_id,), (chunk.input_ref,), chunk)
 
 
 def subscription(store, bounds):
@@ -54,13 +64,13 @@ def test_prefetch_eof_does_not_confirm_or_overwrite_unconsumed_work(tmp_path):
         original = publication(store, port._bounds)
         sub = subscription(store, port._bounds)
         try:
-            sub.append_publication(original, work_id=original['work_id'])
+            sub.append_publication(original, work=authenticated_work(original, port._bounds), action_id='action-1', sink_id='take')
             rows = read(sub)
             assert [row.inline['id'] for row in rows] == [0, 1, 2]
             assert sub.publication_progress() == (original['work_id'], 0)
             assert sub.poll_drained_work() is None
             with pytest.raises(DataflowError, match='previous'):
-                sub.append_publication(original, work_id=original['work_id'])
+                sub.append_publication(original, work=authenticated_work(original, port._bounds), action_id='action-1', sink_id='take')
             for count in (-1, True, 4):
                 with pytest.raises(DataflowError):
                     sub.mark_consumed(count)
@@ -73,7 +83,7 @@ def test_prefetch_eof_does_not_confirm_or_overwrite_unconsumed_work(tmp_path):
             with pytest.raises(DataflowError):
                 sub.mark_consumed(1)
             empty = publication(store, port._bounds, rows=0, ordinal=1)
-            sub.append_publication(empty, work_id=empty['work_id'])
+            sub.append_publication(empty, work=authenticated_work(empty, port._bounds), action_id='action-1', sink_id='take')
             assert sub.poll_drained_work() is None
             assert read(sub) == ()
             assert sub.poll_drained_work() == empty['work_id']
@@ -85,7 +95,7 @@ def test_confirmed_prefix_skips_only_original_rows_and_close_preserves_partial_p
     with store_fixture(tmp_path) as (_, store, port):
         original = publication(store, port._bounds)
         sub = subscription(store, port._bounds)
-        sub.append_publication(original, work_id=original['work_id'], start_row=1)
+        sub.append_publication(original, work=authenticated_work(original, port._bounds), action_id='action-1', sink_id='take', start_row=1)
         rows = read(sub)
         assert [row.inline['id'] for row in rows] == [1, 2]
         sub.mark_consumed(1)
@@ -96,11 +106,14 @@ def test_confirmed_prefix_skips_only_original_rows_and_close_preserves_partial_p
             sub.mark_consumed(1)
 
 
-@pytest.mark.parametrize('fault', ['work', 'count', 'extra', 'chunk', 'short', 'long'])
+@pytest.mark.parametrize('fault', ['work', 'count', 'extra', 'chunk', 'short', 'long', 'stage_id', 'partition_id', 'action_id', 'sink_id', 'legacy'])
 def test_work_manifest_rejects_mismatched_identity_counts_and_actual_body(tmp_path, fault):
     with store_fixture(tmp_path) as (_, store, port):
         original = publication(store, port._bounds)
         altered = deepcopy(original)
+        if fault in ('stage_id', 'partition_id', 'action_id', 'sink_id'):
+            altered['manifest'][fault] = 'foreign'
+        if fault == 'legacy': altered['manifest']['schema'] = 'demiflow.dataflow_sink_manifest.v3'
         if fault == 'work': altered['work_id'] = 'b' * 64
         if fault == 'count': altered['manifest']['rows'] = True
         if fault == 'extra': altered['commit_id'] = 'invented'
@@ -110,7 +123,7 @@ def test_work_manifest_rejects_mismatched_identity_counts_and_actual_body(tmp_pa
         sub = subscription(store, port._bounds)
         try:
             with pytest.raises((DataflowError, ValueError)):
-                sub.append_publication(altered, work_id=original['work_id'])
+                sub.append_publication(altered, work=authenticated_work(original, port._bounds), action_id='action-1', sink_id='take')
                 read(sub)
             assert sub.poll_drained_work() is None
         finally:

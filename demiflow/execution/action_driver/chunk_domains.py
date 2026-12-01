@@ -287,7 +287,7 @@ def advance(ex, domain_id):
         entry = state['completed'].get(state['next_delivery'])
         if entry is not None:
             value = entry['completion']
-            ref, = value.sinks.values()
+            (sink_id, ref), = value.sinks.items()
             port = ex._control_residency.retained_port() if ex._control_residency is not None else None
             if port is not None:
                 port.reserve_raw(ref.size_bytes)
@@ -295,7 +295,8 @@ def advance(ex, domain_id):
             manifest = json.loads(raw) if port is None else port.decode(raw)
             ex._terminal.append_publication(dict(work_id=value.work_id,
                 chunk=_project_payload(value.chunk, 'WorkChunk'), manifest=manifest),
-                work_id=value.work_id, start_row=state['head_output_rows'])
+                work=entry['work'], action_id=ex._action.action_id, sink_id=sink_id,
+                start_row=state['head_output_rows'])
     state['finished'] = (state['source_closed'] and state['next_delivery'][0] == len(
         ex._physical.chunk_policies[domain_id].source_split_ids)
         and not state['ready'] and not state['active'] and not state['completed'])

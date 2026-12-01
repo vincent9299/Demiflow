@@ -45,7 +45,8 @@ def test_actual_drained_range_keeps_empty_chunk_and_acks_only_consumed_window(tm
         try:
             for ordinal, values in enumerate(([0, 1], [])):
                 value = publication(store, bounds, ordinal, values)
-                sub.append_publication(value, work_id=value['work_id'])
+                sub.append_publication(value, work=work(chunk(value['manifest']['chunk']['chunk_ordinal'])),
+                action_id='action-1', sink_id='sink')
                 result = sub.read_admitted(max_records=16, deadline_ms=1000)
                 sub.mark_consumed(len(result))
                 assert sub.poll_drained_work() == value['work_id']
@@ -79,7 +80,8 @@ def test_prefetch_is_not_drain_and_take_range_uses_only_real_consumption(tmp_pat
         sub = TerminalSubscription(bounds, None, batch_commands=nullcontext, store=store)
         try:
             value = publication(store, bounds, 0, [0, 1, 2])
-            sub.append_publication(value, work_id=value['work_id'])
+            sub.append_publication(value, work=work(chunk(value['manifest']['chunk']['chunk_ordinal'])),
+                action_id='action-1', sink_id='sink')
             assert len(sub.read_admitted(max_records=16, deadline_ms=1000)) == 3
             with pytest.raises(DataflowError, match='truly drained'):
                 sub.prepare_drained_output(**prepare_args(root, 1))
@@ -105,7 +107,8 @@ def test_ordinary_cut_ack_retires_the_same_local_metadata_without_requiring_doma
         sub = TerminalSubscription(port._bounds, None, batch_commands=nullcontext, store=store)
         try:
             value = publication(store, port._bounds, 0, [0, 1])
-            sub.append_publication(value, work_id=value['work_id'])
+            sub.append_publication(value, work=work(chunk(value['manifest']['chunk']['chunk_ordinal'])),
+                action_id='action-1', sink_id='sink')
             sub.read_admitted(max_records=16, deadline_ms=1000)
             with pytest.raises(DataflowError, match='consumed range'):
                 sub.acknowledge_publication_range(value['work_id'], end_row=1)
