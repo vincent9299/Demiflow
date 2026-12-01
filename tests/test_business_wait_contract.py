@@ -97,7 +97,7 @@ def test_same_validated_capability_ignores_domain_name_in_driver_and_worker(prom
     clock[0] = 90
     driver._check_checkpoint_deadline()
     runner = _runner()
-    runner.e = NS(_kernels={('call', 'p0'): NS(_spec=spec, physical_calls_pending=True)})
+    runner.e = NS(_kernels={('call', 'p0'): NS(_spec=spec, business_call_activity=True)})
     runner._checkpoint_wait_requested = runner._park_wait_authorized = True
     runner._activity_generation = 1
     assert runner._checkpoint_wait_notification()['occurrence_id'] == 'call'
@@ -110,7 +110,7 @@ def test_yielded_results_do_not_count_downstream_backpressure_as_business_time(f
     runner._checkpoint_wait_requested = runner._park_wait_authorized = True
     runner._activity_generation = 1
     mode = 'finite_finish' if finite else 'work_retirement'
-    kernel = NS(_spec=NS(kind='unrelated', inputs=(NS(requirement='finite_complete'),),
+    kernel = NS(business_call_activity=None, _spec=NS(kind='unrelated', inputs=(NS(requirement='finite_complete'),),
         configuration={'execution_contract': {'business_wait': mode}}), finish_replayable=False)
     def results():
         active = runner._checkpoint_finishes if finite else runner._checkpoint_business_calls
@@ -126,3 +126,66 @@ def test_yielded_results_do_not_count_downstream_backpressure_as_business_time(f
     assert runner.notices[-1][1]['occurrence_id'] is None
     iterator.close()
     assert not runner._checkpoint_finishes and not runner._checkpoint_business_calls
+
+
+@pytest.mark.parametrize('controlled', [False, True])
+def test_real_concurrent_callback_wait_excludes_output_and_share_queues(controlled):
+    import threading
+    import time
+    from demiflow.execution.kernels.concurrent_calls import ConcurrentCalls
+    entered, release, yielded = threading.Event(), threading.Event(), threading.Event()
+    class Slots:
+        generation = 0
+        allowed = False
+        held = 0
+        def try_begin(self, occurrence):
+            if not self.allowed:
+                return None
+            self.held += 1
+            return object()
+        def notify_demand(self, *args):
+            pass
+        def finish(self, permit):
+            self.held -= 1
+    slots = Slots() if controlled else None
+    calls = ConcurrentCalls(1, check_stop=lambda: None, execution_slots=slots,
+                            occurrence_id='call')
+    def compute(slot):
+        assert calls.business_active
+        entered.set()
+        assert release.wait(3)
+        yield 1
+        yield 2
+        yielded.set()
+        yield 3
+    def wait_for(predicate):
+        end = time.monotonic() + 3
+        while not predicate():
+            assert time.monotonic() < end
+            time.sleep(.005)
+    try:
+        list(calls.submit(compute, scope=lambda slot: 'scope'))
+        if controlled:
+            wait_for(lambda: calls._call_states[0]['generation'] == 0)
+            assert calls.pending and not calls.business_active and not entered.is_set()
+            slots.allowed = True
+            slots.generation += 1
+            calls._activate_controlled()
+        assert entered.wait(3) and calls.business_active
+        release.set()
+        wait_for(lambda: calls.jobs[0][1].full() and not calls.business_active)
+        # The callback is blocked delivering its second row into the bounded
+        # queue, while the original job/output/permit remain physically held.
+        assert calls.pending and len(calls.jobs) == 1
+        assert not yielded.is_set()
+        if slots is not None:
+            assert slots.held == 1
+        actual = []
+        while calls.pending:
+            actual.extend(calls.poll(wait_for=True))
+        assert actual == [1, 2, 3] and not calls.business_active
+        if slots is not None:
+            assert slots.held == 0
+    finally:
+        release.set()
+        calls.close(timeout=3)

@@ -752,7 +752,7 @@ class WorkerGraphRunner:
             # no physical business-time evidence.
             live = set(getattr(self, '_checkpoint_business_calls', ()))
             live.update(key[0] for key, kernel in self.e._kernels.items()
-                if key[1] == self.partition and kernel.physical_calls_pending
+                if key[1] == self.partition and kernel.business_call_activity
                 and business_wait_mode(kernel._spec) == 'work_retirement')
             occurrence = min(live, default=None)
         signature = (getattr(self, '_activity_generation', 0), occurrence)
@@ -773,7 +773,8 @@ class WorkerGraphRunner:
         invocations separately retain their real physical-call evidence.
         """
         mode = 'finite_finish' if finite_finish else 'work_retirement'
-        if business_wait_mode(kernel._spec) != mode:
+        if (business_wait_mode(kernel._spec) != mode
+                or not finite_finish and kernel.business_call_activity is not None):
             yield from results
             return
         active = self._checkpoint_finishes if finite_finish else self._checkpoint_business_calls

@@ -61,7 +61,7 @@ def _driver(monkeypatch, *, peers=1):
 def _wait(driver, *, generation=1, sequence=1, occurrence='fold', worker='worker-0',
           partition='p0', boot=None, work_id=None, epoch=1):
     from demiflow.execution.contracts.dataflow import WorkerEvent
-    event = WorkerEvent(schema='demiflow.dataflow_event.v3', kind='checkpoint_wait',
+    event = WorkerEvent(schema='demiflow.dataflow_event.v4', kind='checkpoint_wait',
         operation_id='1' * 64, run_id='run', attempt=1, fence='fence',
         allocation_id=worker, boot_id=boot or driver._scheduler.leases[worker].boot_id,
         plan_revision=0, scope_id='scope', controller_epoch=1,
@@ -124,7 +124,7 @@ def test_finite_business_never_extends_original_run_deadline(monkeypatch):
     driver._terminal_stop_deadline = None
     driver._began_at = 0.0
     driver._bounds = NS(timeout_ms=120000)
-    driver._checkpoint_finite_wait['worker-0'] = (1, 'boot-0')
+    driver._checkpoint_finite_wait['worker-0'] = (1, 'boot-0', driver._endpoints['worker-0']._work_binding)
     driver._update_checkpoint_wait_clock()
     clock[0] = 119
     driver._check_stop()

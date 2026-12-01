@@ -3,6 +3,7 @@ from collections import deque
 from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextvars import ContextVar
+from contextlib import contextmanager
 import queue
 import threading
 from contextvars import copy_context
@@ -169,6 +170,7 @@ class ConcurrentCalls:
         self.ordered = ordered
         self._call_states = {}
         self._call_lock = threading.RLock()
+        self._business_active = set()
         self._restoring = False
         self._deferred_restore = None
         self.slots = deque(range(count))
@@ -179,6 +181,40 @@ class ConcurrentCalls:
     @property
     def pending(self):
         return bool(self.jobs) or self._deferred_restore is not None
+
+    @property
+    def business_active(self):
+        """Actual callback execution, excluding permission/output queue waiting."""
+        with self._call_lock:
+            return bool(self._business_active)
+
+    @contextmanager
+    def _business_step(self, slot):
+        with self._call_lock:
+            self._business_active.add(slot)
+        try:
+            yield
+        finally:
+            with self._call_lock:
+                self._business_active.discard(slot)
+
+    def _business_iterator(self, slot, compute):
+        """Keep only executing factory/next/close in the finite slot observation."""
+        with self._business_step(slot):
+            iterator = iter(compute(slot))
+        try:
+            while True:
+                with self._business_step(slot):
+                    try:
+                        result = next(iterator)
+                    except StopIteration:
+                        return
+                yield result
+        finally:
+            with self._business_step(slot):
+                close = getattr(iterator, 'close', None)
+                if close is not None:
+                    close()
 
     def _charge(self, input):
         return input.encoded_bytes + self.output_reserve if self.byte_limit is not None else 0
@@ -219,7 +255,7 @@ class ConcurrentCalls:
             growth_token = GROWTH_RESERVATION.set(growth)
             iterator = None
             try:
-                iterator = iter(compute(slot))
+                iterator = self._business_iterator(slot, compute)
                 for index, record in enumerate(iterator):
                     if self.stop.is_set():
                         break
@@ -344,7 +380,7 @@ class ConcurrentCalls:
                 _discard_error_frames(value[1])
 
         try:
-            iterator = iter(state['compute'](slot))
+            iterator = self._business_iterator(slot, state['compute'])
             for index, record in enumerate(iterator):
                 if self.stop.is_set():
                     break

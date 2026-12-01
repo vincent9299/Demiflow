@@ -29,7 +29,7 @@ def test_only_authorized_native_residency_drain_extends_business_wait(monkeypatc
 
 def test_business_wait_requires_driver_parking_sealed_capability_and_actual_call():
     runner = _runner()
-    kernel = NS(pending_calls=True, physical_calls_pending=True,
+    kernel = NS(pending_calls=True, business_call_activity=True,
         _spec=NS(kind='prompt', configuration={}))
     runner.e = NS(_kernels={('model', 'p0'): kernel})
     runner._checkpoint_wait_requested = True
@@ -42,7 +42,7 @@ def test_business_wait_requires_driver_parking_sealed_capability_and_actual_call
     kernel._spec.configuration = {'execution_contract': {'business_wait': 'work_retirement'}}
     assert runner._checkpoint_wait_notification()['occurrence_id'] == 'model'
     assert runner._checkpoint_wait_notification() is None
-    kernel.physical_calls_pending = False  # Restored logical pending alone is not live work.
+    kernel.business_call_activity = False  # Restored logical pending alone is not live work.
     assert kernel.pending_calls
     assert runner._checkpoint_wait_notification()['occurrence_id'] is None
 

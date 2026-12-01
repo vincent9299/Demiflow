@@ -1032,6 +1032,15 @@ class OperatorKernel:
         return self._calls is not None and bool(self._calls.jobs)
 
     @property
+    def business_call_activity(self):
+        """Concurrent actual execution, or None for a serial caller to observe.
+
+        False does not prove physical exit: jobs can still hold input, output,
+        or permits while waiting for delivery or child cleanup.
+        """
+        return None if self._calls is None else self._calls.business_active
+
+    @property
     def can_snapshot_pending(self):
         from demiflow.execution.operator_bindings.state import snapshot_ready
         if not self._instances:
