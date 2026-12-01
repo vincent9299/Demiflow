@@ -74,7 +74,7 @@ def test_literal_access_requires_probed_artifact_domain_but_does_not_run_reader(
             source_access_domains(hosts, physical.sources, store=execution.services.store,
                                   bounds=physical.bounds, deadline_ms=1000)
         foreign = replace(physical.sources[0], kind='sql')
-        with pytest.raises(DataflowError, match='complete provider probe'):
+        with pytest.raises(DataflowError, match='original deployment access binding'):
             source_access_domains(execution.services.hosts, (foreign,), store=execution.services.store,
                                   bounds=physical.bounds, deadline_ms=1000)
         for bad in (True, 0, -1, 2**63):

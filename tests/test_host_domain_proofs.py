@@ -194,3 +194,22 @@ def test_probe_budget_and_symlink_declaration_fail_before_access(tmp_path):
         with local_capacity_domain(str(tmp_path / 'capacity'), store_capabilities=str(link)):
             with pytest.raises(DataflowError, match='symlink'):
                 store_reclamation_binding(store, provider='local')
+
+
+def test_native_copied_challenge_does_not_prove_the_original_root(deployed, tmp_path, monkeypatch):
+    from demiflow.execution.hosts import remote_session
+    from demiflow.execution.hosts.remote_session import open_host_session
+    from demiflow.execution.hosts.native_provider import NativeWorkerProvider
+    host_ref, store, children, start = deployed
+    raw = b'copied same digest under another nonce'
+    ref = store.put(iter((raw,)), max_bytes=len(raw), media_type='application/octet-stream')
+    with store_fixture(tmp_path / 'other') as (_, foreign, _):
+        assert foreign.put(iter((raw,)), max_bytes=len(raw), media_type=ref.media_type) == ref
+        monkeypatch.setattr(remote_session, '_start_transport', lambda host: start(host, target=foreign.root))
+        with open_host_session(host_ref, RUN, deadline=deadline()) as session:
+            host = HostDescriptor(host_ref.host_id, 'native_remote', host_ref.runtime_revision,
+                ('local',), {'cpu_millis':1000, 'memory_bytes':1<<20}, ())
+            provider = NativeWorkerProvider({host.host_id:session}, {}, hosts=(host,), deployment_ref='test', control_timeout_ms=10000)
+            with pytest.raises(DataflowError, match='another original artifact root'):
+                verify_host_domain(host, store=store, challenge=ref, bounds=store._bounds, provider=provider, deadline=deadline())
+    assert children[0].poll() is not None

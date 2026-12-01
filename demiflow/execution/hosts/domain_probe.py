@@ -182,6 +182,11 @@ def invoke_probe(host, request, *, store, bounds, deadline, provider=None, retai
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Unknown host probe provider')
     if type(reply) is not dict or reply.get('host_id') != host.host_id:
         raise DataflowError('FENCED', 'Host probe returned another host identity')
+    if reply.get('complete') is True:
+        with store.file_slots(1):
+            original = protocol_identity(store.root)
+        if reply.get('root_v2') != list(original or ()):
+            raise DataflowError('FENCED', 'Host probe read another original artifact root')
     remaining(deadline)
     return reply
 
