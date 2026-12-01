@@ -2,7 +2,7 @@
 from dataclasses import asdict
 
 from demiflow.data.datasink import Datasink
-from demiflow.execution.contracts.dataflow import ArtifactRef, thaw_record_value
+from demiflow.execution.contracts.dataflow import ArtifactRef, thaw_json, thaw_record_value
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import (
     RecoveryContractError, UnresolvedCommit, document, identity, validate_receipt,
@@ -17,7 +17,7 @@ from .document_library_target import (
 from .documents import DocumentError
 
 PREPARED_SCHEMA = 'demiflow.document-publication.v1'
-MATERIAL_SCHEMA = 'demiflow.write-material.v1'
+from demiflow.execution.contracts.write_material import MATERIAL_SCHEMA, material_reference
 
 
 class DocumentPublicationSink(Datasink):
@@ -37,22 +37,34 @@ class DocumentPublicationSink(Datasink):
         self.target, self.action, self.store, self.bounds = target, action, store, bounds
         self.sink_id, self.rows, self.retained_input = sink_id, rows, retained_input
         self.run = action.context
+        # Original persisted JSON normalizes tuples (notably previous_scope)
+        # to arrays. Keep exactly that declared shape for first-dispatch and
+        # cold verification; object identity is not publication authority.
+        admit_workspace(2 * json_encoding_shape(action.declaration)[0], bounds, retained=retained_input)
+        self._scope = thaw_json(action.declaration)
+        self._control_bytes = (json_encoding_shape(self._scope)[0]
+                               + json_encoding_shape(target.recovery_identity())[0] + 8192)
         self._items = None
         self._prepared = self._receipt = self._context = None
         self._receipt_leaf = None
         self._pins = {}
         self._dispatched = False
 
+    @property
+    def retained_preparation_bytes(self):
+        """Actual retained preparation in the same phase grant, without allocation."""
+        return 0 if self._items is None else json_encoding_shape(self._items)[0]
+
     def _admit(self, amount):
         # This is only a check of the original phase grant, never a reservation
         # or a request for a new authority/amount.
-        admit_workspace(amount, self.bounds, retained=self.retained_input)
+        admit_workspace(amount, self.bounds, retained=self.retained_input + self._control_bytes)
 
     def _identity(self, context):
         return dict(schema=PREPARED_SCHEMA, run_id=context.run_id,
                     action_id=context.action_id, commit_id=context.commit_id,
                     sink_id=self.sink_id, rows=self.rows,
-                    target=self.target.recovery_identity(), scope=self.action.declaration)
+                    target=self.target.recovery_identity(), scope=self._scope)
 
     def _pin(self, ref, context, kind):
         owner = identity([context.run_id, context.action_id, context.commit_id, self.sink_id, kind])
@@ -65,6 +77,7 @@ class DocumentPublicationSink(Datasink):
             raise RecoveryContractError('Document publication already owns its original input')
         self._context = context
         prepared, retained, payload = [], 64, 0
+        self._items = prepared
         iterator = iter(rows)
         try:
             for row in iterator:
@@ -84,10 +97,11 @@ class DocumentPublicationSink(Datasink):
                                 reason=str(error), attempts=[]))
                 validate_document_receipt(item['receipt'], self.target.max_receipt_bytes)
                 native = admit_row_copies(item, self.bounds, resident_bytes=self.bounds.max_resident_bytes,
-                    retained=self.retained_input + retained + row_memory)
+                    retained=self.retained_input + self._control_bytes + retained + row_memory)
                 payload = max(payload, row_bytes(item, max_bytes=self.bounds.max_row_bytes))
                 prepared.append(item)
                 retained += native + 8
+                del row
             if len(prepared) != self.rows:
                 raise RecoveryContractError('Document input lost original selected membership')
         finally:
@@ -96,7 +110,7 @@ class DocumentPublicationSink(Datasink):
                 close()
         self._items = prepared
         with ReservedRecordLeaf(self.store, self.bounds, rows=self.rows, payload_bytes=payload,
-                                origin=context.commit_id, retained=self.retained_input + retained) as leaf:
+                                origin=context.commit_id, retained=self.retained_input + self._control_bytes + retained) as leaf:
             for item in prepared:
                 leaf.append(item)
             prepared_ref = leaf.seal()
@@ -108,7 +122,7 @@ class DocumentPublicationSink(Datasink):
         shape = receipt_shape_bound(self.target.max_receipt_bytes)
         receipt_leaf = ReservedRecordLeaf(self.store, self.bounds, rows=self.rows,
             payload_bytes=shape['payload_bytes'], origin=context.commit_id,
-            retained=self.retained_input + retained)
+            retained=self.retained_input + self._control_bytes + retained)
         receipt_leaf.__enter__()
         self._receipt_leaf, self._prepared = receipt_leaf, descriptor
         return descriptor
@@ -126,7 +140,7 @@ class DocumentPublicationSink(Datasink):
                                           check_stop=self.run.check_stop, admit=self._admit)
         retained = json_encoding_shape(self._items)[0] + json_encoding_shape(receipts)[0]
         self._admit(retained)
-        self._receipt_leaf.retained = self.retained_input + retained
+        self._receipt_leaf.retained = self.retained_input + self._control_bytes + retained
         for receipt in receipts:
             self.run.check_stop()
             self._receipt_leaf.append(receipt)
@@ -136,7 +150,8 @@ class DocumentPublicationSink(Datasink):
         self._pin(material, context, 'receipt')
         result = dict(commit_id=context.commit_id, sink_id=self.sink_id, status='committed',
                       data=dict(schema=MATERIAL_SCHEMA, material_ref=asdict(material),
-                                rows=self.rows, origin=context.commit_id, run_id=context.run_id))
+                                rows=self.rows, origin=context.commit_id, run_id=context.run_id,
+                                action_id=context.action_id, sink_id=self.sink_id))
         validate_receipt(result, context, self.sink_id)
         self._receipt = result
         return result
@@ -152,18 +167,18 @@ class DocumentPublicationSink(Datasink):
             raise RecoveryContractError('Document prepared scope differs from its original declaration')
         validate_receipt(receipt, context, self.sink_id)
         data = receipt['data']
-        if (type(data) is not dict or set(data) != {'schema', 'material_ref', 'rows', 'origin', 'run_id'}
-                or data['schema'] != MATERIAL_SCHEMA or type(data['rows']) is not int or data['rows'] != self.rows
-                or data['origin'] != context.commit_id or data['run_id'] != context.run_id):
+        material_reference(data)
+        if (data['rows'] != self.rows or data['origin'] != context.commit_id or data['run_id'] != context.run_id
+                or data['action_id'] != context.action_id or data['sink_id'] != self.sink_id):
             raise RecoveryContractError('Document receipt material differs from its original scope')
         for key, reference in (('prepared', prepared['prepared_ref']), ('receipt', data['material_ref'])):
             ref = ArtifactRef(**reference)
             stream = read_record_leaf(self.store, self.bounds, ref, rows=self.rows, origin=context.commit_id,
-                                      check_stop=self.run.check_stop, retained=self.retained_input)
+                                      check_stop=self.run.check_stop, retained=self.retained_input + self._control_bytes)
             try:
                 for record in stream:
                     admit_row_copies(record.inline, self.bounds, resident_bytes=self.bounds.max_resident_bytes,
-                                     retained=self.retained_input)
+                                     retained=self.retained_input + self._control_bytes)
                     value = thaw_record_value(record.inline)
                     validate_document_receipt(value['receipt'] if key == 'prepared' else value,
                                               self.target.max_receipt_bytes)

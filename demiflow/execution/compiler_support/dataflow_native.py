@@ -113,6 +113,9 @@ def native_variant(operation, declaration, *, bounds=None) -> NativeVariant | No
     from demiflow.data.plan import actor_owner
     actor = actor_owner(getattr(getattr(operation, 'callable', None), 'target', None))
     from sys import modules
+    receipts = modules.get('demiflow.collect.document_receipts')
+    if receipts is not None and type(actor) is receipts.ReadDocumentReceipt:
+        return NativeVariant('verified_read', {}, 'adapter')
     reading = modules.get('demiflow.collect.reading')
     if reading is not None and type(actor) is reading.ReadDocuments:
         from demiflow.execution.operator_bindings.predicate_state import predicate_policy
@@ -327,12 +330,15 @@ def graph_write_configuration(operation):
             declaration, kind = describe(target), 'lance_schema_merge'
         else:
             declaration, kind = describe(target), 'lance_whole'
+    elif capabilities.get('reference_kind') == 'material':
+        declaration, kind = target.recovery_identity(), 'material_batch'
     elif isinstance(target, Datasink):
         declaration, kind = target.recovery_identity(), 'datasink'
     else:
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Graph write requires a supported passive target declaration')
     document(declaration)
-    return {'target_kind': kind, 'target': declaration, **options,
+    facts = {key: capabilities[key] for key in ('fixed_input_batch_rows', 'reference_kind') if key in capabilities}
+    return {'target_kind': kind, 'target': declaration, **options, **facts,
             'write_selection': operation.when is not None, 'output_ref': operation.output_ref}
 
 
@@ -535,3 +541,11 @@ def graph_write_state(operation):
     """Query the ordinary write predicate's passive semantic state policy."""
     from demiflow.execution.operator_bindings.write_selection import write_state
     return write_state(operation)
+
+
+def write_publication_workspace(operation, *, input_bytes):
+    """Return approved target-owned publication bytes without constructing a sink."""
+    from demiflow.collect.document_library_target import DocumentLibraryTarget, document_publication_workspace
+    if type(operation.target) is DocumentLibraryTarget:
+        return document_publication_workspace(operation.target, input_bytes=input_bytes)
+    return 0

@@ -111,7 +111,9 @@ class _CallbackSink(Datasink):
 def publication_has_no_lookup(sink, prepared):
     """Trusted adapter fact used by 13, never a user-provided capability flag."""
     from demiflow.collect.document_publication import DocumentPublicationSink
-    return (type(sink) in (_CallbackSink, DocumentPublicationSink) or type(sink) is NativeTerminalSink
+    from .material_batches import MaterialBatchSink
+    return (type(sink) in (_CallbackSink, DocumentPublicationSink)
+            or type(sink) is MaterialBatchSink and sink.native is not None or type(sink) is NativeTerminalSink
             and prepared.get('native') is not None and type(sink.native) is _CallbackSink)
 
 
@@ -119,7 +121,8 @@ def inspect_recorded_publication(sink, prepared, context, receipt):
     """Keep independently verifiable local material beside a recorded callback receipt."""
     from demiflow.execution.contracts.recovery_contract import validate_receipt
     from demiflow.collect.document_publication import DocumentPublicationSink
-    if type(sink) is DocumentPublicationSink:
+    from .material_batches import MaterialBatchSink
+    if type(sink) in (DocumentPublicationSink, MaterialBatchSink):
         return sink.inspect_recorded(prepared, context, receipt)
     if type(sink) is NativeTerminalSink:
         artifact = _DataflowArtifactSink.inspect(sink, prepared, context)
@@ -160,6 +163,13 @@ def describe_target(target, *, mode: str, commit_scope: str) -> Mapping:
         return describe_target(target.native, mode=mode, commit_scope=commit_scope)
     if type(target) is LanceSink:
         target = target.spec
+    from demiflow.collect.document_library_target import DocumentLibraryTarget
+    if type(target) is DocumentLibraryTarget:
+        if mode != 'write' or commit_scope != 'batch':
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Document target supports only an original fixed batch')
+        return dict(modes=('write',), scopes=('batch',), commit_lookup='none', durable_prepare=True,
+                    output_ref=True, controlled_attempts=False, fixed_input_batch_rows=target.batch_rows,
+                    reference_kind='material')
     lookup, prepared, output_ref = 'none', False, False
     if type(target) is LanceWriteSpec:
         modes = ('create', 'append', 'overwrite', 'merge')
@@ -214,7 +224,8 @@ def _check_target_options(target, options):
 
 
 def resolve_native_target(action, target_identity, *, write_options, exact_merge_source=False,
-                          schema_merge_disk_bytes=None):
+                          schema_merge_disk_bytes=None, material_store=None, material_bounds=None,
+                          selected_rows=None, material_sink_id=None):
     """Bind a checked declaration to its existing publication implementation."""
     from demiflow.execution.outputs.file_sink import FileSink, FileWriteTarget
     from demiflow.execution.outputs.lance_sink import LanceSink
@@ -223,6 +234,13 @@ def resolve_native_target(action, target_identity, *, write_options, exact_merge
     if type(target_identity) is NativeTerminalSink:
         raise DataflowError('INVALID_CONTRACT', 'Native target binding requires the underlying target declaration')
     _check_target_options(target_identity, write_options)
+    from demiflow.collect.document_library_target import DocumentLibraryTarget
+    if type(target_identity) is DocumentLibraryTarget:
+        if material_store is None or material_bounds is None or material_sink_id is None:
+            raise DataflowError('INVALID_CONTRACT', 'Material target requires its original fixed publication services')
+        from demiflow.collect.document_publication import DocumentPublicationSink
+        return DocumentPublicationSink(target_identity, action, material_store, material_bounds,
+                                       sink_id=material_sink_id, rows=selected_rows)
     if type(target_identity) is LanceWriteSpec:
         return LanceSink(action, target_identity, exact_merge_source=exact_merge_source,
                          schema_merge_disk_bytes=schema_merge_disk_bytes)

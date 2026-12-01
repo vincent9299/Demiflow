@@ -204,3 +204,26 @@ def publish_document_batch(target, prepared, *, check_stop, admit):
             return output
     finally:
         db.close()
+
+
+def document_publication_workspace(target, *, input_bytes):
+    """Static phase peak for the approved fixed membership, never a new grant.
+
+    Original typed input bounds carry prepared aliases. Each closed receipt
+    has a separate bounded result list; SQLite's existing bounded index window
+    and cache coexist with it. Preparation uses either bounded plain text or a
+    normalized document whose JSON structural ceiling is independently finite.
+    """
+    from demiflow.execution.contracts.record_codec import frozen_payload_memory_bound, json_metadata_memory_bound
+    from .document_index import _BYTES, _KEYS, _ROWS
+    shape = receipt_shape_bound(target.max_receipt_bytes)
+    row_native, row_tree = frozen_payload_memory_bound(input_bytes)
+    # Prepared rows retain normalized aliases and receipt identities. Tenfold
+    # JSON typing is the existing worst-case scalar/container format bound.
+    prepared = target.batch_rows * (8 * row_native + shape['resident_bytes'] + 8192)
+    parse = max(16 * target.max_bytes + 1024 * (target.max_bytes // 2 + 1) + 4096,
+                6 * target.max_document_bytes + json_metadata_memory_bound(target.max_document_bytes))
+    prepare_peak = prepared + 8 * row_native + row_tree + parse + target.max_bytes
+    index = 3 * 4 * _BYTES + 1024 * (_KEYS + _ROWS) + target.index_cache_mb * 1024**2
+    result_peak = prepared + target.batch_rows * shape['resident_bytes'] + index + shape['codec_workspace']
+    return max(prepare_peak, result_peak)

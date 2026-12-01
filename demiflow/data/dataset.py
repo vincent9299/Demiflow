@@ -1545,6 +1545,9 @@ class Dataset:
         ``when`` selects target rows while every original row continues downstream.
         ``output_ref`` adds the confirmed target reference to selected rows; it
         must not collide with an input field or belong to the target schema.
+        DocumentLibraryTarget supports fixed batch scope; its batch_rows is not
+        regrouped by runtime batching. Material references retain the original
+        run's lifetime and selected-member ordinal for ReadDocumentReceipt.
         """
         from .datasink import _require_graph_write_target
         from .plan import WriteOp

@@ -566,8 +566,11 @@ def invoke_batch(
         selected = [index for index, choice in enumerate(choices) if choice] if instance is not None else None
         reply = submit_write_batch(spec, records, services=services, ordinal=ordinal, selected=selected)
         reference = output_reference(reply, spec) if spec.configuration.get('output_ref') else None
+        selected_ordinal = 0
         for record, choice in zip(records, choices):
-            yield project_record(record, selected=choice, reference=reference, spec=spec, services=services, schemas=schemas)
+            yield project_record(record, selected=choice, reference=reference, spec=spec, services=services,
+                                 schemas=schemas, selected_ordinal=selected_ordinal if choice else None)
+            selected_ordinal += bool(choice)
         return
     kind = spec.kind
     cfg = spec.configuration

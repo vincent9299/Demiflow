@@ -207,6 +207,8 @@ COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
     _key('completion_barrier', 'lowering', lambda value: value in ('authenticated_finite_input', 'ordered_fixed_write'),
          'the effect requires an authenticated complete finite input'),
     _key('target_kind', 'lowering', _text, 'the passive native target carrier'),
+    _key('fixed_input_batch_rows', 'lowering', _count, 'approved target membership; run batching cannot regroup it'),
+    _key('reference_kind', 'lowering', lambda value: value in ('material', 'lance'), 'approved confirmed reference shape'),
     _key('write_selection', 'lowering', _flag, 'the sealed write predicate uses its ordinary semantic state owner'),
     _key('publication_workspace', 'budget', _publication, 'resident window of a native publication; bytes'),
     _key('input_carrier', 'budget', _text, 'the terminal consumes stored row references from its producer'),
@@ -348,7 +350,7 @@ def _admitted(node) -> frozenset | None:
     if kind == 'AggregateOp':
         keys |= {'aggregate_names', 'integer_aggregate_blocks', 'aggregate_batch_rows'}
     if kind == 'WriteOp':
-        keys |= {'completion_barrier', 'target_kind', 'publication_workspace', 'batch_size', 'write_selection'}
+        keys |= {'completion_barrier', 'target_kind', 'publication_workspace', 'batch_size', 'write_selection', 'fixed_input_batch_rows', 'reference_kind'}
     if kind == 'RandomShuffleOp':
         keys |= {'shuffle_order_version'}
     if kind in TASK_KINDS:

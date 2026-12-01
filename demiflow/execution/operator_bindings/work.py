@@ -86,6 +86,11 @@ def bind_work(instance, spec: KernelSpec, *, occurrence: str, services: RuntimeS
     if type(instance) is WriteSelection:
         instance.bind_state(state_binding(), services.bounds.max_state_bytes)
 
+    from demiflow.collect.document_receipts import ReadDocumentReceipt
+    if type(instance) is ReadDocumentReceipt:
+        instance.bind_materials(store=services.store, bounds=services.bounds,
+                               run_id=services.assignment.run_id, check_stop=services.check_stop)
+
     from demiflow.operators.lookup import LanceLookup
     from demiflow.collect.reading import ReadDocuments
     if type(instance) in (LanceLookup, ReadDocuments):

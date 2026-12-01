@@ -273,8 +273,10 @@ def compile_write(operation, *, program_ref, bounds):
     batch = operation.commit_scope == 'batch'
     config['completion_barrier'] = 'ordered_fixed_write' if batch else 'authenticated_finite_input'
     if batch:
-        config['batch_size'] = 256
-    resident = payload_workspace(bounds) + bounds.max_batch_bytes
+        config['batch_size'] = config.get('fixed_input_batch_rows', 256)
+    from demiflow.execution.compiler_support.dataflow_native import write_publication_workspace
+    resident = (payload_workspace(bounds) + bounds.max_batch_bytes
+                + write_publication_workspace(operation, input_bytes=bounds.max_row_bytes))
     if config['target_kind'] == 'lance_schema_merge':
         from demiflow.lance.schema_merge import SCHEMA_MERGE_RSS
         resident += SCHEMA_MERGE_RSS
@@ -818,7 +820,8 @@ class _Capture:
                 if default_batch is not None:
                     kernel = replace(kernel, configuration={**_plain(kernel.configuration),
                         'default_batch_size': int(default_batch)})
-            if kernel.configuration.get('completion_barrier') == 'ordered_fixed_write':
+            if (kernel.configuration.get('completion_barrier') == 'ordered_fixed_write'
+                    and 'fixed_input_batch_rows' not in kernel.configuration):
                 kernel = replace(kernel, configuration={**_plain(kernel.configuration),
                     'batch_size': int(self.defaults.map_batch_size or kernel.configuration['batch_size'])})
             if kernel.kind == 'RandomShuffleOp' and kernel.configuration.get('num_blocks') is None:

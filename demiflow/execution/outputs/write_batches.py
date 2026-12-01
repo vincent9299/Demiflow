@@ -46,10 +46,16 @@ class GraphWriteBatches:
         from demiflow.execution.contracts.dataflow import thaw_json
 
         self.service, self.node, self.stage, self.edge = service, node, stage, edge
-        self.target = spec_from_identity(thaw_json(node.kernel.configuration['target']))
         self.run, self.action = service.run, service.action
         self.store, self.bounds = service.store, service.bounds
         self.producer_eoi = set()
+        self.material = None
+        if node.kernel.configuration['target_kind'] == 'material_batch':
+            from .material_batches import MaterialBatchTarget
+            self.material = MaterialBatchTarget(self)
+            self.target, self.binding = self.material.target, None
+            return
+        self.target = spec_from_identity(thaw_json(node.kernel.configuration['target']))
         from .lance_sink import bind_lance_target
         from .target_grants import check_write_grant
         key = identity([self.action.action_id, node.occurrence_id, 'write-target'])
@@ -144,6 +150,8 @@ class GraphWriteBatches:
         return target
 
     def _effect(self, body, batch):
+        if self.material is not None:
+            return self.material.effect(body, batch)
         from .write_operator import write_scope_id
         from demiflow.execution.journal.dataflow_stage_facts import stream_scope
         from demiflow.lance.storage import open_lance_dataset, require_compatible_schema
@@ -200,6 +208,10 @@ class GraphWriteBatches:
         from demiflow.execution.pipeline.run_context import RunAction
 
         scope = RunAction(self.run, scope_id, declaration)
+        if self.material is not None:
+            from .material_batches import MaterialBatchSink
+            return scope, MaterialBatchSink(scope, declaration, store=self.store, bounds=self.bounds,
+                                             parent_action_id=self.action.action_id)
         return scope, _BatchSink(scope, declaration)
 
     def request(self, command, body, ref):
@@ -222,8 +234,9 @@ class GraphWriteBatches:
                     previous_commit_id=parent_commit, previous_sink_id=sink_id if parent_scope is not None else None)
             effective = spec or self.target
             declaration = dict(schema=body['schema'], node_id=sink_id, sink_id=sink_id, request=body,
-                request_key=command.request_key, target=describe(effective),
-                write_options=dict(mode=effective.mode, commit_scope='batch', request_policy=None),
+                request_key=command.request_key, target=(self.material.declaration if self.material else describe(effective)),
+                write_options=(self.material.options if self.material else
+                               dict(mode=effective.mode, commit_scope='batch', request_policy=None)),
                 reference=reference, previous_scope=previous, no_effect=no_effect, batch=batch)
             self.run.journal.bind_commit_scope(self.run.fence, operation, self.action.action_id, declaration)
         else:
@@ -236,38 +249,46 @@ class GraphWriteBatches:
         bounds = self.bounds
         limits = dict(memory_bytes=bounds.max_resident_bytes,
                       max_row_bytes=bounds.max_row_bytes, max_batch_bytes=bounds.max_batch_bytes)
-        with payload_scope(self.run, None, owner_limits=limits):
-            fact = self.run.journal.latest_execution_commit(operation)
-            if fact is not None and fact['status'] != 'pending':
-                fact, = coordinator.recover({sink_id: sink})
-            else:
-                target = batch['data_ref']
-                manifest = dict(partitions=[] if target is None else [
-                    dict(partition_id=body['partition'], data_ref=target,
-                         rows=batch['rows'], bytes=target['size_bytes'])], total_rows=batch['rows'],
-                    total_bytes=0 if target is None else target['size_bytes'], columns=None)
-                blocks = publication_blocks(manifest, store=self.store, bounds=bounds,
-                    batch_rows=self.run.limits['batch_rows'], publication_workspace=bounds.max_resident_bytes,
-                    publication_metadata=True)
-                from .write_projection import selected_blocks
-                members = None if batch.get('selected') is None else frozenset(batch['selected'])
-                choices = None if members is None else (index in members for index in range(batch['rows']))
-                blocks = selected_blocks(blocks, choices=choices,
-                    columns=self.target.schema.names if self.target.schema is not None else None, bounds=bounds)
-                if self.target.mode == 'overwrite' and sink.spec.mode == 'append' and sink.native is not None:
-                    from .write_schema import complete_overwrite
-                    def completed(source):
-                        try:
-                            for block in source:
-                                yield complete_overwrite(block, sink.spec.schema, self.run.limits)
-                        finally:
-                            source.close()
-                    blocks = completed(blocks)
-                try:
-                    fact = coordinator.commit(1, outputs={sink_id: (sink, blocks)},
-                                             position=SourcePosition(body['work_id'], body['ordinal'] + 1))
-                finally:
-                    blocks.close()
+        try:
+            with payload_scope(self.run, None, owner_limits=limits):
+                fact = self.run.journal.latest_execution_commit(operation)
+                if fact is not None and fact['status'] != 'pending':
+                    fact, = coordinator.recover({sink_id: sink})
+                else:
+                    target = batch['data_ref']
+                    manifest = dict(partitions=[] if target is None else [
+                        dict(partition_id=body['partition'], data_ref=target,
+                             rows=batch['rows'], bytes=target['size_bytes'])], total_rows=batch['rows'],
+                        total_bytes=0 if target is None else target['size_bytes'], columns=None)
+                    if self.material is not None:
+                        from .material_batches import selected_material_rows
+                        blocks = selected_material_rows(batch, sink=sink, partition=body['partition'])
+                    else:
+                        blocks = publication_blocks(manifest, store=self.store, bounds=bounds,
+                            batch_rows=self.run.limits['batch_rows'], publication_workspace=bounds.max_resident_bytes,
+                            publication_metadata=True)
+                        from .write_projection import selected_blocks
+                        members = None if batch.get('selected') is None else frozenset(batch['selected'])
+                        choices = None if members is None else (index in members for index in range(batch['rows']))
+                        blocks = selected_blocks(blocks, choices=choices,
+                            columns=self.target.schema.names if self.target.schema is not None else None, bounds=bounds)
+                        if self.target.mode == 'overwrite' and sink.spec.mode == 'append' and sink.native is not None:
+                            from .write_schema import complete_overwrite
+                            def completed(source):
+                                try:
+                                    for block in source:
+                                        yield complete_overwrite(block, sink.spec.schema, self.run.limits)
+                                finally:
+                                    source.close()
+                            blocks = completed(blocks)
+                    try:
+                        fact = coordinator.commit(1, outputs={sink_id: (sink, blocks)},
+                                                 position=SourcePosition(body['work_id'], body['ordinal'] + 1))
+                    finally:
+                        blocks.close()
+        finally:
+            if self.material is not None:
+                sink.close()
         if fact['status'] != 'acked':
             raise UnresolvedCommit('Original batch write has no ACKed scope')
         return NativeJournalReply(operation, {'status': 'acked', 'receipt': fact['receipts'][sink_id]}, None)
@@ -298,22 +319,29 @@ class GraphWriteBatches:
                 or declaration['sink_id'] != occurrence
                 or declaration['previous_scope'] != (None if previous is None else list(previous[:2]))):
             raise DataflowError('CORRUPT_ARTIFACT', 'Completed write scope differs from the original fixed batch')
-        no_effect = reference = None
-        target = self.target
-        version = self.binding['base_version'] if previous is None else previous[2]
-        has_native = previous is not None and previous[3]
-        if batch.get('selected') == [] or batch['finish'] and (has_native or target.mode == 'append'):
-            reference = None if version is None else dict(uri=target.uri, version=version)
-            no_effect = dict(reason='finish' if batch['finish'] else 'empty_selection',
-                previous_scope_key=None if previous is None else previous[0],
-                previous_commit_id=None if previous is None else previous[1],
-                previous_sink_id=None if previous is None else occurrence)
-        elif has_native:
-            target = self._next_target(version)
-        if (declaration['target'] != describe(target) or declaration['no_effect'] != no_effect
-                or declaration['reference'] != reference or declaration['write_options'] !=
-                dict(mode=target.mode, commit_scope='batch', request_policy=None)):
-            raise DataflowError('CORRUPT_ARTIFACT', 'Completed batch target differs from its sealed CAS chain')
+        if self.material is not None:
+            no_effect, reference, has_native = self.material.chain(batch, previous)
+            version = previous[2] if previous is not None else None
+            if (declaration['target'] != self.material.declaration or declaration['no_effect'] != no_effect
+                    or declaration['reference'] != reference or declaration['write_options'] != self.material.options):
+                raise DataflowError('CORRUPT_ARTIFACT', 'Completed material target differs from its original chain')
+        else:
+            no_effect = reference = None
+            target = self.target
+            version = self.binding['base_version'] if previous is None else previous[2]
+            has_native = previous is not None and previous[3]
+            if batch.get('selected') == [] or batch['finish'] and (has_native or target.mode == 'append'):
+                reference = None if version is None else dict(uri=target.uri, version=version)
+                no_effect = dict(reason='finish' if batch['finish'] else 'empty_selection',
+                    previous_scope_key=None if previous is None else previous[0],
+                    previous_commit_id=None if previous is None else previous[1],
+                    previous_sink_id=None if previous is None else occurrence)
+            elif has_native:
+                target = self._next_target(version)
+            if (declaration['target'] != describe(target) or declaration['no_effect'] != no_effect
+                    or declaration['reference'] != reference or declaration['write_options'] !=
+                    dict(mode=target.mode, commit_scope='batch', request_policy=None)):
+                raise DataflowError('CORRUPT_ARTIFACT', 'Completed batch target differs from its sealed CAS chain')
         if not batch['finish']:
             if replay_material:
                 self._verify_members(body, batch)
@@ -339,10 +367,17 @@ class GraphWriteBatches:
         native = verified['receipts'][occurrence]['data']['native']
         if no_effect is None:
             selected_rows = batch['rows'] if batch.get('selected') is None else len(batch['selected'])
-            if (native is None or native['data']['input_rows'] != selected_rows
-                    or type(native['data']['committed_version']) is not int):
-                raise DataflowError('CORRUPT_ARTIFACT', 'Original target receipt differs from fixed batch row count')
-            version = native['data']['committed_version']
+            if self.material is not None:
+                from demiflow.execution.contracts.write_material import material_reference
+                if native is None or native['data']['rows'] != selected_rows:
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Original material receipt changed selected row count')
+                material_reference(native['data'])
+                version = native['data']
+            else:
+                if (native is None or native['data']['input_rows'] != selected_rows
+                        or type(native['data']['committed_version']) is not int):
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Original target receipt differs from fixed batch row count')
+                version = native['data']['committed_version']
             has_native = True
         elif (native is not None) != has_native:
             raise DataflowError('CORRUPT_ARTIFACT', 'No-effect scope changed the original publication chain')
