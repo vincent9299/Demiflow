@@ -124,35 +124,46 @@ from test_map_prompt_async import server
 from test_operator_foundation_models import model_files
 
 
-def test_managed_model_results_evidence_and_read_only_access(root, server):
-    from demiflow.forge.runs import manager as runs
+from test_workbench_native_submission import root as native_root
 
-    from demiflow.workbench.projects import workspace as ws
-    _, workspace, _ = ws.load_workspace(root)
-    ws.bind_platform(root, expected=workspace['platform']['digest'], extras=['llm'])
+
+def test_managed_model_results_evidence_and_read_only_access(native_root, server):
+    import json
+    import pyarrow as pa
+    from _forge_project_fixtures import declare_existing_flow
+    from demiflow.forge.runs import manager as runs
+    root = native_root
     model_files(root)
-    text = (root/'flows/model.py').read_text().replace("data.read_lance(source, version=1)",
-        "data.read_lance(source['uri'], version=source['version'], columns=['case_id']).limit(2).rename_columns({'case_id': 'item'}).materialize()")
-    text = text.replace("write_lance(target,", "write_lance(target['uri'],")
-    prepared = custom(root, text.removeprefix('from demiflow import data\n'))
+    source, target = root / 'data/input.lance', root / 'data/output.lance'
+    lance.write_dataset(pa.table({'item': ['first', 'second']}), str(source))
+    from demiflow.workbench.projects import workspace as ws
+    from demiflow.workbench import project_operations
+    ws.add_location(root, 'local', root / 'data', writable=True)
+    project_operations.attach_table(root, 'input', relative_uri='input.lance', version=1,
+        dataset_id='input', schema_name='input', schema_version='1')
+    flow_path = root / 'flows/model.py'
+    flow_path.write_text(flow_path.read_text().replace('data.read_lance(source, version=1)',
+        "data.read_lance(source['uri'], version=source['version'])").replace("LanceWriteSpec(target,", "LanceWriteSpec(target['uri'],"))
+    params = {'format': 'demiflow_forge_flow_parameters_v2', 'arguments': {
+        'source': {'kind': 'table', 'alias': 'input'},
+        'target': {'kind': 'output', 'location_id': 'local', 'relative_uri': 'output.lance',
+                   'mode': 'create', 'expected_version': None}}}
+    (root / 'flows/model.json').write_text(json.dumps(params))
+    declare_existing_flow(root, 'flows/model.py:run', params='flows/model.json')
+    prepared = runs.prepare(root, 'flows/model.py:run', params='flows/model.json')
+    assert prepared['report']['native_contract']['format'] == 'demiflow.managed_native_submission.v3'
     result = execute(root, prepared)
-    assert result['status'] == 'succeeded', result
-    values = rows(root, result)
+    assert result['status'] == 'succeeded', (result, runs.logs(root, result['run_id']))
+    _, reference, committed = runs.result_table(root, result['run_id'], result['outputs'][0]['name'], attempt=1)
+    values = lance.dataset(str(committed), version=reference.lance_version).to_table().to_pylist()
     assert len(values) == len(server['requests']) == 2
-    assert all(row['answer'] == 'ok' for row in values)
-    reference = values[0]['call']['request_ref']
-    saved = runs.evidence(root, result['run_id'], reference)
-    assert saved['document']['payload']['model'] == 'mock-model'
-    from demiflow.execution.host.inspection import RunReadError, read_run_call_evidence
-    target = runs.directory(root, result['run_id'])
-    with pytest.raises(RunReadError, match='different run'):
-        read_run_call_evidence(target, 'another-run', reference)
-    with pytest.raises(KeyError):
-        runs.evidence(root, result['run_id'], {**reference, 'attempt': 2})
-    assert len(server['requests']) == 2  # reads cannot replay requests
-    with pytest.raises(ValueError, match='declared'):
-        runs.evidence(root, result['run_id'], {**reference, 'journal_path': str(root/'other.sqlite')})
-    assert not (runs.directory(root, result['run_id'])/'work/evidence').exists()
+    assert all(row['answer'] == 'ok' and row['call'].get('request_ref') is None for row in values)
+    assert runs.journal(root, result['run_id']).budget_consumed('requests') == 2
+    # Original confirmed output/read facts remain available without creating a
+    # default response ledger or replaying business requests.
+    assert runs.show(root, result['run_id'])['outputs'][0]['result'] is not None
+    assert lance.dataset(str(committed), version=reference.lance_version).count_rows() == 2
+    assert len(server['requests']) == 2
 
 
 def test_managed_model_cancel_stops_dispatch_and_preserves_request(root, server, tmp_path):

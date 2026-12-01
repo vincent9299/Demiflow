@@ -70,7 +70,6 @@ def test_unified_prompt_declares_without_requests_and_validates_original_binding
 
 
 def test_unified_prompt_static_checked_contract_matches_actual_native_call(server, tmp_path, monkeypatch):
-    from demiflow.execution.pipeline.checked import CheckedExecution
     from demiflow.forge.flow_check import FlowChecker
     from demiflow.forge.platform import discover_catalog
     from demiflow.forge.project_bindings import resolve_flow_resources
@@ -98,8 +97,6 @@ def test_unified_prompt_static_checked_contract_matches_actual_native_call(serve
     program = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, name, program)
     spec.loader.exec_module(program)
-    checked = CheckedExecution(**{key: report[key] for key in ('nodes', 'edges', 'actions', 'operators')},
-        source_root=tmp_path, limits=DEFAULT_LIMITS, record=lambda *args: None, check_stop=lambda: None)
-    with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(resource_root=tmp_path)), checked.bind_context():
+    with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(resource_root=tmp_path)):
         assert program.run() == [{'item': 'value', 'answer': 'ok'}]
     assert len(server['requests']) == 1

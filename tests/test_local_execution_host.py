@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from demiflow import data
-from demiflow.execution.pipeline.checked import CheckedExecution, current as current_checked
+from demiflow.execution.pipeline.checked import _ExecutionObservations, current as current_checked
 from demiflow.execution.executors.dataflow_api import action_execution_inputs
 from demiflow.execution.executors.local import LocalDatasetExecutor
 from demiflow.execution.pipeline.run_context import RunContext, current_run
@@ -22,7 +22,7 @@ def test_host_configuration_reuses_journal_and_closes_on_exit(tmp_path, monkeypa
     closed = []
     close = LocalDatasetExecutor.close
     monkeypatch.setattr(LocalDatasetExecutor, 'close', lambda self: (closed.append(self), close(self))[-1])
-    context = CheckedExecution(nodes=[], edges=[], actions=[], operators=[], source_root=tmp_path,
+    context = _ExecutionObservations(nodes=[], edges=[], actions=[], operators=[], source_root=tmp_path,
         limits={}, record=lambda *args: None, check_stop=lambda: None, report_digest='a' * 64)
 
     def run():

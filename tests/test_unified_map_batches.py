@@ -83,7 +83,6 @@ def test_batch_policy_rejects_shapes_and_unsupported_actual_sender_before_execut
 def test_checked_batch_static_contract_executes_same_shape_and_catch(tmp_path, monkeypatch, batch_format):
     import lance
     from demiflow.data.flow_contract import arrow_fields
-    from demiflow.execution.pipeline.checked import CheckedExecution
     from demiflow.forge.flow_check import FlowChecker
     from demiflow.forge.platform import discover_catalog
     from demiflow.forge.runs.manager import DEFAULT_LIMITS
@@ -111,9 +110,7 @@ def test_checked_batch_static_contract_executes_same_shape_and_catch(tmp_path, m
     program = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, name, program)
     spec.loader.exec_module(program)
-    checked = CheckedExecution(**{key: report[key] for key in ('nodes', 'edges', 'actions', 'operators')},
-        source_root=tmp_path, limits=DEFAULT_LIMITS, record=lambda *args: None, check_stop=lambda: None)
-    with RunContext.start(tmp_path / 'run'), checked.bind_context():
+    with RunContext.start(tmp_path / 'run'):
         assert program.run(source=uri) == [{'x': 2}, {'x': 3}]
 
 

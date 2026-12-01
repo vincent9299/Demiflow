@@ -8,7 +8,6 @@ import pytest
 
 from demiflow import data
 from demiflow.data.flow_contract import arrow_fields
-from demiflow.execution.pipeline.checked import CheckedExecution
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.forge.flow_check import FlowChecker
 from demiflow.forge.platform import discover_catalog
@@ -38,7 +37,5 @@ def test_default_map_checked_plan_executes_same_scalar_contract(tmp_path, monkey
     program = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, module_name, program)
     spec.loader.exec_module(program)
-    checked = CheckedExecution(**{key: report[key] for key in ('nodes', 'edges', 'actions', 'operators')},
-        source_root=tmp_path, limits=DEFAULT_LIMITS, record=lambda *args: None, check_stop=lambda: None)
-    with RunContext.start(tmp_path / 'run'), checked.bind_context():
+    with RunContext.start(tmp_path / 'run'):
         assert program.run(source=uri) == [{'x': 2}, {'x': 3}]

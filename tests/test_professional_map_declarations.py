@@ -6,7 +6,6 @@ from dataclasses import replace
 from demiflow import data
 from demiflow.data.plan import MapBatchesOp, EmbeddingMapOp
 from demiflow.embeddings import EmbeddingModel
-from demiflow.execution.pipeline.checked import CheckedExecution
 from demiflow.execution.pipeline.execution_config import ExecutionConfig
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.seal.program_identity import operation_identity
@@ -48,10 +47,8 @@ def test_checked_embedding_keeps_batch_members_and_validates_real_results(server
     program = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, program)
     spec.loader.exec_module(program)
-    checked = CheckedExecution(**{key: report[key] for key in ('nodes', 'edges', 'actions', 'operators')},
-        source_root=tmp_path, limits=DEFAULT_LIMITS, record=lambda *args: None, check_stop=lambda: None)
     with RunContext.start(tmp_path / 'run', limits={'max_row_bytes': 8192, 'max_batch_bytes': 65536},
-            execution=ExecutionConfig(worker_mode='thread', resource_root=tmp_path)), checked.bind_context():
+            execution=ExecutionConfig(worker_mode='thread', resource_root=tmp_path)):
         rows = program.run()
     assert [row['text'] for row in rows] == ['a', 'b', 'c']
     assert all(len(row['embedding']) == 3 for row in rows)
@@ -115,9 +112,7 @@ def test_checked_grouping_preserves_original_shape_and_common_batch_contract(tmp
     program = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, program)
     spec.loader.exec_module(program)
-    checked = CheckedExecution(**{key: report[key] for key in ('nodes', 'edges', 'actions', 'operators')},
-        source_root=tmp_path, limits=DEFAULT_LIMITS, record=lambda *args: None, check_stop=lambda: None)
     with RunContext.start(tmp_path / 'run', limits={'max_row_bytes': 8192, 'max_batch_bytes': 65536},
-            execution=ExecutionConfig(worker_mode='thread', resource_root=tmp_path)), checked.bind_context():
+            execution=ExecutionConfig(worker_mode='thread', resource_root=tmp_path)):
         groups = program.run()
     assert groups == [{'key': 'a', 'items': [{'key': 'a', 'id': 1}, {'key': 'a', 'id': 2}]}]

@@ -1694,9 +1694,7 @@ class DataflowCheckpointCoordinator:
                     pending_only = bool(facts) and all(f['status'] == 'pending'
                         and _CUT_STATE_KEY in f['intent']['states'] for f in facts)
                     native = journal.source_binding(self._action.action_id + '-native-model-journal')
-                    admitted_create = (not facts and self._action.context._create_target_was_absent(
-                        self._action.action_id, self._action.declaration))
-                    if pending_only or admitted_create or (not facts and native == {
+                    if pending_only or (not facts and native == {
                             'schema': 'demiflow.native_model_journal.v1',
                             'action_id': self._action.action_id}):
                         # No row publication was permitted. Recompute the initial

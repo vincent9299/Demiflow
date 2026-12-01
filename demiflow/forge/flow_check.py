@@ -1709,6 +1709,9 @@ class FlowChecker:
                 "line": node.lineno,
                 "column": node.col_offset,
                 "end_line": node.end_lineno,
+                **({"call_line": node.func.end_lineno,
+                    "call_column": node.func.end_col_offset - len(node.func.attr)}
+                   if isinstance(node.func, ast.Attribute) and node.lineno != node.func.end_lineno else {}),
                 "parameter_origins": self._origin_ports(parameter_origins),
                 "parameters": self._json_value(values),
                 "fields": schema,

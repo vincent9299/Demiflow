@@ -33,8 +33,10 @@ def test_resource_only_contract_rejects_legacy_or_invalid_controls(raw):
 
 def test_resource_declaration_binds_actual_options_without_changing_old_facts():
     old = operation_facts(data.from_items([1]).map(identity)._plan.operations[0])
-    assert old == {'kind':'map','driver':'pull','native_options':False,'stream_options':False,
-                   'bound':False,'arguments':{'inputs':None,'output':None,'outputs':None}}
+    assert old['kind'] == 'map' and old['driver'] == 'stream'
+    assert old['native_options'] is False and old['bound'] is False
+    assert old['arguments']['concurrency'] == 1
+    assert old['arguments']['execution'] == 'inline'
     options = {'ray': {'worker_resources': {'gpu':1,'cpu':.5,'memory_bytes':1024**3}}}
     op = data.from_items([1]).map(identity, backend_options=options)._plan.operations[0]
     actual = operation_facts(op)
@@ -43,15 +45,12 @@ def test_resource_declaration_binds_actual_options_without_changing_old_facts():
     assert check_call(actual)['supported']
     for bad in (None, {'gpu':.5}, {'unregistered':1}):
         assert not check_call({**actual,'resource_declaration':bad})['supported']
-    from demiflow.execution.pipeline.checked import CheckedExecution
+    from demiflow.execution.pipeline.checked import _equal
     from demiflow.data.runtime_contract import RuntimeContractError
-    context=CheckedExecution.__new__(CheckedExecution)
-    node={'id':'changed-resource','capability_fact':{**actual,'resource_declaration':{'gpu':2}}}
     with pytest.raises(RuntimeContractError, match='resource_declaration'):
-        context._operation(op,node)
-    legacy=data.from_items([1]).map(identity,backend_options={'ray':{'compute':{'kind':'task_pool','size':1}}})._plan.operations[0]
-    with pytest.raises(RuntimeContractError,match='Backend option facts require a supported native contract'):
-        operation_facts(legacy)
+        _equal(actual['resource_declaration'], {'gpu': 2}, 'resource_declaration')
+    with pytest.raises(ValueError, match='Ray Data compute/worker ranges are unsupported'):
+        data.from_items([1]).map(identity, backend_options={'ray': {'compute': {'kind': 'task_pool', 'size': 1}}})
 
 
 def deployment(tmp_path):

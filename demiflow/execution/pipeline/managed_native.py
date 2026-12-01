@@ -1,8 +1,8 @@
 """Host admission for a native Dataset flow, using the original run and driver.
 
-The contract covers one compiled terminal and its entire upstream graph. It is
-neither a Python analyser nor a second executor. Extra actions are rejected;
-no receipt is fabricated to discover branches after an execution boundary.
+The first graph is compiled exactly. Later consumers require the original closed
+permission sequence and are compiled and sealed by the same native owners. No
+receipt is fabricated to discover branches after an execution boundary.
 """
 
 import inspect
@@ -12,7 +12,7 @@ from dataclasses import replace
 import json
 from pathlib import Path
 
-from demiflow.execution.pipeline.checked import CheckedExecution, CheckedAction, _equal
+from demiflow.execution.pipeline.checked import _ExecutionObservations, _Consumption, _equal
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import identity
 
@@ -100,7 +100,41 @@ def submission_contract(request, compiled, *, bounds):
                 **({'local_read_roots': sorted(read_roots)} if read_roots else {}))
 
 
-class _NativeCheckedAction(CheckedAction):
+def validate_native_submission(contract, *, limits):
+    """Admit only a complete current first graph and its original closed facts."""
+    from types import SimpleNamespace
+    from demiflow.execution.contracts.pipeline import NATIVE_CONSUMPTION_KINDS
+    from demiflow.execution.contracts.dataflow_codec import decode_wire_document
+    from demiflow.planning.dataflow_policy import resolve_runtime_policy
+    if (type(contract) is not dict or contract.get('format') not in {FORMAT, NATIVE_SEQUENCE_SUBMISSION_FORMAT}
+            or contract.get('action_id') != 'action-1' or contract.get('kind') not in NATIVE_CONSUMPTION_KINDS):
+        raise ValueError('Historical or unknown managed execution contract is read-only; prepare a new native run')
+    _, bounds = resolve_runtime_policy({}, limits, provider='local')
+    try:
+        graph = decode_wire_document(contract.get('graph'), type_name='DataflowGraph', bounds=bounds)
+    except DataflowError as exc:
+        raise ValueError(str(exc)) from exc
+    request = SimpleNamespace(provider='local', kind=contract['kind'], action=SimpleNamespace(action_id='action-1'))
+    terminal = next((node for node in graph.nodes if node.occurrence_id == graph.terminals[0]), None)
+    if terminal is None or terminal.kernel.kind != contract['kind']:
+        raise ValueError('Managed consumption differs from its sealed terminal')
+    if graph.action_id != 'action-1':
+        raise ValueError('Managed first graph belongs to another action')
+    try:
+        actual = submission_contract(request, SimpleNamespace(graph=graph), bounds=bounds)
+    except DataflowError as exc:
+        raise ValueError(str(exc)) from exc
+    expected = dict(contract)
+    if contract['format'] == NATIVE_SEQUENCE_SUBMISSION_FORMAT:
+        permissions = validate_action_permissions(expected.pop('permissions'))
+        if permissions['actions'][0]['kind'] != contract['kind']:
+            raise ValueError('Managed first permission differs from its original consumption')
+        expected['format'] = FORMAT
+    _equal(actual, expected, 'sealed native submission facts')
+    return None
+
+
+class _NativeCheckedAction(_Consumption):
     def value(self, value):
         # Native result ownership and byte bounds are enforced by the original
         # consumer. Product telemetry does not copy its entire row collection.
@@ -126,11 +160,10 @@ class _NativeCheckedAction(CheckedAction):
                 'write_receipts': completed_write_values(current_run().journal, result)}
 
 
-class NativeExecution(CheckedExecution):
+class NativeExecution(_ExecutionObservations):
     """Attach native admission to the existing checked observation/receipt sink."""
     def __init__(self, *, contract, **kwargs):
-        if contract.get('format') not in {FORMAT, NATIVE_SEQUENCE_SUBMISSION_FORMAT}:
-            raise ValueError('Unknown managed native contract')
+        validate_native_submission(contract, limits=kwargs['limits'])
         self.contract = contract
         self.sequence = (validate_action_permissions(contract['permissions'])
                          if contract['format'] == NATIVE_SEQUENCE_SUBMISSION_FORMAT else None)
@@ -146,7 +179,7 @@ class NativeExecution(CheckedExecution):
         self.check_stop()
         if kind == 'from_items':
             # Literal construction is not an action, reservation or execution.
-            yield CheckedAction(None, None, source, plan)
+            yield _Consumption(None, None, source, plan)
             return
         if (self.active is not None or self.position >= len(self.actions)
                 or self.sequence is None and (self.position != 0 or kind != self.contract['kind'])):

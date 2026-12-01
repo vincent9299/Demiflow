@@ -767,7 +767,10 @@ class _Capture:
             # it once per key and calls fn(state, row, **call_kwargs).
             reducer = CallableSpec.create(source.reducer, fn_args=(source.initial,),
                                           fn_kwargs=source.reducer_kwargs)
-            reducer = replace(reducer, runtime_contract=source.reducer_contract)
+            from demiflow.operators.reducer_types import declared_reducer_contract
+            contract = source.reducer_contract or declared_reducer_contract(
+                source.reducer, max_row_bytes=self.bounds.max_row_bytes)
+            reducer = replace(reducer, runtime_contract=contract)
         code_identity = _callable_code_identity(reducer) if reducer is not None else {}
         inputs = tuple(_input_port(port, kind) for _, port in child_indices)
         profile, reducer_memory = relational_profile(kind, source, self.bounds)

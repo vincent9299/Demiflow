@@ -248,7 +248,15 @@ class EmbeddingActor:
         return record, references
 
     async def __call__(self, rows):
-        return await self._encode(rows)
+        result = await self._encode(rows)
+        # Validate the actual native result at the operator's output port. This
+        # survives managed SDK retirement and covers every batch preparation path.
+        from demiflow.data.runtime_contract import check_value
+        vector = {'kind': 'list', 'item': {'kind': 'float'},
+                  'length': self.model.dimensions, 'nullable': True}
+        for row in result:
+            check_value(row[self.output], vector, self.output)
+        return result
 
     async def _encode(self, rows):
         if self.options['batch_request_bytes'] is None and self.options['batch_decode_pixels'] is None:

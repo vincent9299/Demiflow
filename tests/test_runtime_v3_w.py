@@ -543,69 +543,22 @@ def test_w004():
         hist.build_plan_view(graph, sealed, physical, observations=[])
     assert exc.value.code == "INVALID_CONTRACT"
 
-# --- W005 CheckedExecution.execution_bindings ------------------------------
+# --- W005/W006 retired report executor and route rewriting -----------------
 
-def _checked(tmp_path, **overrides):
-    from demiflow.execution.pipeline.checked import CheckedExecution
-    kwargs = dict(nodes=[{"id": "a0", "kind": "take_all"}], edges=[], actions=["a0"],
-                  operators=[], source_root=tmp_path, limits={}, record=lambda *a: None,
-                  check_stop=lambda: None)
-    kwargs.update(overrides)
-    return CheckedExecution(**kwargs)
-
-
-def test_w005(tmp_path):
-    ce = _checked(tmp_path)
-    src, op = object(), object()
-    ce.source_bindings = {id(src): ("a0", "src_node", 0)}
-    ce.operation_bindings = {id(op): ("a0", "op_node", 0)}
-    ce.observations = {("a0", "src_node", 0): {"state": "execute"},
-                       ("a0", "op_node", 0): {"state": "reused"},
-                       ("a0", "a0", 0): {"state": "execute"}}
-    plan = types.SimpleNamespace(operations=[op])
-    result = ce.execution_bindings(src, plan, action_id="a0")
-    assert isinstance(result, tuple) and len(result) == 3
-    source, operation, terminal = result
-    # Real port structure + per-item source token, all legacy fields preserved.
-    assert source == {"role": "source", "program_index": None, "report_node_id": "src_node",
-                      "report_occurrence": 0, "mode": "execute", "input_ports": [],
-                      "output_ports": ["out"], "source_token": "src_node"}
-    assert operation == {"role": "operation", "program_index": 0, "report_node_id": "op_node",
-                         "report_occurrence": 0, "mode": "reuse", "input_ports": ["in"],
-                         "output_ports": ["out"], "source_token": None}
-    assert terminal == {"role": "terminal", "program_index": None, "report_node_id": "a0",
-                        "report_occurrence": 0, "mode": "execute", "input_ports": ["in"],
-                        "output_ports": [], "source_token": None}
-    # No bindings -> no fabricated items.
-    ce2 = _checked(tmp_path)
-    assert ce2.execution_bindings(object(), types.SimpleNamespace(operations=[]), action_id="a0") == ()
+def test_w005():
+    from demiflow.execution.pipeline import checked
+    from demiflow.execution.host import control
+    assert not hasattr(checked, 'CheckedExecution')
+    assert 'CheckedExecution' not in control.__all__
+    assert not hasattr(checked._ExecutionObservations, 'execution_bindings')
 
 
-# --- W006 CheckedExecution.action driver_route -----------------------------
-
-def test_w006(tmp_path, monkeypatch):
-    import demiflow.execution.pipeline.checked as checked
-    events = []
-    ce = _checked(tmp_path, edges=[{"from": "p0", "to": "a0", "port": 0}],
-                  record=lambda identity, kind, value: events.append((identity, kind, value)))
-    controlled = types.SimpleNamespace(operations=[])
-    ce.plan = lambda source, plan, identity, depth=0: (source, controlled)
-    # Positive driver route is added to the intent (dependency double; real action symbol).
-    monkeypatch.setattr(checked, "check_composition", lambda ops: {"driver": "route-x"})
-    with ce.action("take_all", None, None, None) as action:
-        action.completed = True
-    intent = [v for (i, k, v) in events if k == "intent"][0]
-    assert intent["kind"] == "take_all" and intent["driver_route"] == "route-x"
-    # No driver route -> intent carries no fabricated driver_route field.
-    events.clear()
-    ce2 = _checked(tmp_path, edges=[{"from": "p0", "to": "a0", "port": 0}],
-                   record=lambda identity, kind, value: events.append((identity, kind, value)))
-    ce2.plan = lambda source, plan, identity, depth=0: (source, controlled)
-    monkeypatch.setattr(checked, "check_composition", lambda ops: {"driver": None})
-    with ce2.action("take_all", None, None, None) as action:
-        action.completed = True
-    intent = [v for (i, k, v) in events if k == "intent"][0]
-    assert intent == {"kind": "take_all"}
+def test_w006():
+    from demiflow.execution.pipeline.checked import _ExecutionObservations
+    # Admission binds the original compiled occurrence map. A report may not
+    # inject an independent driver route or replace logical source/operator plans.
+    for name in ('plan', '_source', '_operation', '_checked_fit', 'action'):
+        assert not hasattr(_ExecutionObservations, name)
 
 
 # --- W007 load_sealed_plan v3 ----------------------------------------------

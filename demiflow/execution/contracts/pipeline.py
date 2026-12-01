@@ -311,12 +311,15 @@ def validate_action_permissions(value):
                 or admission['operator'] is not None and type(admission['operator']) is not dict):
             raise ValueError('Invalid original passive admission facts')
         site = row['site']
-        if (type(site) is not dict or set(site) != {'path', 'line', 'column'}
+        if (type(site) is not dict or set(site) not in ({'path', 'line', 'column'}, {'path', 'line', 'column', 'call_line', 'call_column'})
                 or type(site['path']) is not str or not 1 <= len(site['path']) <= 4096
                 or site['path'].startswith('/') or '..' in site['path'].split('/')
                 or type(site['line']) is not int or site['line'] < 1
                 or type(site['column']) is not int or site['column'] < 0):
             raise ValueError('Invalid passive API call site')
+        if 'call_line' in site and (type(site['call_line']) is not int or site['call_line'] < site['line']
+                or type(site['call_column']) is not int or site['call_column'] < 0):
+            raise ValueError('Invalid passive method call site')
         if any(type(ref) is not str or ref not in indexed for ref in (*row['inputs'], *row['value_inputs'])):
             raise ValueError('Passive input must name an earlier declaration')
         edges += len(row['inputs']) + len(row['value_inputs'])

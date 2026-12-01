@@ -20,7 +20,7 @@ def test_real_delivery_marks_checked_action_complete(tmp_path, monkeypatch, kind
     notifications = []
     actions = []
     original = checked.action
-    consumed = checked.CheckedAction.consumed
+    consumed = checked._Consumption.consumed
     @contextmanager
     def require_complete(*args, **kwargs):
         with original(*args, **kwargs) as action:
@@ -31,7 +31,7 @@ def test_real_delivery_marks_checked_action_complete(tmp_path, monkeypatch, kind
         notifications.append(rows)
         return consumed(action, rows=rows)
     monkeypatch.setattr(checked, 'action', require_complete)
-    monkeypatch.setattr(checked.CheckedAction, 'consumed', record)
+    monkeypatch.setattr(checked._Consumption, 'consumed', record)
     with RunContext.start(tmp_path/'run') as run, _local_execution(worker_mode='thread'):
         source = data.range(7)
         if kind == 'take':
@@ -58,7 +58,7 @@ def test_failed_delivery_retains_primary_error_and_never_marks_complete():
             raise ValueError('primary delivery')
         def close(self):
             raise RuntimeError('secondary close')
-    action = checked.CheckedAction(None, 'action', None, None)
+    action = checked._Consumption(None, 'action', None, None)
     with pytest.raises(ValueError, match='primary delivery') as error:
         list(_checked_delivery(Broken(), action, batches=False))
     assert not action.completed
@@ -73,7 +73,7 @@ def test_close_failure_is_not_successful_consumption():
             return iter([{'id': 0}])
         def close(self):
             raise RuntimeError('close did not finish')
-    action = checked.CheckedAction(None, 'action', None, None)
+    action = checked._Consumption(None, 'action', None, None)
     values = _checked_delivery(BrokenClose(), action, batches=False)
     next(values)
     with pytest.raises(RuntimeError, match='close did not finish'):

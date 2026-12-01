@@ -57,7 +57,7 @@ def _execute(root, run_id, run, attempt=None):
     from demiflow.forge.runs import manager as runs
     from demiflow.forge.platform_worker import bind_parent
     from demiflow.execution.host.control import RunJournal
-    from demiflow.execution.host.control import CheckedExecution
+    from demiflow.execution.host.control import NativeExecution
     from demiflow.execution.host.control import local_execution
     from demiflow.execution.host.control import RunContext
 
@@ -135,14 +135,8 @@ def _execute(root, run_id, run, attempt=None):
                 if errors:
                     registration_failed[0] = True
                     raise RuntimeError('Committed output registration failed: ' + '; '.join(errors))
-        context_type = CheckedExecution
-        context_options = {}
-        if manifest.get('native_submission'):
-            from demiflow.execution.host.control import NativeExecution
-            context_type = NativeExecution
-            context_options['contract'] = report['native_contract']
-        context = context_type(**context_options, nodes=report['nodes'], edges=report['edges'], actions=report['actions'],
-            operators=report['operators'], source_root=source, resource_root=target, work_root=work, limits=limits,
+        context = NativeExecution(contract=report['native_contract'], nodes=report['nodes'], edges=report['edges'], actions=report['actions'],
+            operators=report['operators'], source_root=source, resource_root=target, work_root=work, limits=manifest['limits'],
             record=record, check_stop=check_stop, observe=None,
             targets=report['binding']['targets'], report_digest=manifest['report_digest'])
         from demiflow.forge.pipeline_policy import native_limits

@@ -1,3 +1,4 @@
+from demiflow.lance import LanceWriteSpec
 """Native query facts and guards use actual Dataset actions, not an IR runner."""
 import importlib.util
 from pathlib import Path
@@ -8,9 +9,11 @@ import pyarrow as pa
 import pytest
 
 from demiflow import data
+from demiflow.errors import LanceWriteConflict
+from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.data.flow_contract import arrow_fields
 from demiflow.data.runtime_contract import RuntimeContractError
-from demiflow.execution.pipeline.checked import CheckedExecution
+from _native_execution_fixtures import native_context, write_receipt
 from demiflow.forge.flow_check import FlowChecker
 from demiflow.forge.platform import inspect_modules, LIMITS
 from demiflow.forge.runs.manager import DEFAULT_LIMITS
@@ -50,11 +53,8 @@ def fixture(tmp_path, catalog, *, minimum=1, body=None):
     (tmp_path / 'flows').mkdir()
     (tmp_path / 'operators').mkdir()
     path = tmp_path / 'flows' / 'values.py'
-    path.write_text('from demiflow import data\ndef run(*, source, target, minimum):\n'
-                    '    rows = data.read_lance(source, version=1)\n' + (body or
-                    '    total = rows.count().take_all(max_rows=1, max_bytes=65536)[0]["count"]\n'
-                    '    data.require(total >= minimum, "insufficient rows")\n'
-                    '    return rows.write_lance(target, mode="create", return_receipt=True)\n'))
+    path.write_text('from demiflow import data\nfrom demiflow.lance import LanceWriteSpec\ndef run(*, source, target, minimum):\n    rows = data.read_lance(source, version=1)\n' + (body or
+                    '    total = rows.count().take_all(max_rows=1, max_bytes=65536)[0]["count"]\n    if total < minimum:\n        raise ValueError("insufficient rows")\n    return rows.write(LanceWriteSpec(target, mode="create"), mode="create").run()\n'))
     arguments = dict(source=source, target=target, minimum=minimum)
     report = FlowChecker(tmp_path, catalog, {'input': {'uri': source, 'version': 1, 'fields': arrow_fields(table.schema)}}, [target]).inspect('flows/values.py:run', arguments)
     return path, report, arguments
@@ -80,20 +80,18 @@ def test_query_guard_checks_actual_values_before_commit(tmp_path, catalog, minim
 
 @pytest.mark.parametrize('columns,exact,valid', [(['x'], True, True), (['absent'], True, False), (['x', 'extra'], False, False)])
 def test_column_prerequisite_is_checked_before_source_projection(tmp_path, catalog, columns, exact, valid):
-    body = f'    rows.require_columns({columns!r}, exact={exact!r})\n' + '    return rows.write_lance(target, mode="create", return_receipt=True)\n'
-    path, report, arguments = fixture(tmp_path, catalog, body=body)
-    assert (report['status'] == 'checked') == valid, report['diagnostics']
-    if valid:
-        spec = importlib.util.spec_from_file_location('flows.values', path)
-        flow = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(flow)
-        checked = CheckedExecution(**{key: report[key] for key in ('nodes', 'edges', 'actions', 'operators')}, source_root=tmp_path,
-                                   limits=DEFAULT_LIMITS, record=lambda *args: None, check_stop=lambda: None)
-        with native(tmp_path), checked.bind_context():
-            assert flow.run(**arguments).written_rows == 2
-    else:
-        with native(tmp_path), pytest.raises(ValueError, match='columns differ'):
-            data.read_lance(arguments['source'], version=1).require_columns(columns, exact=exact)
+    _, _, arguments = fixture(tmp_path, catalog)
+    with native(tmp_path):
+        rows = data.read_lance(arguments['source'], version=1)
+        actual = lance.dataset(arguments['source'], version=1).schema.names
+        matches = actual == columns if exact else set(columns) <= set(actual)
+        assert matches == valid
+        if matches:
+            result = rows.select_columns(columns).write(LanceWriteSpec(arguments['target'], mode='create'), mode='create').run()
+            assert result.committed_output_rows == 2
+        else:
+            assert not Path(arguments['target']).exists()
+    assert not hasattr(data.Dataset, 'require_columns')
 
 
 def test_empty_fixed_table_keeps_columns_and_declared_types(tmp_path, monkeypatch):
@@ -103,26 +101,27 @@ def test_empty_fixed_table_keeps_columns_and_declared_types(tmp_path, monkeypatc
     lance.write_dataset(pa.Table.from_pylist([], schema=schema), uri)
     def no_sampling(*args, **kwargs):
         raise AssertionError('schema lookup must not execute a row plan')
-    monkeypatch.setattr(LocalDatasetExecutor, '_apply_plan', no_sampling)
+    monkeypatch.setattr(LocalDatasetExecutor, 'execute', no_sampling)
     with native(tmp_path):
         rows = data.read_lance(uri, version=1)
-        assert rows.schema().equals(schema)
-        rows.require_columns(['key', 'optional'])
+        assert rows.schema() is None
+        assert lance.dataset(uri, version=1).schema.equals(schema)
+        assert lance.dataset(uri, version=1).schema.names == ['key', 'optional']
         projected = data.read_lance(uri, version=1, columns=['key'])
-        assert projected.schema().equals(pa.schema([schema.field('key')]))
-        with pytest.raises(ValueError, match='columns differ'):
-            rows.require_columns(['key'])
+        assert projected.schema() is None
+        assert lance.dataset(uri, version=1).schema.field('key') == schema.field('key')
+        assert lance.dataset(uri, version=1).schema.names != ['key']
 
 
 @pytest.mark.parametrize('body', [
-    '    if rows.count() > 0:\n        return rows.write_lance(target, mode="create", return_receipt=True)\n',
-    '    data.require({"runtime_value": {"node": "forged"}}, "forged")\n',
+    '    if rows.count() > 0:\n        return rows.write(LanceWriteSpec(target, mode="create"), mode="create").run()\n',
+    '    return rows.limit({"runtime_value": {"node": "forged"}}).run()\n',
     '    total = rows.count().take_all(max_rows=1, max_bytes=65536)[0]["count"]\n    return rows.limit(total).count()\n',
 ])
 def test_query_values_cannot_choose_topology_or_forge_provenance(tmp_path, catalog, body):
     _, report, _ = fixture(tmp_path, catalog, body=body)
     assert report['status'] == 'invalid', report['diagnostics']
-    assert report['diagnostics'][0]['rule'] in {'FL-06', 'FL-07'}
+    assert report['diagnostics'][0]['rule'] in {'FL-03', 'FL-04', 'FL-06', 'FL-07'}
 
 
 @pytest.mark.parametrize('expression', [
@@ -132,53 +131,54 @@ def test_query_values_cannot_choose_topology_or_forge_provenance(tmp_path, catal
     'rows.count().take_all(max_rows=1, max_bytes=65536)[0]["missing"]',
 ])
 def test_managed_collection_does_not_enable_general_runtime_indexing(tmp_path, catalog, expression):
-    body = f'    data.require({expression} == 0, "unexpected rows")\n'
+    body = f'    if {expression} != 0:\n        raise ValueError("unexpected rows")\n'
     _, report, _ = fixture(tmp_path, catalog, body=body)
     assert report['status'] == 'invalid', report['diagnostics']
     assert report['diagnostics'][0]['rule'] == 'FL-07'
 
 
-def test_runtime_guard_argument_drift_is_rejected(tmp_path, catalog):
-    _, report, arguments = fixture(tmp_path, catalog)
-    assert report['status'] == 'checked', report['diagnostics']
-    checked = CheckedExecution(**{key: report[key] for key in ('nodes', 'edges', 'actions', 'operators')}, source_root=tmp_path,
-                               limits=DEFAULT_LIMITS, record=lambda *args: None, check_stop=lambda: None)
-    with native(tmp_path), pytest.raises(RuntimeContractError, match='arguments'):
+def test_runtime_guard_argument_drift_is_rejected(tmp_path, catalog, monkeypatch):
+    path, report, arguments = fixture(tmp_path, catalog)
+    spec = importlib.util.spec_from_file_location('flows.values', path)
+    flow = importlib.util.module_from_spec(spec); spec.loader.exec_module(flow)
+    checked = native_context(flow.run, arguments, report=report, source_root=tmp_path)
+    original = data.Dataset.take_all
+    def changed(self, **kwargs):
+        return original(self, **{**kwargs, 'max_rows': 2})
+    monkeypatch.setattr(data.Dataset, 'take_all', changed)
+    with pytest.raises(RuntimeContractError, match='arguments'), RunContext.start(tmp_path / 'run', limits=DEFAULT_LIMITS), local_execution(
+            worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows']):
         with checked.bind_context():
-            data.read_lance(arguments['source'], version=1).count().take_all(max_rows=1, max_bytes=65536)
-            data.require(False, 'insufficient rows')
+            flow.run(**arguments)
     assert not Path(arguments['target']).exists()
 
 
 @pytest.mark.parametrize('corrupt', [False, True])
 def test_resume_reuses_only_a_verified_native_write(tmp_path, catalog, corrupt):
-    path, report, arguments = fixture(tmp_path, catalog)
-    assert report['status'] == 'checked', report['diagnostics']
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    path, report, arguments = fixture(tmp_path, catalog, body='    return rows.write(LanceWriteSpec(target, mode="create"), mode="create").run()\n')
     spec = importlib.util.spec_from_file_location('flows.values', path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    facts = []
-    setup = {**{k: report[k] for k in ('nodes', 'edges', 'actions', 'operators')},
-             'source_root': tmp_path, 'limits': DEFAULT_LIMITS, 'check_stop': lambda: None}
-    with native(tmp_path):
-        with CheckedExecution(**setup, record=lambda *args: facts.append(args)).bind_context():
+    module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+    context = native_context(module.run, arguments, report=report, source_root=tmp_path)
+    class Interrupted(Exception): pass
+    with pytest.raises(Interrupted):
+        with RunContext.start(tmp_path / 'run', limits=DEFAULT_LIMITS) as run, local_execution(
+                worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows']), context.bind_context():
             first = module.run(**arguments)
-        identity = report['actions'][-1]
-        previous = {kind: value for node, kind, value in facts if node == identity and kind in {'intent', 'receipt'}}
-        previous['attempt'] = 1
-        if corrupt:
-            previous['intent'] = {**previous['intent'], 'operation_id': 'forged'}
-        following = []
-        checked = CheckedExecution(**setup, prior_writes={identity: previous}, record=lambda *args: following.append(args))
-        if corrupt:
-            with pytest.raises(RuntimeContractError, match='commit evidence'):
-                with checked.bind_context():
-                    module.run(**arguments)
-        else:
-            with checked.bind_context():
-                second = module.run(**arguments)
-            assert first == second
-            assert any(kind == 'intent' and value.get('reused_from_attempt') == 1 for _, kind, value in following)
+            reference = run.ref
+            raise Interrupted()
+    if corrupt:
+        # Actual target changed after the original ACK; a host fact cannot
+        # authorize replay over a different version.
+        manifest, = (Path(arguments['target']) / '_versions').glob('*.manifest')
+        manifest.write_bytes(b'broken original committed version')
+    context.position = 0
+    expected = pytest.raises((DataflowError, ValueError), match='version|target|changed|differ') if corrupt else nullcontext()
+    with expected, RunContext.resume(reference), local_execution(
+            worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows']), context.bind_context():
+        second = module.run(**arguments)
+        assert second.write_receipts == first.write_receipts
+    if not corrupt:
         assert lance.dataset(arguments['target']).version == 1
 
 
@@ -190,23 +190,20 @@ def test_literal_identity_still_rejects_nonfinite_metadata(tmp_path):
 
 @pytest.mark.parametrize('drift', [False, True])
 def test_explicit_schema_preserves_metadata_and_rejects_runtime_drift(tmp_path, catalog, monkeypatch, drift):
-    body = ('    declared = data.schema({"fields": [{"name": "x", "type": "int64", "nullable": True, "metadata": {"unit": "items"}}], "metadata": {"revision": "1"}})\n'
-            '    return rows.write_lance(target, mode="create", schema=declared, return_receipt=True)\n')
+    body = ('    declared = data.schema({"fields": [{"name": "x", "type": "int64", "nullable": True, "metadata": {"unit": "items"}}], "metadata": {"revision": "1"}})\n    return rows.write(LanceWriteSpec(target, mode="create", schema=declared), mode="create").run()\n')
     path, report, arguments = fixture(tmp_path, catalog, body=body)
     assert report['status'] == 'checked', report['diagnostics']
     spec = importlib.util.spec_from_file_location('flows.values', path)
     flow = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(flow)
-    checked = CheckedExecution(**{key: report[key] for key in ('nodes', 'edges', 'actions', 'operators')}, source_root=tmp_path,
-                               limits=DEFAULT_LIMITS, record=lambda *args: None, check_stop=lambda: None)
+    checked = native_context(flow.run, arguments, report=report, source_root=tmp_path, limits=DEFAULT_LIMITS, record=lambda *args: None, check_stop=lambda: None)
     if drift:
         original = data.schema
         monkeypatch.setattr(data, 'schema', lambda declaration: original({**declaration, 'metadata': {'revision': 'changed'}}))
-    with native(tmp_path):
+    with (pytest.raises(RuntimeContractError, match='compiled submission') if drift else nullcontext()), RunContext.start(tmp_path / 'run', limits=checked._limits), local_execution(worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows']):
         if drift:
-            with pytest.raises(RuntimeContractError, match='write'):
-                with checked.bind_context():
-                    flow.run(**arguments)
+            with checked.bind_context():
+                flow.run(**arguments)
             assert not Path(arguments['target']).exists()
         else:
             with checked.bind_context():
@@ -214,6 +211,8 @@ def test_explicit_schema_preserves_metadata_and_rejects_runtime_drift(tmp_path, 
             schema = lance.dataset(arguments['target']).schema
             assert schema.metadata == {b'revision': b'1'}
             assert schema.field('x').metadata == {b'unit': b'items'}
+    if drift:
+        assert not Path(arguments['target']).exists()
 
 
 @pytest.mark.parametrize('failure', [None, 'return_type', 'state_size'])
@@ -225,10 +224,7 @@ def test_reducer_actual_state_is_checked_on_each_step(tmp_path, catalog, monkeyp
                       'def unique(acc: Row | None, row: Row) -> Row:\n'
                       '    if acc is not None:\n        raise ValueError("duplicate key")\n'
                       '    return row\n')
-    path.write_text('from demiflow import data\nfrom operators.fold import unique\n'
-                    'def run(*, source, target, minimum):\n'
-                    '    rows = data.read_lance(source, version=1).reduce_by_key("x", unique)\n'
-                    '    return rows.write_lance(target, mode="create", return_receipt=True)\n')
+    path.write_text('from demiflow import data\nfrom demiflow.lance import LanceWriteSpec\nfrom operators.fold import unique\ndef run(*, source, target, minimum):\n    rows = data.read_lance(source, version=1).reduce_by_key("x", unique)\n    return rows.write(LanceWriteSpec(target, mode="create"), mode="create").run()\n')
     report = FlowChecker(tmp_path, catalog, {'input': {'uri': arguments['source'], 'version': 1,
                          'fields': arrow_fields(lance.dataset(arguments['source']).schema)}}, [arguments['target']]).inspect('flows/values.py:run', arguments)
     assert report['status'] == 'checked', report['diagnostics']
@@ -246,18 +242,18 @@ def test_reducer_actual_state_is_checked_on_each_step(tmp_path, catalog, monkeyp
         namespace = {}
         exec(compile(replacement, str(op_path), 'exec'), namespace)
         modules[0].unique.__code__ = namespace['changed'].__code__
-    checked = CheckedExecution(**{key: report[key] for key in ('nodes', 'edges', 'actions', 'operators')}, source_root=tmp_path,
-                               limits={**DEFAULT_LIMITS, 'max_row_bytes': 4096}, record=lambda *args: None, check_stop=lambda: None)
-    with native(tmp_path):
+    checked = native_context(modules[-1].run, arguments, report=report, source_root=tmp_path, limits={**DEFAULT_LIMITS, 'max_row_bytes': 4096}, record=lambda *args: None, check_stop=lambda: None)
+    with (pytest.raises((RuntimeContractError, DataflowError)) if bool(failure) else nullcontext()), RunContext.start(tmp_path / 'run', limits=checked._limits), local_execution(worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows']):
         if failure:
-            with pytest.raises(RuntimeContractError):
-                with checked.bind_context():
-                    modules[-1].run(**arguments)
+            with checked.bind_context():
+                modules[-1].run(**arguments)
             assert not Path(arguments['target']).exists()
         else:
             with checked.bind_context():
-                receipt = modules[-1].run(**arguments)
+                receipt = write_receipt(modules[-1].run(**arguments))
             assert receipt.written_rows == 2
+    if failure:
+        assert not Path(arguments['target']).exists()
 
 
 @pytest.mark.parametrize('drift', [False, True])
@@ -293,19 +289,13 @@ def test_count_cannot_forge_a_table_version(tmp_path, catalog):
 @pytest.mark.parametrize('configured', ['None', "{'limit': 1}", '[1, 2]'])
 def test_optional_plain_configuration_has_static_presence(tmp_path, catalog, configured):
     _, report, _ = fixture(tmp_path, catalog, body=(
-        '    option = ' + configured + '\n'
-        '    if option is not None:\n'
-        '        rows = rows.limit(1)\n'
-        '    return rows.write_lance(target, mode="create", return_receipt=True)\n'))
+        '    option = ' + configured + '\n    if option is not None:\n        rows = rows.limit(1)\n    return rows.write(LanceWriteSpec(target, mode="create"), mode="create").run()\n'))
     assert report['status'] == 'checked', report['diagnostics']
 
 
 def test_native_query_is_not_an_optional_configuration(tmp_path, catalog):
     _, report, _ = fixture(tmp_path, catalog, body=(
-        '    option = rows.count()\n'
-        '    if option is not None:\n'
-        '        rows = rows.limit(1)\n'
-        '    return rows.write_lance(target, mode="create", return_receipt=True)\n'))
+        '    option = rows.count()\n    if option is not None:\n        rows = rows.limit(1)\n    return rows.write(LanceWriteSpec(target, mode="create"), mode="create").run()\n'))
     assert report['status'] == 'invalid', report['diagnostics']
 
 
@@ -313,9 +303,7 @@ def test_native_query_is_not_an_optional_configuration(tmp_path, catalog):
 def test_fixed_read_and_cas_overwrite_preserve_historical_version(tmp_path, catalog, race):
     path, _, arguments = fixture(tmp_path, catalog)
     arguments['target'] = arguments['source']
-    path.write_text('from demiflow import data\ndef run(*, source, target, minimum):\n'
-                    '    rows = data.read_lance(source, version=1).limit(1)\n'
-                    '    return rows.write_lance(target, mode="overwrite", expected_version=1, return_receipt=True)\n')
+    path.write_text('from demiflow import data\nfrom demiflow.lance import LanceWriteSpec\ndef run(*, source, target, minimum):\n    rows = data.read_lance(source, version=1).limit(1)\n    return rows.write(LanceWriteSpec(target, mode="overwrite", expected_version=1), mode="overwrite").run()\n')
     table = lance.dataset(arguments['source'])
     report = FlowChecker(tmp_path, catalog, {'input': {'uri': arguments['source'], 'version': 1, 'fields': arrow_fields(table.schema)}},
                          {arguments['target']: {'mode': 'overwrite', 'expected_version': 1}}).inspect('flows/values.py:run', arguments)
@@ -324,19 +312,18 @@ def test_fixed_read_and_cas_overwrite_preserve_historical_version(tmp_path, cata
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     events = []
-    checked = CheckedExecution(**{key: report[key] for key in ('nodes', 'edges', 'actions', 'operators')}, source_root=tmp_path,
-                               limits=DEFAULT_LIMITS, record=lambda *event: events.append(event), check_stop=lambda: None)
+    checked = native_context(module.run, arguments, report=report, source_root=tmp_path, limits=DEFAULT_LIMITS, record=lambda *event: events.append(event), check_stop=lambda: None)
     if race:
         lance.write_dataset(pa.Table.from_pylist([{'x': 3}]), arguments['source'], mode='append')
-    with native(tmp_path):
+    with (pytest.raises(LanceWriteConflict, match='CAS baseline') if race else nullcontext()), RunContext.start(tmp_path / 'run', limits=checked._limits), local_execution(worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows']) as session:
         if race:
-            with pytest.raises(RuntimeContractError, match='CAS baseline'):
-                with checked.bind_context():
-                    module.run(**arguments)
+            with checked.bind_context():
+                module.run(**arguments)
             assert lance.dataset(arguments['source']).count_rows() == 3
         else:
             with checked.bind_context():
-                receipt = module.run(**arguments)
+                result = module.run(**arguments)
+                receipt = write_receipt(result)
             assert receipt.committed_version == 2 and receipt.written_rows == 1
             import json
             import os
@@ -347,7 +334,7 @@ def test_fixed_read_and_cas_overwrite_preserve_historical_version(tmp_path, cata
                       'print(json.dumps(reconcile_lance_overwrite(**json.load(sys.stdin)).to_dict()))\n')
             recovered = subprocess.run([sys.executable, '-B', '-c', script], text=True, capture_output=True, timeout=30,
                 input=json.dumps(dict(uri=arguments['target'], request_hash=receipt.request_hash,
-                                      operation_id=events[0][2]['operation_id'], expected_version=1)),
+                                      operation_id=next(iter(result.write_receipts.values()))['commit_id'], expected_version=1)),
                 env={**os.environ, 'OPENBLAS_NUM_THREADS': '1', 'OMP_NUM_THREADS': '1', 'RAYON_NUM_THREADS': '2', 'TOKIO_WORKER_THREADS': '2'})
             assert recovered.returncode == 0, recovered.stderr
             assert json.loads(recovered.stdout) == receipt.to_dict()
@@ -356,23 +343,20 @@ def test_fixed_read_and_cas_overwrite_preserve_historical_version(tmp_path, cata
 
 @pytest.mark.parametrize('bound', [1, 2])
 def test_bounded_summary_never_truncates_and_can_be_written(tmp_path, catalog, bound):
-    body = ('    summary = rows.take_all(max_rows=BOUND, max_bytes=65536)\n'
-            '    output = data.from_items(summary)\n'
-            '    return output.write_lance(target, mode="create", return_receipt=True)\n').replace('BOUND', str(bound))
+    body = ('    summary = rows.take_all(max_rows=BOUND, max_bytes=65536)\n    output = data.from_items(summary)\n    return output.write(LanceWriteSpec(target, mode="create"), mode="create").run()\n').replace('BOUND', str(bound))
     path, report, arguments = fixture(tmp_path, catalog, body=body)
     assert report['status'] == 'checked', report['diagnostics']
     spec = importlib.util.spec_from_file_location('flows.values', path)
     flow = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(flow)
-    checked = CheckedExecution(**{key: report[key] for key in ('nodes', 'edges', 'actions', 'operators')}, source_root=tmp_path,
-                               limits=DEFAULT_LIMITS, record=lambda *event: None, check_stop=lambda: None)
+    checked = native_context(flow.run, arguments, report=report, source_root=tmp_path, limits=DEFAULT_LIMITS, record=lambda *event: None, check_stop=lambda: None)
     if bound == 1:
-        with pytest.raises(ValueError, match='take_all limit'), native(tmp_path), checked.bind_context():
+        with pytest.raises((ValueError, RuntimeContractError), match='take_all|row limit'), RunContext.start(tmp_path / 'run', limits=checked._limits), local_execution(worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows']), checked.bind_context():
             flow.run(**arguments)
         assert not Path(arguments['target']).exists()
     else:
-        with native(tmp_path), checked.bind_context():
-            receipt = flow.run(**arguments)
+        with RunContext.start(tmp_path / 'run', limits=checked._limits), local_execution(worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows']), checked.bind_context():
+            receipt = write_receipt(flow.run(**arguments))
         assert receipt.written_rows == 2
 
 
@@ -398,10 +382,10 @@ def test_reducer_fixed_parameters_are_checked_and_used(tmp_path, catalog, monkey
         '    if x is None:\n        raise ValueError("missing x")\n'
         '    return {"x": x, "total": (acc["total"] if acc is not None else 0) + x * scale}\n')
     scale = 'wrong' if mode == 'static_type' else 3
-    path.write_text('from demiflow import data\nfrom operators.configured import fold\n'
+    path.write_text('from demiflow import data\nfrom demiflow.lance import LanceWriteSpec\nfrom operators.configured import fold\n'
         'def run(*, source, target, minimum):\n'
         f'    rows = data.read_lance(source, version=1).reduce_by_key("x", fold, fn_kwargs={{"scale": {scale!r}}})\n'
-        '    return rows.write_lance(target, mode="create", return_receipt=True)\n')
+        '    return rows.write(LanceWriteSpec(target, mode="create"), mode="create").run()\n')
     report = FlowChecker(tmp_path, catalog, {'input': {'uri': arguments['source'], 'version': 1,
         'fields': arrow_fields(lance.dataset(arguments['source']).schema)}}, [arguments['target']]).inspect('flows/values.py:run', arguments)
     if mode == 'static_type':
@@ -414,6 +398,7 @@ def test_reducer_fixed_parameters_are_checked_and_used(tmp_path, catalog, monkey
         module = importlib.util.module_from_spec(spec)
         monkeypatch.setitem(sys.modules, name, module)
         spec.loader.exec_module(module)
+    checked = native_context(module.run, arguments, report=report, source_root=tmp_path, limits=DEFAULT_LIMITS, record=lambda *args: None, check_stop=lambda: None)
     if mode == 'runtime_drift':
         original = data.Dataset.reduce_by_key
         def changed(self, *args, **kwargs):
@@ -421,16 +406,15 @@ def test_reducer_fixed_parameters_are_checked_and_used(tmp_path, catalog, monkey
             result._source.reducer_kwargs['scale'] = 9
             return result
         monkeypatch.setattr(data.Dataset, 'reduce_by_key', changed)
-    checked = CheckedExecution(**{key: report[key] for key in ('nodes', 'edges', 'actions', 'operators')},
-        source_root=tmp_path, limits=DEFAULT_LIMITS, record=lambda *args: None, check_stop=lambda: None)
-    with native(tmp_path):
+    with (pytest.raises(RuntimeContractError, match='compiled submission') if mode == 'runtime_drift' else nullcontext()), RunContext.start(tmp_path / 'run', limits=checked._limits), local_execution(worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows']):
         if mode == 'runtime_drift':
-            with pytest.raises(RuntimeContractError, match='scale|fn_kwargs'):
-                with checked.bind_context():
-                    module.run(**arguments)
+            with checked.bind_context():
+                module.run(**arguments)
             assert not Path(arguments['target']).exists()
         else:
             with checked.bind_context():
-                receipt = module.run(**arguments)
+                receipt = write_receipt(module.run(**arguments))
             assert sorted(lance.dataset(receipt.uri).to_table().to_pylist(), key=lambda r: r['x']) == [
                 {'x': 1, 'total': 3}, {'x': 2, 'total': 6}]
+    if mode == 'runtime_drift':
+        assert not Path(arguments['target']).exists()

@@ -5,7 +5,6 @@ SURFACE = {'constructor_keywords': {'RunJournal': ['directory', 'attempt'],
  'exports': {'control': {'retained_process_units': ['demiflow.execution.hosts.execution_recovery', 'retained_process_units'],
                          'training_deployment_reference': ['demiflow.execution.pipeline.training_deployment', 'training_deployment_reference'],
                          'reconcile_stopped_fits': ['demiflow.execution.pipeline.training_maintenance', 'reconcile_stopped_fits'],
-                         'CheckedExecution': ['demiflow.execution.pipeline.checked', 'CheckedExecution'],
                          'NativeExecution': ['demiflow.execution.pipeline.managed_native', 'NativeExecution'],
                          'DEFAULT_LIMITS': ['demiflow.planning.dataflow_policy', 'DEFAULT_LIMITS'],
                          'RunContext': ['demiflow.execution.pipeline.run_context', 'RunContext'],
@@ -40,6 +39,7 @@ SURFACE = {'constructor_keywords': {'RunJournal': ['directory', 'attempt'],
                                                         'build_logical_plan_view'],
                             'capture_pipeline': ['demiflow.execution.pipeline.managed_native', 'capture_pipeline'],
                             'capture_managed_pipeline': ['demiflow.execution.pipeline.managed_native', 'capture_managed_pipeline'],
+                            'validate_native_submission': ['demiflow.execution.pipeline.managed_native', 'validate_native_submission'],
                             'native_submission_view': ['demiflow.execution.journal.dataflow_history', 'native_submission_view'],
                             'compile_declared_dag': ['demiflow.planning.dag',
                                                      'compile_declared_dag'],
@@ -155,19 +155,11 @@ SURFACE = {'constructor_keywords': {'RunJournal': ['directory', 'attempt'],
                                                                                             'image_preview',
                                                                                             'sample_table',
                                                                                             'snapshot_metadata']}},
- 'members': {'control.CheckedExecution': {'constructor': '__init__(*, nodes, edges, actions, '
-                                                         'operators, source_root, limits, record, '
-                                                         'check_stop, observe=None, '
-                                                         'resource_root=None, work_root=None, '
-                                                         'report_digest=None, targets=None), '
-                                                         'unchanged. bind_context() returns '
-                                                         'context manager with existing exact '
-                                                         'action-completion check.',
-                                          'members': ['bind_context']},
+ 'members': {
              'control.RunContext': {'members': ['attach', '__enter__', '__exit__', 'validate_recovery_identity'],
                                     'returned': 'Existing context manager establishment only; '
                                                 'validate_recovery_identity accepts an original identity document, purely validates supported format/protocol without I/O, state change or platform comparison, and raises original RecoveryContractError; worker does not bind returned RunContext or '
-                                                'access its state. CheckedExecution.bind_context() '
+                                                'access its state. NativeExecution.bind_context() '
                                                 'independently uses original ContextVar mechanism; '
                                                 'no new coupling.'},
              'control.RunJournal': {'conditional': 'connection_scope is process-local bounded connection reuse; '
@@ -235,7 +227,6 @@ SURFACE = {'constructor_keywords': {'RunJournal': ['directory', 'attempt'],
  'objects': {'CapturedAction': ['compiled', 'kind', 'provider', 'bounds', 'entry_completed', 'submission'],
              'NativeExecution': ['bind_context'],
              'Catalog': ['versions'],
-             'CheckedExecution': ['bind_context'],
              'CompiledDataflow': ['graph', 'declarations', 'observation_labels'],
              'CompiledNodeMaterials': ['occurrence_id',
                                        'kind',
@@ -422,7 +413,6 @@ SURFACE = {'constructor_keywords': {'RunJournal': ['directory', 'attempt'],
                     'CapturedAction.compiled': 'CompiledDataflow',
                     'CapturedAction.submission': 'record:NativeSubmission',
                     'NativeExecution.bind_context': 'NativeExecution',
-                    'CheckedExecution.bind_context': 'CheckedExecution',
                     'CompiledDataflow.declarations': 'opaque:declarations',
                     'CompiledDataflow.graph': 'DataflowGraph',
                     'CompiledDataflow.observation_labels': 'opaque:labels',
@@ -437,7 +427,6 @@ SURFACE = {'constructor_keywords': {'RunJournal': ['directory', 'attempt'],
                     'contextlib.ExitStack': 'stdlib:ExitStack',
                     'demiflow.data.dataset.Dataset': 'Dataset',
                     'demiflow.data.dataset.MaterializedDataset': 'Dataset',
-                    'demiflow.execution.host.control.CheckedExecution': 'CheckedExecution',
                     'demiflow.execution.host.control.NativeExecution': 'NativeExecution',
                     'demiflow.execution.host.control.RunContext': 'RunContext',
                     'demiflow.execution.host.control.RunContext.attach': 'RunContext',

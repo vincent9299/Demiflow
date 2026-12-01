@@ -16,6 +16,7 @@ from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 from .aggregate import AggregateFnV2
 from .flow_contract import flow_api as _flow_api
+from ..collect.fetch_flow import declare_fetch_api as _fetch_api
 from .training import analyze_fit as _analyze_fit, ModelSelection
 from . import flow_grouping as _flow_grouping
 from ..embeddings import authoring as _embedding_authoring
@@ -508,7 +509,7 @@ class Dataset:
             dict(requests=requests, output=output, request_policy=request_policy),
             concurrency, queue_depth, label, node_concurrency=node_concurrency, concurrency_group=concurrency_group)
 
-    @_flow_api('map_fetch', datasets=('self',), execution='stream', effects=('network',))
+    @_fetch_api
     def map_fetch(self, *, request='request', output='result', policy=None,
                   layout='reference', max_bytes=8 * 1024**2, concurrency=4, queue_depth=None,
                   label='map_fetch', node_concurrency=None, concurrency_group=None, request_policy=None):

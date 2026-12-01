@@ -362,7 +362,7 @@ def test_native_default_row_floor_remains_compatible_when_pool_supports_it(tmp_p
 
 
 def test_peak_scope_keeps_durable_cumulative_ceiling_across_resume(tmp_path):
-    from demiflow.execution.pipeline.checked import CheckedExecution
+    from demiflow.execution.pipeline.checked import _ExecutionObservations
     from demiflow.execution.pipeline.run_context import payload_scope
     with pytest.raises(RuntimeError, match='interrupt'):
         with RunContext.start(tmp_path / 'run', limits={'max_output_bytes': 10}) as run:
@@ -371,7 +371,7 @@ def test_peak_scope_keeps_durable_cumulative_ceiling_across_resume(tmp_path):
             raise RuntimeError('interrupt')
     with RunContext.resume(reference) as run:
         remaining = {**run.limits, 'max_output_bytes': 4, 'max_row_bytes': 1024, 'max_batch_bytes': 2048}
-        checked = CheckedExecution(nodes=[], edges=[], actions=[], operators=[], source_root=tmp_path,
+        checked = _ExecutionObservations(nodes=[], edges=[], actions=[], operators=[], source_root=tmp_path,
             limits=remaining, record=lambda *args: None, check_stop=lambda: None)
         with payload_scope(run, None, owner_limits=remaining):
             assert run.reserve('output_bytes', 4, reservation_id='second', ceiling=run.limits['max_output_bytes']) == 10

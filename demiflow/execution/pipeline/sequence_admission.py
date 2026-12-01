@@ -14,6 +14,9 @@ from demiflow.execution.pipeline.values import resolve
 def check_callsite(declaration, source_root):
     """The consumption must come from its pinned Python call, not another site."""
     site = declaration['site']
+    locations = {(site['line'], site['column'])}
+    if 'call_line' in site:
+        locations.add((site['call_line'], site['call_column']))
     frame = inspect.currentframe()
     try:
         while frame is not None:
@@ -21,7 +24,7 @@ def check_callsite(declaration, source_root):
             if filename.is_absolute() and filename.is_relative_to(source_root):
                 positions = inspect.getframeinfo(frame, context=0).positions
                 if (filename.relative_to(source_root).as_posix() == site['path']
-                        and positions.lineno == site['line'] and positions.col_offset == site['column']):
+                        and (positions.lineno, positions.col_offset) in locations):
                     return
             frame = frame.f_back
     finally:

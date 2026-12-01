@@ -397,8 +397,12 @@ def flush_observations(self, *, final=False, succeeded=False, force=False):
         if updates:
             try:
                 self.observe(updates)
-            except Exception as exc:
-                raise RuntimeContractError('Native node observations could not be persisted') from exc
+            except Exception:
+                # Optional display observations cannot revoke a real result or
+                # ACK. Stop retrying this failed observer; required journal
+                # reservations, held resources and commits use separate ports.
+                self.observe = None
+                return
             for update in updates:
                 key = (update['action_id'], update['node_id'], update['occurrence'])
                 self.node_flushed[key] = (now, update['document']['sequence'])

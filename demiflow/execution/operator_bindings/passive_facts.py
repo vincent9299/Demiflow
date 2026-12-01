@@ -204,6 +204,10 @@ def _operation_facts(operation, *, describe_value):
                 domain = collect_facts(target)
             elif type(target) is PackPromptInputs:
                 domain = packing_facts(target)
+    from demiflow.collect.fetch_flow import callable_fetch_facts
+    fetch = callable_fetch_facts(getattr(operation, 'callable', None))
+    if fetch is not None:
+        domain = fetch
     specialization = _specialization_domain(operation, describe_value=describe_value)
     if specialization is not None:
         domain = {"native": specialization}

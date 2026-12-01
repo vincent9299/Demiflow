@@ -19,7 +19,8 @@ def action_permissions(report):
     for edge in report['value_edges']:
         values[edge['to']].append(edge['from'])
     declarations = [dict(id=row['id'], api=row['api'], kind=row['kind'], role=row['role'],
-                         site=dict(path=row['source'], line=row['line'], column=row['column']),
+                         site=dict(path=row['source'], line=row['line'], column=row['column'],
+                             **({key: row[key] for key in ('call_line', 'call_column')} if 'call_line' in row else {})),
                          arguments={key: value for key, value in row['parameters'].items()
                                     if not (type(value) is dict and set(value) == {'dataset_node'})},
                          inputs=parents[row['id']], value_inputs=values[row['id']],

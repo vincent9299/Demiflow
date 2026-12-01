@@ -43,3 +43,86 @@ def analyze_declaration(a,*,inputs,callables,resources):
 def declare_value(target,kind):
     return flow_api('declare_'+kind,role='value',normalize=partial(normalize_declaration,kind),
                     analyze=analyze_declaration)(target)
+
+
+def fetch_facts(declaration):
+    """Original passive download identity; no target, grant or live client."""
+    return {'contract': 'demiflow.collect.ordinary_fetch.v2', 'arguments': {
+        'request': declaration.request_field, 'output': declaration.output,
+        'policy': declaration.policy.declaration(), 'concurrency': declaration.concurrency,
+        'request_policy': declaration.request_policy_ref,
+        'layout': declaration.layout, 'max_bytes': declaration.max_bytes}}
+
+
+def _fetch_declaration(arguments):
+    from .fetch_declaration import declare_fetch
+    from .raw_contract import CosSource
+    values = _decode(arguments)
+    if type(values['policy']) is dict:
+        policy = dict(values['policy'])
+        policy['cos'] = [CosSource(**row) if type(row) is dict else row for row in policy.get('cos', ())]
+        values['policy'] = policy
+    declaration, depth = declare_fetch(**values)
+    return values, declaration, depth
+
+
+def normalize_fetch(arguments):
+    values, declaration, depth = _fetch_declaration(arguments)
+    return {**values, 'policy': declaration.policy.declaration(), 'queue_depth': depth}
+
+
+def analyze_fetch(arguments, *, inputs, callables, resources):
+    _, declaration, depth = _fetch_declaration(arguments)
+    schema = inputs[0]
+    require_fields(schema, [declaration.request_field])
+    reference = {**scalar('record'), 'fields': {
+        'uri': field(scalar('str')), 'sha256': field(scalar('str'))}, 'nullable': True}
+    receipt = {'status': field(scalar('str')), 'raw_ref': field(reference)}
+    for name in ('size_bytes', 'attempts', 'http_requests', 'partial_bytes'):
+        receipt[name] = field(scalar('int'), required=False)
+    for name in ('reason', 'detail'):
+        receipt[name] = field(scalar('str'), required=False)
+    if declaration.layout == 'bytes':
+        receipt['body'] = field(scalar('bytes'), required=False)
+    result = {**schema, declaration.output: field({**scalar('record'),
+        'fields': receipt, 'nullable': True})}
+    return dict(fields=result, kind='map', driver='stream', cardinality='one', order='unspecified',
+        native=fetch_facts(declaration),
+        stream_arguments=dict(inputs=None, output=None, outputs=None,
+            concurrency=declaration.concurrency, queue_depth=depth, catch=[],
+            label=arguments['label'], hard_timeout=None, execution='inline',
+            callable_scope='stage', row_result='mapping',
+            node_concurrency=arguments['node_concurrency'], concurrency_group=arguments['concurrency_group']),
+        resources=[{'kind': 'network', 'source': 'download_request'}],
+        reserved_bytes=declaration.reserved_bytes(declaration.concurrency))
+
+
+
+def fetch_resources(arguments):
+    local = arguments['policy'].get('local')
+    if local is None:
+        return []
+    return [{'kind': 'objects', 'parameter': 'fetch_local', 'root': local['root'],
+             'relocations': local['relocations'], 'layout': local['path_layout']}]
+
+
+def declare_fetch_api(target):
+    return flow_api('map_fetch', datasets=('self',), execution='stream', effects=('network',),
+                    normalize=normalize_fetch, resource_references=fetch_resources, analyze=analyze_fetch)(target)
+
+
+def callable_fetch_facts(spec):
+    # Program-source sealing may project the original CallableSpec inside a
+    # neutral MapOp without controls. Full operation controls remain checked by
+    # describe_operator(execution) before lowering; this is identity only.
+    from sys import modules
+    fetch = modules.get('demiflow.collect.fetch_declaration')
+    if fetch is None or spec is None or spec.target is not fetch.FetchFactory:
+        return None
+    FetchDeclaration = fetch.FetchDeclaration
+    if (len(spec.constructor_args) != 1 or type(spec.constructor_args[0]) is not FetchDeclaration
+            or spec.constructor_kwargs or spec.call_args or spec.call_kwargs):
+        raise ValueError('Download requires its original passive constructor declaration')
+    declaration = spec.constructor_args[0]
+    return {'native': fetch_facts(declaration),
+            'reserved_bytes': declaration.reserved_bytes(declaration.concurrency)}

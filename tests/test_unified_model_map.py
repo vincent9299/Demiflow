@@ -137,7 +137,6 @@ def test_model_map_static_selection_keeps_original_fit_value_edge(tmp_path, scal
     import importlib.util
     import sys
     from demiflow.data.flow_contract import arrow_fields
-    from demiflow.execution.pipeline.checked import CheckedExecution
     from demiflow.forge.flow_check import FlowChecker
     from demiflow.forge.platform import discover_catalog
     from demiflow.forge.runs.manager import DEFAULT_LIMITS
@@ -175,9 +174,7 @@ def test_model_map_static_selection_keeps_original_fit_value_edge(tmp_path, scal
     try:
         spec.loader.exec_module(program)
         _, binding = setup_request(tmp_path)
-        checked = CheckedExecution(**{key: report[key] for key in ('nodes', 'edges', 'actions', 'operators')},
-            source_root=tmp_path, limits=DEFAULT_LIMITS, record=lambda *args: None, check_stop=lambda: None)
-        with RunContext.start(tmp_path / 'run', training=TrainingDeployment('project', binding, Provider())), checked.bind_context():
+        with RunContext.start(tmp_path / 'run', training=TrainingDeployment('project', binding, Provider())):
             assert program.run(source=uri) == [{'score': 2}, {'score': 3}]
     finally:
         if old is None:

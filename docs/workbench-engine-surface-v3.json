@@ -11,10 +11,6 @@
   },
   "exports": {
     "control": {
-      "CheckedExecution": [
-        "demiflow.execution.pipeline.checked",
-        "CheckedExecution"
-      ],
       "DEFAULT_LIMITS": [
         "demiflow.planning.dataflow_policy",
         "DEFAULT_LIMITS"
@@ -188,6 +184,10 @@
       "validate_action_permissions": [
         "demiflow.execution.contracts.pipeline",
         "validate_action_permissions"
+      ],
+      "validate_native_submission": [
+        "demiflow.execution.pipeline.managed_native",
+        "validate_native_submission"
       ],
       "verify_graph_write_no_effect": [
         "demiflow.execution.journal.graph_publications",
@@ -426,12 +426,6 @@
     }
   },
   "members": {
-    "control.CheckedExecution": {
-      "constructor": "__init__(*, nodes, edges, actions, operators, source_root, limits, record, check_stop, observe=None, resource_root=None, work_root=None, report_digest=None, targets=None), unchanged. bind_context() returns context manager with existing exact action-completion check.",
-      "members": [
-        "bind_context"
-      ]
-    },
     "control.RunContext": {
       "members": [
         "attach",
@@ -439,7 +433,7 @@
         "__exit__",
         "validate_recovery_identity"
       ],
-      "returned": "Existing context manager establishment only; validate_recovery_identity accepts an original identity document, purely validates supported format/protocol without I/O, state change or platform comparison, and raises original RecoveryContractError; worker does not bind returned RunContext or access its state. CheckedExecution.bind_context() independently uses original ContextVar mechanism; no new coupling."
+      "returned": "Existing context manager establishment only; validate_recovery_identity accepts an original identity document, purely validates supported format/protocol without I/O, state change or platform comparison, and raises original RecoveryContractError; worker does not bind returned RunContext or access its state. NativeExecution.bind_context() independently uses original ContextVar mechanism; no new coupling."
     },
     "control.RunJournal": {
       "conditional": "connection_scope is process-local bounded connection reuse; transactions and attempt fencing remain per operation. reserve_actions only initial prepare; resumed managed attempts must pass actions to begin_attempt. Remove listed read members that final facts migration leaves unused; never expand to arbitrary class members.",
@@ -504,9 +498,6 @@
     ],
     "Catalog": [
       "versions"
-    ],
-    "CheckedExecution": [
-      "bind_context"
     ],
     "CompiledDataflow": [
       "graph",
@@ -810,7 +801,6 @@
   "result_origins": {
     "CapturedAction.compiled": "CompiledDataflow",
     "CapturedAction.submission": "record:NativeSubmission",
-    "CheckedExecution.bind_context": "CheckedExecution",
     "CompiledDataflow.declarations": "opaque:declarations",
     "CompiledDataflow.graph": "DataflowGraph",
     "CompiledDataflow.observation_labels": "opaque:labels",
@@ -827,7 +817,6 @@
     "contextlib.ExitStack": "stdlib:ExitStack",
     "demiflow.data.dataset.Dataset": "Dataset",
     "demiflow.data.dataset.MaterializedDataset": "Dataset",
-    "demiflow.execution.host.control.CheckedExecution": "CheckedExecution",
     "demiflow.execution.host.control.NativeExecution": "NativeExecution",
     "demiflow.execution.host.control.RunContext": "RunContext",
     "demiflow.execution.host.control.RunContext.attach": "RunContext",

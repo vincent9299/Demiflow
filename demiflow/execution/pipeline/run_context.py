@@ -813,43 +813,24 @@ class RunContext:
             raise RecoveryContractError("Stopped publication cannot start a Dataset action")
         if current_action() is not None:
             raise RecoveryContractError("Nested Dataset actions need an explicit completed data boundary")
+        from demiflow.execution.contracts.pipeline import NATIVE_CONSUMPTION_KINDS
+        if declaration.get('kind') not in NATIVE_CONSUMPTION_KINDS:
+            raise RecoveryContractError('Retired Dataset action is read-only; start a new native run')
         self.position += 1
         action_id = action_id or "action-" + str(self.position)
         old = self.journal.execution_action(action_id)
         if old is not None:
             kind = old['declaration']['kind']
             arguments = old['declaration'].get('arguments', {})
-            if kind in {'take_batch', 'collect_summary'} or (
+            if kind not in NATIVE_CONSUMPTION_KINDS or (
                     kind == 'take_all' and ('max_rows' not in arguments or 'max_bytes' not in arguments)):
-                if old['result'] is None:
-                    raise RecoveryContractError('Cannot resume retired Dataset consumption; start a new run')
                 raise RecoveryContractError('Retired Dataset consumption is available only as an original confirmed result')
         restriction = self.journal.source_binding(action_id + '-state-recovery-restriction')
         if old is not None and old.get('result') is None and restriction is not None:
             raise RecoveryContractError('Cannot resume attempt-only actor state; '
                                         'snapshot_state/restore_state is required')
-        if old is not None and declaration.get('kind')=='delivery':
-            raise RecoveryContractError('Delivery has no replay guarantee; committed image artifacts remain readable')
         if self.journal.source_binding('queue-budget-authority') is not None:
             raise RecoveryContractError('Retired queue task authority cannot execute a new action')
-        native_file = (declaration.get('kind') == 'write_file'
-            and self.journal.source_binding(action_id + '-file-target') is not None
-            and self.journal.source_binding(action_id + '-dataflow-sealed') is not None)
-        sealed_stream = self.journal.source_binding(action_id + '-dataflow-sealed')
-        checkpointed_stream = (declaration.get('kind') == 'run_stream'
-            and type(sealed_stream) is dict and sealed_stream.get('schema') in {'demiflow.dataflow_seal.v3', 'demiflow.dataflow_seal.v4'}
-            and bool(self.journal.execution_commits(action_id)))
-        # This admits the action to the original-contract recovery verifier. It is
-        # not proof of success/recoverability: code, sources, actor state, effects
-        # and the original journal cut must still pass before a worker starts.
-        # An old delivery-only action or a directory containing no cut gains no
-        # recovery authority.
-        if old is not None and (declaration.get('kind') == 'delivery' or
-                declaration.get('kind') == 'write_file' and not native_file or
-                declaration.get('kind')=='run_stream' and not checkpointed_stream or
-                declaration.get('kind') == 'write_table' and not self.journal.execution_commits(action_id)
-                and not self._create_target_was_absent(action_id, declaration)):
-            raise RecoveryContractError('This delivery-only entry needs its P3 native sink adapter before replay')
         self.journal.bind_execution_action(self.fence, action_id, declaration)
         action = RunAction(self, action_id, declaration)
         action.replaying = old is not None
@@ -858,22 +839,6 @@ class RunContext:
             yield action
         finally:
             _ACTION.reset(token)
-
-    def _create_target_was_absent(self, action_id, declaration):
-        binding = self.journal.source_binding(action_id + '-create-target-absent')
-        if binding is None:
-            return False
-        view = self.journal.execution_view(detail='summary', action_ids=[action_id])
-        intent = next((event['value'] for event in view['events']
-                       if event['kind'] == 'intent'), None)
-        if intent is None and self.attempt > 1:
-            history = self.journal.action_history([action_id], before_attempt=self.attempt, kinds=['intent'])
-            intent = history[-1]['value'] if history else None
-        from demiflow.execution.outputs.lance_sink import create_target_absent_binding
-        expected = create_target_absent_binding(self.ref.run_id, action_id, declaration, intent)
-        # This cross-attempt fact grants replay admission, not permission to
-        # overwrite. LanceSink.prepare must recheck absence at the actual write.
-        return expected is not None and binding == expected
 
     def allocate_artifact(self, path, *, commit_id=None, size=0, atomic=True):
         self.journal.allocate_artifact(self.fence,

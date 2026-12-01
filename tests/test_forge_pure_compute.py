@@ -1,3 +1,5 @@
+from _native_execution_fixtures import write_receipt
+from demiflow.lance import LanceWriteSpec
 """Pure standard operations retain typed ports and borrowed-value boundaries."""
 import importlib.util
 import json
@@ -79,7 +81,6 @@ def convert(row: Row) -> Result:
     check_value(result, port['returns'], 'result')
     # The ordinary callable also passes the real plan boundary and native sink.
     from demiflow import data
-    from demiflow.execution.pipeline.checked import CheckedExecution
     from demiflow.forge.flow_check import FlowChecker
     from demiflow.forge.platform import inspect_modules, LIMITS
     from demiflow.forge.runs.manager import DEFAULT_LIMITS
@@ -88,19 +89,14 @@ def convert(row: Row) -> Result:
     import lance
     (tmp_path / 'flows').mkdir()
     path = tmp_path / 'flows/pure.py'
-    path.write_text('from demiflow import data\nfrom operators.pure import convert\n'
-                    'def run(*, target):\n'
-                    '    rows = data.from_items([{"name": " A &amp;  B\\n", "count": 7}])\n'
-                    '    return rows.map(convert).write_lance(target, mode="create", return_receipt=True)\n')
+    path.write_text('from demiflow import data\nfrom demiflow.lance import LanceWriteSpec\nfrom operators.pure import convert\ndef run(*, target):\n    rows = data.from_items([{"name": " A &amp;  B\\n", "count": 7}])\n    return rows.map(convert).write(LanceWriteSpec(target, mode="create"), mode="create").run()\n')
     target = str(tmp_path / 'output.lance')
-    catalog = inspect_modules(['demiflow.data'], Path(data.__file__).resolve().parents[1], LIMITS)
+    catalog = inspect_modules(['demiflow.data', 'demiflow.lance'], Path(data.__file__).resolve().parents[1], LIMITS)
     report = FlowChecker(tmp_path, catalog, {}, [target]).inspect('flows/pure.py:run', {'target': target})
     assert report['status'] == 'checked', report['diagnostics']
-    checked = CheckedExecution(**{k: report[k] for k in ('nodes', 'edges', 'actions', 'operators')},
-        source_root=tmp_path, limits=DEFAULT_LIMITS, record=lambda *args: None, check_stop=lambda: None)
-    with native(tmp_path), checked.bind_context():
-        receipt = data.from_items([{'name': ' A &amp;  B\n', 'count': 7}]).map(convert).write_lance(target, mode='create', return_receipt=True)
-    assert lance.dataset(target, version=receipt.committed_version).to_table().to_pylist() == [result]
+    with native(tmp_path):
+        receipt = data.from_items([{'name': ' A &amp;  B\n', 'count': 7}]).map(convert).write(LanceWriteSpec(target, mode='create'), mode='create').run()
+    assert lance.dataset(target, version=write_receipt(receipt).committed_version).to_table().to_pylist() == [result]
 
 
 def test_shallow_copy_can_append_without_mutating_borrowed_children(tmp_path):

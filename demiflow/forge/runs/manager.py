@@ -40,7 +40,7 @@ from demiflow.errors import ExecutionConflict
 
 FORMAT = 'demiflow_forge_run_manifest_v5'
 PREVIOUS_FORMAT = 'demiflow_forge_run_manifest_v4'
-LEGACY_EXECUTABLE_FORMAT = 'demiflow_forge_run_manifest_v3'
+HISTORICAL_FORMAT = 'demiflow_forge_run_manifest_v3'
 ACTIVE = {'starting', 'running', 'stopping'}
 TERMINAL = {'succeeded', 'failed', 'cancelled', 'interrupted'}
 _CURRENT_ATTEMPT = object()
@@ -616,7 +616,7 @@ def _load(root, run_id, *, detail='full', action_ids=None, attempt=None, deadlin
     except RunReadError as exc:
         raise ForgeError(str(exc), code=exc.code or 'operation_rejected') from exc
     m = value['manifest']
-    if not m or m.get('format') not in {FORMAT, PREVIOUS_FORMAT, LEGACY_EXECUTABLE_FORMAT, 'demiflow_forge_run_manifest_v1', 'demiflow_forge_run_manifest_v2'} or m.get('run_id') != run_id or m.get('root') != str(Path(root).absolute()):
+    if not m or m.get('format') not in {FORMAT, PREVIOUS_FORMAT, HISTORICAL_FORMAT, 'demiflow_forge_run_manifest_v1', 'demiflow_forge_run_manifest_v2'} or m.get('run_id') != run_id or m.get('root') != str(Path(root).absolute()):
         raise ForgeError('Invalid or relocated run manifest')
     if content_digest({k: v for k, v in m.items() if k != 'digest'}) != m['digest']:
         raise ForgeError('Run manifest digest differs')
@@ -732,12 +732,24 @@ def process_matches(identity):
     return bool(identity and process_identity(identity['pid']) == identity)
 
 
+def _require_native_execution(manifest, report):
+    """Execution admission is distinct from the original read-only history path."""
+    if (manifest.get('format') != FORMAT or manifest.get('native_submission') is not True
+            or manifest.get('runtime_contract') != 'demiflow_forge_runtime_v1'
+            or report.get('format') != 'demiflow_forge_native_inspection_v1'):
+        raise ForgeError('Historical execution records are read-only; prepare a new native run', code='conflict')
+    from demiflow.execution.host.inspection import validate_native_submission
+    try:
+        validate_native_submission(report.get('native_contract'), limits=manifest['limits'])
+    except (ValueError, TypeError, KeyError) as exc:
+        raise ForgeError('Native submission seal is invalid: ' + str(exc), code='conflict') from exc
+
+
 def verify_seal(target, manifest, *, environment=True):
     report = _report(target, manifest)
     from demiflow.forge.runs.native_resources import verify
     verify(target, manifest.get('native_execution'))
-    if manifest.get('format') not in {FORMAT, PREVIOUS_FORMAT, LEGACY_EXECUTABLE_FORMAT} or report.get('format') not in {'demiflow_forge_flow_inspection_v3', 'demiflow_forge_native_inspection_v1'}:
-        raise ForgeError('Historical execution records are read-only; prepare a newly inspected run')
+    _require_native_execution(manifest, report)
     if manifest['format'] in {FORMAT, PREVIOUS_FORMAT}:
         if 'change_scope' not in manifest:
             raise ForgeError('Run has no change scope binding')
@@ -822,8 +834,7 @@ def start(root, run_id, *, expected, expected_attempt=_CURRENT_ATTEMPT, authorit
         other = _lease_owner(root, lease)
         if other is not None and other != run_id and _load(root, other, detail='identity')[1]['state']['status'] in ACTIVE:
             raise ForgeError('Another run is active or needs explicit reconciliation')
-        if value['manifest']['format'] != FORMAT:
-            raise ForgeError('Older prepared seals have no managed runtime contract; prepare a new run')
+        _require_native_execution(value['manifest'], _report(target, value['manifest']))
         attempt = value['state'].get('attempt')
         run = RunJournal(target, attempt=attempt)
         from demiflow.forge import index
@@ -1045,14 +1056,8 @@ def _check_basis(root, target, m, *, phase='preflight', authority=None):
             actual_cmp = actual_env
         if actual_cmp != expected_env:
             raise ForgeError('Sealed project Python environment changed', code='conflict')
-    if m.get('native_submission'):
-        from demiflow.forge.runs.native_submission import verify_basis
-        verify_basis(root, m, _report(target, m), sealed_packages=historical_modules)
-    else:
-        verify_run_basis(root, m)
-        if dependencies is not None:
-            from demiflow.forge.runs.native_submission import verify_shared_sources
-            verify_shared_sources(_report(target, m)['binding'], sealed_packages=historical_modules)
+    from demiflow.forge.runs.native_submission import verify_basis
+    verify_basis(root, m, _report(target, m), sealed_packages=historical_modules)
 
 
 def _output_metadata(uri, version):
@@ -1142,7 +1147,9 @@ def resume(root, run_id, *, expected, expected_attempt, authority=None):
     # Original-contract admission with a concrete reason before any business start.
     # History is read-only: this never rewrites source nor creates a replacement
     # successful run; per-action compatibility is enforced by the recovery path.
-    binding = RunJournal(directory(root, run_id)).recovery_identity()
+    target, value = _load(root, run_id)
+    _require_native_execution(value['manifest'], _report(target, value['manifest']))
+    binding = RunJournal(target).recovery_identity()
     if binding is None:
         raise ForgeError('该运行没有统一恢复契约，不能恢复历史；请新建运行。', code='conflict')
     RunContext.validate_recovery_identity(binding)
@@ -1166,8 +1173,7 @@ def _resume(root, run_id, *, expected, expected_attempt, authority=None):
             raise ForgeError('Run binding or execution attempt changed', code='conflict')
         if state['status'] not in {'cancelled', 'interrupted'} and not (state['status'] == 'failed' and state.get('recoverable') is True):
             raise ForgeError('Only stopped interruptions or identified technical failures can resume')
-        if manifest['format'] != FORMAT:
-            raise ForgeError('Older seals cannot acquire the managed runtime contract; prepare a new run')
+        _require_native_execution(manifest, _report(target, manifest))
         if not execution_stopped(target, state):
             raise ForgeError('Owned execution unit has not stopped')
         if any(process_matches(state.get(name)) for name in ('supervisor', 'worker')):
@@ -1722,19 +1728,6 @@ def rebuild_index(root, *, max_entries=None, timeout_s=300):
         finally:
             run_entries.close()
             report_entries.close()
-
-
-def verify_run_basis(root, manifest):
-    from demiflow.forge import audit
-    root, project, _ = ws.load_workspace(root)
-    if manifest['format'] == 'demiflow_forge_run_manifest_v3' and project['format'] == ws.FORMAT_V3:
-        raise ForgeError('Workspace audit contract changed; prepare a new run', code='conflict')
-    audit.require_scope(ws.check_change_scope(root), expected_scope=manifest.get('change_scope'))
-    report = ws.report_status(root, manifest['report_digest'], table_resolver=_table_resolver(), platform_check=False)
-    if report['status'] != 'checked' or not report['verification']['complete']:
-        raise ForgeError('Prepared basis is stale: ' + ', '.join(report.get('changes', [])), code='conflict')
-    if manifest['parameter_path'] and ws.read_control(ws.relative_path(root, manifest['parameter_path'])) != manifest['original_parameters']:
-        raise ForgeError('Prepared parameters changed', code='conflict')
 
 
 def run_change_hints(root, index_info):

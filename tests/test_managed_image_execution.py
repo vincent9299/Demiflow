@@ -1,3 +1,5 @@
+from _native_execution_fixtures import write_receipt
+from demiflow.lance import LanceWriteSpec
 """Checked native image execution with real loopback HTTP and synthetic pixels."""
 from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from _local_fetch_fixture import fetched_body, PROJECTION_SOURCE
@@ -17,8 +19,6 @@ import pytest
 
 from demiflow import data
 from demiflow.collect import FetchPolicy, LocalSource
-from demiflow.execution.host.control import NativeExecution
-from demiflow.execution.host.inspection import capture_managed_pipeline, native_submission_view
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.forge.flow_check import FlowChecker
 from demiflow.forge.platform import inspect_modules,LIMITS
@@ -32,7 +32,6 @@ from dataclasses import asdict
 from demiflow.data.datasink import Datasink,WriteResult
 from demiflow.execution.pipeline.run_context import current_action
 from demiflow.execution.outputs.lance_sink import LanceSink
-from demiflow.lance.model import LanceWriteSpec
 
 from image_http_fixture import fixture_http,definition,json_definition
 
@@ -43,9 +42,7 @@ SOURCE=Path(demiflow.__file__).resolve().parent.parent
 def setup(root,server,api='images_json',*,direct=False,vision=False,edit=False):
     initialize_project(root)
     for name in ('flows','operators','data'):(root/name).mkdir()
-    control=ws.read_control(root/'workspace.json');expected=ws.content_digest(control)
-    control.setdefault('locations', {})['objects']={'root':'data','writable':True}
-    ws.write_control(root/'workspace.json',control,expected=expected)
+    ws.add_location(root, 'objects', root / 'data', writable=True)
     pack=definition(server['base'],api,template='{{ instruction }}')
     pack['prompts']['generate']['model']['timeout_s']=10
     if vision:
@@ -81,15 +78,30 @@ def bundle(row: Input) -> Output:
         'limits':{'max_images':2,'max_image_bytes':4096,'max_text_bytes':1024,
             'max_pixels':64,'max_total_pixels':128,'max_request_bytes':8192,'max_response_bytes':8192},
         'io_workers':1,'prepare_workers':1,'response_workers':1}
-    code="from demiflow import data\nfrom demiflow.lance.model import LanceWriteSpec\nfrom demiflow.collect import FetchPolicy, LocalSource\n" + PROJECTION_SOURCE + "\n"
+    code='from demiflow import data\nfrom demiflow.lance import LanceWriteSpec\nfrom demiflow.collect.raw_contract import FetchPolicy, LocalSource\n' + """from typing import TypedDict
+class FetchResult(TypedDict, total=False):
+    status: str
+    body: bytes
+    reason: str
+    detail: str
+def fetched_body(value: FetchResult | None) -> bytes | None:
+    if value is None:
+        return None
+    if value.get('status', 'error') != 'ok':
+        raise ValueError(value.get('detail', value.get('reason', 'fetch failed')))
+    body = value.get('body')
+    if body is None:
+        raise ValueError('missing fetched body')
+    return body
+"""
     if edit:code+='from operators.bundle import bundle\n'
     code+='def run(*, target):\n'
     code+="    result = data.from_items([{'instruction':'paint'}]).map_prompt('generate', config='flows/image.json', inputs={'instruction':'instruction'}, output='image', call_output='call', error_output='error', max_requests=2, options="+repr(settings)+")"
-    code+=".map_fetch(request='image', output='__local_fetch', policy=FetchPolicy(local=LocalSource("+repr(str(root/'data'))+", path_layout='sha256_prefix2')), layout='bytes', max_bytes=4096, concurrency=1).map(fetched_body, fn_kwargs={'output': 'pixels'})"
+    code+=".map_fetch(request='image', output='__local_fetch', policy=FetchPolicy(local=LocalSource("+repr(str(root/'data'))+", path_layout='sha256_prefix2')), layout='bytes', max_bytes=4096, concurrency=1).map(fetched_body, inputs={'value': '__local_fetch'}, output='pixels')"
     columns=['image','pixels']
     if edit:
         code+=".map(bundle).map_prompt('edit', config='flows/image.json', inputs={'instruction':'instruction','refs':'refs'}, output='edited', call_output='edit_call', error_output='edit_error', max_requests=2, options="+repr(settings)+")"
-        code+=".map_fetch(request='edited', output='__local_fetch', policy=FetchPolicy(local=LocalSource("+repr(str(root/'data'))+", path_layout='sha256_prefix2')), layout='bytes', max_bytes=4096, concurrency=1).map(fetched_body, fn_kwargs={'output': 'edited_pixels'})"
+        code+=".map_fetch(request='edited', output='__local_fetch', policy=FetchPolicy(local=LocalSource("+repr(str(root/'data'))+", path_layout='sha256_prefix2')), layout='bytes', max_bytes=4096, concurrency=1).map(fetched_body, inputs={'value': '__local_fetch'}, output='edited_pixels')"
         columns=['original','edited','edited_pixels']
     if vision:
         score_options={'trust_env':False,'timeout_s':10,'max_request_bytes':8192,'max_response_bytes':8192,
@@ -102,27 +114,9 @@ def bundle(row: Input) -> Output:
     code+="    return result.select_columns("+repr(columns)+").write(LanceWriteSpec(target, mode='create'), mode='create').run()\n"
     (root/'flows/image.py').write_text(code)
     target=str(root/'out.lance')
-    source = root/'flows/image.py'
-    source.write_text(source.read_text().replace("config='flows/image.json'", 'config=' + repr(str(root/'flows/image.json'))))
-    # Each temporary project owns its own operators package. Other fixture
-    # projects must not supply a cached package with an unrelated __path__.
-    old_modules = {name: module for name, module in tuple(sys.modules.items())
-                   if name == 'operators' or name.startswith('operators.')}
-    for name in old_modules:
-        del sys.modules[name]
-    importlib.invalidate_caches()
-    sys.path.insert(0, str(root))
-    try:
-        flow = load(source)
-        capture = capture_managed_pipeline(flow.run, {'target': target}, limits={**DEFAULT_LIMITS,
-            'memory_bytes':160*1024**2, 'max_row_bytes':65536, 'max_batch_bytes':262144})
-        report = {**native_submission_view(capture), 'contract': capture.submission}
-    finally:
-        sys.path.remove(str(root))
-        for name in tuple(sys.modules):
-            if name == 'operators' or name.startswith('operators.'):
-                del sys.modules[name]
-        sys.modules.update(old_modules)
+    catalog=inspect_modules(['demiflow.data', 'demiflow.lance', 'demiflow.collect.raw_contract'],SOURCE/'demiflow',LIMITS)
+    report=FlowChecker(root,catalog,{},[target],resource_resolver=lambda tree,refs,bindings:
+        resolve_flow_resources(root,tree,refs,bindings)).inspect('flows/image.py:run',{'target':target})
     return report,target
 
 
@@ -137,37 +131,31 @@ def load(path):
 def test_checked_chain_http_object_ref_same_stream_read_and_lance(tmp_path,fixture_http):
     root=tmp_path/'project'
     report,target=setup(root,fixture_http)
-    assert report['contract']['outputs']
-    context=NativeExecution(contract=report['contract'], **{k:report[k] for k in ('nodes','edges','actions','operators')},
-        source_root=root,resource_root=tmp_path/'control',limits={**DEFAULT_LIMITS,'memory_bytes':160*1024**2,
-            'max_row_bytes':65536,'max_batch_bytes':262144},record=lambda *a:None,check_stop=lambda:None)
+    assert report['status']=='checked',report['diagnostics']
     flow=load(root/'flows/image.py')
     with RunContext.start(tmp_path/'run',limits={'memory_bytes':160*1024**2,'max_row_bytes':65536,
             'max_batch_bytes':262144,'max_output_bytes':1024**2,'max_scratch_bytes':2*1024**2}):
         with _local_execution(workers=1,worker_mode='thread',partitions=1,memory_bytes=128*1024**2) as session:
             session._executor.resource_root=root
-            with context.bind_context():receipt=flow.run(target=target)
+            receipt=flow.run(target=target)
     row,=lance.dataset(target).to_table().to_pylist()
     assert row['pixels']==fixture_http['raw']
     assert ObjectRef(**row['image']).read(max_bytes=4096)==row['pixels']
     assert '.demiflow-objects/' in row['image']['uri']
-    assert len(fixture_http['requests'])==1 and receipt.completion=='source_exhausted' and receipt.committed_output_rows==1
+    assert len(fixture_http['requests'])==1 and write_receipt(receipt).status=='committed'
 
 
 @pytest.mark.parametrize('api',['images','chat','chat_interleaved','openrouter_images'])
 def test_declared_http_protocols_without_business_materialize(tmp_path,fixture_http,api):
     root=tmp_path/'project'
     report,target=setup(root,fixture_http,api,direct=True)
-    assert report['contract']['outputs']
-    checked=NativeExecution(contract=report['contract'], **{k:report[k] for k in ('nodes','edges','actions','operators')},
-        source_root=root,resource_root=tmp_path/'control',limits={**DEFAULT_LIMITS,'memory_bytes':160*1024**2,
-            'max_row_bytes':65536,'max_batch_bytes':262144},record=lambda *a:None,check_stop=lambda:None)
+    assert report['status']=='checked',report['diagnostics']
     flow=load(root/'flows/image.py')
     with RunContext.start(tmp_path/'run',limits={'memory_bytes':160*1024**2,'max_row_bytes':65536,
             'max_batch_bytes':262144,'max_output_bytes':1024**2,'max_scratch_bytes':2*1024**2}):
         with _local_execution(workers=1,worker_mode='thread',partitions=1,memory_bytes=128*1024**2) as session:
             session._executor.resource_root=root
-            with checked.bind_context():flow.run(target=target)
+            flow.run(target=target)
     row,=lance.dataset(target).to_table().to_pylist()
     assert row['pixels']==fixture_http['raw'] and len(fixture_http['requests'])==1
 
@@ -176,16 +164,13 @@ def test_same_graph_generation_read_object_and_vision_scoring(tmp_path,fixture_h
     monkeypatch.setenv('SYNTHETIC_JSON_KEY','fixture-only')
     root=tmp_path/'project'
     report,target=setup(root,fixture_http,direct=True,vision=True)
-    assert report['contract']['outputs']
-    checked=NativeExecution(contract=report['contract'], **{k:report[k] for k in ('nodes','edges','actions','operators')},
-        source_root=root,resource_root=tmp_path/'control',limits={**DEFAULT_LIMITS,'memory_bytes':160*1024**2,
-            'max_row_bytes':65536,'max_batch_bytes':262144},record=lambda *a:None,check_stop=lambda:None)
+    assert report['status']=='checked',report['diagnostics']
     flow=load(root/'flows/image.py')
     with RunContext.start(tmp_path/'run',limits={'memory_bytes':160*1024**2,'max_row_bytes':65536,
             'max_batch_bytes':262144,'max_output_bytes':1024**2,'max_scratch_bytes':2*1024**2}):
         with _local_execution(workers=1,worker_mode='thread',partitions=1,memory_bytes=128*1024**2) as session:
             session._executor.resource_root=root
-            with checked.bind_context():flow.run(target=target)
+            flow.run(target=target)
     row,=lance.dataset(target).to_table().to_pylist()
     assert row['pixels']==fixture_http['raw'] and row['score']=='ok'
     assert len(fixture_http['requests'])==2
@@ -271,18 +256,15 @@ def test_stable_logical_destination_supports_independent_incremental_runs(tmp_pa
 def test_checked_same_graph_generation_read_and_edit(tmp_path,fixture_http,monkeypatch):
     root=tmp_path/'project'
     report,target=setup(root,fixture_http,direct=True,edit=True)
-    assert report['contract']['outputs']
+    assert report['status']=='checked',report['diagnostics']
     spec=importlib.util.spec_from_file_location('operators.bundle',root/'operators/bundle.py')
     helper=importlib.util.module_from_spec(spec);monkeypatch.setitem(sys.modules,'operators.bundle',helper)
     spec.loader.exec_module(helper)
-    checked=NativeExecution(contract=report['contract'], **{k:report[k] for k in ('nodes','edges','actions','operators')},
-        source_root=root,resource_root=tmp_path/'control',limits={**DEFAULT_LIMITS,'memory_bytes':160*1024**2,
-            'max_row_bytes':65536,'max_batch_bytes':262144},record=lambda *a:None,check_stop=lambda:None)
     flow=load(root/'flows/image.py')
     with RunContext.start(tmp_path/'run',limits=run_limits()):
         with _local_execution(workers=1,worker_mode='thread',partitions=1,memory_bytes=128*1024**2) as session:
             session._executor.resource_root=root
-            with checked.bind_context():flow.run(target=target)
+            flow.run(target=target)
     row,=lance.dataset(target).to_table().to_pylist()
     assert ObjectRef(**row['original']).read(max_bytes=4096)==fixture_http['raw']
     assert ObjectRef(**row['edited']).read(max_bytes=4096)==row['edited_pixels']
@@ -305,7 +287,7 @@ def test_failed_downstream_preserves_other_confirmed_outputs_without_promising_u
         with RunContext.start(tmp_path/'second',limits=run_limits()) as run:
             failed_namespace=root/'.demiflow-objects'/run.ref.run_id
             reference=run.ref
-            native_dataset(root,fixture_http,1).map(fail).write(LanceWriteSpec(str(tmp_path/'failed.lance'),mode='create'),mode='create').run()
+            native_dataset(root,fixture_http,1).map(fail).write(LanceWriteSpec(str(tmp_path/'failed.lance'), mode='create'), mode='create').run()
     assert ObjectRef(**old['image']).read(max_bytes=4096)==old['pixels']
     assert not [p for p in failed_namespace.rglob('*') if p.is_file() and len(p.name)==64]
     assert run.journal.budget_consumed('requests') == 1

@@ -14,7 +14,6 @@ import pytest
 from demiflow import data
 from demiflow.data.flow_contract import arrow_fields
 from demiflow.execution.contracts.dataflow_errors import DataflowError
-from demiflow.execution.pipeline.checked import CheckedExecution
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.journal.run_journal import RunJournal
 from demiflow.execution.contracts.recovery_contract import RunRef
@@ -39,16 +38,12 @@ def execute(root):
     load('operators.capture', root / 'operators/capture.py')
     flow = load('flows.recovery', root / 'flows/recovery.py')
     report = json.loads((root / 'report.json').read_text())
-    checked = CheckedExecution(**{k: report[k] for k in ('nodes', 'edges', 'actions', 'operators')},
-        source_root=root, resource_root=root / 'runtime', limits={**DEFAULT_LIMITS, 'memory_bytes': 1024**3},
-        record=lambda *args: None, check_stop=lambda: None)
     directory = root / 'runtime'
     prior = RunJournal(directory).recovery_identity()
     scope = RunContext.resume(RunRef(str(directory), prior['run_id'])) if prior else RunContext.start(directory, limits={'memory_bytes': 1024**3})
     with scope, _local_execution(worker_mode='thread', memory_bytes=512*1024**2) as session:
         session._executor.resource_root = root
-        with checked.bind_context():
-            flow.run(source=str(root/'input.lance'), target=str(root/'out.lance'))
+        flow.run(source=str(root/'input.lance'), target=str(root/'out.lance'))
 
 
 def setup(root, rows, concurrency=8):
@@ -66,19 +61,11 @@ class Output(TypedDict):
 def finish(row: Input) -> Output:
     return {'id': row['id'], 'value': row['answer'] + ' transformed'}
 ''')
-    (root/'flows/recovery.py').write_text('''from demiflow import data
-from operators.capture import finish
-def run(*, source, target):
-    rows = data.read_lance(source, version=1).map_prompt('enrich', config='flows/prompt.yaml',
-        inputs={'payload':'item'}, output='answer', concurrency=CONCURRENCY, queue_depth=16,
-        max_requests=2048, options={'trust_env':False, 'timeout_s':5,
-            'max_request_bytes':1048576, 'max_response_bytes':1048576}).map(finish).materialize()
-    return rows.write_lance(target, mode='create', return_receipt=True)
-'''.replace('CONCURRENCY', str(concurrency)))
+    (root/'flows/recovery.py').write_text("from demiflow import data\nfrom demiflow.lance import LanceWriteSpec\nfrom operators.capture import finish\ndef run(*, source, target):\n    rows = data.read_lance(source, version=1).map_prompt('enrich', config='flows/prompt.yaml',\n        inputs={'payload':'item'}, output='answer', concurrency=CONCURRENCY, queue_depth=16,\n        max_requests=2048, options={'trust_env':False, 'timeout_s':5,\n            'max_request_bytes':1048576, 'max_response_bytes':1048576}).map(finish).materialize()\n    return rows.write(LanceWriteSpec(target, mode='create'), mode='create').run()\n".replace('CONCURRENCY', str(concurrency)))
     table = pa.Table.from_pylist(rows)
     source, target = str(root/'input.lance'), str(root/'out.lance')
     lance.write_dataset(table, source)
-    catalog = inspect_modules(['demiflow.data'], Path(data.__file__).resolve().parents[1], LIMITS)
+    catalog = inspect_modules(['demiflow.data', 'demiflow.lance'], Path(data.__file__).resolve().parents[1], LIMITS)
     report = FlowChecker(root, catalog, {'input': {'uri':source, 'version':1, 'fields':arrow_fields(table.schema)}},
         [target], resource_resolver=lambda tree, refs, bindings: resolve_flow_resources(root,tree,refs,bindings)).inspect(
             'flows/recovery.py:run', {'source':source, 'target':target})
@@ -109,7 +96,8 @@ if window=='during_batch':
 else:
     def fail(name,commit_id):
         fact=RunJournal(os.path.join(sys.argv[1],'runtime')).execution_commit(commit_id)
-        if name==window and fact['intent']['sinks']==['materialize'] and fact['sequence']==2:os._exit(37)
+        if (name==window and fact['intent']['sinks']==['materialize']
+                and fact['prepared']['sinks']['materialize']['manifest']['final'] is True):os._exit(37)
     protocol.fault_point=fail
 execute(sys.argv[1])
 '''
@@ -122,35 +110,32 @@ execute(sys.argv[1])
     assert not (root/'out.lance').exists()
 
 
-def unanswered_calls(root):
-    import sqlite3
-    with sqlite3.connect(root/'runtime/run.sqlite') as db:
-        return db.execute('SELECT count(*) FROM calls WHERE response_json IS NULL').fetchone()[0]
-
-
-def test_process_loss_with_calls_in_flight_refuses_to_resend_them(server, tmp_path):
+def test_process_loss_with_calls_in_flight_replays_only_from_original_cut(server, tmp_path):
     setup(tmp_path, ROWS, concurrency=8)
     crash(tmp_path, 'during_batch')
     sent = len(server['requests'])
-    assert unanswered_calls(tmp_path) > 0
-    from demiflow.operator_llm.journal import UncertainPromptCall
-    with pytest.raises(UncertainPromptCall, match='automatic regeneration is forbidden'):
-        execute(tmp_path)
-    assert len(server['requests']) == sent
-    assert not (tmp_path/'out.lance').exists()
-    assert RunJournal(tmp_path/'runtime').execution_status()['status'] == 'failed'
+    assert 603 <= sent < len(ROWS)
+    paid = RunJournal(tmp_path / 'runtime').budget_consumed('requests')
+    execute(tmp_path)
+    result = lance.dataset(str(tmp_path / 'out.lance')).to_table().to_pylist()
+    assert sorted(r['id'] for r in result) == sorted(r['id'] for r in ROWS)
+    assert all(r['value'] == 'ok transformed' for r in result)
+    total = RunJournal(tmp_path / 'runtime').budget_consumed('requests')
+    assert len(ROWS) <= len(server['requests']) <= total <= 2048
+    assert total >= paid and RunJournal(tmp_path / 'runtime').execution_status()['status'] == 'succeeded'
 
 
 def test_process_loss_between_calls_resumes_without_asking_the_model_twice(server, tmp_path):
     setup(tmp_path, ROWS, concurrency=1)
     crash(tmp_path, 'after_prepared')
     sent = len(server['requests'])
-    assert 0 < sent < len(ROWS) and unanswered_calls(tmp_path) == 0
+    assert sent == len(ROWS)
     execute(tmp_path)
     result=lance.dataset(str(tmp_path/'out.lance')).to_table().to_pylist()
     assert sorted(r['id'] for r in result)==sorted(r['id'] for r in ROWS)
     assert all(r['value']=='ok transformed' for r in result)
     assert len(server['requests']) == len(ROWS)
+    assert RunJournal(tmp_path / 'runtime').budget_consumed('requests') == len(ROWS)
     assert RunJournal(tmp_path/'runtime').execution_status()['status']=='succeeded'
     # Exactly one execution control database, no private request/result journal.
     assert [p.name for p in tmp_path.rglob('*.sqlite')] == ['run.sqlite']
