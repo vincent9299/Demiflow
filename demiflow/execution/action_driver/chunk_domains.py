@@ -477,8 +477,16 @@ def _retire_confirmed_durable(ex, domain_id):
             item = ex._pending_completions.get(key)
             if item is None:
                 continue  # Original cold ACK has no current producer custody.
-            if not item['released'] or image.cut.handoff_completions.get(key) != item['ref']:
+            if not item['released']:
                 return
+            proof = image.cut.handoff_completions.get(key)
+            if (proof is not None and proof != item['ref']
+                    or item['completion'].chunk != entry['chunk']):
+                raise DataflowError('FENCED', 'Consumed domain changed its original completed stage')
+            # An earlier stage may already have left the current handoff
+            # projection. The exact ACKed terminal completion consumes this
+            # same source range; it does not need to keep every obsolete stage
+            # body alive just to relinquish the driver's temporary hold.
             item['committed'] = True
             ex._release_completed_hold(item)
         ref, owner = entry['source_ref'], entry['source_hold']
@@ -505,13 +513,13 @@ def _retire_confirmed_durable(ex, domain_id):
         _, members = wanted[scope]
         ex._scheduler.complete_phase(commit_id=image.commit_id, completed_work_ids=members)
         for key in members:
-            ex._works.pop(key)
+            work = ex._works.pop(key)
             ex._pending_completions.pop(key, None)
             ex._phase_work_assignments.pop(key, None)
             ex._work_restore_refs.pop(key, None)
             ex._started_works.discard(key)
             from demiflow.execution.contracts.chunk_checkpoint import participant
-            ex._contributions.pop(participant(image.cut.work_specs[key]), None)
+            ex._contributions.pop(participant(work), None)
         state['retained'].pop(position)
         settled.remove(scope)
         if state['last_ready'] is not None and state['last_ready']['position'] == position:
