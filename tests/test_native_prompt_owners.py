@@ -53,16 +53,20 @@ def test_stateful_model_predicate_resumes_from_its_snapshot(tmp_path, fixture_ht
         if not publishing:
             return resume(execution)
     from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
-    captured = WorkerGraphRunner.captured_progress
-    def keep_fixed_source_paused(runner):
-        # Async capture normally reopens the unchanged source window before
-        # publication. This fault fixture must hold the actual fixed source
-        # boundary as well as the driver's later publication resume, so the
-        # remaining predicate invocation really runs only after cold restore.
-        if not runner._source_splits:
-            return captured(runner)
+    output = WorkerGraphRunner._output
+    def stop_after_two_actual_model_outputs(runner, occurrence, record):
+        result = output(runner, occurrence, record)
+        # Pause at an actual semantic boundary, not after a guessed amount of
+        # asynchronous source progress. Transport/control and the real saver
+        # remain active, so the first two paid outputs must reach a real ACK.
+        if (runner.e._node_specs[occurrence].kernel.kind == 'prompt'
+                and runner._metrics[occurrence]['rows_output'] == 2):
+            with runner._condition:
+                runner._paused = True
+                runner._idle_sent = False
+        return result
     monkeypatch.setattr(DataflowExecution, '_resume_workers', keep_original_cut_paused)
-    monkeypatch.setattr(WorkerGraphRunner, 'captured_progress', keep_fixed_source_paused)
+    monkeypatch.setattr(WorkerGraphRunner, '_output', stop_after_two_actual_model_outputs)
     monkeypatch.setattr(protocol, 'fault_point', interrupt)
     with pytest.raises(RuntimeError, match='interrupted after the first cut'):
         with RunContext.start(tmp_path/'run', limits=limits) as run:
@@ -71,7 +75,7 @@ def test_stateful_model_predicate_resumes_from_its_snapshot(tmp_path, fixture_ht
     assert interrupted and 0 < len(fixture_http['requests']) < 3
     monkeypatch.setattr(protocol, 'fault_point', lambda *args: None)
     monkeypatch.setattr(DataflowExecution, '_resume_workers', resume)
-    monkeypatch.setattr(WorkerGraphRunner, 'captured_progress', captured)
+    monkeypatch.setattr(WorkerGraphRunner, '_output', output)
     with RunContext.resume(reference):
         rows = graph().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(row['instruction'] for row in rows if 'answer' in row) == ['0', '1', '2']
