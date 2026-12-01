@@ -134,7 +134,6 @@ _RECORDS = (
     _kind("SearchWebOp", TYPED, ("model", "instance"), (_COMPILE, _UNARY, ("main",)), ("adapter", "journaled", "remote_api", False)),
     _kind("RegisterDocumentsOp", TYPED, ("model", "instance"), (_COMPILE, _UNARY, ("main",)), ("adapter", "journaled", "io", False)),
     _kind("RegisterDocumentsBatchOp", TYPED, ("batch", "model", "instance", "batch_instance", "keeps_layout"), (_COMPILE, _BATCH, ("main",)), ("adapter", "journaled", "io", False)),
-    _kind("ReadDocumentsOp", TYPED, ("model", "instance"), (_COMPILE, _UNARY, ("main",)), ("adapter", "journaled", "io", False)),
     _kind("AggregateOp", TYPED, ("aggregate", "finite_complete", "global_ordering"),
           ("demiflow.planning.dataflow_compile:compile_aggregate",
            "demiflow.execution.kernels.aggregate:finish_aggregate", ("main",)),
@@ -155,7 +154,6 @@ _RECORDS = (
     _kind("group_batches", NATIVE, (), (_COMPILE, _BATCH, ("main",)), ("auto_json", "pure", "cpu", False)),
     _kind("register_documents", NATIVE, (), (_COMPILE, _UNARY, ("main",)), ("adapter", "journaled", "io", False)),
     _kind("register_documents_batch", NATIVE, (), (_COMPILE, _BATCH, ("main",)), ("adapter", "journaled", "io", False)),
-    _kind("read_documents", NATIVE, (), (_COMPILE, _UNARY, ("main",)), ("adapter", "journaled", "io", False)),
     _kind("read_local_object", NATIVE, (), (_COMPILE, _UNARY, ("main",)), ("none", "pure", "io", True)),
     # -- kernel kinds that are not registered operators --------------------------
     # 'fetch' and 'document' are produced only by direct callers of the model

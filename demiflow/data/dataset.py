@@ -602,42 +602,6 @@ class Dataset:
         return self._native_web_node(actor, RegisterDocumentsOp, dict(request=request,output=output),
                                      concurrency, queue_depth, label)
 
-    def read_documents(self, *, request, output, context, document_concurrency=2,
-                       timeout_s=30, max_bytes=8*1024*1024, concurrency=4, queue_depth=None,
-                       when=None, label='read_documents', reuse_workers=0, reuse_worker_max_tasks=128):
-        """Verify document objects, select whole blocks and fit the actual prompt.
-
-        Request contains documents/questions/retained/requests/new_tokens/total_tokens.
-        PromptContext declares the prompt, TokenBudget and a pure business input
-        builder. CharacterBudget instead uses new_chars/total_chars and reports
-        material_chars/prompt_chars. Output reports unread ranges and failures.
-        Reused isolated workers recycle after reuse_worker_max_tasks operations
-        (1..8192, default 128); timeout/cancellation still terminates immediately.
-        """
-        from ..collect.reading import ReadDocuments, PromptContext
-        from .plan import ReadDocumentsOp
-        self._validate_web_node(request, output, when, document_concurrency, max_bytes)
-        import math
-        if type(timeout_s) not in (int,float) or not math.isfinite(timeout_s) or timeout_s <= 0:
-            raise ValueError('read_documents timeout_s must be positive and finite')
-        from ..operator_llm.tokens import TokenBudget, CharacterBudget
-        if not isinstance(context,PromptContext) or not isinstance(context.budget,(TokenBudget, CharacterBudget)) or not callable(context.build_inputs):
-            raise TypeError('read_documents requires PromptContext with a pure input builder')
-        context.budget.validate_model(context.prompt.model.name)
-        if type(reuse_workers) is not int or not 0 <= reuse_workers <= concurrency * document_concurrency:
-            raise ValueError('reuse_workers must be 0 or within the node document concurrency')
-        if type(reuse_worker_max_tasks) is not int or not 1 <= reuse_worker_max_tasks <= 8192:
-            raise ValueError('reuse_worker_max_tasks must be 1..8192')
-        actor = ReadDocuments(request,output,context,when,document_concurrency,timeout_s,max_bytes,
-                              reuse_workers,reuse_worker_max_tasks)
-        from ..planning.dataflow_declaration import validate_native_operation
-        validate_native_operation("read_documents",
-            configuration={"request": request, "output": output,
-                           "document_concurrency": document_concurrency,
-                           "max_bytes": max_bytes, "concurrency": concurrency, "label": label},
-            bindings={"request": request})
-        return self._native_web_node(actor, ReadDocumentsOp, dict(request=request,output=output), concurrency, queue_depth, label)
-
     @staticmethod
     def _validate_web_node(request, output, when, *limits):
         if any(not isinstance(v,str) or not v for v in (request,output)) or request == output:

@@ -8,6 +8,7 @@ from demiflow.operator_llm.packing import PackPromptInputs
 from demiflow.collect.documents import DecodeDocument
 from demiflow.collect.image_resize import EncodeImage
 from demiflow.collect.wiki_syntax import ParseWikitext
+from demiflow.collect.reading import ReadDocuments
 
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
@@ -663,8 +664,8 @@ def _integration_cases(source):
     pos('document-register','Dataset.register_documents','documents',_register_document)
     pos('document-register-batch','Dataset.register_documents','documents',_register_document_batch)
     neg('register-invalid-library','Dataset.register_documents','documents',lambda r:_ds().register_documents(request='r',output='out',library=None),'DocumentLibrary')
-    pos('document-read','Dataset.read_documents','documents',_read_documents)
-    neg('read-invalid-context','Dataset.read_documents','documents',lambda r:_ds().read_documents(request='r',output='out',context=None),'PromptContext')
+    pos('document-read','Dataset.map','documents',_read_documents)
+    neg('read-invalid-context','Dataset.map','documents',lambda r:_ds().map(ReadDocuments(request='r',output='out',context=None)),'PromptContext')
     pos('document-embeddings','Dataset.map_embeddings','documents',_document_embeddings)
     neg('document-embedding-invalid-batch','Dataset.map_embeddings','documents',lambda r:_ds().map_embeddings(inputs={'document': 'document_input'}, model=None,batch_size=0),'batch_size|model')
     pos('prompt-packing','Dataset.map','documents',_packing)
@@ -718,7 +719,7 @@ def _read_documents(root):
     request=api_call(resource.__wrapped__(root))['arguments']['request']
     context=PromptContext(parse_prompt_pack(PACK).prompt_definitions['enrich'],CharacterBudget(60000),_reading_inputs)
     expected=asyncio.run(read_documents(request,context=context))
-    out=data.from_items([{'request':request}]).read_documents(request='request',output='reading',context=context,concurrency=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
+    out=data.from_items([{'request':request}]).map(ReadDocuments(request='request',output='reading',context=context),concurrency=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
     _same(expected,out[0]['reading'])
     assert out[0]['reading']['status']=='ok' and out[0]['reading']['material_chars']>0
     return {'material_chars':out[0]['reading']['material_chars'],'prompt_chars':out[0]['reading']['prompt_chars']}

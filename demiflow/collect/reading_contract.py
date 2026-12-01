@@ -1,7 +1,7 @@
 """JSON input contract of the native read_documents(request, ...) API.
 
 Execution context, row and worker limits are supplied by the owning node. The
-request is the same value passed by Dataset.read_documents, without rewriting.
+request is the same value read by the ordinary ReadDocuments map actor, without rewriting.
 """
 from copy import deepcopy
 

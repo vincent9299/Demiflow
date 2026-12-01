@@ -7,7 +7,7 @@ import pytest
 from demiflow import data
 from demiflow.agent import AgentConfig
 from demiflow.collect.documents import store_document
-from demiflow.collect.reading import PromptContext, read_documents
+from demiflow.collect.reading import PromptContext, ReadDocuments, read_documents
 from demiflow.data.plan import AgentMapOp
 from demiflow.environment import OperatorEnvironment
 from demiflow.operator_llm.parser import parse_prompt_pack
@@ -198,9 +198,9 @@ def test_dataset_and_direct_read_share_contract(resource, reuse_workers, max_tas
     context = PromptContext(prompt, CharacterBudget(60000), lambda row, reading: {'payload': reading})
     request = api_call(resource)['arguments']['request']
     direct = asyncio.run(read_documents(request, context=context))
-    outer = collect(data.from_items([{'request': request}]).read_documents(
+    outer = collect(data.from_items([{'request': request}]).map(ReadDocuments(
         request='request', output='reading', context=context, reuse_workers=reuse_workers,
-        reuse_worker_max_tasks=max_tasks))[0]['reading']
+        reuse_worker_max_tasks=max_tasks), concurrency=4))[0]['reading']
     assert outer == direct
     assert direct['status'] == 'ok' and direct['material_chars'] > 0 and direct['prompt_chars'] > 0
     tiny = asyncio.run(read_documents({**request, 'new_chars': 1, 'total_chars': 1}, context=context))

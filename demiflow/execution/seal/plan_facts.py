@@ -81,7 +81,7 @@ def operation_capability(operation):
     kinds = {
         ops.MapOp: "map", ops.BoundMapOp: "map", ops.VectorSearchOp: "map", ops.AgentMapOp: "map",
         ops.SearchWebOp: "map", ops.DeduplicateOp: "map", ops.RegisterDocumentsOp: "map",
-        ops.ReadDocumentsOp: "map", ops.FilterOp: "filter",
+        ops.FilterOp: "filter",
         ops.FlatMapOp: "flat_map", ops.MapBatchesOp: "map_batches", ops.EmbeddingMapOp: "map_batches",
         ops.StreamGroupBatchesOp: "map_batches", ops.RegisterDocumentsBatchOp: "map_batches", ops.PredictOp: "predict",
         ops.LimitOp: "limit", ops.SelectColumnsOp: "project", ops.DropColumnsOp: "drop",
@@ -98,7 +98,7 @@ def operation_capability(operation):
     if type(operation) is ops.PredictOp:
         native = operation.native_options or operation.fit.recipe.predictor.native_options
     stream = operation.stream_options if type(operation) in {ops.MapOp, ops.BoundMapOp, ops.VectorSearchOp, ops.AgentMapOp,
-        ops.SearchWebOp, ops.DeduplicateOp, ops.RegisterDocumentsOp, ops.ReadDocumentsOp} else None
+        ops.SearchWebOp, ops.DeduplicateOp, ops.RegisterDocumentsOp} else None
     fact = {"kind": kind, "driver": "stream" if kind == "map_batches" or stream is not None else "pull",
             "native_options": native is not None, "stream_options": stream is not None,
             "bound": type(operation) is ops.BoundMapOp}

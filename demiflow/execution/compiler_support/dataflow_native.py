@@ -108,6 +108,22 @@ def native_variant(operation, declaration, *, bounds=None) -> NativeVariant | No
         if fetch.request_policy_ref is not None:
             configuration['request_policy_ref'] = fetch.request_policy_ref
         return NativeVariant('resource_material_output', configuration)
+    # This exact domain reader is an ordinary callback. The planner receives
+    # generic read/recovery facts, never a domain operation or dispatch branch.
+    from demiflow.data.plan import actor_owner
+    actor = actor_owner(getattr(getattr(operation, 'callable', None), 'target', None))
+    from sys import modules
+    reading = modules.get('demiflow.collect.reading')
+    if reading is not None and type(actor) is reading.ReadDocuments:
+        from demiflow.execution.operator_bindings.predicate_state import predicate_policy
+        controls = getattr(operation, 'stream_options', None)
+        concurrency = getattr(controls, 'concurrency', 1)
+        if actor.reuse_workers > concurrency * actor.document_concurrency:
+            raise DataflowError('INVALID_CONTRACT',
+                               'reuse_workers exceeds the admitted map document concurrency')
+        unproven = (predicate_policy(actor.when)[1] == 'nonrecoverable'
+                    or predicate_policy(actor.context.build_inputs)[1] != 'none')
+        return NativeVariant('verified_read', {}, 'nonrecoverable' if unproven else 'adapter')
     if declaration is None:
         return None
     name, configuration, state = None, {}, None
@@ -376,7 +392,9 @@ def describe_operator(operation, *, bounds):
                 prompt_residency=prompt_residency_declared(declaration))
 
 
-def _effect(spec, operation, ordinary_fetch):
+def _effect(spec, operation, ordinary_fetch, verified_read=False):
+    if verified_read:
+        return 'replayable_external'
     if spec.configuration.get('resource_budget') is not None:
         return 'replayable_external'
     if spec.effect != 'journaled':
@@ -386,7 +404,7 @@ def _effect(spec, operation, ordinary_fetch):
             'DeduplicateOp', 'RegisterDocumentsOp', 'RegisterDocumentsBatchOp'}:
         return 'committing'
     if spec.kind in {'prompt', 'embedding'} or original_kind in {
-            'SearchWebOp', 'VectorSearchOp', 'ReadDocumentsOp'}:
+            'SearchWebOp', 'VectorSearchOp'}:
         return 'replayable_external'
     return 'unknown_replay_forbidden'
 
@@ -452,7 +470,7 @@ def operator_execution_fields(spec, *, operation=None, facts=None):
     fixed = ('batch_instance' in roles or 'batch_membership' in roles
              or kind == 'WriteOp' and spec.configuration.get('commit_scope') == 'batch')
     field_only = kind in {'SelectColumnsOp', 'DropColumnsOp', 'RenameColumnsOp'}
-    effect = _effect(spec, operation, fetch)
+    effect = _effect(spec, operation, fetch, variant is not None and variant.name == 'verified_read')
     state_owner = 'none'
     if spec.state != 'none':
         state_owner = 'partition' if facts.get('ownership') == 'partitionable' else 'semantic_owner'

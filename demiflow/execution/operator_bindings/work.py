@@ -87,7 +87,8 @@ def bind_work(instance, spec: KernelSpec, *, occurrence: str, services: RuntimeS
         instance.bind_state(state_binding(), services.bounds.max_state_bytes)
 
     from demiflow.operators.lookup import LanceLookup
-    if type(instance) is LanceLookup:
+    from demiflow.collect.reading import ReadDocuments
+    if type(instance) in (LanceLookup, ReadDocuments):
         instance.bind_state(state_binding(), services.bounds.max_state_bytes)
 
     if isinstance(instance, CacheCall):

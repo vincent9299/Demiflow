@@ -587,12 +587,6 @@ class RegisterDocumentsBatchOp(MapBatchesOp):
     output: str = ''
 
 
-@dataclass(frozen=True)
-class ReadDocumentsOp(MapOp):
-    request: str = ''
-    output: str = ''
-
-
 def actor_owner(target):
     # Passive exact wrappers only. A factory or function is a declaration, not
     # an already constructed actor, even when reused at several occurrences.

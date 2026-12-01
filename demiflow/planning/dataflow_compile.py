@@ -75,6 +75,7 @@ _NATIVE_TRAITS: Mapping[str, tuple[str, str, str, bool]] = traits_of(NATIVE)
 _VARIANT_TRAITS: Mapping[str, tuple[str, str, str, bool]] = MappingProxyType({
     "resource_effect": ("none", "journaled", "io", False),
     "resource_material_output": ("none", "journaled", "io", False),
+    "verified_read": ("adapter", "journaled", "io", False),
 })
 _ORDERING_KINDS = kinds_with("global_ordering")
 _FINITE_COMPLETE_KINDS = kinds_with("finite_complete")

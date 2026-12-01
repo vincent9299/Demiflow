@@ -9,7 +9,7 @@ from demiflow.execution.contracts.dataflow import ArtifactRef, Bounds, InputPort
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.dataflow_codec import _json_config
 from demiflow.execution.contracts.recovery_contract import identity
-from demiflow.data.plan import AgentMapOp, EmbeddingMapOp, LogicalOp, ReadDocumentsOp, RegisterDocumentsBatchOp, RegisterDocumentsOp, SearchWebOp, VectorSearchOp
+from demiflow.data.plan import AgentMapOp, EmbeddingMapOp, LogicalOp, RegisterDocumentsBatchOp, RegisterDocumentsOp, SearchWebOp, VectorSearchOp
 from demiflow.planning.dataflow_budget import _model_profile
 
 
@@ -96,7 +96,7 @@ def build_model_factory(operation: LogicalOp | PromptCallSpec, *, program_ref: A
             config.update({'query': operation.query, 'search_spec': _json_config(operation.search_spec)})
         kind, state, effect, role = 'fetch', 'none', 'journaled', 'remote_api'
         ports = _input_ports(('main',))
-    elif isinstance(operation, (ReadDocumentsOp, RegisterDocumentsOp, RegisterDocumentsBatchOp)):
+    elif isinstance(operation, (RegisterDocumentsOp, RegisterDocumentsBatchOp)):
         config = {'request': operation.request, 'output': operation.output}
         kind, state, effect, role = 'document', 'none', 'journaled', 'io'
         ports = _input_ports(('main',))

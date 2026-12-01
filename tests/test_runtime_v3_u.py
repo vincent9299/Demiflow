@@ -49,7 +49,7 @@ from demiflow.agent import AgentConfig  # noqa: E402
 from demiflow.environment import OperatorEnvironment  # noqa: E402
 from demiflow.objects import LocalObjectStore  # noqa: E402
 from demiflow.collect.document_library import DocumentLibrary  # noqa: E402
-from demiflow.collect.reading import PromptContext  # noqa: E402
+from demiflow.collect.reading import PromptContext, ReadDocuments  # noqa: E402
 
 PACK = '''
 schema_version: demiflow_prompt_pack_v2
@@ -533,9 +533,10 @@ def test_u028(pack):
     _bind()
     ctx = PromptContext(prompt=pack.prompt_definitions["enrich"],
                         budget=CharacterBudget(6000), build_inputs=lambda row, reading: {})
-    result = _ds([{"request": "r"}]).read_documents(request="request", output="o", context=ctx)
+    result = _ds([{"request": "r"}]).map(ReadDocuments(request="request", output="o", context=ctx))
     assert isinstance(result, Dataset)
-    assert RECORD.native_kinds() == ["read_documents"]
+    assert type(result._plan.operations[-1]).__name__ == "MapOp"
+    assert RECORD.native_kinds() == []
 
 
 # ---------------------------------------------------------------------------

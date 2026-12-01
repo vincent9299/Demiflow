@@ -20,24 +20,24 @@ OPERATORS = (
     'AgentMapOp', 'EmbeddingMapOp', 'StreamGroupBatchesOp', 'LimitOp',
     'SelectColumnsOp', 'DropColumnsOp', 'RenameColumnsOp', 'RandomSampleOp', 'SortOp', 'RepartitionOp',
     'RandomShuffleOp', 'RandomizeBlockOrderOp', 'VectorSearchOp', 'SearchWebOp', 'RegisterDocumentsOp',
-    'RegisterDocumentsBatchOp', 'ReadDocumentsOp', 'AggregateOp', 'WriteOp',
+    'RegisterDocumentsBatchOp', 'AggregateOp', 'WriteOp',
     'prompt', 'embedding', 'agent', 'lance_lookup', 'search_vectors',
     'map_search_web', 'deduplicate', 'group_batches', 'register_documents',
-    'register_documents_batch', 'read_documents', 'read_local_object')
+    'register_documents_batch', 'read_local_object')
 SOURCES = ('items', 'range', 'file', 'lance', 'sql', 'materialized', 'iterable', 'datasource', 'join', 'exclude_keys', 'reduce', 'groups', 'union')
 TERMINALS = ('take', 'take_all', 'iter_rows', 'iter_batches', 'materialize', 'run')
 
 
 def test_registry_keys_and_their_order_are_unchanged():
     from demiflow.planning.dataflow_registry import operator_registry, source_registry, terminal_registry
-    assert tuple(operator_registry()) == OPERATORS and len(OPERATORS) == 38
+    assert tuple(operator_registry()) == OPERATORS and len(OPERATORS) == 36
     assert tuple(source_registry()) == SOURCES and tuple(terminal_registry()) == TERMINALS
     assert tuple(name for name, record in kind_records().items() if record.operator is not None) == OPERATORS
 
 
 def test_rows_are_well_formed():
     records = kind_records()
-    assert len(records) == 46
+    assert len(records) == 44
     for name, record in records.items():
         assert record.name == name and record.roles <= set(ROLES)
         assert (record.entry is None) == (record.operator is None) == (record.traits is None), name
@@ -49,7 +49,7 @@ def test_rows_are_well_formed():
             assert role in {'cpu', 'io', 'remote_api'} and type(mergeable) is bool, name
     typed = [name for name, record in records.items() if record.entry == TYPED]
     native = [name for name, record in records.items() if record.entry == NATIVE]
-    assert tuple(typed + native) == OPERATORS and len(typed) == 26 and len(native) == 12
+    assert tuple(typed + native) == OPERATORS and len(typed) == 25 and len(native) == 11
     assert all(name[:1].isupper() for name in typed) and all(name[:1].islower() for name in native)
 
 
@@ -79,7 +79,7 @@ def test_what_the_table_makes_visible():
     from demiflow.planning.dataflow_registry import source_registry, terminal_registry
     without_kernel = [name for name, record in records.items() if record.operator is not None and not record.roles]
     native_declarations = OPERATORS[OPERATORS.index('lance_lookup'):]
-    assert len(native_declarations) == 9
+    assert len(native_declarations) == 8
     assert without_kernel == ['PredictOp', *native_declarations]
     not_registered = [name for name, record in records.items() if record.operator is None]
     assert not_registered == ['fetch', 'document', 'join', 'exclude_keys', 'reduce', 'groups', 'union', 'aggregate']
@@ -90,7 +90,7 @@ def test_what_the_table_makes_visible():
 
 
 def test_a_native_declaration_is_refused_by_name_not_by_accident(tmp_path):
-    """All 12 native names are declaration names. Placed in a plan directly, each is refused, and told why."""
+    """All 11 native names are declaration names. Placed in a plan directly, each is refused, and told why."""
     import compile_contract_corpus as corpus
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     native = tuple(name for name, record in kind_records().items() if record.entry == NATIVE)
@@ -125,7 +125,7 @@ def test_every_older_table_is_a_view_of_the_rows():
     for role, view in views.items():
         assert type(view) is frozenset and view == kinds_with(role), role
     assert dataflow_configuration.TASK_KINDS == kinds_with('task')
-    assert kernels.KERNEL_KINDS == frozenset().union(*(kinds_with(name) for name in FAMILIES)) and len(kernels.KERNEL_KINDS) == 36
+    assert kernels.KERNEL_KINDS == frozenset().union(*(kinds_with(name) for name in FAMILIES)) and len(kernels.KERNEL_KINDS) == 35
     assert dict(compiler._TRAITS) == dict(kinds.traits_of(TYPED)) and dict(compiler._NATIVE_TRAITS) == dict(kinds.traits_of(NATIVE))
     assert not set(compiler._TRAITS) & set(compiler._NATIVE_TRAITS)
 
@@ -147,7 +147,7 @@ def test_the_literal_tables_are_gone():
 
 def test_the_table_loads_without_the_engine():
     script = ("import sys\nimport demiflow.execution.contracts.dataflow_kinds as kinds\n"
-              "assert len(kinds.kind_records()) == 46\n"
+              "assert len(kinds.kind_records()) == 44\n"
               "heavy = [name for name in sys.modules if name.startswith('demiflow.planning') or name in ("
               "'pyarrow', 'lance', 'demiflow.execution.kernels.operator', 'demiflow.data.plan')]\n"
               "assert not heavy, heavy\n")

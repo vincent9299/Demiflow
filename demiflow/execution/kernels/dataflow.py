@@ -161,7 +161,7 @@ def invocation_output_bound(spec: KernelSpec, *, bounds, input_rows=1):
         return (1, bounds.max_row_bytes) if input_rows == 1 else None
     unary = kind in ('FlatMapOp', 'MapOp', 'BoundMapOp', 'DeduplicateOp',
         'AgentMapOp', 'prompt', 'agent', 'fetch', 'document',
-        'VectorSearchOp', 'SearchWebOp', 'RegisterDocumentsOp', 'ReadDocumentsOp')
+        'VectorSearchOp', 'SearchWebOp', 'RegisterDocumentsOp')
     batch = kind in ('MapBatchesOp', 'embedding', 'EmbeddingMapOp',
                      'RegisterDocumentsBatchOp')
     if not (batch or unary and input_rows == 1):
@@ -350,7 +350,7 @@ def invoke_unary(
                 close()
     elif kind in ("MapOp", "BoundMapOp", "DeduplicateOp", "AgentMapOp",
                   "prompt", "agent", "fetch", "document", "VectorSearchOp", "SearchWebOp",
-                  "RegisterDocumentsOp", "ReadDocumentsOp"):
+                  "RegisterDocumentsOp"):
         one_row = cfg.get('row_result') == 'mapping'
         try:
             result = _observed_call(_invoke_scoped, instance, row, (record,), spec, observe=observe)
