@@ -1242,6 +1242,7 @@ def _native_response(service, journal, command, request):
 
 
 def _native_failed(service, journal, command, request):
+    import math
     if command.value_ref is None:
         raise DataflowError("INVALID_CONTRACT", "failed needs a value ref")
     raw = b"".join(service._store.read(command.value_ref, max_bytes=service._bounds.max_control_bytes))
@@ -1249,11 +1250,15 @@ def _native_failed(service, journal, command, request):
     if (not isinstance(error, dict) or type(error.get('type')) is not str
             or len(error['type']) > 128 or type(error.get('detail')) is not str):
         raise DataflowError('INVALID_CONTRACT', 'Malformed native failure record')
+    elapsed = error.get('elapsed_s')
+    if elapsed is not None and (type(elapsed) not in (int, float)
+            or not math.isfinite(elapsed) or elapsed < 0):
+        raise DataflowError('INVALID_CONTRACT', 'Invalid optional native failure elapsed')
     # Reconstruct only a data-bearing exception, never import worker-supplied code.
     failure = type(error['type'], (Exception,), {})(error['detail'])
     if 'call' in error:
         failure.call = error['call']
-    journal.failed(request, failure, error.get("elapsed_s", 0))
+    journal.failed(request, failure, elapsed)
     return NativeJournalReply(operation_id=command.operation_id, value=None, value_ref=None)
 
 

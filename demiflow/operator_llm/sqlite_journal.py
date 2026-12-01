@@ -28,7 +28,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from .errors import PromptBudgetExceededError, PromptError
-from .journal import UncertainPromptCall, canonical, request_key
+from .journal import UncertainPromptCall, canonical, request_key, _failure_record
 
 MAX_DISK_BYTES = 32 * 1024**3
 
@@ -751,9 +751,7 @@ class _SQLiteJournalShard:
         return self._save(request, 'response_json', record)
 
     def failed(self, request, error, elapsed):
-        return self._save(request, 'error_json',
-                          {'type': type(error).__name__, 'detail': str(error), 'elapsed_s': elapsed,
-                           **({'call': error.call} if getattr(error, 'call', None) else {})})
+        return self._save(request, 'error_json', _failure_record(error, elapsed))
 
     def import_lance(self, *, root, relative_uri, version, batch_size=256, log=None):
         """Read one fixed legacy snapshot → copy keys/responses → commit once.

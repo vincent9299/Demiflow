@@ -186,12 +186,13 @@ class RemotePromptJournal(PromptJournalPort):
         value_ref = self._stage(record)
         return self._rpc(self._command('response', request, value_ref=value_ref))
 
-    def failed(self, request: Mapping, error: BaseException, elapsed: float) -> None:
-        if type(elapsed) not in (int, float) or not math.isfinite(elapsed) or elapsed < 0:
+    def failed(self, request: Mapping, error: BaseException, elapsed: float | None) -> None:
+        if elapsed is not None and (type(elapsed) not in (int, float) or not math.isfinite(elapsed) or elapsed < 0):
             raise DataflowError('INVALID_CONTRACT', 'Native failure elapsed must be finite and non-negative')
         # Only the existing error contract travels (type/detail/elapsed/call);
         # never an arbitrary pickle. Definite-unsent evidence stays in call.
-        payload = {'type': type(error).__name__, 'detail': str(error), 'elapsed_s': elapsed,
+        payload = {'type': type(error).__name__, 'detail': str(error),
+                   **({'elapsed_s': elapsed} if elapsed is not None else {}),
                    **({'call': error.call} if getattr(error, 'call', None) else {})}
         value_ref = self._stage(payload)
         self._rpc(self._command('failed', request, value_ref=value_ref))

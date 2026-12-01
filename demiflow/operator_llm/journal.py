@@ -2,6 +2,7 @@
 import fcntl
 import hashlib
 import json
+import math
 import os
 import time
 import uuid
@@ -45,6 +46,16 @@ def request_key(value):
             else hashlib.sha256(canonical(value).encode()).hexdigest())
 
 
+def _failure_record(error, elapsed):
+    """Keep original failure evidence; an unmeasured duration is absent."""
+    if elapsed is not None and (type(elapsed) not in (int, float)
+            or not math.isfinite(elapsed) or elapsed < 0):
+        raise ValueError('Failure elapsed must be absent or finite and non-negative')
+    return {'type': type(error).__name__, 'detail': str(error),
+            **({'elapsed_s': elapsed} if elapsed is not None else {}),
+            **({'call': error.call} if getattr(error, 'call', None) else {})}
+
+
 def immutable(path,value):
     path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
     data=canonical(value)
@@ -86,5 +97,4 @@ class PromptJournal:
 
     def response(self,request,record):immutable(self.paths(request)['response'],record)
     def failed(self,request,error,elapsed):
-        immutable(self.paths(request)['transport_error'],{'type':type(error).__name__,'detail':str(error),'elapsed_s':elapsed,
-            **({'call':error.call} if getattr(error,'call',None) else {})})
+        immutable(self.paths(request)['transport_error'], _failure_record(error, elapsed))

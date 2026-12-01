@@ -989,7 +989,7 @@
     "verify_graph_write_no_effect": {
       "authority": "Same original graph-write verifier; no result reference, new receipt, target creation or journal change.",
       "result": "True only for an original ACKed finished write with inspected no-effect preparation and no native publication.",
-      "signature": "verify_graph_write_no_effect(directory, output, *, report_digest, attempt=None, deadline=None) -> bool"
+      "signature": "verify_graph_write_no_effect(directory, output, *, report_digest, attempt=None, deadline=None, metadata_reader=None) -> bool"
     },
     "verify_graph_write_output": {
       "authority": "Read-only original ACK projection; historical attempts retain their original pointer. Progress of other scopes cannot select a different historical result.",

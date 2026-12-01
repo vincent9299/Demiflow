@@ -1146,25 +1146,28 @@ def test_m012():
 
 
 # --- M013 RemotePromptJournal.failed ----------------------------------------
-def test_m013():
+@pytest.mark.parametrize('elapsed', [0.5, None])
+def test_m013(elapsed):
     services, store, port = make_services()
     remote, action = make_journal(services)
     request = req()
     with native_request_budget(action.context, node_id='node-1', max_requests=None):
         remote.reserve(request)
-    for bad_elapsed in (-1.0, float('inf'), float('nan'), '0.1'):
+    for bad_elapsed in (-1.0, float('inf'), float('nan'), '0.1', True):
         with pytest.raises(DataflowError) as invalid:
             remote.failed(request, RuntimeError('x'), bad_elapsed)
         assert invalid.value.code == 'INVALID_CONTRACT'
     # a timeout is NOT automatically definite-unsent
     timeout = TimeoutError('read timed out')
     timeout.call = {'http_status': None, 'timeout_phase': 'read_idle'}
-    remote.failed(request, timeout, 0.5)
+    remote.failed(request, timeout, elapsed)
     assert port.requests[request.request_key]['status'] == 'unknown'
     # only the existing error contract travels (type/detail/elapsed/call), no pickle
     failed_cmd = [c for c in port.commands if c.operation == 'failed'][-1]
     payload = json.loads(b''.join(store.read(failed_cmd.value_ref, max_bytes=16 * 1024**2)))
-    assert payload['type'] == 'TimeoutError' and payload['elapsed_s'] == 0.5
+    assert payload['type'] == 'TimeoutError'
+    assert (payload.get('elapsed_s') == elapsed
+            and ('elapsed_s' in payload) == (elapsed is not None))
     assert payload['call']['timeout_phase'] == 'read_idle'
     # definite-unsent evidence is preserved
     unsent = RuntimeError('cancelled before dispatch')
