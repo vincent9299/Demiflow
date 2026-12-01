@@ -61,6 +61,8 @@ def _check_request_transport(graph, configuration):
         for reference in sealed_request_policy_set(node):
             if reference not in policies:
                 raise DataflowError('INVALID_CONTRACT', 'Unknown run request policy: ' + reference)
+            if not configuration.has_request_quotas:
+                raise DataflowError('UNSUPPORTED_CAPABILITY', 'Run policy has no bound request control sender')
 
 
 def execute_action(request: ActionRequest, *, policy: RuntimePolicy, bounds: Bounds, after_prepare=None, check_declaration=None) -> ActionHandle:

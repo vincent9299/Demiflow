@@ -495,19 +495,17 @@ class RunContext:
         self._request_sender_admitted = origin is not None
         # All grants under the stored configuration protocol require a durable
         # admission first. Absence proves no earlier attempt could use this port.
-        if prior is not None and origin is None:
+        if prior is not None and (origin is None or self.journal.request_senders_exited(
+                run_id=self.ref.run_id, prior_attempt=prior)):
             self.request_shares.confirm_prior_sender_exit(prior_quota_epoch=prior)
 
-    def record_request_sender_admission(self):
+    def record_request_sender_admission(self, binding, *, provider_uid=None):
         """Pin the original grant authority before the first trusted sender can use it."""
         if self.execution is None or not self.execution.has_request_quotas:
             return
         with self._object_resource_lock:
-            if not self._request_sender_admitted:
-                self.journal.bind_source(self.fence, _REQUEST_SENDER_ORIGIN, {
-                    'schema': 'demiflow.request-share-sender-origin.v1', 'run_id': self.ref.run_id,
-                })
-                self._request_sender_admitted = True
+            self.journal.record_request_sender(self.fence, binding, provider_uid=provider_uid)
+            self._request_sender_admitted = True
 
     @property
     def control_declarations(self):

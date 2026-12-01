@@ -607,7 +607,7 @@ class DriverJournalService:
         self._check_grant()
         with self._lock:
             shares = self._request_share_worker(binding, admit=True)
-            self._action.context.record_request_sender_admission()
+            self._action.context.record_request_sender_admission(binding)
             shares.register_sender(binding)
 
     def bind_worker_request_scope(self, lease, *, scope_id, plan_revision, policy_refs, work_id, assignment_epoch):
@@ -652,7 +652,7 @@ class DriverJournalService:
             if existing is not None and (existing.provider_uid != provider_uid or existing.plan_revision != plan_revision
                     or existing.binding.scope_id != scope_id or existing.binding.assignment_epoch >= assignment_epoch):
                 raise DataflowError('FENCED', 'Worker request scope changed outside the original work transition')
-            self._action.context.record_request_sender_admission()
+            self._action.context.record_request_sender_admission(binding, provider_uid=provider_uid)
             shares.register_sender(binding)
             self._worker_request_scopes[owner] = expected
 

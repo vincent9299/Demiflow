@@ -1551,6 +1551,24 @@ class RunJournal:
             return self._control_document(db, 'runtime_sources', action_id=action_id,
                                           memory_admission=memory_admission)
 
+    def record_request_sender(self, fence, binding, *, provider_uid=None):
+        """Record one authenticated physical sender before its first share grant.
+
+        Repeated logical works retain the same allocation birth. The original
+        resource row and its run coverage count change in one fenced transaction.
+        """
+        from .request_sender_history import record_admission
+        record_admission(self, fence, binding, provider_uid=provider_uid)
+
+    def request_senders_exited(self, *, run_id, prior_attempt):
+        """Verify every admitted earlier sender against original physical exit facts.
+
+        Missing or legacy coverage never grants permission. This does not prove
+        a paid response or checkpoint; their original authorities still decide.
+        """
+        from .request_sender_history import prior_senders_exited
+        return prior_senders_exited(self, run_id=run_id, prior_attempt=prior_attempt)
+
     def bind_source(self, fence, action_id, binding):
         from demiflow.execution.contracts.recovery_contract import document, RecoveryContractError
         raw = document(binding).decode()

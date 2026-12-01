@@ -29,6 +29,18 @@ from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
 from demiflow.execution.worker.runtime import WorkerJournalClient
 
 
+def _worker_births(monkeypatch):
+    births = {}
+    handle = driver.DataflowExecution._handle_event
+    def observe(execution, event):
+        result = handle(execution,event)
+        if event.kind == 'work_started':
+            births[(event.allocation_id,event.boot_id)] = dict(event.payload)
+        return result
+    monkeypatch.setattr(driver.DataflowExecution,'_handle_event',observe)
+    return births
+
+
 def _with_one_policy(compiled):
     nodes = tuple(replace(node, kernel=replace(node.kernel,
         configuration={**_thaw_json(node.kernel.configuration), 'request_policy_ref': 'http-policy'}))
@@ -127,6 +139,7 @@ def test_original_worker_control_returns_a_grant_while_the_physical_worker_is_id
 
 
 def test_two_actual_local_workers_share_rate_and_report_authentic_reclaim(tmp_path, monkeypatch, controls):
+    births = _worker_births(monkeypatch)
     original_push = WorkerGraphRunner._push_node
     admitted = threading.Event()
     denied = threading.Event()
@@ -205,7 +218,10 @@ def test_two_actual_local_workers_share_rate_and_report_authentic_reclaim(tmp_pa
         assert sorted(row['id'] for row in rows) == list(range(20))
         assert len(observations) == 2
         assert len({entry['grant'].holder for entry in observations.values()}) == 2
-        assert dataset.execution_metadata().diagnostics['peak_active_workers'] >= 2
+        # The original two-worker handshake above proves overlapping activity;
+        # authenticate both real holders without enabling optional diagnostics.
+        assert all(entry['grant'].holder in births for entry in observations.values())
+        assert second_admitted.is_set() and admitted.is_set()
         # Final original cleanup closes both registered holders.
         assert not run.request_shares._senders
 
@@ -413,6 +429,7 @@ WorkerGraphRunner._push_node = probe
 
 
 def test_original_local_process_socket_carries_share_request_and_return(tmp_path, monkeypatch, controls):
+    births = _worker_births(monkeypatch)
     probe_dir = tmp_path / 'probe'
     probe_dir.mkdir()
     (probe_dir / 'sitecustomize.py').write_text(_PROCESS_PROBE)
@@ -426,6 +443,5 @@ def test_original_local_process_socket_carries_share_request_and_return(tmp_path
         assert dataset.take_all(max_rows=1, max_bytes=64 << 10) == [{'id': 0}]
         record = json.loads(evidence.read_text())
         assert record['pid'] != os.getpid()
-        assert any(worker['worker_process_id'] == record['pid'] and worker['allocation_id'] == record['allocation']
-                   and worker['boot_id'] == record['boot'] for worker in dataset.execution_metadata().diagnostics['workers'])
+        assert births[(record['allocation'],record['boot'])]['worker_process_id'] == record['pid']
         assert not run.request_shares._senders

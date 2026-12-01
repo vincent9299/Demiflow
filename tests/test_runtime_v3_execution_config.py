@@ -15,7 +15,7 @@ from demiflow.execution.contracts.request_shares import (
 from demiflow.execution.journal.dataflow_authority import DriverJournalService
 from demiflow.execution.journal.run_journal import RunJournal
 from demiflow.execution.pipeline.run_context import ExecutionConfig, RunContext
-from demiflow.execution.seal.sealed_plans import load_sealed_plan
+from demiflow.execution.seal.sealed_plans import load_execution_plan
 from demiflow.operator_llm.parser import parse_prompt_pack
 from demiflow.planning.dataflow_policy import resolve_runtime_policy
 from demiflow.secrets import Secret
@@ -114,7 +114,7 @@ def test_normal_actions_share_the_bound_run_configuration(tmp_path, monkeypatch)
         assert data.range(3).take(20) == [{'id': i} for i in range(3)]
         assert observed == [('action-1', run.request_shares), ('action-2', run.request_shares)]
         assert run.request_shares is not None and run.execution_binding[:3] == (run.ref.run_id, run.attempt, run.fence)
-        physical = load_sealed_plan(run.directory, 'action-1')['physical']
+        physical = load_execution_plan(run.directory, 'action-1')['physical']
         assert (physical.policy.worker_mode or 'process') == 'process'
         assert physical.policy.default_partitions == 3
         assert physical.policy.max_active_workers == 1
@@ -203,7 +203,8 @@ def test_unused_request_policy_has_no_second_ledger_and_applying_it_does_not_byp
         assert data.range(1).take(20) == [{'id': 0}]
         with pytest.raises(DataflowError, match='no bound request control sender'):
             data.from_items([{'item': 'value'}]).map_prompt('enrich',
-                config=parse_prompt_pack(PACK), inputs={'payload': 'item'}, output='answer').take(20)
+                config=parse_prompt_pack(PACK), inputs={'payload': 'item'}, output='answer',
+                request_policy='declared').take(20)
         assert len(native_server) == 0
         assert run.journal.execution_commits('action-2') == []
         assert run.journal.source_binding('action-2-dataflow-sealed') is None

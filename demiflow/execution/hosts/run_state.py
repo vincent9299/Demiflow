@@ -40,7 +40,7 @@ CREATE TABLE IF NOT EXISTS resource_allocations (
   spec TEXT NOT NULL, effective TEXT NOT NULL, deadline_ms INTEGER NOT NULL,
   phase TEXT NOT NULL, cleanup TEXT NOT NULL, terminal INTEGER NOT NULL,
   desired INTEGER NOT NULL, observation_revision INTEGER NOT NULL,
-  observed_at_ms INTEGER NOT NULL, document TEXT NOT NULL
+  observed_at_ms INTEGER NOT NULL, document TEXT NOT NULL, request_sender TEXT
 );
 CREATE TABLE IF NOT EXISTS resource_operations (
   scope_id TEXT NOT NULL, operation_id TEXT NOT NULL, kind TEXT NOT NULL,
@@ -391,7 +391,9 @@ class RunResourceState:
                                "evidence_ref": None, "placement": None,
                                "ownership": {"scope_owned": [allocation_id], "shared": []}}
                 validate_observation(observation)
-                db.execute("INSERT INTO resource_allocations VALUES (?,?,?,?,?,?,?,?,?,1,0,?,?)",
+                db.execute("INSERT INTO resource_allocations (allocation_id,scope_id,spec_hash,spec,effective,"
+                           "deadline_ms,phase,cleanup,terminal,desired,observation_revision,observed_at_ms,document) "
+                           "VALUES (?,?,?,?,?,?,?,?,?,1,0,?,?)",
                            (allocation_id, scope_id, worker["spec_hash"], document(immutable).decode(),
                             document(worker["effective"]).decode(), deadline_ms, "REQUESTED", "NONE", 0,
                             now_ms, document(observation).decode()))
