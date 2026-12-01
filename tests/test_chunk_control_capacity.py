@@ -54,7 +54,7 @@ def test_one_MiB_control_ceiling_keeps_ACK_readable_without_new_work(tmp_path, m
         assert run.journal.execution_commit(image.commit_id)['status'] == 'acked'
         assert run.limits['max_control_bytes'] == 1024**2
         with run.journal._connection() as db:
-            assert db.execute('PRAGMA page_count').fetchone()[0] == 256
+            assert 0 < db.execute('PRAGMA page_count').fetchone()[0] <= 256
             before = tuple(db.execute('SELECT * FROM ' + table).fetchall() for table in
                 ('runtime_resource_events', 'runtime_dataflow_objects', 'runtime_dataflow_settlements'))
         works = tuple(ex._phase_work_assignments.items())

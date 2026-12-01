@@ -388,11 +388,15 @@ class RunJournal:
                     # Preserve the caller's original ACK/UNKNOWN handling. A
                     # failed write never becomes success or physical cleanup.
                     if getattr(exc, 'sqlite_errorcode', None) == sqlite3.SQLITE_FULL:
-                        page_count = db.execute('PRAGMA page_count').fetchone()[0]
                         maximum = db.execute('PRAGMA max_page_count').fetchone()[0]
-                        if page_count >= maximum - 1:
+                        row = db.execute('SELECT document FROM runtime_identity').fetchone()
+                        page_size = db.execute('PRAGMA page_size').fetchone()[0]
+                        # SQLITE_FULL can roll back a multi-page statement or
+                        # the entire transaction before this handler runs.
+                        # Its surviving page_count is not the failed peak.
+                        if row is not None and maximum == json.loads(row[0])['limits']['max_control_bytes'] // page_size:
                             raise ExecutionBudgetExceeded('max_control_bytes',
-                                'Original control journal reached its fixed SQLite page capacity') from exc
+                                'Original control journal cannot grow within its fixed SQLite page capacity') from exc
                     raise
 
     def initialize(self, manifest, *, attempts=False):
