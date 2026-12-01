@@ -312,6 +312,12 @@ def make_image(projection, *, commit_id, source_vector, confirmed, model_binding
     consumed = consumed_work_ids(cut, drained_outputs, evidence)
     roots, completions = material_dependencies(cut, cut.chunk_frontiers, drained_outputs, evidence=evidence)
     roots.update(set(completions.values()) - evidence)
+    # The same ACK's drained-range verifier still compares exact terminal
+    # manifests, including inherited terminals absent from current contributors.
+    # Those are output material, unlike their obsolete compute input.
+    for value in projection.completions.values():
+        if value.chunk is not None and value.chunk.domain_id in projection.consumed_domains:
+            roots.update(value.sinks.values())
     roots.update(recovery_material_lower_bound(cut, values, source_vector, confirmed,
                                               consumed_work_ids=consumed))
     for key, value in projection.boundaries.items():
