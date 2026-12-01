@@ -194,6 +194,58 @@ def test_attribute_assignment_alias_retains_its_original_definition(repos):
                for i in violations(result, "common_domain_dependency")), result
 
 
+def test_literal_getattr_default_preserves_both_possible_definitions(repos):
+    candidate, policy, _, _, rules = repos
+    protected = policy.commit({gate.POLICY_PATH: json.dumps({**rules,
+        'allowed_edges': [*rules['allowed_edges'], [COMMON, 'demiflow.ports']]})})
+    good = candidate.commit({COMMON: "from . import ports\nNarrow = getattr(ports, 'Narrow', None)\n"})
+    assert check(repos, good, policy_commit=protected)['status'] == 'passed'
+    bad = candidate.commit({COMMON: "from . import ports, feature\nNarrow = getattr(ports, 'Narrow', feature.Nimbus)\n"})
+    result = check(repos, bad)
+    assert any(item['actual'] == 'demiflow.feature:Nimbus'
+               for item in violations(result, 'common_domain_dependency')), result
+
+
+@pytest.mark.parametrize('fault', [None, 'domain', 'mutate_table', 'replace_getter', 'shadow_importer'])
+def test_passive_manifest_facade_uses_fixed_original_definitions(repos, fault):
+    candidate, policy, _, _, rules = repos
+    path, table_path = 'demiflow/hostfacade.py', 'demiflow/_surface.py'
+    source = (ROOT / 'demiflow/execution/host/control.py').read_text()
+    target = 'demiflow.feature' if fault == 'domain' else 'demiflow.ports'
+    member = 'Nimbus' if fault == 'domain' else 'Narrow'
+    table = f"SURFACE = {{'exports': {{'control': {{'Narrow': ('{target}', '{member}')}}}}}}\n"
+    if fault == 'mutate_table':
+        table += "SURFACE['exports']['control']['Narrow'] = ('demiflow.feature', 'Nimbus')\n"
+    if fault == 'replace_getter':
+        source = source.replace('value = getattr(import_module(module), member)', 'value = custom_loader(module, member)')
+    if fault == 'shadow_importer':
+        source += 'import_module = lambda value: custom_loader(value)\n'
+    changed = candidate.commit({path: source, table_path: table, COMMON: 'from .hostfacade import Narrow\n'})
+    selected = {**rules, 'owners': {**rules['owners'], path: 'assembly', table_path: 'contract'},
+        'allowed_edges': [*rules['allowed_edges'], [path, 'demiflow._surface:SURFACE'],
+                          [path, 'demiflow.ports:Narrow'], [table_path, 'demiflow.ports']]}
+    protected = policy.commit({gate.POLICY_PATH: json.dumps(selected)})
+    result = check(repos, changed, policy_commit=protected)
+    if fault is None:
+        assert result['status'] == 'passed', result
+    elif fault == 'domain':
+        assert any(item['file'] == COMMON and item['actual'] == 'demiflow.feature:Nimbus'
+                   for item in violations(result, 'common_domain_dependency')), result
+    else:
+        assert any(item['file'] == COMMON for item in violations(result, 'unresolved_export')), result
+
+
+def test_destructured_exports_retain_literal_aliases_and_defined_values(repos):
+    candidate, _, _, _, _ = repos
+    defined = candidate.commit({CONTRACT: 'Narrow, _private = make_values()\n'})
+    assert check(repos, defined)['status'] == 'passed'
+    bad = candidate.commit({FIRST: 'from . import feature\nFarSide, _private = (feature.Nimbus, None)\n',
+                            COMMON: 'from .relay_second import Public\n'})
+    result = check(repos, bad)
+    assert any(item['file'] == COMMON and item['actual'] == 'demiflow.feature:Nimbus'
+               for item in violations(result, 'common_domain_dependency')), result
+
+
 def test_allowance_is_exact_to_source_and_actual_definition(repos):
     candidate, _, _, _, _ = repos
     bad = candidate.commit({COMMON: "from .ports import SomethingElse as Narrow\n",

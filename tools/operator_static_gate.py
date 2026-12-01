@@ -147,10 +147,15 @@ def _closed_export_value(node, bindings, budget, depth=0, evaluated=None):
     if depth >= _MAX_TRACE:
         raise ValueError('Export table exceeds the closed expression depth')
     evaluate = lambda item, env=bindings: _closed_export_value(item, env, budget, depth + 1, evaluated)
-    if isinstance(node, ast.Constant) and (type(node.value) is str or node.value is None):
+    if isinstance(node, ast.Constant) and (type(node.value) in (str, int, float, bool) or node.value is None):
         return node.value
     if isinstance(node, ast.Name) and node.id in bindings:
         return bindings[node.id]
+    if isinstance(node, ast.Subscript):
+        value, key = evaluate(node.value), evaluate(node.slice)
+        if type(value) is not dict or type(key) is not str or key not in value:
+            raise ValueError('Export projection requires a literal mapping key')
+        return value[key]
     if isinstance(node, (ast.Tuple, ast.List)):
         budget.admit('rows', len(node.elts))
         return tuple(evaluate(item) for item in node.elts)
@@ -318,6 +323,66 @@ def _proven_lazy_exports(meta, tree, budget):
     return exports, {node.lineno for node in getter_nodes if isinstance(node, ast.Call)}
 
 
+def _proven_manifest_exports(meta, tree, budget, load_literal):
+    """Prove the entire facade and its passive imported table from Git blobs."""
+    body = [node for node in tree.body if not (isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Constant) and type(node.value.value) is str)]
+    if len(body) != 6 or not isinstance(body[1], ast.ImportFrom):
+        return {}, set()
+    declaration = body[1]
+    if len(declaration.names) != 1 or declaration.names[0].asname is not None:
+        return {}, set()
+    symbol = declaration.names[0].name
+    if symbol in {'import_module', 'getattr', 'globals', 'tuple', 'set', 'sorted',
+                  'AttributeError', '_EXPORTS', '__all__', '__getattr__', '__dir__'}:
+        return {}, set()
+    if not isinstance(body[2], ast.Assign):
+        return {}, set()
+    projection = body[2].value
+    base = projection
+    while isinstance(base, ast.Subscript) and isinstance(base.slice, ast.Constant) and type(base.slice.value) is str:
+        base = base.value
+    if not isinstance(base, ast.Name) or base.id != symbol:
+        return {}, set()
+    expected = ast.parse('''from importlib import import_module
+from ._surface import SURFACE
+_EXPORTS = SURFACE
+__all__ = tuple(_EXPORTS)
+def __getattr__(name):
+    if name not in _EXPORTS:
+        raise AttributeError(name)
+    module, member = _EXPORTS[name]
+    value = getattr(import_module(module), member)
+    globals()[name] = value
+    return value
+def __dir__():
+    return sorted(set(globals()) | set(__all__))
+''').body
+    expected[1], expected[2].value = declaration, projection
+    if any(ast.dump(a, include_attributes=False) != ast.dump(b, include_attributes=False)
+           for a, b in zip(body, expected)):
+        return {}, set()
+    package = meta['module'] if meta['is_package'] else meta['module'].rpartition('.')[0]
+    origin = diag.relative_name(declaration.module, declaration.level, package)
+    if not _internal(origin):
+        return {}, set()
+    try:
+        values = _closed_export_value(projection, {symbol: load_literal(origin, symbol)}, budget)
+        if type(values) is not dict:
+            raise ValueError('Facade requires a literal export mapping')
+        exports = {}
+        for name, pair in values.items():
+            if (type(name) is not str or not _IDENTIFIER.fullmatch(name)
+                    or type(pair) is not tuple or len(pair) != 2
+                    or any(type(item) is not str for item in pair)
+                    or not _internal(pair[0]) or not _IDENTIFIER.fullmatch(pair[1])):
+                raise ValueError('Facade has an invalid literal target')
+            exports[name] = [Ref(*pair)]
+        return exports, {node.lineno for node in ast.walk(body[4]) if isinstance(node, ast.Call)}
+    except (ValueError, TypeError, KeyError):
+        return {}, set()
+
+
 @dataclass
 class Scope:
     parent: Scope | None = None
@@ -350,9 +415,17 @@ def _scopes(tree, package, modules, budget):
                 if alias.name != "*":
                     scope.bindings[alias.asname or alias.name].append(_from_ref(origin, alias.name, modules))
         elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
-            for target in node.targets if isinstance(node, ast.Assign) else (node.target,):
+            def bind(target, value):
                 if isinstance(target, ast.Name):
-                    scope.bindings[target.id].append(node.value)
+                    scope.bindings[target.id].append(value)
+                elif isinstance(target, (ast.Tuple, ast.List)):
+                    literal = isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts)
+                    for index, child in enumerate(target.elts):
+                        bind(child, value.elts[index] if literal else value)
+                elif isinstance(target, ast.Starred):
+                    bind(target.value, value)
+            for target in node.targets if isinstance(node, ast.Assign) else (node.target,):
+                bind(target, node.value)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
             if hasattr(node, "name"):
                 scope.bindings[node.name].append(None)
@@ -411,10 +484,13 @@ def _expression(expr, scope, modules, package, budget, visited=frozenset()):
         if any(ref.text in _DYNAMIC for ref in called):
             name = _literal_import(expr, package)
             return {Ref(name)} if name else set()
-        if (Ref("builtins", "getattr") in called and len(expr.args) == 2
+        if (Ref("builtins", "getattr") in called and len(expr.args) in (2, 3) and not expr.keywords
                 and isinstance(expr.args[1], ast.Constant) and type(expr.args[1].value) is str):
-            return {ref.attribute(expr.args[1].value, modules) for ref in
-                    _expression(expr.args[0], scope, modules, package, budget, visited)}
+            result = {ref.attribute(expr.args[1].value, modules) for ref in
+                      _expression(expr.args[0], scope, modules, package, budget, visited)}
+            if len(expr.args) == 3:
+                result.update(_expression(expr.args[2], scope, modules, package, budget, visited))
+            return result
     return set()
 
 
@@ -623,7 +699,7 @@ def _check_behavior(behavior, modules, exports, policy, findings, budget):
                     findings.add("operator_authority", path, line, target.text, expected, chain)
 
 
-def _collect_module(meta, tree, modules, budget, rows, exports, uses, behavior, policy, findings):
+def _collect_module(meta, tree, modules, budget, rows, exports, uses, behavior, policy, findings, load_literal):
     module = meta["module"]
     path = meta["path"]
     package = module if meta["is_package"] else module.rpartition(".")[0]
@@ -633,6 +709,8 @@ def _collect_module(meta, tree, modules, budget, rows, exports, uses, behavior, 
                                     _expression(value, root, modules, package, budget)})
                        for name, bindings in root.bindings.items()}
     lazy, proved = _proven_lazy_exports(meta, tree, budget)
+    if not lazy:
+        lazy, proved = _proven_manifest_exports(meta, tree, budget, load_literal)
     # Normal module attributes win over __getattr__; a table cannot relabel an
     # eagerly bound implementation as a harmless lazy contract.
     for name, targets in lazy.items():
@@ -677,6 +755,22 @@ def _scan(repository, fixed, policy, findings, budget):
     rows = {kind: [] for kind in ("static", "literal_dynamic", "symbols", "unresolved_dynamic")}
     exports, uses, behavior, proved_lazy = {}, [], [], set()
     with diag.GitReader(repository, ["cat-file", "--batch"], budget) as reader:
+        def load_literal(module, symbol):
+            meta = modules.get(module)
+            if meta is None:
+                raise ValueError('Missing passive declaration module')
+            kind, raw = reader.object(meta['oid'], budget.limits.blob_bytes)
+            if kind != 'blob' or len(raw) != meta['bytes']:
+                raise diag.DiagnosticError('git_protocol', 'Passive declaration differs from fixed tree')
+            bindings = {}
+            for node in diag.source_ast(meta, raw).body:
+                if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and type(node.value.value) is str:
+                    continue
+                if (not isinstance(node, ast.Assign) or len(node.targets) != 1
+                        or not isinstance(node.targets[0], ast.Name) or node.targets[0].id in bindings):
+                    raise ValueError('Imported export table is not a closed passive declaration')
+                bindings[node.targets[0].id] = _closed_export_value(node.value, bindings, budget)
+            return bindings[symbol]
         for meta in modules.values():
             if meta["path"] not in policy["owners"]:
                 findings.add("unclassified_file", meta["path"], 1, "no protected owner",
@@ -686,7 +780,7 @@ def _scan(repository, fixed, policy, findings, budget):
                 raise diag.DiagnosticError("git_protocol", "Source object does not match fixed tree")
             tree = diag.source_ast(meta, raw)
             diag.scan_source(meta, raw, modules, rows, budget, tree=tree, include_vendor=True)
-            proved_lazy.update(_collect_module(meta, tree, modules, budget, rows, exports, uses, behavior, policy, findings))
+            proved_lazy.update(_collect_module(meta, tree, modules, budget, rows, exports, uses, behavior, policy, findings, load_literal))
     for category in ("static", "literal_dynamic", "symbols", "unresolved_dynamic"):
         for row in rows[category]:
             # A guard spelled TYPE_CHECKING can be rebound by candidate source.
