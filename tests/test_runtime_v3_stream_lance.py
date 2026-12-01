@@ -25,15 +25,16 @@ def scopes(run):
 def test_when_and_output_ref_are_visible_only_from_original_confirmed_receipts(tmp_path):
     rows=[{'id':'a','value':1,'keep':True},{'id':'b','value':2,'keep':False},{'id':'c','value':3,'keep':True}]
     target=tmp_path/'out.lance'
-    with RunContext.start(tmp_path/'run') as run,data.local_execution():
-        result=data.from_items(rows).save_lance(target,schema=SCHEMA,key='id',stage='saved',max_batch=1,
-            when=lambda row:row['keep'],output_ref='snapshot').take_all(max_rows=1_000_000, max_bytes=1024**3)
+    spec=LanceWriteSpec(str(target),schema=SCHEMA,mode='create')
+    with RunContext.start(tmp_path/'run') as run,data.local_execution(batch_rows=1):
+        result=data.from_items(rows).write(spec,mode='create',commit_scope='batch',
+            when=lambda row:row['keep'],output_ref='snapshot').take_all(max_rows=3,max_bytes=65536)
         assert 'snapshot' not in result[1]
         assert [result[i]['snapshot']['version'] for i in (0,2)]==[1,2]
         assert lance.dataset(**result[0]['snapshot']).to_table().to_pylist()==[{'id':'a','value':1}]
         assert lance.dataset(**result[2]['snapshot']).to_table().to_pylist()==[{'id':'a','value':1},{'id':'c','value':3}]
         for key,declaration in scopes(run):
-            assert declaration['request']['records'] or declaration['request']['finish']
+            assert declaration['batch']['rows'] or declaration['batch']['finish']
             assert run.journal.execution_commits(key)[0]['status']=='acked'
         with run.journal._connection() as db:
             assert db.execute('SELECT count(*) FROM runtime_actions').fetchone()[0]==1

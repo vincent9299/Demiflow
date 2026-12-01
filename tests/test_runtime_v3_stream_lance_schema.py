@@ -4,6 +4,7 @@ import pyarrow as pa
 import pytest
 from demiflow import data
 from demiflow.execution.pipeline.run_context import RunContext
+from demiflow.lance.model import LanceWriteSpec
 
 
 @pytest.mark.parametrize('empty',[False,True])
@@ -18,9 +19,10 @@ def test_typed_passthrough_and_nullable_receipt(tmp_path,empty,output_ref):
     written_schema=pa.schema([schema.field('id'),schema.field('text')])
     expected=schema if output_ref is None else schema.append(pa.field(output_ref,
         pa.struct([pa.field('uri',pa.string()),pa.field('version',pa.int64())])))
-    with RunContext.start(tmp_path/'run') as run,data.local_execution():
-        saved=data.from_arrow(table).save_lance(tmp_path/'saved.lance',schema=written_schema,
-            key='id',stage='saved',max_batch=1,when=lambda row:row['keep'],output_ref=output_ref).materialize()
+    target=LanceWriteSpec(str(tmp_path/'saved.lance'),schema=written_schema,mode='create')
+    with RunContext.start(tmp_path/'run') as run,data.local_execution(batch_rows=1):
+        saved=data.from_arrow(table).write(target,mode='create',commit_scope='batch',
+            when=lambda row:row['keep'],output_ref=output_ref).materialize()
         try:
             assert saved.schema().equals(expected,check_metadata=True)
             batch=saved.take(10,format='pyarrow')

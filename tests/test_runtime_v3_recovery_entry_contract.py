@@ -12,7 +12,6 @@ from demiflow.execution.contracts.errors import ExecutionBudgetExceeded
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError, UnresolvedCommit
 from demiflow.execution.contracts.dataflow_errors import DataflowError, DataflowUnresolvedCommit
 from demiflow.execution.contracts.dataflow_failures import failure_payload, restore_failure
-from test_execution_recovery_entrypoints import FormalSink
 
 
 @pytest.fixture(autouse=True)
@@ -47,46 +46,50 @@ def test_plain_stream_seal_without_native_cut_does_not_authorize_recovery(tmp_pa
 @pytest.mark.parametrize('corrupt_marker',[False,True])
 def test_prepared_not_published_is_recoverable_only_with_matching_original_receipts(tmp_path,monkeypatch,corrupt_marker):
     from demiflow.execution.checkpoint import commit
-    inputs,calls=tmp_path/'inputs',tmp_path/'commits'
+    from test_graph_custom_write import FourMethod
+    inputs, target_path = tmp_path / 'inputs', tmp_path / 'target.json'
+    target = FourMethod(target_path)
     def observed(row):
-        with inputs.open('a') as output: output.write('row\n')
+        with inputs.open('a') as output:
+            output.write('row\n')
         return row
-    class Sink(FormalSink):
-        def commit(self,prepared,context):
-            with calls.open('a') as output: output.write('commit\n')
-            return super().commit(prepared,context)
-    class NeverPrepare(Sink):
-        def prepare(self,blocks,context):
-            pytest.fail('prepared original input must never be recalculated')
-    def execute(sink): data.from_items([{'x':1}]).map(observed).write_datasink(sink)
-    class Interrupted(Exception): pass
-    def interrupt(name,commit_id):
-        if name=='after_prepared': raise Interrupted()
-    with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path/'run') as run:
-            reference=run.ref
+    def execute():
+        return data.from_items([{'x': 1}]).map(observed).write(target, mode='write').run()
+    def interrupt(name, commit_id):
+        if name == 'after_prepared' and Path(str(target_path) + '.prepared').exists():
+            raise RuntimeError('prepared original interrupted')
+    with pytest.raises((RuntimeError, DataflowError), match='prepared original interrupted'):
+        with RunContext.start(tmp_path / 'run') as run, data.local_execution(workers=2, worker_mode='thread'):
+            reference = run.ref
             with monkeypatch.context() as patch:
-                patch.setattr(commit,'fault_point',interrupt)
-                execute(Sink())
-    journal=RunJournal(reference.directory)
-    fact=journal.execution_commits('action-1')[0]
-    assert fact['status']=='prepared' and not fact['receipts'] and not calls.exists()
+                patch.setattr(commit, 'fault_point', interrupt)
+                execute()
+    journal = RunJournal(reference.directory)
+    with journal._connection() as db:
+        scope, = [row[0] for row in db.execute('SELECT scope_id FROM runtime_commit_scopes')]
+    fact = journal.latest_execution_commit(scope)
+    assert fact['status'] == 'prepared' and not fact['receipts'] and not target_path.exists()
+    events = Path(str(target_path) + '.events')
+    assert events.read_text().splitlines() == ['prepare']
     if corrupt_marker:
-        prepared=fact['prepared']['sinks']['write_datasink']
-        marker=Path(reference.directory)/'materializations/dataflow-sinks/write_datasink/.receipts'/f"{fact['commit_id']}.json"
-        marker.parent.mkdir(parents=True,exist_ok=True)
-        marker.write_text(json.dumps({'commit_id':'0'*64,'sink_id':'write_datasink','status':'committed',
-            'data':{'ref':prepared['ref'],'rows':prepared['rows'],'bytes':prepared['bytes']}}))
-        with pytest.raises(DataflowUnresolvedCommit,match='identity differs'):
-            with RunContext.resume(reference): execute(NeverPrepare())
-        assert journal.execution_commits('action-1')[0]==fact and not calls.exists()
+        marker = Path(str(target_path) + '.receipt')
+        marker.write_text(json.dumps({'commit_id': '0' * 64, 'sink_id': target.sink_id,
+            'status': 'committed', 'data': {'written_rows': 1, 'target': str(target_path)}}))
+        with pytest.raises((DataflowError, UnresolvedCommit), match='UNKNOWN_EFFECT|identity differs'):
+            with RunContext.resume(reference), data.local_execution(workers=2, worker_mode='thread'):
+                execute()
+        assert journal.latest_execution_commit(scope) == fact and not target_path.exists()
+        assert events.read_text().splitlines() == ['prepare']
     else:
-        with RunContext.resume(reference): execute(NeverPrepare())
-        completed=journal.execution_commits('action-1')[0]
-        assert completed['status']=='acked'
-        assert completed['receipts']['write_datasink']['data']['native_receipt']['data']['written_rows']==1
-        assert calls.read_text().splitlines()==['commit']
-    assert inputs.read_text().splitlines()==['row']
+        with RunContext.resume(reference), data.local_execution(workers=2, worker_mode='thread'):
+            result = execute()
+        completed = journal.latest_execution_commit(scope)
+        assert completed['status'] == 'acked'
+        assert completed['receipts'][target.sink_id]['data']['written_rows'] == 1
+        assert len(result.write_receipts) == 1
+        assert json.loads(target_path.read_text()) == [{'x': 1}]
+        assert events.read_text().splitlines() == ['prepare', 'commit']
+    assert inputs.read_text().splitlines() == ['row']
 
 
 @pytest.mark.parametrize('error',[UnresolvedCommit('inspect evidence absent'),
