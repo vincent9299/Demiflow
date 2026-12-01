@@ -36,11 +36,6 @@ class _DatasetAction:
 
 
 @dataclass(frozen=True)
-class Count(_DatasetAction):
-    pass
-
-
-@dataclass(frozen=True)
 class Materialize(_DatasetAction):
     pass
 
@@ -81,17 +76,6 @@ def validate_take_all(max_rows, max_bytes):
 
 
 @dataclass(frozen=True)
-class RequireColumns(_DatasetAction):
-    columns: list[str]
-    exact: bool
-
-
-@dataclass(frozen=True)
-class Aggregate(_DatasetAction):
-    aggregates: tuple[AggregateFnV2, ...]
-
-
-@dataclass(frozen=True)
 class IterRows(_DatasetAction):
     pass
 
@@ -103,52 +87,6 @@ class IterBatches(_DatasetAction):
     batch_format: str | None
     normalized_format: str
     drop_last: bool
-
-
-@dataclass(frozen=True)
-class Schema(_DatasetAction):
-    fetch_if_missing: bool
-
-
-@dataclass(frozen=True)
-class Columns(_DatasetAction):
-    fetch_if_missing: bool
-
-
-@dataclass(frozen=True)
-class SizeBytes(_DatasetAction):
-    pass
-
-
-@dataclass(frozen=True)
-class WriteDatasink(_DatasetAction):
-    sink: Datasink
-    native_options: NativeOptions | None
-
-
-@dataclass(frozen=True)
-class WriteLance(_DatasetAction):
-    spec: LanceWriteSpec
-    native_options: NativeOptions | None
-
-
-@dataclass(frozen=True)
-class WriteFile(_DatasetAction):
-    format: Literal['parquet', 'json', 'csv']
-    path: str
-    options: Mapping[str, Any]
-    native_options: NativeOptions | None
-
-
-@dataclass(frozen=True)
-class RunStream(_DatasetAction):
-    on_progress: Callable[..., Any] | None
-    on_drain: Callable[..., Any] | None
-    log_every: int
-    cancellation: Any
-    stall_timeout: float | None
-    stop_file: Any
-    source_batch_size: int | None
 
 
 @dataclass(frozen=True)
@@ -178,16 +116,12 @@ class Run(_DatasetAction):
                 raise TypeError("run callbacks must be callable")
 
 
-ActionSpec = (
-    Count | Materialize | Take | TakeAll | RequireColumns |
-    Aggregate | IterRows | IterBatches | Schema | Columns |
-    SizeBytes | WriteDatasink | WriteLance | WriteFile | RunStream | Run
-)
+ActionSpec = Materialize | Take | TakeAll | IterRows | IterBatches | Run
 
 
 # Native schema, batch and aggregate values retain their backend-defined types.
 # The overloads retain precise returns for actions with a common value contract.
-ActionResult: TypeAlias = "int | list[object] | list[dict[str, Any]] | Iterator[object] | MaterializedHandle | LanceWriteReceipt | StreamStats | RunResult | object | None"
+ActionResult: TypeAlias = "list[object] | Iterator[object] | MaterializedHandle | RunResult | object"
 
 
 class ExecutionPort(Protocol):
@@ -195,23 +129,13 @@ class ExecutionPort(Protocol):
     @overload
     def execute(self, request: Run) -> RunResult: ...
     @overload
-    def execute(self, request: Count | SizeBytes) -> int: ...
-    @overload
     def execute(self, request: TakeAll) -> list[object]: ...
-    @overload
-    def execute(self, request: RequireColumns | WriteDatasink | WriteFile) -> None: ...
-    @overload
-    def execute(self, request: Columns) -> list[str] | None: ...
     @overload
     def execute(self, request: Materialize) -> MaterializedHandle: ...
     @overload
     def execute(self, request: IterRows | IterBatches) -> Iterator[object]: ...
     @overload
-    def execute(self, request: WriteLance) -> LanceWriteReceipt: ...
-    @overload
-    def execute(self, request: RunStream) -> StreamStats: ...
-    @overload
-    def execute(self, request: Take | Schema | Aggregate) -> Any: ...
+    def execute(self, request: Take) -> Any: ...
     def execute(self, request: ActionSpec) -> ActionResult: ...
     def prepare_input(self, request: InputSpec) -> MaterializedHandle: ...
     def schema(self, source: SourcePlan, plan: LogicalPlan) -> Any | None: ...
@@ -220,7 +144,6 @@ class ExecutionPort(Protocol):
     def execution_metadata(self, source: SourcePlan, plan: LogicalPlan) -> ExecutionMetadata | None: ...
     def operator_llm_usage(self) -> dict[str, int]: ...
     def close(self) -> None: ...
-
 
 
 class PlanView(Protocol):

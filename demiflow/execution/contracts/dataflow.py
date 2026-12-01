@@ -112,11 +112,7 @@ NATIVE_JOURNAL_OPERATIONS = frozenset({
 _PROGRAM_KINDS = frozenset({"source", "callable", "aggregate", "sink", "native"})
 _ACTION_PROGRAM_KINDS = frozenset({"aggregate", "sink"})
 _EXECUTION_STATES = frozenset({"preparing", "running", "draining", "succeeded", "failed", "cancelled"})
-_ACTION_KINDS = frozenset({
-    "take", "take_all", "iter_rows", "iter_batches", "count", "aggregate",
-    "schema", "columns", "size_bytes", "materialize", "write_datasink", "write_lance",
-    "write_file", "run_stream", "run",
-})
+_ACTION_KINDS = frozenset({"take", "take_all", "iter_rows", "iter_batches", "materialize", "run"})
 
 
 def _err(message: str) -> DataflowError:
@@ -2623,8 +2619,8 @@ class ActionRequest:
                 validate_take_all(arguments.get("max_rows"), arguments.get("max_bytes"))
         except ValueError as exc:
             raise _err(str(exc)) from exc
-        if self.sink is not None and not isinstance(self.sink, Datasink):
-            raise _err("ActionRequest.sink must be a Datasink")
+        if self.sink is not None or self.programs:
+            raise _err("Consumer actions cannot carry terminal sink or aggregate programs; declare operators")
         object.__setattr__(self, "programs", _tuple(self.programs, "ActionRequest.programs", lambda v, l: _is_action_program(v, l)))
         _enum(self.provider, "ActionRequest.provider", WORKER_PROVIDERS)
         if not isinstance(self.execution, ActionExecutionInputs):

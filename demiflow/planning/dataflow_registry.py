@@ -52,16 +52,7 @@ _TERMINALS_TABLE: tuple[tuple[str, str, str], ...] = (
     ("take_all", _TERMINALS + "collect_rows", "rows"),
     ("iter_rows", _TERMINALS + "iterate_rows", "row_iterator"),
     ("iter_batches", _TERMINALS + "iterate_batches", "batch_iterator"),
-    ("count", _TERMINALS + "collect_rows", "scalar"),
-    ("aggregate", _TERMINALS + "collect_rows", "scalar"),
-    ("schema", _TERMINALS + "inspect_result", "schema"),
-    ("columns", _TERMINALS + "inspect_result", "columns"),
-    ("size_bytes", _TERMINALS + "inspect_result", "scalar"),
     ("materialize", _TERMINALS + "materialized_handle", "materialized"),
-    ("write_datasink", _TERMINALS + "write_result", "write_result"),
-    ("write_lance", _TERMINALS + "write_result", "write_result"),
-    ("write_file", _TERMINALS + "write_result", "write_result"),
-    ("run_stream", _TERMINALS + "iterate_rows", "row_iterator"),
     ("run", _TERMINALS + "run_result", "run_result"),
 )
 

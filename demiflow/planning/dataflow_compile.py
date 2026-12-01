@@ -922,10 +922,6 @@ class _Capture:
         semantic = {"kind": request.kind, "arguments": _plain(request.arguments)}
         budget = terminal_budget(request, self.nodes, producer, bounds=self.bounds, semantic=semantic)
         configuration = budget.configuration
-        if request.kind == "aggregate":
-            from ..data.aggregate import Count, Sum
-            if request.programs and all(type(program.value) in (Count, Sum) for program in request.programs):
-                configuration = {**configuration, "integer_aggregate_blocks": True}
         kernel = KernelSpec(
             kind=request.kind, implementation_ref=None, configuration=configuration,
             inputs=(replace(_input_port("main", request.kind), requirement='finite_complete')
@@ -945,9 +941,6 @@ class _Capture:
                 self._bind_report(index, key)
         self._add_edge(producer, "main", index, "main")
         programs = list(request.programs)
-        if request.kind == "aggregate":
-            programs = [ActionProgram(name="aggregates", kind="aggregate",
-                                      value=tuple(p.value for p in programs))]
         if request.sink is not None:
             programs.append(ActionProgram(name="sink", kind="sink", value=request.sink))
         for program in programs:
@@ -1164,10 +1157,6 @@ def capture_graph(request: ActionRequest | None, *, bounds: Bounds, inputs=None,
     return compiled
 
 
-def is_materialized_count(request):
-    """The declaration alone determines eligibility. Source integrity belongs to the reader."""
-    return (request.kind == "count" and type(request.source) is MaterializedSource
-            and not request.plan.operations)
 
 
 def lower_action(request: ActionRequest | None, *, bounds: Bounds, inputs=None, on_compiled=None,
@@ -1189,8 +1178,6 @@ def lower_action(request: ActionRequest | None, *, bounds: Bounds, inputs=None, 
     definition = terminal_registry().get(request.kind)
     if definition is None:
         raise _error("UNSUPPORTED_CAPABILITY", "terminal kind is not registered: " + request.kind)
-    if request.kind == "write_datasink" and request.sink is None:
-        raise _error("INVALID_CONTRACT", "write terminal requires a registered sink declaration")
     return capture_graph(request, bounds=bounds, inputs=inputs, on_compiled=on_compiled,
                          _configuration_purpose=_configuration_purpose)
 

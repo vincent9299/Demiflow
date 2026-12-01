@@ -348,7 +348,7 @@ def write_registered_table(
 ) -> tuple[DatasetRef, int, bool]:
     """把 ``rows_factory`` 的行写为一张 Lance 表，登记并返回引用、行数与是否重放。
 
-    组合原生 write_lance 的 RunJournal 提交／重放契约与 catalog 登记；schema 显式
+    组合图内 write(...).run() 的 RunJournal 提交／重放契约与 catalog 登记；schema 显式
     传入（本层不持有任何业务 schema 集合）。行工厂必须是零参可重入迭代器
     （重放时读取原生已确认回执，不再执行工厂）。
 

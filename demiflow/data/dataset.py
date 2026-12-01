@@ -80,7 +80,7 @@ class Dataset:
     """A lazy source and immutable transformation plan.
 
     Source and transform methods build a plan; terminal actions such as
-    ``take``, ``take_all``, ``materialize``, and ``write_*`` execute
+    ``take``, ``take_all``, ``iter_rows``, ``iter_batches``, ``materialize``, and ``run`` execute
     it. Multiple actions on the same non-materialized Dataset may execute the
     full upstream plan repeatedly, including external reads, Python callables,
     and Operator LLM requests. Use ``materialize()`` when computed rows must be
@@ -314,51 +314,6 @@ class Dataset:
         ))
         return Dataset(source, LogicalPlan(), self._executor)
 
-    @_flow_api("checkpoint", datasets=("self",), execution="action")
-    def checkpoint(self, path, *, version):
-        """Retired facade; execution-owned recovery uses the platform RunRef."""
-        from demiflow.execution.compiler_support.capabilities import require_action
-        require_action('checkpoint')
-
-    @_flow_api("checkpoint_async", datasets=("self",), execution="action")
-    async def checkpoint_async(self, path, *, version):
-        """Retired facade; reject before dispatching a worker thread."""
-        from demiflow.execution.compiler_support.capabilities import require_action
-        require_action('checkpoint_async')
-        import asyncio
-        return await asyncio.to_thread(self.checkpoint, path, version=version)
-
-    @_flow_api("checkpoint_lance", datasets=("self",), execution="action")
-    def checkpoint_lance(
-        self, uri: str, *, schema, fingerprint: str,
-        storage_options: Optional[Mapping[str, str]] = None,
-        max_rows_per_batch: int = 8192,
-    ) -> "Dataset":
-        """Retired facade; execution-owned recovery uses the platform RunRef."""
-        from demiflow.execution.compiler_support.capabilities import require_action
-        require_action('checkpoint_lance')
-        from ..lance.checkpoint import checkpoint_lance
-        return checkpoint_lance(
-            self, uri, schema=schema, fingerprint=fingerprint,
-            storage_options=storage_options,
-            max_rows_per_batch=max_rows_per_batch,
-        )
-
-    @_flow_api("checkpoint_lance_async", datasets=("self",), execution="action")
-    async def checkpoint_lance_async(
-        self, uri: str, *, schema, fingerprint: str,
-        storage_options: Optional[Mapping[str, str]] = None,
-        max_rows_per_batch: int = 8192,
-    ) -> "Dataset":
-        """Retired facade; reject before dispatching a worker thread."""
-        from demiflow.execution.compiler_support.capabilities import require_action
-        require_action('checkpoint_lance_async')
-        import asyncio
-        return await asyncio.to_thread(
-            self.checkpoint_lance, uri, schema=schema, fingerprint=fingerprint,
-            storage_options=storage_options,
-            max_rows_per_batch=max_rows_per_batch,
-        )
 
     @_flow_api("map", datasets=("self",), callable="fn")
     def map(
@@ -864,7 +819,6 @@ class Dataset:
         if any(type(v) is not int or v < 1 for v in limits): raise ValueError('Concurrency/size limits must be positive integers')
 
 
-
     def admit_rows(self, *, path, key, unique_on=(), quotas=(), output='admission', when=None,
                    max_entries=100000, max_key_bytes=16384, max_disk_bytes=256*1024**2,
                    queue_depth=1):
@@ -990,46 +944,6 @@ class Dataset:
         return self._executor.execute(_actions.Run(
             self._source, self._plan, on_progress, on_drain, log_every,
             cancellation, stall_timeout, stop_file))
-
-    @_flow_api("run_stream", datasets=("self",), execution="action")
-    def run_stream(
-        self,
-        *,
-        on_progress=None,
-        on_drain=None,
-        log_every: int = 0,
-        cancellation=None,
-        queue_factory=None,
-        stall_timeout: Optional[float] = None,
-        stop_file=None,
-        source_batch_size=None,
-        checkpoint=None,
-    ):
-        """驱动含 map_async 或显式流式 map 策略的计划至完成。
-
-        同步入口（内部自建事件循环；不要再包在 asyncio.run 里调用）。
-        stop_file 出现时停止新投喂，并按 ServiceStopped 收尾已发出的原生模型请求。
-        返回 StreamStats（per-stage 计数 + 认缺归集）。on_progress(stats)
-        在首级每消费 log_every 行时回调（同步/异步皆可）；on_drain(stats)
-        收尾钩子在完成与 Ctrl-C/异常路径都执行——钩子内必须落盘的同步
-        写放最前（await 段在中断路径可能被取消截断，契约见 stream.py）。
-        """
-        if checkpoint is not None:
-            from demiflow.execution.contracts.recovery_contract import RecoveryContractError
-            raise RecoveryContractError('Explicit checkpoint mode is retired; use RunContext recovery')
-        if queue_factory is not None:
-            from ..errors import UnsupportedExecutionOptionError
-            raise UnsupportedExecutionOptionError('worker exchange queues are owned by the unified engine')
-        if source_batch_size is not None and (type(source_batch_size) is not int or not 1 <= source_batch_size <= 256):
-            raise ValueError('source_batch_size must be 1..256')
-        from demiflow.planning.dataflow_compile import validate_stream_plan
-        validate_stream_plan(self._plan, source=self._source)
-        from ..planning.dataflow_declaration import validate_native_operation
-        validate_native_operation("run_stream", configuration={"action": "run_stream"}, bindings={})
-        return self._executor.execute(_actions.RunStream(
-            self._source, self._plan, on_progress, on_drain, log_every, cancellation,
-            stall_timeout, stop_file, source_batch_size,
-        ))
 
 
     def map_batches(
@@ -1919,17 +1833,6 @@ class Dataset:
         """Collect a complete bounded result, or raise if either limit is exceeded."""
         return self._executor.execute(_actions.TakeAll(self._source, self._plan, max_rows, max_bytes))
 
-    @_flow_api('require_columns', datasets=('self',), role='action', execution='action')
-    def require_columns(self, columns: list[str], *, exact: bool = True) -> None:
-        """Require an exact set (or subset) of columns before later actions.
-
-        This checks names, not physical types or row values. Use on the fixed
-        input before projection when newly added source fields must be rejected.
-        Fetching a computed Dataset schema follows the backend's normal behavior.
-        """
-        from .flow_contract import normalize_arguments
-        arguments = normalize_arguments('require_columns', 'action', dict(columns=columns, exact=exact))
-        return self._executor.execute(_actions.RequireColumns(self._source, self._plan, arguments['columns'], exact))
 
     @_flow_api('count', datasets=('self',), version=2)
     def count(self) -> Dataset:
@@ -2056,33 +1959,6 @@ class Dataset:
         """
         return self._executor.schema(self._source, self._plan)
 
-    def columns(self, fetch_if_missing: bool = True) -> list[str] | None:
-        """Return known column names, fetching source metadata when requested."""
-        if not fetch_if_missing:
-            return self._executor.columns(self._source, self._plan, fetch_if_missing=False)
-        return self._executor.execute(_actions.Columns(self._source, self._plan, fetch_if_missing))
-
-    def size_bytes(self) -> int:
-        """Execute or inspect the plan as required to return its estimated size in bytes."""
-        return self._executor.execute(_actions.SizeBytes(self._source, self._plan))
-
-    def stats(self) -> str:
-        """Return backend execution statistics for this Dataset plan."""
-        return self._executor.stats(self._source, self._plan)
-
-    def execution_metadata(self):
-        """Return backend-native execution metadata; Candidate code should not use this internal diagnostic surface."""
-        return self._executor.execution_metadata(self._source, self._plan)
-
-    def write_datasink(
-        self, datasink: Datasink, *, backend_options=None,
-    ) -> None:
-        """Execute the lazy plan through a formal Datasink."""
-        from demiflow.execution.contracts.recovery_contract import RecoveryContractError
-        if not callable(getattr(datasink, 'recovery_identity', None)):
-            raise RecoveryContractError('A durable Datasink needs its immutable recovery_identity')
-        native = parse_native_options(backend_options, family='sink')
-        return self._executor.execute(_actions.WriteDatasink(self._source, self._plan, datasink, native))
 
     def write(self, target, *, mode: str, commit_scope: str = "whole",
               request_policy: str | None = None) -> Dataset:
@@ -2099,76 +1975,6 @@ class Dataset:
             raise ValueError("Dataset.write request_policy must be a nonempty reference")
         operation = WriteOp(target, mode, commit_scope, request_policy)
         return Dataset(self._source, self._plan.append(operation), self._executor, self._stages)
-
-    def write_lance(
-        self, uri: str, *, expected_version: int | None = None,
-        storage_options: Mapping[str, str] | None = None,
-        mode: str = "append", schema=None,
-        on=None, update_columns=None, when_not_matched=None, return_receipt=False,
-        backend_options=None,
-    ):
-        """将 Dataset 以追加、覆盖或部分列 merge 提交到 Lance。
-
-        ``mode='create'`` 只创建不存在的表，原子拒绝已存在的表，不接受 expected_version。
-        ``mode='append'`` 保留默认的创建/追加行为，已有表要求 schema 一致；
-        ``mode='overwrite'`` 用本次数据及 schema 替换当前内容，旧版本仍可读取。
-        显式 ``schema`` 约束 Arrow 类型，并允许无数据时创建或覆盖为空表；
-        无 schema 的空输入仍报错。``expected_version`` 在提交时检查并发冲突；
-        compare-and-append 仍要求至少一行。返回值为 ``None``，提交结果不确定时
-        抛出带回执的 ``LanceWriteError``，不自动重试或去重。
-        这是同步 Dataset 的终结动作；异步算子仍通过 ``run_stream()`` 执行。
-
-        ``mode='merge'`` 按 ``on`` 主键更新已有表，只更新输入中的非主键列；
-        ``update_columns`` 可显式限定列，输入多列或缺列时报错。未提交列保留，
-        显式 null 清空。键要求唯一且非空。``when_not_matched`` 默认 error，
-        也可 ignore 或 insert；插入时省略的目标列为 null。新增字段须先使用
-        ``data.add_lance_columns``。整个 Dataset 一次提交，不按 worker 提交。
-        ``return_receipt=True`` 返回含实际固定版本的写入回执，默认仍返回 None。
-        """
-        from ..lance.model import LanceWriteSpec
-
-        spec = LanceWriteSpec(
-            uri=uri, expected_version=expected_version,
-            storage_options=storage_options, mode=mode, schema=schema,
-            on=on or (), update_columns=update_columns, when_not_matched=when_not_matched,
-        )
-        native = parse_native_options(backend_options, family="sink")
-        receipt = self._executor.execute(_actions.WriteLance(self._source, self._plan, spec, native))
-        return receipt if return_receipt else None
-
-    def _write_file(
-        self, format_name: str, path: str, options: Mapping[str, Any],
-    ) -> None:
-        options = dict(options)
-        native = options.pop("_demiflow_native_options", None)
-        return self._executor.execute(_actions.WriteFile(self._source, self._plan, format_name, path, options, native))
-
-    def write_parquet(
-        self, path: str, *, filesystem=None, backend_options=None, **options: Any,
-    ) -> None:
-        """Execute and write rows to a backend-native Parquet output location; returns None."""
-        _write_options(options, filesystem, backend_options)
-        self._write_file("parquet", path, options)
-
-    def write_json(
-        self, path: str, *, filesystem=None, backend_options=None, **options: Any,
-    ) -> None:
-        """Write rows as JSON Lines to a backend-native output location.
-
-        This terminal action returns ``None``. Local and Ray Core use the same
-        native file sink and commit protocol. Dataset row fields become
-        top-level JSON record fields; select required conclusion fields directly
-        instead of wrapping them in an extra container field.
-        """
-        _write_options(options, filesystem, backend_options)
-        self._write_file("json", path, options)
-
-    def write_csv(
-        self, path: str, *, filesystem=None, backend_options=None, **options: Any,
-    ) -> None:
-        """Execute and write rows to a backend-native CSV output location; returns None."""
-        _write_options(options, filesystem, backend_options)
-        self._write_file("csv", path, options)
 
 
 class MaterializedDataset(Dataset):
@@ -2191,10 +1997,6 @@ class MaterializedDataset(Dataset):
 
     def __exit__(self, *_):
         self.release()
-
-    def num_blocks(self) -> int:
-        """Return the number of pinned blocks in this current-run materialized Dataset."""
-        return int(self._source.handle.num_blocks())
 
 
 def _write_options(options, filesystem, backend_options):

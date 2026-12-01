@@ -191,7 +191,6 @@ def test_mixed_values_do_not_invent_table_columns(provider, tmp_path, reverse):
         assert saved._source.handle._schema is None
         assert saved._source.handle.declared_schema is None
         assert saved.schema() is None
-        assert saved.columns(fetch_if_missing=False) is None
         with RunContext.start(tmp_path / 'read', limits=LIMITS):
             _assert_rows(saved.take_all(max_rows=1_000_000, max_bytes=1024**3), values)
             _assert_rows(saved.map(_box, fn_kwargs={'expected_tree': str(ROOT)}).take_all(max_rows=1_000_000, max_bytes=1024**3),
@@ -199,9 +198,6 @@ def test_mixed_values_do_not_invent_table_columns(provider, tmp_path, reverse):
         with RunContext.start(tmp_path / 'schema', limits=LIMITS) as run:
             assert saved.schema() is None
             assert run.position == 0
-        with pytest.raises(DataflowError, match='requires mapping rows'):
-            with RunContext.start(tmp_path / 'columns', limits=LIMITS):
-                saved.columns()
     finally:
         saved.release()
 

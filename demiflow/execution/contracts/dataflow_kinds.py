@@ -55,12 +55,12 @@ TYPED = "typed"
 NATIVE = "native"
 
 # Authoring aliases only affect admission, not the declared operation.kind.
-# The two declaration-only names are not additional runtime kernel registrations.
+# Declaration-only names are not additional runtime kernel registrations.
 NATIVE_DECLARATION_ALIASES = MappingProxyType({
     "embeddings": "embedding", "lookup": "lance_lookup", "prepend": "stream_prepend",
     "read_object": "read_local_object", "admit": "deduplicate",
 })
-NATIVE_DECLARATION_ONLY = frozenset({"cache", "run_stream"})
+NATIVE_DECLARATION_ONLY = frozenset({"cache"})
 
 # Kernel families. The kernel factory admits a kind that is in at least one.
 FAMILIES = ("unary", "batch", "model", "relational", "ordering", "aggregate", "stream_group", "write")

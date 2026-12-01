@@ -386,7 +386,7 @@ def _tree_binding():
 
 # --- T001 open_terminal ----------------------------------------------------
 def test_t001():
-    for kind in ("take", "iter_rows", "count", "write_datasink"):
+    for kind in ("take", "take_all", "iter_rows", "iter_batches", "materialize", "run"):
         ex = make_execution(kind=kind)
         handle = terminals.open_terminal(ex.request, execution=ex)
         assert isinstance(handle, handles.RuntimeActionHandle)
@@ -543,30 +543,21 @@ def test_t007():
     schema = {"columns": [{"name": "a"}, {"name": "b"}]}
     res = TerminalResult(write_receipts={}, kind="schema", rows=None, scalar=schema, result_ref=None,
                          write_result=None, complete=True, completion="source_exhausted")
-    ex = make_execution(result=res, kind="schema", arguments={"fetch_if_missing": False})
-    handle = open_handle(ex)
+    # The historical decoder receives an already confirmed value. It cannot
+    # reopen a retired schema/columns action through the terminal registry.
+    handle = types.SimpleNamespace(result=lambda: res)
     assert terminals.inspect_result(handle, kind="schema") == schema
     assert terminals.inspect_result(handle, kind="columns") == ["a", "b"]
-    handle.close()
 
-    # unknown schema with fetch_if_missing=False is not guessed as an empty table
     unknown = TerminalResult(write_receipts={}, kind="schema", rows=None, scalar=None, result_ref=None,
                              write_result=None, complete=True, completion="source_exhausted")
-    exu = make_execution(result=unknown, kind="schema", arguments={"fetch_if_missing": False})
-    hu = open_handle(exu)
-    assert terminals.inspect_result(hu, kind="schema") is None
-    hu.close()
-
-    # unexecuted stats are explicit, not a silent empty success (stats is an
-    # inspect kind; the producing terminal is aggregate)
-    exs = make_execution(result=TerminalResult(write_receipts={}, kind="aggregate", rows=None, scalar=None,
-                         result_ref=None, write_result=None, complete=True,
-                         completion="source_exhausted"), kind="aggregate")
-    hs = open_handle(exs)
+    handle = types.SimpleNamespace(result=lambda: unknown)
+    assert terminals.inspect_result(handle, kind="schema") is None
     with pytest.raises(DataflowError) as ei:
-        terminals.inspect_result(hs, kind="stats")
+        terminals.inspect_result(handle, kind="stats")
     assert ei.value.code == "INVALID_CONTRACT"
-    hs.close()
+    with pytest.raises(DataflowError, match='unknown terminal'):
+        open_handle(make_execution(result=unknown, kind="schema"))
 
 
 

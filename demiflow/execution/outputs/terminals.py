@@ -130,7 +130,6 @@ def collect_rows(handle: "ActionHandle", *, limit: "int | None", bounds: "Bounds
                 del record, row
                 if not verify_complete and len(rows) == maximum_rows:
                     if hasattr(handle._execution, "satisfy_terminal"):
-                        handle._execution.satisfy_terminal()
                         if isinstance(handle, RuntimeActionHandle):
                             # End the original reader first: its suspended yield
                             # and partial block still own native input views.
@@ -139,6 +138,7 @@ def collect_rows(handle: "ActionHandle", *, limit: "int | None", bounds: "Bounds
                             records.close()
                             records = None
                         else:
+                            handle._execution.satisfy_terminal()
                             handle.result()
                     break
             if verify_complete:
@@ -631,19 +631,8 @@ def deliver_action_result(request, handle, *, bounds):
         return collect_rows(handle, limit=arguments["max_rows"], max_bytes=arguments["max_bytes"],
                             bounds=bounds, verify_complete=True)
     result = handle.result()
-    if request.kind == "count":
-        return result.scalar
-    if request.kind == "aggregate":
-        import base64
-        from demiflow.execution.contracts import state_codec
-        return state_codec.loads(base64.b64decode(result.scalar["typed_result"]),
-                                 max_bytes=bounds.max_state_bytes)
     if request.kind == "materialize":
         return materialized_handle(result, execution=handle._execution)
-    if request.kind in {"write_datasink", "write_lance", "write_file"}:
-        return write_result(result, kind=request.kind)
-    if request.kind in {"schema", "columns", "size_bytes"}:
-        return inspect_result(handle, kind=request.kind)
     return result
 
 

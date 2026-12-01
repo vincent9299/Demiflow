@@ -13,7 +13,7 @@ from demiflow.execution.journal.stream import StreamStats
 
 
 def run_stream_action(request, *, on_progress=None, on_drain=None, log_every=0,
-                      cancellation=None, stall_timeout=None, stop_file=None):
+                      cancellation=None, stall_timeout=None, stop_file=None, _check_declaration=None):
     """Return original TerminalResult; callbacks retain driver-only StreamStats."""
     if type(log_every) is not int or log_every < 0:
         raise ValueError('log_every must be a nonnegative integer')
@@ -66,7 +66,8 @@ def run_stream_action(request, *, on_progress=None, on_drain=None, log_every=0,
     try:
         if stop_file is not None and Path(stop_file).exists():
             raise ServiceStopped('operator_stop_file')
-        handle = execute_action(request, policy=policy, bounds=bounds)
+        handle = execute_action(request, policy=policy, bounds=bounds,
+                                check_declaration=_check_declaration)
         execution = handle._execution
         execution._observe_progress = report_progress
         while True:

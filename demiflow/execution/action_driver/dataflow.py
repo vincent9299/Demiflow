@@ -61,7 +61,7 @@ def _check_request_transport(graph):
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'The operator has no bound request control sender')
 
 
-def execute_action(request: ActionRequest, *, policy: RuntimePolicy, bounds: Bounds, after_prepare=None) -> ActionHandle:
+def execute_action(request: ActionRequest, *, policy: RuntimePolicy, bounds: Bounds, after_prepare=None, check_declaration=None) -> ActionHandle:
     from demiflow.execution.executors.plan_capture import current_capture
     capture = current_capture()
     if capture is not None:
@@ -71,11 +71,12 @@ def execute_action(request: ActionRequest, *, policy: RuntimePolicy, bounds: Bou
         exchange_shared_min_bytes=configuration.exchange_shared_min_bytes if configuration is not None else 1 << 20)
     execution = DataflowExecution(request, services=services)
     try:
-        if not execution.read_materialized_count():
-            execution.prepare()
-            if after_prepare is not None:
-                after_prepare()
-            execution.start()
+        execution.prepare()
+        if check_declaration is not None:
+            check_declaration(execution._graph)
+        if after_prepare is not None:
+            after_prepare()
+        execution.start()
         return open_terminal(request, execution=execution)
     except BaseException as failure:
         execution._failure = failure
@@ -595,42 +596,6 @@ class DataflowExecution:
                     or not self._owns_current_work(workers, work_id, owner)):
                 raise DataflowError('FENCED', 'Work startup no longer owns its original reservation')
 
-    def read_materialized_count(self):
-        from ...planning.dataflow_compile import is_materialized_count
-        if not is_materialized_count(self._request):
-            return False
-        from demiflow.execution.pipeline.checked import current
-        if (self._request.arguments or self._request.programs or current() is not None
-                or self._action.context.journal.source_binding(self._action.action_id + "-dataflow-sealed")):
-            return False
-        from demiflow.execution.sources.snapshots import verified_materialized_count
-        self._check_stop()
-        source = self._request.source
-        previous = self._action.record['result']
-        if previous is not None and (previous.get('kind') != 'count'
-                                     or previous.get('source') != source.handle.recovery_reference):
-            raise DataflowError('INCOMPATIBLE_HISTORY', 'Completed count belongs to another source')
-        rows = verified_materialized_count(source, recheck=self._check_stop if previous is not None else None)
-        if rows is None or rows > self._bounds.max_output_rows:
-            if previous is not None:
-                raise DataflowError('INCOMPATIBLE_HISTORY', 'Cannot verify completed count with its original limits')
-            return False
-        receipt = {"kind": "count", "scalar": rows, "source": source.handle.recovery_reference}
-        if previous is not None and (type(previous.get('scalar')) is not int or receipt != previous):
-            raise DataflowError('INCOMPATIBLE_HISTORY', 'Completed count differs from its verified source')
-        self._check_stop()
-        from functools import partial
-        from demiflow.execution.hosts.endpoints import batch_business_commands
-        self._terminal = TerminalSubscription(self._bounds, self._exchange,
-            batch_commands=partial(batch_business_commands, ()))
-        if previous is None:
-            self._action.complete(receipt)
-        self._started = True
-        self._confirmed_rows = rows
-        self._terminal_result = TerminalResult(write_receipts={}, kind="count", rows=rows, scalar=rows, result_ref=None,
-            write_result=None, complete=True, completion="source_exhausted")
-        self._state = "succeeded"
-        return True
 
     # -- E003 prepare -----------------------------------------------------
     def _compile_execution_controls(self, original=None):

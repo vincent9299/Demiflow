@@ -27,11 +27,7 @@ if TYPE_CHECKING:
     from demiflow.data.datasink import Datasink
     from demiflow.execution.executors.base import DatasetExecutor
 
-_ACTION_KINDS = frozenset({
-    "take", "take_all", "iter_rows", "iter_batches", "count",
-    "aggregate", "schema", "columns", "size_bytes", "materialize",
-    "write_datasink", "write_lance", "write_file", "run_stream", "run",
-})
+_ACTION_KINDS = frozenset({"take", "take_all", "iter_rows", "iter_batches", "materialize", "run"})
 _PROVIDER = {"local": "local", "ray": "ray_core"}
 
 
@@ -204,41 +200,7 @@ def run_dataset_action(request: ActionRequest) -> object:
         # Sink lifecycle hooks are execution, even before driver services exist.
         policy, bounds = resolve_action_runtime(request)
         capture.intercept(request, policy=policy, bounds=bounds)
-    if request.kind != 'write_datasink':
-        return _run_dataset_action(request)
-    sink = request.sink
-    started = False
-
-    def start_sink():
-        nonlocal started
-        started = True
-        sink.on_write_start()
-
-    try:
-        config = getattr(request.action.context, 'execution', None)
-        if request.action.replaying or config is not None and config.has_request_configuration:
-            # Authenticating the original sealed program may reject a resume.
-            # Until it succeeds even the failure hook is a business side effect.
-            result = _run_dataset_action(request, after_prepare=start_sink)
-        else:
-            start_sink()
-            result = _run_dataset_action(request)
-    except BaseException as failure:
-        if not started:
-            raise
-        try:
-            sink.on_write_failed(failure)
-        except BaseException as callback:
-            failure.add_note('Datasink failure callback also failed: ' + str(callback))
-        raise
-    # Publication and the original ACK have completed. A callback failure must
-    # not invoke on_write_failed or suggest that the sink was not committed.
-    try:
-        sink.on_write_complete(result)
-    except BaseException as callback:
-        callback.add_note('Datasink completion callback failed after confirmed publication; the original commit remains valid')
-        raise
-    return result
+    return _run_dataset_action(request)
 
 
 def _run_dataset_action(request: ActionRequest, *, after_prepare=None) -> object:
