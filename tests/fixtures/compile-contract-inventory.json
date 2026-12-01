@@ -281,6 +281,9 @@
     "planning/dataflow_single_worker.py",
     "planning/dataflow_thread_fusion.py"
    ],
+   "fixed_input_batch_rows": [
+    "planning/dataflow_compile.py"
+   ],
    "fixed_worker_min_bytes": [
     "execution/worker/checkpoint_budget.py",
     "planning/dataflow_place.py"
@@ -440,6 +443,7 @@
     "execution/kernels/relational_region.py",
     "execution/operator_bindings/dataflow_models.py",
     "execution/outputs/write_operator.py",
+    "execution/outputs/write_projection.py",
     "planning/dataflow_configuration.py"
    ],
    "on": [
@@ -528,6 +532,9 @@
    ],
    "reducer_kwargs": [
     "execution/kernels/relational.py"
+   ],
+   "reference_kind": [
+    "execution/outputs/write_projection.py"
    ],
    "request_policy_ref": [
     "execution/contracts/request_shares.py",
@@ -636,10 +643,12 @@
     "operators/relational_region.py"
    ],
    "target": [
+    "execution/outputs/material_batches.py",
     "execution/outputs/write_batches.py",
     "execution/outputs/write_projection.py"
    ],
    "target_kind": [
+    "execution/outputs/write_batches.py",
     "planning/dataflow_compile.py"
    ],
    "target_num_rows_per_block": [
