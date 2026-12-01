@@ -200,7 +200,8 @@
     "execution/kernels/operator.py"
    ],
    "call_output_min_bytes": [
-    "execution/kernels/operator.py"
+    "execution/kernels/operator.py",
+    "planning/dataflow_budget.py"
    ],
    "callable_scope": [
     "execution/kernels/operator.py",
@@ -380,6 +381,10 @@
    "limits_explicit": [
     "execution/pipeline/run_context.py",
     "execution/worker/runtime.py"
+   ],
+   "local_read_roots": [
+    "execution/contracts/dataflow.py",
+    "execution/hosts/configuration.py"
    ],
    "managed_http_service_digest": [
     "execution/operator_bindings/dataflow_prompt_service.py"
@@ -589,6 +594,7 @@
    ],
    "sink_id": [
     "execution/action_driver/dataflow.py",
+    "execution/checkpoint/coordinator.py",
     "execution/outputs/checkpoint_evidence.py",
     "execution/outputs/sinks.py",
     "execution/worker/dataflow_graph_runner.py",
