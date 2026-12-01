@@ -123,6 +123,28 @@ def test_restored_call_without_original_output_occupancy_leaves_timer_and_contro
         calls.close(timeout=1)
 
 
+def test_unchanged_partial_batch_does_not_reacquire_and_wake_its_output_window():
+    from types import SimpleNamespace
+    from demiflow.execution.kernels.operator import OperatorKernel
+    from test_runtime_v3_x import make_record
+    kernel = OperatorKernel.__new__(OperatorKernel)
+    kernel._calls, kernel._batch_membership = None, object()
+    kernel._batch, kernel._batch_ordinal = [make_record({'x': 1})], 0
+    kernel._batch_deadline = None
+    kernel._services = SimpleNamespace(clock_ms=lambda: 10)
+    assert kernel.needs_batch_poll
+    # This exact membership was inspected once and remains a partial batch.
+    kernel._batch_scan = (id(kernel._batch), 0, 1)
+    assert not kernel.needs_batch_poll
+    kernel._batch_deadline = 11
+    assert not kernel.needs_batch_poll
+    kernel._batch_deadline = 10
+    assert kernel.needs_batch_poll
+    kernel._batch_deadline = None
+    kernel._batch.append(make_record({'x': 2}))
+    assert kernel.needs_batch_poll  # Changed membership must be checked again.
+
+
 def test_passive_pending_shape_cannot_grant_mutable_owner_snapshot_authority(tmp_path):
     from types import SimpleNamespace
     from compile_contract_corpus import Context

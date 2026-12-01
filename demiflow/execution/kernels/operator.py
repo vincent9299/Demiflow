@@ -1068,6 +1068,21 @@ class OperatorKernel:
                 instance.check_lifecycle()
         return not self.pending_calls or self.can_snapshot_pending
 
+    @property
+    def needs_batch_poll(self):
+        """Passive admission hint for a changed batch or its actual timer.
+
+        An unchanged partial batch was already checked for fixed membership.
+        Repeatedly reserving and undoing its no-op poll would wake the runner
+        forever and starve the control and saver work it is waiting for.
+        """
+        if (not self._batch or self._calls is not None
+                and (self._calls._deferred_restore is not None or not self._calls.slots)):
+            return False
+        return ((self._batch_membership is not None
+                 and getattr(self, '_batch_scan', None) != (id(self._batch), self._batch_ordinal, len(self._batch)))
+                or self._batch_deadline is not None and self._services.clock_ms() >= self._batch_deadline)
+
     def poll(self, *, allow_batch=True):
         for instance in self._instances:
             if instance is not None:

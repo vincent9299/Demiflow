@@ -1124,7 +1124,7 @@ class WorkerGraphRunner:
         for (occurrence, _), kernel in self.e._kernels.items():
             previous = self._enter_node(occurrence)
             try:
-                for record in kernel.poll():
+                for record in kernel.poll(allow_batch=False):
                     self._output(occurrence, record)
                     processed += 1
             finally:
@@ -1419,8 +1419,9 @@ class WorkerGraphRunner:
                     # Timer/replay flushes enter between input callbacks. They
                     # need the same complete output reservation as a final
                     # partial batch; draining an old call still uses its own.
-                    reservation = self._reserve_checkpoint_entry(
-                        (occurrence, kernel.spec.inputs[0].name), finishing=True)
+                    if kernel.needs_batch_poll:
+                        reservation = self._reserve_checkpoint_entry(
+                            (occurrence, kernel.spec.inputs[0].name), finishing=True)
                     allow_batch = reservation is not None
                 previous = self._enter_node(occurrence)
                 try:

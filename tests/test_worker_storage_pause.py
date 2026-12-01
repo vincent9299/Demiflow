@@ -192,7 +192,8 @@ def test_pause_keeps_control_live_while_original_callback_finishes_its_real_writ
             @property
             def physical_calls_pending(self):
                 return bool(calls.jobs)
-            def poll(self):
+            def poll(self, *, allow_batch):
+                assert not allow_batch  # Drain admitted work, never a new timed batch.
                 return calls.poll(wait_for=False)
         worker._kernels = {('operator', 'partition'): Kernel()}
         runner = WorkerGraphRunner.__new__(WorkerGraphRunner)
