@@ -198,6 +198,7 @@ def test_tail_work_requires_startup_and_real_cut_membership_even_with_a_spare_sh
     execution._await_work_starts(('tail-work',), deadline=deadline)
 
     execution._pending_completions = {}
+    execution._chunk_domains = {}
     execution._works = {'tail-work': work}
     execution._awaiting_release_image = execution._durable_residency = execution._publication_future = None
     execution._awaiting_capture_image = execution._capture_round = None

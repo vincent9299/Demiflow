@@ -21,6 +21,10 @@ def release_chunk_completion(executor, binding, runner, completion_ref, receipt)
         if (type(pending) is not WorkCompletion or type(completion_ref) is not str
                 or completion_ref != runner._pending_completion_digest or receipt is not None):
             raise DataflowError('FENCED', 'Memory retirement differs from original completion bytes')
+        for ref in pending.sinks.values():
+            reply = executor._services.store.release_closure(ref, owner=runner._completion_owner)
+            if reply.present is not None or reply.charged_bytes != 0:
+                raise DataflowError('UNKNOWN_EFFECT', 'Final chunk output custody has not left its original work')
         return
     assignment, services = executor.assignment, executor._services
     scope = compute_chunk_allocation_scope_id(assignment.run_id, assignment.action_id,

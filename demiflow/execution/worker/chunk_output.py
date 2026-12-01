@@ -223,8 +223,6 @@ def capture_chunk_completion(runner, *, reason):
     if (work.chunk is None or runner._thread is not threading.current_thread()
             or reason != runner._drained_reason or reason not in {'chunk_exhausted', 'terminal_satisfied'}):
         raise DataflowError('FENCED', 'Chunk completion differs from its original drained work')
-    if runner._terminal_spec is not None:
-        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Chunk terminal completion requires the full D14 output handoff')
     with runner._condition:
         if runner._pending_completion_ref is not None:
             return runner._pending_completion_ref
@@ -232,11 +230,14 @@ def capture_chunk_completion(runner, *, reason):
             raise DataflowError('CAPACITY_PENDING', 'Chunk still owns input, callbacks or uncollected results')
         runner._inputs_sealed = True
     assignment, output = runner.e.assignment, runner._chunk_output
-    if output is None:
+    terminal = runner._terminal_spec is not None
+    if output is None and not terminal:
         raise DataflowError('FENCED', 'Chunk completion lacks its original output owner')
     if runner.e._effect_refs:
         raise DataflowError('FENCED', 'Independent chunk gained an undeclared effect')
-    value = output.seal()
+    policy = runner.e._physical.chunk_policies[work.chunk.domain_id]
+    channels = {} if terminal else {output.spec.channel_id: output.seal()}
+    sinks = runner._terminal_manifests(final=False, retained=(work.chunk,)) if terminal else {}
     lease = assignment.lease
     completion = WorkCompletion(schema='demiflow.work_completion.v1', run_id=assignment.run_id,
         action_id=assignment.action_id, attempt=assignment.attempt, fence=assignment.fence,
@@ -244,19 +245,23 @@ def capture_chunk_completion(runner, *, reason):
         partition_id=work.partition_id, work_id=work.work_id,
         participant_id=compute_participant_id(work.stage_id, work.partition_id, work_id=work.work_id),
         allocation_id=lease.allocation_id, boot_id=lease.boot_id, assignment_epoch=epoch,
-        sources=(), operator_states={}, channels={output.spec.channel_id: value}, buffers=(), effects=(),
-        sinks={}, completion_reason=reason, chunk=work.chunk)
+        sources=(), operator_states={}, channels=channels, buffers=(), effects=(),
+        sinks=sinks, completion_reason=reason, chunk=work.chunk)
     raw = encode_wire(completion, type_name='WorkCompletion', bounds=runner.bounds)
-    if len(raw) > output.policy.max_chunk_metadata_bytes:
+    if len(raw) > policy.max_chunk_metadata_bytes:
         raise DataflowError('BUDGET_EXCEEDED', 'Chunk completion exceeds its original metadata proof')
     owner = identity(['work-completion-owner-v1', assignment.run_id, assignment.action_id,
                       lease.allocation_id, lease.boot_id, work.work_id, epoch])
     result = completion
-    if output.policy.handoff_mode == 'durable_incremental':
+    if policy.handoff_mode == 'durable_incremental':
         store = runner.services.store
         result = store.put(iter((raw,)), max_bytes=len(raw), media_type=WORK_COMPLETION_MEDIA)
         if store.retain_closure(result, owner=owner).present is not True:
             raise DataflowError('UNKNOWN_EFFECT', 'Chunk completion closure was not confirmed')
+    else:
+        for ref in sinks.values():
+            if runner.services.store.retain_closure(ref, owner=owner).present is not True:
+                raise DataflowError('UNKNOWN_EFFECT', 'Final chunk output lacks its complete original custody')
     from hashlib import sha256
     # Retain the digest of these first actual bytes. Acceptance must not
     # re-encode an object whose field/dict ordering could have changed.

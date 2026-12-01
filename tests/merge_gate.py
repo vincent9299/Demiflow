@@ -82,6 +82,7 @@ GUARDS = (
     'tests/test_chunk_work_release.py',
     'tests/test_chunk_work_authority.py',
     'tests/test_chunk_delivery_lifetime.py',
+    'tests/test_chunk_driver_handoff.py',
     'tests/test_shared_control_failure_workspace.py',
     'tests/test_write_selection_projection.py',
     'tests/test_forge_release_boundaries.py',

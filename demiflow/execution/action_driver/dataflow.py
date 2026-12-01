@@ -183,6 +183,8 @@ class DataflowExecution:
         self._checkpoint: DataflowCheckpointCoordinator | None = None
         self._endpoints: dict[str, object] = {}
         self._works = {}
+        self._chunk_domains = {}
+        self._chunk_metric_origins = {}
         self._completed_frontier_coordinates = {}
         self._phase_work_assignments = {}
         self._phase_capture_cohort = ()
@@ -417,7 +419,9 @@ class DataflowExecution:
             if host is None or not required <= set(host.source_domains):
                 raise DataflowError('FENCED', 'Source assignment lacks its actual host access proof')
         return WorkerAssignment(
-            schema="demiflow.dataflow_assignment.v8", capture_cohort=self._phase_capture_cohort,
+            schema=("demiflow.dataflow_assignment.v9" if self._physical.chunk_policies else
+                    "demiflow.dataflow_assignment.v8"), capture_cohort=self._phase_capture_cohort,
+            chunk_policies=self._physical.chunk_policies if self._physical.chunk_policies else None,
             track_input_progress=getattr(self._action, '_track_input_progress', False),
             diagnostics=self.services.diagnostics, diagnostic_buffer_bytes=self.services.diagnostic_buffer_bytes,
             model_bindings=({o: self._fit.bindings[o] for o in stage.occurrences if o in self._fit.bindings}
@@ -578,7 +582,9 @@ class DataflowExecution:
             # Reserve before their dictionaries/identity tuples are constructed.
             residency.reserve_retained((work, lease.allocation_id, lease.boot_id, 2**63 - 1), copies=3)
         if work.work_id not in self._work_restore_refs:
-            contribution = self._recovery_contribution(stage, work.partition_id)
+            contribution = self._recovery_contribution(stage, work.partition_id) if work.chunk is None else None
+            if work.chunk is not None and self._restore_image is not None:
+                raise DataflowError('UNSUPPORTED_CAPABILITY', 'Chunk restore needs the original confirmed domain frontier')
             restore_ref = None
             if contribution is not None:
                 if contribution.local_boundary_ref is not None and self._physical.checkpoint_storage_bytes is not None:
@@ -605,6 +611,12 @@ class DataflowExecution:
                 journal.bind_worker_request_scope(lease, scope_id=self._scheduler.scope_id,
                     plan_revision=self._physical.plan_revision, policy_refs=refs,
                     work_id=work.work_id, assignment_epoch=epoch)
+        if work.chunk is not None:
+            from .chunk_domains import register_input
+            register_input(self, work, lease, epoch)
+        self._done.discard(lease.allocation_id)
+        self._idle.discard(lease.allocation_id)
+        self._source_done.discard(lease.allocation_id)
         endpoint.assign_work(work, assignment_epoch=epoch, restore_ref=restore_ref)
         self._by_partition[work.partition_id] = endpoint
 
@@ -1107,6 +1119,9 @@ class DataflowExecution:
     def _configure_phases(self):
         from demiflow.execution.scheduler.residency import pack_finite_phases
         stages = self._stage_order()
+        if self._physical.chunk_policies:
+            from .chunk_domains import initialize
+            initialize(self)
         if all(self._work_completed(stage, partition) for stage in stages for partition in stage.partitions):
             # A crash after a non-final ACK may leave only final publication.
             # No original business owner is needed to confirm those same facts.
@@ -1248,11 +1263,15 @@ class DataflowExecution:
             # every activation and all later business still count against the
             # unchanged interval. Never move it past partly activated work.
             self._checkpoint_at = time.monotonic()
+        source_ready = []
         for lease, stage, demand in ready:
             self._activate(lease, stage)
+            if self._physical.chunk_policies and not demand.work.source_split_ids:
+                continue  # The same actual physical slot awaits a real ready chunk.
             self._dispatch_work(lease, stage, demand.work)
+            source_ready.append(demand.work.work_id)
             self._lease_by_operation[demand.operation_id] = lease
-        self._await_work_starts((demand.work.work_id for _, _, demand in ready), deadline=deadline)
+        self._await_work_starts(source_ready, deadline=deadline)
         self._bind_live_transport(deadline=deadline)
         self._resume_workers()
         if self._durable_residency is not None:
@@ -1408,6 +1427,8 @@ class DataflowExecution:
         self._renew_workers()
         deadline = time.monotonic() + deadline_ms / 1000.0
         events, replies = self._poll_control(deadline)
+        for domain in self._chunk_domains:
+            self._advance_chunk_frontier(domain)
         progress = self._checkpoint_progress()
         # A finite input may already be completely committed while its join or
         # sort still emits many rows. Actual output/ACK progress must also drive
@@ -1502,7 +1523,7 @@ class DataflowExecution:
         self._update_checkpoint_wait_clock()
         with commands:
             blocked = set()
-            ordered = {'data', 'terminal', 'eoi', 'idle', 'work_finished', 'work_released',
+            ordered = {'data', 'terminal', 'eoi', 'idle', 'chunk_ready', 'work_finished', 'work_released',
                        'cut', 'checkpoint_captured', 'checkpoint_saved', 'checkpoint_gap_saved', 'checkpoint_completed',
                        'checkpoint_storage_quiesced', 'checkpoint_storage_resumed'}
             for _ in range(len(events)):
@@ -1524,9 +1545,9 @@ class DataflowExecution:
                     if self._control_residency is not None and event.kind not in JOURNAL_EVENT_KINDS:
                         self._control_residency.finish_event(event)
                 except DataflowError as exc:
-                    if event.kind in {'data', 'terminal', 'work_released'} and exc.code == 'CAPACITY_PENDING' and exc.retryable:
+                    if event.kind in {'data', 'terminal', 'chunk_ready', 'work_finished', 'work_released'} and exc.code == 'CAPACITY_PENDING' and exc.retryable:
                         events.append(event)
-                        if event.kind in {'data', 'terminal'}:
+                        if event.kind in {'data', 'terminal', 'chunk_ready', 'work_finished'}:
                             blocked.add(owner)
                     elif not draining:
                         raise
@@ -1721,6 +1742,9 @@ class DataflowExecution:
         if event.kind == 'work_finished':
             self._accept_work_completion(event)
             return
+        if event.kind == 'chunk_ready':
+            self._accept_chunk_ready(event)
+            return
         if event.kind == 'work_released':
             self._accept_work_released(event)
             return
@@ -1801,6 +1825,14 @@ class DataflowExecution:
             if (metrics['rows_input'] is not None) != endpoint._assignment.track_input_progress:
                 raise DataflowError('FENCED', 'input progress differs from its original deployment')
             old = self._node_metrics.get((occ, partition), {'rows_input': None, 'rows_output': 0})
+            if work.chunk is not None:
+                counter_key = occ, partition
+                owner = work.work_id, event.assignment_epoch
+                origin = self._chunk_metric_origins.get(counter_key)
+                if origin is None or origin[0] != owner:
+                    origin = self._chunk_metric_origins[counter_key] = owner, dict(old)
+                metrics = {key: None if value is None else value + (origin[1][key] or 0)
+                           for key, value in metrics.items()}
             if any(metrics[k] < old[k] for k in metrics if metrics[k] is not None and old[k] is not None):
                 raise DataflowError("FENCED", "node counters moved backwards within a worker boot")
             self._node_metrics[(occ, partition)] = metrics
@@ -2160,6 +2192,9 @@ class DataflowExecution:
                 endpoint.send_business({'kind': 'pause'})
 
     def _accept_work_completion(self, event):
+        if self._physical.chunk_policies:
+            from .chunk_domains import accept_completion
+            return accept_completion(self, event)
         from demiflow.execution.contracts.dataflow_codec import decode_wire
         from demiflow.execution.exchange.dataflow_channels import read_completion_frontiers
         from demiflow.execution.contracts.recovery_contract import identity
@@ -2249,19 +2284,27 @@ class DataflowExecution:
         value = item['completion']
         endpoint = self._endpoints[value.allocation_id]
         work = self._works[work_id]
+        if work.chunk is not None and not item['domain_advanced']:
+            return
         self._services.journal_service.register_worker(endpoint._assignment.lease,
             endpoint._assignment.stages[0].occurrences, work=work,
             assignment_epoch=value.assignment_epoch, business_enabled=False)
-        endpoint.send_business({'kind': 'work_completion_accepted', 'work_id': work_id,
-            'assignment_epoch': value.assignment_epoch, 'completion_ref': artifact_json(item['ref'])})
+        command = {'kind': 'work_completion_accepted', 'work_id': work_id,
+            'assignment_epoch': value.assignment_epoch,
+            'completion_ref': artifact_json(item['ref']) if type(item['ref']) is ArtifactRef else item['ref']}
+        if work.chunk is not None:
+            command.update(schema='demiflow.work_completion_accepted.v1',
+                           transfer_operation_id=item['transfer_operation_id'])
+        endpoint.send_business(command)
         endpoint.flush_business()
         item['accepted'] = True
 
     def _accept_work_released(self, event):
         payload = event.payload
-        if payload is None or set(payload) != {'completion_ref'}:
+        chunk = event.schema == 'demiflow.dataflow_event.v5'
+        if payload is None or set(payload) != ({'completion_ref', 'completion_digest'} if chunk else {'completion_ref'}):
             raise DataflowError('INVALID_CONTRACT', 'Work release has no exact completion identity')
-        ref = ArtifactRef(**dict(payload['completion_ref']))
+        ref = ArtifactRef(**dict(payload['completion_ref'])) if payload['completion_ref'] is not None else payload['completion_digest']
         released = (event.work_id, event.assignment_epoch, ref)
         if self._last_released_work.get(event.allocation_id) == released:
             return
@@ -2272,7 +2315,8 @@ class DataflowExecution:
             raise DataflowError('FENCED', 'Work release differs from its adopted pending work')
         lease = self._scheduler.leases[event.allocation_id]
         self._services.journal_service.release_work(lease, work_id=event.work_id,
-            assignment_epoch=event.assignment_epoch, completion_ref=ref)
+            assignment_epoch=event.assignment_epoch, completion_ref=ref,
+            **({'completion': item['completion'], 'released_event': event} if type(ref) is str else {}))
         self._scheduler.complete(event.work_id, assignment_epoch=event.assignment_epoch, completion_ref=ref)
         self._endpoints[event.allocation_id].release_work(event.work_id,
             assignment_epoch=event.assignment_epoch, completion_ref=ref)
@@ -2284,12 +2328,32 @@ class DataflowExecution:
         item['released'] = True
         self._release_completed_hold(item)
 
-    def _release_completed_hold(self, item):
-        if item['committed'] and item['released'] and not item['hold_released']:
-            reply = self._store.release_closure(item['ref'], owner=item['owner'])
+    def _accept_chunk_ready(self, event):
+        from .chunk_domains import accept_ready
+        return accept_ready(self, event)
+
+    def _advance_chunk_frontier(self, domain_id):
+        from .chunk_domains import advance
+        return advance(self, domain_id)
+
+    def _release_completion_custody(self, item):
+        value, ref = item['completion'], item['ref']
+        store = self._store
+        if value.chunk is not None:
+            from .chunk_domains import _scope_store
+            store = _scope_store(self, value.chunk)
+        # Inline completion is not a durable object. Only its actual final
+        # sink roots were retained; peer bodies keep their original owner.
+        roots = (ref,) if type(ref) is ArtifactRef else tuple(value.sinks.values())
+        for root in roots:
+            reply = store.release_closure(root, owner=item['owner'])
             if reply.present is not None or reply.charged_bytes != 0:
                 raise DataflowError('UNKNOWN_EFFECT', 'Driver completion hold cleanup is not confirmed')
-            item['hold_released'] = True
+        item['hold_released'] = True
+
+    def _release_completed_hold(self, item):
+        if item['committed'] and item['released'] and not item['hold_released']:
+            self._release_completion_custody(item)
 
     def _terminal_stop_authorized(self, event, split_id):
         authorized = self._terminal_stop_sources.get(event.allocation_id)
@@ -2358,6 +2422,9 @@ class DataflowExecution:
         return True
 
     def _advance_cut(self):
+        if (self._chunk_domains and not self._checkpoint_requested and self._cut is None
+                and not all(state['finished'] for state in self._chunk_domains.values())):
+            return  # Source/compute EOF alone cannot finalize an unfinished domain.
         if self._storage_pause_round is not None:
             pause = self._storage_pause_round
             pause.advance()
@@ -3025,6 +3092,19 @@ class DataflowExecution:
                 self._terminal.close()
             except Exception as exc:
                 cleanup_error = cleanup_error or exc
+        # No further business/capture is admitted. Drop only the driver's live
+        # domain custody; original readers and producer physical confirmations
+        # still gate release. This never advances the recoverable W frontier.
+        for domain, state in self._chunk_domains.items():
+            positions = set(state['ready']) | set(state['active']) | set(state['completed']) | set(state['retained'])
+            for position in positions:
+                self._exchange.release_chunk_material(domain_id=domain, position=position)
+        if self._chunk_domains:
+            for endpoint in self._endpoints.values():
+                try:
+                    endpoint.flush_business()
+                except Exception as exc:
+                    cleanup_error = cleanup_error or exc
         # Finish actor aclose and reader teardown while the driver journal is
         # still reachable. Physical termination remains the final fallback.
         endpoints = self._endpoint_drain_order()
@@ -3226,10 +3306,13 @@ class DataflowExecution:
                 try:
                     self._release_completed_hold(item)
                     if unconfirmed_cuts_cleared and not item['hold_released']:
-                        reply = self._store.release_closure(item['ref'], owner=item['owner'])
-                        if reply.present is not None or reply.charged_bytes != 0:
-                            raise DataflowError('UNKNOWN_EFFECT', 'Completion root cleanup is not confirmed')
-                        item['hold_released'] = True
+                        self._release_completion_custody(item)
+                except Exception as exc:
+                    cleanup_error = cleanup_error or exc
+            if unconfirmed_cuts_cleared and self._chunk_domains:
+                try:
+                    from .chunk_domains import release_source_custody
+                    release_source_custody(self)
                 except Exception as exc:
                     cleanup_error = cleanup_error or exc
             self._store.close()

@@ -23,6 +23,7 @@ class _Delivery:
     released: bool = False
     physical_output: bool = False
     chunk_position: tuple | None = None
+    domain_retained: bool = False
     producer_work: tuple | None = None
     receiver_work: tuple | None = None
     producer_identity: tuple | None = field(init=False)
@@ -176,7 +177,8 @@ class DeliveryExchange:
         return len(document([key, dict(producer=entry.producer_identity, receiver=entry.receiver_identity,
             edge=entry.edge, peer=entry.peer, payload=entry.payload, row_count=entry.row_count,
             consumed_rows=entry.row_count, admitted=False, released=False, pending_release=False,
-            physical_output=entry.physical_output, chunk_position=entry.chunk_position)]))
+            physical_output=entry.physical_output, chunk_position=entry.chunk_position,
+            domain_retained=entry.domain_retained)]))
 
     def _admit_delivery(self, payload, *, producer, receiver, edge, rows, peer,
                         producer_work=None, receiver_work=None, chunk_position=None):
@@ -300,7 +302,8 @@ class DeliveryExchange:
         self._peer_history_limit = bounds.max_pending_events
         entry = _Delivery(producer if target is not None else None, target, spec.edge_id,
             block.peer is not None, payload=dict(payload), row_count=block.row_count,
-            producer_work=producer_work, receiver_work=receiver_work, chunk_position=chunk_position)
+            producer_work=producer_work, receiver_work=receiver_work, chunk_position=chunk_position,
+            domain_retained=chunk_position is not None)
         # A proved local window retains actual durable output independently of
         # its channel credit, using the same original physical delivery table.
         # Ordinary parked material and its committed custody are unchanged.
@@ -378,7 +381,7 @@ class DeliveryExchange:
                 entry.producer.send_business(command)
         if released and not entry.released:
             entry.released = True
-            if entry.peer or entry.physical_output:
+            if (entry.peer or entry.physical_output) and not entry.domain_retained:
                 entry.pending_release = True
                 entry.producer.send_business(_ack_command(key, entry.producer_identity, phase='release_body'))
         if not (entry.peer or entry.physical_output) and entry.admitted and entry.released:
@@ -392,6 +395,26 @@ class DeliveryExchange:
                 parked['consumed'] = True
                 if entry.producer is not None: self._credited.add(key)
         return self._flush_eoi()
+
+    def release_chunk_material(self, *, domain_id, position):
+        """Drop domain custody after the original confirmed consumed boundary.
+
+        The caller is the original driver/cut owner. This requests release of
+        only its matching retained deliveries; it neither fabricates a reader
+        exit nor returns W. The producer still confirms actual body release.
+        """
+        from ..contracts.dataflow import _sha256
+        _sha256(domain_id, 'Delivery chunk domain')
+        if (type(position) is not tuple or len(position) != 2
+                or any(type(n) is not int or not 0 <= n < 2**63 for n in position)):
+            raise DataflowError('INVALID_CONTRACT', 'Invalid original chunk position')
+        for key, entry in tuple(self._inflight.items()):
+            if entry.chunk_position != (domain_id, *position):
+                continue
+            entry.domain_retained = False
+            if entry.released and not entry.pending_release and (entry.peer or entry.physical_output):
+                entry.pending_release = True
+                entry.producer.send_business(_ack_command(key, entry.producer_identity, phase='release_body'))
 
     def confirm_release(self, key, producer, *, work_id=None, assignment_epoch=None, producer_partition=None):
         entry = self._inflight.get(key)

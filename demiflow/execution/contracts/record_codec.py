@@ -850,7 +850,7 @@ def metadata_bytes(value):
     This deliberately does not measure business objects or invoke their hooks.
     References alias immutable strings, so identity de-duplicates those leaves.
     """
-    from demiflow.execution.contracts.dataflow import ArtifactRef, SourceCursor
+    from demiflow.execution.contracts.dataflow import ArtifactRef, SourceCursor, WorkChunk, TransferBlock
     from types import MappingProxyType
     seen = set()
     def visit(item):
@@ -860,7 +860,7 @@ def metadata_bytes(value):
         seen.add(key)
         if len(seen) > 262144:
             _frame_budget_error('finite metadata exceeds its bounded node count')
-        if type(item) in (ArtifactRef, SourceCursor):
+        if type(item) in (ArtifactRef, SourceCursor, WorkChunk, TransferBlock):
             return sys.getsizeof(item) + visit(vars(item))
         if isinstance(item, dict):
             size = dict.__sizeof__(item) + 64

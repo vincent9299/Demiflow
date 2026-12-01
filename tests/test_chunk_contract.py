@@ -149,7 +149,7 @@ def test_policy_and_identity_do_not_infer_storage_or_attempt_authority():
     # No initialized services, locks, storage or worker exist: admission must
     # reject the typed value before touching any of them.
     executor = object.__new__(DataflowWorkerExecutor)
-    with pytest.raises(DataflowError, match='Chunk work execution is not enabled'):
+    with pytest.raises(DataflowError, match='Chunk work lacks its original loaded physical assignment'):
         executor.start_work(work(), assignment_epoch=1)
 
 

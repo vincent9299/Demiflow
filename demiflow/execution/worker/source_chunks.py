@@ -133,3 +133,41 @@ def advance_source_chunk(runner, source, split_id, reader, *, max_records, deadl
         runner._dirty_metrics.add(source)
         return 1
     return count
+
+
+def capture_source_completion(runner, *, reason):
+    """Record actual reader EOF without closing its domain's future work ports."""
+    import threading
+    from demiflow.execution.contracts.dataflow import WorkCompletion, WORK_COMPLETION_MEDIA
+    from demiflow.execution.contracts.dataflow_codec import compute_participant_id, encode_wire
+    work, epoch = runner._work_binding
+    if (work.chunk is not None or runner._thread is not threading.current_thread()
+            or reason != 'source_exhausted' or reason != runner._drained_reason
+            or not runner._whole_drained()):
+        raise DataflowError('FENCED', 'Chunk source completion lacks its actual original EOF')
+    if runner._pending_completion_ref is not None:
+        return runner._pending_completion_ref
+    readers = tuple(runner.e._readers.values())
+    if (len(readers) != 1 or type(readers[0]) is not SourceChunkReader
+            or readers[0]._ready or readers[0]._rows or not readers[0]._source_eof):
+        raise DataflowError('CAPACITY_PENDING', 'Original source still owns building or unaccepted ready material')
+    from demiflow.execution.sources.source_readers import capture_source_state, persist_source_state
+    sources = tuple(persist_source_state(capture_source_state(reader.reader, bounds=runner.bounds),
+        store=runner.services.store, bounds=runner.bounds)[0] for reader in readers)
+    if any(not cursor.end_of_input for cursor in sources):
+        raise DataflowError('FENCED', 'Original source has not actually reached EOF')
+    assignment, store = runner.e.assignment, runner.services.store
+    lease = assignment.lease
+    value = WorkCompletion('demiflow.work_completion.v1', assignment.run_id, assignment.action_id,
+        assignment.attempt, assignment.fence, assignment.plan_id, assignment.plan_revision, work.stage_id,
+        work.partition_id, work.work_id, compute_participant_id(work.stage_id, work.partition_id),
+        lease.allocation_id, lease.boot_id, epoch, sources, {}, {}, (), (), {}, reason)
+    raw = encode_wire(value, type_name='WorkCompletion', bounds=runner.bounds)
+    owner = identity(['work-completion-owner-v1', assignment.run_id, assignment.action_id,
+                      lease.allocation_id, lease.boot_id, work.work_id, epoch])
+    ref = store.put(iter((raw,)), max_bytes=runner.bounds.max_control_bytes, media_type=WORK_COMPLETION_MEDIA)
+    if store.retain_closure(ref, owner=owner).present is not True:
+        raise DataflowError('UNKNOWN_EFFECT', 'Original source completion custody is incomplete')
+    runner._inputs_sealed = True
+    runner._completion_owner, runner._pending_completion_ref = owner, ref
+    return ref

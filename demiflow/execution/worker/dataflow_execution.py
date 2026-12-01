@@ -273,8 +273,9 @@ class DataflowWorkerExecutor:
                 graph, physical, pin = load_sealed_dataflow(
                     assignment.sealed, action_id=assignment.action_id,
                     store=self._services.store, bounds=self._services.bounds)
-                if physical.chunk_policies:
-                    raise _dataflow_error('UNSUPPORTED_CAPABILITY', 'Chunk physical activation requires the complete D14 lifecycle')
+                if physical.chunk_policies and (assignment.schema != 'demiflow.dataflow_assignment.v9'
+                        or dict(assignment.chunk_policies) != dict(physical.chunk_policies)):
+                    raise _dataflow_error('FENCED', 'Chunk activation differs from the original sealed domain')
                 sealed = assignment.sealed
                 if physical.plan_id != assignment.plan_id:
                     raise _dataflow_error("CODE_MISMATCH", "loaded plan_id differs from assignment")
@@ -409,7 +410,7 @@ class DataflowWorkerExecutor:
 
     def _validate_assignment(self, assignment):
         if assignment.schema not in ("demiflow.dataflow_assignment.v3", "demiflow.dataflow_assignment.v4",
-                                      "demiflow.dataflow_assignment.v5", "demiflow.dataflow_assignment.v6", "demiflow.dataflow_assignment.v7", "demiflow.dataflow_assignment.v8"):
+                                      "demiflow.dataflow_assignment.v5", "demiflow.dataflow_assignment.v6", "demiflow.dataflow_assignment.v7", "demiflow.dataflow_assignment.v8", "demiflow.dataflow_assignment.v9"):
             raise _dataflow_error("INVALID_CONTRACT", "unsupported assignment schema")
         if not assignment.stages:
             raise _dataflow_error("INVALID_CONTRACT", "assignment has no stages")
@@ -699,15 +700,15 @@ class DataflowWorkerExecutor:
         if type(epoch) is not int or not 0 < epoch < 2**63 or type(command['work']) is not str:
             raise _dataflow_error('INVALID_CONTRACT', 'Work dispatch requires a bounded epoch and wire value')
         work = decode_wire(command['work'].encode(), type_name='PartitionWork', bounds=self._instance_services.bounds)
-        if work.chunk is not None:
-            raise _dataflow_error('UNSUPPORTED_CAPABILITY', 'Chunk work execution is not enabled')
         assignment = self.assignment
-        expected = compute_whole_work_id(assignment.action_id, assignment.plan_revision,
-                                         assignment.lease.stage_id, work.partition_id)
-        if (work.work_id != expected or work.stage_id != assignment.lease.stage_id
-                or work.partition_id not in assignment.lease.partition_ids
-                or work.input_refs):
-            raise _dataflow_error('FENCED', 'Work dispatch exceeds its sealed whole-partition assignment')
+        if work.chunk is not None:
+            self._validate_chunk_work(work)
+        else:
+            expected = compute_whole_work_id(assignment.action_id, assignment.plan_revision,
+                                             assignment.lease.stage_id, work.partition_id)
+            if (work.work_id != expected or work.stage_id != assignment.lease.stage_id
+                    or work.partition_id not in assignment.lease.partition_ids or work.input_refs):
+                raise _dataflow_error('FENCED', 'Work dispatch exceeds its sealed whole-partition assignment')
         restore = command.get('restore_ref')
         if restore is not None:
             if type(restore) is not dict:
@@ -746,10 +747,23 @@ class DataflowWorkerExecutor:
         if replay is not None:
             self._mailbox.send(replay)
 
+    def _validate_chunk_work(self, work):
+        from ..contracts.chunk_work import validate_chunk_work
+        from ..contracts.dataflow import WorkerAssignment
+        assignment = getattr(self, 'assignment', None)
+        physical = getattr(self, '_physical', None)
+        if (type(assignment) is not WorkerAssignment or assignment.schema != 'demiflow.dataflow_assignment.v9'
+                or physical is None or dict(assignment.chunk_policies) != dict(physical.chunk_policies)
+                or work.stage_id != assignment.lease.stage_id
+                or work.partition_id not in assignment.lease.partition_ids):
+            raise _dataflow_error('FENCED', 'Chunk work lacks its original loaded physical assignment')
+        return validate_chunk_work(work, action_id=assignment.action_id, plan_revision=assignment.plan_revision,
+            stages=physical.stages, splits=physical.splits, policies=physical.chunk_policies)
+
     def start_work(self, work, *, assignment_epoch, restore_ref=None):
         """Occupy the original slot before constructing this work's private execution."""
         if work.chunk is not None:
-            raise _dataflow_error('UNSUPPORTED_CAPABILITY', 'Chunk work execution is not enabled')
+            self._validate_chunk_work(work)
         epoch = assignment_epoch
         with self._work_condition:
             if self._storage_pause is not None:
@@ -771,6 +785,13 @@ class DataflowWorkerExecutor:
         self._work_source_splits = self._source_splits_for_work(work)
         journal = parent.journal.bind_work(work, assignment_epoch=epoch)
         store = self._instance_store.with_journal(journal)
+        if work.chunk is not None:
+            policy = self._physical.chunk_policies[work.chunk.domain_id]
+            if policy.handoff_mode == 'durable_incremental':
+                from ..contracts.dataflow_codec import compute_chunk_allocation_scope_id
+                store = store.scoped(compute_chunk_allocation_scope_id(self.assignment.run_id,
+                    self.assignment.action_id, policy.domain_id, work.chunk.split_ordinal,
+                    work.chunk.chunk_ordinal), bounds=parent.bounds)
         self._services = parent.with_work(work, assignment_epoch=epoch, journal=journal, store=store)
         if self._execution_slots is not None:
             self._execution_ports[(work.work_id, epoch)] = journal

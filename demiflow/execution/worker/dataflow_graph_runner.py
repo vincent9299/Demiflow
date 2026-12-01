@@ -1586,8 +1586,13 @@ class WorkerGraphRunner:
             self._send('checkpoint_wait', wait_notice)
         if notify_done and (self._work_binding is None or self._work_binding[0].chunk is None):
             from demiflow.execution.contracts.checkpoint import cursor_json as _cursor_json
-            self._send('eoi', {'scope': 'worker', 'cursors': [_cursor_json(r.snapshot())
-                                                           for r in self.e._readers.values()],
+            from demiflow.execution.sources.chunk_reader import SourceChunkReader
+            # The source chunk wrapper's snapshot also carries building/ready
+            # material. Natural EOF reports only its actual underlying cursor;
+            # the domain separately retains all accepted unconsumed chunks.
+            self._send('eoi', {'scope': 'worker', 'cursors': [_cursor_json(
+                (r.reader if type(r) is SourceChunkReader else r).snapshot())
+                for r in self.e._readers.values()],
                 'pruned_splits': [s.split_id for s in self._source_splits
                     if s.split_id in self._finished_splits and not self.e._readers[s.split_id]._eoi]})
         if notify_idle:
@@ -2483,7 +2488,8 @@ class WorkerGraphRunner:
             self._terminal_bytes += size
             self._terminal_rows += 1
             self._metrics[occ]['rows_output'] += 1
-            if self._terminal_spec.kind in ('take', 'take_all', 'iter_rows', 'iter_batches'):
+            if (self._work_binding[0].chunk is None
+                    and self._terminal_spec.kind in ('take', 'take_all', 'iter_rows', 'iter_batches')):
                 self._publish(record, validated_raw=raw)
             del raw
             if self._limit is not None and self._terminal_rows >= self._limit:
@@ -2937,6 +2943,10 @@ class WorkerGraphRunner:
         if self._work_binding is not None and self._work_binding[0].chunk is not None:
             from .chunk_output import capture_chunk_completion
             return capture_chunk_completion(self, reason=reason)
+        from demiflow.execution.sources.source_readers import SourceChunkReader
+        if any(type(reader) is SourceChunkReader for reader in self.e._readers.values()):
+            from .source_chunks import capture_source_completion
+            return capture_source_completion(self, reason=reason)
         from demiflow.execution.contracts.dataflow import WORK_COMPLETION_MEDIA, WorkCompletion
         from demiflow.execution.contracts.dataflow_codec import compute_participant_id, encode_wire
         from demiflow.execution.contracts.recovery_contract import identity

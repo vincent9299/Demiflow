@@ -2555,10 +2555,18 @@ class RuntimeServices:
                 raise _err('RuntimeServices work exceeds its sealed work buffer')
             if self.work.stage_id != lease.stage_id or self.work.partition_id not in lease.partition_ids:
                 raise _err('RuntimeServices.work is outside the physical service range')
-            from .dataflow_codec import compute_whole_work_id
-            if self.work.work_id != compute_whole_work_id(self.assignment.action_id,
-                    self.assignment.plan_revision, self.work.stage_id, self.work.partition_id):
-                raise _err('RuntimeServices.work differs from its sealed logical identity')
+            if self.work.chunk is not None:
+                from .chunk_work import validate_chunk_work
+                if self.assignment.schema != 'demiflow.dataflow_assignment.v9':
+                    raise _err('RuntimeServices chunk work requires its explicit deployed domain')
+                validate_chunk_work(self.work, action_id=self.assignment.action_id,
+                    plan_revision=self.assignment.plan_revision, stages=self.assignment.stages,
+                    splits=self.assignment.source_splits, policies=self.assignment.chunk_policies)
+            else:
+                from .dataflow_codec import compute_whole_work_id
+                if self.work.work_id != compute_whole_work_id(self.assignment.action_id,
+                        self.assignment.plan_revision, self.work.stage_id, self.work.partition_id):
+                    raise _err('RuntimeServices.work differs from its sealed logical identity')
 
     def with_work(self, work, *, assignment_epoch, journal, store, bounds=None):
         """Make a private work view while borrowing the physical sealed services.

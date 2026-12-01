@@ -198,12 +198,12 @@ def test_public_graph_candidate_reuses_real_owner_bounds_and_sealed_loader(tmp_p
         runtime = reader_services(execution, execution._services)
         assignment = replace(runtime.assignment, sealed=sealed, plan_id=chosen.plan_id)
         runtime = replace(runtime, assignment=assignment)
-        with pytest.raises(DataflowError, match='Chunk physical activation'):
+        with pytest.raises(DataflowError, match='Chunk .*original sealed'):
             load_worker_programs(assignment, store=execution._services.store, bounds=chosen.bounds)
         worker = DataflowWorkerExecutor(services=runtime,
             mailbox=ControlMailbox(bounds=chosen.bounds, check_stop=lambda: None))
         try:
-            with pytest.raises(DataflowError, match='Chunk physical activation'):
+            with pytest.raises(DataflowError, match='Chunk .*original sealed'):
                 worker.load(assignment)
         finally:
             worker.close()

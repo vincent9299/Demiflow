@@ -60,7 +60,17 @@ def test_two_original_chunks_keep_late_physical_release_and_bounded_tails(bounds
                     assignment_epoch=old_work[1], producer_partition='p')
             borrows[ordinal].close()
             assert cp.drain_releases() == 1
-            assert calls[-1]['phase'] == 'release_body'
+            assert calls[-1]['phase'] == 'input_admitted'
+            assert block.peer['key'] in pp._buffers
+            # Real reader exit cannot discard the original lineage before the
+            # domain's confirmed consumed boundary relinquishes that custody.
+            with pytest.raises(DataflowError, match='reader release'):
+                ledger.confirm_release(block.block_id, producer, work_id=old_work[0],
+                    assignment_epoch=old_work[1], producer_partition='p')
+            ledger.release_chunk_material(domain_id=domain, position=(0, ordinal))
+            count = len(calls)
+            ledger.release_chunk_material(domain_id=domain, position=(0, ordinal))
+            assert len(calls) == count and calls[-1]['phase'] == 'release_body'
             assert not ledger.can_cut(domain_id=domain, position=(0, ordinal))
             assert block.peer['key'] in pp._buffers
             pp.release(block.peer['key'])

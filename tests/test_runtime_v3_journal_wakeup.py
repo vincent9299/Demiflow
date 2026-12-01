@@ -307,6 +307,7 @@ def test_original_pump_waits_for_reply_readiness_only_on_local(tmp_path, monkeyp
             driver._closed, driver._started = False, True
             driver._terminal = driver._storage_pause_round = None
             driver._control_residency = None
+            driver._chunk_domains = {}
             driver._deliver_request_share_notices = driver._deliver_execution_share_notices = lambda n: None
             driver._waiting_for_fit = False  # Same initial state as the production pump.
             driver._cancelled, driver._publication_future, driver._checkpoint_deadline = False, None, None
