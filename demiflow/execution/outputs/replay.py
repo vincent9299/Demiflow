@@ -39,7 +39,7 @@ def work_publication(value, *, work, action_id, sink_id, bounds):
 
 
 class PublishedRecordReader:
-    def __init__(self, publication, *, store, bounds):
+    def __init__(self, publication, *, store, bounds, retained=None):
         self._store, self._bounds = store, bounds
         self._chunk_bytes = min(4096, bounds.max_row_bytes, max(1, bounds.max_resident_bytes // 32))
         self._frames = self._read_frames(publication)
@@ -47,16 +47,34 @@ class PublishedRecordReader:
         self._pending = None
         self._stream = None
         self._raw_bytes = 0
+        from demiflow.execution.contracts.record_codec import metadata_bytes
+        self._metadata_bytes = metadata_bytes(publication)
+        self._index_bytes = 0
+        self._retained = retained
         self._check = lambda size: None
 
     @property
     def buffered_bytes(self):
         from demiflow.execution.outputs.arrow_rows import PublishedArrowRows
         arrow = self._pending.bytes if isinstance(self._pending, PublishedArrowRows) else 0
-        return arrow + self._raw_bytes + (self._stream.buffered_bytes if self._stream is not None else 0)
+        return (arrow + self._raw_bytes + self._metadata_bytes + self._index_bytes
+                + (self._stream.buffered_bytes if self._stream is not None else 0))
 
     def _workspace(self, size):
-        self._check(size)
+        self._check(size + self._metadata_bytes + self._index_bytes)
+
+    def _retain_index(self, size):
+        self._index_bytes = size
+
+    def _codec_call(self, function, *args, **kwargs):
+        from demiflow.execution.contracts.record_codec import codec_workspace_scope
+        held = self._raw_bytes + (self._stream.buffered_bytes if self._stream is not None else 0)
+        outside = self._retained() if self._retained is not None else 0
+        ambient = outside + self._metadata_bytes + self._index_bytes
+        # Observe every branch's actual admission, including the native outer
+        # decoder; its peak can exceed the initial generic JSON estimate.
+        with codec_workspace_scope(lambda peak, retained, maximum: self._workspace(peak - ambient)):
+            return function(*args, retained=ambient + held + kwargs.pop('retained', 0), **kwargs)
 
     def _read_frames(self, publication):
         from itertools import groupby
@@ -69,7 +87,8 @@ class PublishedRecordReader:
         scoped_sequences = publication['manifest'].get('schema') in (WORK_SCHEMA, COMBINED_SCHEMA)
         for partition in publication['manifest']['partitions']:
             root = ArtifactRef(**partition['data_ref'])
-            entries = (tree_refs(self._store, root, self._bounds, leaves_only=True, with_offsets=True)
+            entries = (tree_refs(self._store, root, self._bounds, leaves_only=True, with_offsets=True,
+                                frame_call=self._codec_call, on_retained=self._retain_index)
                        if root.media_type == SEGMENTS_MEDIA
                        else iter(((root, 0, partition['rows']),)))
             for arrow, leaves in groupby(entries, key=lambda item: item[0].media_type == ARROW_STREAM_MEDIA):
@@ -100,7 +119,7 @@ class PublishedRecordReader:
                 if not line:
                     break
                 self._workspace(stream.buffered_bytes + raw_workspace(line, typed=False))
-                raw, item = decode_frame(line, self._bounds, retained=stream.buffered_bytes)
+                raw, item = self._codec_call(decode_frame, line, self._bounds)
                 record_id, sequence = item['record_id'], item['sequence']
                 del line, item
                 size = record_encoded_bytes(raw, maximum=self._bounds.max_row_bytes,
@@ -130,11 +149,19 @@ class PublishedRecordReader:
         if not isinstance(unit, PublishedArrowRows):
             return unit
         if self._arrow_record is None:
-            from demiflow.execution.contracts.record_codec import encode_document
-            record = unit.record()
-            raw = encode_document(record, self._bounds, retained=unit.bytes)
-            self._raw_bytes = len(raw)
-            self._arrow_record = raw, record.record_id, record.sequence, record.encoded_bytes
+            from demiflow.execution.contracts.record_codec import encode_document, row_upper, metadata_bytes
+            self._check = check_workspace if check_workspace is not None else lambda size: None
+            try:
+                upper = row_upper(unit.batch, unit.index)
+                if upper is None:
+                    raise DataflowError('BUDGET_EXCEEDED', 'Terminal Arrow row lacks a bounded pre-conversion workspace')
+                self._workspace(unit.bytes + 8 * upper + metadata_bytes(unit.lineage) + 4096)
+                record = unit.record()
+                raw = self._codec_call(encode_document, record, self._bounds, retained=unit.bytes)
+                self._raw_bytes = len(raw)
+                self._arrow_record = raw, record.record_id, record.sequence, record.encoded_bytes
+            finally:
+                self._check = lambda size: None
         return self._arrow_record
 
     def pop_batch(self):

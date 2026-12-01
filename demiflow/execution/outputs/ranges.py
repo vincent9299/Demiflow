@@ -10,9 +10,9 @@ from .manifests import WORK_SCHEMA
 from .replay import PublishedRecordReader
 
 
-def _reader(store, bounds, ref, rows, schema_ref):
+def _reader(store, bounds, ref, rows, schema_ref, *, retained=None):
     return PublishedRecordReader({'manifest': dict(schema=WORK_SCHEMA, schema_ref=schema_ref,
-        partitions=[dict(data_ref=asdict(ref), rows=rows)])}, store=store, bounds=bounds)
+        partitions=[dict(data_ref=asdict(ref), rows=rows)])}, store=store, bounds=bounds, retained=retained)
 
 
 def _native_arrow(ref, rows, *, store, bounds, schema_ref):
@@ -187,7 +187,8 @@ def range_part(part, *, start, end, store, bounds, schema_ref):
     return dict(part, data_ref=asdict(forest.seal()), rows=forest.rows, bytes=forest.bytes)
 
 
-def verify_range(cumulative, original, *, start, store, bounds, schema_ref, original_start=0, original_end=None):
+def verify_range(cumulative, original, *, start, store, bounds, schema_ref,
+                 original_start=0, original_end=None, retained=0):
     """Compare one current work's actual bounded rows against the ACKed tail.
 
     Historical bodies before the selected tree range are never scanned. Two
@@ -202,11 +203,36 @@ def verify_range(cumulative, original, *, start, store, bounds, schema_ref, orig
     if (type(start) is not int or not 0 <= start <= start + rows <= cumulative['rows']
             or original['block_partition'] != cumulative['block_partition']):
         raise DataflowError('FENCED', 'Confirmed output range changed its original layout or boundaries')
-    readers = []
-    def records(part, lo, hi):
+    from demiflow.execution.contracts.record_codec import metadata_bytes, _admit
+    if type(retained) is not int or retained < 0:
+        raise DataflowError('INVALID_CONTRACT', 'Confirmed range requires its caller retained byte count')
+    caller = retained + metadata_bytes((cumulative, original)) + 4096
+    readers, indexes, yielded = [], [0, 0], [None, None]
+    def held():
+        return (caller + sum(indexes) + metadata_bytes(yielded)
+                + sum(reader.buffered_bytes for reader in readers))
+    def frame_call(function, *args, **kwargs):
+        return function(*args, retained=held(), **kwargs)
+    def records(part, lo, hi, slot):
         root = ArtifactRef(**part['data_ref'])
-        verify_segment_head(store, root, bounds, rows=part['rows'], size=part['bytes'])
-        entries = (range_segments(store, root, bounds, start=lo, end=hi)
+        if root.media_type == SEGMENTS_MEDIA:
+            from demiflow.execution.storage.segments import _read, _ref
+            node = _read(store, root, bounds, frame_call=frame_call)
+            _admit(held() + 2 * metadata_bytes(node), bounds.max_resident_bytes)
+            for child in node['children']:
+                _ref(child)
+            if (node['rows'] != part['rows'] or node['bytes'] != part['bytes']
+                    or sum(child['rows'] for child in node['children']) != node['rows']
+                    or sum(child['bytes'] for child in node['children']) != node['bytes']
+                    or node['height'] <= max(child['height'] for child in node['children'])):
+                raise DataflowError('CORRUPT_ARTIFACT', 'Confirmed output index differs from its original counters')
+            del node, child
+        else:
+            verify_segment_head(store, root, bounds, rows=part['rows'], size=part['bytes'])
+        def retain_index(size):
+            indexes[slot] = size
+        entries = (range_segments(store, root, bounds, start=lo, end=hi,
+                                 frame_call=frame_call, on_retained=retain_index)
                    if root.media_type == SEGMENTS_MEDIA else iter(((root, 0, part['rows']),)))
         actual = 0
         try:
@@ -214,10 +240,11 @@ def verify_range(cumulative, original, *, start, store, bounds, schema_ref, orig
                 left, right = max(0, lo-offset), min(count, hi-offset)
                 if left >= right and count:
                     continue
-                reader = _reader(store, bounds, ref, count, schema_ref)
+                reader = _reader(store, bounds, ref, count, schema_ref,
+                                 retained=lambda: held() - reader.buffered_bytes)
                 readers.append(reader)
                 def workspace(size):
-                    if size + sum(item.buffered_bytes for item in readers if item is not reader) > bounds.max_resident_bytes:
+                    if size + held() - reader.buffered_bytes > bounds.max_resident_bytes:
                         raise DataflowError('BUDGET_EXCEEDED', 'Confirmed output comparison exceeds its shared read workspace')
                 try:
                     for index in range(count):
@@ -225,7 +252,10 @@ def verify_range(cumulative, original, *, start, store, bounds, schema_ref, orig
                         value = reader.pop()
                         if left <= index < right:
                             actual += 1
+                            yielded[slot] = value
                             yield value
+                            yielded[slot] = None
+                        del value
                     try:
                         reader.peek(check_workspace=workspace)
                     except StopIteration:
@@ -238,16 +268,22 @@ def verify_range(cumulative, original, *, start, store, bounds, schema_ref, orig
             if actual != hi-lo:
                 raise DataflowError('CORRUPT_ARTIFACT', 'Confirmed output leaf omits its original row range')
         finally:
+            yielded[slot] = None
+            indexes[slot] = 0
             close = getattr(entries, 'close', None)
             if close is not None:
                 close()
-    left, right = records(cumulative, start, start + rows), records(original, original_start, end)
+    left, right = records(cumulative, start, start + rows, 0), records(original, original_start, end, 1)
     try:
-        from itertools import zip_longest
         missing = object()
-        for before, after in zip_longest(left, right, fillvalue=missing):
+        while True:
+            before, after = next(left, missing), next(right, missing)
+            if before is after is missing:
+                break
             if before is missing or after is missing or before != after:
                 raise DataflowError('CORRUPT_ARTIFACT', 'Confirmed work range differs from the original cumulative records')
+            # Do not keep the caller's last pair across the next allocations.
+            del before, after
     except StopIteration as error:
         raise DataflowError('CORRUPT_ARTIFACT', 'Confirmed work range ended before its original boundary') from error
     finally:
