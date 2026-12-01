@@ -1072,6 +1072,15 @@ class OperatorKernel:
         for instance in self._instances:
             if instance is not None:
                 instance.check_lifecycle()
+        if self._calls is not None:
+            yield from self._emit(self._calls.poll(max_records=1))
+            if self._calls._deferred_restore is not None or not self._calls.slots:
+                # A restored call waits for the original output-occupancy
+                # control before activation. A timer must not occupy this
+                # business thread waiting for its slot: that would also block
+                # the control which admits it. Live full queues likewise drain
+                # through ordinary polling before another timed batch starts.
+                return
         if self._batch_membership is not None and self._batch:
             yield from self._drain_replay_batches()
         if self._batch and self._batch_deadline is not None and self._services.clock_ms() >= self._batch_deadline:
@@ -1082,8 +1091,6 @@ class OperatorKernel:
                 yield from self._invoke_batch(batch)
         if self._spec.kind in _STREAM_GROUP_KINDS:
             yield from self._emit(self._flush_expired_groups())
-        if self._calls is not None:
-            yield from self._emit(self._calls.poll(max_records=1))
 
     def _validate_profile(self) -> None:
         profile = self._spec.profile
@@ -1173,6 +1180,8 @@ class OperatorKernel:
         Ordered union advances only on actual preceding port EOI. The Worker
         retains future rows under the existing exchange/gap ownership.
         """
+        if self._calls is not None and self._calls._deferred_restore is not None:
+            return False
         if self._spec.kind != 'union' or not self._spec.configuration.get('ordered', False):
             return True
         return next((name for name in self._port_order if not self._ports[name].eoi), None) == port

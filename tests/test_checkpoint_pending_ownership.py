@@ -91,6 +91,37 @@ def test_unstarted_restore_is_logical_pending_until_real_close_without_starting_
     assert not kernel.pending_calls and not kernel.physical_calls_pending and not invoked
 
 
+def test_restored_call_without_original_output_occupancy_leaves_timer_and_control_live():
+    from types import SimpleNamespace
+    from demiflow.execution.kernels.concurrent_calls import ConcurrentCalls
+    from demiflow.execution.kernels.operator import OperatorKernel
+    from test_runtime_v3_x import make_record
+    calls = ConcurrentCalls(1, check_stop=lambda: None, snapshot_pending=True)
+    invoked = []
+    original = make_record({'value': 'original'})
+    image = dict(slot=0, input=original, scope='f' * 64, emitted=0)
+    calls.restore([image], slots=[], compute=lambda slot, value: invoked.append(value) or iter(()), defer=True)
+    kernel = OperatorKernel.__new__(OperatorKernel)
+    kernel._calls, kernel._instances = calls, []
+    # Deliberately expired: polling must neither remove this complete next
+    # batch nor enter a slot wait before the original recovery admission.
+    kernel._batch, kernel._batch_deadline = [make_record({'value': 'next'})], 0
+    kernel._spec = SimpleNamespace(kind='embedding', configuration={})
+    try:
+        assert not calls.activate_restored(lambda: None)
+        assert not kernel.input_ready('main')
+        assert list(kernel.poll()) == []
+        assert len(kernel._batch) == 1 and kernel._batch_deadline == 0
+        assert calls.snapshot() == [image] and not invoked
+        # The original control can now grant occupancy and activate exactly
+        # the saved call; no fresh scope or response is manufactured.
+        assert calls.activate_restored()
+        assert list(calls.finish()) == [] and invoked == [original]
+        assert kernel.input_ready('main')
+    finally:
+        calls.close(timeout=1)
+
+
 def test_passive_pending_shape_cannot_grant_mutable_owner_snapshot_authority(tmp_path):
     from types import SimpleNamespace
     from compile_contract_corpus import Context
