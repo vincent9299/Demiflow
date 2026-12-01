@@ -32,7 +32,7 @@ def test_stateful_model_predicate_resumes_from_its_snapshot(tmp_path, fixture_ht
     import demiflow.execution.checkpoint.commit as protocol
     monkeypatch.setenv('SYNTHETIC_JSON_KEY', 'fixture-only')
     config = parse_prompt_pack(json.dumps(json_definition(fixture_http['base'])))
-    limits = {'checkpoint_rows': 2, 'checkpoint_interval_ms': 60000,
+    limits = {'checkpoint_rows': 2, 'checkpoint_unconfirmed_rows': 2, 'checkpoint_interval_ms': 60000,
               'max_row_bytes': 65536, 'max_batch_bytes': 262144}
 
     def graph():
