@@ -380,7 +380,18 @@ class RunJournal:
                     row = db.execute('SELECT document FROM execution_state').fetchone()
                     if row is None or json.loads(row[0])['attempt'] != self.attempt:
                         raise ExecutionConflict('Stale execution attempt cannot mutate this run')
-                yield db
+                try:
+                    yield db
+                except sqlite3.OperationalError as exc:
+                    # Preserve the caller's original ACK/UNKNOWN handling. A
+                    # failed write never becomes success or physical cleanup.
+                    if getattr(exc, 'sqlite_errorcode', None) == sqlite3.SQLITE_FULL:
+                        page_count = db.execute('PRAGMA page_count').fetchone()[0]
+                        maximum = db.execute('PRAGMA max_page_count').fetchone()[0]
+                        if page_count >= maximum - 1:
+                            raise ExecutionBudgetExceeded('max_control_bytes',
+                                'Original control journal reached its fixed SQLite page capacity') from exc
+                    raise
 
     def initialize(self, manifest, *, attempts=False):
         value = encoded(manifest).decode()

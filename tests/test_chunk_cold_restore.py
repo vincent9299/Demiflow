@@ -247,7 +247,8 @@ def _compute_restore_guards(ex, image, contribution):
 def test_completed_terminal_window_replays_once_then_continues_beyond_W(tmp_path, monkeypatch, mode):
     candidate_compile(monkeypatch)
     with prepared(tmp_path, data.range(256).select_columns(['id']),
-            limits={**LIMITS, 'checkpoint_rows': 1000, 'checkpoint_interval_ms': 60000},
+            limits={**LIMITS, 'checkpoint_rows': 1000, 'checkpoint_interval_ms': 60000,
+                    'max_control_bytes': 8 * 1024**2},
             options={'max_active_workers': 3, 'default_partitions': 1, 'worker_mode': mode}) as ex:
         reference = ex._action.context.ref
         ex.start()
