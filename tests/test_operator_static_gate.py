@@ -57,7 +57,7 @@ def repos(tmp_path):
         "schema": gate.POLICY_SCHEMA,
         "owners": {"demiflow/__init__.py": owner("other"), COMMON: owner("common"), FIRST: owner("other"),
                    SECOND: owner("other"), OPERATOR: owner("operator"), CONTRACT: owner("contract"), AUTHORITY: owner("authority")},
-        "definitions": {}, "ports": [], "capabilities": {},
+        "definitions": {}, "ports": [], "capabilities": {}, "build_profile": [], "optional_imports": [],
         "allowed_edges": [[caller(COMMON), "demiflow.ports:Narrow"], [caller(FIRST), "demiflow.feature:Nimbus"],
                           [caller(SECOND), "demiflow.feature:Nimbus"], [caller(COMMON), "demiflow.relay_second"]],
         "identity_fields": [], "identity_symbols": [], "authority_fields": [], "operator_calls": [],
@@ -418,6 +418,34 @@ def test_raw_evidence_keeps_a_bounded_sample_and_full_failure_count(repos):
 def rules_with(repos, **changes):
     _, policy, _, _, rules = repos
     return policy.commit({gate.POLICY_PATH: json.dumps({**rules, **changes})})
+
+
+@pytest.mark.parametrize('source', [
+    'import ray\n',
+    'from ray import data as backend\n',
+    'from datafusion import SessionContext\n',
+    "from importlib import import_module as load\nbackend = load('ray')\n",
+    "import importlib as loader\nbackend = loader.import_module('datafusion')\n",
+    'from ray.util.queue import Queue\n',
+])
+def test_s3_base_rejects_actual_external_execution_dependencies(repos, source):
+    candidate, _, _, _, _ = repos
+    fixed = candidate.commit({COMMON: source})
+    result = check(repos, fixed)
+    assert violations(result, 'external_execution_dependency'), result
+
+
+@pytest.mark.parametrize('source', [
+    'def call(service, name):\n    return getattr(service, name)()\n',
+    "def call(service):\n    return getattr(service, 'run')()\n",
+    "from . import ports\ndef call(service):\n    receiver = ports\n    receiver = service\n    return getattr(receiver, 'Narrow')\n",
+    "from builtins import getattr as project\ndef call(service):\n    return project(service, 'run')\n",
+])
+def test_s3_unknown_reflection_never_inherits_a_known_name(repos, source):
+    candidate, _, _, _, _ = repos
+    fixed = candidate.commit({COMMON: source})
+    result = check(repos, fixed)
+    assert violations(result, 'unresolved_dynamic'), result
 
 
 @pytest.mark.parametrize("statement", [
@@ -1088,3 +1116,263 @@ def test_port_proof_language_remains_closed_and_bounded(repos, fault):
     protected = policy.commit({gate.POLICY_PATH: json.dumps(selected)})
     result = check(repos, fixed, policy_commit=protected)
     assert result['status'] == 'failed' and result['error']['code'] == 'static_policy', result
+
+
+RAY_ADAPTER = 'demiflow/execution/hosts/optional_carrier.py'
+SQL_ADAPTER = 'demiflow/workbench/analysis/query.py'
+RAY_SOURCE = '''def connect():
+    from ray import remote
+    return remote
+'''
+
+
+def optional_fixture(repos, *, path=RAY_ADAPTER, source=RAY_SOURCE, qualified='connect',
+                     targets=('ray:remote',), feature='ray-core', selected_owner=None):
+    candidate, policy, _, _, rules = repos
+    fixed = candidate.commit({path: source})
+    identity = (proof_identity(source, qualified) if qualified != '<module>' else
+        {'ast_sha256': hashlib.sha256(ast.dump(ast.parse(source), include_attributes=False).encode()).hexdigest(),
+         'module_sha256': hashlib.sha256(source.encode()).hexdigest()})
+    selected = {**rules, 'build_profile': [feature],
+        'owners': {**rules['owners'], path: selected_owner or {'module_id': '08', 'role': 'common'}},
+        'optional_imports': [{'caller': caller(path, qualified), 'target': target, 'feature': feature,
+                             **identity} for target in targets]}
+    protected = policy.commit({gate.POLICY_PATH: json.dumps(selected)})
+    return fixed, protected, selected
+
+
+@pytest.mark.parametrize('qualified,source,targets', [
+    ('connect', RAY_SOURCE, ('ray:remote',)),
+    ('<module>', 'from ray.exceptions import RayActorError\n', ('ray.exceptions:RayActorError',)),
+    ('connect', "def connect():\n    from importlib import import_module as load\n    return load('ray')\n", ('ray',)),
+])
+def test_s3_optional_ray_core_requires_exact_fixed_adapter_and_opt_in(repos, qualified, source, targets):
+    fixed, protected, _ = optional_fixture(repos, qualified=qualified, source=source, targets=targets)
+    assert check(repos, fixed, policy_commit=protected)['status'] == 'passed'
+
+
+@pytest.mark.parametrize('change', ['base', 'new-caller', 'target', 'body', 'module', 'unknown-entry', 'duplicate', 'wildcard',
+                                   'contract', 'domain', 'wrong-path', 'wrong-owner', 'ray-data', 'ray-queue', 'engine-sql'])
+def test_s3_optional_proof_cannot_override_execution_boundaries(repos, change):
+    candidate, policy, _, _, _ = repos
+    kwargs = {}
+    if change in ('contract', 'domain'):
+        kwargs['selected_owner'] = owner(change)
+    if change == 'wrong-owner':
+        kwargs['selected_owner'] = owner('common')
+    if change == 'wrong-path':
+        kwargs['path'] = 'demiflow/core_adapter.py'
+    if change in ('ray-data', 'ray-queue', 'engine-sql'):
+        feature, target, statement = {
+            'ray-data': ('ray-core', 'ray.data:read_parquet', 'from ray.data import read_parquet'),
+            'ray-queue': ('ray-core', 'ray.util.queue:Queue', 'from ray.util.queue import Queue'),
+            'engine-sql': ('workbench-sql', 'datafusion:SessionContext', 'from datafusion import SessionContext'),
+        }[change]
+        kwargs.update(feature=feature, targets=(target,), source='def connect():\n    ' + statement + '\n')
+    fixed, protected, selected = optional_fixture(repos, **kwargs)
+    original_policy = json.dumps(selected)
+    if change == 'base':
+        selected['build_profile'] = []
+    elif change == 'new-caller':
+        fixed = candidate.commit({RAY_ADAPTER: RAY_SOURCE + '\ndef another():\n    from ray import remote\n'})
+        # Refresh the original entry proof: new caller still has no permission.
+        source = candidate.git('show', fixed + ':' + RAY_ADAPTER)
+        selected['optional_imports'][0].update(proof_identity(source, 'connect'))
+    elif change == 'target':
+        selected['optional_imports'][0]['target'] = 'ray:get'
+    elif change in ('body', 'module'):
+        fixed = candidate.commit({RAY_ADAPTER: RAY_SOURCE.replace('return remote', 'return None')
+                                   if change == 'body' else RAY_SOURCE + '\nEXTRA = 1\n'})
+    elif change == 'unknown-entry':
+        selected['optional_imports'][0]['caller'] = caller(RAY_ADAPTER, 'removed')
+    elif change == 'duplicate':
+        selected['optional_imports'] *= 2
+    elif change == 'wildcard':
+        selected['optional_imports'][0]['target'] = 'ray:*'
+    if json.dumps(selected) != original_policy:
+        protected = policy.commit({gate.POLICY_PATH: json.dumps(selected)})
+    result = check(repos, fixed, policy_commit=protected)
+    assert result['status'] == 'failed', result
+    assert (violations(result, 'external_execution_dependency') or violations(result, 'invalid_optional_proof')
+            or result.get('error')), result
+
+
+def test_s3_explicit_workbench_sql_has_no_engine_or_read_sql_exemption(repos):
+    source = 'def _execute(request, work):\n    from datafusion import SessionContext\n    return SessionContext\n'
+    fixed, protected, _ = optional_fixture(repos, path=SQL_ADAPTER, source=source, qualified='_execute',
+        targets=('datafusion:SessionContext',), feature='workbench-sql', selected_owner=owner('other'))
+    assert check(repos, fixed, policy_commit=protected)['status'] == 'passed'
+    candidate, _, _, _, _ = repos
+    fixed = candidate.commit({COMMON: 'from datafusion import SessionContext\n'})
+    assert violations(check(repos, fixed, policy_commit=protected), 'external_execution_dependency')
+
+
+def test_s3_dbapi_sql_and_plain_package_schema_remain_passive(repos):
+    candidate, _, _, _, rules = repos
+    path = 'demiflow/execution/sources/read_sql.py'
+    source = '''import sqlite3
+SCHEMA = 'ray.data datafusion demiflow.execution.not_a_module'
+def read_sql(connection, query):
+    cursor = connection.cursor()
+    cursor.execute(query)
+    return cursor.fetchall()
+'''
+    fixed = candidate.commit({path: source})
+    protected = rules_with(repos, owners={**rules['owners'], path: {'module_id': '05', 'role': 'other'}})
+    assert check(repos, fixed, policy_commit=protected)['status'] == 'passed'
+
+
+@pytest.mark.parametrize('change', ['none', 'missing', 'mutable', 'rebound', 'mutation', 'escape', 'unknown-default'])
+def test_s3_finite_actual_method_enum_requires_closed_unchanged_references(repos, change):
+    candidate, _, _, _, rules = repos
+    source = '''from .ports import Narrow
+def inspect():
+    members = ('finish', 'snapshot')
+    for member in members:
+        selected = getattr(Narrow, member)
+    return selected
+'''
+    if change == 'missing':
+        source = source.replace("'snapshot'", "'removed'")
+    elif change == 'mutable':
+        source = source.replace("('finish', 'snapshot')", "['finish', 'snapshot']")
+    elif change == 'rebound':
+        source = source.replace('    for member', "    members += ('removed',)\n    for member")
+    elif change == 'mutation':
+        source = source.replace('    members =', '    alias = Narrow\n    alias.finish = object()\n    members =')
+    elif change == 'escape':
+        source = source.replace('    members =', '    mutate(Narrow)\n    members =')
+    elif change == 'unknown-default':
+        source = source.replace('def inspect():', 'def inspect(fallback):').replace('getattr(Narrow, member)', 'getattr(Narrow, member, fallback)')
+    fixed = candidate.commit({COMMON: source, CONTRACT: '''class Narrow:
+    def finish(self): return None
+    def snapshot(self): return None
+'''})
+    protected = rules_with(repos, allowed_edges=[*rules['allowed_edges'],
+        [caller(COMMON, 'inspect'), 'demiflow.ports:Narrow'],
+        [caller(COMMON, 'inspect'), 'demiflow.ports:Narrow.finish'],
+        [caller(COMMON, 'inspect'), 'demiflow.ports:Narrow.snapshot']])
+    result = check(repos, fixed, policy_commit=protected)
+    if change == 'none':
+        assert result['status'] == 'passed', result
+    else:
+        assert violations(result, 'unresolved_dynamic'), result
+
+
+def test_s3_finite_dataclass_field_default_projection_is_not_vendor_dispatch(repos):
+    candidate, _, _, _, rules = repos
+    fixed = candidate.commit({COMMON: "from .ports import Narrow\nvalue = getattr(Narrow, 'kind')\n",
+        CONTRACT: "from dataclasses import dataclass\n@dataclass\nclass Narrow:\n    kind: str = 'bounded'\n"})
+    protected = rules_with(repos, allowed_edges=[*rules['allowed_edges'], [caller(COMMON), 'demiflow.ports:Narrow.kind']])
+    assert check(repos, fixed, policy_commit=protected)['status'] == 'passed'
+
+
+@pytest.mark.parametrize('expression', ["eval('1')", "__import__('ray', fromlist=['data'])",
+    "getattr(__import__('ray'), 'data')", "getattr(service, 'run')()"])
+def test_s3_runtime_loading_routes_cannot_hide_behind_literal_spelling(repos, expression):
+    candidate, _, _, _, _ = repos
+    fixed = candidate.commit({COMMON: 'def call(service):\n    return ' + expression + '\n'})
+    result = check(repos, fixed)
+    assert violations(result, 'unresolved_dynamic') or violations(result, 'external_execution_dependency'), result
+
+
+@pytest.mark.parametrize('predicate', [
+    'bool(actor.vendor)', '(actor.vendor + "suffix") == "x"',
+    'facts["selected"]', 'bool(facts["selected"])',
+])
+def test_s3_nested_concrete_identity_is_still_dispatch(repos, predicate):
+    candidate, _, _, _, _ = repos
+    source = 'def choose(actor):\n    facts = {"selected": actor.vendor, "kind": "bounded"}\n    return 1 if ' + predicate + ' else 0\n'
+    fixed = candidate.commit({COMMON: source})
+    protected = rules_with(repos, identity_fields=[['vendor']])
+    assert violations(check(repos, fixed, policy_commit=protected), 'common_identity_dispatch')
+
+
+def test_s3_neutral_projection_does_not_inherit_a_different_passive_field(repos):
+    candidate, _, _, _, _ = repos
+    fixed = candidate.commit({COMMON: '''def choose(actor):
+    facts = {'vendor': actor.vendor, 'kind': actor.kind}
+    if bool(facts['kind']):
+        return facts['vendor']
+    return None
+'''})
+    protected = rules_with(repos, identity_fields=[['vendor']])
+    assert check(repos, fixed, policy_commit=protected)['status'] == 'passed'
+
+
+@pytest.mark.parametrize('export,expression,rule', [
+    ('from builtins import getattr as route', "route(service, 'run')", 'unresolved_dynamic'),
+    ('from importlib import import_module as route', "route('ray')", 'external_execution_dependency'),
+    ('from pickle import loads as route', "route(b'data')", 'unresolved_dynamic'),
+])
+def test_s3_reexported_dynamic_primitives_keep_original_execution_semantics(repos, export, expression, rule):
+    candidate, _, _, _, rules = repos
+    fixed = candidate.commit({FIRST: export + '\n', COMMON: 'from .relay_first import route\ndef use(service):\n    return ' + expression + '\n'})
+    protected = rules_with(repos, allowed_edges=[edge for edge in rules['allowed_edges'] if edge[0] != caller(SECOND)])
+    assert violations(check(repos, fixed, policy_commit=protected), rule)
+
+
+def test_s3_reexported_reflection_of_exact_neutral_definition_remains_closed(repos):
+    candidate, _, _, _, rules = repos
+    fixed = candidate.commit({FIRST: 'from builtins import getattr as route\n', SECOND: '',
+        COMMON: "from .relay_first import route\nfrom . import ports\nvalue = route(ports, 'Narrow')\n"})
+    protected = rules_with(repos, allowed_edges=[[caller(COMMON), 'demiflow.ports'], [caller(COMMON), 'demiflow.ports:Narrow']])
+    assert check(repos, fixed, policy_commit=protected)['status'] == 'passed'
+
+
+@pytest.mark.parametrize('source', [
+    'import importlib.util\nimportlib.util.spec_from_file_location("m", "/tmp/code.py")\n',
+    'from cloudpickle import loads as decode\ndecode(payload)\n',
+    "def run(table, key):\n    return table[key]()\n",
+    "globals()['eval']('1')\n",
+])
+def test_s3_unproved_sealed_or_computed_loaders_do_not_gain_implicit_permission(repos, source):
+    candidate, _, _, _, _ = repos
+    fixed = candidate.commit({COMMON: source})
+    assert violations(check(repos, fixed), 'unresolved_dynamic')
+
+
+def test_s3_nested_alias_mutation_invalidates_original_capability_fact(repos):
+    source = PORT_CALLER.replace('    def status():', '''    def mutate():
+        alias = current
+        alias.authority = object()
+    mutate()
+    def status():''')
+    fixed, _, selected = port_fixture(repos, common=source)
+    selected['allowed_edges'].append([caller(COMMON, 'assemble'), caller(COMMON, 'assemble.mutate')])
+    protected = repos[1].commit({gate.POLICY_PATH: json.dumps(selected)})
+    result = check(repos, fixed, policy_commit=protected)
+    assert violations(result, 'unproved_port_argument'), result
+
+
+def test_s3_engine_cannot_delegate_through_a_permitted_workbench_sql_wrapper(repos):
+    candidate, policy, _, _, _ = repos
+    source = '''def _execute(request, work):
+    from datafusion import SessionContext
+    return SessionContext
+def wrapper(request, work):
+    return _execute(request, work)
+'''
+    _, _, selected = optional_fixture(repos, path=SQL_ADAPTER, source=source, qualified='_execute',
+        targets=('datafusion:SessionContext',), feature='workbench-sql', selected_owner=owner('other'))
+    engine = 'demiflow/execution/worker/driver.py'
+    fixed = candidate.commit({engine: 'from demiflow.workbench.analysis.query import wrapper\ndef run(request, work):\n    return wrapper(request, work)\n'})
+    selected['owners'][engine] = owner('common')
+    selected['allowed_edges'].extend([
+        [caller(engine), caller(SQL_ADAPTER, 'wrapper')],
+        [caller(engine, 'run'), caller(SQL_ADAPTER, 'wrapper')],
+        [caller(SQL_ADAPTER, 'wrapper'), caller(SQL_ADAPTER, '_execute')]])
+    protected = policy.commit({gate.POLICY_PATH: json.dumps(selected)})
+    result = check(repos, fixed, policy_commit=protected)
+    assert any(item['file'] == engine for item in violations(result, 'external_execution_dependency')), result
+
+
+def test_s3_captured_capability_cannot_escape_through_a_local_returning_closure(repos):
+    source = PORT_CALLER.replace('    def status():', '''    def expose():
+        return current
+    unknown_consumer(expose())
+    def status():''')
+    fixed, _, selected = port_fixture(repos, common=source)
+    selected['allowed_edges'].append([caller(COMMON, 'assemble'), caller(COMMON, 'assemble.expose')])
+    protected = repos[1].commit({gate.POLICY_PATH: json.dumps(selected)})
+    assert violations(check(repos, fixed, policy_commit=protected), 'unproved_port_argument')
