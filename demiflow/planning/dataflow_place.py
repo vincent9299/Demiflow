@@ -1437,7 +1437,26 @@ def _select_physical_dataflow(
     if selected is None or _parked_edges(selected):
         narrower = _narrower_source_plan(graph, snapshots, splits, selected, arguments)
         if narrower is not None:
-            return narrower
+            selected = narrower
+    if selected is None or _parked_edges(selected):
+        # The terminal already declares and enforces this measured workspace.
+        # Try it before parking an incremental callback chain: a finite source
+        # does not prove that its downstream callbacks can finish independently.
+        # The original solver, host checks and slack allocation still admit the
+        # whole live group; no business row/batch or explicit grant is changed.
+        measured_arguments = {**arguments, '_measured_terminal': True}
+        measured = None
+        try:
+            measured = _compile_physical(graph, snapshots, splits, **measured_arguments)
+        except DataflowError as exc:
+            if exc.code != 'RESOURCE_INFEASIBLE':
+                raise
+        if measured is None or _parked_edges(measured):
+            narrower = _narrower_source_plan(graph, snapshots, splits, measured, measured_arguments)
+            if narrower is not None:
+                measured = narrower
+        if measured is not None and not _parked_edges(measured):
+            selected = measured
     if selected is not None:
         return selected
     from demiflow.execution.contracts.relational_region import MEASURED_KINDS
@@ -1510,7 +1529,7 @@ def _ordered_union_material_edges(graph, snapshots, *, all_ordered=False):
 def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, constants_ref,
                       finite_spool_bound=None,
                       _allow_specialized_relations=True, _measured_relational=False,
-                      _source_width=None, _ordered_finite=False) -> PhysicalDataflow:
+                      _source_width=None, _ordered_finite=False, _measured_terminal=False) -> PhysicalDataflow:
     _check_bounds(bounds)
     snapshot_ids = {snapshot.source_id for snapshot in snapshots}
     if snapshot_ids != set(graph.sources):
@@ -1521,7 +1540,7 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
 
     from .dataflow_budget import minimum_workspace_graph, allocate_workspace_slack
     declared_graph = graph
-    graph = minimum_workspace_graph(graph, bounds, allow_measured_terminal=any(
+    graph = minimum_workspace_graph(graph, bounds, allow_measured_terminal=_measured_terminal or any(
         s.replay == "attempt_only" for s in snapshots), measured_relational=_measured_relational)
     from .dataflow_training import physical_values, reference_only_sources
     refs = reference_only_sources(graph)
