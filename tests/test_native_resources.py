@@ -109,7 +109,7 @@ def test_real_dataset_uses_explicit_limits_and_preserves_join_multiplicity(tmp_p
     from demiflow.execution.outputs.lance_sink import LanceSink
     from demiflow.execution.hosts.run_state import RunResourceState
     from demiflow.execution.pipeline.run_context import RunContext
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
     original, charged = LanceSink.prepare, RunResourceState._charged
     observed, charges = [], []
     def bounded_batches(sink, blocks, context):
@@ -134,7 +134,7 @@ def test_real_dataset_uses_explicit_limits_and_preserves_join_multiplicity(tmp_p
         data.read_lance(str(left), version=1).join(data.read_lance(str(right), version=1), on='k').write(LanceWriteSpec(
             str(output), mode='create', schema=pa.schema([('k', pa.int64()), ('v', pa.string()), ('w', pa.int64())])),
             mode='create').run()
-        physical = load_sealed_plan(run.directory, 'action-1', version='v3')['physical']
+        physical = load_execution_plan(run.directory, 'action-1')['physical']
         assert all(f['status']=='acked' for f in run.journal.execution_commits('action-1'))
     rows = lance.dataset(str(output)).to_table().to_pylist()
     assert sorted((r['v'], r['w']) for r in rows) == [('a', 3), ('a', 4), ('b', 3), ('b', 4), ('c', 5)]
