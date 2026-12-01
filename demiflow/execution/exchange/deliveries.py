@@ -94,11 +94,13 @@ class DeliveryExchange:
         This is metadata admission, not a scheduler, body grant or second ledger.
         """
         from collections.abc import Mapping
+        from dataclasses import fields
         from ..contracts.dataflow import PhysicalDataflow, DataflowGraph, PartitionWork
         from ..contracts.dataflow_codec import compute_whole_work_id
         if (type(physical) is not PhysicalDataflow or type(graph) is not DataflowGraph
                 or graph.dag_id != physical.dag_id or self._bounds is None
-                or self._bounds != physical.bounds):
+                or any(getattr(self._bounds, field.name) > getattr(physical.bounds, field.name)
+                       for field in fields(physical.bounds))):
             raise DataflowError('FENCED', 'Delivery admission requires its original sealed plan and bounds')
         if self._admission_plan is not None and self._admission_plan != (physical.plan_id, graph.action_id):
             raise DataflowError('FENCED', 'Delivery admission cannot change the original action plan')

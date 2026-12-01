@@ -182,8 +182,10 @@ class GraphWriteService:
             batch.observe_eoi(edge, producer)
 
     def verify_recovery(self, image):
+        original = False
         for batch in self._batches.values():
-            batch.verify_recovery(image)
+            original = batch.verify_recovery(image) or original
+        return original
 
     def _commit(self, command, body, node, spec, ref):
         from demiflow.data.datasink import FileWriteTarget

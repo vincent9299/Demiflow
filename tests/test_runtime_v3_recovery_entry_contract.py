@@ -27,7 +27,7 @@ def test_plain_stream_seal_without_native_cut_does_not_authorize_recovery(tmp_pa
     async def callback(row):
         with events.open('a') as output: output.write('call\n')
         return row
-    def execute(): return data.range(2).map_async(callback).run_stream()
+    def execute(): return data.range(2).map_async(callback).run()
     class Interrupted(Exception): pass
     def stop_before_workers(execution): raise Interrupted()
     with pytest.raises(Interrupted):
@@ -39,7 +39,7 @@ def test_plain_stream_seal_without_native_cut_does_not_authorize_recovery(tmp_pa
     journal=RunJournal(reference.directory)
     assert journal.source_binding('action-1-dataflow-sealed')['schema']=='demiflow.dataflow_seal.v3'
     assert journal.execution_commits('action-1')==[] and not events.exists()
-    with pytest.raises(RecoveryContractError,match='delivery-only'):
+    with pytest.raises(DataflowError,match='No committed cut with journal proof'):
         with RunContext.resume(reference): execute()
     assert journal.execution_commits('action-1')==[] and not events.exists()
 

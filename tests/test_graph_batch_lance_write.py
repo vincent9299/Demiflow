@@ -212,7 +212,7 @@ def test_resume_on_original_cut_uses_confirmed_batch_prefix(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize('competing_write', [False, True])
-def test_failed_next_batch_retains_original_prefix_without_recalculation(tmp_path, monkeypatch, competing_write):
+def test_failed_next_batch_reuses_original_publication_and_rejects_foreign_effect(tmp_path, monkeypatch, competing_write):
     from demiflow.execution.checkpoint import commit
     from demiflow.execution.contracts.dataflow_errors import DataflowError
 
@@ -247,13 +247,28 @@ def test_failed_next_batch_retains_original_prefix_without_recalculation(tmp_pat
     assert lance.dataset(uri).to_table().column('id').to_pylist() == [0, 1]
     if competing_write:
         lance.write_dataset(pa.table({'id': [100]}), uri, mode='append')
-    with pytest.raises(DataflowError) as failure, RunContext.resume(ref) as run, data.local_execution(
-            workers=2, worker_mode='thread', batch_rows=2, memory_bytes=limits['memory_bytes']):
-        plan().take_all(max_rows=5, max_bytes=65536)
-    assert failure.value.code == ('UNKNOWN_EFFECT' if competing_write else 'INCOMPATIBLE_HISTORY')
-    assert lines.read_bytes() == before
-    assert lance.dataset(uri).version == 1 + int(competing_write)
-    assert [fact['status'] for fact in _commit_scopes(run)] == ['acked', 'prepared']
+    if competing_write:
+        with pytest.raises(DataflowError) as failure, RunContext.resume(ref) as run, data.local_execution(
+                workers=2, worker_mode='thread', batch_rows=2, memory_bytes=limits['memory_bytes']):
+            plan().take_all(max_rows=5, max_bytes=65536)
+        assert failure.value.code == 'UNKNOWN_EFFECT'
+        assert lines.read_bytes() == before
+        assert lance.dataset(uri).version == 2
+        assert [fact['status'] for fact in _commit_scopes(run)] == ['acked', 'prepared']
+    else:
+        original = _commit_scopes(run)
+        with RunContext.resume(ref) as run, data.local_execution(
+                workers=2, worker_mode='thread', batch_rows=2, memory_bytes=limits['memory_bytes']):
+            assert plan().take_all(max_rows=5, max_bytes=65536) == [{'id': i} for i in range(5)]
+        final = _commit_scopes(run)
+        # D14 permits upstream recomputation outside a parent cut. The original
+        # prepared body, commit IDs and successful prefix cannot be replaced.
+        assert [(fact['commit_id'], fact['prepared']) for fact in final[:2]] == [
+            (fact['commit_id'], fact['prepared']) for fact in original]
+        assert all(fact['status'] == 'acked' for fact in final)
+        assert lance.dataset(uri).version == 3
+        assert lance.dataset(uri, version=1).to_table().column('id').to_pylist() == [0, 1]
+        assert lance.dataset(uri).to_table().column('id').to_pylist() == list(range(5))
 
 
 @pytest.mark.parametrize('damage', [None, 'receipt', 'prepared_batch', 'prepared_finish'])

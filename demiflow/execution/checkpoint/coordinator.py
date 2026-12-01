@@ -1291,7 +1291,7 @@ class DataflowCheckpointCoordinator:
 
 
     # -- D005 -------------------------------------------------------------
-    def recover(self, *, sinks) -> RecoveryImage | None:
+    def recover(self, *, sinks, initial_write_replay=None) -> RecoveryImage | None:
         with self._lock:
             self._check_open()
             journal = self._action.context.journal
@@ -1314,6 +1314,11 @@ class DataflowCheckpointCoordinator:
                         # No row publication was permitted. Recompute the initial
                         # cut from sealed source positions, reusing confirmed
                         # native responses; unknown requests are checked first.
+                        return None
+                    if not facts and initial_write_replay is not None and initial_write_replay():
+                        # D14: the original sealed sources/program restart at zero;
+                        # 12/13 first checked/reconciled every original write scope.
+                        # External ACKs do not manufacture parent progress or a cut.
                         return None
                     # A v3 action with no journal proof: files alone are not authority.
                     raise DataflowError("INCOMPATIBLE_HISTORY",

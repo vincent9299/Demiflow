@@ -222,10 +222,13 @@ class GraphWriteBatches:
             raise UnresolvedCommit('Original batch write has no ACKed scope')
         return NativeJournalReply(operation, {'status': 'acked', 'receipt': fact['receipts'][sink_id]}, None)
 
-    def _verify_finished_scope(self, scope, declaration, fact, *, work_id, partition, previous):
+    def _verify_finished_scope(self, scope, declaration, fact, *, work_id, partition, previous,
+                               recover=False, replay_material=False):
         from .write_operator import _FIELDS as write_fields, _invocation, write_scope_id
         from demiflow.execution.checkpoint.commit import CommitCoordinator
         from demiflow.execution.seal.program_identity import describe
+
+        from demiflow.operator_llm.journal import request_key
 
         occurrence = self.node.occurrence_id
         body = declaration['request']
@@ -241,8 +244,9 @@ class GraphWriteBatches:
                 or manifest.media_type != 'application/json' or manifest.size_bytes != len(raw)
                 or manifest.digest != hashlib.sha256(raw).hexdigest() or manifest.key != manifest.digest
                 or scope != write_scope_id(self.action.action_id, occurrence, work_id, ordinal)
-                or fact['action_id'] != scope or fact['sequence'] != 1
-                or fact['intent']['position'] != SourcePosition(work_id, ordinal + 1).to_dict()
+                or declaration['request_key'] != request_key(body)
+                or fact is not None and (fact['action_id'] != scope or fact['sequence'] != 1
+                    or fact['intent']['position'] != SourcePosition(work_id, ordinal + 1).to_dict())
                 or declaration['sink_id'] != occurrence
                 or declaration['previous_scope'] != (None if previous is None else list(previous[:2]))):
             raise DataflowError('CORRUPT_ARTIFACT', 'Completed write scope differs from the original fixed batch')
@@ -261,10 +265,23 @@ class GraphWriteBatches:
                 dict(mode=target.mode, commit_scope='batch', request_policy=None)):
             raise DataflowError('CORRUPT_ARTIFACT', 'Completed batch target differs from its sealed CAS chain')
         if not batch['finish']:
-            self._bound_members(body, batch)
+            if replay_material:
+                self._verify_members(body, batch)
+            else:
+                self._bound_members(body, batch)
+        # No prepared record means the original protocol never authorized a
+        # publication. Its exact stored declaration is retried by request(),
+        # only after the replayed fixed members and body match again.
+        if fact is None or fact['prepared'] is None:
+            if not recover:
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'Completed write lacks a prepared scope')
+            return scope, None, version
         action, sink = self._adapter(declaration, scope)
         try:
-            verified = CommitCoordinator(action).inspect_completed(fact, {occurrence: sink})
+            coordinator = CommitCoordinator(action)
+            if recover and fact['status'] != 'acked':
+                fact, = coordinator.recover({occurrence: sink})
+            verified = coordinator.inspect_completed(fact, {occurrence: sink})
         except UnresolvedCommit as exc:
             raise DataflowError('UNKNOWN_EFFECT', 'Cannot establish original confirmed batch write') from exc
         except (OSError, ValueError, RecoveryContractError) as exc:
@@ -278,7 +295,12 @@ class GraphWriteBatches:
         return scope, fact['commit_id'], version
 
     def verify_recovery(self, image):
-        """Admit only the parent cut which proves the original emitted batch prefix."""
+        """Reconcile original writes without advancing the parent recovery cut.
+
+        A write may be ahead of that cut (D14.25-27). Its original material,
+        members, scope and native receipt remain authoritative; ordinary replay
+        must match them before its rows are delivered again.
+        """
         from .write_operator import WRITE_SCHEMA
         from demiflow.execution.checkpoint.commit import CommitCoordinator
         from demiflow.execution.contracts import state_codec
@@ -300,9 +322,22 @@ class GraphWriteBatches:
                 or not any(c.participant_id == participant and c.work_id == work_id
                            and c.completion_ref == completion for c in image.contributions)):
             raise DataflowError('CORRUPT_ARTIFACT', 'Completed write lacks its original ACKed work proof')
+        restored_ordinal = 0
+        ref = next((cut.operator_states.get(occurrence) for cut in image.contributions
+                    if cut.participant_id == participant), None) if image else None
+        if ref is not None and completion is None:
+            raw = read_kernel_image(self.store, ref, self.bounds, occurrence=occurrence, partition=partition)
+            state = state_codec.loads(raw, max_bytes=self.bounds.max_state_bytes)
+            if (type(state) is not dict or state.get('schema_version') != 'demiflow-kernel-image-v3'
+                    or state.get('occurrence_id') != occurrence or state.get('partition_id') != partition
+                    or type(state.get('batch_ordinal')) is not int or state['batch_ordinal'] < 0):
+                raise DataflowError('CORRUPT_ARTIFACT', 'Write recovery state differs from its original boundary')
+            restored_ordinal = state['batch_ordinal']
         highest = -1
         finished = False
         previous = None
+        pending = False
+        confirmed = 0
         for scope, declaration in stream_scopes(self.run.journal, self.run.fence, self.action.action_id,
                 occurrence, max_commits=self.run.limits['max_commits'], max_control_bytes=self.bounds.max_control_bytes,
                 schema=WRITE_SCHEMA, write_scope='batch'):
@@ -313,36 +348,22 @@ class GraphWriteBatches:
                 if fact is not None and fact['status'] != 'acked' and fact['prepared'] is not None:
                     raise DataflowError('UNKNOWN_EFFECT', 'Completed write has an original batch without an ACK')
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'Completed write has missing or trailing batch scopes')
-            if completion is None and fact is not None and fact['status'] != 'acked' and fact['prepared'] is not None:
-                own, sink = self._adapter(declaration, scope)
-                try:
-                    sink.inspect(fact['prepared']['sinks'][sink.sink_id],
-                                 CommitCoordinator(own)._context(fact['commit_id']))
-                except UnresolvedCommit as exc:
-                    raise DataflowError('UNKNOWN_EFFECT', 'Cannot establish original prepared batch write') from exc
-            if (fact is None or fact['status'] != 'acked' or finished
-                    or ordinal != highest + 1):
-                raise DataflowError('INCOMPATIBLE_HISTORY', 'Original batch effect lacks a recoverable output frontier')
-            if completion is not None:
-                previous = self._verify_finished_scope(scope, declaration, fact,
-                    work_id=work_id, partition=partition, previous=previous)
-            elif declaration['batch']['finish']:
-                raise DataflowError('INCOMPATIBLE_HISTORY', 'Original batch effect lacks a recoverable output frontier')
+            if finished or pending or ordinal != highest + 1:
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'Original batch scopes lack one contiguous prefix')
+            previous = self._verify_finished_scope(scope, declaration, fact,
+                work_id=work_id, partition=partition, previous=previous,
+                recover=completion is None,
+                replay_material=completion is None and ordinal >= restored_ordinal)
+            pending = previous[1] is None
+            confirmed += not pending and not declaration['batch']['finish']
             finished = declaration['batch']['finish']
             highest = ordinal
         if completion is not None:
             if not finished:
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'Completed batch write lacks its original confirmed finish')
-            return
-        if highest == -1:
-            return
-        ref = next((cut.operator_states.get(occurrence) for cut in image.contributions
-                    if cut.participant_id == participant), None) if image else None
-        if ref is not None:
-            raw = read_kernel_image(self.store, ref, self.bounds, occurrence=occurrence, partition=partition)
-            state = state_codec.loads(raw, max_bytes=self.bounds.max_state_bytes)
-            if (type(state) is dict and state.get('schema_version') == 'demiflow-kernel-image-v3'
-                    and state.get('occurrence_id') == occurrence and state.get('partition_id') == partition
-                    and state.get('batch_ordinal') == highest + 1):
-                return
-        raise DataflowError('INCOMPATIBLE_HISTORY', 'No original recovery cut covers the confirmed write batches')
+            return highest >= 0
+        if restored_ordinal > confirmed:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Parent recovery advances beyond original write confirmations')
+        # This proves only that original write scopes can be replayed. It does
+        # not synthesize processed input, an output cursor, a cut or whole EOI.
+        return highest >= 0

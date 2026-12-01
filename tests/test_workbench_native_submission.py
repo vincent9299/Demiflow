@@ -234,6 +234,12 @@ def slow(row):
         runs.cancel(root, identity, expected_attempt=1)
         before = stopped(root, identity)
         assert before['status'] == 'cancelled', before
+        if before['state']['cleanup'] != 'complete':
+            # A one-second cancellation may require the existing explicit
+            # maintenance operation after the owned processes have exited.
+            runs.reconcile(root, identity, expected_attempt=1)
+            before = runs.show(root, identity)
+        assert before['state']['cleanup'] == 'complete', before
         committed = next(output for output in before['outputs'] if output['result'])
         old_selector = 'run:' + identity + ':' + committed['name'] + ':1'
         latest_selector = 'run:' + identity + ':' + committed['name']

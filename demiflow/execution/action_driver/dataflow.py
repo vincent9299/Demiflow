@@ -752,6 +752,9 @@ class DataflowExecution:
         from demiflow.execution.hosts.configuration import NativeBudgetGuard
         from demiflow.execution.scheduler.native_limits import intersect_bounds, intersect_native_limits
         self._bounds = intersect_bounds(physical.bounds, self._bounds)
+        # No delivery exists before prepare/start. Install the intersected live
+        # ceiling, including the remaining timeout on a resumed host attempt.
+        self._exchange = DeliveryExchange(bounds=self._bounds)
         self._native_limits = intersect_native_limits(physical.policy.native_limits, self._native_limits)
         self._native_guard = NativeBudgetGuard(self._native_limits)
         limits = [v for v in (self._active_worker_limit, physical.policy.max_active_workers) if v is not None]
@@ -828,7 +831,7 @@ class DataflowExecution:
                  for occurrence, projection in budget_projections.items()},
                 scope_id=self._scheduler.scope_id, plan_revision=physical.plan_revision)
         self._checkpoint = DataflowCheckpointCoordinator(self._action, physical, store=self._store)
-        if physical.checkpoint_storage_bytes is not None:
+        if physical.checkpoint_storage_bytes is not None and self._action.record['result'] is None:
             self._action.context.journal.reserve_checkpoint_plan(self._fence(), self._action.action_id,
                 physical_digest=physical.plan_id)
         barriers = tuple(node for node in graph.nodes if 'completion_barrier' in node.kernel.configuration)
@@ -914,7 +917,9 @@ class DataflowExecution:
             self._fence(), budget))
         self._scope_open = True
         self._services.journal_service.check_model_recovery()
-        self._restore_image = self._verified_completed_image or (self._checkpoint.recover(sinks=self._sinks)
+        self._restore_image = self._verified_completed_image or (self._checkpoint.recover(sinks=self._sinks,
+                initial_write_replay=(lambda: self._graph_write.verify_recovery(None))
+                    if self._graph_write is not None else None)
             if self._action.replaying else None)
         if self._restore_image is not None:
             from demiflow.execution.journal.dataflow_operator_observations import restore_operator_observations, restore_node_metrics

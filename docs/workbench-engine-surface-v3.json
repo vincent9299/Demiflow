@@ -105,6 +105,10 @@
         "demiflow.execution.journal.run_reader",
         "action_recovery_facts"
       ],
+      "admit_graph_write_target": [
+        "demiflow.execution.journal.graph_publications",
+        "admit_graph_write_target"
+      ],
       "admit_prepared_stage": [
         "demiflow.execution.journal.publication_facts",
         "admit_prepared_stage"
@@ -153,17 +157,21 @@
         "demiflow.execution.journal.run_reader",
         "observe_storage"
       ],
+      "prepare_write_target": [
+        "demiflow.execution.outputs.target_grants",
+        "prepare_write_target"
+      ],
       "read_action_plan": [
         "demiflow.execution.journal.sealed_plan_facts",
         "read_action_plan"
       ],
-      "read_run_call_evidence": [
-        "demiflow.execution.journal.run_reader",
-        "read_run_call_evidence"
-      ],
       "read_run": [
         "demiflow.execution.journal.run_reader",
         "read_run"
+      ],
+      "read_run_call_evidence": [
+        "demiflow.execution.journal.run_reader",
+        "read_run_call_evidence"
       ],
       "read_verified_identity_bridge": [
         "demiflow.execution.journal.sealed_plan_facts",
@@ -180,6 +188,10 @@
       "stream_residency": [
         "demiflow.planning.dataflow_policy",
         "stream_residency"
+      ],
+      "verify_graph_write_output": [
+        "demiflow.execution.journal.graph_publications",
+        "verify_graph_write_output"
       ],
       "verify_published_output": [
         "demiflow.execution.journal.publication_facts",
@@ -712,13 +724,17 @@
   },
   "record_fields": {
     "record:NativeOutput": {
+      "commit_scope": "value",
       "expected_version": "value",
       "max_index_bytes": "value",
       "mode": "value",
       "node_id": "value",
       "occurrence_id": "value",
+      "parent_action_id": "value",
       "schema_identity": "value",
       "stage": "value",
+      "target": "opaque:write_target",
+      "target_kind": "value",
       "uri": "value",
       "write_spec": "value",
       "writer_mode": "value"
@@ -744,6 +760,8 @@
       "attempt": "value",
       "checkpoint_node": "value",
       "current_attempt": "value",
+      "kind": "value",
+      "receipt": "value",
       "recording": "record:NativeRecording",
       "reference": "value",
       "result_kind": "value",
@@ -753,7 +771,12 @@
       "schema_hash": "value",
       "schema_identity": "value",
       "uri": "value",
-      "version": "value"
+      "version": "value",
+      "write_fact": "value"
+    },
+    "record:WriteTargetGrant": {
+      "baseline": "value",
+      "output": "record:NativeOutput"
     }
   },
   "reexport_origins": {
@@ -795,7 +818,9 @@
     "demiflow.execution.host.inspection.capture_pipeline": "CapturedAction",
     "demiflow.execution.host.inspection.compiled_node_materials": "map:CompiledNodeMaterials",
     "demiflow.execution.host.inspection.observe_storage": "StorageObservation",
+    "demiflow.execution.host.inspection.prepare_write_target": "record:WriteTargetGrant",
     "demiflow.execution.host.inspection.read_run": "RunReader",
+    "demiflow.execution.host.inspection.verify_graph_write_output": "record:VerifiedPublication",
     "demiflow.execution.host.inspection.verify_published_output": "record:VerifiedPublication",
     "demiflow.execution.host.inspection.verify_write_receipt": "record:VerifiedPublication",
     "demiflow.execution.hosts.datafusion.DataFusionSession": "DataFusionSession",
@@ -901,6 +926,11 @@
       },
       "signature": "action_recovery_facts(directory, action_id, *, attempt=None, deadline=None) -> ActionRecoveryFacts"
     },
+    "admit_graph_write_target": {
+      "authority": "Original scope and target evidence only; never reconciles, publishes, ACKs or executes business code.",
+      "result": "True only for the original unchanged grant or proven original prepared/ACKed target; False before original binding is available.",
+      "signature": "admit_graph_write_target(directory, output, *, report_digest, attempt=None, deadline=None, metadata_reader=None) -> bool"
+    },
     "observe_storage": {
       "related_types": {
         "NativeFootprint": {
@@ -925,6 +955,14 @@
       },
       "signature": "observe_storage(directory=None, *, directory_fd=None, deadline=None) -> contextmanager[StorageObservation]"
     },
+    "prepare_write_target": {
+      "authority": "Read-only preparation. No sink construction, publication or journal change.",
+      "result": {
+        "baseline": "original Lance version, File inode/size/time identity, or None",
+        "output": "exact sealed graph-write target descriptor"
+      },
+      "signature": "prepare_write_target(output) -> WriteTargetGrant"
+    },
     "read_action_plan": {
       "result": {
         "action_id": "str original",
@@ -947,6 +985,24 @@
         "ref": "original validated carrier reference {sha256:str,path:str,bytes:int}"
       },
       "signature": "read_verified_identity_bridge(directory, action_id, *, expected_dag_id, expected_report_digest, max_bytes, deadline=None) -> VerifiedBridge|None"
+    },
+    "verify_graph_write_output": {
+      "authority": "Read-only original ACK projection; historical attempts retain their original pointer. Progress of other scopes cannot select a different historical result.",
+      "result": {
+        "action_id": "original write occurrence",
+        "kind": "file or lance",
+        "receipt": "original ACKed target receipt",
+        "recording": "None",
+        "reference": "fixed file identity or Lance uri/version",
+        "result_kind": "result",
+        "row_count": "fixed total output rows",
+        "schema_hash": "Lance only",
+        "schema_identity": "Lance only",
+        "uri": "exact original target",
+        "version": "Lance only, fixed committed version",
+        "write_fact": "original parent_action_id/occurrence_id/scope_id/commit_id/ordinal pointer"
+      },
+      "signature": "verify_graph_write_output(directory, output, *, report_digest, attempt=None, recover=False, require_current_head=False, deadline=None, metadata_reader=None) -> VerifiedPublication|None"
     },
     "verify_published_output": {
       "result": {

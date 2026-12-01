@@ -168,3 +168,16 @@ def test_real_process_sdk_join_sustains_one_thousand_rows_inside_unchanged_64_ev
                 max_rows=1_000_000, max_bytes=1024 ** 3)
     assert sorted((row['i'], row['j']) for row in rows) == [(i, j) for i in range(100) for j in range(10)]
     assert len(rows) == 1000
+
+
+def test_live_delivery_bounds_can_only_tighten_the_original_plan():
+    graph, physical, works = plan(limit=8)
+    tighter = replace(physical.bounds, timeout_ms=physical.bounds.timeout_ms - 1)
+    exchange = DeliveryExchange(bounds=tighter)
+    exchange.bind_admission(physical, graph, works)
+    assert exchange._bounds == tighter and physical.bounds != tighter
+    expanded = replace(physical.bounds, max_pending_events=physical.bounds.max_pending_events + 1)
+    denied = DeliveryExchange(bounds=expanded)
+    with pytest.raises(DataflowError, match='original sealed plan and bounds'):
+        denied.bind_admission(physical, graph, works)
+    assert denied._admission_plan is None
