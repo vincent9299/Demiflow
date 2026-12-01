@@ -358,7 +358,7 @@ def test_nonzero_terminal_boundary_reuses_its_actual_saved_manifest(tmp_path):
         root, _, capture_id, _ = _register(service, lease, work, size=2**20)
         bounds = service._bounds
         services = SimpleNamespace(store=store, bounds=bounds,
-            assignment=SimpleNamespace(lease=lease, stages=()), check_stop=lambda: None)
+            assignment=SimpleNamespace(lease=lease, stages=(), action_id=service._action.action_id), check_stop=lambda: None)
         live = TerminalBlocks(services, work.partition_id, partitioned=False)
         live.retain_columns(['n'])
         live.append(make('Record'), b'{"n":1}\n')

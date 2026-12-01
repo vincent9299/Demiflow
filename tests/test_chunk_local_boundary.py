@@ -98,3 +98,23 @@ def test_old_boundary_or_contribution_cannot_smuggle_new_recovery_fields():
     assert replace(original, local_boundary_ref=reference).local_boundary_ref == reference
     with pytest.raises(DataflowError):
         replace(original, schema='demiflow.dataflow_cut_contribution.v5', chunk=None, local_boundary_ref=reference)
+
+
+def test_v3_digest_binds_processed_progress_but_not_new_material_location():
+    from demiflow.execution.contracts.chunk_boundary import saved_progress
+    original = local()
+    def digest(value):
+        return contract.local_boundary_digest(cut_id=value['cut_id'], work_id=value['work_id'],
+            plan_revision=value['plan_revision'], inputs=[], outputs=[], pending_inputs=[],
+            state_digests={}, bounds=BOUNDS, prefix=value['prefix'],
+            chunk_progress=saved_progress(value['chunk_state'], bounds=BOUNDS))
+    first = digest(original)
+    changed = deepcopy(original)
+    changed['chunk_state']['input_cursor']['input_refs'] = [asdict(ArtifactRef(
+        'a' * 64, 99, 'run', 'a' * 64, 'application/octet-stream'))]
+    assert digest(changed) == first
+    changed['chunk_state']['processed_input']['frame_position'] += 1
+    assert digest(changed) != first
+    changed = deepcopy(original)
+    changed['chunk_state']['input_origins'][0] = 'f' * 64
+    assert digest(changed) != first

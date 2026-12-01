@@ -164,3 +164,27 @@ def restore_chunk_records(chunk, *, store, bounds, resident_bytes):
     if len(records) != chunk.row_count:
         raise DataflowError('CORRUPT_ARTIFACT', 'Restored source material is incomplete')
     return tuple(records)
+
+
+def captured_chunk_progress(capture):
+    """Read original frozen source ranges without creating a building root.
+
+    The building range has no WorkChunk until persist_chunk_source finishes its
+    real forest. Ready values retain their original typed identities.
+    """
+    from demiflow.execution.contracts.chunk_boundary import source_range_identity
+    from demiflow.execution.contracts.checkpoint import cursor_json
+    state = capture.chunk_state
+    if state is None:
+        return (), ()
+    if type(state) is not _ChunkCapture:
+        raise DataflowError('INVALID_CONTRACT', 'Source progress requires its actual fixed chunk capture')
+    ready = tuple(chunk for chunk, _ in state.ready)
+    ranges = [source_range_identity(chunk, role='ready') for chunk in ready]
+    if state.building is not None:
+        value = state.building
+        ranges.append(dict(role='building', domain_id=state.policy.domain_id,
+            split_ordinal=state.split_ordinal, chunk_ordinal=value.ordinal,
+            start_cursor=cursor_json(value.start), end_cursor=cursor_json(value.end),
+            row_count=value.rows, last_in_split=value.end.end_of_input))
+    return ready, tuple(ranges)

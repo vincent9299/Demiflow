@@ -145,3 +145,88 @@ def roots(value, *, bounds):
     if value['output'] is not None:
         result.append(ArtifactRef(**value['output']['root_ref']))
     return tuple(asdict(ref) for ref in result)
+
+
+def source_range_identity(chunk, *, role):
+    """Original progress only; saving a live body may change its representation."""
+    from .checkpoint import cursor_json
+    return dict(role=role, domain_id=chunk.domain_id, split_ordinal=chunk.split_ordinal,
+        chunk_ordinal=chunk.chunk_ordinal, start_cursor=cursor_json(chunk.start_cursor),
+        end_cursor=cursor_json(chunk.end_cursor), row_count=chunk.row_count,
+        last_in_split=chunk.last_in_split)
+
+
+def validate_progress(value, *, bounds):
+    """Closed logical capture identity, with no claim that material is saved."""
+    from .local_boundary import _Budget, _fields, _digest, _uint, _cursor
+    budget = _Budget(bounds)
+    value = budget.copy(value)
+    _fields(value, {'work_identity', 'read_position', 'processed_position', 'input_origins',
+                    'output_rows', 'source_ranges'})
+    work = _work_identity(value['work_identity'], budget, value['work_identity']['work_id'])
+    origins = [_digest(item) for item in budget.items(value['input_origins'])]
+    if len(origins) != work['input_count']:
+        _fail('logical original input membership differs')
+    read, processed = value['read_position'], value['processed_position']
+    if work['chunk'] is None:
+        if read is not None or processed is not None:
+            _fail('whole source cannot invent chunk input progress')
+    else:
+        for position in (read, processed):
+            _fields(position, {'member_index', 'frame_position'})
+            _uint(position['member_index']); _uint(position['frame_position'])
+            if position['member_index'] > work['input_count'] or (
+                    position['member_index'] == work['input_count'] and position['frame_position']):
+                _fail('logical input cursor exceeds original membership')
+        if read['member_index'] != processed['member_index'] or read['frame_position'] < processed['frame_position']:
+            _fail('logical read position precedes processed progress')
+    if value['output_rows'] is not None:
+        _uint(value['output_rows'])
+    def cursor(item):
+        if type(item) is dict and set(item) == {'split_id', 'offset', 'next_sequence', 'end_of_input'}:
+            item = dict(item, lease_ref=None, pending_refs=[])
+        item = _cursor(item, budget)
+        return {key: item[key] for key in ('split_id', 'offset', 'next_sequence', 'end_of_input')}
+    # Material refs can appear in actual source cursors but do not define row progress.
+    ranges, seen = [], set()
+    for item in budget.items(value['source_ranges']):
+        _fields(item, {'role', 'domain_id', 'split_ordinal', 'chunk_ordinal',
+                       'start_cursor', 'end_cursor', 'row_count', 'last_in_split'})
+        if item['role'] not in ('building', 'ready', 'retained') or work['chunk'] is not None:
+            _fail('source range belongs only to its original whole source')
+        _digest(item['domain_id'])
+        for name in ('split_ordinal', 'chunk_ordinal', 'row_count'):
+            _uint(item[name])
+        item['start_cursor'], item['end_cursor'] = cursor(item['start_cursor']), cursor(item['end_cursor'])
+        start, end = item['start_cursor'], item['end_cursor']
+        key = item['domain_id'], item['split_ordinal'], item['chunk_ordinal']
+        if (key in seen or start['split_id'] not in work['source_split_ids']
+                or start['split_id'] != end['split_id'] or start['end_of_input']
+                or type(item['last_in_split']) is not bool or item['last_in_split'] != end['end_of_input']
+                or item['role'] == 'building' and item['last_in_split']
+                or not item['row_count'] and not item['last_in_split']
+                or end['next_sequence'] - start['next_sequence'] != item['row_count']):
+            _fail('logical source range changed original identity or progress')
+        seen.add(key)
+        ranges.append(item)
+    if len(ranges) > bounds.max_pending_events or sum(item['role'] == 'building' for item in ranges) > 1:
+        _fail('logical source ranges exceed the original finite window')
+    value['source_ranges'] = sorted(ranges, key=lambda item: (item['domain_id'], item['split_ordinal'], item['chunk_ordinal']))
+    return value
+
+
+def saved_progress(state, *, bounds):
+    """Recover the same logical digest from explicit reliable saved fields."""
+    from .dataflow import thaw_json
+    from .local_boundary import _Budget
+    state = thaw_json(state)
+    budget = _Budget(bounds)
+    parse(state, budget, work_id=state['work_identity']['work_id'])
+    ranges = [source_range_identity(_typed(value, 'WorkChunk', budget), role=role)
+              for role, field in (('building', 'building_chunks'), ('ready', 'ready_chunks'),
+                                  ('retained', 'retained_chunks')) for value in state[field]]
+    read = state['input_cursor']
+    return validate_progress(dict(work_identity=state['work_identity'],
+        read_position=None if read is None else {key: read[key] for key in ('member_index', 'frame_position')},
+        processed_position=state['processed_input'], input_origins=state['input_origins'],
+        output_rows=None if state['output'] is None else state['output']['rows'], source_ranges=ranges), bounds=bounds)

@@ -16,14 +16,17 @@ def read_saved_boundary(contribution, *, work, graph, physical, store, bounds):
     facts during publication, or with the original ACK authority on recovery.
     """
     ref = contribution.local_boundary_ref
-    if contribution.schema != 'demiflow.dataflow_cut_contribution.v5' or ref is None:
+    if contribution.schema not in ('demiflow.dataflow_cut_contribution.v5', 'demiflow.dataflow_cut_contribution.v6') or ref is None:
         raise DataflowError('INVALID_CONTRACT', 'Local validation requires an explicit saved boundary')
     if ref.size_bytes > min(bounds.max_state_bytes, bounds.max_control_bytes):
         raise DataflowError('BUDGET_EXCEEDED', 'Local boundary exceeds its original metadata bound')
     boundary = decode_local_boundary(b''.join(read_sealed_chunks(store, ref, media_type=ref.media_type,
         max_bytes=bounds.max_control_bytes)), bounds=bounds)
-    from demiflow.execution.contracts.local_boundary import LOCAL_BOUNDARY_SCHEMA_V2, LOCAL_BOUNDARY_MEDIA_V2
-    if (boundary['schema'] == LOCAL_BOUNDARY_SCHEMA_V2) != (ref.media_type == LOCAL_BOUNDARY_MEDIA_V2):
+    from demiflow.execution.contracts.local_boundary import (LOCAL_BOUNDARY_SCHEMA, LOCAL_BOUNDARY_MEDIA,
+        LOCAL_BOUNDARY_SCHEMA_V2, LOCAL_BOUNDARY_MEDIA_V2, LOCAL_BOUNDARY_SCHEMA_V3, LOCAL_BOUNDARY_MEDIA_V3)
+    media = {LOCAL_BOUNDARY_SCHEMA: LOCAL_BOUNDARY_MEDIA, LOCAL_BOUNDARY_SCHEMA_V2: LOCAL_BOUNDARY_MEDIA_V2,
+             LOCAL_BOUNDARY_SCHEMA_V3: LOCAL_BOUNDARY_MEDIA_V3}
+    if media[boundary['schema']] != ref.media_type:
         raise DataflowError('CORRUPT_ARTIFACT', 'Local boundary schema differs from its original material type')
     if (boundary['cut_id'] != contribution.cut_id or boundary['work_id'] != work.work_id
             or boundary['plan_revision'] != physical.plan_revision):
@@ -52,8 +55,17 @@ def read_saved_boundary(contribution, *, work, graph, physical, store, bounds):
             saved_sources[split] = thaw_json(value['cursor'])
     if saved_sources != sources:
         raise DataflowError('CORRUPT_ARTIFACT', 'Saved source cursors differ from the fixed local boundary')
+    progress = None
+    if boundary['schema'] == LOCAL_BOUNDARY_SCHEMA_V3:
+        from demiflow.execution.contracts.chunk_boundary import saved_progress, work_identity
+        from demiflow.execution.contracts.dataflow_codec import wire_digest
+        state = thaw_json(boundary['chunk_state'])
+        if state['work_identity'] != work_identity(work) or state['input_origins'] != [
+                wire_digest(ref, type(ref).__name__, bounds) for ref in work.input_refs]:
+            raise DataflowError('FENCED', 'Chunk boundary changed its original work or input membership')
+        progress = saved_progress(state, bounds=bounds)
     digest = local_boundary_digest(cut_id=contribution.cut_id, work_id=work.work_id,
         plan_revision=physical.plan_revision, inputs=boundary['inputs'], outputs=boundary['outputs'],
         pending_inputs=boundary['pending_inputs'], state_digests=state_digests, bounds=bounds,
-        prefix=boundary.get('prefix'))
+        prefix=boundary.get('prefix'), chunk_progress=progress)
     return boundary, digest

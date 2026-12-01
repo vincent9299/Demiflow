@@ -292,3 +292,44 @@ def persist_source_retained(capture, *, handle):
             logical_bytes=chunk.encoded_bytes, handle=handle, maximum_frame_bytes=policy.max_input_bytes)
         saved.append(replace(chunk, input_ref=ref, row_count=rows, encoded_bytes=size))
     return tuple(saved)
+
+
+def captured_progress(work, *, input_capture, output_capture, source_captures, retained_capture, bounds):
+    """Compute the original logical digest before any save or body projection."""
+    from demiflow.execution.contracts.chunk_boundary import work_identity, source_range_identity, validate_progress
+    from demiflow.execution.contracts.dataflow_codec import wire_digest
+    from demiflow.execution.sources.chunk_capture import captured_chunk_progress
+    ranges = [item for source in source_captures for item in captured_chunk_progress(source)[1]]
+    if retained_capture is not None:
+        ranges.extend(source_range_identity(chunk, role='retained') for chunk in retained_capture.chunks)
+    return validate_progress(dict(work_identity=work_identity(work),
+        input_origins=[wire_digest(ref, type(ref).__name__, bounds) for ref in work.input_refs],
+        read_position=None if input_capture is None else dict(
+            member_index=input_capture.member, frame_position=input_capture.read_position),
+        processed_position=None if input_capture is None else dict(
+            member_index=input_capture.member, frame_position=input_capture.processed_position),
+        output_rows=None if output_capture is None else output_capture.rows, source_ranges=ranges), bounds=bounds)
+
+
+def persist_chunk_state(handle):
+    """Combine this owner's saved values; 13 alone resolves cross-owner lineage."""
+    import json
+    from demiflow.execution.contracts.chunk_boundary import work_identity, saved_progress
+    from demiflow.execution.contracts.dataflow import thaw_json
+    from demiflow.execution.contracts.dataflow_codec import encode_wire
+    saved = handle.saved['source_states']
+    def wire(value):
+        return json.loads(encode_wire(value, type_name='WorkChunk', bounds=handle.services.bounds))
+    state = dict(work_identity=work_identity(handle.work), input_cursor=None, input_origins=[],
+        processed_input=None, output=None,
+        building_chunks=[wire(value[1]) for value in saved if value[1] is not None],
+        ready_chunks=[wire(chunk) for value in saved for chunk in value[2]], retained_chunks=[])
+    if handle.chunk_input is not None:
+        state.update(persist_input(handle.chunk_input, handle=handle))
+    if handle.chunk_output is not None:
+        state['output'] = persist_output(handle.chunk_output, handle=handle)
+    if handle.chunk_retained is not None:
+        state['retained_chunks'] = [wire(chunk) for chunk in persist_source_retained(handle.chunk_retained, handle=handle)]
+    if saved_progress(state, bounds=handle.services.bounds) != thaw_json(handle.chunk_progress):
+        raise DataflowError('CORRUPT_ARTIFACT', 'Saved chunk material changed its fixed logical boundary')
+    return state

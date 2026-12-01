@@ -110,7 +110,7 @@ def decode_checkpoint_saved(event, *, bounds):
     """
     value = _saved_payload(event, 'checkpoint_saved', bounds)
     contribution = decode_wire(value['contribution_wire'].encode(), type_name='CutContribution', bounds=bounds)
-    if (contribution.schema not in ('demiflow.dataflow_cut_contribution.v4', 'demiflow.dataflow_cut_contribution.v5')
+    if (contribution.schema not in ('demiflow.dataflow_cut_contribution.v4', 'demiflow.dataflow_cut_contribution.v5', 'demiflow.dataflow_cut_contribution.v6')
             or contribution.cut_id != value['cut_id'] or contribution.work_id != event.work_id
             or contribution.allocation_id != event.allocation_id or contribution.boot_id != event.boot_id
             or contribution.assignment_epoch != event.assignment_epoch):
@@ -303,7 +303,20 @@ def validate_checkpoint_capture_owner(command, *, assignment, work, assignment_e
     root = checkpoint_storage_key(assignment.action_id, cut.cut_id)
     unit = dict(plan_revision=cut.plan_revision, stage_id=work.stage_id, partition_id=work.partition_id)
     if command.role == 'business':
-        if work.partition_id not in assignment.capture_cohort:
+        from .chunk_checkpoint import CUT_SCHEMA
+        if cut.schema == CUT_SCHEMA:
+            if assignment.schema != 'demiflow.dataflow_assignment.v9' or not assignment.chunk_policies:
+                raise DataflowError('FENCED', 'Chunk capture has no original sealed assignment')
+            if work.chunk is not None:
+                from .chunk_work import validate_chunk_work
+                validate_chunk_work(work, action_id=assignment.action_id, plan_revision=assignment.plan_revision,
+                    stages=assignment.stages, splits=assignment.source_splits, policies=assignment.chunk_policies)
+            elif (not work.source_split_ids or not set(work.source_split_ids) <=
+                  {split.split_id for split in assignment.source_splits}
+                  or not any(set(work.source_split_ids) <= set(policy.source_split_ids)
+                             for policy in assignment.chunk_policies.values())):
+                raise DataflowError('FENCED', 'Chunk source capture changed its original assigned splits')
+        elif work.partition_id not in assignment.capture_cohort:
             raise DataflowError('FENCED', 'Business capture has no original deployed cohort')
         expected = checkpoint_capture_key(root, **unit)
     else:

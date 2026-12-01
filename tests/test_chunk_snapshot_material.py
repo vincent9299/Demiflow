@@ -171,3 +171,58 @@ def test_partial_output_snapshot_keeps_only_the_fixed_original_prefix(tmp_path):
         finally:
             restored._finite_input.close()
         capture.close()
+
+
+def test_original_saver_writes_v3_body_and_authenticates_the_same_fixed_progress(tmp_path):
+    import time
+    from demiflow.execution.worker.snapshot import SnapshotHandle, persist_snapshot
+    from demiflow.execution.worker.chunk_snapshot import captured_progress
+    from demiflow.execution.contracts.local_boundary import local_boundary_digest
+    from demiflow.execution.contracts.checkpoint_control import CheckpointCaptureCommand
+    from demiflow.execution.exchange.local_capture import read_saved_boundary
+    from demiflow.execution.exchange.dataflow_state import ChannelSetState
+    from test_chunk_cut_contract import cut
+    with store_fixture(tmp_path) as (_, store, _), actual_peer_input() as values:
+        runner, producer, receiver, block, route = values
+        drain, work = runner._finite_input, runner.services.work
+        drain.adopt_chunk(work)
+        key = (work.work_id, 3, route['edge_id'], producer.endpoint.identity)
+        runner.e._transport_inputs[key] = (route, producer.endpoint, True)
+        drain.step(max_records=1, deadline_ms=100)
+        frozen = capture_input(drain._chunk)
+        request = cut(work, work_assignments={work.work_id: ('allocation', 'boot', 3)})
+        command = CheckpointCaptureCommand(request, 'c' * 64, 'business', work.work_id, 3, 5000, None)
+        progress = captured_progress(work, input_capture=frozen, output_capture=None,
+                                     source_captures=(), retained_capture=None, bounds=runner.bounds)
+        prefix = dict(inputs=[], outputs=[], output_positions=[])
+        digest = local_boundary_digest(cut_id=request.cut_id, work_id=work.work_id, plan_revision=0,
+            inputs=[], outputs=[], pending_inputs=[], state_digests={}, bounds=runner.bounds,
+            prefix=prefix, chunk_progress=progress)
+        services = NS(store=store, bounds=runner.bounds, check_stop=lambda: None,
+                      assignment=NS(stages=(), lease=NS(allocation_id='allocation', boot_id='boot')))
+        physical = NS(plan_revision=0, policy=NS(store_id=store.store_id),
+                      exchanges=(), stages=runner.e._physical.stages)
+        handle = SnapshotHandle(command, work, services, time.monotonic()+5, digest, (), (), {}, (),
+            ChannelSetState((), bounds=runner.bounds), b'{}', None, None, None, False, (), (),
+            frozen.retained_bytes, prefix=prefix, physical=physical, graph=NS(nodes=()),
+            chunk_input=frozen, chunk_progress=progress)
+        try:
+            drain_all(drain)
+            runner.records.clear()
+            value = persist_snapshot(handle)
+            assert value.schema == 'demiflow.dataflow_cut_contribution.v6'
+            assert value.local_boundary_ref.media_type == 'application/x-demiflow-local-boundary-v3'
+            boundary, checked = read_saved_boundary(value, work=work, graph=handle.graph,
+                physical=physical, store=store, bounds=runner.bounds)
+            assert checked == digest
+            assert boundary['chunk_state']['processed_input']['frame_position'] == 1
+            assert receiver._borrows  # Saving and its contribution do not end original physical holds.
+            changed = replace(work, input_refs=(replace(block, block_id='f' * 64),))
+            with pytest.raises(DataflowError, match='input membership'):
+                read_saved_boundary(value, work=changed, graph=handle.graph,
+                    physical=physical, store=store, bounds=runner.bounds)
+        finally:
+            handle.close_roots()
+        receiver.drain_releases()
+        assert not receiver._borrows
+        producer.release(block.peer['key'])

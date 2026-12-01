@@ -998,7 +998,7 @@ def local_boundary_roots(value, *, bounds):
     return tuple(found[key] for key in sorted(found))
 
 
-def local_boundary_digest(*, cut_id, work_id, plan_revision, inputs, outputs, pending_inputs, state_digests, bounds, prefix=None):
+def local_boundary_digest(*, cut_id, work_id, plan_revision, inputs, outputs, pending_inputs, state_digests, bounds, prefix=None, chunk_progress=None):
     """Correlate the fixed logical input/output/state triple, excluding saved locations and later gaps.
 
     State digests name original member bytes, not a whole pack. The digest is
@@ -1048,6 +1048,13 @@ def local_boundary_digest(*, cut_id, work_id, plan_revision, inputs, outputs, pe
     if prefix is not None:
         value[0] = 'checkpoint-local-boundary-v2'
         value.append(_prefix(budget.copy(prefix), budget))
+    if chunk_progress is not None:
+        from .chunk_boundary import validate_progress
+        progress = validate_progress(chunk_progress, bounds=bounds)
+        if progress['work_identity']['work_id'] != work_id or prefix is None:
+            _fail('chunk digest requires its original work and explicit prefix')
+        value[0] = 'checkpoint-local-boundary-v3'
+        value.append(progress)
     budget.raw(value)
     return identity(value)
 

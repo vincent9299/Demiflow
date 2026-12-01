@@ -1865,7 +1865,10 @@ class RunJournal:
                     remaining -= len(encode_wire(item, type_name='CutContribution', bounds=bounds))
                     if remaining < 0:
                         raise DataflowError('BUDGET_EXCEEDED', 'Saver-ended contributions exceed the original control envelope')
-                    if (item.cut_id != root['cut_id'] or item.participant_id != compute_participant_id(unit['stage_id'], unit['partition_id'])):
+                    from demiflow.execution.contracts.chunk_checkpoint import CONTRIBUTION_SCHEMA
+                    participant = compute_participant_id(unit['stage_id'], unit['partition_id'],
+                        work_id=item.work_id if item.schema == CONTRIBUTION_SCHEMA and item.chunk is not None else None)
+                    if item.cut_id != root['cut_id'] or item.participant_id != participant:
                         raise DataflowError('FENCED', 'Saver-ended contribution differs from the original cut and unit')
                     member = work_members.get(item.work_id)
                     if member is not None and (item.allocation_id, item.boot_id, item.assignment_epoch) != (
