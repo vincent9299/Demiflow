@@ -1053,6 +1053,15 @@ def _collect_module(meta, tree, modules, budget, rows, exports, uses, behavior, 
     root = scopes[0]
     meta["definitions"] = _index_definitions(tree, module, budget)
     meta["scopes"] = {scope.qualified or "<module>": scope for scope in scopes}
+    for scope in scopes:
+        for node in scope.nodes:
+            if isinstance(node, ast.ClassDef):
+                qualified = ".".join(filter(None, (scope.qualified, node.name)))
+                # A metaclass or arbitrary decorator can replace a named member.
+                # Only the standard passive dataclass decorator is understood.
+                meta["definitions"][qualified]["reflection_safe"] = not node.bases and not node.keywords and all(
+                    isinstance(decorator, ast.Name) and scope.lookup(decorator.id)[1] == [Ref("dataclasses", "dataclass")]
+                    for decorator in node.decorator_list)
     meta["package"] = package
     meta["import_lines"] = {node.lineno for scope in scopes for node in scope.nodes
                             if isinstance(node, (ast.Import, ast.ImportFrom))}
@@ -1575,6 +1584,13 @@ def _check_dynamic(modules, exports, policy, uses, findings, budget):
             if not receivers:
                 raise _Unproved("reflection receiver has no actual original definition")
             for receiver in receivers:
+                for original, _ in _trace(receiver, modules, exports, budget):
+                    if original is None:
+                        raise _Unproved("reflection receiver does not resolve")
+                    if original.module in modules:
+                        definition = modules[original.module]["definitions"].get(original.symbol, {})
+                        if definition.get("kind") == "class" and not definition.get("reflection_safe"):
+                            raise _Unproved("reflection through class bases, metaclass or decorator is not proved")
                 for member in members:
                     for actual, _ in _trace(receiver.attribute(member, modules), modules, exports, budget):
                         if actual is None:

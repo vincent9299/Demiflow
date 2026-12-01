@@ -1376,3 +1376,15 @@ def test_s3_captured_capability_cannot_escape_through_a_local_returning_closure(
     selected['allowed_edges'].append([caller(COMMON, 'assemble'), caller(COMMON, 'assemble.expose')])
     protected = repos[1].commit({gate.POLICY_PATH: json.dumps(selected)})
     assert violations(check(repos, fixed, policy_commit=protected), 'unproved_port_argument')
+
+
+@pytest.mark.parametrize('declaration', [
+    'class Meta(type):\n    def __getattribute__(self, name): return object()\nclass Narrow(metaclass=Meta):\n    kind = 1\n',
+    '@unknown_decorator\nclass Narrow:\n    kind = 1\n',
+])
+def test_s3_named_member_does_not_prove_dynamic_class_lookup(repos, declaration):
+    candidate, _, _, _, rules = repos
+    fixed = candidate.commit({CONTRACT: declaration, COMMON: "from .ports import Narrow\nvalue = getattr(Narrow, 'kind')\n"})
+    protected = rules_with(repos, allowed_edges=[*rules['allowed_edges'], [caller(COMMON), 'demiflow.ports:Narrow.kind'],
+        [caller(CONTRACT), 'demiflow.ports:Meta']])
+    assert violations(check(repos, fixed, policy_commit=protected), 'unresolved_dynamic')
