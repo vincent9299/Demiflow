@@ -708,6 +708,14 @@ class _Trace:
                         self.add(material)
                     del record
             elif media in _LINES:
+                from .segments import RECORDS_MEDIA
+                from ..contracts.record_codec import line_limit
+                # Original record carriers wrap the typed payload in escaped
+                # JSON. Their frame extent is separate from the business batch
+                # bound; the collector still owns its original resident slice.
+                maximum_line = min(
+                    line_limit(self.bounds) if media in (RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA)
+                    else self.bounds.max_batch_bytes, self.bounds.max_resident_bytes // 16)
                 sidecar = False
                 pending = b''
                 for chunk in store.read(ref, max_bytes=max(1, ref.size_bytes)):
@@ -717,7 +725,7 @@ class _Trace:
                     while (end := pending.find(b'\n',offset)) >= 0:
                         line = pending[offset:end]
                         offset = end + 1
-                        if len(line) > min(self.bounds.max_batch_bytes,self.bounds.max_resident_bytes//16):
+                        if len(line) > maximum_line:
                             raise _TraceBudget('Record carrier exceeds line bound')
                         if line:
                             decoded = self.decode(line)
@@ -726,7 +734,7 @@ class _Trace:
                             else:
                                 self.value(decoded, store_id=ref.store_id)
                     pending = pending[offset:]
-                    if len(pending) > min(self.bounds.max_batch_bytes,self.bounds.max_resident_bytes//16):
+                    if len(pending) > maximum_line:
                         raise _TraceBudget('Record carrier exceeds line bound')
                 if pending:
                     if media == MATERIAL_RECORDS_MEDIA:

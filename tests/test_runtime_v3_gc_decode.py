@@ -124,7 +124,8 @@ def test_record_closure_uses_original_frame_bound_and_keeps_materials(tmp_path, 
 
 
 @pytest.mark.parametrize('limit', ['frame', 'resident'])
-def test_record_closure_rejects_oversize_line_before_decode(tmp_path, monkeypatch, limit):
+@pytest.mark.parametrize('terminated', [False, True])
+def test_record_closure_rejects_oversize_line_before_decode(tmp_path, monkeypatch, limit, terminated):
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     from demiflow.execution.contracts.record_codec import line_limit
     from demiflow.execution.storage.gc import material_closure_members
@@ -137,7 +138,7 @@ def test_record_closure_rejects_oversize_line_before_decode(tmp_path, monkeypatc
         if limit == 'resident':
             bounds = replace(bounds, max_resident_bytes=128*1024)
         maximum = line_limit(bounds) if limit == 'frame' else bounds.max_resident_bytes//16
-        ref = put(store, b'"'+b'x'*maximum+b'"\n', RECORDS_MEDIA)
+        ref = put(store, b'"'+b'x'*maximum+b'"'+(b'\n' if terminated else b''), RECORDS_MEDIA)
         monkeypatch.setattr(_Trace, 'decode', lambda *a: pytest.fail('oversize line decoded'))
         with pytest.raises(DataflowError, match='line bound') as error:
             material_closure_members(run, bounds, (ref,))

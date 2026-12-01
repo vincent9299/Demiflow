@@ -10,7 +10,8 @@ def record_limits(rows, *, provider='local'):
     # original control trace (source/map/terminal/capture) needs 74,773 bytes of
     # driver metadata and 355,890 bytes for one decoded data event. Round each
     # to ORIGINAL 64-KiB reply blocks: two metadata blocks and six event blocks.
-    # Two worker replies and actual typed row workspaces can coexist with them.
+    # Source data and terminal data events can BOTH be live while delivery
+    # waits for downstream credit. Each also keeps its actual row workspace.
     # This is not a production grant, sampled RSS, or admission bypass.
     from types import SimpleNamespace
     from demiflow.execution.hosts.configuration import driver_control_raw_window
@@ -20,13 +21,13 @@ def record_limits(rows, *, provider='local'):
     minimum += 4096 + 3 * raw + 2 * SMALL_REPLY_BYTES + OPTIONAL_TAIL_BYTES
     payload = max(record_codec.row_bytes(row, max_bytes=4096) for row in rows)
     row_workspace = max(record_codec.raw_workspace(record_codec.dumps_row(row, max_bytes=4096)) for row in rows)
-    working = 8 * SMALL_REPLY_BYTES + 2 * (SMALL_REPLY_BYTES + row_workspace)
+    working = 2 * SMALL_REPLY_BYTES + 2 * (6 * SMALL_REPLY_BYTES + row_workspace)
     # bind_run_control reserves 1/8 spare for completion, 1/8 for ingress and
     # 1/4 for failure. The remaining half must cover this actual control owner.
     spare = 2 * (working - control_base)
     control = minimum + spare
     assert payload <= 4096 and working < 1024**2
-    assert control < (2 * 1024**2 if provider == 'local' else 8 * 1024**2)
+    assert control < (3 * 1024**2 if provider == 'local' else 9 * 1024**2)
     return dict(memory_bytes=8 * control, max_row_bytes=4096, max_batch_bytes=8192,
                 max_state_bytes=32768, checkpoint_rows=1, checkpoint_interval_ms=60000)
 
