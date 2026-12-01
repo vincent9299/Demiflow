@@ -1229,9 +1229,10 @@ class DataflowCheckpointCoordinator:
     def _publication_work(self, request, contributions):
         """Project authenticated work membership for 12; never infer new work.
 
-        A completed earlier phase may no longer occur in the immediately prior
-        active cut. Its original verified completion is the remaining identity
-        witness; no current allocation or executable assignment is recreated.
+        Earlier phases may no longer occur in the immediately prior active
+        cut. An unchanged ACKed whole-work contribution still proves its
+        sealed stage/partition identity, even while that phase is parked.
+        These identity projections never recreate executable input assignments.
         """
         from demiflow.execution.contracts.dataflow import PartitionWork
         result = {}
@@ -1241,13 +1242,29 @@ class DataflowCheckpointCoordinator:
                 work = (self._last_image.cut.work_specs or {}).get(value.work_id)
             if work is None:
                 if value.completion_ref is None:
-                    raise DataflowError('INCOMPATIBLE_HISTORY', 'Output has no authenticated original work')
-                completed = self._read_boundary_completion(value)
-                if completed.chunk is not None:
-                    raise DataflowError('FENCED', 'Chunk output lacks its original frozen work projection')
-                work = PartitionWork('demiflow.partition_work.v1', completed.work_id,
-                    completed.stage_id, completed.partition_id,
-                    tuple(cursor.split_id for cursor in completed.sources), ())
+                    from demiflow.execution.contracts.dataflow_codec import (
+                        compute_participant_id, compute_whole_work_id)
+                    prior = self._last_image
+                    if (value.chunk is not None or prior is None
+                            or value not in prior.contributions):
+                        raise DataflowError('INCOMPATIBLE_HISTORY', 'Output has no authenticated original work')
+                    matches = [(stage.stage_id, partition) for stage in self._physical.stages
+                        for partition in stage.partitions
+                        if compute_participant_id(stage.stage_id, partition) == value.participant_id
+                        and compute_whole_work_id(self._action.action_id, self._physical.plan_revision,
+                            stage.stage_id, partition) == value.work_id]
+                    if len(matches) != 1:
+                        raise DataflowError('FENCED', 'Inherited output differs from its original sealed work')
+                    stage_id, partition_id = matches[0]
+                    work = PartitionWork('demiflow.partition_work.v1', value.work_id,
+                        stage_id, partition_id, tuple(cursor.split_id for cursor in value.sources), ())
+                else:
+                    completed = self._read_boundary_completion(value)
+                    if completed.chunk is not None:
+                        raise DataflowError('FENCED', 'Chunk output lacks its original frozen work projection')
+                    work = PartitionWork('demiflow.partition_work.v1', completed.work_id,
+                        completed.stage_id, completed.partition_id,
+                        tuple(cursor.split_id for cursor in completed.sources), ())
             if work.work_id != value.work_id or (work.chunk is None) != (value.chunk is None):
                 raise DataflowError('FENCED', 'Output contribution differs from its original work')
             if work.work_id in result and result[work.work_id] != work:

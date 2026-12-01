@@ -43,6 +43,29 @@ def test_chunk_output_uses_sealed_domain_then_source_range_order():
     assert list(projection(NS(stages=stages, chunk_policies=policies), works)) == [work.work_id for work in works]
 
 
+def test_parked_whole_identity_requires_exact_prior_acked_contribution():
+    from dataclasses import replace
+    from demiflow.execution.contracts.dataflow import CutContribution
+    from demiflow.execution.contracts.dataflow_codec import compute_participant_id
+    stage = NS(stage_id='stage', partitions=('partition',), occurrences=('a' * 64,))
+    work_id = compute_whole_work_id('action', 0, stage.stage_id, 'partition')
+    value = CutContribution('b' * 64, compute_participant_id(stage.stage_id, 'partition'),
+        'boot', (), {}, {}, (), (), {}, False, schema='demiflow.dataflow_cut_contribution.v4',
+        work_id=work_id, allocation_id='allocation', assignment_epoch=1)
+    owner = DataflowCheckpointCoordinator.__new__(DataflowCheckpointCoordinator)
+    owner._action = NS(action_id='action')
+    owner._physical = NS(stages=(stage,), plan_revision=0, chunk_policies={})
+    owner._last_image = NS(cut=NS(work_specs={}), contributions=(value,))
+    result = owner._publication_work(NS(work_specs={}), (value,))
+    assert (result[work_id].stage_id, result[work_id].partition_id) == ('stage', 'partition')
+    assert result[work_id].input_refs == ()  # Identity evidence grants no runnable input assignment.
+    with pytest.raises(DataflowError, match='no authenticated original work'):
+        owner._publication_work(NS(work_specs={}), (replace(value, boot_id='other-boot'),))
+    owner._physical = NS(stages=(stage,), plan_revision=1, chunk_policies={})
+    with pytest.raises(DataflowError, match='original sealed work'):
+        owner._publication_work(NS(work_specs={}), (value,))
+
+
 def test_real_empty_terminal_cannot_disappear_from_preparation_membership(tmp_path, monkeypatch):
     from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
     def omit(runner, *args, **kwargs):
