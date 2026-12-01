@@ -160,6 +160,60 @@ def _slow_trace_row(row, *, path):
     return _trace_row(row, path=path)
 
 
+@pytest.mark.parametrize('mode,selected', [('create', True), ('overwrite', True),
+                                         ('overwrite', False), ('append', False)])
+def test_selected_batch_recovery_keeps_no_effect_and_native_chain(tmp_path, monkeypatch, mode, selected):
+    from demiflow.execution.checkpoint import commit
+    import json
+    uri = str(tmp_path / 'table.lance')
+    original_schema = pa.schema([('id', pa.int64()), ('kept', pa.string())],
+                                metadata={b'owner': b'original'})
+    if mode != 'create':
+        lance.write_dataset(pa.Table.from_pylist([{'id': 99, 'kept': 'old'}], schema=original_schema), uri)
+    schema = original_schema if mode == 'append' else _SCHEMA
+    spec = LanceWriteSpec(uri, mode=mode, schema=schema,
+                         expected_version=None if mode == 'create' else 1)
+
+    def plan():
+        return data.range(4).write(spec, mode=mode, commit_scope='batch',
+            when=lambda row: selected and row['id'] % 2 == 1, output_ref='snapshot')
+
+    def fail(where, commit_id):
+        if where != 'after_prepared':
+            return
+        with run.journal._connection() as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_commit_scopes'").fetchone():
+                return
+            item = db.execute('SELECT s.declaration FROM runtime_commit_scopes s JOIN runtime_commits c '
+                'ON s.scope_id=c.action_id WHERE c.commit_id=?', (commit_id,)).fetchone()
+        if item is not None and json.loads(item[0])['request']['ordinal'] == 2:
+            raise RuntimeError('selected original batch interrupted')
+
+    with pytest.raises(RuntimeError, match='selected original batch'), RunContext.start(tmp_path / 'run') as run, \
+            data.local_execution(workers=2, worker_mode='thread', batch_rows=1):
+        ref = run.ref
+        with monkeypatch.context() as patch:
+            patch.setattr(commit, 'fault_point', fail)
+            plan().take_all(max_rows=4, max_bytes=65536)
+    before = _commit_scopes(run)
+    with RunContext.resume(ref) as run, data.local_execution(workers=2, worker_mode='thread', batch_rows=1):
+        result = plan().take_all(max_rows=4, max_bytes=65536)
+    assert [row['id'] for row in result] == list(range(4))
+    assert [('snapshot' in row) for row in result] == [False, selected, False, selected]
+    after = _commit_scopes(run)
+    assert [(fact['commit_id'], fact['prepared']) for fact in after[:3]] == [
+        (fact['commit_id'], fact['prepared']) for fact in before]
+    assert all(fact['status'] == 'acked' for fact in after)
+    current = lance.dataset(uri)
+    assert current.to_table()['id'].to_pylist() == ([99] if mode == 'append' else [1, 3] if selected else [])
+    if mode == 'overwrite':
+        assert current.schema == original_schema
+        assert current.schema.metadata == original_schema.metadata
+        assert current.to_table()['kept'].to_pylist() == ([None, None] if selected else [])
+    assert current.version == (2 if mode == 'create' or mode == 'overwrite' and not selected
+                               else 3 if mode == 'overwrite' else 1)
+
+
 def test_resume_on_original_cut_uses_confirmed_batch_prefix(tmp_path, monkeypatch):
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     from demiflow.execution.contracts import state_codec

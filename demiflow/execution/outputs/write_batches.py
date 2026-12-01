@@ -54,6 +54,7 @@ class GraphWriteBatches:
         from .target_grants import check_write_grant
         key = identity([self.action.action_id, node.occurrence_id, 'write-target'])
         binding = bind_lance_target(self.run, key, self.target)
+        self.binding = binding
         check_write_grant(self.run, self.action.action_id, node.occurrence_id, binding, kind='lance_batch')
 
     def observe_eoi(self, edge, producer):
@@ -130,6 +131,17 @@ class GraphWriteBatches:
             stream.close()
         validate_material_closure(self.run, self.bounds, (ref,))
 
+    def _next_target(self, version):
+        target = replace(self.target, mode='append', expected_version=version)
+        if self.target.mode == 'overwrite':
+            from demiflow.lance.storage import open_lance_dataset
+            from .write_schema import overwrite_schema
+            original = open_lance_dataset(target.uri, version, target.storage_options).schema
+            schema = (original if target.schema is None else
+                      overwrite_schema(original, target.schema, self.run.limits))
+            target = replace(target, schema=schema)
+        return target
+
     def _effect(self, body, batch):
         from .write_operator import write_scope_id
         from demiflow.execution.journal.dataflow_stage_facts import stream_scope
@@ -162,14 +174,20 @@ class GraphWriteBatches:
                                   and self.target.mode in {'create', 'overwrite'})
             if empty or batch['finish'] and not needs_empty_target:
                 return None, reference, (previous, fact['commit_id'])
-            effective = (replace(self.target, mode='append', expected_version=reference['version'])
+            effective = (self._next_target(reference['version'])
                          if native is not None else self.target)
             return effective, None, (previous, fact['commit_id'])
-        if self.target.expected_version is not None:
+        base = self.binding['base_version']
+        if base is not None:
             baseline = open_lance_dataset(self.target.uri, None)
-            if baseline.version != self.target.expected_version:
+            if baseline.version != base:
                 raise DataflowError('UNKNOWN_EFFECT', 'Original fixed Lance batch target version changed')
-            require_compatible_schema(self.target.schema, baseline.schema)
+            if self.target.mode == 'overwrite':
+                from .write_schema import overwrite_schema
+                if self.target.schema is not None:
+                    overwrite_schema(baseline.schema, self.target.schema, self.run.limits)
+            else:
+                require_compatible_schema(self.target.schema, baseline.schema)
             if empty or batch['finish'] and self.target.mode == 'append':
                 return None, dict(uri=self.target.uri, version=baseline.version), None
         if empty:
@@ -235,6 +253,15 @@ class GraphWriteBatches:
                 choices = None if members is None else (index in members for index in range(batch['rows']))
                 blocks = selected_blocks(blocks, choices=choices,
                     columns=self.target.schema.names if self.target.schema is not None else None, bounds=bounds)
+                if self.target.mode == 'overwrite' and sink.spec.mode == 'append' and sink.native is not None:
+                    from .write_schema import complete_overwrite
+                    def completed(source):
+                        try:
+                            for block in source:
+                                yield complete_overwrite(block, sink.spec.schema, self.run.limits)
+                        finally:
+                            source.close()
+                    blocks = completed(blocks)
                 try:
                     fact = coordinator.commit(1, outputs={sink_id: (sink, blocks)},
                                              position=SourcePosition(body['work_id'], body['ordinal'] + 1))
@@ -274,14 +301,16 @@ class GraphWriteBatches:
             raise DataflowError('CORRUPT_ARTIFACT', 'Completed write scope differs from the original fixed batch')
         no_effect = reference = None
         target = self.target
-        version = target.expected_version if previous is None else previous[2]
-        if batch['finish'] and (previous is not None or target.mode == 'append'):
-            reference = dict(uri=target.uri, version=version)
-            no_effect = dict(reason='finish', previous_scope_key=None if previous is None else previous[0],
+        version = self.binding['base_version'] if previous is None else previous[2]
+        has_native = previous is not None and previous[3]
+        if batch.get('selected') == [] or batch['finish'] and (has_native or target.mode == 'append'):
+            reference = None if version is None else dict(uri=target.uri, version=version)
+            no_effect = dict(reason='finish' if batch['finish'] else 'empty_selection',
+                previous_scope_key=None if previous is None else previous[0],
                 previous_commit_id=None if previous is None else previous[1],
                 previous_sink_id=None if previous is None else occurrence)
-        elif previous is not None:
-            target = replace(target, mode='append', expected_version=version)
+        elif has_native:
+            target = self._next_target(version)
         if (declaration['target'] != describe(target) or declaration['no_effect'] != no_effect
                 or declaration['reference'] != reference or declaration['write_options'] !=
                 dict(mode=target.mode, commit_scope='batch', request_policy=None)):
@@ -297,7 +326,7 @@ class GraphWriteBatches:
         if fact is None or fact['prepared'] is None:
             if not recover:
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'Completed write lacks a prepared scope')
-            return scope, None, version
+            return scope, None, version, has_native
         action, sink = self._adapter(declaration, scope)
         try:
             coordinator = CommitCoordinator(action)
@@ -310,11 +339,15 @@ class GraphWriteBatches:
             raise DataflowError('CORRUPT_ARTIFACT', 'Confirmed batch write receipt differs') from exc
         native = verified['receipts'][occurrence]['data']['native']
         if no_effect is None:
-            if (native is None or native['data']['input_rows'] != batch['rows']
+            selected_rows = batch['rows'] if batch.get('selected') is None else len(batch['selected'])
+            if (native is None or native['data']['input_rows'] != selected_rows
                     or type(native['data']['committed_version']) is not int):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Original target receipt differs from fixed batch row count')
             version = native['data']['committed_version']
-        return scope, fact['commit_id'], version
+            has_native = True
+        elif (native is not None) != has_native:
+            raise DataflowError('CORRUPT_ARTIFACT', 'No-effect scope changed the original publication chain')
+        return scope, fact['commit_id'], version, has_native
 
     def verify_recovery(self, image):
         """Reconcile original writes without advancing the parent recovery cut.

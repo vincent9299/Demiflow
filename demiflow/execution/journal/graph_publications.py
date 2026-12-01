@@ -79,6 +79,8 @@ def verify_graph_write_output(directory, output, *, report_digest, attempt=None,
     if journal.execution_commit(latest['commit_id']) != fact:
         raise PublicationMismatch('Original graph-write fact changed while reading')
     _check_deadline(deadline)
+    if result is None:
+        return None
     return dict(result, action_id=node, write_fact=_pointer(output, latest),
                 receipt=latest['receipt'], recording=None, result_kind='result')
 
@@ -111,9 +113,10 @@ def admit_graph_write_target(directory, output, *, report_digest, attempt=None, 
             if receipt is not None:
                 # Still only admission: a prepared effect does not become an ACK.
                 observed = dict(latest, receipt=receipt)
-                verify_write_fact(action, output, observed, fact, require_current_head=True,
+                result = verify_write_fact(action, output, observed, fact, require_current_head=True,
                                   deadline=deadline, metadata_reader=metadata_reader, check_deadline=_check_deadline)
-                return True
+                if result is not None:
+                    return True
         if latest['declaration']['request']['ordinal']:
             confirmed = verify_graph_write_output(directory, output, report_digest=report_digest,
                 attempt=attempt, recover=True, require_current_head=True, deadline=deadline,

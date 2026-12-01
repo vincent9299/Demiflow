@@ -105,6 +105,12 @@ def inspect_write_fact(action, output, entry, fact, *, check_stop=None):
         return _BatchSink(action, declaration).inspect(prepared[output['occurrence_id']], context)
     if declaration['target'] != output['target'] or declaration['options']['mode'] != output['mode']:
         raise PublicationMismatch('Whole write differs from its sealed target')
+    sink_id = 'file' if output['target_kind'] == 'file' else 'lance'
+    if prepared[sink_id].get('schema') == 'demiflow.empty-write-selection.v1':
+        from .write_projection import NoEffectSink
+        if output['mode'] in {'create', 'overwrite'}:
+            raise PublicationMismatch('Required empty target effect has no native preparation')
+        return NoEffectSink(action, sink_id).inspect(prepared[sink_id], context)
     if output['target_kind'] == 'file':
         from .file_sink import inspect_prepared_file
         return inspect_prepared_file(output['target'], prepared['file'], context, check_stop=check_stop)
@@ -127,6 +133,9 @@ def verify_write_fact(action, output, entry, fact, *, require_current_head, dead
     original = inspect_write_fact(action, output, entry, fact, check_stop=lambda: check_deadline(deadline))
     if original != receipt:
         raise PublicationMismatch('Graph write receipt differs from original prepared evidence')
+    if (output['commit_scope'] == 'whole'
+            and receipt['data'].get('no_effect') == {'reason': 'empty_selection'}):
+        return None
     if output['target_kind'] == 'file':
         data = receipt['data']
         return dict(kind='file', uri=data['path'], row_count=data['rows'],
@@ -134,6 +143,10 @@ def verify_write_fact(action, output, entry, fact, *, require_current_head, dead
                                    **{k: v for k, v in data.items() if k != 'format'}))
     native = receipt['data'].get('native') if output['commit_scope'] == 'batch' else receipt
     reference = receipt['data'].get('reference') if output['commit_scope'] == 'batch' else None
+    if native is None:
+        # An unchanged existing target is not an output published by this run.
+        # Resume admission must still verify the original host target grant.
+        return None
     parsed = LanceWriteReceipt.from_dict(native['data']) if native is not None else None
     uri = parsed.uri if parsed is not None else reference['uri']
     version = parsed.committed_version if parsed is not None else reference['version']

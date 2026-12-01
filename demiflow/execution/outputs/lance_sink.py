@@ -545,7 +545,12 @@ class _BatchSink:
             if reference['uri'] != self.spec.uri:
                 raise DataflowError('CORRUPT_ARTIFACT', 'No-effect reference differs from the original target')
             dataset = open_lance_dataset(self.spec.uri, reference['version'])
-            require_compatible_schema(dataset.schema, self.spec.schema)
+            if self.spec.mode == 'overwrite':
+                from .write_schema import overwrite_schema
+                if self.spec.schema is not None:
+                    overwrite_schema(dataset.schema, self.spec.schema, self.scope.context.limits)
+            else:
+                require_compatible_schema(dataset.schema, self.spec.schema)
         scope, commit, sink = (no_effect[key] for key in (
             'previous_scope_key', 'previous_commit_id', 'previous_sink_id'))
         if scope is None:
@@ -554,7 +559,8 @@ class _BatchSink:
             if reference is None:
                 if batch['finish'] or self.spec.mode not in {'create', 'overwrite'}:
                     raise DataflowError('CORRUPT_ARTIFACT', 'No-effect scope lost its fixed target baseline')
-            elif self.spec.expected_version != reference['version'] or batch['finish'] and self.spec.mode != 'append':
+            elif (self.spec.expected_version is not None and self.spec.expected_version != reference['version']
+                  or batch['finish'] and self.spec.mode != 'append'):
                 raise DataflowError('CORRUPT_ARTIFACT', 'No-effect scope differs from its fixed Lance baseline')
             return None
         fact = self.scope.context.journal.latest_execution_commit(scope)
