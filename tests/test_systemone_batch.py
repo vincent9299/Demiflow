@@ -246,12 +246,12 @@ async def test_malformed_batch_response_is_uncertain_and_never_automatically_res
     # whether this error-isolation test actually forms a two-row batch.
     transport=client._batch_transport=BatchTransport(client.options['systemone_batch'],client._send_batch, controlled_send=True)
     original=transport.submit; arrived=0; ready=asyncio.Event()
-    async def together(payload):
+    async def together(payload, **kwargs):
         nonlocal arrived
         arrived+=1
         if arrived==2: ready.set()
         await asyncio.wait_for(ready.wait(),5)
-        return await original(payload)
+        return await original(payload, **kwargs)
     transport.submit=together
     try:
         result=await asyncio.gather(*(client.execute(request(i)) for i in range(2)),return_exceptions=True)

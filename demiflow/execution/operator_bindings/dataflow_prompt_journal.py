@@ -6,7 +6,7 @@ from demiflow.execution.contracts.dataflow import thaw_record_value
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError, identity
 from dataclasses import replace
-from demiflow.execution.operator_bindings.dataflow_model_journal import RemotePromptJournal, make_native_action_view, _rebuild_request_gate
+from demiflow.execution.operator_bindings.dataflow_model_journal import RemotePromptJournal, make_native_action_view
 from demiflow.operator_llm.flow_contract import private_prompt_declaration
 from demiflow.execution.contracts.dataflow_codec import private_prompt_rpc_id as _rpc_id
 
@@ -80,4 +80,3 @@ def bind_private_prompt_adapter(actor, *, services, node_id, configuration, rout
     coordinator = actor._runtime.coordinator
     coordinator.bind_execution(action.context, node_id if route is None else identity(['routed-prompt-route-v1', node_id, route]))
     coordinator._native_group_journal = True  # driver derives charges; no worker DB
-    actor._runtime.request_gate = _rebuild_request_gate(actor, actor._runtime.concurrency)

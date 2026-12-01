@@ -18,6 +18,7 @@ class CallbackDeadlineExceeded(DataflowError):
 
 
 _CALLBACK_WORK = ContextVar('demiflow_callback_work', default=None)
+CALLBACK_DEADLINE = ContextVar('demiflow_callback_deadline', default=None)
 
 
 class _CallbackWork:
@@ -121,6 +122,7 @@ class AsyncInstance:
         self._stopping = threading.Event()
         self._stop_reason = None
         self._tasks = set()  # Owned exclusively by this instance's event loop.
+        self._service_tasks = set()  # Original client lifecycle, not a row callback.
         self._started = False
         self._stop_called = False
         self._close_called = False
@@ -226,6 +228,8 @@ class AsyncInstance:
         # only this invocation's tasks/to_thread work; never cancel all calls.
         owner = _CallbackWork(completion)
         token = _CALLBACK_WORK.set(owner)
+        deadline_token = CALLBACK_DEADLINE.set(asyncio.get_running_loop().time() +
+            min(self.timeout, timeout) if timeout is not None else asyncio.get_running_loop().time() + self.timeout)
         cleanup = True
         try:
             call = asyncio.ensure_future(value)
@@ -282,6 +286,7 @@ class AsyncInstance:
                         else:
                             await asyncio.sleep(.01)
             finally:
+                CALLBACK_DEADLINE.reset(deadline_token)
                 _CALLBACK_WORK.reset(token)
 
     def _cancellation_reason(self):
@@ -319,6 +324,7 @@ class AsyncInstance:
                 from .concurrent_calls import _CALL_COMPLETION
                 context = Context() if self.resident else copy_context()
                 context.run(_CALLBACK_WORK.set, None)
+                context.run(CALLBACK_DEADLINE.set, None)
                 context.run(_CALL_COMPLETION.set, None)
                 context.run(self.resolve, start_owner())
             except BaseException:
@@ -357,10 +363,14 @@ class AsyncInstance:
         from ..worker.row_scope import set_row_scope
         context = copy_context()
         context.run(_CALLBACK_WORK.set, None)
+        context.run(CALLBACK_DEADLINE.set, None)
         context.run(INVOCATION_SCOPE.set, None)
         context.run(_CALL_COMPLETION.set, None)
         context.run(set_row_scope, None)
-        return self.loop.create_task(coroutine, context=context)
+        task = self.loop.create_task(coroutine, context=context)
+        self._service_tasks.add(task)
+        task.add_done_callback(self._service_tasks.discard)
+        return task
 
     def detach_work(self, detach, *, deadline):
         """Close admission and retain the base only after actual work has drained."""
@@ -433,13 +443,15 @@ class AsyncInstance:
             if not task.cancelling():
                 task.cancel(reason)
 
-    def _drain(self, *, background=False, deadline=None):
+    def _drain(self, *, background=False, deadline=None, include_services=False):
         if self.loop is None:
             return
         async def cancel_pending():
             tasks = (asyncio.all_tasks() if background else set(self._tasks))
             tasks.discard(asyncio.current_task())
             tasks.discard(self._owner_task)
+            if not include_services:
+                tasks.difference_update(self._service_tasks)
             for task in tasks:
                 # Repeated cancellation would interrupt the very finally block
                 # whose completion makes it safe to release actor resources.
@@ -478,8 +490,8 @@ class AsyncInstance:
                 finally:
                     if self._observe_lifecycle is not None:
                         self._observe_lifecycle('stopped', completed)
-            # Background work created by astart must also finish before aclose.
-            # If it cannot drain, do not pretend it is safe to close resources.
+            # Generic astart work drains before aclose. Trusted client service
+            # tasks stay with their client until it settles and closes them.
             self._drain(background=True, deadline=deadline)
             if self._async_work is not None:
                 self._async_work.drain(self._remaining(deadline))
@@ -505,7 +517,7 @@ class AsyncInstance:
                         await self._owner_task
                     timeout = self._remaining(deadline)
                     self.resolve(end_owner(), closing=True, timeout=timeout)
-                self._drain(background=True, deadline=deadline)
+                self._drain(background=True, deadline=deadline, include_services=True)
                 self._async_work.drain(self._remaining(deadline))
                 self.loop.call_soon_threadsafe(self.loop.stop)
                 self.thread.join(timeout=self._remaining(deadline))

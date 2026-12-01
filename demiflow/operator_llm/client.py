@@ -262,6 +262,7 @@ class AsyncOperatorLLMClient:
         self._batch_transport = None
         self._diagnostics = None
         self._request_sender = None
+        self._batch_binding = None
         self._create_service_task = None
         self._batch_capability = None
         self._batch_capability_lock = asyncio.Lock()
@@ -595,6 +596,11 @@ class AsyncOperatorLLMClient:
             if existing is not None:
                 saved, refs = existing
                 return await self._response_pool.run(self.decode, request, saved, True, refs)
+        if use_batch:
+            # The shared sender settles each original row, even after its
+            # waiter cancels. Do not run the ordinary outer journal writes too.
+            saved, refs = await self._exchange_batch(source)
+            return await self._response_pool.run(self.decode, request, saved, False, refs)
         from .http_stream import ChatCompletionStream
         from .errors import PromptStreamError
         started = time.monotonic() if self._retain_call_output or self.model.provider else None
@@ -637,10 +643,7 @@ class AsyncOperatorLLMClient:
                                     else names != [self.model.name]):
                                 raise ValueError(f'Endpoint model differs: {names}')
                             self.checked = True
-                if use_batch:
-                    response, body, batch_metadata = await self._exchange_batch(source)
-                    metadata.update(batch_metadata)
-                elif self._native is not None:
+                if self._native is not None:
                     from .media import store_image
                     raw = await self._native.execute(source)
                     image = await self._response_pool.run(store_image, raw, self.options,store=self.artifact_store)
@@ -706,13 +709,70 @@ class AsyncOperatorLLMClient:
         return await self._response_pool.run(self.decode, request, record, False, refs)
 
     async def _exchange_batch(self, source):
-        from .systemone_batch import BatchTransport, encode_payload
+        from .systemone_batch import BatchTransport, BatchCallContext, encode_payload
+        from demiflow.execution.worker.row_scope import current_row_scope
+        from demiflow.execution.kernels.async_instance import CALLBACK_DEADLINE
+        scope = current_row_scope()
+        deadline = asyncio.get_running_loop().time() + self.options.get('timeout_s', 120)
+        if CALLBACK_DEADLINE.get() is not None:
+            deadline = min(deadline, CALLBACK_DEADLINE.get())
+        started = time.monotonic() if self._retain_call_output else None
+        sender = self._request_sender
+        if sender is not None:
+            check_active = sender.route.access.check_active
+            bindings, policy = sender.route.control.keys.bindings, sender.reference
+        else:
+            bindings, policy = None, None
+            check_active = self._batch_binding[1] if self._batch_binding is not None else lambda: None
+        work_key = self._batch_binding[0] if self._batch_binding is not None else ('private-client', id(self))
+        async def settle(result, error, request_started):
+            return await self._settle_batch_member(source, result, error,
+                scope=scope, request_started=request_started, started=started)
+        context = BatchCallContext(scope, work_key, policy, bindings, deadline, check_active, settle)
         if self._batch_transport is None:
             self._batch_transport = BatchTransport(self.options['systemone_batch'], self._send_batch,
-                                                   create_task=self._create_service_task, controlled_send=True)
-        encoded = await self._prepare_pool.run(encode_payload, source['payload'],
-            self.options['systemone_batch']['max_batch_bytes']-1024)
-        return await self._batch_transport.submit(encoded)
+                create_task=self._create_service_task, controlled_send=True)
+        try:
+            encoded = await self._prepare_pool.run(encode_payload, source['payload'],
+                self.options['systemone_batch']['max_batch_bytes']-1024)
+        except BaseException as error:
+            return await settle(None, error, False)
+        return await self._batch_transport.submit(encoded, context=context)
+
+    async def _settle_batch_member(self, source, result, error, *, scope, request_started, started=None):
+        """Confirm exactly this original row once, under its captured scope."""
+        from demiflow.execution.worker.row_scope import current_row_scope, set_row_scope
+        previous = current_row_scope()
+        set_row_scope(scope)
+        try:
+            if error is not None:
+                metadata = {**(getattr(error, 'call', None) or {}),
+                    'transport': 'systemone_batch', 'request_sent': request_started,
+                    'model': self.model.name, 'reused': False}
+                if not request_started:
+                    metadata['batch_cancelled_before_dispatch'] = True
+                elapsed = time.monotonic() - started if started is not None else None
+                if elapsed is not None:
+                    metadata['elapsed_s'] = elapsed
+                if self.journal and hasattr(self.journal, 'references'):
+                    metadata.update(await self._journal_pool.run(self.journal.references, source))
+                    metadata['error_ref'] = {**metadata['request_ref'], 'kind': 'error'}
+                error.call = metadata
+                error.http_status = metadata.get('http_status')
+                if self.journal:
+                    await self._journal_pool.run(self.journal.failed, source, error, elapsed)
+                raise error
+            response, body, metadata = result
+            record = {'status_code': response.status_code, 'body': body,
+                      'transport_metadata': {**metadata, 'request_sent': True}}
+            if started is not None:
+                record['elapsed_s'] = time.monotonic() - started
+            refs = await self._journal_pool.run(self.journal.response, source, record) if self.journal else None
+            if not self.journal:
+                response.raise_for_status()
+            return record, refs
+        finally:
+            set_row_scope(previous)
 
     async def _send_batch(self, dispatch):
         payloads = dispatch.prepare()
@@ -721,7 +781,9 @@ class AsyncOperatorLLMClient:
         import uuid
         from .errors import PromptStreamError
         async with AsyncExitStack() as stack:
-            await stack.enter_async_context(asyncio.timeout(self.options.get('timeout_s',120)))
+            deadline = dispatch.deadline
+            await stack.enter_async_context(asyncio.timeout_at(deadline) if deadline is not None
+                else asyncio.timeout(self.options.get('timeout_s',120)))
             base = self.base
             if self.transport_context is not None and self._request_sender is None:
                 base = await stack.enter_async_context(self.transport_context()) or base

@@ -146,6 +146,13 @@ def bind_model_request_sender(actor, spec, *, services, node_id):
         config = spec.configuration['routes'][name] if name is not None else spec.configuration
         if config.get('request_policy_ref') != reference:
             raise DataflowError('FENCED', 'Model request reference differs from its sealed declaration')
+        if is_native_prompt_actor(target):
+            work = services.work
+            if work is None:
+                raise DataflowError('FENCED', 'Model client requires its original logical work')
+            target._runtime._batch_binding = (
+                (services.assignment.run_id, services.assignment.action_id, work.work_id, services.assignment_epoch),
+                services.check_stop)
         if reference is None:
             continue
         if type(target) is not EmbeddingActor and not is_native_prompt_actor(target):

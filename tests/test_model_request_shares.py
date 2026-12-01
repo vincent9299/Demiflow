@@ -31,7 +31,11 @@ def model_server(monkeypatch):
             try:
                 time.sleep(.03)
                 if self.command=='GET':
-                    value={'data':[{'id':'mock-model'}]}
+                    value={'data':[{'id':'mock-model','capabilities':{'model_revision':'r1',
+                        'batch':{'supported':True,'quality_verified':True,'max_size':8,'evidence_sha256':'proof'}}}]}
+                elif self.path.endswith('/systemone_batch'):
+                    value={'model':'mock-model','evidence_sha256':'proof','responses':[
+                        {'answers':{'match':{'type':'noul','noul':.8}}} for _ in body['requests']]}
                 elif self.path.endswith('/embeddings'):
                     value={'model':'mock-model','data':[{'index':i,'embedding':[3.,4.]} for i,_ in enumerate(body['input'])]}
                 else:
@@ -108,3 +112,25 @@ def test_unknown_reference_rejects_before_source_and_policy_dict_or_proxy_is_not
     with pytest.raises(DataflowError,match='trust_env=False'):
         data.from_items([]).map_prompt('enrich',config=parse_prompt_pack(PACK),inputs={'payload':'item'},output='answer',request_policy='p',options={'trust_env':True})
     assert not model_server['calls']
+
+
+@pytest.mark.parametrize('mode',['thread','process'])
+def test_named_batch_has_one_actual_post_per_vector_and_original_row_budget(model_server,tmp_path,monkeypatch,mode):
+    from test_prompt_systemone import PACK as BATCH_PACK
+    state=model_server
+    monkeypatch.setenv('TEST_SYSTEMONE_URL',state['base'])
+    pack=BATCH_PACK.replace('name: mock-decision','name: mock-model').replace(
+        'base_url_env: TEST_SYSTEMONE_URL','base_url_env: TEST_SYSTEMONE_URL\n      api_key_env: TEST_PROMPT_KEY')
+    with RunContext.start(tmp_path/'run',execution=configuration(state,mode),limits={'max_requests':6}) as run:
+        rows=data.from_items([{'item':i} for i in range(6)]).map_prompt('match',config=parse_prompt_pack(pack),
+            inputs={'payload':'item'},output='answer',max_requests=6,request_policy='p',concurrency=4,
+            options={'model_revision':'r1','systemone_batch':{'max_size':4,'wait_ms':100}}).take_all(max_rows=6,max_bytes=65536)
+        assert len(rows)==6 and all(row['answer']['noul']==.8 for row in rows)
+        with run.journal._connection() as db:
+            assert db.execute("SELECT consumed FROM runtime_budgets WHERE name='requests'").fetchone()[0]==6
+            assert db.execute('SELECT count(*) FROM calls WHERE response_json IS NOT NULL').fetchone()[0]==6
+        assert not run.request_shares._senders
+    posts=[call for call in state['calls'] if call[0]=='POST']
+    assert 1 <= len(posts)<6 and sum(len(call[3]['requests']) for call in posts)==6
+    assert len([call for call in state['calls'] if call[0]=='GET'])==1
+    assert state['peak']==1

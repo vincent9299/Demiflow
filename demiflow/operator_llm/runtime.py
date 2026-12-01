@@ -112,6 +112,7 @@ class OperatorLLMRuntime:
         self._diagnostics = None
         self._retain_call_output = True
         self._request_sender = None
+        self._batch_binding = None
 
     def call(self, prompt_name: str, values: Mapping[str, Any]) -> dict[str, Any]:
         if resolve_prompt(self.config, prompt_name).response_format == 'image':
@@ -369,6 +370,7 @@ class AsyncOperatorLLMRuntime(OperatorLLMRuntime):
                     client._create_service_task = self._create_service_task
                     client._diagnostics = self._diagnostics
                     client._request_sender = self._request_sender
+                    client._batch_binding = self._batch_binding
                 configure = getattr(client, 'configure_capacity', None)
                 if self.artifact_store is not None:client.artifact_store=self.artifact_store
                 if configure is not None:
