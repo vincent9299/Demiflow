@@ -1,4 +1,4 @@
-"""Worker frontier v5's closed metadata and explicit durable reference roles.
+"""Closed worker frontiers and explicit durable reference roles.
 
 This validates shape only. Worker and checkpoint owners still prove membership,
 processing/EOI and original delivery identity against the sealed graph.
@@ -9,6 +9,7 @@ from .recovery_contract import document, identifier
 from .transport import validate_transfer_payload
 
 WORKER_FRONTIER_V5 = 'demiflow.worker-frontier.v5'
+WORKER_FRONTIER_V6 = 'demiflow.worker-frontier.v6'
 _FIELDS = frozenset({'schema', 'nodes', 'splits', 'inputs', 'finished_ports',
     'closed_inputs', 'closed_outputs', 'durable_deliveries', 'emitted_eoi',
     'metrics', 'event_sequence', 'consumed_deliveries', 'memory_frontiers',
@@ -49,7 +50,7 @@ def _counters(value):
 
 
 def worker_frontier_roots(value, *, bounds):
-    """Validate v5 and return only declared block and finite-input ArtifactRefs.
+    """Validate v5/v6 and return only declared block and finite-input ArtifactRefs.
 
     Unknown fields, live peers and reference-shaped business dictionaries do
     not create material ownership. Every nested item shares the original
@@ -58,7 +59,7 @@ def worker_frontier_roots(value, *, bounds):
     from .dataflow_codec import _walk_budget
     document(value, bounds.max_state_bytes)
     _walk_budget(value, bounds.max_depth)
-    if (type(value) is not dict or value.get('schema') != WORKER_FRONTIER_V5
+    if (type(value) is not dict or value.get('schema') not in (WORKER_FRONTIER_V5, WORKER_FRONTIER_V6)
             or set(value) not in (_FIELDS, _FIELDS | {'fixed_key_batches'})):
         _bad('unknown fields or schema')
     if 'fixed_key_batches' in value and value['fixed_key_batches'] is not True:
@@ -75,8 +76,9 @@ def worker_frontier_roots(value, *, bounds):
         _bad('input pairs must be sorted and unique')
     _integer(value['event_sequence'])
     _counters(value['metrics'])
-    if any(set(row) != {'rows_input', 'rows_output'} for row in value['metrics'].values()):
-        _bad('v5 metric fields changed without a new schema')
+    fields = {'rows_input', 'rows_output'} if value['schema'] == WORKER_FRONTIER_V5 else {'rows_output'}
+    if any(set(row) != fields for row in value['metrics'].values()):
+        _bad('metric fields differ from the explicit frontier schema')
     for name in ('memory_frontiers', 'transport_tails'):
         _counters(value[name])
     _mapping(value['consumed_deliveries'])

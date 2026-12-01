@@ -91,7 +91,8 @@ def test_finite_business_window_reserves_before_read_and_never_counts_foreign_fr
         events = []
         runner._send = lambda kind, value: events.append((kind, value))
         runner._checkpoint_window = CheckpointWindow(NS(admission_units=2,
-            entries={('terminal', 'input'): NS(input_rows=1, outputs=())}), wake=lambda: None)
+            entries={('terminal', 'input'): NS(input_rows=1, outputs=(),
+                terminal_rows=0, terminal_payload_bytes=0)}), wake=lambda: None)
         runner._reserve_checkpoint_entry = WorkerGraphRunner._reserve_checkpoint_entry.__get__(runner)
         drain.adopt(spec.edge_id, seal)
         try:
@@ -113,7 +114,9 @@ def test_finite_business_window_reserves_before_read_and_never_counts_foreign_fr
 
 def test_finite_seal_cannot_authorize_local_capture_with_absent_durable_consumer():
     from demiflow.execution.action_driver.dataflow import DataflowExecution
-    execution = NS(_physical=NS(checkpoint_storage_bytes=1024,
+    execution = NS(_graph=NS(), _phase_capture_cohort=('active',),
+        _physical=NS(checkpoint_storage_bytes=1024,
+        stages=(NS(stage_id='stage', partitions=('active',)),), bounds=NS(max_partitions=1),
         exchanges=(NS(mode='finite_sealed'),)),
         _durable_residency=NS(can_drain_in_place=lambda: False))
     assert not DataflowExecution._local_checkpoint_ready(execution)

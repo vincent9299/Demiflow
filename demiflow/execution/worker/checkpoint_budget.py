@@ -456,13 +456,13 @@ def _frozen_size(value):
 
 def _fused_frontier_template(graph, stage, splits):
     maximum = 2**63 - 1
-    return dict(schema='demiflow.worker-frontier.v5', nodes=list(stage.occurrences),
+    return dict(schema='demiflow.worker-frontier.v6', nodes=list(stage.occurrences),
         splits=[split.split_id for split in splits],
         inputs=[[edge.edge_id, stage.partitions[0]] for edge in graph.edges],
         finished_ports=[edge.edge_id for edge in graph.edges],
         closed_inputs=[edge.edge_id for edge in graph.edges],
         closed_outputs=[edge.edge_id for edge in graph.edges], durable_deliveries={}, emitted_eoi=[],
-        metrics={node.occurrence_id: dict(rows_input=maximum, rows_output=maximum) for node in graph.nodes},
+        metrics={node.occurrence_id: dict(rows_output=maximum) for node in graph.nodes},
         event_sequence=maximum, consumed_deliveries={}, memory_frontiers={}, transport_tails={}, finite_reads={})
 
 
@@ -646,7 +646,7 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds):
             for edge in (*incoming, *outgoing):
                 channels.append(checkpoint_channel_template(specs[edge.edge_id], leases=counts.get(edge.edge_id, 0),
                     finite_seal=reference if specs[edge.edge_id].mode == 'finite_sealed' else None))
-            frontier = dict(schema='demiflow.worker-frontier.v5', nodes=list(stage.occurrences),
+            frontier = dict(schema='demiflow.worker-frontier.v6', nodes=list(stage.occurrences),
                 splits=[split.split_id for split in splits],
                 inputs=[[edge.edge_id, producer] for edge in graph.edges if edge.consumer in stage.occurrences
                     for producer in (specs[edge.edge_id].producer_partitions if edge.edge_id in cross else (partition,))],
@@ -654,7 +654,7 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds):
                 closed_inputs=[edge.edge_id for edge in graph.edges if edge.consumer in stage.occurrences],
                 closed_outputs=[edge.edge_id for edge in graph.edges if edge.producer in stage.occurrences],
                 durable_deliveries=durable, emitted_eoi=[edge.edge_id for edge in outgoing],
-                metrics={node.occurrence_id: dict(rows_input=maximum, rows_output=maximum) for node in local_nodes},
+                metrics={node.occurrence_id: dict(rows_output=maximum) for node in local_nodes},
                 event_sequence=maximum, consumed_deliveries=consumed,
                 memory_frontiers={edge.edge_id: {producer: maximum for producer in specs[edge.edge_id].producer_partitions}
                                   for edge in incoming if specs[edge.edge_id].mode != 'finite_sealed'},

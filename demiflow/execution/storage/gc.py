@@ -588,12 +588,12 @@ class _Trace:
                 self.check(len(raw))
                 decoded = self.decode(raw)
                 if media == 'application/json':
-                    schemas = {'demiflow.worker-frontier.v3', 'demiflow.worker-frontier.v5',
+                    schemas = {'demiflow.worker-frontier.v3', 'demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6',
                                'demiflow.runtime_wire.v3'}
                     if not (type(decoded) is dict and (decoded.get('schema') in schemas
                             or set(decoded) == {'ref','count','bytes'})):
                         raise UnprovenGC('Unknown generic JSON artifact carrier')
-                if type(decoded) is dict and decoded.get('schema') == 'demiflow.worker-frontier.v5':
+                if type(decoded) is dict and decoded.get('schema') in ('demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6'):
                     from ..contracts.worker_frontier import worker_frontier_roots
                     for member in worker_frontier_roots(decoded, bounds=self.bounds):
                         self.add(member)

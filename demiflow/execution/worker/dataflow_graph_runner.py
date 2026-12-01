@@ -459,9 +459,9 @@ class WorkerGraphRunner:
             frontier = json.loads(b''.join(self.services.store.read(frontier_ref,
                 max_bytes=self.bounds.max_state_bytes)))
             frontier_schema = frontier.get('schema')
-            if frontier_schema not in ('demiflow.worker-frontier.v3', 'demiflow.worker-frontier.v5'):
+            if frontier_schema not in ('demiflow.worker-frontier.v3', 'demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6'):
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'unknown worker completion frontier')
-            if (frontier_schema == 'demiflow.worker-frontier.v5') != ('transport_tails' in frontier):
+            if (frontier_schema in ('demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6')) != ('transport_tails' in frontier):
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'Transport frontier differs from its explicit version')
             if bool(frontier.get('fixed_key_batches')) != (self._fixed_key_exclusion is not None):
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'fixed key input strategy differs from the saved cut')
@@ -507,7 +507,9 @@ class WorkerGraphRunner:
             if metrics:
                 if set(metrics) != set(self._metrics):
                     raise DataflowError('FENCED', 'restored metric ownership differs')
-                self._metrics = metrics
+                # Input progress belongs to this attempt; only output identity resumes.
+                self._metrics = {occ: {'rows_input': 0, 'rows_output': value['rows_output']}
+                                 for occ, value in metrics.items()}
             with self.e._control_lock:
                 self.e._event_sequence = max(self.e._event_sequence, frontier.get('event_sequence', 0))
             self._consumed_deliveries = self._restore_consumed_deliveries(frontier.get('consumed_deliveries', {}))
@@ -2894,14 +2896,14 @@ class WorkerGraphRunner:
                                 'bytes': self._finite_buffer(spec).bytes})
                 states[identity(['finite-spool', spec.channel_id])] = self.services.store.put(
                     iter([raw]), max_bytes=len(raw), media_type='application/json')
-        frontier_value = {'schema': 'demiflow.worker-frontier.v5',
+        frontier_value = {'schema': 'demiflow.worker-frontier.v6',
             **({'fixed_key_batches': True} if self._fixed_key_exclusion is not None else {}),
             'nodes': sorted(self._finished), 'splits': sorted(self._finished_splits),
             'inputs': [list(x) for x in sorted(self._finished_inputs)],
             'finished_ports': sorted(self._finished_ports),
             'closed_inputs': sorted(self._closed_inputs), 'closed_outputs': sorted(self._closed_outputs),
             'durable_deliveries': self._credit_payloads, 'emitted_eoi': sorted(self._emitted_eoi),
-            'metrics': self._metrics, 'event_sequence': self.e._event_sequence,
+            'metrics': {occ: {'rows_output': value['rows_output']} for occ, value in self._metrics.items()}, 'event_sequence': self.e._event_sequence,
             'consumed_deliveries': self._consumed_deliveries,
             'memory_frontiers': self._memory_frontiers,
             'transport_tails': self._transport_tail_document(),

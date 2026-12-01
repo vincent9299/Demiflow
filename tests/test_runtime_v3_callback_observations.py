@@ -23,6 +23,8 @@ def flow(label='prepare'):
 
 
 def test_original_cut_restores_business_without_diagnostic_counts(tmp_path, monkeypatch):
+    import json
+    from demiflow.execution.contracts.recovery_contract import identity
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     class Interrupted(Exception):
         pass
@@ -30,6 +32,19 @@ def test_original_cut_restores_business_without_diagnostic_counts(tmp_path, monk
     def stop(coordinator, *args, **kwargs):
         result = original(coordinator, *args, **kwargs)
         assert not result.cut.final
+        seen = 0
+        for contribution in result.contributions:
+            for stage in coordinator._physical.stages:
+                for partition in stage.partitions:
+                    ref = contribution.operator_states.get(identity(['worker-frontier', partition]))
+                    if ref is None:
+                        continue
+                    doc = json.loads(b''.join(coordinator._store.read(ref,
+                        max_bytes=coordinator._physical.bounds.max_state_bytes)))
+                    assert doc['schema'] == 'demiflow.worker-frontier.v6'
+                    assert all(set(value) == {'rows_output'} for value in doc['metrics'].values())
+                    seen += 1
+        assert seen
         raise Interrupted()
     with pytest.raises(Interrupted), RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 2,
             'checkpoint_interval_ms': 60000}) as run:

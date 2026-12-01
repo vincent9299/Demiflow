@@ -532,7 +532,7 @@ class DataflowWorkerExecutor:
             raise _dataflow_error('INCOMPATIBLE_HISTORY', 'Recovery lacks its original worker transport frontier')
         frontier = json.loads(b''.join(services.store.read(frontier_ref,
             max_bytes=services.bounds.max_state_bytes)))
-        if frontier.get('schema') == 'demiflow.worker-frontier.v5':
+        if frontier.get('schema') in ('demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6'):
             from demiflow.execution.contracts.worker_frontier import worker_frontier_roots
             worker_frontier_roots(frontier, bounds=services.bounds)
         validate_restored_transport_frontier(frontier, outputs=self._output_specs,

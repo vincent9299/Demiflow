@@ -192,13 +192,13 @@ def _capture_snapshot(runner, command, *, deadline, captures):
         raise DataflowError('CAPACITY_PENDING', 'Source has not reached its original processed boundary')
     with runner._condition:
         channels, _ = runner._capture_channel_frontier()
-        frontier_value = dict(schema='demiflow.worker-frontier.v5',
+        frontier_value = dict(schema='demiflow.worker-frontier.v6',
             **({'fixed_key_batches': True} if runner._fixed_key_exclusion is not None else {}),
             nodes=sorted(runner._finished), splits=sorted(runner._finished_splits),
             inputs=[list(value) for value in sorted(runner._finished_inputs)],
             finished_ports=sorted(runner._finished_ports), closed_inputs=sorted(runner._closed_inputs),
             closed_outputs=sorted(runner._closed_outputs), durable_deliveries=runner._credit_payloads,
-            emitted_eoi=sorted(runner._emitted_eoi), metrics=runner._metrics, event_sequence=e._event_sequence,
+            emitted_eoi=sorted(runner._emitted_eoi), metrics={occ: {'rows_output': value['rows_output']} for occ, value in runner._metrics.items()}, event_sequence=e._event_sequence,
             consumed_deliveries=runner._consumed_deliveries, memory_frontiers=runner._memory_frontiers,
             transport_tails=runner._transport_tail_document(), finite_reads=runner._finite_input.snapshot())
         worker_frontier_roots(frontier_value, bounds=bounds)

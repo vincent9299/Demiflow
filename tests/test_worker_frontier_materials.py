@@ -28,7 +28,8 @@ def payload(ref):
         first_route_sequence=2, last_route_sequence=2)
 
 
-def test_frontier_closure_keeps_typed_record_materials_and_not_reference_shaped_business(tmp_path):
+@pytest.mark.parametrize('version', [5, 6])
+def test_frontier_closure_keeps_typed_record_materials_and_not_reference_shaped_business(tmp_path, version):
     with store_fixture(tmp_path) as (run, store, _):
         keep, unrelated = put(store, b'required material'), put(store, b'business dictionary')
         row = Record('a' * 64, {'source': 'input'}, None, {'value': asdict(unrelated)}, 512, 0,
@@ -36,12 +37,28 @@ def test_frontier_closure_keeps_typed_record_materials_and_not_reference_shaped_
         row = replace(row, encoded_bytes=_typed_shape(row.inline, store._bounds.max_row_bytes)[0])
         frames = put(store, encode_frame(row, store._bounds), RECORD_FRAMES_MEDIA_TYPE)
         doc = frontier()
+        if version == 6:
+            doc['schema'] = 'demiflow.worker-frontier.v6'
+            del doc['metrics']['node']['rows_input']
         doc['durable_deliveries']['d' * 64] = payload(frames)
         state = put(store, document(doc), 'application/json')
         assert worker_frontier_roots(doc, bounds=store._bounds) == (frames,)
         closure = material_closure_members(run, store._bounds, (state,))
         assert set(closure) == {state, frames, keep}
         assert unrelated not in closure
+
+
+@pytest.mark.parametrize('version', [5, 6])
+def test_metric_shape_is_owned_by_the_explicit_original_version(version):
+    from demiflow.planning.dataflow_policy import resolve_runtime_policy
+    bounds = resolve_runtime_policy({}, {}, provider='local')[1]
+    doc = frontier()
+    if version == 5:
+        del doc['metrics']['node']['rows_input']
+    else:
+        doc['schema'] = 'demiflow.worker-frontier.v6'
+    with pytest.raises(DataflowError, match='explicit frontier schema'):
+        worker_frontier_roots(doc, bounds=bounds)
 
 
 def test_incomplete_frame_cannot_confirm_material_closure(tmp_path):

@@ -161,16 +161,19 @@ def restore_node_metrics(execution, image):
     for (ref, partition), assigned in frontiers.items():
         frontier = json.loads(b''.join(execution._store.read(ref,
             max_bytes=execution._bounds.max_state_bytes)))
-        if type(frontier) is not dict or frontier.get('schema') not in ('demiflow.worker-frontier.v3', 'demiflow.worker-frontier.v5'):
+        if type(frontier) is not dict or frontier.get('schema') not in ('demiflow.worker-frontier.v3', 'demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6'):
             raise DataflowError('INCOMPATIBLE_HISTORY', 'unknown worker completion frontier')
-        if frontier['schema'] == 'demiflow.worker-frontier.v5':
+        if frontier['schema'] in ('demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6'):
             from demiflow.execution.contracts.worker_frontier import worker_frontier_roots
             worker_frontier_roots(frontier, bounds=execution._bounds)
         metrics = frontier.get('metrics', {})
         if type(metrics) is not dict or metrics and set(metrics) != assigned:
             raise DataflowError('FENCED', 'restored metric ownership differs from assigned stages')
         for occurrence in assigned:
-            value = validated_node_counters(metrics.get(occurrence, {'rows_input': 0, 'rows_output': 0}))
+            original = metrics.get(occurrence, {'rows_output': 0})
+            if frontier['schema'] == 'demiflow.worker-frontier.v3' and occurrence in metrics:
+                validated_node_counters(original)  # Preserve the original legacy shape check.
+            value = validated_node_counters({'rows_input': 0, 'rows_output': original['rows_output']})
             key = (occurrence, partition)
             if key in restored and restored[key] != value:
                 raise DataflowError('FENCED', 'conflicting restored node counters')
