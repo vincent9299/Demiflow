@@ -646,3 +646,31 @@ def test_physical_close_retries_real_held_view_without_closing_notification_port
         receiver.close(deadline_ms=2000, cancelled=True)
         producer.close(deadline_ms=2000, cancelled=True)
 
+
+
+@pytest.mark.parametrize('material_only', [False, True])
+def test_credit_wait_moves_original_delivery_past_inputs_without_entering_business(material_only):
+    from collections import deque
+    from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
+
+    runner = WorkerGraphRunner.__new__(WorkerGraphRunner)
+    runner._condition = threading.Condition()
+    earlier = {'kind': 'data', 'delivery_id': 'input-a'}
+    later = {'kind': 'data', 'delivery_id': 'input-b'}
+    first = {'kind': 'deliver_local', 'delivery_id': 'published-a'}
+    second = {'kind': 'deliver_local', 'delivery_id': 'published-b'}
+    tail = {'kind': 'edge_eoi', 'edge_id': 'original'}
+    runner._queue = deque([earlier, first, later, second, tail])
+    delivered = []
+    runner.e = SimpleNamespace(_deliver_local=lambda command, *, direct:
+                              delivered.append((command, direct)))
+    def forbidden(command):
+        raise AssertionError('Transport crossing a queued input must not enter business')
+    runner._deliver_local = forbidden
+    assert runner._advance_local_delivery(material_only=material_only)
+    assert delivered == [(first, False)]
+    assert list(runner._queue) == [earlier, later, second, tail]
+    assert runner._advance_local_delivery(material_only=material_only)
+    assert delivered == [(first, False), (second, False)]
+    assert list(runner._queue) == [earlier, later, tail]
+    assert not runner._advance_local_delivery(material_only=material_only)

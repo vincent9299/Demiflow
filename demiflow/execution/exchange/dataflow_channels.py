@@ -937,10 +937,17 @@ def _verify_completion_deliveries(deliveries, state, spec, *, store, bounds, par
 
 
 def _completion_specs(completion, physical, bounds):
-    from demiflow.execution.contracts.dataflow import PhysicalDataflow, WorkCompletion
+    from dataclasses import fields
+    from demiflow.execution.contracts.dataflow import Bounds, PhysicalDataflow, WorkCompletion
 
-    if type(completion) is not WorkCompletion or not isinstance(physical, PhysicalDataflow) or bounds != physical.bounds:
-        _fail("INVALID_CONTRACT", "completion validation requires the original whole work and physical bounds")
+    # A resumed host intersects its remaining limits with the sealed plan.
+    # Keep that smaller read/validation budget, while forbidding any enlarged
+    # ceiling or a different logical/physical completion identity below.
+    if (type(completion) is not WorkCompletion or not isinstance(physical, PhysicalDataflow)
+            or type(bounds) is not Bounds
+            or any(getattr(bounds, field.name) > getattr(physical.bounds, field.name)
+                   for field in fields(physical.bounds))):
+        _fail("INVALID_CONTRACT", "completion validation requires the original whole work and bounded physical ceilings")
     if (completion.plan_id, completion.plan_revision) != (physical.plan_id, physical.plan_revision):
         _fail("FENCED", "channel completion belongs to another physical plan")
     stage = next((item for item in physical.stages if item.stage_id == completion.stage_id), None)

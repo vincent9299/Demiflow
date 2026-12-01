@@ -332,3 +332,25 @@ def test_restored_durable_wave_uses_acknowledged_completion_and_stop_before_choo
         assert restored.completed == {'p1'}
         assert restored.partition_groups[restored.active_index] == ('p2',)
         assert restored.final(True)
+
+
+def test_original_completion_accepts_only_tighter_resume_validation_bounds(tmp_path):
+    with store_fixture(tmp_path) as (_, store, _port):
+        inbound = _channel('incoming', 'p0', 'p1')
+        physical = _physical(store, (), inbound)
+        state = exchange.open_channels(physical.exchanges, services=_services(store))
+        state.mark_eoi(inbound.channel_id, 'p0')
+        completion, refs = _snapshot(state, physical, store,
+            {**_frontier(), 'transport_tails': {}})
+        original = {key: _read(store, ref) for key, ref in refs.items()}
+        tighter = replace(physical.bounds, timeout_ms=max(1, physical.bounds.timeout_ms // 2))
+        facts = exchange.read_completion_frontiers(completion, physical=physical, store=store, bounds=tighter)
+        assert facts['incoming']['channel_state']['eoi'] == ['p0']
+        assert original == {key: _read(store, ref) for key, ref in refs.items()}
+        for field in ('timeout_ms', 'max_control_bytes', 'max_state_bytes'):
+            larger = replace(tighter, **{field: getattr(physical.bounds, field) + 1})
+            with pytest.raises(DataflowError, match='bounded physical ceilings'):
+                exchange.read_completion_frontiers(completion, physical=physical, store=store, bounds=larger)
+        with pytest.raises(DataflowError):
+            exchange.read_completion_frontiers(completion, physical=physical, store=store,
+                bounds=replace(tighter, max_control_bytes=1))

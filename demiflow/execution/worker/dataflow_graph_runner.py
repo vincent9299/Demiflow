@@ -1806,24 +1806,21 @@ class WorkerGraphRunner:
         self.e._deliver_local(command, direct=active)
 
     def _advance_local_delivery(self, *, material_only=False):
-        """Advance original published bodies without admitting future input.
+        """Move one already published body while preserving business order.
 
-        A checkpoint window can leave an unadmitted data command at the head.
-        Its later transport requests still concern already issued output and
-        must reach the receiver's gap owner. They keep all other queue members
-        in place and use enqueue-only delivery, never a direct business call.
+        Credit or checkpoint pressure can block the business command ahead of
+        a transport request for output already issued by this same work. Move
+        that original request to its receiver without executing either queued
+        input: otherwise the producer waits for credit which only this request
+        can return. Crossing a queue member always uses enqueue-only delivery.
         """
         with self._condition:
-            if material_only:
-                command = next((item for item in self._queue if item['kind'] == 'deliver_local'), None)
-                if command is None:
-                    return False
-                self._queue.remove(command)
-            else:
-                if not self._queue or self._queue[0]['kind'] != 'deliver_local':
-                    return False
-                command = self._queue.popleft()
-        if material_only:
+            command = next((item for item in self._queue if item['kind'] == 'deliver_local'), None)
+            if command is None:
+                return False
+            enqueue_only = material_only or command is not self._queue[0]
+            self._queue.remove(command)
+        if enqueue_only:
             self.e._deliver_local(command, direct=False)
         else:
             self._deliver_local(command)
