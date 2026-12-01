@@ -530,7 +530,11 @@ def test_old_or_paused_producer_local_delivery_only_enqueues_on_control_thread(c
     original = ('a' * 64, 1)
     executor._work_binding = (SimpleNamespace(work_id=('c' if changed_work else 'a') * 64),
                               2 if changed_work else 1)
-    executor._runner = SimpleNamespace(_paused=not changed_work, _sealed_cut=None, _inputs_sealed=False)
+    from collections import deque
+    from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
+    pending_local = deque()
+    executor._runner = SimpleNamespace(_paused=not changed_work, _sealed_cut=None, _inputs_sealed=False,
+        _condition=threading.Condition(), _queue=pending_local, receive=pending_local.append, e=executor)
     executor._transport = manager = WorkerTransport(executor, producer)
     original_runner = _Runner()
     value = {'value': 7}
@@ -558,7 +562,17 @@ def test_old_or_paused_producer_local_delivery_only_enqueues_on_control_thread(c
         thread.start()
         thread.join(2)
         assert not thread.is_alive() and failures == [] and invoked == []
-        assert len(queued) == 1 and queued[0][0] == thread.ident
+        if changed_work:
+            assert not pending_local
+            assert len(queued) == 1 and queued[0][0] == thread.ident
+        else:
+            # An active paused producer keeps its original FIFO. Its business
+            # runner forwards only already published material, without calling
+            # the receiving operator, before admitting any new business input.
+            assert not queued and list(pending_local) == [command]
+            assert WorkerGraphRunner._advance_local_delivery(executor._runner, material_only=True)
+            assert not pending_local and invoked == []
+            assert len(queued) == 1 and queued[0][0] == threading.get_ident()
         received = queued.pop()[1]
         assert (received['work_id'], received['assignment_epoch']) == ('e' * 64, 3)
         # The original body is read later by a business owner, without rerouting
