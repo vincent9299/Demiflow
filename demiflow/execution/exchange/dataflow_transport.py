@@ -870,6 +870,16 @@ class PeerBuffers:
     def close(self, *, deadline_ms=None, cancelled=False):
         deadline = _deadline(self._bounds.timeout_ms if deadline_ms is None else deadline_ms)
         self.drain_releases(limit=self._bounds.max_pending_events)
+        if cancelled:
+            # An idle publication may itself retain an upstream borrowed value.
+            # Retire that original producer root before checking its incoming
+            # borrows. Actual downstream views still keep sending > 0 and the
+            # unchanged guard below refuses physical exit; no ACK is invented.
+            with self._lock:
+                idle_candidates = tuple(self._buffers)
+            for key in idle_candidates:
+                self.try_release(key)
+            self.drain_releases(limit=self._bounds.max_pending_events)
         with self._lock:
             if self._borrows or self._receiving or self._allocations or any(e.sending for e in self._buffers.values()):
                 _fail('UNKNOWN_EFFECT', 'transport still owns borrowed views or active transfers')
