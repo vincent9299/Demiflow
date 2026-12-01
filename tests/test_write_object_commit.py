@@ -42,7 +42,8 @@ def bounds_for(parent, resident=64 * 1024**2):
 
 
 def child(parent, ordinal=0):
-    declaration = {'schema': 'demiflow.write.v1', 'node_id': 'writer', 'ordinal': ordinal}
+    declaration = {'schema': 'demiflow.write.v1', 'node_id': 'writer', 'ordinal': ordinal,
+                   'previous_scope': None if ordinal == 0 else ('original-scope', 'original-commit')}
     scope = identity([parent.action_id, 'write-object-fixture', ordinal])
     parent.context.journal.bind_commit_scope(parent.context.fence, scope, parent.action_id, declaration)
     return RunAction(parent.context, scope, declaration)

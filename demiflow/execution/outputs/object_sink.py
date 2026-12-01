@@ -481,8 +481,12 @@ def is_object_write_preparation(prepared):
 
 def _check_write_scope(parent, scope):
     from demiflow.execution.journal.dataflow_stage_facts import stream_scope
-    if (scope.context is not parent.context or scope.action_id == parent.action_id
-            or stream_scope(parent.context.journal, parent.action_id, scope.action_id) != scope.declaration):
+    if scope.context is not parent.context or scope.action_id == parent.action_id:
+        raise RecoveryContractError('Objects require the original parent write scope')
+    recorded = stream_scope(parent.context.journal, parent.action_id, scope.action_id)
+    # bind_commit_scope persists this canonical document. In-memory previous
+    # batch links can be tuples; its JSON representation is the original fact.
+    if recorded is None or document(recorded, 65536) != document(scope.declaration, 65536):
         raise RecoveryContractError('Objects require the original parent write scope')
 
 
