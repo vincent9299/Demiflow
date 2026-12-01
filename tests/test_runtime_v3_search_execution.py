@@ -2,6 +2,7 @@
 import pytest
 
 from demiflow import data
+from demiflow.collect.search_contract import session_declaration
 from demiflow.execution.pipeline.run_context import RunContext
 from test_native_search_runtime import engines, server
 from test_search_ordinary_kernel import session as _session, dataset
@@ -22,7 +23,7 @@ def _attempts(run,count):
 
 def test_standalone_search_uses_original_accounting_and_generic_metrics(tmp_path,engines,server):
     session=_session(tmp_path,engines)
-    before=session.recovery_identity()
+    before=session_declaration(session)
     with RunContext.start(tmp_path/'run') as run:
         ds=_dataset(session)
         rows=ds.take_all(max_rows=8,max_bytes=1024**2)
@@ -34,7 +35,7 @@ def test_standalone_search_uses_original_accounting_and_generic_metrics(tmp_path
         assert observed['scope']=='attempt'
         assert observed['counters']['search.http_requests']==observed['counters']['search.search_requests']==1
     # Captured configuration stays cold; worker instances own runtime resources.
-    assert session.recovery_identity()==before and session.native is None
+    assert session_declaration(session)==before and session.native is None
 
 
 def test_search_confirmed_output_resume_never_repeats_http(tmp_path,engines,server):
@@ -46,7 +47,8 @@ def test_search_confirmed_output_resume_never_repeats_http(tmp_path,engines,serv
             assert commits[-1]['status']=='acked'
             raise IntentionalInterruption
     assert len(server[1])==1
-    for cache in tmp_path.glob('*.sqlite*'):cache.unlink()
+    for cache in tmp_path.glob('*.sqlite*'):
+        if cache.is_file():cache.unlink()
     with RunContext.resume(ref) as resumed:
         assert _dataset(_session(tmp_path,engines)).take_all(max_rows=8,max_bytes=1024**2)==rows
         assert resumed.journal.execution_commits('action-1')==commits
