@@ -16,6 +16,26 @@ _CALL_COMPLETION = ContextVar('dataflow_call_completion', default=None)
 _END = object()
 
 
+def _discard_error_frames(error):
+    """Discarded failures must not retain exited callbacks' borrowed inputs.
+
+    The ordinary failure path still owns its original exception. This path is
+    used only when stop discards that failure or after actual futures exit;
+    clear_frames skips executing child frames and changes no release fact.
+    """
+    import traceback
+    pending, seen = [error], set()
+    while pending:
+        value = pending.pop()
+        if id(value) in seen:
+            continue
+        seen.add(id(value))
+        traceback.clear_frames(value.__traceback__)
+        pending.extend(item for item in (value.__cause__, value.__context__) if item is not None)
+        if isinstance(value, BaseExceptionGroup):
+            pending.extend(value.exceptions)
+
+
 class _InvocationCompletion:
     """One live permit, separate from the stable paid invocation identity.
 
@@ -204,6 +224,8 @@ class ConcurrentCalls:
                     return
                 except queue.Full:
                     pass
+            if isinstance(value, tuple) and value[0] == 'error':
+                _discard_error_frames(value[1])
         def run():
             token = INVOCATION_SCOPE.set(scope)
             growth_token = GROWTH_RESERVATION.set(growth)
@@ -332,6 +354,8 @@ class ConcurrentCalls:
                     return
                 except queue.Full:
                     pass
+            if isinstance(value, tuple) and value[0] == 'error':
+                _discard_error_frames(value[1])
 
         try:
             iterator = iter(state['compute'](slot))
@@ -464,6 +488,24 @@ class ConcurrentCalls:
         _, pending = wait(futures, timeout=timeout) if futures else ((), ())
         if pending:
             raise DataflowError('DEADLINE_EXCEEDED', 'Kernel invocations did not drain before actor cleanup')
+        # A queued failure may have arrived just before stop. It will never be
+        # polled now; removing the queue alone leaves exception/frame cycles.
+        # No call can still write these queues after the actual future wait.
+        for _, output, future, metadata in self.jobs:
+            # A delivered error can keep the executor's already-returned
+            # _WorkItem frame through f_back. Its job arguments share this
+            # bookkeeping dict; after real exit it no longer owns input.
+            # Do not touch the user's exception or any independent input view.
+            metadata.clear()
+            while True:
+                try:
+                    value = output.get_nowait()
+                except queue.Empty:
+                    break
+                if isinstance(value, tuple) and value[0] == 'error':
+                    _discard_error_frames(value[1])
+            if not future.cancelled() and (error := future.exception()) is not None:
+                _discard_error_frames(error)
         with self._call_lock:
             growth = tuple(self._growth_jobs.values())
             self._growth_jobs.clear()

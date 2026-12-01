@@ -464,7 +464,11 @@ def test_existing_worker_service_pump_is_the_only_execution_rpc_owner():
         assert owner._active[OCCURRENCE] == 0
     finally:
         worker._cancel_event.set()
-        worker._wake_execution_control()
+        # Logical cancellation leaves the original control service available
+        # for cleanup/ACKs. This fixture also owns its physical service exit.
+        with worker._work_condition:
+            worker._service_stop = True
+            worker._work_condition.notify_all()
         service.join(2)
         assert not service.is_alive()
 
@@ -499,6 +503,9 @@ def test_original_service_resumes_granted_job_without_business_poll():
         assert list(queue.finish()) == [row(1)]
     finally:
         worker.cancel('test cancellation', deadline_ms=1000)
+        with worker._work_condition:
+            worker._service_stop = True
+            worker._work_condition.notify_all()
         service.join(2)
         queue.close(timeout=2)
         assert not service.is_alive()

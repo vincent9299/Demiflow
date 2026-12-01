@@ -1494,7 +1494,11 @@ class WorkerGraphRunner:
                      and not (getattr(self, '_park_requested', False)
                               and getattr(self, '_park_finish_pending', False))
                      and all(k.checkpoint_ready for k in self.e._kernels.values())
-                     and (not self._park_mode or not any(k.pending_calls for k in self.e._kernels.values())))
+                     # Ordinary drain must collect real results/END and release
+                     # the original input holds before announcing idle. Native
+                     # pending-call snapshots are available to local capture;
+                     # they do not make an outstanding transfer quiescent.
+                     and not any(k.pending_calls for k in self.e._kernels.values()))
             notify_done = (done and quiet and not self._done_sent
                            and (self._work_binding is None or self._closed_inputs_drained())
                            and not any(k.pending_calls for k in self.e._kernels.values()))
