@@ -623,6 +623,19 @@ class _Trace:
         for ref in channel_material_refs(carrier, media_type=media_type):
             self.add(ref)
 
+    def output_material(self, raw, *, store, ref):
+        from ..outputs.manifests import output_material, output_material_refs, validate_combined_manifest
+        value = output_material(self.decode(raw), media_type=ref.media_type, bounds=self.bounds)
+        if value.get('delta_ref') is not None:
+            delta_ref = ArtifactRef(**value['delta_ref'])
+            delta = self.decode(self.read_control_material(store, delta_ref))
+            validate_combined_manifest(delta, action_id=value['action_id'], sink_id=value['sink_id'],
+                                       bounds=self.bounds, kind='delta')
+            if delta['total_rows'] > value['total_rows']:
+                raise UnprovenGC('Output delta is larger than its cumulative publication')
+        for member in output_material_refs(value):
+            self.add(member)
+
     def walk(self, *, roots=None):
         from ..exchange.dataflow_channels import CHANNEL_COMPLETION_MEDIA
         from ..contracts.record_codec import RECORD_FRAMES_MEDIA_TYPE, iter_record_frames
@@ -648,6 +661,8 @@ class _Trace:
                 self.work_chunk(decode_wire(raw, type_name='WorkChunk', bounds=self.bounds))
             elif media == WORK_COMPLETION_MEDIA:
                 self.work_completion(self.read_control_material(store, ref))
+            elif media in ('application/x-demiflow-sink-manifest-v4', 'application/x-demiflow-sink-publication-v4'):
+                self.output_material(self.read_control_material(store, ref), store=store, ref=ref)
             elif media == 'application/vnd.demiflow.record-selection.v1':
                 from demiflow.execution.contracts.record_selection import selection_roots
                 value = self.decode(self.read_control_material(store, ref))

@@ -611,7 +611,12 @@ class StoredMaterializedHandle:
             manifest = json.loads(raw)
         except (ValueError, UnicodeDecodeError) as exc:
             raise _error("CORRUPT_ARTIFACT", "manifest is not valid JSON") from exc
-        if isinstance(manifest, dict) and manifest.get("schema") == "demiflow.dataflow_sink_publication.v3":
+        from .manifests import PUBLICATION_SCHEMA, PUBLICATION_MEDIA, output_material
+        if isinstance(manifest, dict) and manifest.get('schema') == PUBLICATION_SCHEMA:
+            output_material(manifest, media_type=self._manifest_ref.media_type, bounds=self._bounds)
+            if self._manifest_ref.media_type != PUBLICATION_MEDIA:
+                raise _error('CORRUPT_ARTIFACT', 'Materialized v4 output has a different media type')
+        if isinstance(manifest, dict) and manifest.get("schema") in ("demiflow.dataflow_sink_publication.v3", PUBLICATION_SCHEMA):
             manifest = {"schema": MANIFEST_SCHEMA,
                         "blocks": [p["data_ref"] for p in manifest["manifest"]["partitions"]],
                         "rows": manifest["manifest"]["total_rows"],

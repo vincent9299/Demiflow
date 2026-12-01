@@ -299,7 +299,13 @@ class _DataflowArtifactSink(Datasink):
         return self._root / ".receipts" / (identifier(context.commit_id) + ".json")
 
     def _publication_bytes(self, manifest, context):
-        return document({"schema": _PUBLICATION_SCHEMA, "sink_id": self._sink_id,
+        from .manifests import COMBINED_SCHEMA, PUBLICATION_SCHEMA, validate_combined_manifest
+        schema = _PUBLICATION_SCHEMA
+        if type(manifest) is dict and manifest.get('schema') == COMBINED_SCHEMA:
+            validate_combined_manifest(manifest, action_id=context.action_id, sink_id=self._sink_id,
+                                       bounds=self._bounds, kind='cumulative')
+            schema = PUBLICATION_SCHEMA
+        return document({"schema": schema, "sink_id": self._sink_id,
                          "commit_id": context.commit_id, "manifest": manifest},
                         self._bounds.max_control_bytes)
 
@@ -319,18 +325,25 @@ class _DataflowArtifactSink(Datasink):
         return True
 
     def prepare(self, blocks, context: WriteContext):
-        if type(blocks) is not dict or blocks.get("schema") != _COMBINED_SCHEMA:
+        from .manifests import COMBINED_SCHEMA, PUBLICATION_MEDIA as V4_PUBLICATION_MEDIA
+        if type(blocks) is not dict or blocks.get("schema") not in (_COMBINED_SCHEMA, COMBINED_SCHEMA):
             raise DataflowError("INVALID_CONTRACT", "Sink prepare requires a combined manifest")
         if blocks.get("sink_id") != self._sink_id:
             raise DataflowError("INVALID_CONTRACT", "Combined manifest sink id differs")
         raw = self._publication_bytes(blocks, context)
-        pub_ref = self._store.put(iter([raw]), max_bytes=self._bounds.max_control_bytes,
-                                  media_type=PUBLICATION_MEDIA)
+        current = blocks['schema'] == COMBINED_SCHEMA
+        pub_ref = self._store.put(iter([raw]), max_bytes=len(raw),
+                                  media_type=V4_PUBLICATION_MEDIA if current else PUBLICATION_MEDIA)
         witness = self._store.object_signature(pub_ref)
         from demiflow.execution.storage.gc import validate_material_closure
         from demiflow.execution.storage.segments import MATERIAL_RECORDS_MEDIA, segment_refs
 
         def material_roots():
+            if current:
+                # One original root protects cumulative output, delta and all
+                # schema/material dependencies through the typed closure.
+                yield pub_ref
+                return
             for partition in blocks["partitions"]:
                 data_ref = _artifact_from_json(partition["data_ref"])
                 for ref in segment_refs(self._store, data_ref, self._bounds):

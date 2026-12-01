@@ -81,6 +81,7 @@ GUARDS = (
     'tests/test_chunk_terminal_publication.py',
     'tests/test_output_manifest_v4.py',
     'tests/test_output_combine_v4.py',
+    'tests/test_output_v4_closure.py',
     'tests/test_chunk_work_release.py',
     'tests/test_chunk_work_authority.py',
     'tests/test_chunk_delivery_lifetime.py',

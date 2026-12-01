@@ -775,11 +775,17 @@ def result_schema_ref(result, *, services):
     """Read type metadata from the original committed result publication."""
     from demiflow.execution.storage.reading import read_sink_json as _read_json
     from demiflow.execution.contracts.dataflow_codec import PUBLICATION_MEDIA, decode_sink_reference as _artifact_from_json
+    from .manifests import PUBLICATION_MEDIA as V4_MEDIA, output_material
     if result.result_ref is None:
         return None
+    media = result.result_ref.media_type
+    if media not in (PUBLICATION_MEDIA, V4_MEDIA):
+        raise DataflowError('CORRUPT_ARTIFACT', 'Invalid result publication media')
     publication = _read_json(services.store, result.result_ref,
-        max_bytes=services.bounds.max_control_bytes, media_type=PUBLICATION_MEDIA)
-    if publication.get('schema') != 'demiflow.dataflow_sink_publication.v3':
+        max_bytes=services.bounds.max_control_bytes, media_type=media)
+    if media == V4_MEDIA:
+        output_material(publication, media_type=media, bounds=services.bounds)
+    elif publication.get('schema') != 'demiflow.dataflow_sink_publication.v3':
         raise DataflowError('CORRUPT_ARTIFACT', 'Invalid result publication for schema')
     value = publication['manifest'].get('schema_ref')
     ref = _artifact_from_json(value) if value is not None else None

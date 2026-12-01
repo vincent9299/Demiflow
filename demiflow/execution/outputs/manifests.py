@@ -101,9 +101,13 @@ def _parts(value, *, bounds, combined):
         if combined:
             frontier = part['frontier']
             _fields(frontier, {'work_id', 'stage_id', 'chunk'})
-            _sha256(frontier['work_id'], 'output work')
-            _ident(frontier['stage_id'], 'output stage')
-            _chunk(frontier['chunk'])
+            if frontier['work_id'] is None:
+                if frontier['stage_id'] is not None or frontier['chunk'] is not None:
+                    _fail('Compressed output cannot invent a partial work identity')
+            else:
+                _sha256(frontier['work_id'], 'output work')
+                _ident(frontier['stage_id'], 'output stage')
+                _chunk(frontier['chunk'])
     names = ('total_rows', 'total_bytes') if combined else ('rows', 'bytes')
     for name, part_name in zip(names, ('rows', 'bytes')):
         _count(value[name])
@@ -113,9 +117,24 @@ def _parts(value, *, bounds, combined):
         raise DataflowError('BUDGET_EXCEEDED', 'Output manifest exceeds the original output row bound')
 
 
+def validate_work_shape(value, *, bounds):
+    """Validate material syntax only; this is never work/commit authentication."""
+    _fields(value, _WORK_FIELDS)
+    if value['schema'] != WORK_SCHEMA:
+        _fail('Output work requires its exact versioned schema')
+    for field in ('action_id', 'sink_id', 'stage_id', 'partition_id'):
+        _ident(value[field], 'output ' + field)
+    _sha256(value['work_id'], 'output work')
+    _chunk(value['chunk'])
+    _format(value)
+    _parts(value, bounds=bounds, combined=False)
+    _bounded(value, bounds)
+    return value
+
+
 def validate_work_manifest(value, *, action_id, sink_id, expected_work, bounds):
     """Verify the exact authenticated work passed by 03/13, without reading a body."""
-    _fields(value, _WORK_FIELDS)
+    validate_work_shape(value, bounds=bounds)
     _ident(action_id, 'output action')
     _ident(sink_id, 'output sink')
     if type(expected_work) is not PartitionWork:
@@ -127,10 +146,6 @@ def validate_work_manifest(value, *, action_id, sink_id, expected_work, bounds):
         partition_id=expected_work.partition_id, chunk=chunk_coordinates(expected_work.chunk))
     if any(value[key] != item for key, item in expected.items()):
         raise DataflowError('FENCED', 'Output manifest differs from its authenticated original work')
-    _chunk(value['chunk'])
-    _format(value)
-    _parts(value, bounds=bounds, combined=False)
-    _bounded(value, bounds)
     return value
 
 
@@ -188,3 +203,34 @@ def validate_publication(value, *, action_id, sink_id, bounds):
                                bounds=bounds, kind='cumulative')
     _bounded(value, bounds)
     return value
+
+
+def output_material(value, *, media_type, bounds):
+    """Closed 12 metadata for the original 14 typed-closure visitor.
+
+    Merely tracing this document does not qualify its self-reported identity
+    as a work or an ACK. 03/13 authenticate those before consuming its facts.
+    """
+    if type(value) is not dict:
+        _fail('Output material must be a closed metadata document')
+    if media_type == PUBLICATION_MEDIA:
+        inner = value.get('manifest')
+        if type(inner) is not dict:
+            _fail('Output publication has no cumulative manifest')
+        validate_publication(value, action_id=inner.get('action_id'), sink_id=value.get('sink_id'), bounds=bounds)
+        return inner
+    if media_type != MANIFEST_MEDIA:
+        _fail('Output material media type is not recognized')
+    if value.get('schema') == WORK_SCHEMA:
+        return validate_work_shape(value, bounds=bounds)
+    return validate_combined_manifest(value, action_id=value.get('action_id'), sink_id=value.get('sink_id'), bounds=bounds)
+
+
+def output_material_refs(value):
+    """Visit only an already validated output shape, never arbitrary JSON."""
+    for part in value['partitions']:
+        yield _ref(part['data_ref'])
+    if value['schema_ref'] is not None:
+        yield _ref(value['schema_ref'])
+    if value.get('delta_ref') is not None:
+        yield _ref(value['delta_ref'])
