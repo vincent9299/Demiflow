@@ -59,7 +59,7 @@ def test_values_shuffle_materialize_and_final_ack_share_one_runtime(provider, tm
         saved = _flow(calls).materialize()
     try:
         assert saved.columns(fetch_if_missing=False) is None
-        assert saved.schema(fetch_if_missing=False) is None
+        assert saved.schema() is None
         with RunContext.start(tmp_path / 'consume', limits=LIMITS):
             boxed = saved.map(_box).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert Counter(_encoded(row['value'] for row in boxed)) == Counter(_encoded(VALUES))

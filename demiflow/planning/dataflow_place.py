@@ -1157,6 +1157,8 @@ def compile_physical_dataflow(
     ``node_groups`` is the frozen run table supplied by the driver. A failed
     execution proof never retries with fewer partitions or a different handoff.
     """
+    if not graph.terminals:
+        raise _error('INVALID_CONTRACT', 'A static schema graph has no executable terminal')
     physical = _select_physical_dataflow(graph, snapshots, splits, policy=policy,
         hosts=hosts, bounds=bounds, constants_ref=constants_ref, finite_spool_bound=finite_spool_bound)
     return _bind_execution_progress(graph, physical, node_groups={} if node_groups is None else node_groups)

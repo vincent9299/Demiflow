@@ -2513,15 +2513,25 @@ class ProgramDeclaration:
 
 @dataclass(frozen=True)
 class CompiledDataflow:
+    """In-process capture, its original declarations and optional schema query.
+
+    Schema_result_occurrence names the queried row node in a graph without
+    execution terminals. Such a graph is for static inspection, never placement.
+    """
     graph: DataflowGraph
     declarations: tuple[ProgramDeclaration, ...]
     report_bindings: tuple[Mapping[str, Json], ...] = ()
     observation_labels: Mapping[str, str] | None = None
     control_bindings: Mapping[str, str] = field(default_factory=dict)
+    schema_result_occurrence: str | None = None
 
     def __post_init__(self):
         if not isinstance(self.graph, DataflowGraph):
             raise _err("CompiledDataflow.graph must be a DataflowGraph")
+        if self.schema_result_occurrence is not None:
+            _sha256(self.schema_result_occurrence, "CompiledDataflow.schema_result_occurrence")
+            if self.graph.terminals or self.schema_result_occurrence not in {node.occurrence_id for node in self.graph.nodes}:
+                raise _err("Static schema query requires its original row node and no execution terminal")
         object.__setattr__(self, 'control_bindings', freeze_control_bindings(self.control_bindings))
         object.__setattr__(self, "declarations", _tuple(self.declarations, "CompiledDataflow.declarations", lambda v, l: _is_declaration(v, l)))
         object.__setattr__(self, "report_bindings", tuple(_json_map(v, "report binding") for v in self.report_bindings))

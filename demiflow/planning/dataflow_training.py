@@ -54,7 +54,7 @@ def _fit(capture, decl, path):
                          "parent": None if parent_job else _plain(parent)}
         identity = _callable_code_identity(spec)
         capture._check_node_budget()
-        occurrence = _hash(["dataflow-fit-v4", capture.request.action.action_id, len(capture.jobs)])
+        occurrence = _hash(["dataflow-fit-v4", capture.action_id, len(capture.jobs)])
         job = FitJobNode(occurrence, _hash(["fit-semantic-v4", configuration, identity]), configuration, None)
         capture.jobs.append(job)
         if capture.report is not None:

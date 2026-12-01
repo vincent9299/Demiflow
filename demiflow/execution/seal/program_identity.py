@@ -366,9 +366,9 @@ def _source_identity(source):
         return {"datasource": describe(type(source.datasource)),
                 "snapshot": facts, "declaration": identity(describe(vars(source.datasource)))}
     if isinstance(source, FileSource):
-        from demiflow.execution.sources.snapshots import file_source_contents
-        files = file_source_contents(source)
-        return {"source": describe(source), "files": files}
+        # Declaration identity cannot read or version an external source. The
+        # original prepare/snapshot path captures content identity exactly once.
+        return {"source": describe(source)}
     return describe(source)
 
 def operation_identity(operation):

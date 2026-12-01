@@ -596,8 +596,9 @@ class _LiteralEmptySource(SourcePlan):
 class _Capture:
     """One bounded preorder traversal building node/edge drafts and declarations."""
 
-    def __init__(self, request: ActionRequest, bounds: Bounds, inputs) -> None:
+    def __init__(self, request: ActionRequest | None, bounds: Bounds, inputs) -> None:
         self.request = request
+        self.action_id = request.action.action_id if request is not None else "schema"
         self.bounds = bounds
         # Everything else the capture needs was resolved before it started:
         # executor defaults and the report bindings (execution.dataflow_compile_inputs).
@@ -670,7 +671,7 @@ class _Capture:
         if kind in {'transform', 'relational'} and 'execution_contract' not in kernel.configuration:
             kernel = _with_operator_facts(kernel)
         index = len(self.nodes)
-        occurrence = _hash(["dataflow-occurrence-v3", self.request.action.action_id, index])
+        occurrence = _hash(["dataflow-occurrence-v3", self.action_id, index])
         configuration = _plain(kernel.configuration)
         configuration["occurrence_id"] = occurrence
         if code_identity and kind == "transform":
@@ -812,11 +813,14 @@ class _Capture:
             kernel = compile_kernel_spec(operation, program_ref=None, bounds=self.bounds)
             semantic = _operation_semantic_facts(operation)
             if kernel.kind == 'AggregateOp':
-                execution = self.request.execution
-                limits = execution.limits if execution.limits is not None else self.request.action.context.limits
-                batch_rows = limits['batch_rows']
-                batch_rows = min(batch_rows, execution.block_size or batch_rows,
-                                 execution.batch_rows or batch_rows)
+                if self.request is None:
+                    batch_rows = self.defaults.task_batch_rows
+                else:
+                    execution = self.request.execution
+                    limits = execution.limits if execution.limits is not None else self.request.action.context.limits
+                    batch_rows = limits['batch_rows']
+                    batch_rows = min(batch_rows, execution.block_size or batch_rows,
+                                     execution.batch_rows or batch_rows)
                 kernel = replace(kernel, configuration={**_plain(kernel.configuration),
                                  'aggregate_batch_rows': batch_rows})
             if kernel.kind == 'MapBatchesOp' and not kernel.configuration.get('batch_size'):
@@ -857,7 +861,7 @@ class _Capture:
                 group = self.nodes[index].kernel.configuration.get('task_group')
                 origin = group is None
                 if origin:
-                    group = _hash(['dataflow-task-group-v3', self.request.action.action_id, len(self.nodes)])
+                    group = _hash(['dataflow-task-group-v3', self.action_id, len(self.nodes)])
                 kernel = replace(kernel, configuration={**_plain(kernel.configuration),
                     'task_batch_rows': int(task_rows), 'task_group': group, 'task_origin': origin}, state=state,
                     mergeable=kernel.mergeable and state == 'none',
@@ -1035,7 +1039,7 @@ def _bind_execution_controls(capture, nodes, *, schema_only):
                 raise _error('INCOMPATIBLE_HISTORY', 'execution limits or declaration sharing differ')
             declaration = original
         if declaration is None:
-            declaration = identity(['execution-node-v1', capture.request.action.action_id, index])
+            declaration = identity(['execution-node-v1', capture.action_id, index])
         if declaration in reverse and reverse[declaration] != token:
             raise _error('INCOMPATIBLE_HISTORY' if replay is not None else 'INVALID_CONTRACT',
                          'execution declaration sharing cannot be merged or split')
@@ -1054,7 +1058,8 @@ def _bind_execution_controls(capture, nodes, *, schema_only):
     return tuple(result), delta
 
 
-def capture_graph(request: ActionRequest, *, bounds: Bounds, inputs=None, on_compiled=None,
+def capture_graph(request: ActionRequest | None, *, bounds: Bounds, inputs=None, on_compiled=None,
+                  source=None, plan=None,
                   _configuration_purpose=_NEW, _explain=False) -> CompiledDataflow:
     """Capture the real source/plan/PlanInput topology into a v3 graph.
 
@@ -1063,7 +1068,15 @@ def capture_graph(request: ActionRequest, *, bounds: Bounds, inputs=None, on_com
     from the request's action and the current report context.
     """
     _check_purpose(_configuration_purpose)
-    if not _explain:
+    structure_only = request is None
+    if structure_only:
+        if _configuration_purpose is not _SCHEMA_ONLY or source is None or plan is None or inputs is None:
+            raise _error("INVALID_CONTRACT", "Static capture requires explicit source, plan and compile inputs")
+        if inputs.report is not None:
+            raise _error("INVALID_CONTRACT", "Static capture cannot bind a running report")
+    elif source is not None or plan is not None:
+        raise _error("INVALID_CONTRACT", "An execution request already owns its source and plan")
+    if not _explain and not structure_only:
         if terminal_registry().get(request.kind) is None:
             raise _error("UNSUPPORTED_CAPABILITY", "terminal kind is not registered: " + request.kind)
         request = _lower_request(request)
@@ -1071,20 +1084,22 @@ def capture_graph(request: ActionRequest, *, bounds: Bounds, inputs=None, on_com
         from demiflow.execution.compiler_support.dataflow_compile_inputs import compile_inputs
         inputs = compile_inputs(request)
     capture = _Capture(request, bounds, inputs)
-    producer = capture.capture_chain(request.source, request.plan, ())
+    if request is not None:
+        source, plan = request.source, request.plan
+    producer = capture.capture_chain(source, plan, ())
     barriers = tuple(node for node in capture.nodes if 'completion_barrier' in node.kernel.configuration)
-    if barriers and not any(type(op) is ops.WriteOp for op in request.plan.operations):
+    if barriers and not any(type(op) is ops.WriteOp for op in plan.operations):
         raise _error('UNSUPPORTED_CAPABILITY', 'Graph write requires a target on the consumed Dataset path')
-    captured_terminal = producer if _explain else capture.capture_terminal(producer)
+    captured_terminal = producer if _explain or structure_only else capture.capture_terminal(producer)
     from .dataflow_configuration import report_configuration_stage
     def report_stage(stage):
         report_configuration_stage(capture.nodes,
             ((capture.nodes[p].occurrence_id, capture.nodes[c].occurrence_id)
-             for p, _, c, _ in capture.edges), action_id=request.action.action_id,
+             for p, _, c, _ in capture.edges), action_id=capture.action_id,
             stage=stage, edge_count=len(capture.edges), _purpose=_configuration_purpose)
     report_stage('capture')
     from .dataflow_graph_adapter import decorate_graph_capture
-    terminal = captured_terminal if _explain else decorate_graph_capture(capture, request, terminal=captured_terminal)
+    terminal = captured_terminal if _explain or structure_only else decorate_graph_capture(capture, request, terminal=captured_terminal)
     report_stage('graph')
     declare_codec_windows(capture.nodes, capture.codec_windows, capture.publication_windows)
     report_stage('budget')
@@ -1110,7 +1125,7 @@ def capture_graph(request: ActionRequest, *, bounds: Bounds, inputs=None, on_com
     graph = DataflowGraph(
         schema="demiflow.dataflow_graph.v4" if capture.jobs else _SCHEMA,
         jobs=tuple(capture.jobs), value_edges=tuple(capture.value_edges),
-        action_id=request.action.action_id, dag_id="0" * 64,
+        action_id=capture.action_id, dag_id="0" * 64,
         nodes=bound_nodes, edges=edges, terminals=terminals, sources=sources,
     )
     graph = replace(graph, dag_id=compute_graph_digest(graph))
@@ -1118,6 +1133,12 @@ def capture_graph(request: ActionRequest, *, bounds: Bounds, inputs=None, on_com
     if graph.jobs:
         from .dataflow_training import validate_training_inputs
         validate_training_inputs(graph, None, bounds=bounds)
+    schema_result_occurrence = graph.terminals[0] if structure_only else None
+    if structure_only:
+        # Validation above checked the actual queried branch. Removing execution
+        # terminals makes the resulting structure unusable as a physical plan.
+        graph = replace(graph, terminals=())
+        graph = replace(graph, dag_id=compute_graph_digest(graph))
     # History/probes only report; new compilation enforces the qualified rules.
     report_configuration_stage(graph.nodes, ((edge.producer, edge.consumer) for edge in graph.edges),
         action_id=graph.action_id, stage='final', edge_count=len(graph.edges), _purpose=_configuration_purpose)
@@ -1133,7 +1154,8 @@ def capture_graph(request: ActionRequest, *, bounds: Bounds, inputs=None, on_com
     compiled = CompiledDataflow(graph=graph, declarations=declarations,
                                 report_bindings=tuple(report_bindings),
                                 observation_labels=capture.observation_labels,
-                                control_bindings=control_bindings)
+                                control_bindings=control_bindings,
+                                schema_result_occurrence=schema_result_occurrence)
     if on_compiled is not None:
         # Final occurrence identities only: graph decoration/shared actors and
         # validation have finished. No provenance allocation on execution paths.
@@ -1148,8 +1170,8 @@ def is_materialized_count(request):
             and not request.plan.operations)
 
 
-def lower_action(request: ActionRequest, *, bounds: Bounds, inputs=None, on_compiled=None,
-                 _configuration_purpose=_NEW) -> CompiledDataflow:
+def lower_action(request: ActionRequest | None, *, bounds: Bounds, inputs=None, on_compiled=None,
+                 source=None, plan=None, _configuration_purpose=_NEW) -> CompiledDataflow:
     """Compile terminal collect/statistics/write semantics into the graph.
 
     The compiler's whole input is ``request``, ``bounds`` and ``inputs``
@@ -1159,6 +1181,11 @@ def lower_action(request: ActionRequest, *, bounds: Bounds, inputs=None, on_comp
     it is not a semantic input and its result never enters the compiled contract.
     """
     _check_purpose(_configuration_purpose)
+    if request is None:
+        return capture_graph(None, source=source, plan=plan, bounds=bounds, inputs=inputs,
+            on_compiled=on_compiled, _configuration_purpose=_configuration_purpose)
+    if source is not None or plan is not None or _configuration_purpose is _SCHEMA_ONLY:
+        raise _error("INVALID_CONTRACT", "Static schema must not create an execution action")
     definition = terminal_registry().get(request.kind)
     if definition is None:
         raise _error("UNSUPPORTED_CAPABILITY", "terminal kind is not registered: " + request.kind)

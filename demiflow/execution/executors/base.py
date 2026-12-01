@@ -52,11 +52,22 @@ class DatasetExecutor:
     def operator_llm_usage(self) -> dict[str, int]:
         return {}
 
-    def schema(
-        self, source: SourcePlan, plan: LogicalPlan, *,
-        fetch_if_missing: bool = True,
-    ) -> Any:
-        raise NotImplementedError
+    def schema(self, source: SourcePlan, plan: LogicalPlan) -> Any | None:
+        """Infer already-declared structure without starting or reading a run."""
+        from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileDefaults, CompileInputs
+        from demiflow.execution.compiler_support.dataflow_schema import node_schemas
+        from demiflow.execution.sources.materialized_input import literal_schema
+        from demiflow.planning.dataflow_compile import lower_action
+        from demiflow.planning.dataflow_configuration import _SCHEMA_ONLY
+        from demiflow.planning.dataflow_policy import PREFLIGHT_BOUNDS
+
+        local = getattr(self, '_local_kernel', None)
+        defaults = CompileDefaults(batch_rows=getattr(local, 'batch_rows', None),
+            block_size=getattr(self, '_block_size', None), partitions=getattr(local, 'partitions', None))
+        inputs = CompileInputs(defaults=defaults, report=None, source_schema=literal_schema)
+        compiled = lower_action(None, source=source, plan=plan, bounds=PREFLIGHT_BOUNDS,
+                                inputs=inputs, _configuration_purpose=_SCHEMA_ONLY)
+        return node_schemas(compiled.graph, None, bounds=PREFLIGHT_BOUNDS).get(compiled.schema_result_occurrence)
 
     def columns(
         self, source: SourcePlan, plan: LogicalPlan, *, fetch_if_missing: bool,

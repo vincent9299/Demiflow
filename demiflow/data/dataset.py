@@ -2048,11 +2048,13 @@ class Dataset:
             self._source, self._plan, prefetch_batches, size, batch_format, normalized_format, drop_last,
         ))
 
-    def schema(self, fetch_if_missing: bool = True) -> Any:
-        """Return the backend-native Dataset schema, fetching source metadata when requested."""
-        if not fetch_if_missing:
-            return self._executor.schema(self._source, self._plan, fetch_if_missing=False)
-        return self._executor.execute(_actions.Schema(self._source, self._plan, fetch_if_missing))
+    def schema(self) -> Any | None:
+        """Return known Arrow structure, or None when declarations are insufficient.
+
+        This query never scans a source, invokes a user function, starts a worker
+        or creates a run. It cannot infer missing types by sampling business rows.
+        """
+        return self._executor.schema(self._source, self._plan)
 
     def columns(self, fetch_if_missing: bool = True) -> list[str] | None:
         """Return known column names, fetching source metadata when requested."""

@@ -125,6 +125,47 @@ def test_run_whole_write_receipt_is_original_acked_scope(tmp_path):
     assert [json.loads(line) for line in path.read_text().splitlines()] == [{'id': i} for i in range(3)]
 
 
+def test_run_preserves_two_distinct_write_occurrences(tmp_path):
+    first, second = tmp_path/'first.jsonl', tmp_path/'second.jsonl'
+    with RunContext.start(tmp_path/'run') as run, data.local_execution(workers=3, worker_mode='thread'):
+        flow = data.range(3).write(data.FileWriteTarget('json', str(first)), mode='create')
+        result = flow.write(data.FileWriteTarget('json', str(second)), mode='create').run()
+        assert len(result.write_receipts) == 2
+        assert len({receipt['commit_id'] for receipt in result.write_receipts.values()}) == 2
+        for receipt in result.write_receipts.values():
+            fact = run.journal.execution_commit(receipt['commit_id'])
+            assert thaw_json(receipt) == fact['receipts'][receipt['sink_id']]
+    assert first.read_bytes() == second.read_bytes()
+    assert result.committed_output_rows == 3
+
+
+def identity_row(row):
+    return row
+
+
+def test_run_retains_original_positive_checkpoint_window(tmp_path, monkeypatch):
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
+    from demiflow.execution.worker.checkpoint_budget import checkpoint_work_windows
+    seen = []
+    prepare = DataflowExecution.prepare
+    def inspect(execution):
+        value = prepare(execution)
+        physical = execution._physical
+        windows = checkpoint_work_windows(execution._graph, physical.stages,
+            exchanges=physical.exchanges, splits=physical.splits, policy=physical.policy, bounds=physical.bounds)
+        seen.append((physical.checkpoint_storage_bytes, windows))
+        return value
+    monkeypatch.setattr(DataflowExecution, 'prepare', inspect)
+    limits = dict(checkpoint_rows=2, max_scratch_bytes=64*1024**2,
+        max_state_bytes=1024**2, max_control_bytes=1024**2, max_row_bytes=4096, max_batch_bytes=4096)
+    with RunContext.start(tmp_path/'run', limits=limits), data.local_execution(
+            workers=8, partitions=1, worker_mode='thread'):
+        result = data.range(8).map(identity_row, concurrency=1, node_concurrency=1).run()
+    assert result.committed_output_rows == 8
+    assert seen and all(capacity is not None and windows for capacity, windows in seen)
+    assert all(window.admission_units == 4 for _, windows in seen for window in windows.values())
+
+
 def test_run_batch_receipt_keeps_finish_and_previous_native_evidence(tmp_path):
     import pyarrow as pa
     from demiflow.lance.model import LanceWriteSpec

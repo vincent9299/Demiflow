@@ -75,13 +75,9 @@ class RayDatasetExecutor(DatasetExecutor):
         return materialize_graph(self, graph_spec, host_id=host_id, resource_root=resource_root,
                                  control_timeout_s=control_timeout_s)
 
-    def schema(self, source: SourcePlan, plan: LogicalPlan, *, fetch_if_missing: bool = True) -> Any:
-        if not fetch_if_missing:
-            return None
-        from demiflow.execution.executors.dataflow_api import make_action_request, run_dataset_action
-        request = make_action_request(self, source, plan, kind="schema",
-                                      arguments={"fetch_if_missing": fetch_if_missing})
-        return run_dataset_action(request)
+    def schema(self, source: SourcePlan, plan: LogicalPlan) -> Any | None:
+        """Read declared schema through the common compiler without execution."""
+        return super().schema(source, plan)
 
     def columns(
         self, source: SourcePlan, plan: LogicalPlan, *, fetch_if_missing: bool,
