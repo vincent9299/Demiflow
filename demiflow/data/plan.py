@@ -239,7 +239,7 @@ class StreamStage:
     owns admission, state and cleanup. Descriptor-based policies are rejected.
     """
 
-    label: str = ""
+    label: str | None = None
     concurrency: int = 1
     queue_depth: int | None = None
     catch: tuple = ()          # 认缺异常白名单：命中只计数不断链

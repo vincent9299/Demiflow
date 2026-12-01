@@ -113,43 +113,42 @@ def test_inventory_public_validation_is_pure_and_same_native_implementation(tmp_
 
 
 def test_borrowed_native_slot_is_drained_before_session_close(tmp_path, monkeypatch):
-    from demiflow.execution.hosts import datafusion as native
-    from test_native_resources import session
-    monkeypatch.setattr(native, '_cpu_capacity', lambda: 4)
-    monkeypatch.setattr(native, '_cgroup_memory', lambda: (0, 32 * 2**30))
-    borrowed, release, closed = Event(), Event(), Event()
-    instance = session(tmp_path, 2 * 2**30)
-    instance.__enter__()
-    failures = []
-    def work():
-        try:
-            with instance.borrow_resources() as options:
-                assert options is instance.options
-                borrowed.set()
-                assert release.wait(5)
-                raise ValueError('caller failed')
-        except ValueError:
-            pass
-        except BaseException as exc:
-            failures.append(exc)
-    def close():
-        instance.__exit__(None, None, None)
-        closed.set()
-    worker = Thread(target=work)
-    worker.start()
+    import time
+    from types import SimpleNamespace
+    from test_runtime_v3_k import services, spec, program, rec, InputPort, OperatorKernel
+    borrowed, release = Event(), Event()
+    events = []
+    class BorrowedActor:
+        def __call__(self, row):
+            borrowed.set()
+            assert release.wait(5)
+            events.append('call-exited')
+            raise ValueError('caller failed')
+        async def aclose(self):
+            events.append('closed')
+    actor = BorrowedActor()
+    svc = services(programs={'fn': program(actor)})
+    svc.bounds = SimpleNamespace(**{**vars(svc.bounds), 'timeout_ms': 30})
+    kernel = OperatorKernel(spec('MapOp', {'program': 'fn', 'concurrency': 2},
+        inputs=[InputPort('input', 'incremental')]), services=svc, partition_id='p0')
+    kernel.start()
+    list(kernel.push('input', rec({'v': 1})))
     assert borrowed.wait(5)
-    closer = Thread(target=close)
-    closer.start()
     try:
-        assert not closed.wait(.05)
+        with pytest.raises(DataflowError, match='did not drain'):
+            kernel.close()
+        assert not kernel._closed and not events
+        assert kernel._instances  # the still-running call retains its actual owner
     finally:
         release.set()
-        worker.join(5)
-        closer.join(5)
-    assert closed.is_set() and not failures and not list(tmp_path.glob('slot-*.json'))
-    with pytest.raises(RuntimeError):
-        with instance.borrow_resources():
-            pytest.fail('closed session borrowed')
+    deadline = time.monotonic() + 5
+    while not events and time.monotonic() < deadline:
+        time.sleep(.005)
+    kernel.close()
+    assert events == ['call-exited', 'closed'] and kernel._closed
+    assert not kernel._instances
+    with pytest.raises(DataflowError, match='closed'):
+        list(kernel.push('input', rec({'v': 2})))
 
 
 def test_configuration_projection_limits_and_redaction_do_not_become_schema(no_execution):

@@ -16,7 +16,7 @@ def test_sealed_local_token_resource_and_model_execution(root, server):
     text = (root / 'flows/model.py').read_text().replace('max_requests=2, options=', 'max_requests=2, token_budget=' + repr(budget) + ', options=')
     text = text.replace('data.read_lance(source, version=1)',
         "data.read_lance(source['uri'], version=source['version'], columns=['case_id']).limit(2).rename_columns({'case_id': 'item'}).materialize()")
-    text = text.replace('write_lance(target,', "write_lance(target['uri'],")
+    text = text.replace('LanceWriteSpec(target,', "LanceWriteSpec(target['uri'],")
     # A dependency outside the bound environment cannot silently participate.
     with pytest.raises(ValueError, match='dependencies.*snapshot'):
         custom(root, text.removeprefix('from demiflow import data\n'))

@@ -26,7 +26,7 @@ def candidate(initialized, tmp_path):
     project.create_role_file(root, 'flow', 'counts')
     (root / 'flows/counts.py').write_text(
         'from demiflow import data\n'
-        'def run():\n    return data.range(10).count()\n')
+        'def run():\n    return data.range(10).count().take(1)\n')
     return root
 
 

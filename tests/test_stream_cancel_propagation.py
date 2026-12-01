@@ -30,7 +30,7 @@ def test_operator_stop_file_drains_admitted_work(tmp_path, monkeypatch):
 
     ds = data.from_items([{'i': i} for i in range(100)]).map(Pending(), concurrency=2, queue_depth=2)
     with pytest.raises(ServiceStopped, match='operator_stop_file'):
-        ds.run_stream(stop_file=stop, on_drain=lambda stats: drained.append(True))
+        ds.run(stop_file=stop, on_drain=lambda stats: drained.append(True))
     actual = events(observed)
     admitted = [e['value'] for e in actual if e['event'] == 'admitted']
     committed = [e['value'] for e in actual if e['event'] == 'committed']
@@ -49,5 +49,5 @@ def test_existing_operator_stop_file_prevents_dispatch(tmp_path):
         return row
 
     with pytest.raises(ServiceStopped, match='operator_stop_file'):
-        data.from_items([{'i': 1}]).map(work).run_stream(stop_file=stop)
+        data.from_items([{'i': 1}]).map(work).run(stop_file=stop)
     assert events(admitted) == []

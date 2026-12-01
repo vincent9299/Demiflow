@@ -5,6 +5,7 @@ import inspect
 
 import pytest
 from demiflow import data
+from demiflow.lance import LanceWriteSpec
 from demiflow.data.callable_contract import signature_parameters, validate_field_binding
 from demiflow.data.flow_contract import (
     compatible,
@@ -152,9 +153,7 @@ def test_native_collision_and_empty_write_contract(tmp_path):
                 ).take_all(max_rows=1_000_000, max_bytes=1024**3)
             target = tmp_path / "empty.lance"
             with pytest.raises(ValueError):
-                data.from_items([]).write_lance(
-                    str(target), mode="create", return_receipt=True
-                )
+                data.from_items([]).write(LanceWriteSpec(str(target), mode="create"), mode="create").run()
             assert not target.exists()
 
 
@@ -193,7 +192,7 @@ def test_native_declarations_reference_real_signature_and_no_wrapping():
         data.Dataset.map,
         data.Dataset.filter,
         data.Dataset.join,
-        data.Dataset.write_lance,
+        data.Dataset.write,
     ]:
         params = signature_parameters(inspect.signature(function))
         validate_semantics(function.__demiflow_flow__, params)

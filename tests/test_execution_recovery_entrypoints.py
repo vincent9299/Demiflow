@@ -47,20 +47,23 @@ def test_formal_sink_reuses_receipt_without_legacy_callbacks_or_recomputation(tm
         with calls.open('a') as stream: stream.write('row\n')
         return row
     def source(): return data.from_items([{'x':1},{'x':1}]).map(observed)
+    from test_graph_custom_write import FourMethod
+    target = FourMethod(tmp_path / 'published.json')
     with pytest.raises(RuntimeError, match='later'):
         with RunContext.start(tmp_path / 'run') as run:
             reference = run.ref
-            assert source().write_datasink(FormalSink()) is None
+            result = source().write(target, mode='write').run()
+            assert result.completion == 'source_exhausted' and result.committed_output_rows == 2
             raise RuntimeError('later')
-    class NeverPrepare(FormalSink):
-        def prepare(self, blocks, context):
-            pytest.fail('a committed native sink must not reconsume its input')
+    before = Path(target.path + '.events').read_text()
     with RunContext.resume(reference):
-        source().write_datasink(NeverPrepare())
+        resumed = source().write(target, mode='write').run()
+    assert resumed.write_receipts == result.write_receipts
+    assert Path(target.path + '.events').read_text() == before
     fact = RunJournal(reference.directory).execution_commits('action-1')[0]
     assert fact['status'] == 'acked'
-    receipt=fact['receipts']['write_datasink']['data']['native_receipt']
-    assert receipt['sink_id']=='output' and receipt['commit_id']==fact['commit_id']
+    receipt, = result.write_receipts.values()
+    assert receipt['sink_id'] == target.sink_id and receipt['commit_id']
     assert receipt['status']=='committed' and receipt['data']['written_rows']==2
     assert calls.read_text().splitlines()==['row','row']
 
@@ -71,12 +74,14 @@ def test_lying_commit_without_inspect_proof_cannot_advance(tmp_path):
     def observed(row):
         with inputs.open('a') as stream: stream.write('row\n')
         return row
-    class LyingSink(FormalSink):
+    from test_graph_custom_write import FourMethod
+    class LyingSink(FourMethod):
         def commit(self, prepared, context):
             with calls.open('a') as stream: stream.write('commit\n')
-            return {'commit_id': context.commit_id, 'sink_id': 'output', 'status': 'committed',
+            return {'commit_id': context.commit_id, 'sink_id': self.sink_id, 'status': 'committed',
                     'data': {'written_rows': 1}}
-    def execute(): data.from_items([{'x':1}]).map(observed).write_datasink(LyingSink())
+    target = LyingSink(tmp_path / 'unproven.json')
+    def execute(): return data.from_items([{'x':1}]).map(observed).write(target, mode='write').run()
     with pytest.raises(UnresolvedCommit, match='inspect evidence') as first:
         with RunContext.start(tmp_path / 'run') as run:
             reference=run.ref
@@ -126,8 +131,9 @@ def test_checker_rejects_the_same_retired_checkpoint_before_execution(tmp_path):
     from test_forge_checkpoint import inspect as inspect_checkpoint
     catalog = inspect_modules(['demiflow.data'], Path(data.__file__).resolve().parents[1], LIMITS)
     _, report, arguments = inspect_checkpoint(tmp_path, catalog)
-    assert report['status'] == 'invalid'
-    assert any('retired' in str(item) for item in report['diagnostics'])
+    assert report['status'] == 'incomplete'
+    assert any('public platform API' in str(item) for item in report['diagnostics'])
+    assert not hasattr(data, 'open_checkpoint') and not hasattr(data, 'read_checkpoint')
     assert not Path(arguments['stage']).exists()
     assert not Path(arguments['target']).exists()
 

@@ -83,7 +83,7 @@ def test_project_check_tracks_the_checker_revision(tmp_path, monkeypatch):
     from demiflow.forge.table_bindings import make_resolver
     initialize_project(tmp_path)
     (tmp_path / 'flows').mkdir()
-    (tmp_path / 'flows/counts.py').write_text('from demiflow import data\ndef run():\n    return data.range(2).count()\n')
+    (tmp_path / 'flows/counts.py').write_text('from demiflow import data\ndef run():\n    return data.range(2).count().take(1)\n')
     register_flow(tmp_path, 'flows/counts.py:run')
     report = project_ops.check_project(tmp_path)
     assert report['status'] == 'checked'

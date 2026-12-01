@@ -77,7 +77,9 @@ def test_real_workspace_inspection_variants_and_case_reads(demo):
         result = project_ops.report_status(root, digest)
         assert result["status"] == "checked", result["changes"]
         report = result["report"]
-        assert len(report["nodes"]) == 7 and len(report["edges"]) == 6
+        assert len(report["nodes"]) == 9 and len(report["edges"]) == 8
+        assert report['actions'][-1]['kind'] == 'run'
+        assert any(node['kind'] == 'write' for node in report['nodes'])
         assert report["coverage"]["operator_behavior"] == "not_run"
     assert not (root / "data/selected_a.lance").exists()
     page = project_ops.sample_table(
