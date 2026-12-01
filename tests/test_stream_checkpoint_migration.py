@@ -11,7 +11,9 @@ def test_explicit_identity_migration_rebinds_checkpoint(tmp_path):
     with pytest.raises(OSError, match='stop original'):
         with RunContext.start(tmp_path / 'v1-run', entry_identity={'contract': 'v1'}) as run:
             reference = run.ref
-            receipt = data.from_items([{'value': 1}]).write_lance(str(old), mode='create', return_receipt=True)
+            result = data.from_items([{'value': 1}]).write(data.LanceWriteTarget(str(old),mode='create'),mode='create').run()
+            receipt,=result.write_receipts.values()
+            original_version=receipt['data']['native']['data']['committed_version']
             raise OSError('stop original')
     journal = RunJournal(reference.directory)
     identity, history = journal.recovery_identity(), journal.execution_commits('action-1')
@@ -19,12 +21,14 @@ def test_explicit_identity_migration_rebinds_checkpoint(tmp_path):
         with RunContext.resume(reference, entry_identity={'contract': 'v2'}):
             raise AssertionError('old history accepted a different pipeline identity')
     with RunContext.start(tmp_path / 'v2-run', entry_identity={'contract': 'v2'}) as migrated:
-        result = data.read_lance(str(old), version=receipt.committed_version).map(
-            lambda row: {'value': row['value'] + 1}).write_lance(
-                str(tmp_path / 'v2.lance'), mode='create', return_receipt=True)
+        result = data.read_lance(str(old), version=original_version).map(
+            lambda row: {'value': row['value'] + 1}).write(
+                data.LanceWriteTarget(str(tmp_path/'v2.lance'),mode='create'),mode='create').run()
+        receipt,=result.write_receipts.values()
+        next_version=receipt['data']['native']['data']['committed_version']
     assert migrated.ref.run_id != reference.run_id
-    assert data.read_lance(str(tmp_path / 'v2.lance'), version=result.committed_version).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'value': 2}]
-    assert data.read_lance(str(old), version=receipt.committed_version).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'value': 1}]
+    assert data.read_lance(str(tmp_path / 'v2.lance'), version=next_version).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'value': 2}]
+    assert data.read_lance(str(old), version=original_version).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'value': 1}]
     assert journal.recovery_identity() == identity
     assert journal.execution_commits('action-1') == history
     assert not (tmp_path / 'checkpoint.json').exists()

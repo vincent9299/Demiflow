@@ -32,6 +32,7 @@ from pathlib import Path
 import pyarrow as pa
 import demiflow
 from demiflow import data
+from demiflow.lance.model import LanceWriteSpec
 from demiflow.execution import RunContext,RunRef
 from demiflow.execution.checkpoint import commit
 from demiflow.execution.journal.run_telemetry import CallMetrics
@@ -48,7 +49,7 @@ def observation(self,call,*,error=False):
     with (root/('observed-'+mode+'.jsonl')).open('a') as f:
         f.write(json.dumps({'reused':call.get('reused'),'error':error,'summary':self.summary()})+'\n')
 CallMetrics.observe=observation
-with context as run,data.local_execution(workers=16,worker_mode='thread',memory_bytes=2*1024**3):
+with context as run,data.local_execution(workers=16,worker_mode='thread',memory_bytes=2*1024**3,batch_rows=1):
     (root/'ref.json').write_text(json.dumps({'directory':run.ref.directory,'run_id':run.ref.run_id}))
     if mode=='crash':
         def fault(name,commit_id):
@@ -57,22 +58,22 @@ with context as run,data.local_execution(workers=16,worker_mode='thread',memory_
             with run.journal._connection() as db:
                 if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_commit_scopes'").fetchone():return
                 scope=db.execute('SELECT declaration FROM runtime_commit_scopes WHERE scope_id=?',(fact['action_id'],)).fetchone()
-            if scope and json.loads(scope[0]).get('schema')=='demiflow.stream_lance.v3':os._exit(77)
+            if scope and json.loads(scope[0]).get('schema')=='demiflow.write.v1':os._exit(77)
         commit.fault_point=fault
     schema=pa.schema([('id',pa.string()),('value',pa.string()),('call_json',pa.string()),('error_json',pa.string())])
     rows=data.from_items([{'id':'a','item':'first call'}]).map_prompt_async('enrich',config=pack,inputs={'payload':'item'},
         output='answer',call_output='call',error_output='error',options=options,max_requests=1,concurrency=1)
-    rows=rows.map(pack_call).save_lance(root/'stage.lance',schema=schema,key='id',stage='saved',mode='append',max_batch=1,output_ref='saved')
+    rows=rows.map(pack_call).write(data.LanceWriteTarget(str(root/'stage.lance'),schema=schema,mode='append'),mode='append',commit_scope='batch')
     rows=rows.map_prompt_async('enrich',config=pack,inputs={'payload':'value'},output='second',call_output='second_call',
         error_output='second_error',options=options,max_requests=1,concurrency=1)
-    receipt=rows.map(pack_second).write_lance(str(root/'result.lance'),schema=schema,mode='create',return_receipt=True)
-    (root/'result.json').write_text(json.dumps({'rows':receipt.input_rows,'requests':run.journal.budget_consumed('requests'),'attempt':run.attempt}))
+    receipt=rows.map(pack_second).write(data.LanceWriteTarget(str(root/'result.lance'),schema=schema,mode='create'),mode='create').run()
+    (root/'result.json').write_text(json.dumps({'rows':receipt.committed_output_rows,'requests':run.journal.budget_consumed('requests'),'attempt':run.attempt}))
 '''
 
 
 @pytest.mark.parametrize('transport', ['http', 'codex'])
 @pytest.mark.parametrize('outcome', ['success', 'schema_error'])
-def test_prompt_then_native_save_then_prompt_survives_hard_exit(
+def test_prompt_then_batch_write_then_prompt_survives_hard_exit(
         tmp_path, native_server, fake_cli, monkeypatch, transport, outcome):
     cli, capture = fake_cli
     response = {'result': 'ok' if outcome == 'success' else 99}
