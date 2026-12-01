@@ -160,8 +160,12 @@ class WorkerGraphRunner:
         from demiflow.planning.dataflow_place import batch_carrier
         carrier = batch_carrier(executor._graph, physical)
         for reader in executor._readers.values():
-            reader.batch_carrier = carrier
-            reader._shared_frame_call = self._frame_call
+            from demiflow.execution.sources.source_readers import SourceChunkReader
+            if type(reader) is SourceChunkReader:
+                reader.bind_frame_call(self._frame_call)
+            else:
+                reader.batch_carrier = carrier
+                reader._shared_frame_call = self._frame_call
         self._park_mode = (any(e.mode == 'durable_incremental' for e in physical.exchanges)
             and sum(s.resident_bytes * s.replica_target for s in physical.stages)
                 + physical.residency.control_reserved_bytes > self.bounds.max_resident_bytes)
@@ -1452,6 +1456,13 @@ class WorkerGraphRunner:
                 if split_id in self._finished_splits:
                     continue
                 self.services.check_stop()
+                from demiflow.execution.sources.source_readers import SourceChunkReader
+                if type(reader) is SourceChunkReader:
+                    from .source_chunks import advance_source_chunk
+                    source = reader.split.source_id
+                    processed += advance_source_chunk(self, source, split_id, reader,
+                        max_records=max_records, deadline_ms=deadline_ms)
+                    break
                 credit = self._source_credit
                 if credit is not None and (
                         self._unconfirmed_rows >= credit['rows'] or not credit['bytes']
@@ -1601,6 +1612,11 @@ class WorkerGraphRunner:
                 or any(not reader._eoi for reader in self.e._readers.values())):
             return 'terminal_satisfied'
         return 'source_exhausted'
+
+    def _chunk_input_admitted(self, delivery):
+        # The original physical table owns the body independently of this
+        # runner. Admission merely wakes its business/control service.
+        self.wake()
 
     def _closed_inputs_drained(self):
         return all((spec.edge_id, producer) in self._finished_inputs

@@ -69,6 +69,8 @@ GUARDS = (
     'tests/test_chunk_source_reader.py',
     'tests/test_chunk_control.py',
     'tests/test_chunk_input.py',
+    'tests/test_chunk_assignment.py',
+    'tests/test_chunk_source_runtime.py',
     'tests/test_shared_control_failure_workspace.py',
     'tests/test_write_selection_projection.py',
     'tests/test_forge_release_boundaries.py',

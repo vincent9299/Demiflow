@@ -198,6 +198,10 @@ class SourceChunkReader:
             assignment=self.services.assignment, check_stop=self.services.check_stop,
             partitioned=False, metadata_accounted=False, reconcile_tail=True,
             frame_call=getattr(self.reader, '_shared_frame_call', None))
+        if self._blocks._frame_call is not None:
+            # Once bound, this reader's index is part of the same runner's
+            # retained source set; keep its original finite workspace cap.
+            self._blocks._metadata_accounted = True
 
     def next_chunk(self, *, max_records, deadline_ms, flush=False):
         """Advance only admitted rows; yielding never changes durable membership."""
@@ -209,6 +213,8 @@ class SourceChunkReader:
         if self._unsent:
             return 'chunk', self._ready[self._unsent.pop(0)][0], 0
         if self._source_eof:
+            # Source EOF may finish its work once custody is accepted. This
+            # never refunds the coordinator's W or the instance's live body.
             return ('pending', None, 1) if self._ready else ('eoi', None, 0)
         if (self.policy.handoff_mode == 'memory_incremental' and self._rows
                 and self._building_started_ms is not None
@@ -338,6 +344,45 @@ class SourceChunkReader:
         from .source_readers import capture_source_state, persist_source_state
         return persist_source_state(capture_source_state(self, bounds=self.services.bounds),
                                     store=self.services.store, bounds=self.services.bounds)
+
+    @property
+    def retained_bytes(self):
+        """Current building records and descriptors; published bodies belong to 11."""
+        from demiflow.execution.contracts.record_codec import metadata_bytes, retained_record_bytes
+        from demiflow.execution.contracts.dataflow_codec import _project_payload
+        descriptors = tuple(_project_payload(value[0], 'WorkChunk') for value in self._ready.values())
+        return (self.reader.retained_bytes + metadata_bytes(descriptors)
+                + sum(retained_record_bytes(record, self.services.bounds) for record in self._records)
+                + (self._blocks.retained_bytes if self._blocks is not None else 0))
+
+    @property
+    def buffered_bytes(self):
+        """Original source decoder buffering, never the whole chunk window."""
+        return self.reader.buffered_bytes
+
+    @property
+    def _eoi(self):
+        return self.reader._eoi
+
+    @property
+    def _replay_pending(self):
+        return self.reader._replay_pending
+
+    def bind_frame_call(self, frame_call):
+        """Use the existing Worker's accounting hook for the original reader."""
+        self.reader._shared_frame_call = frame_call
+        if self._blocks is not None:
+            self._blocks._frame_call = frame_call
+            self._blocks._metadata_accounted = True
+
+    def acknowledge_output(self):
+        """Confirm no ordinary pending row remains outside the chunk owner."""
+        if self.reader._pending_record is not None:
+            raise DataflowError('CAPACITY_PENDING', 'Chunk source still holds an unadmitted source record')
+
+    def suspend_storage(self):
+        """Suspend the original input decoder without sealing a new chunk."""
+        self.reader.suspend_storage()
 
     def close(self):
         """Stop reading; no peer, domain-slot or unresolved staging refund."""

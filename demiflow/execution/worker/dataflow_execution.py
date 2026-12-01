@@ -639,8 +639,10 @@ class DataflowWorkerExecutor:
                 for split in splits:
                     self._check_finite_stop()
                     cursor = self._restored_cursors.get(split.split_id)
+                    from .source_chunks import source_chunk_options
+                    options = source_chunk_options(self, source_id, split)
                     with source_run_scope(self._source_run):
-                        reader = open_source_reader(snapshot, split, cursor=cursor, services=services)
+                        reader = open_source_reader(snapshot, split, cursor=cursor, services=services, **options)
                     self._readers[split.split_id] = reader
             if self._channels is None:
                 self._channels = open_channels(self._input_specs + self._output_specs,

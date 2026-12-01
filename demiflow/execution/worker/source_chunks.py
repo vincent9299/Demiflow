@@ -6,6 +6,32 @@ from demiflow.execution.contracts.recovery_contract import identity
 from demiflow.execution.sources.source_readers import SourceChunkReader
 
 
+def source_chunk_options(executor, source, split):
+    """Project only the exact loaded policy for one independent source work."""
+    policies = tuple(policy for policy in executor._physical.chunk_policies.values()
+                     if source in policy.occurrences)
+    if not policies:
+        return {}
+    policy, = policies
+    work = executor._services.work
+    stage = next(stage for stage in executor.assignment.stages if stage.stage_id == work.stage_id)
+    if (executor.assignment.schema != 'demiflow.dataflow_assignment.v9'
+            or executor.assignment.chunk_policies.get(policy.domain_id) != policy
+            or work.chunk is not None or stage.occurrences != (source,)
+            or work.source_split_ids != (split.split_id,) or split.split_id not in policy.source_split_ids):
+        raise DataflowError('FENCED', 'Chunk source needs its original independent sealed assignment')
+    # Publication occurs only after the same runner is constructed and starts.
+    # _setup is still opened under 05's durable scope before any read.
+    def put(records, **kwargs):
+        from .chunk_output import put_chunk_records
+        runner = executor._runner
+        if runner is None or runner._work_binding != executor._work_binding:
+            raise DataflowError('FENCED', 'Source publication lacks its original active runner')
+        return put_chunk_records(runner, records, **kwargs)
+    return dict(chunk_policy=policy,
+                put_peer=put if policy.handoff_mode == 'memory_incremental' else None)
+
+
 def receive_source_chunk(runner, command):
     """Apply original custody before discarding 05 state; release W separately.
 
@@ -76,6 +102,34 @@ def source_chunk_ready(runner, reader, chunk):
     if type(reference) is ArtifactRef:
         runner._send('chunk_ready', ref=reference)
     else:
+        from .chunk_output import register_chunk_body
+        register_chunk_body(runner, chunk.input_ref)
         from demiflow.execution.contracts.dataflow_codec import _project_payload
         runner._send('chunk_ready', {'chunk_wire': dict(schema='demiflow.runtime_wire.v6',
             type='WorkChunk', payload=_project_payload(reference, 'WorkChunk'))})
+
+
+def advance_source_chunk(runner, source, split_id, reader, *, max_records, deadline_ms):
+    """Advance the original reader under W, without row credit or whole EOI."""
+    if type(reader) is not SourceChunkReader:
+        raise DataflowError('INVALID_CONTRACT', 'Chunk source requires its original source reader')
+    from demiflow.execution.pipeline.run_context import source_run_scope
+    before = reader.reader._next_sequence
+    with source_run_scope(runner.e._source_run):
+        status, chunk, _ = reader.next_chunk(max_records=max_records,
+            deadline_ms=reader.services.clock_ms() + deadline_ms)
+    count = reader.reader._next_sequence - before
+    if count:
+        runner._metrics[source]['rows_output'] += count
+        runner._dirty_metrics.add(source)
+    if status == 'chunk':
+        source_chunk_ready(runner, reader, chunk)
+        return max(1, count)
+    if status == 'eoi':
+        # The source's domain frontier carries EOF. An incremental edge EOI
+        # would falsely complete all future chunk works on that same edge.
+        runner._finished_splits.add(split_id)
+        runner._finished.add(source)
+        runner._dirty_metrics.add(source)
+        return 1
+    return count

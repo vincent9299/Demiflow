@@ -1585,7 +1585,7 @@ class WorkerLease:
 
 @dataclass(frozen=True)
 class WorkerAssignment:
-    schema: Literal["demiflow.dataflow_assignment.v3", "demiflow.dataflow_assignment.v4", "demiflow.dataflow_assignment.v5", "demiflow.dataflow_assignment.v6", "demiflow.dataflow_assignment.v7", "demiflow.dataflow_assignment.v8"]
+    schema: Literal["demiflow.dataflow_assignment.v3", "demiflow.dataflow_assignment.v4", "demiflow.dataflow_assignment.v5", "demiflow.dataflow_assignment.v6", "demiflow.dataflow_assignment.v7", "demiflow.dataflow_assignment.v8", "demiflow.dataflow_assignment.v9"]
     run_id: str
     action_id: str
     attempt: int
@@ -1604,7 +1604,7 @@ class WorkerAssignment:
 
     model_bindings: Mapping[str, Json] | None = None
     exchange_shared_min_bytes: int = 1 << 20
-    chunk_policies: Mapping[str, Json] | None = None
+    chunk_policies: Mapping[str, Json | ChunkPolicy] | None = None
     diagnostics: tuple[tuple[str, float], ...] = ()
     diagnostic_buffer_bytes: int = 0
     capture_cohort: tuple[str, ...] = ()
@@ -1615,28 +1615,37 @@ class WorkerAssignment:
         if cohort != tuple(sorted(set(cohort))) or len(cohort) > self.bounds.max_partitions:
             raise _err("capture cohort must be bounded unique canonical partitions")
         if type(self.track_input_progress) is not bool or (self.track_input_progress
-                and self.schema != 'demiflow.dataflow_assignment.v8'):
+                and self.schema not in ('demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9')):
             raise _err('input progress requires a bool in assignment v8')
-        if cohort and self.schema not in ("demiflow.dataflow_assignment.v7", "demiflow.dataflow_assignment.v8"):
+        if cohort and self.schema not in ("demiflow.dataflow_assignment.v7", "demiflow.dataflow_assignment.v8", "demiflow.dataflow_assignment.v9"):
             raise _err("capture cohort requires assignment v7")
         object.__setattr__(self, "capture_cohort", cohort)
         from .diagnostics import diagnostic_selection
         object.__setattr__(self, 'diagnostics', diagnostic_selection(self.diagnostics, self.diagnostic_buffer_bytes))
-        if self.schema not in ('demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8') and self.diagnostics:
+        if self.schema not in ('demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9') and self.diagnostics:
             raise _err('diagnostic deployment configuration requires assignment v6')
         if self.model_bindings is not None:
             object.__setattr__(self, "model_bindings", _json_map(self.model_bindings, "WorkerAssignment.model_bindings"))
         version = "v4" if self.model_bindings is not None else "v3"
-        if self.schema not in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8') and self.schema != "demiflow.dataflow_assignment." + version:
+        if self.schema not in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9') and self.schema != "demiflow.dataflow_assignment." + version:
             raise _err("assignment model bindings differ from its schema")
         _int(self.exchange_shared_min_bytes, 'WorkerAssignment.exchange_shared_min_bytes', minimum=1, maximum=2**63 - 1)
-        if self.schema not in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8'):
+        if self.schema not in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9'):
             if self.exchange_shared_min_bytes != 1 << 20 or self.chunk_policies is not None:
                 raise _err('transport configuration requires explicit assignment v5')
-        if self.chunk_policies is not None:
+        if self.schema == 'demiflow.dataflow_assignment.v9':
+            if not isinstance(self.chunk_policies, _RuntimeMapping):
+                raise _err('assignment v9 requires its typed chunk policy map')
+            if len(self.chunk_policies) > self.bounds.max_pending_events:
+                raise _err('assignment chunk policy count exceeds the original control bound')
+            for key, value in self.chunk_policies.items():
+                if type(value) is not ChunkPolicy or key != value.domain_id:
+                    raise _err('assignment chunk policy requires its original typed domain')
+            object.__setattr__(self, 'chunk_policies', MappingProxyType(dict(self.chunk_policies)))
+        elif self.chunk_policies is not None:
             object.__setattr__(self, 'chunk_policies', _json_map(self.chunk_policies, 'WorkerAssignment.chunk_policies'))
             if self.chunk_policies:
-                raise _err('nonempty assignment chunk policies require D14 implementation')
+                raise _err('nonempty assignment chunk policies require explicit assignment v9')
         _ident(self.run_id, "WorkerAssignment.run_id")
         _ident(self.action_id, "WorkerAssignment.action_id")
         _int(self.attempt, "WorkerAssignment.attempt")
@@ -1650,7 +1659,8 @@ class WorkerAssignment:
         object.__setattr__(self, "stages", _tuple(self.stages, "WorkerAssignment.stages", _is_stage))
         object.__setattr__(self, "inputs", _tuple(self.inputs, "WorkerAssignment.inputs", _is_exchange))
         object.__setattr__(self, "outputs", _tuple(self.outputs, "WorkerAssignment.outputs", _is_exchange))
-        if any(item.chunk_domain_id is not None for item in (*self.inputs, *self.outputs)):
+        if self.schema != 'demiflow.dataflow_assignment.v9' and any(
+                item.chunk_domain_id is not None for item in (*self.inputs, *self.outputs)):
             raise _err('Chunk exchange assignment requires the complete D14 activation protocol')
         object.__setattr__(self, "source_splits", _tuple(self.source_splits, "WorkerAssignment.source_splits", _is_split))
         object.__setattr__(self, "restore_refs", _ref_tuple(self.restore_refs, "WorkerAssignment.restore_refs"))
@@ -1658,6 +1668,10 @@ class WorkerAssignment:
             raise _err("WorkerAssignment.bounds must be a Bounds")
         if self.native_limits is not None:
             object.__setattr__(self, 'native_limits', _native_limits(self.native_limits))
+
+        if self.schema == 'demiflow.dataflow_assignment.v9':
+            from .chunk_assignment import validate_chunk_assignment
+            validate_chunk_assignment(self)
 
 
 @dataclass(frozen=True)

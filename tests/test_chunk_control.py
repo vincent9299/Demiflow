@@ -127,12 +127,21 @@ def test_source_controls_require_original_mode_receipt_and_closed_int63_position
 
 def test_memory_source_controls_use_same_reader_and_never_release_peer_on_acceptance():
     with memory_source(7) as (reader, peer):
-        original_work = SimpleNamespace(work_id='e'*64, chunk=None)
+        from demiflow.execution.worker.transport import WorkerTransport
+        class Owner:
+            def _chunk_input_admitted(self, delivery):
+                pass
+        original_work = SimpleNamespace(work_id='e'*64, partition_id='source', chunk=None)
         sent = []
-        runner = SimpleNamespace(_work_binding=(original_work, 1), bounds=reader.services.bounds,
-            e=SimpleNamespace(_readers={'original': reader}),
-            _frame_call=lambda fn, *a, **kw: fn(*a, **kw),
-            _send=lambda *a, **kw: sent.append((a, kw)))
+        runner, executor = Owner(), Owner()
+        executor._readers = {'original': reader}
+        executor._instance_services = reader.services
+        executor._transport = WorkerTransport(executor, peer)
+        runner.e = executor
+        runner._work_binding = original_work, 1
+        runner.bounds = reader.services.bounds
+        runner._frame_call = lambda fn, *a, **kw: fn(*a, **kw)
+        runner._send = lambda *a, **kw: sent.append((a, kw))
         first = reader.next_chunk(max_records=20, deadline_ms=10)[1]
         second = reader.next_chunk(max_records=20, deadline_ms=10)[1]
         source_chunk_ready(runner, reader, first)
