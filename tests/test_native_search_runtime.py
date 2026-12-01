@@ -285,6 +285,7 @@ async def test_bounded_does_not_create_task_per_input():
 def test_public_dataset_entry_and_schema(server, engines, tmp_path):
     from demiflow.collect.contracts import SEARCH_RESULT
     import pyarrow as pa
+    engines = tuple({**engine, 'module': 'tests.native_search_fixtures.adapter'} for engine in engines)
     s = WebSession(cache_path=tmp_path/'cache.sqlite', object_directory=tmp_path/'objects',
                    search=SearchConfig(engines=engines, host_interval_s=0,
                        workers=1,max_bytes=65536,max_results=8))
@@ -292,16 +293,18 @@ def test_public_dataset_entry_and_schema(server, engines, tmp_path):
     dataset = (data.from_items([{'id': 'row', 'requests': [
         {'request_id': 'a', 'query': 'tree', 'language': 'zh', 'bindings': ['opaque']},
         {'request_id': 'b', 'query': 'tree', 'language': 'en', 'bindings': ['opaque']}]}])
-        .search_web(requests='requests', output='found', session=s, request_concurrency=2, concurrency=2, queue_depth=2))
+        .map_search_web(requests='requests', output='found', session=s, query_concurrency=2, concurrency=2, queue_depth=2))
     # Managed workers do not mutate the driver's captured Python containers.
     # Inspect the actual committed public result and observed native metrics.
     rows = dataset.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(rows) == 1 and len(rows[0]['found']) == 2
     assert all(r['status'] == 'ok' for r in rows[0]['found'])
     assert pa.array(rows[0]['found'], type=SEARCH_RESULT)[0].as_py()['engine_receipts']
-    metrics = dataset.execution_metadata().diagnostics['resources']['WebSession:0']
-    assert metrics['search_requests'] == 4 and metrics['search_queries'] == 2
-    assert metrics['search_http_requests'] == 4
+    observed, = dataset.execution_metadata().diagnostics['operators']
+    assert observed['scope'] == 'attempt'
+    metrics = observed['counters']
+    assert metrics['search.source_attempts'] == 4 and metrics['search.search_requests'] == 2
+    assert metrics['search.http_requests'] == 4
     assert s.native is None  # Dataset owns cleanup
 
 

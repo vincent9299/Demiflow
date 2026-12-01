@@ -17,7 +17,7 @@ def predicate_policy(value):
             return owner, 'nonrecoverable', 'Search predicate partial has unadapted wrapper state'
         owner = owner.func
     owner = owner.__self__ if inspect.ismethod(owner) else owner
-    policy = classify_operator_state(owner, phase='instance')
+    policy = classify_operator_state(owner, phase='declaration')
     if policy.mode == 'function':
         kind = function_residency_kind(value)
         if kind == 'nonrecoverable':

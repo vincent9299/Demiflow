@@ -9,11 +9,7 @@
    "MethodType",
    "OperatorLLMMapOp",
    "PromptActor",
-   "QueueAcknowledge",
-   "QueueProducer",
-   "RawFetch",
    "RoutedPromptActor",
-   "SaveLanceOp",
    "SearchWeb",
    "VectorSearch",
    "VectorSearchOp"
@@ -32,14 +28,9 @@
    "ParseWikitext",
    "PredictOp",
    "PromptActor",
-   "QueueAcknowledge",
-   "QueueProducer",
-   "RawFetch",
    "ReadLocalObject",
-   "SaveLanceOp",
    "SearchWeb",
-   "SearchWebOp",
-   "StreamLanceSink"
+   "SearchWebOp"
   ],
   "planning.compiler": [
    "AggregateOp",
@@ -79,7 +70,6 @@
    "RandomShuffleOp",
    "RandomizeBlockOrderOp",
    "RepartitionOp",
-   "SaveLanceOp",
    "SearchWebOp",
    "SortOp",
    "VectorSearchOp"
@@ -420,19 +410,6 @@
    "native_host_admission": [
     "execution/pipeline/run_context.py"
    ],
-   "native_key": [
-    "execution/native_queue/dataflow_fetch.py",
-    "execution/operator_bindings/dataflow_search.py",
-    "planning/dataflow_configuration.py"
-   ],
-   "native_operation": [
-    "execution/action_driver/dataflow.py",
-    "execution/compiler_support/dataflow_native.py",
-    "execution/native_queue/dataflow_fetch.py",
-    "execution/native_queue/dataflow_queue.py",
-    "execution/operator_bindings/dataflow_search.py",
-    "planning/dataflow_configuration.py"
-   ],
    "node_concurrency": [
     "execution/action_driver/dataflow.py"
    ],
@@ -532,6 +509,7 @@
    ],
    "resource_budget": [
     "execution/action_driver/dataflow.py",
+    "execution/compiler_support/dataflow_native.py",
     "execution/operator_bindings/work.py"
    ],
    "response_format": [
@@ -727,12 +705,6 @@
    "native_host_admission": [
     "execution/pipeline/run_context.py"
    ],
-   "native_key": [
-    "execution/compiler_support/dataflow_native.py"
-   ],
-   "native_operation": [
-    "execution/compiler_support/dataflow_native.py"
-   ],
    "node_concurrency": [
     "planning/dataflow_compile.py"
    ],
@@ -762,6 +734,9 @@
     "planning/dataflow_compile.py"
    ],
    "request_policy_ref": [
+    "execution/compiler_support/dataflow_native.py"
+   ],
+   "resource_budget": [
     "execution/compiler_support/dataflow_native.py"
    ],
    "row_result": [
@@ -810,18 +785,14 @@
    "encode_image",
    "group_batches",
    "lance_lookup",
+   "map_search_web",
    "pack_prompt_inputs",
    "parse_wikitext",
-   "queue_ack",
-   "queue_produce",
-   "raw_fetch",
    "read_documents",
    "read_local_object",
    "register_documents",
    "register_documents_batch",
-   "save_lance",
    "search_vectors",
-   "search_web",
    "stream_prepend"
   ],
   "registered_operators_without_traits": [],
@@ -831,10 +802,6 @@
     "model"
    ],
    "RegisterDocumentsBatchOp": [
-    "batch",
-    "model"
-   ],
-   "SaveLanceOp": [
     "batch",
     "model"
    ]
@@ -857,11 +824,8 @@
  },
  "entries": {
   "aliases": {
-   "ack_queue": "queue_ack",
    "admit": "deduplicate",
    "embeddings": "embedding",
-   "enqueue": "queue_produce",
-   "fetch": "raw_fetch",
    "lookup": "lance_lookup",
    "prepend": "stream_prepend",
    "read_object": "read_local_object"
@@ -871,10 +835,6 @@
    "run_stream"
   ],
   "preflight_result_discarded": [
-   [
-    "ack_queue",
-    "ack_queue"
-   ],
    [
     "admit_rows",
     "admit"
@@ -894,14 +854,6 @@
    [
     "encode_image",
     "encode_image"
-   ],
-   [
-    "enqueue",
-    "enqueue"
-   ],
-   [
-    "fetch",
-    "fetch"
    ],
    [
     "lookup",
@@ -928,6 +880,10 @@
     "prompt"
    ],
    [
+    "map_search_web",
+    "map_search_web"
+   ],
+   [
     "parse_wikitext",
     "parse_wikitext"
    ],
@@ -952,16 +908,8 @@
     "run_stream"
    ],
    [
-    "save_lance",
-    "save_lance"
-   ],
-   [
     "search_vectors",
     "search_vectors"
-   ],
-   [
-    "search_web",
-    "search_web"
    ]
   ],
   "preflight_result_used": []
@@ -1367,22 +1315,6 @@
    "ordering_finish": true,
    "row_call": false,
    "row_call_uses_slot_instance": false,
-   "sealable_without_program_as_transform": true,
-   "stream_group": false,
-   "task_scoped": false
-  },
-  "SaveLanceOp": {
-   "admitted": true,
-   "aggregate_finish": false,
-   "batch_call": true,
-   "input_finite_complete": false,
-   "input_global_ordering": false,
-   "layout_preserving": true,
-   "native_batch_membership": true,
-   "needs_instance": true,
-   "ordering_finish": false,
-   "row_call": false,
-   "row_call_uses_slot_instance": true,
    "sealable_without_program_as_transform": true,
    "stream_group": false,
    "task_scoped": false
@@ -1851,6 +1783,22 @@
    "stream_group": false,
    "task_scoped": false
   },
+  "map_search_web": {
+   "admitted": false,
+   "aggregate_finish": false,
+   "batch_call": false,
+   "input_finite_complete": false,
+   "input_global_ordering": false,
+   "layout_preserving": false,
+   "native_batch_membership": false,
+   "needs_instance": false,
+   "ordering_finish": false,
+   "row_call": false,
+   "row_call_uses_slot_instance": false,
+   "sealable_without_program_as_transform": true,
+   "stream_group": false,
+   "task_scoped": false
+  },
   "materialize": {
    "admitted": false,
    "aggregate_finish": false,
@@ -1931,22 +1879,6 @@
    "stream_group": false,
    "task_scoped": false
   },
-  "producer": {
-   "admitted": false,
-   "aggregate_finish": false,
-   "batch_call": false,
-   "input_finite_complete": false,
-   "input_global_ordering": false,
-   "layout_preserving": false,
-   "native_batch_membership": false,
-   "needs_instance": false,
-   "ordering_finish": false,
-   "row_call": false,
-   "row_call_uses_slot_instance": false,
-   "sealable_without_program_as_transform": false,
-   "stream_group": false,
-   "task_scoped": false
-  },
   "prompt": {
    "admitted": true,
    "aggregate_finish": false,
@@ -1959,70 +1891,6 @@
    "ordering_finish": false,
    "row_call": true,
    "row_call_uses_slot_instance": true,
-   "sealable_without_program_as_transform": true,
-   "stream_group": false,
-   "task_scoped": false
-  },
-  "queue": {
-   "admitted": false,
-   "aggregate_finish": false,
-   "batch_call": false,
-   "input_finite_complete": false,
-   "input_global_ordering": false,
-   "layout_preserving": false,
-   "native_batch_membership": false,
-   "needs_instance": false,
-   "ordering_finish": false,
-   "row_call": false,
-   "row_call_uses_slot_instance": false,
-   "sealable_without_program_as_transform": false,
-   "stream_group": false,
-   "task_scoped": false
-  },
-  "queue_ack": {
-   "admitted": false,
-   "aggregate_finish": false,
-   "batch_call": false,
-   "input_finite_complete": false,
-   "input_global_ordering": false,
-   "layout_preserving": false,
-   "native_batch_membership": false,
-   "needs_instance": false,
-   "ordering_finish": false,
-   "row_call": false,
-   "row_call_uses_slot_instance": false,
-   "sealable_without_program_as_transform": true,
-   "stream_group": false,
-   "task_scoped": false
-  },
-  "queue_history": {
-   "admitted": false,
-   "aggregate_finish": false,
-   "batch_call": false,
-   "input_finite_complete": false,
-   "input_global_ordering": false,
-   "layout_preserving": false,
-   "native_batch_membership": false,
-   "needs_instance": false,
-   "ordering_finish": false,
-   "row_call": false,
-   "row_call_uses_slot_instance": false,
-   "sealable_without_program_as_transform": false,
-   "stream_group": false,
-   "task_scoped": false
-  },
-  "queue_produce": {
-   "admitted": false,
-   "aggregate_finish": false,
-   "batch_call": false,
-   "input_finite_complete": false,
-   "input_global_ordering": false,
-   "layout_preserving": false,
-   "native_batch_membership": false,
-   "needs_instance": false,
-   "ordering_finish": false,
-   "row_call": false,
-   "row_call_uses_slot_instance": false,
    "sealable_without_program_as_transform": true,
    "stream_group": false,
    "task_scoped": false
@@ -2040,22 +1908,6 @@
    "row_call": false,
    "row_call_uses_slot_instance": false,
    "sealable_without_program_as_transform": false,
-   "stream_group": false,
-   "task_scoped": false
-  },
-  "raw_fetch": {
-   "admitted": false,
-   "aggregate_finish": false,
-   "batch_call": false,
-   "input_finite_complete": false,
-   "input_global_ordering": false,
-   "layout_preserving": false,
-   "native_batch_membership": false,
-   "needs_instance": false,
-   "ordering_finish": false,
-   "row_call": false,
-   "row_call_uses_slot_instance": false,
-   "sealable_without_program_as_transform": true,
    "stream_group": false,
    "task_scoped": false
   },
@@ -2155,22 +2007,6 @@
    "stream_group": false,
    "task_scoped": false
   },
-  "save_lance": {
-   "admitted": false,
-   "aggregate_finish": false,
-   "batch_call": false,
-   "input_finite_complete": false,
-   "input_global_ordering": false,
-   "layout_preserving": false,
-   "native_batch_membership": false,
-   "needs_instance": false,
-   "ordering_finish": false,
-   "row_call": false,
-   "row_call_uses_slot_instance": false,
-   "sealable_without_program_as_transform": true,
-   "stream_group": false,
-   "task_scoped": false
-  },
   "schema": {
    "admitted": false,
    "aggregate_finish": false,
@@ -2188,22 +2024,6 @@
    "task_scoped": false
   },
   "search_vectors": {
-   "admitted": false,
-   "aggregate_finish": false,
-   "batch_call": false,
-   "input_finite_complete": false,
-   "input_global_ordering": false,
-   "layout_preserving": false,
-   "native_batch_membership": false,
-   "needs_instance": false,
-   "ordering_finish": false,
-   "row_call": false,
-   "row_call_uses_slot_instance": false,
-   "sealable_without_program_as_transform": true,
-   "stream_group": false,
-   "task_scoped": false
-  },
-  "search_web": {
    "admitted": false,
    "aggregate_finish": false,
    "batch_call": false,
@@ -2419,6 +2239,12 @@
     "io",
     false
    ],
+   "map_search_web": [
+    "adapter",
+    "journaled",
+    "remote_api",
+    false
+   ],
    "pack_prompt_inputs": [
     "none",
     "pure",
@@ -2435,24 +2261,6 @@
     "adapter",
     "journaled",
     "remote_api",
-    false
-   ],
-   "queue_ack": [
-    "adapter",
-    "journaled",
-    "io",
-    false
-   ],
-   "queue_produce": [
-    "adapter",
-    "journaled",
-    "io",
-    false
-   ],
-   "raw_fetch": [
-    "adapter",
-    "journaled",
-    "io",
     false
    ],
    "read_documents": [
@@ -2479,22 +2287,10 @@
     "io",
     false
    ],
-   "save_lance": [
-    "adapter",
-    "journaled",
-    "io",
-    false
-   ],
    "search_vectors": [
     "adapter",
     "journaled",
     "io",
-    false
-   ],
-   "search_web": [
-    "adapter",
-    "journaled",
-    "remote_api",
     false
    ],
    "stream_prepend": [
@@ -2654,12 +2450,6 @@
     "none",
     "pure",
     "cpu",
-    false
-   ],
-   "SaveLanceOp": [
-    "adapter",
-    "journaled",
-    "io",
     false
    ],
    "SearchWebOp": [
@@ -2874,13 +2664,6 @@
     ],
     "kernel_symbol": "demiflow.execution.exchange.dataflow_channels:repartition_records"
    },
-   "SaveLanceOp": {
-    "compiler_symbol": "demiflow.planning.dataflow_compile:compile_kernel_spec",
-    "inputs": [
-     "main"
-    ],
-    "kernel_symbol": "demiflow.execution.kernels.dataflow:invoke_batch"
-   },
    "SearchWebOp": {
     "compiler_symbol": "demiflow.planning.dataflow_compile:compile_kernel_spec",
     "inputs": [
@@ -2980,6 +2763,13 @@
     ],
     "kernel_symbol": "demiflow.execution.kernels.dataflow:invoke_unary"
    },
+   "map_search_web": {
+    "compiler_symbol": "demiflow.planning.dataflow_compile:compile_kernel_spec",
+    "inputs": [
+     "main"
+    ],
+    "kernel_symbol": "demiflow.execution.kernels.dataflow:invoke_unary"
+   },
    "pack_prompt_inputs": {
     "compiler_symbol": "demiflow.planning.dataflow_compile:compile_kernel_spec",
     "inputs": [
@@ -3000,27 +2790,6 @@
      "main"
     ],
     "kernel_symbol": "demiflow.execution.operator_bindings.dataflow_models:bind_model_services"
-   },
-   "queue_ack": {
-    "compiler_symbol": "demiflow.planning.dataflow_compile:compile_kernel_spec",
-    "inputs": [
-     "main"
-    ],
-    "kernel_symbol": "demiflow.execution.kernels.dataflow:invoke_unary"
-   },
-   "queue_produce": {
-    "compiler_symbol": "demiflow.planning.dataflow_compile:compile_kernel_spec",
-    "inputs": [
-     "main"
-    ],
-    "kernel_symbol": "demiflow.execution.kernels.dataflow:invoke_unary"
-   },
-   "raw_fetch": {
-    "compiler_symbol": "demiflow.planning.dataflow_compile:compile_kernel_spec",
-    "inputs": [
-     "main"
-    ],
-    "kernel_symbol": "demiflow.execution.kernels.dataflow:invoke_unary"
    },
    "read_documents": {
     "compiler_symbol": "demiflow.planning.dataflow_compile:compile_kernel_spec",
@@ -3050,21 +2819,7 @@
     ],
     "kernel_symbol": "demiflow.execution.kernels.dataflow:invoke_batch"
    },
-   "save_lance": {
-    "compiler_symbol": "demiflow.planning.dataflow_compile:compile_kernel_spec",
-    "inputs": [
-     "main"
-    ],
-    "kernel_symbol": "demiflow.execution.kernels.dataflow:invoke_batch"
-   },
    "search_vectors": {
-    "compiler_symbol": "demiflow.planning.dataflow_compile:compile_kernel_spec",
-    "inputs": [
-     "main"
-    ],
-    "kernel_symbol": "demiflow.execution.kernels.dataflow:invoke_unary"
-   },
-   "search_web": {
     "compiler_symbol": "demiflow.planning.dataflow_compile:compile_kernel_spec",
     "inputs": [
      "main"
@@ -3133,27 +2888,6 @@
      "index"
     ],
     "reader_symbol": "demiflow.execution.sources.source_readers:ItemsReader"
-   },
-   "producer": {
-    "cursor_fields": [
-     "producer_position",
-     "producer_cursor"
-    ],
-    "reader_symbol": "demiflow.execution.sources.source_readers:ProducerReader"
-   },
-   "queue": {
-    "cursor_fields": [
-     "claim_ref",
-     "record_index"
-    ],
-    "reader_symbol": "demiflow.execution.sources.source_readers:QueueReader"
-   },
-   "queue_history": {
-    "cursor_fields": [
-     "claim_ref",
-     "record_index"
-    ],
-    "reader_symbol": "demiflow.execution.sources.source_readers:HistoryReader"
    },
    "range": {
     "cursor_fields": [
@@ -3245,19 +2979,16 @@
    "EmbeddingMapOp",
    "MapBatchesOp",
    "RegisterDocumentsBatchOp",
-   "SaveLanceOp",
    "embedding"
   ],
   "runtime.batch_kinds": [
    "BatchMapOp",
    "EmbeddingMapOp",
    "MapBatchesOp",
-   "RegisterDocumentsBatchOp",
-   "SaveLanceOp"
+   "RegisterDocumentsBatchOp"
   ],
   "runtime.batch_membership_kinds": [
    "EmbeddingMapOp",
-   "SaveLanceOp",
    "embedding"
   ],
   "runtime.instance_kinds": [
@@ -3276,7 +3007,6 @@
    "ReadDocumentsOp",
    "RegisterDocumentsBatchOp",
    "RegisterDocumentsOp",
-   "SaveLanceOp",
    "SearchWebOp",
    "StreamPrependOp",
    "VectorSearchOp",
@@ -3310,7 +3040,6 @@
    "RegisterDocumentsOp",
    "RenameColumnsOp",
    "RepartitionOp",
-   "SaveLanceOp",
    "SearchWebOp",
    "SelectColumnsOp",
    "SortOp",
@@ -3347,7 +3076,6 @@
    "RegisterDocumentsBatchOp",
    "RenameColumnsOp",
    "RepartitionOp",
-   "SaveLanceOp",
    "SelectColumnsOp"
   ],
   "runtime.model_kinds": [
@@ -3359,7 +3087,6 @@
    "ReadDocumentsOp",
    "RegisterDocumentsBatchOp",
    "RegisterDocumentsOp",
-   "SaveLanceOp",
    "SearchWebOp",
    "StreamPrependOp",
    "VectorSearchOp",

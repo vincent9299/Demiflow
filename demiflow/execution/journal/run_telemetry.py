@@ -580,6 +580,10 @@ def record_execution_metadata(request, execution):
         'peak_active_workers': getattr(execution, '_peak_active_workers', 0),
         'action_id': request.action.action_id}
     from demiflow.execution.journal.dataflow_operator_observations import call_concurrency, measured_memory
+    from demiflow.execution.journal.dataflow_operator_observations import operator_metrics
+    operators = operator_metrics(execution, {})
+    if operators:
+        diagnostics['operators'] = operators
     concurrency = call_concurrency(execution, {})
     if concurrency:
         diagnostics['call_concurrency'] = concurrency

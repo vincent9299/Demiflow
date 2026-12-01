@@ -123,6 +123,7 @@ async def test_lost_child_retains_unknown_usage_in_original_budget(tmp_path, eng
         services = SimpleNamespace(assignment=SimpleNamespace(action_id=ACTION),
                                    journal=client, check_stop=run.check_stop, bounds=bounds)
         call = NativeSearchCall(actor)
+        actor = call.actor
         call.bind(services, NODE, projection, request_policy_ref=None)
         call.bind_tasks(asyncio.create_task)
         await call.astart()

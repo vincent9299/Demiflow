@@ -77,9 +77,9 @@ def test_registry_and_runtime_disagree_only_in_these_known_ways():
     assert DIFFERENCES['registered_operators_not_admitted_by_runtime'] == {
         'PredictOp',  # lowered to one model-bound MapBatchesOp per selected step
         'decode_document', 'deduplicate', 'encode_image', 'group_batches', 'lance_lookup',
-        'pack_prompt_inputs', 'parse_wikitext', 'queue_ack', 'queue_produce', 'raw_fetch',
+        'pack_prompt_inputs', 'parse_wikitext',
         'read_documents', 'read_local_object', 'register_documents', 'register_documents_batch',
-        'save_lance', 'search_vectors', 'search_web', 'stream_prepend'}
+        'search_vectors', 'map_search_web', 'stream_prepend'}
     # Kernel kinds that only a model lowering produces; no registry carries them.
     assert DIFFERENCES['runtime_kinds_not_registered_anywhere'] == {'document', 'fetch'}
     # Relational kernels are registered as sources, the aggregate kernel as a terminal.
@@ -87,15 +87,14 @@ def test_registry_and_runtime_disagree_only_in_these_known_ways():
     assert DIFFERENCES['runtime_kinds_registered_as_terminals'] == {'aggregate'}
     # The runtime sets are not a partition: these kinds are batch-shaped and service-bound.
     assert DIFFERENCES['runtime_kinds_in_several_sets'] == {
-        'EmbeddingMapOp': ['batch', 'model'], 'RegisterDocumentsBatchOp': ['batch', 'model'],
-        'SaveLanceOp': ['batch', 'model']}
+        'EmbeddingMapOp': ['batch', 'model'], 'RegisterDocumentsBatchOp': ['batch', 'model']}
     # Same name, different meaning: global input ordering (compiler) vs. the ordering kernel (runtime).
     assert DIFFERENCES['ordering_kinds_runtime_minus_compiler'] == {'RepartitionOp'}
 
 
 def test_each_admitted_kind_is_pushed_in_at_most_one_way():
     admitted = [kind for kind, row in PREDICATES.items() if row['admitted']]
-    assert len(admitted) == 42
+    assert len(admitted) == 41
     for kind in admitted:
         row = PREDICATES[kind]
         assert row['row_call'] + row['batch_call'] + row['stream_group'] <= 1, kind
@@ -119,7 +118,7 @@ def test_sdk_native_entries_only_preflight_their_declaration():
     # discards it; the plan carries a typed operation. Using the result would be
     # a new entry path with its own capability, not a refactor.
     assert ENTRIES['preflight_result_used'] == []
-    assert len(ENTRIES['preflight_result_discarded']) == 23
+    assert len(ENTRIES['preflight_result_discarded']) == 19
     registered = set(TABLES['registry.operators'])
     for method, name in ENTRIES['preflight_result_discarded']:
         assert ENTRIES['aliases'].get(name, name) in registered or name in ENTRIES['names_exempt_from_registry'], (

@@ -327,6 +327,13 @@ def call_concurrency(execution, labels):
             for (occurrence, partition), (_, value) in getattr(execution, '_operator_calls', {}).items()]
 
 
+def operator_metrics(execution, labels):
+    """Project the latest original worker observation, without replay accumulation."""
+    return [{'stage': labels.get(occurrence, occurrence), 'occurrence_id': occurrence,
+             'partition_id': partition, 'scope': 'attempt', 'counters': value}
+            for (occurrence, partition), (_, value) in getattr(execution, '_operator_metrics', {}).items()]
+
+
 def validated_node_counters(metrics):
     if (type(metrics) is not dict or set(metrics) != {'rows_input', 'rows_output'}
             or any(type(v) is not int or v < 0 for v in metrics.values())):
@@ -505,9 +512,7 @@ def stream_observations(execution, stats):
         'kind': 'synchronous_output_handoff', 'scope': 'attempt', **value}
         for (occurrence, partition), (_, value)
         in getattr(execution, '_operator_handoffs', {}).items()]
-    stats.metrics['operators'] = [{'stage': labels.get(occurrence, occurrence),
-        'occurrence_id': occurrence, 'partition_id': partition, 'scope': 'attempt', 'counters': value}
-        for (occurrence, partition), (_, value) in getattr(execution, '_operator_metrics', {}).items()]
+    stats.metrics['operators'] = operator_metrics(execution, labels)
     stats.metrics['call_concurrency'] = call_concurrency(execution, labels)
     stats.metrics['measured_memory'] = measured_memory(execution, labels)
     stats.metrics['stage_processing_latency'] = {name: {

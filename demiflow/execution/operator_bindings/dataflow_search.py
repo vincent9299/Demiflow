@@ -20,7 +20,9 @@ class NativeSearchCall:
         from demiflow.collect.search_contract import is_native_search_actor
         if not is_native_search_actor(actor) or actor.started:
             raise DataflowError('INVALID_CONTRACT', 'Search requires its cold original declaration')
-        self.actor = actor
+        from demiflow.data.plan import CallableSpec
+        # A sealed factory argument is a declaration, never a running owner.
+        self.actor = CallableSpec.create(actor).instantiate()
         self.runtime = self.services = self.create_task = None
 
     def bind(self, services, occurrence, projection, *, request_policy_ref):
@@ -30,7 +32,11 @@ class NativeSearchCall:
         self.services, self.occurrence, self.projection = services, occurrence, dict(projection)
 
     def bind_state(self, binding):
-        from .search_state import SearchPredicateState
+        from .search_state import SearchPredicateState, predicate_policy
+        if predicate_policy(self.actor.when)[1] == 'function_slots_v1':
+            from demiflow.execution.kernels.task_scope import clone_resident_function
+            self.actor.when = clone_resident_function(self.actor.when,
+                max_bytes=self.services.bounds.max_state_bytes)
         self.predicate_state = SearchPredicateState(self.actor.when, binding,
                                                     maximum=self.services.bounds.max_state_bytes)
 

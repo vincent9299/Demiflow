@@ -293,9 +293,12 @@ class NativeSearchSession:
         for name, network in self.resolved_networks.items():
             if not isinstance(network, dict):
                 raise ValueError('Search network must be an outgoing configuration: ' + name)
-        secret_identity = hmac.new(bytes.fromhex(salt), json.dumps([
-            self.resolved_sources, self.resolved_proxy, self.resolved_networks,
-            self.execution_control.cache_identity() if self.execution_control is not None else None], sort_keys=True).encode(), hashlib.sha256).hexdigest()
+        cache_identity = [self.resolved_sources, self.resolved_proxy, self.resolved_networks]
+        controlled_identity = self.execution_control.cache_identity() if self.execution_control is not None else None
+        if controlled_identity is not None:
+            cache_identity.append(controlled_identity)
+        secret_identity = hmac.new(bytes.fromhex(salt), json.dumps(
+            cache_identity, sort_keys=True).encode(), hashlib.sha256).hexdigest()
         self.profile = digest([runtime_id(), self.config.snapshot(), secret_identity])
         self.redactions = (list(self.execution_control.secret_values())
                            if self.execution_control is not None else [])
