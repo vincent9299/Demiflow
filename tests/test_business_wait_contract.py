@@ -34,7 +34,7 @@ def test_business_wait_ports_effect_and_adapter_are_checked(prompt):
     with pytest.raises(DataflowError, match='business wait lacks'):
         replace(prompt, configuration=configuration)
     with pytest.raises(DataflowError, match='business wait lacks'):
-        replace(prompt, effect='pure')
+        replace(prompt, effect='pure', configuration=thaw_json(prompt.configuration))
     configuration = thaw_json(prompt.configuration)
     configuration['binding_adapter']['adapter_id'] = 'user-forged'
     with pytest.raises(DataflowError, match='registered capability'):
@@ -74,7 +74,7 @@ def test_private_cli_and_mutable_calls_declare_wait_independent_of_pending(tmp_p
         assert business_wait_mode(spec) == 'work_retirement'
         if options:
             assert 'pending_image' not in spec.configuration['execution_contract']
-    embedding = _kernel(rows.map_embeddings('item', model=EmbeddingModel('fixture', 'v1', 3,
+    embedding = _kernel(rows.map_embeddings(inputs={'text': 'item'}, model=EmbeddingModel('fixture', 'v1', 3,
                            'http://127.0.0.1:1/v1'), output='vector', concurrency=2, batch_size=2))
     assert business_wait_mode(embedding) == 'work_retirement'
     assert not (tmp_path/'private.sqlite').exists()

@@ -338,7 +338,7 @@ class DataflowExecution:
         This does not replenish the coordination allowance or the action's
         independent total deadline. A silent peer cannot hide behind another
         peer's work: every remaining participant must name its current finite
-        fold or authorized native-model drain, or the original clock runs.
+        finish or authorized work retirement, or the original clock runs.
         """
         if self._checkpoint_deadline is None:
             return

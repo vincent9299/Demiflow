@@ -76,6 +76,13 @@ def test_original_fixed_identity_and_kernel_bytes(name, cold):
     expected_wait = ('work_retirement' if name in {'map_prompt:0', 'map_prompt_async_options:0',
         'map_embeddings:0', 'map_embeddings_options:0', 'agentmap_async:0'} else None)
     assert mode == expected_wait
+    pending = encoded['payload']['configuration']['execution_contract'].pop('pending_image', None)
+    shapes = {'map_prompt:0': (1, 1), 'map_prompt_async_options:0': (1, 2),
+              'map_embeddings:0': (16, 1), 'map_embeddings_options:0': (4, 2)}
+    expected_shape = shapes.get(name)
+    assert pending == (None if expected_shape is None else dict(input_rows=expected_shape[0],
+        output_rows=expected_shape[0], concurrent_calls=expected_shape[1], material_refs=64,
+        snapshot_pending=True))
     actual = _record(lambda: encoded)
     pending = {'map_prompt:0': (1, 1), 'map_prompt_async_options:0': (2, 1),
                'map_embeddings:0': (1, 16), 'map_embeddings_options:0': (2, 4)}

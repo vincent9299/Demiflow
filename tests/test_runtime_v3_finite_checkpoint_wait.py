@@ -31,11 +31,23 @@ def _driver(monkeypatch, *, peers=1):
     driver._idle = set()
     driver._endpoints = {}
     leases = {}
+    driver._works = {}
+    driver._phase_work_assignments = {}
+    from demiflow.execution.hosts.endpoints import _EndpointBase
     for index in range(peers):
         key = 'worker-' + str(index)
         leases[key] = NS(boot_id='boot-' + str(index), partition_ids=('p0',))
-        driver._endpoints[key] = NS(_activity_generation=1,
-            _assignment=NS(stages=(NS(occurrences=('fold',)),), source_splits=()))
+        work_id = format(index + 1, '064x')
+        endpoint = object.__new__(_EndpointBase)
+        endpoint._allocation_id, endpoint._boot_id = key, leases[key].boot_id
+        endpoint._activity_generation = 1
+        endpoint._work_binding = (work_id, 1)
+        endpoint._last_released_work = None
+        endpoint._assignment = NS(run_id='run', attempt=1, fence='fence', plan_revision=0,
+            stages=(NS(occurrences=('fold',)),), source_splits=())
+        driver._endpoints[key] = endpoint
+        driver._works[work_id] = NS(partition_id='p0', source_split_ids=())
+        driver._phase_work_assignments[work_id] = (key, leases[key].boot_id, 1)
     driver._scheduler = NS(leases=leases, scope_id='scope')
     driver._graph = NS(nodes=(NS(occurrence_id='fold', kernel=NS(kind='reduce',
         inputs=(NS(requirement='finite_complete'),),
@@ -47,13 +59,14 @@ def _driver(monkeypatch, *, peers=1):
 
 
 def _wait(driver, *, generation=1, sequence=1, occurrence='fold', worker='worker-0',
-          partition='p0', boot=None):
+          partition='p0', boot=None, work_id=None, epoch=1):
     from demiflow.execution.contracts.dataflow import WorkerEvent
     event = WorkerEvent(schema='demiflow.dataflow_event.v3', kind='checkpoint_wait',
         operation_id='1' * 64, run_id='run', attempt=1, fence='fence',
         allocation_id=worker, boot_id=boot or driver._scheduler.leases[worker].boot_id,
         plan_revision=0, scope_id='scope', controller_epoch=1,
         payload_ref=None,
+        work_id=work_id or driver._endpoints[worker]._work_binding[0], assignment_epoch=epoch,
         payload={'activity_generation': generation, 'sequence': sequence,
                  'partition_id': partition, 'occurrence_id': occurrence})
     driver._update_checkpoint_wait_clock()
@@ -120,10 +133,12 @@ def test_finite_business_never_extends_original_run_deadline(monkeypatch):
         driver._check_stop()
 
 
-@pytest.mark.parametrize('damage', ['boot', 'partition', 'occurrence', 'capability', 'port', 'generation'])
+@pytest.mark.parametrize('damage', ['boot', 'partition', 'occurrence', 'capability', 'port', 'generation', 'work', 'epoch'])
 def test_wait_evidence_is_bound_to_real_sealed_worker(monkeypatch, damage):
     driver, _ = _driver(monkeypatch)
     kwargs = {}
+    if damage == 'work': kwargs['work_id'] = 'f' * 64
+    if damage == 'epoch': kwargs['epoch'] = 2
     if damage == 'boot': kwargs['boot'] = 'different-boot'
     if damage == 'partition': kwargs['partition'] = 'different-partition'
     if damage == 'occurrence': kwargs['occurrence'] = 'undeclared'
@@ -228,6 +243,7 @@ def test_busy_event_uses_original_bounded_wire_and_activation_queue(monkeypatch)
     endpoint = object.__new__(_EndpointBase)
     endpoint._assignment = event
     endpoint._allocation_id, endpoint._boot_id = event.allocation_id, event.boot_id
+    endpoint._work_binding = (event.work_id, event.assignment_epoch)
     endpoint._events = deque()
     endpoint._services = NS(bounds=budget)
     endpoint._early_event(event)
