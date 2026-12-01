@@ -118,7 +118,7 @@ def test_preflight_and_real_factory_preserve_full_errors_and_order(
 
 @pytest.mark.parametrize('kind', [
     'embeddings', 'map_search_web', 'lookup', 'MapBatchesOp',
-    'read_object', 'admit', 'cache', 'WriteOp', 'MapOp', 'prompt',
+    'admit', 'cache', 'WriteOp', 'MapOp', 'prompt',
 ])
 def test_preflight_returns_none_and_real_factory_keeps_its_original_target(kind):
     from demiflow.data.dataflow_operation import NativeOperation
@@ -150,7 +150,7 @@ def test_relational_preflight_retains_original_port_multiplicity_refusal():
 
 
 @pytest.mark.parametrize('kind', ['fetch', 'raw_fetch', 'enqueue', 'queue_produce', 'ack_queue',
-                                 'queue_ack', 'save_lance', 'search_web','prepend','run_stream'])
+                                 'queue_ack', 'save_lance', 'search_web','prepend','run_stream', 'read_object', 'read_local_object'])
 def test_retired_domain_names_reject_at_the_same_pure_preflight(kind):
     from demiflow.planning.dataflow_declaration import validate_native_operation
     from demiflow.execution.executors.dataflow_api import make_native_operation
@@ -159,3 +159,25 @@ def test_retired_domain_names_reject_at_the_same_pure_preflight(kind):
         with pytest.raises(DataflowError) as raised:
             function(kind, {}, bindings={})
         assert raised.value.code == 'UNSUPPORTED_CAPABILITY'
+
+
+def test_local_content_fetch_keeps_passive_common_factory_and_explicit_root(tmp_path, monkeypatch):
+    from demiflow import data
+    from demiflow.collect import FetchPolicy, LocalSource
+    from demiflow.collect.fetch_declaration import FetchFactory, FetchDeclaration
+    from demiflow.data.plan import MapOp
+    source = tmp_path / 'not-opened'
+    def forbidden(*args, **kwargs):
+        raise AssertionError('declaration constructed a business factory')
+    monkeypatch.setattr(FetchFactory, '__new__', forbidden)
+    declared = data.range(1).map_fetch(request='ref', output='fetched',
+        policy=FetchPolicy(local=LocalSource(str(source))), layout='bytes', max_bytes=4096)
+    operation, = declared._plan.operations
+    assert type(operation) is MapOp
+    assert operation.callable.target is FetchFactory
+    specification, = operation.callable.constructor_args
+    assert type(specification) is FetchDeclaration
+    assert specification.request_field == 'ref' and specification.output == 'fetched'
+    assert specification.policy.local.root == str(source)
+    assert specification.layout == 'bytes' and specification.max_bytes == 4096
+    assert not source.exists()
