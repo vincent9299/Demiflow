@@ -15,7 +15,7 @@ import os
 import subprocess
 import sys
 import types
-from dataclasses import asdict, replace
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -28,7 +28,7 @@ assert Path(demiflow.__file__).resolve().is_relative_to(WORKTREE), demiflow.__fi
 
 
 from demiflow.execution.contracts.dataflow import (  # noqa: E402
-    ArtifactRef, Bounds, CompiledDataflow, CutContribution, DataflowGraph, DriverServices,
+    ArtifactRef, Bounds, CompiledDataflow, DataflowGraph, DriverServices,
     ExchangeSpec, GraphEdge, GraphNode, KernelSpec, LoadedProgram, PhysicalDataflow,
     ProgramDeclaration, Record, RecoveryImage, ResidencyPlan, RuntimePolicy, RuntimeServices,
     SourceCursor, SourceSnapshot, SourceSplit, StageSpec, WorkerAssignment, WorkerLease,
@@ -41,10 +41,10 @@ from demiflow.execution.checkpoint import coordinator as ckpt  # noqa: E402
 from demiflow.execution.outputs import sinks  # noqa: E402
 from demiflow.execution.seal import plan as seal  # noqa: E402
 from demiflow.execution.checkpoint import commit as commit_module  # noqa: E402
-from demiflow.execution.contracts.recovery_contract import RunRef, SourcePosition, document, identifier, identity
+from demiflow.execution.contracts.recovery_contract import RunRef, SourcePosition, document, identity
 from demiflow.execution.pipeline.run_context import RunAction, RunContext  # noqa: E402
 from demiflow.execution.journal.run_journal import RunJournal  # noqa: E402
-from demiflow.data.datasink import Datasink, WriteContext  # noqa: E402
+from demiflow.data.datasink import Datasink  # noqa: E402
 from demiflow.data.plan import CallableSpec  # noqa: E402
 
 ACTION = "action-d"
