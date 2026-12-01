@@ -30,7 +30,7 @@ def metadata(subscription, extra=()):
     prepared = tuple((key, pending['coverage'], vars(pending['output']))
         for key, pending in subscription._prepared_outputs.items())
     return metadata_bytes((subscription._accepted_outputs, prepared,
-                           subscription._publication, extra))
+                           subscription._publication, subscription._replay_work, extra))
 
 
 def admit(subscription, extra=()):

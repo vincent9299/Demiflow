@@ -185,3 +185,67 @@ def range_part(part, *, start, end, store, bounds, schema_ref):
     forest = SegmentForest(store, bounds)
     append_range(forest, part, start=start, end=end, store=store, bounds=bounds, schema_ref=schema_ref)
     return dict(part, data_ref=asdict(forest.seal()), rows=forest.rows, bytes=forest.bytes)
+
+
+def verify_range(cumulative, original, *, start, store, bounds, schema_ref):
+    """Compare one current work's actual bounded rows against the ACKed tail.
+
+    Historical bodies before the selected tree range are never scanned. Two
+    original leaf readers share the same resident limit; no new material is
+    written and equal row counts alone never establish equality.
+    """
+    rows = original['rows']
+    if (type(start) is not int or not 0 <= start <= start + rows <= cumulative['rows']
+            or original['block_partition'] != cumulative['block_partition']):
+        raise DataflowError('FENCED', 'Confirmed output range changed its original layout or boundaries')
+    readers = []
+    def records(part, lo, hi):
+        root = ArtifactRef(**part['data_ref'])
+        verify_segment_head(store, root, bounds, rows=part['rows'], size=part['bytes'])
+        entries = (range_segments(store, root, bounds, start=lo, end=hi)
+                   if root.media_type == SEGMENTS_MEDIA else iter(((root, 0, part['rows']),)))
+        actual = 0
+        try:
+            for ref, offset, count in entries:
+                left, right = max(0, lo-offset), min(count, hi-offset)
+                if left >= right and count:
+                    continue
+                reader = _reader(store, bounds, ref, count, schema_ref)
+                readers.append(reader)
+                def workspace(size):
+                    if size + sum(item.buffered_bytes for item in readers if item is not reader) > bounds.max_resident_bytes:
+                        raise DataflowError('BUDGET_EXCEEDED', 'Confirmed output comparison exceeds its shared read workspace')
+                try:
+                    for index in range(count):
+                        reader.peek(check_workspace=workspace)
+                        value = reader.pop()
+                        if left <= index < right:
+                            actual += 1
+                            yield value
+                    try:
+                        reader.peek(check_workspace=workspace)
+                    except StopIteration:
+                        pass
+                    else:
+                        raise DataflowError('CORRUPT_ARTIFACT', 'Confirmed output leaf exceeds its original row count')
+                finally:
+                    reader.close()
+                    readers.remove(reader)
+            if actual != hi-lo:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Confirmed output leaf omits its original row range')
+        finally:
+            close = getattr(entries, 'close', None)
+            if close is not None:
+                close()
+    left, right = records(cumulative, start, start + rows), records(original, 0, rows)
+    try:
+        from itertools import zip_longest
+        missing = object()
+        for before, after in zip_longest(left, right, fillvalue=missing):
+            if before is missing or after is missing or before != after:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Confirmed work range differs from the original cumulative records')
+    except StopIteration as error:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Confirmed work range ended before its original boundary') from error
+    finally:
+        left.close()
+        right.close()

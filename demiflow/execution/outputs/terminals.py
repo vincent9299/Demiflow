@@ -395,6 +395,7 @@ class TerminalSubscription:
         self._transport_closed = False
         self._queue = deque()
         self._replay = None
+        self._replay_work = []
         self._read_rows = self._consumed_rows = 0
         self._publication = None
         self._drained_work = None
@@ -414,10 +415,13 @@ class TerminalSubscription:
             return self._transport.drain_releases(limit=self._bounds.max_pending_events)
         return 0
 
-    def restore(self, publication, *, store):
+    def restore(self, publication, *, store, work_outputs=()):
         from demiflow.execution.outputs.replay import PublishedRecordReader
         self._require_empty_reader()
+        from .confirmed_replay import prepare
+        work_ranges = prepare(self, publication, work_outputs, store=store)
         self._replay = PublishedRecordReader(publication, store=store, bounds=self._bounds)
+        self._replay_work = work_ranges
 
     def _require_empty_reader(self):
         if self.closed:
@@ -481,7 +485,8 @@ class TerminalSubscription:
 
     def _mark_drained(self):
         current = self._publication
-        if current is not None and current['eof'] and current['consumed'] == current['total']:
+        if (current is not None and current['eof'] and current['consumed'] == current['total']
+                and current.get('complete', True)):
             self._drained_work = current['work_id']
 
     def mark_consumed(self, count):
@@ -582,6 +587,11 @@ class TerminalSubscription:
         import time
         if type(max_records) is not int or max_records < 1 or type(deadline_ms) is not int or deadline_ms < 0:
             raise DataflowError('INVALID_CONTRACT', 'Terminal read needs positive row count and nonnegative deadline')
+        from .confirmed_replay import before_read, after_read
+        max_records = before_read(self, max_records)
+        if not max_records:
+            after_read(self)
+            return ()
         deadline = time.monotonic() + (deadline_ms or self._bounds.timeout_ms) / 1000
         self.drain_releases()
         from demiflow.execution.contracts.record_codec import decode_document, document_limit
@@ -615,6 +625,7 @@ class TerminalSubscription:
                             and unit.batch.num_rows - unit.index <= max_records
                             and (arrow := self._replay.pop_batch()) is not None):
                         self._record_read(arrow.batch.num_rows - arrow.index)
+                        after_read(self)
                         return (arrow,)
                     if admit is not None:
                         # A real pending unit proves there is a next row. For
@@ -716,6 +727,7 @@ class TerminalSubscription:
             from .arrow_rows import PublishedArrowRows
             self._record_read(sum(record.batch.num_rows - record.index
                 if isinstance(record, PublishedArrowRows) else 1 for record in records))
+            after_read(self)
             return tuple(records)
         finally:
             if self._live_block is not None:
