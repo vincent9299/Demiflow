@@ -29,12 +29,8 @@ FAKE_MODULE_NAMES = (
 )
 
 # Frozen E015/E016 admission facts (interfaces.pyi / dataflow_api).
-_ACTION_KINDS = frozenset({
-    "take", "take_all", "iter_rows", "iter_batches", "count",
-    "aggregate", "schema", "columns", "size_bytes", "materialize",
-    "write_datasink", "write_lance", "write_file", "run_stream",
-})
-_PROVIDER = {"local": "local", "ray": "ray_core"}
+_ACTION_KINDS = frozenset({'take', 'take_all', 'iter_rows', 'iter_batches', 'materialize', 'run'})
+_PROVIDER = {'local': 'local', 'ray_core': 'ray_core'}
 _MAX_DECLARATION_BYTES = 1024 * 1024
 
 

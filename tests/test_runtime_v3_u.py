@@ -86,7 +86,7 @@ def _reset_record(monkeypatch):
     real_make = dataflow_api.make_action_request
     def request(*args, **kwargs):
         recorded = recording.make_action_request(*args, **kwargs)
-        return real_make(*args, **kwargs) if kwargs.get("kind") == "run_stream" else recorded
+        return real_make(*args, **kwargs) if kwargs.get("kind") == "run" else recorded
     monkeypatch.setattr(dataflow_api, "make_action_request", request)
     for name in ("make_native_operation", "run_dataset_action"):
         monkeypatch.setattr(dataflow_api, name, getattr(recording, name))
@@ -190,22 +190,24 @@ def test_u002(monkeypatch, tmp_path):
         result = a.union(b)
         assert isinstance(result._source, UnionSource)
         assert len(result._source.inputs) == 2
-        # Removed backend guard: a non-local executor no longer pre-rejects union.
+        # Provider selection does not erase an explicitly bound execution scope.
         ra = _ray_ds([{"x": 1}])
         rb = Dataset(ra._source, ra._plan, ra._executor)
         assert isinstance(ra.union(rb)._source, UnionSource)
-        # Inputs are declarations; the terminal chooses the hosting provider.
         other = _ray_ds([{"x": 3}])
+        with pytest.raises(ValueError, match='same execution scope'):
+            a.union(other)
+        # Two port objects may prove the same original scope; not Python identity.
+        other._executor.declaration_scope = a._executor.declaration_scope
         mixed = a.union(other)
-        assert mixed._source.inputs[0].source is a._source
         assert mixed._source.inputs[1].source is other._source
-        assert mixed._source.inputs[1].plan is other._plan
+        assert mixed._source.inputs[1].executor is other._executor
         assert mixed._executor is a._executor
-        # Leave the facade recording double and execute the actual Local engine.
         monkeypatch.undo()
-        assert mixed.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{"x": 1}, {"x": 3}]
-        with pytest.raises((TypeError, AttributeError)):
+        assert sorted(result.take_all(max_rows=2, max_bytes=65536), key=lambda row: row["x"]) == [{"x": 1}, {"x": 2}]
+        with pytest.raises(TypeError):
             a.union(object())
+
 
 
 # ---------------------------------------------------------------------------
@@ -398,12 +400,18 @@ def test_u016(tmp_path):
 # ---------------------------------------------------------------------------
 # U017 lookup
 # ---------------------------------------------------------------------------
-def test_u017():
+def test_u017(tmp_path):
     _bind()
-    result = _ds().lookup({"a": 1}, key="k")
-    assert isinstance(result, Dataset)
-    assert RECORD.native_kinds() == ["lookup"]
-    assert RECORD.native[0].bindings == {"key": "k"}
+    from demiflow.kv import SQLiteKV
+    store = SQLiteKV(tmp_path / 'values.sqlite', 'fixture')
+    result = _ds().map_lookup(store, on='k')
+    assert isinstance(result, Dataset) and _op_names(result) == ['MapOp']
+    assert RECORD.native_kinds() == ['lookup']
+    assert RECORD.native[0].configuration['on'] == ['k']
+    assert RECORD.native[0].bindings == {'output': 'matches'}
+    assert not (tmp_path / 'values.sqlite').exists()
+    assert not hasattr(Dataset, 'lookup')
+
 
 
 # ---------------------------------------------------------------------------
@@ -414,7 +422,7 @@ def test_u018(lance_uri):
     result = _ds().map_lookup({"uri": lance_uri, "version": 1}, on="k")
     assert isinstance(result, Dataset)
     assert RECORD.native_kinds() == ["lookup"]
-    assert RECORD.native[0].configuration["on"] == "k"
+    assert RECORD.native[0].configuration["on"] == ["k"]
 
 
 # ---------------------------------------------------------------------------
@@ -446,8 +454,17 @@ def test_u020(tmp_path):
 # ---------------------------------------------------------------------------
 def test_u021(tmp_path):
     _bind()
-    from compile_contract_corpus import Context
-    result=_ds().map_search_web(requests='request',output='o',session=Context(tmp_path).web())
+    from demiflow.collect import SearchConfig
+    from demiflow.collect.session import WebSession
+    engine = {'name': 'alpha', 'module': 'tests.native_search_fixtures.adapter',
+              'revision': 'fixture-v1', 'base_url': 'http://127.0.0.1:1/alpha',
+              'enable_http': True, 'weight': 1}
+    session = WebSession(cache_path=tmp_path / 'web-cache.sqlite',
+                         object_directory=tmp_path / 'web-objects',
+                         search=SearchConfig(engines=(engine,), language='en',
+                             host_interval_s=0, workers=1, max_bytes=65536, max_results=8))
+    result=_ds().map_search_web(requests='request',output='o',session=session)
+    assert not (tmp_path / 'web-cache.sqlite').exists()
     assert isinstance(result,Dataset)
     assert RECORD.native_kinds()==['map_search_web']
     assert RECORD.native[0].bindings=={'requests':'request'}
@@ -569,18 +586,21 @@ def test_u030(lance_uri):
 # ---------------------------------------------------------------------------
 # U031 run_stream
 # ---------------------------------------------------------------------------
-def test_u031():
+def test_u031(tmp_path):
     _bind()
-    # Kept retired-checkpoint guard fires before any declaration.
-    with pytest.raises(RecoveryContractError, match="checkpoint mode is retired"):
-        _ds().run_stream(checkpoint="x")
-    assert RECORD.native == []
-    # Removed public-entry backend guard: the run_stream declaration is emitted
-    # and the plan drives to completion through the unified entry (local lambda).
-    stats = _ds([{"x": 1}, {"x": 2}]).map(lambda r: r, concurrency=1).run_stream()
-    assert ("run_stream", {"action": "run_stream"}) in [
-        (op.kind, op.configuration) for op in RECORD.native]
-    assert stats.emitted == 2
+    from demiflow.execution import RunContext
+    from demiflow.execution.contracts.dataflow import RunResult
+    with pytest.raises(AttributeError):
+        _ds().run_stream
+    with pytest.raises(TypeError, match='checkpoint'):
+        _ds().run(checkpoint='x')
+    assert RECORD.native == [] and RECORD.requests == []
+    with RunContext.start(tmp_path / 'run') as run:
+        result = _ds([{'x': 1}, {'x': 2}]).map(lambda row: row).run()
+        assert isinstance(result, RunResult) and result.run_ref == run.ref
+        assert result.completion == 'source_exhausted' and result.committed_output_rows == 2
+    assert RECORD.request_kinds() == ['run'] and RECORD.native_kinds() == []
+
 
 
 # ---------------------------------------------------------------------------
@@ -734,10 +754,12 @@ def test_u041():
 # ---------------------------------------------------------------------------
 def test_u042():
     _bind()
-    RECORD.results["schema"] = pa.schema([("x", pa.int64())])
-    _ds().schema()
-    assert RECORD.request_kinds() == ["schema"]
-    assert RECORD.last_request().arguments == {"fetch_if_missing": True}
+    schema = data.from_arrow(pa.table({'x': [1]})).schema()
+    assert schema.equals(pa.schema([('x', pa.int64())]))
+    assert RECORD.request_kinds() == []
+    with pytest.raises(TypeError):
+        _ds().schema(fetch_if_missing=True)
+
 
 
 # ---------------------------------------------------------------------------
@@ -745,9 +767,10 @@ def test_u042():
 # ---------------------------------------------------------------------------
 def test_u043():
     _bind()
-    RECORD.results["columns"] = ["x"]
-    assert _ds().columns() == ["x"]
-    assert RECORD.request_kinds() == ["columns"]
+    dataset = data.from_arrow(pa.table({'x': [1]}))
+    assert dataset.schema().names == ['x']
+    assert not hasattr(dataset, 'columns') and RECORD.requests == []
+
 
 
 # ---------------------------------------------------------------------------
@@ -755,12 +778,12 @@ def test_u043():
 # ---------------------------------------------------------------------------
 def test_u044():
     _bind()
-    RECORD.results["columns"] = ["x"]
-    _ds().require_columns(["x"])
-    assert RECORD.request_kinds() == ["columns"]
-    assert RECORD.last_request().arguments == {"fetch_if_missing": True}
-    with pytest.raises(ValueError):
-        _ds().require_columns(["missing"])
+    dataset = data.from_arrow(pa.table({'x': [1]}))
+    data.require('x' in dataset.schema().names, 'Missing x')
+    with pytest.raises(ValueError, match='Missing field'):
+        data.require('missing' in dataset.schema().names, 'Missing field')
+    assert not hasattr(dataset, 'require_columns') and RECORD.requests == []
+
 
 
 # ---------------------------------------------------------------------------
@@ -768,28 +791,40 @@ def test_u044():
 # ---------------------------------------------------------------------------
 def test_u045():
     _bind()
-    RECORD.results["size_bytes"] = 10
-    assert _ds().size_bytes() == 10
-    assert RECORD.request_kinds() == ["size_bytes"]
+    assert not hasattr(_ds(), 'size_bytes')
+    assert RECORD.requests == []  # No implicit scan/count hidden in metadata lookup.
+
 
 
 # ---------------------------------------------------------------------------
 # U046 stats (executor diagnostic, not a registered terminal)
 # ---------------------------------------------------------------------------
-def test_u046():
+def test_u046(tmp_path):
     _bind()
-    text = _ds().stats()
-    assert isinstance(text, str)
-    assert RECORD.requests == []  # diagnostics never route through the action facade
+    from demiflow.execution import RunContext
+    with RunContext.start(tmp_path / 'run') as run:
+        pass
+    value = run.report(detail='summary')
+    assert value['native_facts']['actions'] == {}
+    assert not hasattr(_ds(), 'stats') and RECORD.requests == []
+
 
 
 # ---------------------------------------------------------------------------
 # U047 execution_metadata (executor diagnostic, not a registered terminal)
 # ---------------------------------------------------------------------------
-def test_u047():
+def test_u047(tmp_path, monkeypatch):
     _bind()
-    _ds().execution_metadata()
-    assert RECORD.requests == []
+    from demiflow.execution import RunContext
+    with RunContext.start(tmp_path / 'run') as run:
+        pass
+    before = (run.directory / 'run.sqlite').read_bytes()
+    monkeypatch.setattr(run.journal, '_connection', lambda *a, **kw: pytest.fail('Report opened writer'))
+    value = run.report(detail='full')
+    assert value['observations'] == []
+    assert (run.directory / 'run.sqlite').read_bytes() == before
+    assert not hasattr(_ds(), 'execution_metadata') and RECORD.requests == []
+
 
 
 # ---------------------------------------------------------------------------
@@ -808,80 +843,88 @@ def test_u048():
 # ---------------------------------------------------------------------------
 def test_u049():
     _bind()
-    from demiflow.data.datasink import Datasink, WriteResult
-
+    from demiflow.data.datasink import Datasink
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
     class Sink(Datasink):
+        sink_id = 'fixture'
         def recovery_identity(self):
-            return {"target": "fixture"}
+            return {'target': 'fixture'}
+        def write(self, blocks, context):
+            raise AssertionError('Declaration started external write')
+    target = Sink()
+    declared = _ds().write(target, mode='write')
+    assert _op_names(declared)[-1] == 'WriteOp'
+    assert declared._plan.operations[-1].target is target
+    assert RECORD.request_kinds() == [] and not hasattr(Dataset, 'write_datasink')
+    with pytest.raises((DataflowError, RecoveryContractError), match='identity|Datasink|target'):
+        _ds().write(object(), mode='write')
 
-    RECORD.results["write_datasink"] = WriteResult(written_rows=1, failed_rows=0, blocks_written=1, target="fixture")
-    assert _ds().write_datasink(Sink()) is None
-    assert RECORD.request_kinds() == ["write_datasink"]
-    assert isinstance(RECORD.last_request().sink, Sink)
-    # A sink without recovery_identity fails closed (kept guard).
-    with pytest.raises(RecoveryContractError, match="recovery_identity"):
-        _ds().write_datasink(object())
 
 
 # ---------------------------------------------------------------------------
 # U050 write_lance
 # ---------------------------------------------------------------------------
-def test_u050(lance_uri):
+def test_u050(tmp_path, monkeypatch):
     _bind()
-    schema = pa.schema([("x", pa.int64())])
-    committed = LanceWriteReceipt(request_hash="h", uri=lance_uri, expected_version=None,
-                                  committed_version=1, input_rows=1, written_rows=1,
-                                  schema_hash="s", status="committed")
-    RECORD.results["write_lance"] = committed
-    assert _ds().write_lance(lance_uri, schema=schema) is None
-    request = RECORD.last_request()
-    assert request.kind == "write_lance"
-    assert request.programs[0].kind == "sink"
-    assert request.programs[0].value.uri == committed.uri
-    # return_receipt surfaces the real receipt.
-    assert _ds().write_lance(lance_uri, schema=schema, return_receipt=True) is committed
-    # Indeterminate commit raises LanceWriteError, never silently retries.
-    RECORD.results["write_lance"] = LanceWriteReceipt(
-        request_hash="h", uri=lance_uri, expected_version=None, committed_version=None,
-        input_rows=1, written_rows=None, schema_hash="s", status="indeterminate",
-        error=make_error(module="m", type_name="T", message="m"))
-    with pytest.raises(LanceWriteError):
-        _ds().write_lance(lance_uri, schema=schema)
+    from demiflow.lance.model import LanceWriteSpec
+    from demiflow.execution import RunContext
+    from demiflow.execution.contracts.recovery_contract import UnresolvedCommit
+    from demiflow.execution.outputs.lance_sink import LanceSink
+    # Leave the recording facade for an actual original ACK/native receipt.
+    monkeypatch.undo()
+    target = str(tmp_path / 'written.lance')
+    with RunContext.start(tmp_path / 'confirmed') as run:
+        declared = _ds([{'x': 1}]).write(LanceWriteSpec(target, mode='create'), mode='create')
+        assert not Path(target).exists()
+        result = declared.run()
+    receipt, = result.write_receipts.values()
+    from demiflow.execution.contracts.dataflow import thaw_json
+    fact = run.journal.execution_commit(receipt['commit_id'])
+    assert fact['status'] == 'acked'
+    assert thaw_json(receipt) == fact['receipts'][receipt['sink_id']]
+    assert receipt['data']['status'] == 'committed'
+    assert receipt['data']['committed_version'] == 1
+    assert lance.dataset(target, version=1).to_table().to_pylist() == [{'x': 1}]
+    calls = []
+    def unknown(self, prepared, context, **kwargs):
+        calls.append(context.commit_id)
+        raise UnresolvedCommit('publication outcome unknown')
+    monkeypatch.setattr(LanceSink, 'commit', unknown)
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    with pytest.raises(DataflowError, match='UNKNOWN_EFFECT') as failed:
+        with RunContext.start(tmp_path / 'unknown') as unresolved:
+            _ds([{'x': 1}]).write(LanceWriteSpec(str(tmp_path / 'unknown.lance'), mode='create'),
+                                  mode='create').run()
+    assert failed.value.code == 'UNKNOWN_EFFECT' and not failed.value.retryable
+    assert len(calls) == 1 and not Path(tmp_path / 'unknown.lance').exists()
+    # Other earlier source/cut ACKs are legal; only this write scope is unknown.
+    assert unresolved.journal.execution_commit(calls[0])['status'] != 'acked'
+    assert not hasattr(Dataset, 'write_lance')
+
 
 
 # ---------------------------------------------------------------------------
 # U051 write_parquet
 # ---------------------------------------------------------------------------
 def test_u051(tmp_path):
-    _bind()
-    from demiflow.data.datasink import WriteResult
-    RECORD.results["write_file"] = WriteResult(written_rows=1, failed_rows=0, blocks_written=1, target="t")
-    assert _ds().write_parquet(str(tmp_path / "o.parquet")) is None
-    request = RECORD.last_request()
-    assert request.kind == "write_file"
-    assert request.arguments["format"] == "parquet"
+    _assert_file_write_declaration(tmp_path, 'parquet')
+
 
 
 # ---------------------------------------------------------------------------
 # U052 write_json
 # ---------------------------------------------------------------------------
 def test_u052(tmp_path):
-    _bind()
-    from demiflow.data.datasink import WriteResult
-    RECORD.results["write_file"] = WriteResult(written_rows=1, failed_rows=0, blocks_written=1, target="t")
-    assert _ds().write_json(str(tmp_path / "o.json")) is None
-    assert RECORD.last_request().arguments["format"] == "json"
+    _assert_file_write_declaration(tmp_path, 'json')
+
 
 
 # ---------------------------------------------------------------------------
 # U053 write_csv
 # ---------------------------------------------------------------------------
 def test_u053(tmp_path):
-    _bind()
-    from demiflow.data.datasink import WriteResult
-    RECORD.results["write_file"] = WriteResult(written_rows=1, failed_rows=0, blocks_written=1, target="t")
-    assert _ds().write_csv(str(tmp_path / "o.csv")) is None
-    assert RECORD.last_request().arguments["format"] == "csv"
+    _assert_file_write_declaration(tmp_path, 'csv')
+
 
 
 # ---------------------------------------------------------------------------
@@ -904,7 +947,19 @@ def test_u054():
 # ---------------------------------------------------------------------------
 def test_u055():
     _bind()
-    handle = _Handle([{"x": 1}])
+    handle = _Handle([{'x': 1}])
     md = MaterializedDataset(MaterializedSource(handle, 1), LogicalPlan(), _ds()._executor)
-    assert md.num_blocks() == 7
-    assert RECORD.requests == []  # handle delegation, not an action facade call
+    assert not hasattr(md, 'num_blocks')
+    assert not handle.released and RECORD.requests == []
+
+
+
+def _assert_file_write_declaration(tmp_path, kind):
+    _bind()
+    from demiflow.data import FileWriteTarget
+    target = FileWriteTarget(kind, str(tmp_path / ('output.' + kind)))
+    declared = _ds().write(target, mode='create')
+    assert _op_names(declared)[-1] == 'WriteOp'
+    assert declared._plan.operations[-1].target is target
+    assert RECORD.request_kinds() == [] and not Path(target.path).exists()
+    assert not hasattr(Dataset, 'write_' + kind)
