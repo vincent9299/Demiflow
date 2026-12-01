@@ -191,7 +191,7 @@ def stream(app_server, resource, tmp_path, *, rows=None, environment=None, setti
     options = {'codex_agent': {'bin': str(binary), **(settings or {})}, 'timeout_s': timeout}
     assert journal is False, 'Dataset uses the single run-owned journal'
     storage = {}
-    return data.from_items(rows if rows is not None else [{'item': 'question', 'resources': {'D1': resource}}]).agentmap_async(
+    return data.from_items(rows if rows is not None else [{'item': 'question', 'resources': {'D1': resource}}]).map_agent(
         'enrich', config=configured_agent(PACK, environment or OperatorEnvironment(resources='resources', runtime='codex'), options),
         inputs={'payload': 'item'}, output='answer',
         call_output='call', error_output='error', concurrency=concurrency, options=storage, max_requests=limit, **kwargs)
@@ -462,7 +462,7 @@ def test_images_and_business_schema_are_passed_to_codex(app_server, resource, tm
     monkeypatch.setenv('DF_TEST_CODEX_MODE', 'direct')
     pack = PACK.replace('{{ payload | json }}', '{{ payload | json }}\n      {{ images | numbered_image }}')
     image = 'data:image/png;base64,aGVsbG8='
-    ds = data.from_items([{'item': 'q', 'pixels': [image], 'resources': {}}]).agentmap_async(
+    ds = data.from_items([{'item': 'q', 'pixels': [image], 'resources': {}}]).map_agent(
         'enrich', config=configured_agent(pack, OperatorEnvironment(resources='resources', runtime='codex'),
             {'codex_agent': {'bin': str(app_server[0])}, 'timeout_s': 4}),
         inputs={'payload': 'item', 'images': 'pixels'}, output='answer', max_requests=1)
@@ -621,7 +621,7 @@ def test_native_image_files_match_attachment_order(app_server, tmp_path, monkeyp
     monkeypatch.setenv('DF_TEST_CODEX_MODE', 'artifact')
     pack = PACK.replace('{{ payload | json }}', '{{ payload | json }}\n      {{ images | numbered_image }}')
     images = ['data:image/png;base64,' + base64.b64encode(raw).decode() for raw in (b'first', b'second')]
-    ds = data.from_items([{'item': 'text material precedes images', 'pixels': images}]).agentmap_async(
+    ds = data.from_items([{'item': 'text material precedes images', 'pixels': images}]).map_agent(
         'enrich', config=configured_agent(pack, OperatorEnvironment(runtime='codex', operators=()),
             {'codex_agent': {'bin': str(app_server[0]), **artifact_settings(tmp_path)}, 'timeout_s': 4}),
         inputs={'payload': 'item', 'images': 'pixels'}, output='answer', max_requests=1)

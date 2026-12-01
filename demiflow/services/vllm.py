@@ -136,7 +136,7 @@ def _service_command(spec, model, root):
 
 
 class VLLMService:
-    """A deferred service declaration for map_prompt_async / map_embeddings.
+    """A deferred service declaration for map_prompt / map_embeddings.
 
     ``config`` is copied and normalized by :func:`vllm_config`. ``root`` resolves
     local paths and the cooperative GPU/port lock directory. Use the same root

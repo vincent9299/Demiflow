@@ -1,4 +1,4 @@
-"""Operator calls inside a single agentmap_async row.
+"""Operator calls inside a single map_agent row.
 
 An environment is a declaration on the existing model node, not a Dataset or
 executor. Structured calls validate row-scoped arguments and invoke the SAME
@@ -43,7 +43,7 @@ def _error(code, message):
 
 def validate_agent_prompt(business_prompt):
     if business_prompt.response_format == 'text':
-        raise ValueError('agentmap_async requires a JSON business response schema')
+        raise ValueError('map_agent requires a JSON business response schema')
     if {STATE, TOOL_IMAGES} & set(business_prompt.template.arguments):
         raise ValueError('Reserved environment template variable')
 

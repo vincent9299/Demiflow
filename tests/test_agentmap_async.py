@@ -50,7 +50,7 @@ def agent(rows, environment=None, *, pack=PACK, agent_config=None, **kwargs):
     options = dict(kwargs.pop('options', {}) or {})
     storage = {key: options.pop(key) for key in tuple(options)
                if key in ('sqlite_journal', 'journal_dir', 'offline_store', 'offline_dir')}
-    return data.from_items(rows).agentmap_async('enrich', config=configured_agent(pack, environment, options),
+    return data.from_items(rows).map_agent('enrich', config=configured_agent(pack, environment, options),
         inputs={'payload': 'item'}, output='answer', call_output='call', error_output='error',
         options=storage, **kwargs)
 
@@ -477,7 +477,7 @@ def test_offline_repair_read_final_with_images_and_output_mapping(server, resour
     ctx = DataAPI()
     def run():
         return collect(ctx.from_items([{'item': 'question', 'resources': {'D1': resource}, 'pixels': [picture]}])
-            .agentmap_async('enrich', config=configured_agent(pack, OperatorEnvironment(resources='resources')),
+            .map_agent('enrich', config=configured_agent(pack, OperatorEnvironment(resources='resources')),
                 inputs={'payload': 'item', 'pictures': 'pixels'}, outputs={'result': 'verdict'},
                 call_output='call', error_output='error', max_requests=0,
                 options={'offline_store': {'path': str(tmp_path / 'calls.sqlite')}}))[0]

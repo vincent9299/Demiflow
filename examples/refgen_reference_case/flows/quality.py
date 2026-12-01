@@ -24,7 +24,7 @@ def run(*, sources: dict, object_root: str, output_root: str, max_images: int = 
     reviewed = (images.read_object(reference='image', output='pixels', root=str(objects), max_bytes=65536,
                                    error_output='read_error', label='读取待审核图片')
         .map(op.quality_input, label='准备质量审核输入')
-        .map_prompt_async(name, config=pack, inputs={'payload':'payload', 'images':'images'},
+        .map_prompt(name, config=pack, inputs={'payload':'payload', 'images':'images'},
             output='quality_answer', call_output='quality_call', error_output='quality_error', when=op.has_images,
             max_requests=max_images, concurrency=1, queue_depth=1,
             options={'trust_env':False, 'timeout_s':15, 'max_request_bytes':524288,

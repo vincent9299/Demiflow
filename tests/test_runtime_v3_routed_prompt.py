@@ -63,7 +63,7 @@ def _pipeline(rows, *, total=8, routes=None, concurrency=2, error_output='error'
         routes = {name: {'concurrency': 1, 'max_requests': total} for name in ('a', 'b')}
     routes = {name: {'config': parse_prompt_pack(PACK.replace('local-fixture', name)), **settings}
               for name, settings in routes.items()}
-    return data.from_items(rows).map_prompt_async('enrich', config=parse_prompt_pack(PACK),
+    return data.from_items(rows).map_prompt('enrich', config=parse_prompt_pack(PACK),
         inputs={'payload': 'item'}, output='answer', error_output=error_output, call_output='call',
         routes=routes, route='route', isolate_route_failures=True, concurrency=concurrency,
         max_requests=total, queue_depth=1,

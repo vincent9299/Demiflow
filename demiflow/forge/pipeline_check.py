@@ -104,7 +104,7 @@ def _layout(report):
                 operators.add((filename, callback['line']))
             else:
                 issues.append(diagnostic('DF-01', module, '无法确认算子定义位置。', status='incomplete'))
-        if node['api'].rsplit('.', 1)[-1] in {'map_prompt', 'map_prompt_async', 'agentmap_async'}:
+        if node['api'].rsplit('.', 1)[-1] in {'map_prompt', 'map_agent'}:
             prompts.update((resource['path'], None) for resource in node['source_resources'])
     inspected, violations = check_layout(changed=(path,), operators=sorted(operators), prompts=sorted(prompts))
     return inspected | {path}, issues + violations
@@ -413,7 +413,7 @@ def _check(root, view, paths, entry, params, reference, table_resolver, table_de
                 continue
             visited_sources.update(dependencies)
             for node in report['nodes']:
-                if node['api'].rsplit('.', 1)[-1] == 'agentmap_async':
+                if node['api'].rsplit('.', 1)[-1] == 'map_agent':
                     agent_configs.update(r['path'] for r in node['source_resources'] if r['kind'] == 'config')
             checked.append(candidate)
             native.extend({**d, 'entry': candidate, 'params': param} for d in report['diagnostics'])

@@ -111,7 +111,7 @@ def build_model_factory(operation: LogicalOp, *, program_ref: ArtifactRef | None
 
 def lower_prompt_declaration(operation: LogicalOp, declaration, *, program_ref: ArtifactRef | None,
                              bounds: Bounds) -> KernelSpec:
-    """Lower a validated prompt-factory declaration (map_prompt_async, agentmap_async, typed prompt).
+    """Lower a validated prompt-factory declaration (map_prompt, map_agent, typed prompt).
 
     The declaration carries the native operation and the actor settings. The model
     kernel is the one build_model_factory freezes; concurrency, the caught

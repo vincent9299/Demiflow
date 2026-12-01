@@ -304,6 +304,7 @@ class AsyncMapOp(LogicalOp):
     label: str | None = None
     hard_timeout: float | None = None   # 单行硬超时；超时计 miss（活性层）
     execution: str = "inline"          # thread: 同步阻塞 fn，由本级专用线程池执行
+    native_options: NativeOptions | None = field(default=None, kw_only=True)
     node_concurrency: int | None = field(default=None, kw_only=True)
     concurrency_group: str | None = field(default=None, kw_only=True)
     _execution_token: str | None = field(default=None, repr=False, compare=False, kw_only=True)

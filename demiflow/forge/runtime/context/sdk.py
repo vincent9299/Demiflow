@@ -35,7 +35,7 @@ DATASET = 'demiflow.data:Dataset.'
 ESSENTIAL = ('demiflow.data:read_lance', 'demiflow.data:from_items', 'demiflow.data:range', *(
     DATASET + method for method in (
         'map', 'map_async', 'filter', 'select_columns', 'join', 'union',
-        'map_prompt', 'map_prompt_async', 'agentmap_async',
+        'map_prompt', 'map_agent',
         'materialize', 'take', 'take_all', 'iter_rows', 'iter_batches', 'count', 'write', 'run', 'schema',
     )
 ))
@@ -72,19 +72,15 @@ _RELATED_CONTRACT_SEEDS: dict[str, tuple[str, ...]] = {
     'MaterializedDataset.reduce_by_key': (
         'ReducerContext', 'ReduceSpec', 'AggregateFnV2',
     ),
-    'Dataset.map_prompt_async': (
-        'PromptPack', 'PromptDefinition', 'PromptModel',
-        'OperatorLLMRequest', 'OperatorLLMResponse', 'ObjectRef',
-        'VLLMService', 'ManagedHTTPService',
-    ),
-    'MaterializedDataset.map_prompt_async': (
-        'PromptPack', 'PromptDefinition', 'PromptModel',
-        'OperatorLLMRequest', 'OperatorLLMResponse', 'ObjectRef',
-        'VLLMService', 'ManagedHTTPService',
-    ),
     'Dataset.map_prompt': (
         'PromptPack', 'PromptDefinition', 'PromptModel',
-        'OperatorLLMRequest', 'OperatorLLMResponse',
+        'OperatorLLMRequest', 'OperatorLLMResponse', 'ObjectRef',
+        'VLLMService', 'ManagedHTTPService',
+    ),
+    'MaterializedDataset.map_prompt': (
+        'PromptPack', 'PromptDefinition', 'PromptModel',
+        'OperatorLLMRequest', 'OperatorLLMResponse', 'ObjectRef',
+        'VLLMService', 'ManagedHTTPService',
     ),
     'Dataset.aggregate': (
         'AggregateFnV2', 'Count', 'Sum', 'Mean', 'Min', 'Max', 'Std', 'AbsMax',
@@ -108,10 +104,10 @@ _CALLBACK_PORT_HINTS: dict[tuple[str, str], str] = {
         'reducer(accumulator, row, **fn_kwargs) -> accumulator：按分组键保序折叠行；'
         '返回非 None 最终累加器作为输出记录。'
     ),
-    ('Dataset.map_prompt_async', 'when'): (
+    ('Dataset.map_prompt', 'when'): (
         'when(row) -> bool：可选逐行谓词；返回 False 的行跳过模型请求并透传原字段。'
     ),
-    ('MaterializedDataset.map_prompt_async', 'when'): (
+    ('MaterializedDataset.map_prompt', 'when'): (
         'when(row) -> bool：可选逐行谓词；返回 False 的行跳过模型请求并透传原字段。'
     ),
 }
@@ -759,7 +755,7 @@ def _related_public_contracts(symbol_id: str, item: dict, catalog: dict, by_id: 
     contracts: list[dict] = []
     remaining = budget_bytes
 
-    # 4. Native callable port specifications (e.g. `reducer` on reduce_by_key, `when` on map_prompt_async).
+    # 4. Native callable port specifications (e.g. `reducer` on reduce_by_key, `when` on map_prompt).
     for port in ports:
         if not isinstance(port, dict) or not port.get('name'):
             continue

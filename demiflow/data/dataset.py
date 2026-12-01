@@ -1020,7 +1020,7 @@ class Dataset:
         return Dataset(self._source, self._plan.append(operation), self._executor,
                        self._stages + (owner,) if is_actor else self._stages)
 
-    def map_prompt(
+    def _prompt_operation(
         self,
         prompt: str,
         *,
@@ -1033,86 +1033,8 @@ class Dataset:
         max_requests: int | None = None,
         backend_options=None,
         concurrency: int = 1, node_concurrency: int | None = None, concurrency_group: str | None = None,
-    ) -> "Dataset":
-        """Append a model node with its own configuration and request budget.
-
-        ``config`` is a PromptPack or an actual YAML path, not a registered alias.
-        Relative paths use the execution resource directory (cwd for plain scripts).
-        ``options`` applies only to this node, in both sync and async execution.
-        ``max_requests`` caps new provider requests by this node across its rows,
-        workers and schema retries. Replays do not consume requests. Declaring
-        another node creates an independent budget, even for the same prompt.
-
-        The file must use ``demiflow_prompt_pack_v2``. This minimal generic
-        example is valid (business prompt text and model values must still come
-        from the current Goal)::
-
-            schema_version: demiflow_prompt_pack_v2
-            prompts:
-              example:
-                version: example-v1
-                model:
-                  name: user-provided-model-name
-                  transport: openai_compatible
-                  base_url_env: MODEL_BASE_URL
-                  api_key_env: MODEL_API_KEY
-                schema_retries: 1
-                response_schema:
-                  type: object
-                  additionalProperties: false
-                  required: [result]
-                  properties:
-                    result: {type: string}
-                template: |
-                  Structured input:
-                  {{ payload | json }}
-                  Image:
-                  {{ image | image }}
-
-        Each prompt has exactly ``version``, ``model``, ``response_schema``,
-        optional ``schema_retries``, and ``template``. ``template`` is a
-        non-empty YAML string, not an OpenAI role/content list. Placeholder
-        forms are ``{{ name }}`` or ``{{ name | text }}`` for text/scalars,
-        ``{{ name | json }}`` for strict JSON, and ``{{ name | image }}`` for
-        image bytes with detectable PNG/JPEG/GIF/WebP type, data-image URLs,
-        HTTP(S) URLs, ``ImageValue``, or a sequence of image values. Parts are
-        emitted in template order. ``{{ name | numbered_image }}`` accepts the
-        same image values and puts ``Image 1:``, ``Image 2:``, etc. directly
-        before each image, so references need not rely on counting pictures.
-
-        A model requires ``name``, ``transport``, and ``api_key_env`` plus
-        exactly one of ``base_url`` and ``base_url_env``. Transport is
-        ``azure_openai`` or ``openai_compatible``. Azure requires
-        ``api_version``; OpenAI-compatible forbids it. Environment names match
-        ``[A-Z_][A-Z0-9_]*`` and configuration stores names, never secrets.
-
-        ``response_schema`` must have object root. Supported keywords are
-        ``type``, ``properties``, ``required``, ``additionalProperties``,
-        ``items``, ``minItems``, ``maxItems``, ``minLength``, ``maxLength``,
-        ``minimum``, ``maximum``, ``exclusiveMinimum``, ``exclusiveMaximum``,
-        ``enum``, ``const``, and ``format``; formats are ``date`` and
-        ``date-time``. Responses are
-        strict JSON and ``schema_retries`` is 0 or 1.
-
-        ``inputs`` maps template argument names to Dataset row field names and
-        must exactly cover all placeholders. Use exactly one of ``output`` and
-        ``outputs``. ``output`` is valid only for one required top-level
-        response property and writes that property's value, not the complete
-        response object. For multiple required properties, ``outputs`` maps
-        every response property name to its destination row field.
-
-        This transform executes on workers when a terminal action runs. More
-        than one action on a non-materialized Dataset may repeat model calls;
-        materialize before reuse when repetition is unintended.
-
-        ``temperature`` is sent only when given (finite, >= 0); the platform
-        never injects a default. It applies to HTTP transports only, merges into
-        ``options['request_options']`` and rejects a conflicting value there.
-
-        ``options={'cli': {...}}`` runs any local CLI as the model transport
-        instead of HTTP (the CLI manages its own login and credentials; same
-        options contract as ``map_prompt_async``, see its docstring).
-        """
+    ) -> OperatorLLMMapOp:
+        """Validate the original passive prompt value, without starting a client."""
         name = str(prompt or "").strip()
         if not name:
             raise TypeError("Dataset.map_prompt requires a non-empty prompt name")
@@ -1156,9 +1078,7 @@ class Dataset:
                            "outputs": dict(operation.outputs) if operation.outputs else None,
                            "max_requests": operation.max_requests},
             bindings=dict(operation.inputs))
-        return Dataset(
-            self._source, self._plan.append(operation), self._executor, self._stages,
-        )
+        return operation
 
     def search_vectors(
         self, *, query: str, output: str, uri: str, vector_column: str,
@@ -1333,7 +1253,7 @@ class Dataset:
     @_flow_api('prompt', datasets=('self',), execution='stream', effects=('network',),
                callable_ports=({'name': 'when', 'role': 'predicate', 'optional': True},),
                normalize=_normalize_prompt, resource_references=_prompt_resources, analyze=_analyze_prompt, version=2)
-    def map_prompt_async(
+    def map_prompt(
         self, prompt: str, *, config: str | Path | PromptPack,
         inputs: Mapping[str, str] | Sequence[str],
         output: Optional[str] = None, outputs: Optional[Mapping[str, str]] = None,
@@ -1343,93 +1263,41 @@ class Dataset:
         options: Mapping[str, Any] | None = None, temperature: float | None = None,
         max_requests: int | None = None,
         service=None, request_policy=None, token_budget=None,
-        routes=None, route=None, isolate_route_failures=False,
+        routes=None, route=None, isolate_route_failures=False, backend_options=None,
         node_concurrency: int | None = None, concurrency_group: str | None = None,
     ) -> "Dataset":
-        """Native streaming prompt actor, sharing map_prompt's prompt-pack contract.
+        """Declare one prompt computation per row using the common worker contract.
 
-        Same template, model, inputs/output(s), JSON schema and schema_retries.
-        A prompt-pack definition with response_format='image' uses the native
-        image backend and returns an ObjectRef instead of text/JSON. It requires
-        output (or outputs={'image': ...}), call_output, error_output and finite
-        max_requests. options declares object_store and
-        optional image_encoding/limits. Image concurrency is 1..8 (Diffusers 1),
-        queue_depth defaults to 1 and is at most 8. Transport, ordered image
-        inputs, exact request identity and service lifecycle are preserved.
-        Image output does not support routes, request policies, token budgets,
-        offline/Codex options or schema retries. See docs/image_generation.md.
-        Adds map_async worker/queue/error policies. Execute with supported native
-        terminals; materialize before later joins or lazy transforms. Recovery
-        belongs to RunContext rather than explicit checkpoint orchestration.
-        Configuration and limits belong to this node. Non-local executors
-        currently reject this async interface explicitly. HTTP is truly asynchronous; transport
-        errors are not silently retried. Repeated actions can repeat calls.
-        options={'offline_dir': ...} materializes the same model context
-        for external authors and validates submitted responses through this
-        actor. Missing responses produce PromptResponsePending; no HTTP call
-        or provider-budget reservation occurs in offline mode.
+        ``config`` is a PromptPack or YAML path relative to the execution resource
+        directory. ``inputs`` binds template arguments to row fields. Choose
+        ``output`` for a single response property or ``outputs`` for named
+        properties; existing fields pass through. ``when`` skips the request
+        while preserving the row. call_output/error_output add the configured
+        delivery/error values without replacing model output fields.
 
-        Request journals are not accepted. Managed execution checkpoints progress
-        at the downstream materialize boundary after committing output batches.
-        The actor only returns results; it never persists requests or responses.
-        Recovery may repeat an uncommitted batch. Unmanaged run_stream has no
-        automatic durable boundary and repeated actions may repeat model calls.
+        Text, structured JSON and image responses retain their original model
+        protocol. Image output requires bounded object_store options, output,
+        call_output, error_output and finite max_requests; its existing route,
+        transport and concurrency restrictions remain. CLI/offline transports
+        retain their explicit options and validation. ``temperature`` is sent
+        only when specified and must agree with request_options.
 
-        ``options={'stream': True}`` receives SSE internally and publishes one
-        complete, schema-validated response per row. Default False retains the
-        ordinary JSON request. One HTTP client/pool is shared by this node;
-        default max_connections equals concurrency. connect_timeout_s,
-        read_timeout_s (idle gap), write_timeout_s and pool_timeout_s are distinct
-        from timeout_s (total HTTP exchange). Truncated streams fail without implicit retries. ``gateway='litellm'`` explicitly
-        sends zero-retry/no-fallback controls. Generic endpoints receive none.
-        See docs/llm.md for bounds, logs and recovery semantics.
+        concurrency/queue_depth bound callback work; node_concurrency and a named
+        concurrency_group constrain the same callbacks across replicas. Routes
+        use the input route column, bounded per-route capacities and the original
+        whole-node request ceiling; they never choose fallback models. A managed
+        service starts lazily through its original lifecycle. backend_options
+        carries resource declarations, never a separate execution backend.
 
-        ``request_policy`` declares an operator-owned adaptive gate. Its maximum
-        cannot exceed node concurrency.
-        ``token_budget`` validates exact rendered messages, including schema, before
-        journal lookup/reservation. Neither policy changes the request cache key.
-
-        ``service=VLLMService(...)`` or ``ManagedHTTPService(...)`` declares a node-owned local server. None
-        keeps the external endpoint behavior. The actor starts it only before
-        an uncached request and closes it when this stream action exits, including
-        failure/cancellation. Service failures abort the node, even with
-        error_output. Service placement is not part of request/cache identity.
-        Managed services require local async execution and cannot be combined
-        with offline or alternate transports. Two nodes in the same stream can
-        overlap; materialize between models that must reuse the same GPUs.
-
-        ``routes={key: {config, options, concurrency, max_requests, ...}}``
-        and ``route='column'`` dispatch assigned rows inside one worker pool.
-        Total concurrency and each route's concurrency are both bounded. The
-        caller assigns rows upstream; the platform does not choose a model or
-        retry a failed row on another model. Child actors retain native journal,
-        lifecycle and metrics. ``isolate_route_failures=True`` records provider
-        stop/service failures in error_output; user stop and storage failures
-        still stop the action. Upstream assignment must bound route backlog to
-        avoid filling all workers with one route's waiting rows.
-
-        ``temperature`` is sent only when given (finite, >= 0); the platform
-        never injects a default. It applies to HTTP transports only, merges into
-        ``options['request_options']`` and rejects a conflicting value there.
-
-        ``options={'cli': {...}}`` runs any local CLI (or script) as the model
-        transport instead of HTTP; the CLI manages its own login/credentials.
-        Keys: ``command`` (required argv list, no shell) may use placeholders
-        ``{model}``, ``{prompt_file}``, ``{messages_file}``, ``{schema_file}``,
-        ``{output_file}``, ``{work_dir}``, ``{images_dir}``, ``{artifacts_dir}``;
-        ``input`` is ``'stdin'`` (default) or ``'file'``; ``output`` is
-        ``'stdout'`` (default) or ``'file'`` (requires ``{output_file}``);
-        optional ``cwd`` (absolute path), ``env_passthrough`` (environment
-        variable names), ``artifact_store`` with ``max_artifact_files`` /
-        ``max_artifact_bytes`` (required for ``{artifacts_dir}``). A sibling
-        ``options['timeout_s']`` bounds each call. Responses are journaled,
-        replayed and schema-validated like HTTP; ``temperature`` is rejected.
-        Example: ``options={'cli': {'command': ['my-llm', '--model', '{model}',
-        '--prompt-file', '{prompt_file}', '--out', '{output_file}'],
-        'output': 'file'}}``.
+        max_requests is the original cumulative request budget, shared across
+        rows and retries. Checkpoint/recovery belongs to RunContext; this actor
+        does not establish another result or request ledger. Repeating an action
+        may repeat work; use materialize for in-run reuse. token_budget validates
+        rendered messages. request_policy currently retains its original policy
+        validation until named run policies are connected to actual senders.
         """
         if 'journal_dir' in (options or {}):
-            raise ValueError('map_prompt_async recovery is execution-owned; remove journal options')
+            raise ValueError('map_prompt recovery is execution-owned; remove journal options')
         from demiflow.operator_llm.flow_contract import private_prompt_declaration
         private_prompt_declaration(options)
         from ..operator_llm.parser import resolve_prompt
@@ -1480,9 +1348,9 @@ class Dataset:
                     max_requests=max_requests, service=service,
                     request_policy=request_policy, token_budget=token_budget)
                 params.update(spec)
-                declared = self.map_prompt_async(prompt, **params, inputs=inputs, output=output,
+                declared = self.map_prompt(prompt, **params, inputs=inputs, output=output,
                     outputs=outputs, when=when, call_output=call_output, error_output=error_output,
-                    queue_depth=1, label=(label or prompt)+':'+name)
+                    queue_depth=1, label=(label or prompt)+':'+name, backend_options=backend_options)
                 actors[name] = declared._stages[-1]
                 if actors[name]._prompt.response_format == 'image':
                     raise ValueError('Image prompts cannot be used as prompt routes')
@@ -1494,7 +1362,10 @@ class Dataset:
                                       max_requests=max_requests)
             declared = self.map_async(actor, concurrency=concurrency, queue_depth=queue_depth,
                 catch=catch, label=label, node_concurrency=node_concurrency, concurrency_group=concurrency_group)
-            return Dataset(declared._source, declared._plan, declared._executor,
+            from dataclasses import replace
+            native_options = parse_native_options(backend_options, family='row_transform')
+            operation = replace(declared._plan.operations[-1], native_options=native_options)
+            return Dataset(self._source, self._plan.append(operation), self._executor,
                            declared._stages+tuple(actors.values()))
         if route is not None or isolate_route_failures:
             raise ValueError('route/isolate_route_failures require routes')
@@ -1513,9 +1384,9 @@ class Dataset:
                 raise ValueError('Managed service requires online HTTP prompt execution')
         from ..operator_llm.http_options import merge_temperature_option
         merged_options = merge_temperature_option(options, temperature)
-        declared = self.map_prompt(prompt, config=config, inputs=inputs,
-                                   output=output, outputs=outputs, options=merged_options,
-                                   max_requests=max_requests)
+        operation = self._prompt_operation(prompt, config=config, inputs=inputs,
+            output=output, outputs=outputs, options=merged_options, max_requests=max_requests,
+            backend_options=backend_options, concurrency=concurrency)
         from ..planning.dataflow_declaration import validate_native_operation
         # This is a passive declaration on either host. The unified compiler
         # seals its factory; the worker constructs the execution-owned actor.
@@ -1526,7 +1397,6 @@ class Dataset:
         destinations=set((outputs or {}).values()) | ({output} if output else set())
         extra=[v for v in (call_output,error_output) if v]
         if len(set(extra))!=len(extra) or destinations.intersection(extra):raise ValueError('Prompt output columns must be distinct')
-        operation = declared._plan.operations[-1]
         if token_budget is not None and callable(getattr(token_budget,'validate_model',None)):
             token_budget.validate_model(operation.config.prompt_definitions[operation.prompt_name].model.name)
         actor = PromptActor(operation, operation.config,
@@ -1554,10 +1424,13 @@ class Dataset:
                            "outputs": dict(operation.outputs) if operation.outputs else None,
                            "concurrency": concurrency, "queue_depth": queue_depth, "label": label},
             bindings=dict(operation.inputs))
-        return self.map_async(actor, concurrency=concurrency, queue_depth=queue_depth,
-                              catch=catch, label=label, node_concurrency=node_concurrency, concurrency_group=concurrency_group)
+        declared = self.map_async(actor, concurrency=concurrency, queue_depth=queue_depth,
+            catch=catch, label=label, node_concurrency=node_concurrency, concurrency_group=concurrency_group)
+        from dataclasses import replace
+        bound = replace(declared._plan.operations[-1], native_options=operation.native_options)
+        return Dataset(self._source, self._plan.append(bound), self._executor, declared._stages)
 
-    def agentmap_async(self, prompt: str, *, config, node_concurrency=None, concurrency_group=None, **kwargs) -> "Dataset":
+    def map_agent(self, prompt: str, *, config, node_concurrency=None, concurrency_group=None, **kwargs) -> "Dataset":
         """One row -> model/operator interactions -> one final business result.
 
         config is one demiflow_agent_v2 YAML path or resolved AgentConfig.
@@ -1568,7 +1441,7 @@ class Dataset:
 
         For runtime=demiflow, set options.stream=true in the agent config to
         receive HTTP SSE on every model turn, including tool continuations and
-        schema repairs. This reuses map_prompt_async's transport, timeouts,
+        schema repairs. This reuses map_prompt's transport, timeouts,
         bounded assembly and journal; one complete business result is emitted
         per row. Omitted/false keeps JSON HTTP. Node options are storage-only;
         do not put stream in node options or request_options. Codex owns its
@@ -1576,11 +1449,11 @@ class Dataset:
         """
         from ..agent import AgentConfig, load_agent_config
         if 'environment' in kwargs:
-            raise TypeError('agentmap_async accepts one agent config; move environment into config')
+            raise TypeError('map_agent accepts one agent config; move environment into config')
         if isinstance(config, (str, Path)):
             config = load_agent_config(Path(getattr(self._executor, 'resource_root', Path.cwd())) / config)
         if not isinstance(config, AgentConfig):
-            raise TypeError('agentmap_async config must be AgentConfig or demiflow_agent_v2 YAML')
+            raise TypeError('map_agent config must be AgentConfig or demiflow_agent_v2 YAML')
         environment = config.environment
         limit = kwargs.get('max_requests')
         if limit is not None and (type(limit) is not int or limit < 0):
@@ -1602,7 +1475,7 @@ class Dataset:
             raise ValueError('options.codex_agent requires environment.runtime=codex')
         # Declaration only: reuse the same node/client/coordinator/lifecycle.
         # The newly-created actor is private to this returned immutable plan.
-        declared = self.map_prompt_async(prompt, node_concurrency=node_concurrency,
+        declared = self.map_prompt(prompt, node_concurrency=node_concurrency,
                                         concurrency_group=concurrency_group, **kwargs)
         actor = declared._stages[-1]
         environment.prompt(actor._prompt)  # validate generated schema before execution

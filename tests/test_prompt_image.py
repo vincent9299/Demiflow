@@ -27,7 +27,7 @@ def node(root,server,rows,**changes):
     arguments=dict(config=parse_prompt_pack(json.dumps(definition(server['base']))),
         inputs={'instruction':'instruction','refs':'refs'},output='image',call_output='call',error_output='error',
         max_requests=2,options=settings(root))
-    return data.from_items(rows).map_prompt_async('generate',**(arguments|changes))
+    return data.from_items(rows).map_prompt('generate',**(arguments|changes))
 
 
 def test_output_binding_and_when_preserve_native_rows(tmp_path,fixture_http):
@@ -51,7 +51,7 @@ def test_three_interleaved_references_preserve_order_and_text(tmp_path,fixture_h
     template+='{% text_segment %}Generate {{ instruction }}'
     config=parse_prompt_pack(json.dumps(definition(fixture_http['base'],'chat_interleaved',template)))
     with RunContext.start(tmp_path/'run',limits=run_limits()):
-        row,=data.from_items([values]).map_prompt_async('generate',config=config,inputs=list(values),
+        row,=data.from_items([values]).map_prompt('generate',config=config,inputs=list(values),
             output='image',call_output='call',error_output='error',max_requests=1,
             options=settings(tmp_path/'assets')).take(1)
     assert row['error'] is None
