@@ -85,6 +85,12 @@ def chunk_source_metadata(snapshots, splits, *, bounds):
     return tuple(result) if result else None
 
 
+def materialized_record_materials_bound(source):
+    """Ask the original source owner for its closed inline Record grammar."""
+    from demiflow.execution.sources.materialized_input import materialized_record_materials_bound as bound
+    return bound(source)
+
+
 def chunk_requirements(graph, stages, *, exchanges, snapshots, splits, policy, bounds, chunk_policy):
     """Compose the existing Worker, checkpoint and terminal owner proofs.
 

@@ -48,7 +48,7 @@ def test_one_MiB_control_ceiling_keeps_ACK_readable_without_new_work(tmp_path, m
             failure = failure.__cause__
         assert any(isinstance(exc, ExecutionBudgetExceeded) and exc.budget == 'max_control_bytes'
                    for exc in causes), [repr(exc) for exc in causes]
-        assert values == list(range(len(values))) and len(values) < 10
+        assert values == list(range(len(values))) and 0 < len(values) < 256
         run = ex._action.context
         image = ex._restore_image
         assert run.journal.execution_commit(image.commit_id)['status'] == 'acked'
@@ -56,7 +56,7 @@ def test_one_MiB_control_ceiling_keeps_ACK_readable_without_new_work(tmp_path, m
         with run.journal._connection() as db:
             assert 0 < db.execute('PRAGMA page_count').fetchone()[0] <= 256
             before = tuple(db.execute('SELECT * FROM ' + table).fetchall() for table in
-                ('runtime_resource_events', 'runtime_dataflow_objects', 'runtime_dataflow_settlements'))
+                ('resource_events', 'runtime_dataflow_objects', 'runtime_dataflow_settlements'))
         works = tuple(ex._phase_work_assignments.items())
         from demiflow.execution.outputs.replay import PublishedRecordReader
         from demiflow.execution.contracts.record_codec import decode_document
@@ -76,5 +76,5 @@ def test_one_MiB_control_ceiling_keeps_ACK_readable_without_new_work(tmp_path, m
         assert tuple(ex._phase_work_assignments.items()) == works
         with run.journal._connection() as db:
             after = tuple(db.execute('SELECT * FROM ' + table).fetchall() for table in
-                ('runtime_resource_events', 'runtime_dataflow_objects', 'runtime_dataflow_settlements'))
+                ('resource_events', 'runtime_dataflow_objects', 'runtime_dataflow_settlements'))
         assert after == before

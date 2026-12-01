@@ -17,7 +17,8 @@ def candidate_compile(monkeypatch):
     original = dataflow.compile_physical_dataflow
     def compile(*args, **kwargs):
         whole = original(*args, **kwargs)
-        value = _compile_chunk_candidate(args[0], whole, hosts=kwargs['hosts'], source_domains=kwargs['source_domains'])
+        value = (whole if whole.chunk_policies else _compile_chunk_candidate(args[0], whole,
+            hosts=kwargs['hosts'], source_domains=kwargs['source_domains']))
         assert value.chunk_policies
         return value
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', compile)

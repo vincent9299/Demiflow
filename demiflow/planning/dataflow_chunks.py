@@ -1,7 +1,7 @@
 """Optional chunk candidates using the original compiler and owner proofs.
 
-No call here allocates resources or enables execution. The driver continues
-to select the original whole plan until the chunk lifecycle is complete.
+No call here allocates resources or enables execution. The original compiler
+may choose the proof for parked stages; sealed assignment remains authoritative.
 """
 from dataclasses import replace
 from types import MappingProxyType
@@ -166,11 +166,7 @@ def plan_chunk_work(graph, stages, snapshots, splits, exchanges, residency, *,
 
 
 def _compile_chunk_candidate(graph, whole, *, hosts, source_domains):
-    """Bind a private, sealable candidate; failure returns the exact whole object.
-
-    C2-C5 must close input ownership, activation, W and recovery before the
-    ordinary compiler may choose this candidate for production execution.
-    """
+    """Bind an owner-proved sealed candidate or return the exact whole object."""
     if whole.chunk_policies:
         raise DataflowError('INVALID_CONTRACT', 'Chunk evaluation requires the complete original whole candidate')
     value = _evaluate(graph, whole.stages, whole.sources, whole.splits, whole.exchanges, whole.residency,

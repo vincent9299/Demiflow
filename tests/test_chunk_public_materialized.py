@@ -1,0 +1,98 @@
+"""The public compiler selects bounded parking without executing source code."""
+import pytest
+from demiflow import data
+from test_checkpoint_work_window import prepared
+from test_chunk_cold_restore import capture, resumed
+from test_chunk_durable_window import _read
+from test_chunk_physical_candidate import LIMITS
+
+
+def dataset():
+    return data.from_items([{'id': index, 'audit': 'source-only'} for index in range(256)]).select_columns(['id'])
+
+
+@pytest.mark.parametrize('mode', ['thread', 'process'])
+def test_public_materialized_partial_ACK_cold_continues_three_windows(tmp_path, monkeypatch, mode):
+    from demiflow.execution.action_driver import dataflow
+    from demiflow.execution.sources.source_readers import ItemsReader
+    from demiflow.execution.sources.materialized_input import InputMaterializedHandle
+    from demiflow.execution.worker.dataflow_execution import DataflowWorkerExecutor
+    original = dataflow.compile_physical_dataflow
+    choices = []
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Passive compilation executed a source or Worker')
+    def passive(*args, **kwargs):
+        with monkeypatch.context() as patch:
+            for owner, name in ((ItemsReader, '_setup'), (ItemsReader, 'next_record'),
+                    (InputMaterializedHandle, 'rows'), (InputMaterializedHandle, 'typed_rows'),
+                    (DataflowWorkerExecutor, '__init__')):
+                patch.setattr(owner, name, forbidden)
+            result = original(*args, **kwargs)
+        choices.append(result)
+        return result
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', passive)
+    with prepared(tmp_path, dataset(),
+            limits={**LIMITS, 'checkpoint_rows': 1000, 'checkpoint_interval_ms': 60000,
+                    'max_control_bytes': 8 * 1024**2},
+            options={'max_active_workers': 1, 'default_partitions': 1, 'worker_mode': mode}) as ex:
+        assert choices and ex._physical is choices[-1]
+        policy, = ex._physical.chunk_policies.values()
+        assert policy.handoff_mode == 'durable_incremental'
+        assert ex._physical.sources[0].kind == 'materialized'
+        source, = (node for node in ex._graph.nodes if node.kind == 'source')
+        assert source.kernel.configuration['record_material_refs_max'] == 0
+        window = policy.max_rows * policy.max_pending_chunks
+        assert window >= 4
+        reference = ex._action.context.ref
+        ex.start()
+        values = []
+        _read(ex, values, 3)
+        image = capture(ex)
+        assert image.commit_id and not image.cut.final
+        births = {endpoint._boot_id for endpoint in ex._endpoints.values()}
+    with resumed(reference, dataset(), mode, workers=1) as ex:
+        ex.start()
+        assert not births.intersection(endpoint._boot_id for endpoint in ex._endpoints.values())
+        values = []
+        _read(ex, values, 3 * window)
+        assert ex._restore_image.cut.sequence <= 16
+        state, = ex._chunk_domains.values()
+        assert state['released_position'] >= (0, 2 * policy.max_pending_chunks)
+
+
+def test_material_sidecar_bound_covers_original_record_codec_and_unknown_handle():
+    from demiflow.data.sources import MaterializedSource
+    from demiflow.execution.sources.materialized_input import materialized_record_materials_bound
+    from demiflow.execution.outputs.dataflow_handles import StoredMaterializedHandle
+    from demiflow.execution.contracts.dataflow import ArtifactRef, Record, MAX_RECORD_MATERIAL_REFS
+    from demiflow.execution.contracts.record_codec import encode_frame, retained_record_bytes
+    from demiflow.execution.worker.checkpoint_budget import _closed_row_sizes
+    from test_runtime_v3_x import make_bounds
+    from demiflow.planning.dataflow_policy import resolve_runtime_policy, RECOVERY_LIMITS
+    bounds = make_bounds()
+    policy, _ = resolve_runtime_policy({}, RECOVERY_LIMITS, provider='local')
+    # Type identity is passive; the proof never constructs or opens the handle.
+    stored = object.__new__(StoredMaterializedHandle)
+    assert materialized_record_materials_bound(MaterializedSource(stored, 1)) == MAX_RECORD_MATERIAL_REFS
+    class Unknown:
+        row_count = 1
+        def rows(self):
+            raise AssertionError('Unknown handle must not be sampled')
+    assert materialized_record_materials_bound(MaterializedSource(Unknown(), 1)) is None
+    refs = tuple(ArtifactRef(f'{index:064x}', 2**63 - 1, 's' * 128, f'{index:064x}', '\x01' * 256)
+                 for index in range(MAX_RECORD_MATERIAL_REFS))
+    record = Record('f' * 64, {'index': 2**63 - 1, 'dataflow_task': {'group': 'f' * 128,
+        'ordinal': 2**63 - 1}}, None, {'id': 1}, 32, 2**63 - 1, material_refs=refs)
+    frame, body, _, layout = _closed_row_sizes(bounds=bounds, policy=policy, material_refs=len(refs))
+    assert len(encode_frame(record, bounds)) <= frame
+    assert retained_record_bytes(record, bounds) <= body
+    empty = _closed_row_sizes(bounds=bounds, policy=policy)
+    assert frame > empty[0] and body > empty[1] and layout.metadata_bytes > empty[3].metadata_bytes
+
+
+def test_public_unproved_source_keeps_whole_parking(tmp_path):
+    # A finite custom iterator lacks the source owner's closed cursor/row proof.
+    with prepared(tmp_path, data.from_iter(lambda: iter([{'id': 1}])).select_columns(['id']),
+            limits=LIMITS, options={'max_active_workers': 1, 'default_partitions': 1}) as ex:
+        assert len(ex._physical.residency.simultaneous_groups) > 1
+        assert not ex._physical.chunk_policies

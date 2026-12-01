@@ -175,8 +175,11 @@ def _source_semantic_facts(source: SourcePlan) -> Mapping[str, Any]:
                 **({"key_only": True} if key_only else {})}
     if isinstance(source, MaterializedSource):
         ref = getattr(source.handle, "recovery_reference", None)
+        from demiflow.execution.compiler_support.capabilities import materialized_record_materials_bound
+        materials = materialized_record_materials_bound(source)
         return {"kind": "materialized", "row_count": source.row_count,
-                "reference": describe(ref) if ref is not None else None}
+                "reference": describe(ref) if ref is not None else None,
+                **({'record_material_refs_max': materials} if materials is not None else {})}
     if isinstance(source, IterableSource):
         return {"kind": "iterable", "factory": describe(source.factory)}
     if isinstance(source, DatasourceSource):

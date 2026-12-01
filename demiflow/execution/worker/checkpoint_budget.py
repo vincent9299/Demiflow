@@ -88,8 +88,8 @@ def _block_description(*, output, spec, partition, index=0):
         route_epoch=maximum), block=block)
 
 
-def _closed_row_sizes(*, bounds, policy, block_partition=False, finite_target=None):
-    """range/items + original scalar adapters preserve this source metadata.
+def _closed_row_sizes(*, bounds, policy, block_partition=False, finite_target=None, material_refs=0):
+    """Proved inline source/scalar adapters preserve this closed metadata.
 
     The scope excludes native Arrow sources; the admitted single-block
     repartition sidecar is explicit. Ordinary Record construction detaches
@@ -107,6 +107,13 @@ def _closed_row_sizes(*, bounds, policy, block_partition=False, finite_target=No
     meta = dict(v=3, sp={'index': maximum,
         'dataflow_task': {'group': 'f' * 128, 'ordinal': maximum}},
         eb=maximum, p=None, r=None, s=ref)
+    from demiflow.execution.contracts.dataflow import MAX_RECORD_MATERIAL_REFS
+    if type(material_refs) is not int or not 0 <= material_refs <= MAX_RECORD_MATERIAL_REFS:
+        raise RecoveryContractError('Source material sidecar lacks its original closed bound')
+    from demiflow.execution.sources.chunk_metadata import _maximum_ref
+    materials = [_maximum_ref(material=True) for _ in range(material_refs)]
+    if materials:
+        meta.update(v=4, mr=materials)
     partition = (dict(occurrence_id='f' * 64, index=maximum - 1, count=maximum)
                  if block_partition else None)
     if partition is not None:
@@ -122,7 +129,7 @@ def _closed_row_sizes(*, bounds, policy, block_partition=False, finite_target=No
     layout_bound = frozen_row_layout_bound(bounds.max_row_bytes,
         record_metadata=dict(record_id='f' * 64, source_position=meta['sp'],
             sequence=maximum, encoded_bytes=maximum, schema_ref=ref,
-            block_partition=partition, material_refs=[]),
+            block_partition=partition, material_refs=materials),
         backing_bytes=bounds.max_row_bytes, bounds=bounds)
     layout, layout_tree = layout_bound.encoded_bytes, layout_bound.metadata_bytes
     body = max(native + metadata_bytes(meta) + 256,
@@ -189,6 +196,8 @@ def _capture_stage_ids(graph, stages, exchanges):
 def _row_shape_options(graph, exchanges):
     """Metadata preserved by the admitted source/scalar/material paths."""
     return dict(block_partition=any(node.kernel.kind == 'RepartitionOp' for node in graph.nodes),
+        material_refs=max((node.kernel.configuration.get('record_material_refs_max', 0)
+                           for node in graph.nodes if node.kind == 'source'), default=0),
         finite_target=max((part for spec in exchanges if spec.mode == 'finite_sealed'
                            for part in spec.consumer_partitions), key=len, default=None))
 
@@ -323,7 +332,12 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
     for node in nodes.values():
         spec = node.kernel
         if node.kind == 'source':
-            if spec.kind not in {'range', 'items'}:
+            from demiflow.execution.contracts.dataflow import MAX_RECORD_MATERIAL_REFS
+            material_bound = spec.configuration.get('record_material_refs_max')
+            if spec.kind == 'materialized':
+                if type(material_bound) is not int or material_bound not in (0, MAX_RECORD_MATERIAL_REFS):
+                    return None
+            elif spec.kind not in {'range', 'items'}:
                 return None
         elif node.kind == 'terminal':
             if spec.kind not in {'take', 'take_all', 'count', 'materialize', 'iter_rows', 'iter_batches', 'run'}:

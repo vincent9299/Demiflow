@@ -1350,6 +1350,12 @@ def compile_physical_dataflow(
         raise _error('INVALID_CONTRACT', 'A static schema graph has no executable terminal')
     physical = _select_physical_dataflow(graph, snapshots, splits, policy=policy,
         hosts=hosts, bounds=bounds, constants_ref=constants_ref, finite_spool_bound=finite_spool_bound, source_domains=source_domains)
+    if source_domains is not None and len(physical.residency.simultaneous_groups) > 1:
+        # A proved finite window lets originally parked stages hand off before
+        # the full source finishes. Co-resident whole execution already has a
+        # complete progress proof and retains its original resource layout.
+        from .dataflow_chunks import _compile_chunk_candidate
+        physical = _compile_chunk_candidate(graph, physical, hosts=hosts, source_domains=source_domains)
     if source_domains is not None:
         # Source access is a current deployment proof. Recheck the actual
         # final groups after every optional fusion/parking choice; no fallback
