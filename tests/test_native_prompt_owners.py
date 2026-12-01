@@ -26,14 +26,6 @@ class FirstThree:
         self.count = value['count']
 
 
-def _unanswered(run_dir):
-    import sqlite3
-    with sqlite3.connect(run_dir/'run.sqlite') as db:
-        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='calls'").fetchone():
-            return 0
-        return db.execute('SELECT count(*) FROM calls WHERE response_json IS NULL').fetchone()[0]
-
-
 def test_stateful_model_predicate_resumes_from_its_snapshot(tmp_path, fixture_http, monkeypatch):
     import time
     import pytest
@@ -53,13 +45,14 @@ def test_stateful_model_predicate_resumes_from_its_snapshot(tmp_path, fixture_ht
     def interrupt(name, commit_id):
         fact = RunJournal(tmp_path/'run').execution_commit(commit_id)
         if name == 'after_acked' and fact['sequence'] == 1:
-            # Model calls continue while a cut commits. Interrupt once none is unanswered,
-            # so the resume tests the predicate's state rather than an uncertain call.
-            deadline = time.monotonic() + 10
-            while _unanswered(tmp_path/'run') and time.monotonic() < deadline:
-                time.sleep(.01)
             interrupted.append(fact)
             raise RuntimeError('interrupted after the first cut')
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
+    resume = DataflowExecution._resume_workers
+    def keep_original_cut_paused(execution, *, publishing=False):
+        if not publishing:
+            return resume(execution)
+    monkeypatch.setattr(DataflowExecution, '_resume_workers', keep_original_cut_paused)
     monkeypatch.setattr(protocol, 'fault_point', interrupt)
     with pytest.raises(RuntimeError, match='interrupted after the first cut'):
         with RunContext.start(tmp_path/'run', limits=limits) as run:
@@ -67,6 +60,7 @@ def test_stateful_model_predicate_resumes_from_its_snapshot(tmp_path, fixture_ht
             graph().materialize()
     assert interrupted and 0 < len(fixture_http['requests']) < 3
     monkeypatch.setattr(protocol, 'fault_point', lambda *args: None)
+    monkeypatch.setattr(DataflowExecution, '_resume_workers', resume)
     with RunContext.resume(reference):
         rows = graph().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(row['instruction'] for row in rows if 'answer' in row) == ['0', '1', '2']

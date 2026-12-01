@@ -40,7 +40,7 @@ def validate_execution_contract(spec):
     pending = contract.get('pending_image')
     if pending is not None:
         if (not isinstance(pending, Mapping)
-                or set(pending) != {'input_rows', 'output_rows', 'concurrent_calls', 'material_refs'}
+                or set(pending) != {'input_rows', 'output_rows', 'concurrent_calls', 'material_refs', 'snapshot_pending'}
                 or any(type(pending[name]) is not int or not 1 <= pending[name] <= 65536
                        for name in ('input_rows', 'output_rows', 'concurrent_calls'))
                 or type(pending['material_refs']) is not int or not 0 <= pending['material_refs'] <= 64
@@ -48,8 +48,10 @@ def validate_execution_contract(spec):
                 or contract['batch_membership'] == 'row' and pending['input_rows'] != 1
                 or contract['batch_membership'] == 'fixed' and pending['input_rows'] != spec.configuration.get('max_batch')
                 or pending['output_rows'] != pending['input_rows']
-                or spec.state != 'none' or spec.effect not in {'pure', 'replayable_external'}
-                or contract['state_ownership'] != 'none' or contract['instance_scope'] == 'shared_owner'
+                or type(pending['snapshot_pending']) is not bool
+                or spec.state == 'nonrecoverable' or spec.effect not in {'pure', 'replayable_external'}
+                or pending['snapshot_pending'] and (spec.state != 'none'
+                    or contract['state_ownership'] != 'none' or contract['instance_scope'] == 'shared_owner')
                 or len(spec.inputs) != 1 or spec.inputs[0].requirement != 'incremental'):
             raise _invalid('pending invocation image lacks bounded independent inputs and output')
     row_local = contract['row_local']

@@ -9,19 +9,21 @@ from collections.abc import Mapping
 def pending_image_declaration(declaration, spec):
     from demiflow.data.plan import CallableSpec
     from .dataflow_model_factory import PromptFactory, EmbeddingFactory
-    if (type(declaration) is not CallableSpec or spec.state != 'none'
+    if (type(declaration) is not CallableSpec or spec.state == 'nonrecoverable'
             or spec.configuration.get('private_journal') is not None):
         return None
     if declaration.target is PromptFactory:
         operation, settings = declaration.constructor_args
-        if settings.get('when') is not None or settings.get('environment') is not None:
+        if settings.get('environment') is not None:
             return None
         if any(key in (operation.options or {}) for key in
                ('sqlite_journal', 'offline_store', 'offline_dir', 'codex_exec', 'codex_agent', 'cli')):
             return None
         members = 1
+        snapshot_pending = spec.state == 'none' and settings.get('when') is None
     elif declaration.target is EmbeddingFactory:
         members = spec.configuration.get('max_batch')
+        snapshot_pending = spec.state == 'none'
     else:
         return None
     concurrency = spec.configuration.get('concurrency', 1)
@@ -30,7 +32,7 @@ def pending_image_declaration(declaration, spec):
         return None
     from demiflow.execution.contracts.dataflow import MAX_RECORD_MATERIAL_REFS
     return dict(input_rows=members, output_rows=members, concurrent_calls=concurrency,
-                material_refs=MAX_RECORD_MATERIAL_REFS)
+                material_refs=MAX_RECORD_MATERIAL_REFS, snapshot_pending=snapshot_pending)
 
 
 def pending_image_capability(spec):

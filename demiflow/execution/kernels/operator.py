@@ -821,7 +821,7 @@ class OperatorKernel:
                                                   execution_slots=execution_slots,
                                                   occurrence_id=self._occurrence,
                                                   ordered=self._spec.configuration.get('ordered_output', False),
-                                                  snapshot_pending=pending_image_capability(self._spec) is not None)
+                                                  snapshot_pending=bool((pending_image_capability(self._spec) or {}).get('snapshot_pending')))
             from demiflow.execution.contracts.dataflow_kinds import NATIVE_BATCH_KINDS as KINDS
             from demiflow.execution.kernels.batch_membership import NativeBatchMembership
             if self._spec.kind in KINDS or self._fixed_write_batch:
