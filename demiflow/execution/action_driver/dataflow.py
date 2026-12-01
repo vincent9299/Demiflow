@@ -1424,7 +1424,8 @@ class DataflowExecution:
             if wake is not None:
                 pause = min(pause, max(0, wake - time.monotonic()))
             sockets = [getattr(endpoint, '_sock', None) for endpoint in self._endpoints.values()]
-            if self._policy.provider == 'local' and sockets and all(sock is not None for sock in sockets):
+            sockets = sockets if sockets and all(sock is not None for sock in sockets) else []
+            if self._policy.provider == 'local':
                 # The same driver still owns every read and control reply.
                 # Wait for readiness instead of sleeping through a newly
                 # produced row or RPC. Journal replies can finish while no
@@ -1435,6 +1436,9 @@ class DataflowExecution:
                 notifier = reply_waitable() if reply_waitable is not None else None
                 if notifier is not None:
                     sockets.append(notifier)
+            else:
+                sockets = []
+            if sockets:
                 import select
                 select.select(sockets, [], [], pause)
             else:

@@ -293,17 +293,21 @@ def test_partial_initialization_releases_owned_descriptors_and_threads(tmp_path,
         assert all(not thread.is_alive() for thread in threads)
 
 
-@pytest.mark.parametrize('provider', ['local', 'ray_core'])
-def test_original_pump_waits_for_reply_readiness_only_on_local(tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize('provider,worker_mode', [('local', 'process'), ('local', 'thread'), ('ray_core', 'process')])
+def test_original_pump_waits_for_reply_readiness_only_on_local(tmp_path, monkeypatch, provider, worker_mode):
     from demiflow.execution.action_driver.dataflow import DataflowExecution
     import demiflow.execution.action_driver.dataflow as runtime
     with service_env(tmp_path) as env:
         peer, sender = socket.socketpair()
         try:
             # Isolate control-loop wiring; real Dataset/native tests cover the business path.
-            endpoint = SimpleNamespace(_sock=peer, poll=lambda **kwargs: (), deliver_reply=lambda reply: None)
+            endpoint = SimpleNamespace(_sock=peer if worker_mode == 'process' else None,
+                                       poll=lambda **kwargs: (), deliver_reply=lambda reply: None)
             driver = object.__new__(DataflowExecution)
             driver._closed, driver._started = False, True
+            driver._terminal = driver._storage_pause_round = None
+            driver._control_residency = None
+            driver._deliver_request_share_notices = driver._deliver_execution_share_notices = lambda n: None
             driver._waiting_for_fit = False  # Same initial state as the production pump.
             driver._cancelled, driver._publication_future, driver._checkpoint_deadline = False, None, None
             driver._check_stop = driver._renew_workers = driver._advance_cut = lambda: None
@@ -326,7 +330,8 @@ def test_original_pump_waits_for_reply_readiness_only_on_local(tmp_path, monkeyp
             driver.pump(deadline_ms=2)
             assert len(observed) == 1 and observed[0][2] == .002
             if provider == 'local':
-                assert observed[0] == ('select', (peer, waitable(env.service)), .002)
+                expected = (peer, waitable(env.service)) if worker_mode == 'process' else (waitable(env.service),)
+                assert observed[0] == ('select', expected, .002)
             else:
                 assert observed[0] == ('sleep', (), .002)
         finally:
