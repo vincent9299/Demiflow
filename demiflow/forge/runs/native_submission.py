@@ -124,7 +124,7 @@ def inspect_submission(root, *, table_resolver, entry, parameters, limits, expli
     sources.verify()
     contract = captured.submission
     if sequence:
-        from demiflow.execution.contracts.pipeline import NATIVE_SEQUENCE_SUBMISSION_FORMAT
+        from demiflow.execution.host.inspection import NATIVE_SEQUENCE_SUBMISSION_FORMAT
         if permissions['actions'][0]['kind'] != contract['kind']:
             raise ForgeError('First compiled consumption differs from its passive permission')
         expected = [row for row in permitted if row['parent_action_id'] == contract['action_id']]
@@ -187,7 +187,7 @@ def prepare(root, entry, *, parameters, limits, metadata, declared_outputs=None,
     declared_by_uri={value['uri']:(name,value) for name,value in declared_outputs.items()}
     if len(declared_by_uri)!=len(declared_outputs):
         raise ForgeError('Each output target must have one declaration')
-    from demiflow.execution.contracts.pipeline import NATIVE_SEQUENCE_SUBMISSION_FORMAT
+    from demiflow.execution.host.inspection import NATIVE_SEQUENCE_SUBMISSION_FORMAT
     from .sequence_permissions import permitted_outputs
     contract = report['native_contract']
     sequence = contract['format'] == NATIVE_SEQUENCE_SUBMISSION_FORMAT

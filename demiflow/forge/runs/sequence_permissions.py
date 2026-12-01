@@ -3,7 +3,7 @@
 No project code runs here. The compiler still owns every actual graph, and
 only the original output adapter can prepare/grant an actual write target.
 """
-from demiflow.execution.contracts.pipeline import validate_action_permissions
+from demiflow.execution.host.inspection import validate_action_permissions
 from demiflow.forge.schema import ForgeError
 
 
@@ -53,33 +53,15 @@ def permitted_outputs(permissions):
     These have a permission reference, never a fabricated compiled occurrence.
     Native compilation must bind that reference before a worker can start.
     """
-    from demiflow.data.plan import WriteOp
-    from demiflow.lance.model import LanceWriteSpec
-    from demiflow.lance.schema import build_schema, schema_identity
-    from demiflow.execution.compiler_support.dataflow_native import graph_write_configuration
+    from demiflow.execution.host.inspection import describe_write_permission
     validate_action_permissions(permissions)
     indexed = {row['id']: row for row in permissions['declarations']}
     outputs = []
     for action in permissions['actions']:
         for reference in action['target_refs']:
             arguments = indexed[reference]['arguments']
-            declaration = arguments['target']
-            if declaration.get('native_declaration') != 'lance_write_spec':
-                raise ForgeError('Managed sequence target has no passive native declaration')
-            fields = dict(declaration['value'])
-            if fields['schema'] is not None:
-                fields['schema'] = build_schema(fields['schema']['schema_declaration'])
-            target = LanceWriteSpec(**fields)
-            # No callable is imported or run. Selection presence is all the
-            # original target capability description needs at this boundary.
-            operation = WriteOp(target, arguments['mode'], arguments['commit_scope'],
-                                arguments['request_policy'], arguments['when'], arguments['output_ref'])
-            config = graph_write_configuration(operation)
-            outputs.append(dict(permission_ref=reference, parent_action_id=action['action_id'],
-                uri=target.uri, target_kind=config['target_kind'], target=config['target'],
-                mode=config['mode'], commit_scope=config['commit_scope'],
-                expected_version=target.expected_version,
-                schema_identity=None if target.schema is None else schema_identity(target.schema)))
+            outputs.append(describe_write_permission(arguments,
+                action_id=action['action_id'], permission_ref=reference))
     if len(outputs) > 32 or len({row['uri'] for row in outputs}) != len(outputs):
         raise ForgeError('Managed sequence outputs must be unique and bounded to 32')
     return outputs

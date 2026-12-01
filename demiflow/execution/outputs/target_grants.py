@@ -13,6 +13,11 @@ from demiflow.execution.contracts.recovery_contract import document
 
 def graph_write_target(node, action_id):
     config = thaw_json(node.kernel.configuration)
+    return dict(node_id=node.occurrence_id, occurrence_id=node.occurrence_id,
+                parent_action_id=action_id, **_write_target_fields(config))
+
+
+def _write_target_fields(config):
     kind = config['target_kind']
     if kind == 'file':
         from demiflow.data.datasink import FileWriteTarget
@@ -31,10 +36,34 @@ def graph_write_target(node, action_id):
     path = Path(uri)
     if not path.is_absolute() or str(path.resolve()) != str(uri):
         raise DataflowError('INVALID_CONTRACT', 'Managed output requires a canonical local target')
-    return dict(node_id=node.occurrence_id, occurrence_id=node.occurrence_id,
-                parent_action_id=action_id, uri=str(uri), target_kind=kind,
+    return dict(uri=str(uri), target_kind=kind,
                 target=config['target'], mode=config['mode'], commit_scope=config['commit_scope'],
                 expected_version=expected, schema_identity=schema)
+
+
+def describe_write_permission(arguments, *, action_id, permission_ref):
+    """Describe an admitted passive target without creating an occurrence/grant.
+
+    The original native declaration validates its capabilities. Actual WriteOp
+    identity and target admission still happen at compilation and preparation.
+    """
+    from demiflow.data.plan import WriteOp
+    from demiflow.lance.model import LanceWriteSpec
+    from demiflow.lance.schema import build_schema
+    from demiflow.execution.compiler_support.dataflow_native import graph_write_configuration
+    declaration = arguments['target']
+    if declaration.get('native_declaration') != 'lance_write_spec':
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Managed sequence target has no passive native declaration')
+    fields = dict(declaration['value'])
+    if fields['schema'] is not None:
+        fields['schema'] = build_schema(fields['schema']['schema_declaration'])
+    target = LanceWriteSpec(**fields)
+    # Selection presence is all this capability query needs; no business
+    # predicate is imported, reconstructed or called.
+    operation = WriteOp(target, arguments['mode'], arguments['commit_scope'],
+                        arguments['request_policy'], arguments['when'], arguments['output_ref'])
+    return dict(permission_ref=permission_ref, parent_action_id=action_id,
+                **_write_target_fields(graph_write_configuration(operation)))
 
 
 def prepare_write_target(output):
