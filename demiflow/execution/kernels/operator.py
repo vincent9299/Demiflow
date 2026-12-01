@@ -1657,9 +1657,9 @@ class OperatorKernel:
         The Worker owns the returned immutable bytes. Persistence may outlive
         this work and must never invoke the live kernel a second time.
         """
-        return self._snapshot_bytes(capture_bytes=capture_bytes, capture_workspace=capture_workspace)
+        return self._snapshot_bytes(capture_bytes=capture_bytes, capture_workspace=capture_workspace, capture_admit=capture_admit)
 
-    def _snapshot_bytes(self, *, capture_bytes=None, capture_workspace=None):
+    def _snapshot_bytes(self, *, capture_bytes=None, capture_workspace=None, capture_admit=None):
         self._require_started()
         if not self.checkpoint_ready:
             raise _err('INVALID_CONTRACT', 'Checkpoint requires drained non-native invocations')
@@ -1759,8 +1759,11 @@ class OperatorKernel:
                 if getattr(exc, 'code', None) == 'BUDGET_EXCEEDED':
                     raise _err('CAPACITY_PENDING', 'Original stable image exceeds its reserved capture subwindow') from exc
                 raise
-            admit = lambda size: None if size <= capture_workspace else (_ for _ in ()).throw(
-                _err('CAPACITY_PENDING', 'Original stable image exceeds its reserved encoding subwindow'))
+            def admit(size):
+                if size > capture_workspace:
+                    raise _err('CAPACITY_PENDING', 'Original stable image exceeds its reserved encoding subwindow')
+                if capture_admit is not None:
+                    capture_admit(size)
         return state_codec.dumps(image, max_bytes=min(self._services.bounds.max_state_bytes,
             capture_bytes if capture_bytes is not None else kernel_image_bound(self._spec, bounds=self._services.bounds)),
                                  occurrence=self._occurrence, admit=admit)

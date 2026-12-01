@@ -152,7 +152,7 @@ class WorkerGraphRunner:
         from demiflow.execution.worker.checkpoint_budget import checkpoint_work_windows
         from demiflow.execution.worker.checkpoint_window import CheckpointWindow
         windows = (checkpoint_work_windows(executor._graph, physical.stages,
-            exchanges=physical.exchanges, splits=physical.splits, policy=physical.policy, bounds=self.bounds)
+            exchanges=physical.exchanges, splits=physical.splits, policy=physical.policy, bounds=physical.bounds)
             if physical.checkpoint_storage_bytes is not None else None)
         if windows is not None and work.stage_id in windows and work.partition_id in cohort:
             self._checkpoint_window = CheckpointWindow(windows[work.stage_id], wake=self.wake,

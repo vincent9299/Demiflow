@@ -95,7 +95,7 @@ def test_original_service_waits_for_actual_writer_and_resumes_original_lease(tmp
 def test_early_resume_observes_real_gate_and_keeps_last_released_work(tmp_path, monkeypatch, gate_started):
     with store_fixture(tmp_path) as (_, store, _):
         worker, events = executor(store)
-        work = NS(work_id=identity('old work'))
+        work = NS(work_id=identity('old work'), chunk=None)
         worker._last_released_work = work
         worker._last_released = ((work.work_id, 4, None), None)
         pause = command(work.work_id, 4)

@@ -229,7 +229,7 @@ def _capture_snapshot(runner, command, *, deadline, captures):
         if proof is None:
             raise DataflowError('INVALID_CONTRACT', 'Capture lost its sealed complete workspace proof')
         runner._frame_call(admit_workspace,
-            proof.memory.additional_bytes + dynamic['codec'], bounds, _frame_optional_capture=True)
+            proof.memory.additional_bytes, bounds, _frame_optional_capture=True)
     forest_limit = None if dynamic is None else dynamic['forest']
     terminal = capture_record_blocks(runner._terminal_blocks, bounds=bounds, capture_limit=forest_limit)
     captures.append(terminal)
@@ -256,10 +256,20 @@ def _capture_snapshot(runner, command, *, deadline, captures):
             exchanges=physical.exchanges, policy=physical.policy, bounds=physical.bounds, stages=physical.stages)
     maximum = sum(image_bounds.values()) + encoding_workspace
     maximum += terminal.retained_bytes + sum(value.retained_bytes for _, value in finite)
-    runner._frame_call(admit_workspace, maximum, bounds, _frame_optional_capture=dynamic is not None)
-    images = {key[0]: kernel.snapshot(capture_bytes=image_bounds[key[0]],
-        capture_workspace=encoding_workspace) if dynamic is not None else kernel.snapshot()
-        for key, kernel in e._kernels.items()}
+    if dynamic is None:
+        runner._frame_call(admit_workspace, maximum, bounds)
+    images = {}
+    def admit_image(workspace):
+        # A byte ceiling is not a claim that this actual image needs its
+        # maximum codec. Measure first, then atomically admit the full actual
+        # peak beside all images and forest roots already fixed in this step.
+        fixed = terminal.retained_bytes + sum(value.retained_bytes for _, value in finite)
+        fixed += sum(len(raw) for raw in images.values())
+        runner._frame_call(admit_workspace, workspace + fixed, bounds, _frame_optional_capture=True)
+    for key, kernel in e._kernels.items():
+        images[key[0]] = (kernel.snapshot(capture_bytes=image_bounds[key[0]],
+            capture_workspace=encoding_workspace, capture_admit=admit_image)
+            if dynamic is not None else kernel.snapshot())
     if any(len(image) > image_bounds[occurrence] for occurrence, image in images.items()):
         raise DataflowError('INVALID_CONTRACT', 'Kernel image exceeds its original passive format proof')
     for reader in e._readers.values():
