@@ -476,8 +476,11 @@ def test_routed_private_and_native_children_keep_distinct_original_authorities(t
             'a': {'options': {'trust_env': False, 'sqlite_journal': {'path': str(path)}}}, 'b': {}}).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert sorted(row['answer'] for row in rows) == ['a', 'b']
         with run.journal._connection() as db:
-            calls = db.execute('SELECT request_json FROM calls').fetchall()
-            assert len(calls) == 1 and 'native_occurrence' in json.loads(calls[0][0])
+            assert db.execute("SELECT 1 FROM sqlite_master WHERE name='calls'").fetchone() is None
             assert db.execute("SELECT consumed FROM runtime_budgets WHERE name='requests'").fetchone()[0] == 2
+            reservations = db.execute("SELECT amount,request_binding FROM runtime_reservations WHERE name='requests'").fetchall()
+            assert sorted(amount for amount, _ in reservations) == [1, 1]
+            assert sum(binding is None for _, binding in reservations) == 1  # original explicit private authority
+            assert sum(type(binding) is str and len(binding) == 64 for _, binding in reservations) == 1  # native original work
     assert len(_rows(path)) == 1 and 'native_occurrence' not in json.loads(_rows(path)[0][1])
     assert len(routed_server.calls) == 2

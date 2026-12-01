@@ -298,6 +298,12 @@ def test_declaration_memory_stays_on_original_account_until_actual_service_exit(
             assert not hold.released and service._request_budget_declarations
         finally:
             finish.set();worker.join(2)
+        # close(0) only requested retirement. Wait for the original service
+        # workers as well as the deliberately blocked consumer, never infer
+        # their exit from the consumer's Event or manufacture a release.
+        for original_worker in tuple(service._workers):
+            original_worker.join(2)
+            assert not original_worker.is_alive()
         assert service.physically_stopped()
         assert hold.released and not service._request_budget_declarations
 
