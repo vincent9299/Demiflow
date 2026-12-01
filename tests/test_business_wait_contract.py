@@ -112,19 +112,25 @@ def test_yielded_results_do_not_count_downstream_backpressure_as_business_time(f
     mode = 'finite_finish' if finite else 'work_retirement'
     kernel = NS(business_call_activity=None, _spec=NS(kind='unrelated', inputs=(NS(requirement='finite_complete'),),
         configuration={'execution_contract': {'business_wait': mode}}), finish_replayable=False)
+    closed = []
     def results():
         active = runner._checkpoint_finishes if finite else runner._checkpoint_business_calls
         assert active == {'call'}
-        yield 1
-        assert active == {'call'}
-        yield 2
-    kernel.finish = lambda *args, **kwargs: results()
+        try:
+            yield 1
+            assert active == {'call'}
+            yield 2
+        finally:
+            closed.append(True)
+    raw = results()
+    kernel.finish = lambda *args, **kwargs: raw
     iterator = (runner._finite_finish_iterator('call', kernel, 'main') if finite else
-                runner._business_results('call', kernel, results()))
+                runner._business_results('call', kernel, raw))
     assert next(iterator) == 1
     assert not runner._checkpoint_finishes and not runner._checkpoint_business_calls
     assert runner.notices[-1][1]['occurrence_id'] is None
     iterator.close()
+    assert closed == [True]
     assert not runner._checkpoint_finishes and not runner._checkpoint_business_calls
 
 
@@ -189,3 +195,25 @@ def test_real_concurrent_callback_wait_excludes_output_and_share_queues(controll
     finally:
         release.set()
         calls.close(timeout=3)
+
+
+def test_business_failure_remains_primary_when_original_iterator_close_also_fails():
+    runner = _runner()
+    runner.e = NS(_kernels={})
+    runner._checkpoint_wait_requested = runner._park_wait_authorized = True
+    runner._activity_generation = 1
+    failure = ValueError('original business failure')
+    class Broken:
+        def __iter__(self):
+            return self
+        def __next__(self):
+            raise failure
+        def close(self):
+            raise RuntimeError('original iterator close failed')
+    kernel = NS(business_call_activity=None, _spec=NS(configuration={
+        'execution_contract': {'business_wait': 'work_retirement'}}))
+    with pytest.raises(ValueError) as caught:
+        list(runner._business_results('call', kernel, Broken()))
+    assert caught.value is failure
+    assert any('original iterator close failed' in note for note in failure.__notes__)
+    assert not runner._checkpoint_business_calls

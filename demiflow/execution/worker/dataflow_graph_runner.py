@@ -779,32 +779,46 @@ class WorkerGraphRunner:
             return
         active = self._checkpoint_finishes if finite_finish else self._checkpoint_business_calls
         iterator = iter(results)
-        while True:
-            with self._condition:
-                active.add(occurrence)
-                notice = self._checkpoint_wait_notification()
-            failure = None
-            try:
-                if notice is not None:
-                    self._send('checkpoint_wait', notice)
-                result = next(iterator)
-            except StopIteration:
-                return
-            except BaseException as exc:
-                failure = exc
-                raise
-            finally:
+        primary = None
+        try:
+            while True:
                 with self._condition:
-                    active.discard(occurrence)
+                    active.add(occurrence)
                     notice = self._checkpoint_wait_notification()
-                if notice is not None:
-                    try:
+                failure = None
+                try:
+                    if notice is not None:
                         self._send('checkpoint_wait', notice)
-                    except BaseException as exc:
-                        if failure is None:
-                            raise
-                        failure.add_note('Business wait cleanup failed: ' + str(exc))
-            yield result
+                    result = next(iterator)
+                except StopIteration:
+                    return
+                except BaseException as exc:
+                    failure = exc
+                    raise
+                finally:
+                    with self._condition:
+                        active.discard(occurrence)
+                        notice = self._checkpoint_wait_notification()
+                    if notice is not None:
+                        try:
+                            self._send('checkpoint_wait', notice)
+                        except BaseException as exc:
+                            if failure is None:
+                                raise
+                            failure.add_note('Business wait cleanup failed: ' + str(exc))
+                yield result
+        except BaseException as exc:
+            primary = exc
+            raise
+        finally:
+            close = getattr(iterator, 'close', None)
+            if close is not None:
+                try:
+                    close()
+                except BaseException as exc:
+                    if primary is None:
+                        raise
+                    primary.add_note('Business iterator close also failed: ' + str(exc))
 
     def _finite_finish_iterator(self, occurrence, kernel, port):
         iterator = iter(kernel.finish(port, wait_for_calls=False))
