@@ -60,8 +60,9 @@ class FiniteInputDrain:
     def _retain_index(self, size):
         self._index_bytes = size
 
-    def _frame_call(self, function, *args, **kwargs):
+    def _frame_call(self, function, *args, retained=0, **kwargs):
         return self.runner._frame_call(function, *args,
+                                       _frame_retained=retained + kwargs.pop('_frame_retained', 0),
                                        _frame_check_stop=self._services.check_stop, **kwargs)
 
     def _edge(self, edge_id):
@@ -99,6 +100,7 @@ class FiniteInputDrain:
             positions = dict(restored)
             for entry in entries:
                 if ((edge_id, entry['producer']) in runner._finished_inputs
+                        and edge_id not in runner._closed_inputs
                         and positions[entry['producer']] != entry['total_rows']):
                     raise DataflowError('FENCED', 'completed finite input has an unfinished cursor')
         state = {'seal_ref': _artifact_json(seal_ref), 'positions': positions}
@@ -162,7 +164,8 @@ class FiniteInputDrain:
             position = self._states[edge_id]['positions']
             if edge.consumer in runner._finished or edge_id in runner._closed_inputs:
                 self.close()
-                position[entry['producer']] = entry['total_rows']
+                # Input satisfaction retires the unread tail; it does not
+                # turn that tail into a processed finite frame prefix.
                 runner._edge_eoi(*key)
                 processed += 1
                 continue

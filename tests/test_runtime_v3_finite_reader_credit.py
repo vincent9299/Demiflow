@@ -11,6 +11,8 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.record_codec import encode_document, resident_limit
 from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
 from demiflow.execution.worker.finite_input import FiniteInputDrain
+from demiflow.execution.worker.frame_workspace import FrameWorkspace
+from demiflow.execution.exchange.dataflow_transport import PeerBuffers
 from test_runtime_v3_artifact_accounting import store_fixture
 from test_runtime_v3_finite_borrow import fixture, make_seal, record
 
@@ -46,7 +48,9 @@ def owner(services, spec):
     runner._cut = None
     runner._condition = threading.Condition()
     runner._wake_generation = 0
-    runner._peer = NS(_bytes=0)
+    runner._peer = PeerBuffers(bounds=services.bounds, serve=False)
+    runner._checkpoint_metadata_bytes = 0
+    runner.e._frame_workspace = FrameWorkspace(services.bounds.max_resident_bytes, lambda _: None)
     runner._edge_eoi = lambda edge, producer: runner._finished_inputs.add((edge, producer))
     output = []
     runner._push = lambda occurrence, port, item: output.append(dict(item.inline))
