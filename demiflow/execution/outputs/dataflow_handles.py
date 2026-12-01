@@ -648,7 +648,12 @@ class StoredMaterializedHandle:
         self._check_open()
         return self._iter_rows(with_schema=True)
 
-    def _iter_rows(self, *, with_schema=False) -> Iterator[object]:
+    def material_rows(self):
+        """Internal source handoff of authenticated record dependencies."""
+        self._check_open()
+        return self._iter_rows(with_schema=True, with_materials=True)
+
+    def _iter_rows(self, *, with_schema=False, with_materials=False) -> Iterator[object]:
         from demiflow.execution.storage.record_schema import RecordSchemas
         schemas = RecordSchemas(store=self._store, bounds=self._bounds) if with_schema else None
         count = 0
@@ -697,7 +702,15 @@ class StoredMaterializedHandle:
                         if with_schema:
                             schema = (schemas.read(record.schema_ref)
                                       if ref.media_type in (RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA) else None)
-                            yield row, schema
+                            if with_materials:
+                                materials = (record.material_refs
+                                    if ref.media_type in (RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA) else ())
+                                for dependency in materials:
+                                    if not self._store.inspect(dependency):
+                                        raise _error("CORRUPT_ARTIFACT", "materialized dependency is absent")
+                                yield row, schema, materials
+                            else:
+                                yield row, schema
                         else:
                             yield row
                 finally:

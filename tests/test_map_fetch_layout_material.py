@@ -152,3 +152,42 @@ def test_bytes_rejects_original_row_or_ram_limit_before_allocating_or_reading(tm
         monkeypatch.setattr(store, 'read_into', no_read)
         with pytest.raises(DataflowError, match='encoded output row bound|workspace exceeds original resident budget'):
             call._read_body(ref, {'result': {'body': b''}})
+
+
+@pytest.mark.parametrize('mode', ['thread', 'process'])
+def test_materialized_input_retains_authenticated_dependencies(tmp_path, mode):
+    with origin_server() as (url, calls), RunContext.start(tmp_path / 'run') as run:
+        with data.local_execution(workers=1, partitions=1, worker_mode=mode):
+            saved = data.from_items([{'request': url + '/file'}]).map_fetch(
+                policy=policy(), concurrency=1).materialize()
+            rows = (saved.map_async(select_material, concurrency=1)
+                    .map_fetch(request='existing', output='copy', policy=policy(), concurrency=1)
+                    .take_all(max_rows=1, max_bytes=2*1024**2))
+            assert rows[0]['copy']['attempts'] == rows[0]['copy']['http_requests'] == 0
+            assert ObjectRef(**rows[0]['copy']['raw_ref']).read(max_bytes=len(BODY)) == BODY
+            assert calls == {'/file': 1} and run.journal.budget_consumed('requests') == 1
+            saved.release()
+
+
+class UntrustedMaterializedHandle:
+    row_count = 1
+    recovery_reference = {"fixture": "ordinary-user-handle"}
+    def rows(self):
+        return iter([{'id': 7}])
+    def typed_rows(self):
+        return iter([({'id': 7}, None)])
+    def material_rows(self):
+        raise AssertionError('A user handle must not supply authenticated dependencies')
+    def num_blocks(self):
+        return 1
+
+
+def test_user_materialized_handle_cannot_opt_into_trusted_dependencies(tmp_path):
+    from demiflow.data.dataset import Dataset
+    from demiflow.data.sources import MaterializedSource
+    with RunContext.start(tmp_path / 'run'), data.local_execution(
+            workers=1, partitions=1, worker_mode='thread'):
+        seed = data.from_items([])
+        dataset = Dataset(MaterializedSource(UntrustedMaterializedHandle(), row_count=1),
+                          seed._plan, seed._executor)
+        assert dataset.take_all(max_rows=1, max_bytes=4096) == [{'id': 7}]

@@ -118,6 +118,7 @@ class _BaseReader:
         from demiflow.execution.storage.record_schema import RecordSchemas
         self._schemas = RecordSchemas(services)
         self._schema_ref = None
+        self._material_refs = ()
 
     # -- lifecycle ---------------------------------------------------------
     def open(self, split: SourceSplit, cursor: SourceCursor | None) -> None:
@@ -189,7 +190,8 @@ class _BaseReader:
         record_id = identity([self._snapshot.source_id, self._split.split_id, position])
         from demiflow.execution.contracts.record_codec import ArrowPayload
         if isinstance(row, ArrowPayload):
-            record = Record(record_id, position, row.ref, None, row.encoded_bytes, sequence, self._schema_ref)
+            record = Record(record_id, position, row.ref, None, row.encoded_bytes, sequence, self._schema_ref,
+                            material_refs=self._material_refs)
         else:
             encoded_bytes = getattr(self, '_decoded_row_bytes', None)
             self._decoded_row_bytes = None
@@ -201,7 +203,8 @@ class _BaseReader:
                 from demiflow.execution.contracts.record_codec import admit_workspace, _typed_shape
                 native = _typed_shape(row, self._services.bounds.max_row_bytes)[1]
                 self._literal_frame_call(admit_workspace, 2 * native + 512, self._services.bounds)
-            record = Record(record_id, position, None, row, encoded_bytes, sequence, self._schema_ref)
+            record = Record(record_id, position, None, row, encoded_bytes, sequence, self._schema_ref,
+                            material_refs=self._material_refs)
         if self._snapshot.replay != "attempt_only":
             # Keep one bounded in-flight row. Persist it only if a snapshot
             # precedes its downstream acknowledgement, not on every seek read.
@@ -287,6 +290,7 @@ class ItemsReader(_BaseReader):
         self._start = int(split.locator.get("start", 0))
         self._index = int(self._offset.get("index", self._start))
         self._typed_rows = False
+        self._material_rows = False
         self._literal_rows = None
         from demiflow.execution.sources.literal_source import LiteralSourceReference, LiteralRows
         self._literal_items = isinstance(plan, (ItemsSource, LiteralSourceReference))
@@ -315,8 +319,11 @@ class ItemsReader(_BaseReader):
             # A materialized handle may contain many disk blocks: never turn its
             # entire row iterator into a tuple merely to seek to this split.
             count = plan.handle.row_count
+            from demiflow.execution.outputs.dataflow_handles import StoredMaterializedHandle
+            self._material_rows = type(plan.handle) is StoredMaterializedHandle
             self._typed_rows = hasattr(plan.handle, 'typed_rows')
-            rows = plan.handle.typed_rows() if self._typed_rows else plan.handle.rows()
+            rows = (plan.handle.material_rows() if self._material_rows else
+                    plan.handle.typed_rows() if self._typed_rows else plan.handle.rows())
         else:
             raise DataflowError("INVALID_CONTRACT", "ItemsReader requires items/materialized source")
         self._end = int(split.locator.get("end", count))
@@ -346,7 +353,10 @@ class ItemsReader(_BaseReader):
                 self._schema_ref = self._literal_rows.last_schema_ref
         except StopIteration as exc:
             raise DataflowError("SOURCE_CHANGED", "materialized input ended before its sealed row count") from exc
-        if self._typed_rows:
+        if self._material_rows:
+            row, schema, self._material_refs = row
+            self._schema_ref = self._schemas.put(schema)
+        elif self._typed_rows:
             row, schema = row
             self._schema_ref = self._schemas.put(schema)
         position = {"index": self._index}
