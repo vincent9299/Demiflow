@@ -1,5 +1,6 @@
 """The public compiler selects bounded parking without executing source code."""
 import pytest
+import time
 from demiflow import data
 from test_checkpoint_work_window import prepared
 from test_chunk_cold_restore import capture, resumed
@@ -47,7 +48,13 @@ def test_public_materialized_partial_ACK_cold_continues_three_windows(tmp_path, 
         ex.start()
         values = []
         _read(ex, values, 3)
-        image = capture(ex)
+        previous = ex._restore_image.commit_id
+        ex.request_checkpoint()
+        deadline = time.monotonic() + 12
+        while (ex._restore_image.commit_id == previous or ex._capture_round is not None) and time.monotonic() < deadline:
+            ex.pump(deadline_ms=10)
+        image = ex._restore_image
+        assert image.commit_id != previous and ex._capture_round is None
         assert image.commit_id and not image.cut.final
         births = {endpoint._boot_id for endpoint in ex._endpoints.values()}
     with resumed(reference, dataset(), mode, workers=1) as ex:
@@ -69,7 +76,7 @@ def test_material_sidecar_bound_covers_original_record_codec_and_unknown_handle(
     from demiflow.execution.worker.checkpoint_budget import _closed_row_sizes
     from test_runtime_v3_x import make_bounds
     from demiflow.planning.dataflow_policy import resolve_runtime_policy, RECOVERY_LIMITS
-    bounds = make_bounds()
+    bounds = make_bounds(max_row_bytes=128)
     policy, _ = resolve_runtime_policy({}, RECOVERY_LIMITS, provider='local')
     # Type identity is passive; the proof never constructs or opens the handle.
     stored = object.__new__(StoredMaterializedHandle)

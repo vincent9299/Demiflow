@@ -35,15 +35,24 @@ def prepare_resume(journal, action, scope, physical, binding, proposal):
     if decoded is None:
         return None
     image = decoded[0]
-    work = image.cut.work_specs.get(binding[2])
-    contribution = next((c for c in image.contributions if c.work_id == binding[2]), None)
-    if (work is None or contribution is None or contribution.completion_ref is not None
-            or contribution.local_boundary_ref is None or work.stage_id != stage.stage_id
-            or work.partition_id != registered['partition_id']):
-        return None
     domain, split, chunk = (proposal[name] for name in ('domain_id', 'split_ordinal', 'chunk_ordinal'))
     frontier = image.chunk_frontiers.get(domain)
     if frontier is None or (split, chunk) < frontier.released_position:
+        return None
+    work = image.cut.work_specs.get(binding[2])
+    if work is not None:
+        contribution = next((c for c in image.contributions if c.work_id == binding[2]), None)
+        if (contribution is None or contribution.completion_ref is not None
+                or contribution.local_boundary_ref is None):
+            return None
+    else:
+        # Ready work was not executing at the cut. It resumes from its exact
+        # retained inputs, never from an invented active contribution or from
+        # a completed/consumed result downgraded back to ready.
+        work = next((w for w in frontier.ready_work if w.work_id == binding[2]), None)
+        if work is None or not work.input_refs or any(ref not in decoded[2] for ref in work.input_refs):
+            return None
+    if work.stage_id != stage.stage_id or work.partition_id != registered['partition_id']:
         return None
     if work.chunk is not None:
         original = work.chunk
