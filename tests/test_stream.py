@@ -82,6 +82,7 @@ def test_flat_map_task_qualification_matches_captured_configuration(concurrency)
 
 
 def test_concurrent_flat_map_keeps_stage_owner_and_new_downstream_task_group(tmp_path):
+    from demiflow import data
     from demiflow.execution.pipeline.local_kernel import local_execution
     from test_runtime_v3_task_scope import Number
     observed = str(tmp_path / 'flat-map-events')
@@ -120,7 +121,7 @@ def test_concurrent_flat_map_keeps_stage_owner_and_new_downstream_task_group(tmp
             return [super().__call__(row)]
 
     with local_execution(workers=4, batch_rows=3):
-        rows = (DataAPI().from_items([{'i': i} for i in range(7)])
+        rows = (data.from_items([{'i': i} for i in range(7)])
             .flat_map(Expand, fn_constructor_args=[observed, gate], concurrency=4)
             .flat_map(TaskNumber).take_all(max_rows=16, max_bytes=65536))
     assert sorted(row['i'] for row in rows) == [1, 1, 2, 2, 4, 4, 5, 5]
@@ -133,6 +134,7 @@ def test_concurrent_flat_map_keeps_stage_owner_and_new_downstream_task_group(tmp
 
 
 def test_serial_flat_map_keeps_input_task_lineage_after_expansion():
+    from demiflow import data
     from demiflow.execution.pipeline.local_kernel import local_execution
     from test_runtime_v3_task_scope import Number
 
@@ -141,7 +143,7 @@ def test_serial_flat_map_keeps_input_task_lineage_after_expansion():
             return [super().__call__(row)]
 
     with local_execution(batch_rows=3):
-        rows = (DataAPI().from_items([{'i': i} for i in range(7)])
+        rows = (data.from_items([{'i': i} for i in range(7)])
             .flat_map(lambda row: [row, row]).rename_columns({'i': 'value'})
             .flat_map(TaskNumber).take_all(max_rows=16, max_bytes=65536))
     assert [row['within_task'] for row in rows] == [1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6, 1, 2]
