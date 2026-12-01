@@ -323,6 +323,7 @@ def advance(ex, domain_id):
     state = ex._chunk_domains[domain_id]
     if ex._cut is not None or ex._checkpoint_requested or ex._stopping:
         return
+    _retire_confirmed_memory(ex, domain_id)
     for position, entry in sorted(tuple(state['ready'].items())):
         if not entry['source_accepted']:
             _source_accept(ex, entry)
@@ -354,6 +355,7 @@ def advance(ex, domain_id):
         entry = state['completed'].get(position)
         if entry is None or entry['completion'].work_id != drained:
             raise DataflowError('FENCED', 'Terminal consumption crossed an original source hole')
+        entry['terminal_rows'] = state['head_output_rows']
         state['retained'][position] = state['completed'].pop(position)
         chunk = entry['chunk']
         state['next_delivery'] = ((chunk.split_ordinal + 1, 0) if chunk.last_in_split
@@ -378,6 +380,79 @@ def advance(ex, domain_id):
         and not state['ready'] and not state['active'] and not state['completed'])
     # Retained output remains in W until C5 confirms the same prefix and the
     # original body/scoped-material owners actually release its responsibility.
+
+
+def _retire_confirmed_memory(ex, domain_id):
+    """Return W only after original ACK custody and real published-body exit."""
+    policy = ex._physical.chunk_policies[domain_id]
+    image = ex._restore_image
+    if (policy.handoff_mode != 'memory_incremental' or image is None
+            or image.schema != 'demiflow.dataflow_recovery_image.v6'):
+        return
+    frontier = image.chunk_frontiers.get(domain_id)
+    if frontier is None:
+        return
+    state = ex._chunk_domains[domain_id]
+    through = frontier.next_split_ordinal, frontier.next_chunk_ordinal
+    if through > state['next_delivery']:
+        raise DataflowError('FENCED', 'Confirmed chunk consumption exceeds its actual live delivery')
+    while state['released_position'] < through:
+        position = state['released_position']
+        entry = state['retained'].get(position)
+        if entry is None or entry['completion'].work_id not in frontier.retained_deliveries:
+            raise DataflowError('FENCED', 'Chunk retirement lacks the exact ACKed consumed member')
+        # Release intent changes no body/credit. The original producer later
+        # sends its real release confirmation after every borrowed view exits.
+        ex._exchange.release_chunk_material(domain_id=domain_id, position=position)
+        if not ex._exchange.can_cut(domain_id=domain_id, position=position):
+            return
+        members = [key for key, work in ex._works.items() if work.chunk is not None
+            and (work.chunk.domain_id, work.chunk.split_ordinal, work.chunk.chunk_ordinal) == (domain_id, *position)]
+        for key in members:
+            item = ex._pending_completions.get(key)
+            if (item is None or not item['released'] or key not in image.cut.handoff_completions):
+                raise DataflowError('FENCED', 'Chunk retirement precedes original work release or ACK custody')
+            item['committed'] = True
+            ex._release_completed_hold(item)
+        ex._scheduler.complete_phase(commit_id=image.commit_id, completed_work_ids=members)
+        # Reliable source roots continue under the ACKed recovery generation;
+        # relinquish only the driver's temporary original source owner.
+        ref, owner = entry['source_ref'], entry['source_hold']
+        if type(ref) is ArtifactRef:
+            reply = ex._store.release_closure(ref, owner=owner)
+            if reply.present is not None or reply.charged_bytes:
+                raise DataflowError('UNKNOWN_EFFECT', 'Original source custody release is incomplete')
+        chunk = entry['chunk']
+        sources = [work for work in ex._works.values() if chunk.start_cursor.split_id in work.source_split_ids]
+        if len(sources) != 1:
+            raise DataflowError('FENCED', 'Released source range lost its original source work')
+        source, = sources
+        allocation, boot, epoch = ex._phase_work_assignments[source.work_id]
+        endpoint = ex._endpoints[allocation]
+        if endpoint._boot_id != boot:
+            raise DataflowError('FENCED', 'Source consumed notice crossed its original physical birth')
+        if endpoint._work_binding == (source.work_id, epoch):
+            endpoint.send_business(dict(schema='demiflow.source_chunk_consumed.v1', kind='source_chunk_consumed',
+                work_id=source.work_id, assignment_epoch=epoch, domain_id=domain_id,
+                split_ordinal=chunk.split_ordinal, through_chunk_ordinal=chunk.chunk_ordinal))
+            endpoint.flush_business()
+        elif not state['source_closed']:
+            raise DataflowError('FENCED', 'Unfinished source cannot lose its original consumed notice')
+        for key in members:
+            ex._works.pop(key)
+            ex._pending_completions.pop(key)
+            ex._phase_work_assignments.pop(key)
+            ex._work_restore_refs.pop(key, None)
+            ex._started_works.discard(key)
+            from demiflow.execution.contracts.chunk_checkpoint import participant
+            ex._contributions.pop(participant(image.cut.work_specs[key]), None)
+        state['retained'].pop(position)
+        if state['last_ready'] is not None and state['last_ready']['position'] == position:
+            state['last_ready'] = None
+        state['released_position'] = ((chunk.split_ordinal + 1, 0) if chunk.last_in_split else
+                                      (chunk.split_ordinal, chunk.chunk_ordinal + 1))
+        ex._terminal.acknowledge_publication_range(entry['completion'].work_id,
+                                                  end_row=entry['terminal_rows'])
 
 
 def release_source_custody(ex):
