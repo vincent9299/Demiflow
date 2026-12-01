@@ -124,15 +124,22 @@ raise SystemExit(remote_host.main())
         stage = ex._physical.stages[0]
         scheduler = ex._scheduler
         work = ex._initial_work(stage, stage.partitions[0])
-        scheduler._grant(ALLOCATION, BOOT, work, run_identity.run_id, run_identity.attempt, run_identity.fence)
+        scheduler._grant(ALLOCATION, BOOT, stage, (work.partition_id,),
+                         run_identity.run_id, run_identity.attempt, run_identity.fence)
         grant_bytes = scheduler.grants[ALLOCATION]
         grant = json.loads(grant_bytes)
+        # K3 prepares a physical shell. Logical work requires the separate
+        # assign_work protocol and never enters this instance grant.
+        assert grant["stage_id"] == stage.stage_id
+        assert grant["partition_ids"] == [work.partition_id]
+        assert "work_id" not in grant and "assignment_epoch" not in grant
         ref = services.store.put(iter([grant_bytes]), max_bytes=len(grant_bytes), media_type="application/json")
         request = WorkerRequest("worker-control", ALLOCATION, stage.profile, scheduler._launch_spec(stage),
                                 45_000).to_dict()
         lease = WorkerLease(ALLOCATION, BOOT, stage.stage_id, stage.partitions, host.host_id, "remote-control",
                             ref, grant["expires_at_ms"])
-        services.journal_service.register_worker(lease, stage.occurrences)
+        services.journal_service.register_worker(lease, stage.occurrences,
+                                                 business_enabled=False, program_loading=True)
         assignment = ex._assignment(lease, stage)
         raw = encode_wire(assignment, type_name="WorkerAssignment", bounds=assignment.bounds)
         assignment_ref = services.store.put(iter([raw]), max_bytes=assignment.bounds.max_control_bytes,
@@ -195,6 +202,9 @@ def test_remote_sidecar_preserves_full_k3_and_large_original_frames(remote_worke
             assignment, grant=grant, manifest_ref=manifest, ready_deadline_ms=30000)}, until)
         assert assigned["kind"] == "Assigned"
         assert "check_grant" in worker.events
+        assert "work_started" not in worker.events
+        worker.services.journal_service.register_worker(
+            assignment.lease, assignment.stages[0].occurrences, business_enabled=False)
         _, drained = worker.command("Drain", {"deadline_ms": 1500, "reason": "test finished"}, until)
         assert drained["kind"] == "DrainProof"
         retired = worker.session.ensure_absent(*worker.target[:2], worker_boot_id=BOOT,
