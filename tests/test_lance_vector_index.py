@@ -8,7 +8,7 @@ import numpy as np
 import pyarrow as pa
 import pytest
 
-from demiflow import data
+from demiflow.lance.index import ensure_lance_vector_index
 from demiflow.errors import LanceWriteConflict
 from demiflow.execution.hosts import native_preparation
 from demiflow.execution.hosts.native_preparation import PreparationError
@@ -38,18 +38,18 @@ def options():
 
 def test_build_reuse_append_and_changed_graph_parameters(table, options):
     uri, values = table
-    first = data.ensure_lance_vector_index(uri, expected_version=1, options=options)
+    first = ensure_lance_vector_index(uri, expected_version=1, options=options)
     assert first['status'] == 'ready' and first['version'] == 2
     assert first['coverage']['num_indexed_rows'] == 64 and first['coverage']['num_unindexed_rows'] == 0
     assert lance.dataset(uri, version=1).list_indices() == []
-    second = data.ensure_lance_vector_index(uri, expected_version=2, options=options)
+    second = ensure_lance_vector_index(uri, expected_version=2, options=options)
     assert second['reused'] and second['version'] == 2
     assert second['index_uuids'] == first['index_uuids']
     appended = lance.write_dataset(values, uri, mode='append')
-    third = data.ensure_lance_vector_index(uri, expected_version=appended.version, options=options)
+    third = ensure_lance_vector_index(uri, expected_version=appended.version, options=options)
     assert third['action'] == 'rebuild' and third['coverage']['num_indexed_rows'] == 128
     assert third['coverage']['num_unindexed_rows'] == 0
-    changed = data.ensure_lance_vector_index(uri, expected_version=third['version'], options={**options, 'm': 12})
+    changed = ensure_lance_vector_index(uri, expected_version=third['version'], options={**options, 'm': 12})
     assert changed['action'] == 'rebuild' and changed['index_uuids'] != third['index_uuids']
     assert len(lance.dataset(uri).list_indices()) == 1
     assert len(lance.dataset(uri, version=first['version']).list_indices()) == 1
@@ -75,7 +75,7 @@ sys.meta_path.insert(0, NoSql())
 """
     )
     monkeypatch.syspath_prepend(str(hooks))
-    result = data.ensure_lance_vector_index(uri, expected_version=1, options=options)
+    result = ensure_lance_vector_index(uri, expected_version=1, options=options)
     assert result['version'] == 2 and result['status'] == 'ready'
     diagnostic = control_directory(uri) / 'index_jobs'
     reports = [json.loads(path.read_text()) for path in diagnostic.glob('slot-*/result.json')]
@@ -102,7 +102,7 @@ def test_version_conflict_never_publishes_staged_index(table, options, monkeypat
             return original(*args, **kwargs)
         monkeypatch.setattr(lance.LanceDataset, 'commit', race)
     with pytest.raises(LanceWriteConflict):
-        data.ensure_lance_vector_index(uri, expected_version=1, options=options)
+        ensure_lance_vector_index(uri, expected_version=1, options=options)
     ds = lance.dataset(uri)
     assert ds.version == 2 and ds.count_rows() == 65 and not ds.list_indices()
     assert not list((Path(uri) / '_indices').glob('*/index.idx'))
@@ -118,7 +118,7 @@ def test_resource_failure_does_not_commit(table, options, guard):
     else:
         options['max_index_bytes'] = 1
     with pytest.raises((PreparationError, ValueError)):
-        data.ensure_lance_vector_index(uri, expected_version=1, options=options)
+        ensure_lance_vector_index(uri, expected_version=1, options=options)
     ds = lance.dataset(uri)
     assert ds.version == 1 and not ds.list_indices()
     assert not list((Path(uri) / '_indices').glob('*/index.idx'))
@@ -138,12 +138,12 @@ def test_killed_worker_preserves_manifest_and_releases_original_slot(table, opti
     with monkeypatch.context() as setup:
         setup.setattr(native_preparation, '_start_preparation', kill)
         with pytest.raises(PreparationError) as failure:
-            data.ensure_lance_vector_index(uri, expected_version=1, options=options)
+            ensure_lance_vector_index(uri, expected_version=1, options=options)
     assert failure.value.report['exit_code'] == -signal.SIGKILL
     assert failure.value.report['complete'] and children[0].poll() == -signal.SIGKILL
     assert lance.dataset(uri).version == 1 and not lance.dataset(uri).list_indices()
     assert not list((Path(uri) / '_indices').glob('*/index.idx'))
-    assert data.ensure_lance_vector_index(uri, expected_version=1, options=options)['version'] == 2
+    assert ensure_lance_vector_index(uri, expected_version=1, options=options)['version'] == 2
 
 
 def test_post_commit_replacement_keeps_published_snapshot(table, options, monkeypatch):
@@ -162,7 +162,7 @@ def test_post_commit_replacement_keeps_published_snapshot(table, options, monkey
 
     monkeypatch.setattr(index_builder, '_prepare_in_process', replace_after_commit)
     with pytest.raises(LanceWriteConflict):
-        data.ensure_lance_vector_index(uri, expected_version=1, options=options)
+        ensure_lance_vector_index(uri, expected_version=1, options=options)
     assert not lance.dataset(uri).list_indices()
     assert (Path(uri) / '_indices' / published['uuid'] / 'index.idx').is_file()
     old = lance.dataset(uri, version=published['version'])
@@ -174,15 +174,15 @@ def test_post_commit_replacement_keeps_published_snapshot(table, options, monkey
 def test_empty_invalid_vectors_and_explicit_version(table, options):
     uri, values = table
     empty = lance.write_dataset(values.slice(0, 0), uri, mode='overwrite')
-    result = data.ensure_lance_vector_index(uri, expected_version=empty.version, options=options)
+    result = ensure_lance_vector_index(uri, expected_version=empty.version, options=options)
     assert result['status'] == 'empty' and result['version'] == empty.version
     assert result['coverage']['num_indexed_rows'] == 0
     bad = values.set_column(1, 'embedding', pa.FixedSizeListArray.from_arrays(np.zeros(64 * 16, dtype='float32'), 16))
     ds = lance.write_dataset(bad, uri, mode='overwrite')
     with pytest.raises(ValueError, match='nonzero'):
-        data.ensure_lance_vector_index(uri, expected_version=ds.version, options=options)
+        ensure_lance_vector_index(uri, expected_version=ds.version, options=options)
     with pytest.raises(LanceWriteConflict):
-        data.ensure_lance_vector_index(uri, expected_version=1, options=options)
+        ensure_lance_vector_index(uri, expected_version=1, options=options)
     assert lance.dataset(uri).version == ds.version
 
 
@@ -193,5 +193,5 @@ def test_configuration_and_training_admission(table, options):
         with pytest.raises(ValueError):
             vector_index_config({**options, **change})
     with pytest.raises(ValueError, match='partitions exceeds'):
-        data.ensure_lance_vector_index(uri, expected_version=1, options={**options, 'num_partitions': 65})
+        ensure_lance_vector_index(uri, expected_version=1, options={**options, 'num_partitions': 65})
     assert lance.dataset(uri).version == 1

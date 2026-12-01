@@ -4,8 +4,6 @@ from importlib import import_module as _import_module
 __all__ = [
     'require',
     'schema',
-    'add_lance_columns',
-    'ensure_lance_vector_index',
     'local_execution',
     'from_items',
     'from_iter',
@@ -57,7 +55,6 @@ _EXPORTS = {
     "require": (".guards", "require"),
     "schema": ("..lance.schema", "schema"),
     "local_execution": ('demiflow.execution.pipeline.local_kernel', "local_execution"),
-    **{name: ("..lance", name) for name in ("add_lance_columns", "ensure_lance_vector_index")},
     **{name: (".read_api", name) for name in (
         "from_items", "from_iter", "read_records", "range",
         "from_arrow", "from_numpy", "from_pandas", "read_parquet", "read_json", "read_csv",

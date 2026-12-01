@@ -57,16 +57,6 @@ def write_registered_table(*args, **kwargs):
     return implementation(*args, **kwargs)
 
 
-def add_lance_columns(*args, **kwargs):
-    from .mutate import add_lance_columns as implementation
-    return implementation(*args, **kwargs)
-
-
-def ensure_lance_vector_index(*args, **kwargs):
-    from .index import ensure_lance_vector_index as implementation
-    return implementation(*args, **kwargs)
-
-
 def vector_index_config(*args, **kwargs):
     from .index import vector_index_config as implementation
     return implementation(*args, **kwargs)
@@ -81,8 +71,7 @@ from .registry import (  # noqa: E402
 
 
 __all__ = [
-    'add_lance_columns',
-    'ensure_lance_vector_index', 'vector_index_config',
+    'vector_index_config',
     "Catalog", "CatalogConflict",
     "LanceInspection", "LanceQuerySpec", "LanceScanSpec",
     "LanceVectorSearchSpec", "LanceVectorSource", "LanceWriteReceipt", "LanceWriteSpec",

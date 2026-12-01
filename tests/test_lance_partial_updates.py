@@ -5,20 +5,28 @@ import pytest
 
 from demiflow import data
 from demiflow.errors import InvalidLanceRequest, LanceWriteConflict, LanceWriteError
-from demiflow.lance.model import LanceWriteReceipt
+from demiflow.lance.model import LanceWriteReceipt, LanceWriteSpec
+from demiflow.lance.mutate import add_lance_columns
+
+
+def _write(dataset, uri, *, mode="append", **options):
+    """Use the common WriteOp and inspect its original acknowledged receipt."""
+    result = dataset.write(LanceWriteSpec(uri, mode=mode, **options), mode=mode).run()
+    receipt, = result.write_receipts.values()
+    return LanceWriteReceipt.from_dict(receipt["data"])
 
 
 @pytest.fixture
 def target(tmp_path):
     uri = str(tmp_path / 'target.lance')
-    data.from_items([{'id': 1, 'value': 'old', 'other': 'keep'},
-                     {'id': 2, 'value': 'second', 'other': 'untouched'}]).write_lance(uri)
+    _write(data.from_items([{'id': 1, 'value': 'old', 'other': 'keep'},
+                     {'id': 2, 'value': 'second', 'other': 'untouched'}]), uri)
     return uri
 
 
 def patch(uri, rows, **kwargs):
-    return data.from_items(rows).write_lance(uri, mode='merge', on='id',
-        update_columns=['value'], return_receipt=True, **kwargs)
+    return _write(data.from_items(rows), uri, mode='merge', on='id',
+        update_columns=['value'], **kwargs)
 
 
 def test_partial_columns_and_old_versions(target):
@@ -73,11 +81,11 @@ def test_extra_columns_and_undeclared_schema_change_rejected(target):
     with pytest.raises(InvalidLanceRequest, match='update_columns'):
         patch(target, [{'id': 1, 'value': 'a', 'other': 'bad'}])
     with pytest.raises(InvalidLanceRequest, match='existing target'):
-        data.from_items([{'id': 1, 'new': 'x'}]).write_lance(target, mode='merge', on='id')
+        _write(data.from_items([{'id': 1, 'new': 'x'}]), target, mode='merge', on='id')
 
 
 def test_duplicate_target_keys_are_rejected(target):
-    data.from_items([{'id': 1, 'value': 'duplicate', 'other': 'x'}]).write_lance(target)
+    _write(data.from_items([{'id': 1, 'value': 'duplicate', 'other': 'x'}]), target)
     with pytest.raises(InvalidLanceRequest, match='not unique'):
         patch(target, [{'id': 1, 'value': 'x'}])
 
@@ -111,26 +119,26 @@ def test_commit_response_loss_is_indeterminate(target, monkeypatch):
 
 def test_add_nullable_columns_then_fill_subset(target):
     old = lance.dataset(target)
-    receipt = data.add_lance_columns(target, pa.schema([('label', pa.string())]), expected_version=old.version)
+    receipt = add_lance_columns(target, pa.schema([('label', pa.string())]), expected_version=old.version)
     assert receipt.committed_version == old.version + 1
     assert lance.dataset(target).to_table()['label'].to_pylist() == [None, None]
-    data.from_items([{'id': 2, 'label': 'done'}]).write_lance(target, mode='merge', on='id',
+    _write(data.from_items([{'id': 2, 'label': 'done'}]), target, mode='merge', on='id',
         update_columns=['label'], expected_version=receipt.committed_version)
     assert old.schema.names == ['id', 'value', 'other']
     assert lance.dataset(target).to_table().sort_by('id')['label'].to_pylist() == [None, 'done']
     with pytest.raises(InvalidLanceRequest, match='existing'):
-        data.add_lance_columns(target, pa.schema([('label', pa.string())]))
+        add_lance_columns(target, pa.schema([('label', pa.string())]))
 
 
 def test_schema_commit_race_preserves_competing_write(target, monkeypatch):
     old = lance.dataset(target).version
     add = lance.LanceDataset.add_columns
     def race(self, columns, *args, **kwargs):
-        data.from_items([{'id': 3, 'value': 'competitor', 'other': 'safe'}]).write_lance(target)
+        _write(data.from_items([{'id': 3, 'value': 'competitor', 'other': 'safe'}]), target)
         return add(self, columns, *args, **kwargs)
     monkeypatch.setattr(lance.LanceDataset, 'add_columns', race)
     with pytest.raises(LanceWriteConflict):
-        data.add_lance_columns(target, pa.schema([('label', pa.string())]), expected_version=old)
+        add_lance_columns(target, pa.schema([('label', pa.string())]), expected_version=old)
     assert lance.dataset(target).schema.names == ['id', 'value', 'other']
     assert lance.dataset(target).version == old + 1
 
@@ -140,14 +148,14 @@ def test_nested_null_leaves_cast_without_losing_other_columns(tmp_path):
     item = pa.struct([('label', pa.large_string()), ('missing', pa.string()),
                       ('support', pa.struct([('text', pa.large_string())]))])
     schema = pa.schema([('id', pa.int32()), ('items', pa.list_(item)), ('other', pa.string())])
-    data.from_items([{'id': 1, 'items': [], 'other': 'keep'}]).write_lance(uri, schema=schema)
+    _write(data.from_items([{'id': 1, 'items': [], 'other': 'keep'}]), uri, schema=schema)
     rows = [{'id': 1, 'items': [{'label': 'a', 'missing': None, 'support': None},
                                {'label': 'b', 'missing': None, 'support': None}]}]
-    data.from_items(rows).write_lance(uri, mode='merge', on='id', update_columns=['items'])
+    _write(data.from_items(rows), uri, mode='merge', on='id', update_columns=['items'])
     assert lance.dataset(uri).to_table().to_pylist() == [{**rows[0], 'other': 'keep'}]
     old = lance.dataset(uri).version
     with pytest.raises(pa.ArrowInvalid):
-        data.from_items([{'id': 1.5, 'items': []}]).write_lance(uri, mode='merge', on='id')
+        _write(data.from_items([{'id': 1.5, 'items': []}]), uri, mode='merge', on='id')
     assert lance.dataset(uri).version == old
 
 
@@ -165,6 +173,6 @@ def test_later_batch_extra_columns_are_not_silently_dropped(target):
 def test_explicit_empty_update_allowlist_rejects_values(target):
     before = lance.dataset(target).version
     with pytest.raises(InvalidLanceRequest, match='update_columns'):
-        data.from_items([{'id': 1, 'value': 'must not overwrite'}]).write_lance(
+        _write(data.from_items([{'id': 1, 'value': 'must not overwrite'}]),
             target, mode='merge', on='id', update_columns=[])
     assert lance.dataset(target).version == before

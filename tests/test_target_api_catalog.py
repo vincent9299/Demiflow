@@ -52,3 +52,19 @@ def test_case_builders_do_not_import_retired_queue_execution(tmp_path):
     expected_retired = {entry['symbol'] for entry in api_catalog()
                         if entry['disposition'] == 'retired_preserved_rejection'}
     assert covered_retired == expected_retired
+
+
+def test_lance_maintenance_is_not_a_dataset_or_lance_facade_entry():
+    import pytest
+    from demiflow import data
+    import demiflow.lance as facade
+    for module in (data, facade):
+        for name in ('add_lance_columns', 'ensure_lance_vector_index'):
+            assert name not in module.__all__
+            with pytest.raises(AttributeError):
+                getattr(module, name)
+    # Storage maintenance keeps the original implementations and protections.
+    from demiflow.lance.mutate import add_lance_columns
+    from demiflow.lance.index import ensure_lance_vector_index
+    assert add_lance_columns.__module__ == 'demiflow.lance.mutate'
+    assert ensure_lance_vector_index.__module__ == 'demiflow.lance.index'
