@@ -1515,7 +1515,7 @@ class DataflowExecution:
         if self._checkpoint.should_checkpoint(progress_rows=progress,
                 pending_work_count=self._checkpoint_pending_work_count(),
                 elapsed_ms=max(0, int((time.monotonic() - self._checkpoint_at) * 1000)),
-                policy=self._policy):
+                policy=self._physical.policy):
             self.request_checkpoint()
         self._advance_cut()
         if not events and not replies:

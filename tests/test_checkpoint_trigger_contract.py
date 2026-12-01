@@ -57,6 +57,15 @@ def test_trigger_cannot_replace_the_sealed_policy():
             policy=replace(value._physical.policy, checkpoint_rows=1))
 
 
+def test_driver_keeps_sealed_trigger_policy_when_live_worker_capacity_narrows():
+    from test_runtime_v3_checkpoint_progress import execution
+    driver = execution({('output', 'p0'): 8}, threshold=8)
+    driver._policy = replace(driver._policy, max_active_workers=1)
+    assert driver._physical.policy.max_active_workers is None
+    driver.pump(deadline_ms=1)
+    assert driver._checkpoint_requested
+
+
 def test_driver_policy_query_cannot_wait_for_publisher_needing_driver_progress():
     value = coordinator()
     publishing, pumped, finished = threading.Event(), threading.Event(), threading.Event()
