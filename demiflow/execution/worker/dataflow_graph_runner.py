@@ -185,19 +185,7 @@ class WorkerGraphRunner:
         for region in self._relational_regions.values():
             region.on_complete_member = self._region_member_completed
             region.on_input_member = self._region_member_inputs
-        # Node busy time is measured on this business thread where the work
-        # happens: the innermost running node owns the clock, so a node's time
-        # excludes downstream nodes it feeds synchronously. A relational region
-        # is computed jointly; its members share one clock (group timing).
-        from demiflow.execution.journal.dataflow_operator_observations import BusyClock
-        self._busy_owner = None
-        self._busy_clocks = {}
-        self._busy_groups = {}
-        for region in self._relational_regions.values():
-            shared, members = BusyClock(), sorted(region.plan.occurrences)
-            for occ in members:
-                self._busy_clocks[occ] = shared
-                self._busy_groups[occ] = members
+        self._busy_owner = None  # Routing/error context only; no diagnostic clock.
         # Every source row can occupy several delivery slots at once. Each
         # channel fitting its own window does not prove the aggregate fits the
         # same worker's bounded outstanding-delivery table. Stop between source
@@ -1577,68 +1565,17 @@ class WorkerGraphRunner:
                if s.source_id == source):
             self._finish_node(source)
 
-    def _busy_clock(self, occ):
-        clocks = self.__dict__.get('_busy_clocks')
-        if clocks is None:
-            clocks = self._busy_clocks = {}
-        clock = clocks.get(occ)
-        if clock is None:
-            # A kernel's own clock also covers its in-flight concurrent calls.
-            kernel = getattr(self.e, '_kernels', {}).get((occ, self.partition))
-            observations = getattr(kernel, 'observations', None)
-            if observations is not None:
-                return observations.busy
-            from demiflow.execution.journal.dataflow_operator_observations import BusyClock
-            clock = clocks[occ] = BusyClock()
-        return clock
-
     def _enter_node(self, occ):
-        clock, previous = self._busy_clock(occ), self._busy_owner
-        if previous is not None:
-            previous.end()
-        clock.begin()
-        self._busy_owner = clock
+        previous = self._busy_owner
+        self._busy_owner = occ
         return previous
 
     def _leave_node(self, previous):
-        self._busy_owner.end()
         self._busy_owner = previous
-        if previous is not None:
-            previous.begin()
 
     def _metrics_payload(self, occ):
-        from demiflow.execution.operator_bindings.dataflow_models import worker_prompt_usage
-        kernel = self.e._kernels.get((occ, self.partition))
-        payload = {'occurrence_id': occ, 'partition_id': self.partition,
-                   'metrics': dict(self._metrics[occ]),
-                   'busy_ns': self._busy_clock(occ).snapshot()}
-        if occ in self._busy_groups:
-            payload['busy_group'] = list(self._busy_groups[occ])
-        from demiflow.execution.operator_bindings.work import worker_operator_metrics
-        operator_metrics = worker_operator_metrics(kernel)
-        if operator_metrics is not None:
-            payload['operator_metrics'] = operator_metrics
-        from demiflow.execution.operator_bindings.dataflow_models import worker_model_observations
-        models = worker_model_observations(kernel)
-        if models is not None:
-            payload['model_observations'] = models
-        usage = worker_prompt_usage(kernel)
-        if usage is not None:
-            payload['prompt_usage'] = usage
-        if getattr(kernel, 'observations', None) is not None:
-            observed = kernel.observations.snapshot()
-            if observed['count']:
-                payload['callback_observations'] = observed
-            handoff = kernel.observations.output_handoff()
-            if handoff['peak']:
-                payload['output_handoff'] = handoff
-            calls = getattr(kernel, 'call_concurrency', None)
-            if calls is not None and calls['peak']:
-                payload['call_concurrency'] = calls
-            lifecycle = kernel.observations.lifecycle_snapshot()
-            if lifecycle['created']:
-                payload['actor_lifecycle'] = lifecycle
-        return payload
+        return {'occurrence_id': occ, 'partition_id': self.partition,
+                'metrics': dict(self._metrics[occ])}
 
     def _flush_metrics(self):
         for occ in sorted(self._dirty_metrics):

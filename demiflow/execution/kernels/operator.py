@@ -77,18 +77,14 @@ def pure_fixed_batch_image(spec):
 def _fixed_batch_image_template():
     maximum, text = 2**63 - 1, '\U0010ffff' * 256
     # This is the existing general v3 image, including all partial Records
-    # and bounded callback diagnostics. No payload, function or live kernel
+    # only. No payload, function or live kernel
     # is encoded by this passive query. Empty batch framing is counted here;
     # each Record fragment and its separator is added below.
     image = dict(schema_version=IMAGE_VERSION, kind=text, occurrence_id=text,
         partition_id=text, config_digest='f' * 64, state=None, ports={}, batch=[],
         batch_ordinal=maximum, batch_remaining_ms=None, groups={}, group_base={},
         timer_deadline=None, output_cursor=maximum, call_ordinal=maximum,
-        worker_states=None, worker_calls=None, call_slots=[0], inflight_calls=[], aggregate_state=None,
-        callback_observations=dict(count=maximum, total_ns=maximum, min_ns=maximum, max_ns=maximum,
-            miss={str(index) + '\U0010ffff' * 128: maximum for index in range(33)},
-            dead_batches=[dict(reason='\U0010ffff' * 128, row_count=maximum, payload='f' * 1024)
-                          for _ in range(32)], dead_batches_dropped=maximum))
+        worker_states=None, worker_calls=None, call_slots=[0], inflight_calls=[], aggregate_state=None)
     return image
 
 
@@ -623,7 +619,8 @@ class OperatorKernel:
         self._instance_pool = instance_pool
         self._resident_slots = {}
         from demiflow.execution.journal.dataflow_operator_observations import CallbackObservations
-        self.observations = CallbackObservations()
+        self.observations = CallbackObservations(diagnostics=getattr(services, 'diagnostics', None),
+            occurrence=_occurrence(spec), assignment_epoch=getattr(services, 'assignment_epoch', None))
         self._services = services
         self._finite_services = services if finite_services is None else finite_services
         from demiflow.execution.storage.record_schema import RecordSchemas
@@ -793,7 +790,7 @@ class OperatorKernel:
                         byte_limit = credit + (reserve or 0) + grant - minimum
                     self._calls = ConcurrentCalls(self._concurrency, check_stop=self._services.check_stop,
                                                   byte_limit=byte_limit, output_reserve=reserve or 0,
-                                                  clock=self.observations.busy, execution_slots=execution_slots,
+                                                  execution_slots=execution_slots,
                                                   occurrence_id=self._occurrence,
                                                   ordered=self._spec.configuration.get('ordered_output', False))
             from demiflow.execution.contracts.dataflow_kinds import NATIVE_BATCH_KINDS as KINDS
@@ -916,8 +913,7 @@ class OperatorKernel:
         instance = bind(_resolve_instance(self._spec, self._services, declaration=declaration))
         import inspect
         owner = self._state_owner(instance)
-        lifecycle = (None if inspect.isroutine(owner) or inspect.isclass(owner)
-                     else self.observations.lifecycle)
+        lifecycle = None  # Lifecycle control stays in AsyncInstance, not diagnostics.
         await_calls = (self._spec.configuration.get('execution') != 'thread'
                        and (self._spec.kind not in {'MapOp', 'BoundMapOp'}
                             or self._spec.configuration.get('row_result') == 'mapping'))
@@ -1183,12 +1179,12 @@ class OperatorKernel:
             if self._calls is None:
                 yield from self._emit(preserve_block(invoke_unary(self._spec, record,
                     instance=self._slot_instance(0) if kind in _INSTANCE_KINDS else self._instance,
-                    services=self._services, schemas=self._schemas, observe=self.observations.observe,
+                    services=self._services, schemas=self._schemas, observe=self.observations.callback(),
                     state_bytes=self._task_state_bytes if self._measured_task else None), record.block_partition))
             else:
                 yield from self._emit(self._calls.submit(lambda slot: preserve_block(invoke_unary(self._spec, record,
                     instance=self._slot_instance(slot), services=self._services, schemas=self._schemas,
-                    observe=self.observations.observe,
+                    observe=self.observations.callback(),
                     state_bytes=self._task_state_bytes if self._measured_task else None),
                     record.block_partition), scope=self._call_scope, input=record))
         elif kind in _BATCH_INSTANCE_KINDS or self._fixed_write_batch:
@@ -1312,11 +1308,11 @@ class OperatorKernel:
                 instance=(None if self._fixed_write_batch and not self._spec.configuration.get('write_selection')
                           else self._slot_instance(0)),
                 services=self._services, schemas=self._schemas, ordinal=ordinal,
-                observe=self.observations.observe, observe_dead=self.observations.dead_batch), batch[0].block_partition))
+                observe=self.observations.callback(len(batch))), batch[0].block_partition))
         else:
             yield from self._emit(self._calls.submit(lambda slot: preserve_block(invoke_batch(self._spec, batch,
                 instance=self._slot_instance(slot), services=self._services, schemas=self._schemas,
-                observe=self.observations.observe, observe_dead=self.observations.dead_batch), batch[0].block_partition), scope=self._call_scope, input=batch))
+                observe=self.observations.callback(len(batch))), batch[0].block_partition), scope=self._call_scope, input=batch))
 
     def _group_limits(self):
         # Retained groups occupy the original batch/state grants; one emitted
@@ -1710,9 +1706,6 @@ class OperatorKernel:
         if self._task_rows:
             image['task'] = {'batch_rows': self._task_rows, 'input_frontier': self._task_frontier,
                              'ordinal': self._task_ordinal, 'origin': self._task_origin}
-        observed = self.observations.snapshot()
-        if observed['count']:
-            image['callback_observations'] = observed
         admit = None
         if self._measured_task:
             from demiflow.execution.contracts.record_codec import metadata_bytes
@@ -1845,8 +1838,6 @@ class OperatorKernel:
             from demiflow.execution.kernels.recovery_rows import RecoveryRows
             self._recovery_rows = RecoveryRows(self)
             self._recovery_rows.restore(image['recovery_rows'])
-        if 'callback_observations' in image:
-            self.observations.restore(image['callback_observations'])
         if self._task_rows:
             task = image.get('task')
             if not isinstance(task, Mapping) or set(task) != {'batch_rows', 'input_frontier', 'ordinal', 'origin'}:
@@ -1964,9 +1955,7 @@ class OperatorKernel:
             def compute(slot, input):
                 instance = self._slot_instance(slot)
                 invoke = invoke_batch if type(input) is tuple else invoke_unary
-                options = {'observe': self.observations.observe}
-                if type(input) is tuple:
-                    options['observe_dead'] = self.observations.dead_batch
+                options = {'observe': self.observations.callback(len(input) if type(input) is tuple else 1)}
                 return invoke(self._spec, input, instance=instance, services=self._services, schemas=self._schemas, **options)
             self._calls.restore(inflight, slots=image.get('call_slots'), compute=compute)
         elif inflight:
@@ -2049,25 +2038,6 @@ class OperatorKernel:
             except BaseException as exc:
                 instance.request_stop()
                 errors.append(exc)
-        from demiflow.execution.operator_bindings.dataflow_models import worker_prompt_usage
-        try:
-            # Calls have drained even if an actor's resource cleanup failed.
-            # Preserve actual request outcomes before discarding their owners;
-            # a close error must neither erase usage nor manufacture success.
-            worker_prompt_usage(self, final=True)
-        except BaseException as exc:
-            errors.append(exc)
-        if not errors:
-            from demiflow.execution.operator_bindings.dataflow_models import worker_model_observations
-            try:
-                worker_model_observations(self, final=True)
-            except BaseException as exc:
-                errors.append(exc)
-        from demiflow.execution.operator_bindings.work import worker_operator_metrics
-        try:
-            worker_operator_metrics(self, final=True)
-        except BaseException as exc:
-            errors.append(exc)
         self._instances.clear()
         self._instance = None
         # These are this kernel's uninvoked original members, not an EOI tail.

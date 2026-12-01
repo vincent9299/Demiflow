@@ -134,12 +134,9 @@ class ConcurrentCalls:
     encoded bytes plus ``output_reserve`` for the one output it may hold. A call that does not fit
     waits for earlier calls to finish; the window always holds one call on its own.
     """
-    def __init__(self, count, *, check_stop, byte_limit=None, output_reserve=0, clock=None,
+    def __init__(self, count, *, check_stop, byte_limit=None, output_reserve=0,
                  execution_slots=None, occurrence_id=None, ordered=False):
         self.count = count
-        # Optional node busy clock: busy while any invocation is in flight.
-        # Membership changes only on the business thread (launch/poll/close).
-        self.clock = clock
         self.check_stop = check_stop
         self.byte_limit = byte_limit
         self.output_reserve = output_reserve
@@ -236,8 +233,6 @@ class ConcurrentCalls:
         from ...resources.capacity import track_owned_thread
         for thread in tuple(self.pool._threads):
             track_owned_thread(thread)
-        if self.clock is not None and not self.jobs:
-            self.clock.begin()
         self.jobs.append((slot, output, future, metadata))
         self.peak = max(self.peak, len(self.jobs))
         if self.byte_limit is not None:
@@ -250,8 +245,6 @@ class ConcurrentCalls:
         with self._call_lock:
             self._call_states[slot] = dict(compute=compute, started=False, scheduled=False,
                                            generation=None, callback_finished=False)
-            if self.clock is not None and not self.jobs:
-                self.clock.begin()
             self.jobs.append((slot, output, future, metadata))
             self.peak = max(self.peak, len(self.jobs))
             if self.byte_limit is not None:
@@ -423,8 +416,6 @@ class ConcurrentCalls:
                     with self._call_lock:
                         self.jobs.remove(job)
                         self._call_states.pop(slot, None)
-                        if self.clock is not None and not self.jobs:
-                            self.clock.end()
                         if self.byte_limit is not None:
                             self.bytes_in_flight -= self._charges.pop(slot)
                         self.slots.append(slot)
@@ -473,8 +464,6 @@ class ConcurrentCalls:
         _, pending = wait(futures, timeout=timeout) if futures else ((), ())
         if pending:
             raise DataflowError('DEADLINE_EXCEEDED', 'Kernel invocations did not drain before actor cleanup')
-        if self.clock is not None and self.jobs:
-            self.clock.end()
         with self._call_lock:
             growth = tuple(self._growth_jobs.values())
             self._growth_jobs.clear()

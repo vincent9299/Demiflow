@@ -1,7 +1,7 @@
-"""Bounded callback observations carried by the original worker/cut protocol.
+"""Optional callback sampling, live output holding and historical readers.
 
-These counters describe observed work, not effect billing or commit authority.
-Latency is measured around the callback, excluding downstream delivery waits.
+New diagnostics never enter a recovery image or an execution authority.
+The historical validators below retain their original read-only formats.
 """
 
 import time
@@ -94,76 +94,44 @@ class BusyClock:
 
 
 class CallbackObservations:
-    def __init__(self):
+    """Borrow one optional instance sampler; retain only actual output holding."""
+    def __init__(self, *, diagnostics=None, occurrence=None, assignment_epoch=None):
+        self._diagnostics = diagnostics
+        self._occurrence = occurrence
+        self._epoch = assignment_epoch
         self._lock = Lock()
-        self.busy = BusyClock()
-        self._value = empty()
-        self._lifecycle = dict.fromkeys(_LIFECYCLE_FIELDS, 0)
-        self._handoff = {'capacity': 1, 'current': 0, 'peak': 0,
-                         'encoded_bytes': 0, 'peak_encoded_bytes': 0}
+        self._held = None
 
-    def lifecycle(self, field, completed):
-        failure = {'started': 'start_failed', 'stopped': 'stop_failed', 'closed': 'close_failed'}
-        with self._lock:
-            self._lifecycle[field if completed else failure[field]] += 1
+    def should_sample(self, category):
+        try:
+            return self._diagnostics is not None and self._diagnostics.buffer.should_sample(category)
+        except Exception:
+            return False
 
-    def lifecycle_snapshot(self):
-        with self._lock:
-            return dict(self._lifecycle)
+    def callback(self, batch_size=1):
+        if not self.should_sample('callback_timing'):
+            return None
+        binding, epoch = self._diagnostics, self._epoch
+        index = binding.occurrences.get(self._occurrence)
+        if index is None or epoch is None:
+            return None
+        def observe(duration_ns, error_kind=0):
+            binding.buffer.offer(index, 'callback_timing', duration_ns, batch_size, error_kind, epoch)
+        return observe
 
     def hold_output(self, encoded_bytes):
         with self._lock:
-            value = self._handoff
-            if value['current']:
+            if self._held is not None:
                 raise DataflowError('INTERNAL_PROTOCOL', 'a kernel output handoff is already occupied')
-            value.update(current=1, peak=1, encoded_bytes=encoded_bytes,
-                         peak_encoded_bytes=max(value['peak_encoded_bytes'], encoded_bytes))
+            self._held = encoded_bytes
 
     def release_output(self):
         with self._lock:
-            self._handoff.update(current=0, encoded_bytes=0)
+            self._held = None
 
     def output_handoff(self):
         with self._lock:
-            return dict(self._handoff)
-
-    def observe(self, duration_ns, miss=None):
-        with self._lock:
-            value = self._value
-            value['min_ns'] = min(value['min_ns'], duration_ns) if value['count'] else duration_ns
-            value['max_ns'] = max(value['max_ns'], duration_ns)
-            value['total_ns'] += duration_ns
-            value['count'] += 1
-            if miss is not None:
-                if len(miss) > 128 or miss not in value['miss'] and len(value['miss']) >= 32:
-                    miss = 'other_exception'
-                value['miss'][miss] = value['miss'].get(miss, 0) + 1
-
-    def snapshot(self):
-        with self._lock:
-            return validated(self._value)
-
-    def dead_batch(self, rows, reason, *, max_bytes):
-        """Small diagnostics only; failed business payload is not a retry ledger."""
-        from demiflow.execution.contracts.record_codec import _encode_payload
-        payload = None
-        if max_bytes >= 512:
-            try:
-                payload = _encode_payload({'rows': rows}, max_bytes=max_bytes // 2).hex()
-            except DataflowError as error:
-                if error.code != 'BUDGET_EXCEEDED':
-                    raise
-        with self._lock:
-            dead = self._value.setdefault('dead_batches', [])
-            retained = sum(len(item['payload'] or '') + 256 for item in dead)
-            if len(dead) < 32 and retained + len(payload or '') + 256 <= min(32768, max_bytes):
-                dead.append({'reason': reason[:128], 'row_count': len(rows), 'payload': payload})
-            else:
-                self._value['dead_batches_dropped'] = self._value.get('dead_batches_dropped', 0) + 1
-
-    def restore(self, value):
-        with self._lock:
-            self._value = validated(value)
+            return {'current': int(self._held is not None), 'encoded_bytes': self._held or 0}
 
 
 def observe_busy(execution, event, payload):

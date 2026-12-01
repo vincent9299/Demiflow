@@ -923,8 +923,7 @@ class DataflowExecution:
                     if self._graph_write is not None else None)
             if self._action.replaying else None)
         if self._restore_image is not None:
-            from demiflow.execution.journal.dataflow_operator_observations import restore_operator_observations, restore_node_metrics
-            restore_operator_observations(self, self._restore_image)
+            from demiflow.execution.journal.dataflow_operator_observations import restore_node_metrics
             pub = self._publication(self._restore_image)
             self._terminal_seen = pub["manifest"]["total_rows"]
             self._terminal.restore(pub, store=self._store)
@@ -1689,12 +1688,6 @@ class DataflowExecution:
             if any(metrics[k] < old[k] for k in metrics):
                 raise DataflowError("FENCED", "node counters moved backwards within a worker boot")
             self._node_metrics[(occ, partition)] = metrics
-            from demiflow.execution.journal.dataflow_usage import observe_prompt_usage
-            observe_prompt_usage(self, event, payload)
-            from demiflow.execution.journal.dataflow_model_observations import observe_models
-            observe_models(self, event, payload)
-            from demiflow.execution.journal.dataflow_operator_observations import observe_operator
-            observe_operator(self, event, payload)
             from ..journal.run_telemetry import observe_graph_progress
             observe_graph_progress(self._graph_finished, self._graph, self._bounds, payload)
             key = self._report_keys.get(occ)

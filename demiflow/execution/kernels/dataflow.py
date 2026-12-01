@@ -242,6 +242,26 @@ def _business_miss(exc, cfg):
     return type(exc).__name__ if admitted & names else None
 
 
+def _observed_call(function, *args, observe=None, **kwargs):
+    """Time only a preselected call; diagnostics never retain a business body."""
+    if observe is None:
+        return function(*args, **kwargs)
+    import asyncio
+    import time
+    started, error_kind = time.perf_counter_ns(), 0
+    try:
+        return function(*args, **kwargs)
+    except BaseException as exc:
+        error_kind = (3 if isinstance(exc, (asyncio.CancelledError, GeneratorExit))
+                      else 2 if isinstance(exc, TimeoutError) else 1)
+        raise
+    finally:
+        try:
+            observe(time.perf_counter_ns() - started, error_kind)
+        except Exception:
+            pass  # Only the optional sampling callback is contained here.
+
+
 def invoke_unary(
     spec: KernelSpec,
     record: Record,
@@ -296,18 +316,12 @@ def invoke_unary(
         schemas = RecordSchemas(services)
 
     if kind in ("MapOp", "BoundMapOp") and not cfg.get("streaming_map"):
-        import time
-        started = time.perf_counter_ns()
-        try:
-            result = invoke_callback(instance, row)
-        finally:
-            if observe is not None:
-                observe(time.perf_counter_ns() - started)
+        result = _observed_call(invoke_callback, instance, row, observe=observe)
         from demiflow.operators.arrow_batches import map_row
         result = map_row(result)
         yield output_record(record.record_id, position, result, sequence, services)
     elif kind == "FilterOp":
-        selected = invoke_callback(instance, row)
+        selected = _observed_call(invoke_callback, instance, row, observe=observe)
         if state_bytes is not None:
             from demiflow.execution.contracts.record_codec import admit_workspace
             admit_workspace(state_bytes(), services.bounds, resident_bytes=stage_resident_bytes(getattr(services, 'assignment', None)), retained=input_bytes)
@@ -315,7 +329,7 @@ def invoke_unary(
             yield record
     elif kind == "FlatMapOp":
         occurrence = _occurrence(spec)
-        values = invoke_callback(instance, row)
+        values = _observed_call(invoke_callback, instance, row, observe=observe)
         from demiflow.operators.arrow_batches import flat_map_iterator, flat_map_row
         iterator = flat_map_iterator(values)
         budget = _OutputBudget(spec, services)
@@ -337,22 +351,13 @@ def invoke_unary(
     elif kind in ("MapOp", "BoundMapOp", "AsyncMapOp", "DeduplicateOp", "AgentMapOp", "OperatorLLMMapOp",
                   "prompt", "agent", "fetch", "document", "VectorSearchOp", "SearchWebOp",
                   "RegisterDocumentsOp", "ReadDocumentsOp"):
-        import time
         one_row = kind in ('MapOp', 'BoundMapOp') and cfg.get('row_result') == 'mapping'
-        started, miss = time.perf_counter_ns(), None
         try:
-            try:
-                result = _invoke_scoped(instance, row, (record,), spec)
-            except Exception as exc:
-                miss = _business_miss(exc, cfg)
-                if miss is None:
-                    raise
-                return
-            if result is None and not one_row:
-                miss = 'drop'
-        finally:
-            if observe is not None:
-                observe(time.perf_counter_ns() - started, miss)
+            result = _observed_call(_invoke_scoped, instance, row, (record,), spec, observe=observe)
+        except Exception as exc:
+            if _business_miss(exc, cfg) is None:
+                raise
+            return
         from demiflow.execution.contracts.dataflow import MaterialOutput
         materials = record.material_refs
         if cfg.get('material_output'):
@@ -529,7 +534,6 @@ def invoke_batch(
     services: RuntimeServices,
     schemas=None,
     observe=None,
-    observe_dead=None,
     ordinal=None,
 ) -> Iterator[Record]:
     """K003: map_batches (format/zero-copy) and batch_map (max_batch) semantics."""
@@ -640,26 +644,14 @@ def invoke_batch(
             column = _cfg(spec, "column")
             out_rows = add_column_rows(rows, column, values, schema=schema, on_schema=output_schema)
         else:
-            import time
-            started, miss = time.perf_counter_ns(), None
             try:
-                try:
-                    result = _invoke_scoped(instance, rows, records, spec)
-                except Exception as exc:
-                    miss = _business_miss(exc, cfg)
-                    if miss is None:
-                        raise
-                    if observe_dead is not None:
-                        observe_dead(rows, miss, max_bytes=min(16384, services.bounds.max_control_bytes // 16))
-                    return
-                if result is None:
-                    miss = 'drop'
-                    if observe_dead is not None:
-                        observe_dead(rows, miss, max_bytes=min(16384, services.bounds.max_control_bytes // 16))
-                    return
-            finally:
-                if observe is not None:
-                    observe(time.perf_counter_ns() - started, miss)
+                result = _observed_call(_invoke_scoped, instance, rows, records, spec, observe=observe)
+            except Exception as exc:
+                if _business_miss(exc, cfg) is None:
+                    raise
+                return
+            if result is None:
+                return
             out_rows = _batch_to_rows(result, "rows")
     else:
         raise _err("INVALID_CONTRACT", "kind is not a batch kernel", kind=kind)
