@@ -69,6 +69,7 @@ GUARDS = (
     'tests/test_independent_source_residency.py',
     'tests/test_source_domain_candidates.py',
     'tests/test_common_document_read.py',
+    'tests/test_read_object_retirement.py',
     'tests/test_chunk_local_boundary.py',
     'tests/test_chunk_snapshot_material.py',
     'tests/test_whole_replica_targets.py',

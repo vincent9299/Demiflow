@@ -277,6 +277,7 @@
     "planning/dataflow_compile.py",
     "planning/dataflow_distribution.py",
     "planning/dataflow_place.py",
+    "planning/dataflow_single_worker.py",
     "planning/dataflow_thread_fusion.py"
    ],
    "fixed_worker_min_bytes": [
@@ -839,7 +840,6 @@
    "group_batches",
    "lance_lookup",
    "map_search_web",
-   "read_local_object",
    "register_documents",
    "register_documents_batch",
    "search_vectors"
@@ -874,8 +874,7 @@
   "aliases": {
    "admit": "deduplicate",
    "embeddings": "embedding",
-   "lookup": "lance_lookup",
-   "read_object": "read_local_object"
+   "lookup": "lance_lookup"
   },
   "names_exempt_from_registry": [
    "cache"
@@ -916,10 +915,6 @@
    [
     "map_search_web",
     "map_search_web"
-   ],
-   [
-    "read_object",
-    "read_object"
    ],
    [
     "register_documents",
@@ -1734,22 +1729,6 @@
    "stream_group": false,
    "task_scoped": false
   },
-  "read_local_object": {
-   "admitted": false,
-   "aggregate_finish": false,
-   "batch_call": false,
-   "input_finite_complete": false,
-   "input_global_ordering": false,
-   "layout_preserving": false,
-   "native_batch_membership": false,
-   "needs_instance": false,
-   "ordering_finish": false,
-   "row_call": false,
-   "row_call_uses_slot_instance": false,
-   "sealable_without_program_as_transform": true,
-   "stream_group": false,
-   "task_scoped": false
-  },
   "reduce": {
    "admitted": true,
    "aggregate_finish": false,
@@ -1948,12 +1927,6 @@
     "journaled",
     "remote_api",
     false
-   ],
-   "read_local_object": [
-    "none",
-    "pure",
-    "io",
-    true
    ],
    "register_documents": [
     "adapter",
@@ -2357,13 +2330,6 @@
      "main"
     ],
     "kernel_symbol": "demiflow.execution.operator_bindings.dataflow_models:bind_model_services"
-   },
-   "read_local_object": {
-    "compiler_symbol": "demiflow.planning.dataflow_compile:compile_kernel_spec",
-    "inputs": [
-     "main"
-    ],
-    "kernel_symbol": "demiflow.execution.kernels.dataflow:invoke_unary"
    },
    "register_documents": {
     "compiler_symbol": "demiflow.planning.dataflow_compile:compile_kernel_spec",

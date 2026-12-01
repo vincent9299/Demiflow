@@ -39,6 +39,7 @@ from demiflow.collect.documents import DecodeDocument
 from demiflow.collect.image_resize import EncodeImage
 from demiflow.collect.wiki_syntax import ParseWikitext
 from demiflow.collect.reading import ReadDocuments
+from demiflow.collect import FetchPolicy, LocalSource
 from demiflow.operator_llm.packing import PackPromptInputs
 from demiflow.operator_llm import load_prompt_pack
 
@@ -468,7 +469,8 @@ CASES = {
         request='request', output='o', library=c.library(), batch_size=4)),
     'read_documents': lambda c: case(c.rows([{'request': 'r'}]).map(ReadDocuments(
         request='request', output='o', context=c.reading()))),
-    'read_object': lambda c: case(c.rows().read_object(reference='ref', output='o', root=c.path('objroot'))),
+    'read_object': lambda c: case(c.rows().map_fetch(request='ref', output='o',
+        policy=FetchPolicy(local=LocalSource(c.path('objroot'))), layout='bytes', concurrency=1)),
     'decode_document': lambda c: case(c.rows().map(DecodeDocument(column='x', output='o'))),
     'encode_image': lambda c: case(c.rows().map(EncodeImage(column='x', output='o', profile='thumbnail_lanczos_v1'), execution='thread'),
                                  bounds='image_4g'),

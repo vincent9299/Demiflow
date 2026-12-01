@@ -94,7 +94,7 @@ def test_a_native_declaration_is_refused_by_name_not_by_accident(tmp_path):
     import compile_contract_corpus as corpus
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     native = tuple(name for name, record in kind_records().items() if record.entry == NATIVE)
-    assert native == OPERATORS[26:] and len(native) == 12
+    assert native == OPERATORS[OPERATORS.index('prompt'):] and len(native) == 10
     context = corpus.Context(tmp_path)
     for name in native:
         with pytest.raises(DataflowError) as refused:
