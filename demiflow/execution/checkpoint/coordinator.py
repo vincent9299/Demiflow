@@ -75,6 +75,12 @@ def checkpoint_storage_bound(graph, stages, *, bounds, exchanges=(), residency=N
         publication = publication_storage_bound(graph, stages, bounds=bounds)
         if works is None or publication is None:
             return None
+        # This optional path cannot fit if its extra immutable capture/saver
+        # alone exceeds the whole sealed run memory limit. This necessary
+        # condition does not read or double-count already enlarged grants;
+        # the compiler separately proves complete simultaneous residency.
+        if any(value.memory.additional_bytes > bounds.max_resident_bytes for value in works.values()):
+            return None
         # These are sums before any writer starts. The existing global state
         # ceiling cannot be reused once per Worker or clipped after saving.
         states = sum(value.state_bytes for value in works.values())

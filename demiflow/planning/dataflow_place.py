@@ -1435,11 +1435,25 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
                           stages=stages, exchanges=exchanges, policy=policy)
                           for stage in stages] if checkpoint_bytes is not None else [])
     if checkpoint_memory and all(value is not None for value in checkpoint_memory):
-        stages = tuple(replace(stage,
+        checkpoint_stages = tuple(replace(stage,
             resident_bytes=max(stage.resident_bytes, stage.profile.requests['memory_bytes']) + memory.additional_bytes,
             profile=replace(stage.profile, requests={**stage.profile.requests,
                 'memory_bytes': max(stage.resident_bytes, stage.profile.requests['memory_bytes']) + memory.additional_bytes}))
             for stage, memory in zip(stages, checkpoint_memory))
+        from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
+        try:
+            checkpoint_residency = solve_residency(checkpoint_stages, exchanges, hosts=hosts, bounds=bounds,
+                max_active_workers=policy.max_active_workers, max_cpu_millis=cpu_ceiling,
+                publication_reservation=PublicationReservation(graph, checkpoint_stages, bounds))
+        except DataflowError as error:
+            if error.code != 'RESOURCE_INFEASIBLE':
+                raise
+            # The ordinary placement has already passed its original solver.
+            # An optional asynchronous proof must not make that plan fail or
+            # leave any capture/save increment in its final worker grants.
+            checkpoint_bytes = None
+        else:
+            stages, residency = checkpoint_stages, checkpoint_residency
     else:
         # Preserve the original whole-work recovery route where the source or
         # cross-work capture has no enforced memory window yet. Never seal P
