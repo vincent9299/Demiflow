@@ -72,21 +72,14 @@ def prepare(subscription, *, domain_id, sink_id, start_cursors, end_cursors, com
     if context['action_id'] != action_id:
         raise DataflowError('FENCED', 'Drained output belongs to another original action')
     forests, descriptors = {}, {}
-    columns, schema_ref, non_mapping = None, None, False
+    from .output_schema import OutputFormat
+    output_format = OutputFormat(store, bounds)
     coverage = []
     for entry, start, end in selected:
         value = entry['manifest']
         if value['action_id'] != action_id:
             raise DataflowError('FENCED', 'Accepted terminal range changed its action')
-        if value['non_mapping_values']:
-            non_mapping = True
-            columns = schema_ref = None
-        elif not non_mapping:
-            if ((columns is not None and value['columns'] is not None and columns != value['columns'])
-                    or schema_ref is not None and value['schema_ref'] is not None and schema_ref != value['schema_ref']):
-                raise DataflowError('SOURCE_CHANGED', 'Drained output changed its original schema')
-            columns = value['columns'] if columns is None else columns
-            schema_ref = value['schema_ref'] if schema_ref is None else schema_ref
+        output_format.add(value)
         offset = 0
         for part in value['partitions']:
             pid = part['partition_id']
@@ -107,8 +100,7 @@ def prepare(subscription, *, domain_id, sink_id, start_cursors, end_cursors, com
              for pid, forest in forests.items()]
     value = dict(schema=COMBINED_SCHEMA, kind='delta', action_id=action_id, sink_id=sink_id,
         partitions=parts, total_rows=sum(part['rows'] for part in parts),
-        total_bytes=sum(part['bytes'] for part in parts), columns=columns, schema_ref=schema_ref,
-        non_mapping_values=non_mapping, delta_ref=None, final=False)
+        total_bytes=sum(part['bytes'] for part in parts), **output_format.fields(), delta_ref=None, final=False)
     validate_combined_manifest(value, action_id=action_id, sink_id=sink_id, bounds=bounds, kind='delta')
     raw = document(value, bounds.max_control_bytes)
     root = store.put(iter((raw,)), max_bytes=len(raw), media_type=MANIFEST_MEDIA)

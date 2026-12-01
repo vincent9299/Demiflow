@@ -39,9 +39,10 @@ def _native_arrow(ref, rows, *, store, bounds, schema_ref):
     if b'demiflow.result.positions.v1' in (result.schema.metadata or {}):
         return None  # The ordinary Record reader authenticates original lineage.
     schema = RecordSchemas(store=store, bounds=bounds).read(ArtifactRef(**schema_ref)) if schema_ref is not None else None
-    if schema is None or not schema.equals(result.schema, check_metadata=True):
+    if schema is None:
         raise DataflowError('CORRUPT_ARTIFACT', 'Native output Arrow schema differs from its descriptor')
-    return result
+    from .output_schema import project_batch
+    return project_batch(result, schema, bounds, retained=6 * ref.size_bytes + 65536)
 
 
 def verify_prefix(previous, current, *, store, bounds, schema_ref):

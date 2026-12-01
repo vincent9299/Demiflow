@@ -636,6 +636,9 @@ def publication_blocks(manifest, *, store, bounds, batch_rows, publication_works
     from demiflow.data.runtime_contract import check_size
     schemas = RecordSchemas(store=store, bounds=bounds)
     arrow = ArrowBatchCache(store, bounds)
+    from .manifests import COMBINED_SCHEMA
+    output_schema = (schemas.read(_artifact_from_json(manifest['schema_ref']))
+        if manifest.get('schema') == COMBINED_SCHEMA and manifest.get('schema_ref') is not None else None)
     pending = stream = None
     batch, size = [], 0
     batch_resident = check_size(batch, bounds.max_resident_bytes)
@@ -689,6 +692,10 @@ def publication_blocks(manifest, *, store, bounds, batch_rows, publication_works
         return result
 
     def arrow_table(value):
+        if output_schema is not None:
+            from .output_schema import project_batch
+            value = project_batch(value, output_schema, bounds,
+                retained=held() + (stream.buffered_bytes if stream is not None else 0))
         if publication_workspace:
             # The cache already owns the retained parent. Writer copies
             # and the caller's previous yielded batch share this grant.
@@ -728,8 +735,13 @@ def publication_blocks(manifest, *, store, bounds, batch_rows, publication_works
                             with pa.ipc.open_stream(buffer, options=options) as scanner:
                                 value = scanner.read_next_batch()
                             value.validate(full=True)
-                            if (value.num_rows != count or expected is None
-                                    or not value.schema.equals(expected, check_metadata=True)):
+                            if value.num_rows != count or expected is None:
+                                raise DataflowError('INVALID_CONTRACT', 'native segment differs from row count or schema')
+                            if output_schema is not None:
+                                from .output_schema import project_batch
+                                value = project_batch(value, output_schema, bounds,
+                                    retained=held() + 4 * leaf.size_bytes + 65536)
+                            elif not value.schema.equals(expected, check_metadata=True):
                                 raise DataflowError('INVALID_CONTRACT', 'native segment differs from row count or schema')
                             for start in range(0, count, batch_rows):
                                 output = pa.Table.from_batches([value.slice(start, batch_rows)])
@@ -837,6 +849,10 @@ def publication_blocks(manifest, *, store, bounds, batch_rows, publication_works
                              _frame_retained=stream.buffered_bytes)
                         schema_bytes = 8 * schema_ref.size_bytes + 512
                     schema = schemas.read(schema_ref)
+                    if output_schema is not None:
+                        from .output_schema import project_row
+                        row = project_row(row, schema, output_schema, bounds)
+                        schema = output_schema
                     declared = declared_schema
                     if schema is None and declared is not None:
                         extra = set(row) - set(declared.names)

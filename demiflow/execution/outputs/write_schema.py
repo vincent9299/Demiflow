@@ -68,6 +68,10 @@ def _null_allocation(dtype, rows, depth=0):
         return validity + align((rows + 1) * 4)
     if pa.types.is_large_string(dtype) or pa.types.is_large_binary(dtype):
         return validity + align((rows + 1) * 8)
+    if pa.types.is_fixed_size_binary(dtype):
+        # Arrow's bit_width is a signed C int and may overflow for a wide
+        # declared binary value. Python byte arithmetic preserves this bound.
+        return validity + align(rows * dtype.byte_width)
     try:
         return validity + align((rows * dtype.bit_width + 7) // 8)
     except (ValueError, AttributeError):

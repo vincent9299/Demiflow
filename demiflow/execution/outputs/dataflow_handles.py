@@ -617,12 +617,15 @@ class StoredMaterializedHandle:
             if self._manifest_ref.media_type != PUBLICATION_MEDIA:
                 raise _error('CORRUPT_ARTIFACT', 'Materialized v4 output has a different media type')
         if isinstance(manifest, dict) and manifest.get("schema") in ("demiflow.dataflow_sink_publication.v3", PUBLICATION_SCHEMA):
+            current = manifest['manifest'] if manifest['schema'] == PUBLICATION_SCHEMA else None
             manifest = {"schema": MANIFEST_SCHEMA,
                         "blocks": [p["data_ref"] for p in manifest["manifest"]["partitions"]],
                         "rows": manifest["manifest"]["total_rows"],
                         "columns": manifest["manifest"]["columns"],
                         **({'schema_ref': manifest['manifest']['schema_ref']}
                            if 'schema_ref' in manifest['manifest'] else {})}
+            if current is not None:
+                manifest['output_manifest'] = current
         if not isinstance(manifest, dict) or manifest.get("schema") != MANIFEST_SCHEMA:
             raise _error("CORRUPT_ARTIFACT", "unknown materialized manifest schema")
         if not isinstance(manifest.get("blocks"), list):
@@ -694,7 +697,75 @@ class StoredMaterializedHandle:
         self._check_open()
         return self._iter_rows(with_schema=True, with_materials=True)
 
+    def _iter_current_rows(self, manifest, *, with_schema, with_materials):
+        from .replay import PublishedRecordReader
+        from .arrow_rows import PublishedArrowRows
+        from .output_schema import project_row
+        from demiflow.execution.storage.record_schema import RecordSchemas
+        from demiflow.execution.storage.arrow_payload import ArrowBatchCache
+        from demiflow.execution.contracts.record_codec import decode_document, is_arrow_record, _decode_payload
+        from demiflow.execution.contracts.dataflow import thaw_record_value
+        schemas = RecordSchemas(store=self._store, bounds=self._bounds)
+        reader = PublishedRecordReader(dict(manifest=manifest), store=self._store, bounds=self._bounds)
+        arrow = ArrowBatchCache(self._store, self._bounds)
+        count = 0
+
+        def present(row, schema, materials):
+            if self._declared_schema is not None:
+                row = project_row(row, schema, self._declared_schema, self._bounds)
+                schema = self._declared_schema
+            if with_materials:
+                for ref in materials:
+                    if not self._store.inspect(ref):
+                        raise _error('CORRUPT_ARTIFACT', 'materialized dependency is absent')
+                return row, schema, materials
+            return (row, schema) if with_schema else row
+
+        try:
+            while True:
+                try:
+                    unit = reader.peek_unit()
+                except StopIteration:
+                    break
+                if isinstance(unit, PublishedArrowRows):
+                    reader.pop_batch()
+                    for row in unit.values():
+                        count += 1
+                        if count > self._rows:
+                            raise _error('CORRUPT_ARTIFACT', 'materialized row count differs')
+                        yield present(row, unit.batch.schema, ())
+                    del unit
+                    continue
+                raw, rid, seq, _ = reader.pop()
+                record = decode_document(raw, record_id=rid, sequence=seq, bounds=self._bounds,
+                                         retained=reader.buffered_bytes)
+                del raw, unit
+                if is_arrow_record(record):
+                    row = arrow.row(record)
+                elif record.inline is not None:
+                    row = thaw_record_value(record.inline)
+                elif record.payload_ref is not None:
+                    maximum = self._bounds.max_row_bytes
+                    row = _decode_payload(b''.join(self._store.read(record.payload_ref, max_bytes=maximum)),
+                                          max_bytes=maximum)
+                else:
+                    raise _error('CORRUPT_ARTIFACT', 'materialized record has no payload')
+                count += 1
+                if count > self._rows:
+                    raise _error('CORRUPT_ARTIFACT', 'materialized row count differs')
+                yield present(row, schemas.read(record.schema_ref), record.material_refs)
+                del row, record
+            if count != self._rows:
+                raise _error('CORRUPT_ARTIFACT', 'materialized row count differs')
+        finally:
+            reader.close()
+            arrow.close()
+
     def _iter_rows(self, *, with_schema=False, with_materials=False) -> Iterator[object]:
+        current = self._read_manifest().get('output_manifest')
+        if current is not None:
+            yield from self._iter_current_rows(current, with_schema=with_schema, with_materials=with_materials)
+            return
         from demiflow.execution.storage.record_schema import RecordSchemas
         schemas = RecordSchemas(store=self._store, bounds=self._bounds) if with_schema else None
         count = 0

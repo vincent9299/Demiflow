@@ -49,7 +49,7 @@ def validate_row_sizes(batch, maximum):
 
 class PublishedArrowRows:
     """One authenticated result batch; Record consumers can reconstruct original provenance."""
-    def __init__(self, ref, *, rows, first, schema_ref, schemas):
+    def __init__(self, ref, *, rows, first, schema_ref, schemas, nullable_projection=False):
         import pyarrow as pa
         from demiflow.execution.contracts.record_codec import _uncompressed_ipc
         from demiflow.execution.storage.segments import ARROW_STREAM_MEDIA
@@ -64,15 +64,22 @@ class PublishedArrowRows:
         _uncompressed_ipc(buf, bounds)
         with pa.ipc.open_stream(buf, options=pa.ipc.IpcReadOptions(ensure_alignment=pa.ipc.Alignment.DataTypeSpecific)) as reader:
             result = reader.read_next_batch()
+            if next(reader, None) is not None:
+                raise DataflowError('CORRUPT_ARTIFACT', 'terminal Arrow leaf contains additional batches')
         result.validate(full=True)
         if (schema is None or result.num_rows != rows or result.schema.names != ['value', 'position']
                 or not pa.types.is_struct(result.column(0).type) or not pa.types.is_struct(result.column(1).type)
                 or result.column(0).null_count or result.column(1).null_count):
             raise DataflowError('CORRUPT_ARTIFACT', 'terminal Arrow batch shape differs from its publication')
         value = pa.RecordBatch.from_struct_array(result.column(0))
-        if not value.schema.equals(schema) or result.schema.field(0).metadata != schema.metadata:
-            raise DataflowError('CORRUPT_ARTIFACT', 'terminal Arrow batch differs from its declared schema')
-        self.batch = value.replace_schema_metadata(schema.metadata)
+        value = value.replace_schema_metadata(result.schema.field(0).metadata)
+        if nullable_projection:
+            from .output_schema import project_batch
+            self.batch = project_batch(value, schema, bounds, retained=6 * ref.size_bytes + 65536)
+        else:
+            if not value.schema.equals(schema, check_metadata=True):
+                raise DataflowError('CORRUPT_ARTIFACT', 'terminal Arrow batch differs from its declared schema')
+            self.batch = value
         self.positions = pa.RecordBatch.from_struct_array(result.column(1))
         if (tuple(self.positions.schema.names) != _POSITION_FIELDS
                 or any(not pa.types.is_integer(col.type) or col.null_count for col in self.positions.columns)):
@@ -91,7 +98,7 @@ class PublishedArrowRows:
         self.schema_ref = schema_ref
         self.bounds = bounds
         self.index = 0
-        self.bytes = result.get_total_buffer_size() + ref.size_bytes
+        self.bytes = self.batch.get_total_buffer_size() + self.positions.get_total_buffer_size() + ref.size_bytes
 
     def record(self):
         from demiflow.execution.contracts.record_codec import _encode_payload

@@ -93,23 +93,9 @@ def combine_prepared_sinks(refs, *, sink_id, store, bounds, expected_work,
         _fail('An output cut needs an authenticated work or an explicitly confirmed prefix')
     parts = {} if previous is None else {part['partition_id']: dict(part) for part in previous['partitions']}
     deltas, forests, delta_forests = {}, {}, {}
-    columns = schema_ref = None
-    non_mapping = False
-    format_seen = False
-
-    def format_of(value):
-        nonlocal columns, schema_ref, non_mapping, format_seen
-        if value['non_mapping_values']:
-            non_mapping = True
-            columns = schema_ref = None
-        elif not non_mapping:
-            if format_seen and ((schema_ref is not None and value['schema_ref'] is not None
-                                 and schema_ref != value['schema_ref'])
-                                or columns is not None and value['columns'] is not None and columns != value['columns']):
-                raise DataflowError('SOURCE_CHANGED', 'Output schema differs from its original publication')
-            columns = value['columns'] if columns is None else columns
-            schema_ref = value['schema_ref'] if schema_ref is None else schema_ref
-        format_seen = True
+    from .output_schema import OutputFormat
+    output_format = OutputFormat(store, bounds)
+    format_of = output_format.add
 
     if previous is not None:
         format_of(previous)
@@ -199,11 +185,13 @@ def combine_prepared_sinks(refs, *, sink_id, store, bounds, expected_work,
             empty = SegmentForest(store, bounds)
             deltas[pid] = dict(part, rows=0, bytes=0, data_ref=asdict(empty.seal()))
 
+    output_fields = output_format.fields()
+
     def combined(kind, values, delta_ref=None):
         return dict(schema=COMBINED_SCHEMA, kind=kind, action_id=action_id, sink_id=sink_id,
             partitions=values, total_rows=sum(part['rows'] for part in values),
-            total_bytes=sum(part['bytes'] for part in values), columns=columns, schema_ref=schema_ref,
-            non_mapping_values=non_mapping, delta_ref=delta_ref, final=False)
+            total_bytes=sum(part['bytes'] for part in values), **output_fields,
+            delta_ref=delta_ref, final=False)
 
     delta = combined('delta', [deltas[pid] for pid in parts])
     validate_combined_manifest(delta, action_id=action_id, sink_id=sink_id, bounds=bounds)

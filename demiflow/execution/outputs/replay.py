@@ -132,7 +132,7 @@ class PublishedRecordReader:
                         # v4 concatenates original works. A record's original
                         # sequence is independent of this cumulative row offset.
                         yield PublishedArrowRows(ref, rows=rows, first=None if scoped_sequences else offset, schema_ref=ArtifactRef(**schema_ref),
-                                                 schemas=schemas)
+                                                 schemas=schemas, nullable_projection=scoped_sequences)
                 else:
                     def chunks():
                         for ref, _, _ in leaves:
