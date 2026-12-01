@@ -1202,6 +1202,7 @@ class DataflowCheckpointCoordinator:
 
     def commit(self, cut_id: str, *, sinks, model_bindings=None) -> RecoveryImage:
         from demiflow.execution.outputs.combine import combine_prepared_sinks
+        from .drained import confirmed_work
         with self._lock:
             self._check_open()
             pending = self._pending.get(cut_id)
@@ -1331,7 +1332,8 @@ class DataflowCheckpointCoordinator:
                     continue
                 manifest = combine_prepared_sinks(refs, sink_id=sink_id, store=publication_store,
                     bounds=self._physical.bounds, expected_work=expected_work, confirmed_prefix=prefix,
-                    drained_outputs=drained)
+                    drained_outputs=drained,
+                    confirmed_work_outputs=confirmed_work(self, expected_work, sink_id) if chunk_cut else None)
                 outputs[sink_id] = (sink, {**manifest, "final": request.final})
             prepared_sinks = {key: value[0] for key, value in outputs.items()}
             finalize_states = None
