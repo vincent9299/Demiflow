@@ -203,7 +203,8 @@ if kind=='embedding' and mode=='resume_drift':
 directory=root/'run'
 prior=RunJournal(directory).recovery_identity() if directory.exists() else None
 context=RunContext.resume(RunRef(str(directory),prior['run_id'])) if prior else RunContext.start(directory,
-    limits={'timeout_s':60,'max_row_bytes':262144,'max_batch_bytes':524288,'max_requests':3,'checkpoint_rows':1 if kind in {'timer','embedding'} else 64},
+    limits={'timeout_s':60,'max_row_bytes':262144,'max_batch_bytes':524288,'max_requests':3,'checkpoint_rows':1 if kind in {'timer','embedding'} else 64,
+            **({'checkpoint_interval_ms':100} if kind=='embedding' else {})},
     execution=ExecutionConfig(batch_rows=1) if kind=='write' else None)
 with context as run,_local_execution(workers=8,**({'worker_mode':os.environ['DF_BATCH_TIMER_WORKER']}
         if 'DF_BATCH_TIMER_WORKER' in os.environ else {'worker_mode':'thread'} if kind=='embedding' else {})):
