@@ -6,14 +6,14 @@ import logging
 import threading
 import uuid
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, Mapping
 
 from demiflow._compat.observability import log_event
 
 from .client import create_operator_llm_client, create_async_operator_llm_client, _journal_io
 from .errors import PromptBudgetExceededError, PromptReplayMissError, PromptResponseContractError, PromptResponseParseError
-from .model import OperatorLLMRequest, OperatorLLMResponse, OperatorLLMUsage, PromptPack
+from .model import OperatorLLMRequest, OperatorLLMResponse, PromptPack
 from .parser import resolve_prompt
 from .template import render_template
 from .http_retry import HTTPRetryCall, retry_call
@@ -39,11 +39,10 @@ class InProcessOperatorLLMCoordinator:
     def max_requests(self):
         return self._max_requests
 
-    def __init__(self, max_requests: int | None = None, on_change=None) -> None:
+    def __init__(self, max_requests: int | None = None) -> None:
         self._max_requests = max_requests
-        self._on_change = on_change
         self._lock = threading.Lock()
-        self._usage = OperatorLLMUsage()
+        self._reserved_count = 0
         self._reservations: set[str] = set()
         self._execution_binding = None
 
@@ -53,11 +52,6 @@ class InProcessOperatorLLMCoordinator:
         if self._execution_binding is not None and self._execution_binding != binding:
             raise RuntimeError('A request coordinator cannot be shared across execution nodes')
         self._execution_binding = binding
-
-    def attempted(self) -> None:
-        with self._lock:
-            self._usage = replace(self._usage, calls_attempted=self._usage.calls_attempted + 1)
-        self._publish()
 
     def release_execution(self):
         with self._lock:
@@ -69,7 +63,7 @@ class InProcessOperatorLLMCoordinator:
 
     def reserve(self) -> str:
         with self._lock:
-            if self._max_requests is not None and self._usage.requests_reserved >= self._max_requests:
+            if self._max_requests is not None and self._reserved_count >= self._max_requests:
                 raise PromptBudgetExceededError("Operator LLM request budget exhausted")
             value = "operator-llm-" + uuid.uuid4().hex
             if self._execution_binding is not None:
@@ -86,51 +80,27 @@ class InProcessOperatorLLMCoordinator:
                 else:
                     context.journal.reserve_budgets(context.fence, value, charges)
             self._reservations.add(value)
-            self._usage = replace(self._usage, requests_reserved=self._usage.requests_reserved + 1)
-        self._publish()
+            self._reserved_count += 1
         return value
 
     def started(self, value: str) -> None:
-        self._update(value, "requests_started")
-
-    def completed(self, value: str, response: OperatorLLMResponse) -> None:
-        self._finish(value, "requests_completed", response)
-
-    def failed(self, value: str, response: OperatorLLMResponse | None = None) -> None:
-        self._finish(value, "requests_failed", response)
-
-    def usage(self) -> OperatorLLMUsage:
-        with self._lock:
-            return self._usage
-
-    def _update(self, value: str, field: str) -> None:
         with self._lock:
             self._require(value)
-            self._usage = replace(self._usage, **{field: getattr(self._usage, field) + 1})
-        self._publish()
 
-    def _finish(self, value: str, field: str, response: OperatorLLMResponse | None) -> None:
+    def completed(self, value: str, response: OperatorLLMResponse) -> None:
+        self._finish(value)
+
+    def failed(self, value: str, response: OperatorLLMResponse | None = None) -> None:
+        self._finish(value)
+
+    def _finish(self, value: str) -> None:
         with self._lock:
             self._require(value)
             self._reservations.remove(value)
-            usage = response.usage if response else None
-            self._usage = replace(
-                self._usage,
-                **{
-                    field: getattr(self._usage, field) + 1,
-                    "input_tokens": self._usage.input_tokens + (usage.input_tokens if usage else 0),
-                    "output_tokens": self._usage.output_tokens + (usage.output_tokens if usage else 0),
-                },
-            )
-        self._publish()
 
     def _require(self, value: str) -> None:
         if value not in self._reservations:
             raise RuntimeError("unknown Operator LLM reservation")
-
-    def _publish(self) -> None:
-        if self._on_change:
-            self._on_change(self._usage)
 
 
 class OperatorLLMRuntime:
@@ -200,7 +170,6 @@ class OperatorLLMRuntime:
                 template=prompt.template.source,
                 systemone=prompt.systemone if systemone is None else systemone,
             )
-            self.coordinator.attempted()
             cached = None
             if client is not None and hasattr(client, 'lookup'):
                 request, cached = yield _Lookup(request)

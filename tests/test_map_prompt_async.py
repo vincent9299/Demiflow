@@ -103,7 +103,7 @@ def test_cancelled_request_releases_reservation_and_closes_on_loop(monkeypatch):
         await rt.aclose()
         assert closed==[asyncio.get_running_loop()]
     asyncio.run(run())
-    assert coordinator.usage().requests_failed==1 and not coordinator._reservations
+    assert coordinator._reserved_count == 1 and not coordinator._reservations
 
 
 def test_schema_retry_cannot_exceed_budget(server):

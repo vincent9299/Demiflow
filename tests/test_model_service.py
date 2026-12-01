@@ -297,10 +297,15 @@ def test_wait_timeout_cancel_release_partial_locks_without_touching_owner(manage
 
 
 def test_prompt_actor_cancellation_closes_pending_startup(managed, monkeypatch):
-    _, node, processes, _, _, _ = managed
+    service, _, processes, _, _, pack = managed
     monkeypatch.setattr(vllm, '_service_command', lambda *_: (
         [sys.executable, '-c', 'import time; time.sleep(60)'], os.environ.copy()))
-    actor = node()._stages[-1]
+    # This is the domain owner's component lifecycle, independent of the
+    # public SDK's passive ManagedHTTPService declaration/worker handoff.
+    from demiflow.data.plan import OperatorLLMMapOp
+    from demiflow.operator_llm.runtime import PromptActor, InProcessOperatorLLMCoordinator
+    operation = OperatorLLMMapOp('test', pack, {'value': 'value'}, output='result')
+    actor = PromptActor(operation, pack, InProcessOperatorLLMCoordinator(), service=service)
     async def run():
         task = asyncio.create_task(actor({'value': 1}))
         while not processes:
@@ -310,7 +315,8 @@ def test_prompt_actor_cancellation_closes_pending_startup(managed, monkeypatch):
             await task
         await actor.aclose()
         assert actor._runtime._clients == {}
-        assert actor._runtime.coordinator.usage().requests_failed == 1
+        assert actor._runtime.coordinator._reserved_count == 1
+        assert not actor._runtime.coordinator._reservations
     asyncio.run(run())
     assert_reaped(processes)
 
