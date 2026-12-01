@@ -185,7 +185,7 @@ def _validate_ref(ref, *, what: str) -> None:
 class _PendingCut:
     __slots__ = ("request", "contributions", "digests", "boots", "aborted", "residency", "inherited",
                  "completion_contributions", "owned_refs", "storage_key", "logical_units", "captures", "initial_request",
-                 "saved_captures", "publication_store", "captured_events", "local_boundaries", "boundary_digests")
+                 "saved_captures", "publication_store", "captured_events", "local_boundaries", "boundary_digests", "chunk_projection")
 
     def __init__(self, request: CutRequest):
         self.request = request
@@ -206,6 +206,7 @@ class _PendingCut:
         self.captured_events = {}
         self.local_boundaries = {}
         self.boundary_digests = {}
+        self.chunk_projection = None
 
 
 @dataclass(frozen=True)
@@ -785,6 +786,10 @@ class DataflowCheckpointCoordinator:
         return value
 
     def _verify_confirmed_boundaries(self, image):
+        from demiflow.execution.contracts.chunk_checkpoint import IMAGE_SCHEMA
+        if image.schema == IMAGE_SCHEMA:
+            from .chunk_projection import verify_confirmed_image
+            return verify_confirmed_image(self, image)
         from demiflow.execution.exchange.boundary_proof import prove_confirmed_local_boundaries
         from demiflow.execution.outputs.checkpoint_evidence import terminal_boundary_evidence, completed_terminal_evidence
         from demiflow.execution.exchange.local_capture import read_saved_boundary
@@ -1088,10 +1093,24 @@ class DataflowCheckpointCoordinator:
             fresh = tuple(pending.contributions[p] for p in request.participants)
             contributions = pending.inherited + fresh
             current_work = request.work_specs is not None
-            if current_work:
-                self._validate_whole_candidate(pending, fresh)
-            boundary_proof = (self._prove_local_candidate(pending)
-                if any(c.local_boundary_ref is not None for c in contributions) else None)
+            from demiflow.execution.contracts.chunk_checkpoint import CUT_SCHEMA
+            chunk_cut = request.schema == CUT_SCHEMA
+            projection = None
+            if chunk_cut:
+                from .chunk_projection import project_candidate, make_image, verify_ranges, boundary_proof_for
+                if pending.publication_store is None:
+                    pending.publication_store = self._store.for_checkpoint(pending.storage_key)
+                if pending.chunk_projection is None:
+                    pending.chunk_projection = project_candidate(self, pending, store=pending.publication_store)
+                projection = pending.chunk_projection
+                request, contributions = projection.request, projection.contributions
+                boundary_proof = boundary_proof_for(projection, physical=self._physical,
+                    action_id=self._action.action_id, digests=pending.boundary_digests)
+            else:
+                if current_work:
+                    self._validate_whole_candidate(pending, fresh)
+                boundary_proof = (self._prove_local_candidate(pending)
+                    if any(c.local_boundary_ref is not None for c in contributions) else None)
             # State images are external artifacts, but moving them out of the
             # carrier must not multiply the original whole-cut state ceiling.
             # Packed images and shared-owner aliases count their physical bytes
@@ -1099,7 +1118,7 @@ class DataflowCheckpointCoordinator:
             refs = {ref for c in contributions for ref in c.operator_states.values()}
             if sum(ref.size_bytes for ref in refs) > self._physical.bounds.max_state_bytes:
                 raise DataflowError('BUDGET_EXCEEDED', 'Aggregate checkpoint state exceeds max_state_bytes')
-            if request.final and {c.participant_id for c in contributions} != set(self._participants):
+            if request.final and not chunk_cut and {c.participant_id for c in contributions} != set(self._participants):
                 raise DataflowError("INVALID_CONTRACT", "final cut lacks actual contributions from every stage")
             if request.final:
                 for contribution in contributions:
@@ -1110,8 +1129,14 @@ class DataflowCheckpointCoordinator:
                                                 "final cut committed without full source EOI")
             self._verify_model_bindings(model_bindings, contributions)
             source_vector = self._merge_source_vector(contributions)
-            image = RecoveryImage(commit_id="0" * 64, cut=request, contributions=contributions,
-                                  confirmed_sinks={}, source_vector=source_vector)
+            if chunk_cut:
+                image = make_image(projection, commit_id='0' * 64, source_vector=source_vector,
+                    confirmed={}, model_bindings=model_bindings, bounds=self._physical.bounds)
+                verify_ranges(image, boundaries=projection.boundaries, completions=projection.completions,
+                    physical=self._physical, store=self._store, bounds=self._physical.bounds)
+            else:
+                image = RecoveryImage(commit_id="0" * 64, cut=request, contributions=contributions,
+                                      confirmed_sinks={}, source_vector=source_vector)
             position = source_vector_position(image, action_id=self._action.action_id)
             if current_work:
                 # Only the existing state participant ID is predeclared.
@@ -1172,8 +1197,10 @@ class DataflowCheckpointCoordinator:
 
                 def finalize_states(context, prepared):
                     confirmed = self._confirmed_sinks(thaw_json(prepared), prepared_sinks)
-                    image = self._project_whole_image(context.commit_id, request, contributions,
-                        source_vector, confirmed, model_bindings, pending.residency)
+                    image = (make_image(projection, commit_id=context.commit_id, source_vector=source_vector,
+                        confirmed=confirmed, model_bindings=model_bindings, bounds=self._physical.bounds)
+                        if chunk_cut else self._project_whole_image(context.commit_id, request, contributions,
+                            source_vector, confirmed, model_bindings, pending.residency))
                     self._validate_whole_residency(image, pending.residency, recovering=False)
                     self._verify_whole_material(image)
                     # Final sink descriptors and inherited roots join the same
@@ -1395,7 +1422,10 @@ class DataflowCheckpointCoordinator:
                 raise
             raise DataflowError('CORRUPT_ARTIFACT', 'ACKed carrier contains an invalid recovery image') from exc
         cut = image.cut
-        if (image.schema != RECOVERY_IMAGE_SCHEMA or image.commit_id != fact['commit_id']
+        from demiflow.execution.contracts.chunk_checkpoint import IMAGE_SCHEMA, CUT_SCHEMA
+        if (image.schema not in (RECOVERY_IMAGE_SCHEMA, IMAGE_SCHEMA)
+                or (image.schema == IMAGE_SCHEMA) != (cut.schema == CUT_SCHEMA)
+                or image.commit_id != fact['commit_id']
                 or cut.sequence != fact['sequence'] or cut.plan_revision != self._physical.plan_revision
                 or cut.route_epoch != self._route_epoch
                 or cut.cut_id != _whole_cut_id(carrier['run_id'], carrier['action_id'],
@@ -1440,6 +1470,15 @@ class DataflowCheckpointCoordinator:
                 raise DataflowError('CORRUPT_ARTIFACT', 'Whole completion differs from its ACKed work origin')
 
     def _validate_whole_residency(self, image, residency, *, recovering):
+        from demiflow.execution.contracts.chunk_checkpoint import IMAGE_SCHEMA
+        if image.schema == IMAGE_SCHEMA:
+            if residency is not None or set(image.chunk_frontiers) != set(self._physical.chunk_policies):
+                raise DataflowError('FENCED', 'Chunk image differs from its sealed domain membership')
+            if image.cut.final and (not all(value.finished for value in image.chunk_frontiers.values())
+                    or any(not cursor.end_of_input and cursor.split_id not in self._operator_complete
+                           for cursor in image.source_vector)):
+                raise DataflowError('FENCED', 'Final chunk image lacks its real domain completion')
+            return
         from demiflow.execution.checkpoint.residency import (
             SCHEMAS, residency_material_roots, validate_durable_residency, validate_recovered_residency,
         )
