@@ -19,6 +19,35 @@ RAW_POINTS = 900
 MINUTES = 10080
 
 
+def _engine_sample(value, *, minute):
+    fields = {'kind', 'sequence', 'attempt', 'epoch', 'time', 'action_id', 'occurrence_id',
+              'category', 'count', 'total_ns', 'min_ns', 'max_ns', 'error_count', 'probability',
+              'coverage', 'p50_ns', 'p95_ns', 'overflow_count'}
+    if minute or set(value) != fields:
+        raise ValueError('Invalid engine sample schema or resolution')
+    for name in ('action_id', 'occurrence_id'):
+        if type(value[name]) is not str or not 1 <= len(value[name]) <= 256:
+            raise ValueError('Invalid engine sample identity')
+    if (value['category'] not in {'callback_timing', 'request_timing'} or value['coverage'] != 'partial'
+            or type(value['epoch']) is not str or not re.fullmatch(r'[0-9a-f]{32}', value['epoch'])):
+        raise ValueError('Invalid engine sample category or coverage')
+    _number(value['time'])
+    _number(value['sequence'], integer=True, minimum=1)
+    _number(value['attempt'], integer=True, minimum=1)
+    _number(value['count'], integer=True, minimum=1)
+    for key in ('total_ns', 'min_ns', 'max_ns', 'error_count', 'overflow_count'):
+        _number(value[key], integer=True)
+    for key in ('p50_ns', 'p95_ns'):
+        _number(value[key], integer=True, nullable=True)
+    probability = value['probability']
+    if (type(probability) not in (int, float) or not math.isfinite(probability) or not 0 < probability <= 1
+            or not value['min_ns'] <= value['max_ns'] <= value['total_ns']
+            or max(value['error_count'], value['overflow_count']) > value['count']
+            or value['attempt'] > 32):
+        raise ValueError('Invalid engine sample aggregate')
+    return value
+
+
 def _number(value, *, nullable=False, integer=False, minimum=0):
     if value is None and nullable:
         return
@@ -38,6 +67,8 @@ def _document(raw, *, minute=False):
     value = json.loads(raw)
     if type(value) is not dict:
         raise ValueError("Invalid optional metric object")
+    if value.get('kind') == 'engine_sample':
+        return _engine_sample(value, minute=minute)
     _number(value.get("time"))
     if value.get("coverage") not in {"sampled", "partial"}:
         raise ValueError("Invalid optional metric coverage")
@@ -160,13 +191,13 @@ def _sample(row):
     return value
 
 
-def connect(path, *, write=False):
+def connect(path, *, write=False, timeout=0.1):
     if path.exists() and (path.is_symlink() or path.stat().st_size > MAX_BYTES):
         raise ValueError("Telemetry unavailable or over budget")
     db = sqlite3.connect(
         path if write else path.resolve().as_uri() + "?mode=ro",
         uri=not write,
-        timeout=0.1,
+        timeout=timeout,
     )
     db.execute("PRAGMA cache_size=-2048")
     if write:
@@ -184,14 +215,44 @@ def connect(path, *, write=False):
 
 
 class Telemetry:
-    def __init__(self, target, attempt):
+    def __init__(self, target, attempt, *, sample_buffer_bytes=0, action_id=None,
+                 occurrences=(), probabilities=()):
+        if type(sample_buffer_bytes) is not int or not 0 <= sample_buffer_bytes <= MAX_BYTES:
+            raise ValueError('Invalid optional telemetry buffer size')
         self.path = Path(target) / "telemetry.sqlite"
         self.attempt = attempt
         self.epoch = uuid.uuid4().hex
-        self.db = connect(self.path, write=True)
+        self._exporter = None
+        self.db = None
+        if sample_buffer_bytes:
+            from .sample_exporter import SampleExporter
+            self._exporter = SampleExporter(self, capacity_bytes=sample_buffer_bytes,
+                action_id=action_id, occurrences=occurrences, probabilities=probabilities)
+            self._exporter.start()
+        else:
+            self._open_database()
+
+    def _open_database(self, *, timeout=0.1):
+        self.db = connect(self.path, write=True, timeout=timeout)
         self.sequence = self.db.execute(
             "SELECT coalesce(max(sequence),0) FROM samples"
         ).fetchone()[0]
+
+    def submit_samples(self, *, action_id, allocation_id, boot_id, work_id, assignment_epoch, samples):
+        """Nonblocking optional input, after the driver authenticated control."""
+        if self._exporter is None:
+            return False
+        return self._exporter.submit(action_id=action_id, allocation_id=allocation_id,
+            boot_id=boot_id, work_id=work_id, assignment_epoch=assignment_epoch, samples=samples)
+
+    def _drain_samples(self):
+        self._exporter.run()
+
+    @property
+    def samples_released(self):
+        """True only after the exporter released its actual buffers and SQLite."""
+        return (self._exporter is None or
+                self._exporter.exited.is_set() and not self._exporter.thread.is_alive())
 
     def write(self, sample):
         self.sequence += 1
@@ -202,6 +263,7 @@ class Telemetry:
         raw = json.dumps(sample, separators=(",", ":"), allow_nan=False)
         if len(raw.encode()) > 2048:
             raise ValueError("Optional telemetry sample byte budget exceeded")
+        _document(raw)
         bucket = int(now // 60)
         with self.db:
             self.db.execute(
@@ -212,6 +274,8 @@ class Telemetry:
                 "DELETE FROM samples WHERE sequence<=? OR time<?",
                 (self.sequence - RAW_POINTS, now - 1800),
             )
+            if sample.get('kind') == 'engine_sample':
+                return sample  # Same finite raw table, never the resource minute aggregate.
             old = self.db.execute(
                 "SELECT document FROM minutes WHERE attempt=? AND bucket=?",
                 (self.attempt, bucket),
@@ -264,7 +328,11 @@ class Telemetry:
         return sample
 
     def close(self):
-        self.db.close()
+        if self._exporter is not None:
+            self._exporter.close()
+        elif self.db is not None:
+            self.db.close()
+            self.db = None
 
 
 def latest(target, attempt=None):
@@ -444,6 +512,8 @@ class LatencySummary:
         self.buckets={};self.count=0;self.total=0.
     def observe(self,seconds):
         import math
+        if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds < 0:
+            raise ValueError('Latency sample must be finite and nonnegative')
         # Values above one day occupy one overflow bucket, explicitly labelled.
         bucket=min(345601,max(0,math.ceil(seconds*4)))
         self.buckets[bucket]=self.buckets.get(bucket,0)+1
