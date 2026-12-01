@@ -22,27 +22,46 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError, UnresolvedCommit, identity
 
 
-def _info(path):
-    try:
-        item = path.lstat()
-    except FileNotFoundError:
-        return None
+def _stat_info(item):
     if not stat.S_ISREG(item.st_mode):
         raise RecoveryContractError('File output target must be a regular file')
     return dict(device=item.st_dev, inode=item.st_ino, bytes=item.st_size,
                 mtime_ns=item.st_mtime_ns, ctime_ns=item.st_ctime_ns)
 
 
-def _digest(path):
+def _info(path):
+    try:
+        item = path.lstat()
+    except FileNotFoundError:
+        return None
+    return _stat_info(item)
+
+
+def _digest(path, *, expected=None, check_stop=None):
+    """Hash a fixed regular-file extent, respecting the reader's deadline."""
     result = hashlib.sha256()
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor, 'rb') as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+        initial = _stat_info(os.fstat(stream.fileno()))
+        if expected is not None and initial != expected:
+            raise UnresolvedCommit('File identity changed before checksum verification')
+        remaining = initial['bytes']
+        while remaining:
+            if check_stop is not None:
+                check_stop()
+            chunk = stream.read(min(remaining, 1024 * 1024))
+            if not chunk:
+                raise UnresolvedCommit('File was truncated during checksum verification')
+            remaining -= len(chunk)
             result.update(chunk)
+        if check_stop is not None:
+            check_stop()
+        if _stat_info(os.fstat(stream.fileno())) != initial or _info(path) != initial:
+            raise UnresolvedCommit('File changed during checksum verification')
     return result.hexdigest()
 
 
-def inspect_prepared_file(target, prepared, context):
+def inspect_prepared_file(target, prepared, context, *, check_stop=None):
     """Read a published inode with its original proof, without creating a sink."""
     target = FileWriteTarget.from_arguments(target)
     path = Path(target.path)
@@ -50,7 +69,7 @@ def inspect_prepared_file(target, prepared, context):
         raise RecoveryContractError('File publication target differs')
     info = _info(path)
     if info is not None and (info['device'], info['inode']) == (prepared['device'], prepared['inode']):
-        if info['bytes'] != prepared['bytes'] or _digest(path) != prepared['sha256']:
+        if info['bytes'] != prepared['bytes'] or _digest(path, expected=info, check_stop=check_stop) != prepared['sha256']:
             raise UnresolvedCommit('Published file changed after this commit')
         return {'commit_id': context.commit_id, 'sink_id': 'file', 'status': 'committed',
                 'data': dict(path=str(path), format=target.format, rows=prepared['rows'],
@@ -208,7 +227,7 @@ class FileSink(Datasink):
         self.run.reserve_output('row_bytes', info['bytes'],
                                 reservation_id=identity([context.commit_id, 'file-bytes']))
         return {'path': self.run.journal.artifact_name(path), 'bytes': info['bytes'],
-                'sha256': _digest(path), 'rows': rows, 'inode': info['inode'],
+                'sha256': _digest(path, expected=info, check_stop=self.run.check_stop), 'rows': rows, 'inode': info['inode'],
                 'device': info['device'], 'target': str(self.target), 'baseline': self.baseline}
 
     @staticmethod
@@ -223,7 +242,8 @@ class FileSink(Datasink):
                 or prepared['target'] != str(self.target) or prepared['baseline'] != self.baseline):
             raise RecoveryContractError('File staging ownership differs')
         info = _info(path)
-        if info is None or any(info[k] != prepared[k] for k in ('bytes', 'inode', 'device')) or _digest(path) != prepared['sha256']:
+        if (info is None or any(info[k] != prepared[k] for k in ('bytes', 'inode', 'device'))
+                or _digest(path, expected=info, check_stop=self.run.check_stop) != prepared['sha256']):
             raise RecoveryContractError('File staging identity or checksum differs')
         return path
 
@@ -236,7 +256,8 @@ class FileSink(Datasink):
         self._prepared_path(prepared, context)
         info = _info(self.target)
         if info is not None and (info['device'], info['inode']) == (prepared['device'], prepared['inode']):
-            if info['bytes'] != prepared['bytes'] or _digest(self.target) != prepared['sha256']:
+            if (info['bytes'] != prepared['bytes'] or
+                    _digest(self.target, expected=info, check_stop=self.run.check_stop) != prepared['sha256']):
                 raise UnresolvedCommit('Published file changed after this commit')
             return self._receipt(prepared, context)
         if info == self.baseline:

@@ -105,7 +105,7 @@ def admit_graph_write_target(directory, output, *, report_digest, attempt=None, 
         if fact is not None and fact['prepared'] is not None:
             action = observation_action(journal, latest['scope_id'], latest['declaration'])
             try:
-                receipt = inspect_write_fact(action, output, latest, fact)
+                receipt = inspect_write_fact(action, output, latest, fact, check_stop=lambda: _check_deadline(deadline))
             except RecoveryContractError as exc:
                 raise PreparedPublicationUnresolved(str(exc)) from exc
             if receipt is not None:

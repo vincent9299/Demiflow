@@ -90,7 +90,7 @@ def check_write_grant(run, action_id, occurrence, binding, *, kind):
         raise DataflowError('SOURCE_CHANGED', 'Write target changed since host preparation')
 
 
-def inspect_write_fact(action, output, entry, fact):
+def inspect_write_fact(action, output, entry, fact, *, check_stop=None):
     """Inspect only the original prepared adapter; never prepare or commit."""
     from demiflow.execution.checkpoint.commit import commit_write_context
     from demiflow.execution.contracts.errors import PublicationMismatch
@@ -107,7 +107,7 @@ def inspect_write_fact(action, output, entry, fact):
         raise PublicationMismatch('Whole write differs from its sealed target')
     if output['target_kind'] == 'file':
         from .file_sink import inspect_prepared_file
-        return inspect_prepared_file(output['target'], prepared['file'], context)
+        return inspect_prepared_file(output['target'], prepared['file'], context, check_stop=check_stop)
     from .lance_sink import LanceSink, spec_from_identity
     return LanceSink(action, spec_from_identity(declaration['target'])).inspect(prepared['lance'], context)
 
@@ -124,7 +124,7 @@ def verify_write_fact(action, output, entry, fact, *, require_current_head, dead
     if (receipt is None or receipt['status'] != 'committed'
             or receipt['commit_id'] != fact['commit_id']):
         raise PublicationMismatch('Graph write has no original committed receipt')
-    original = inspect_write_fact(action, output, entry, fact)
+    original = inspect_write_fact(action, output, entry, fact, check_stop=lambda: check_deadline(deadline))
     if original != receipt:
         raise PublicationMismatch('Graph write receipt differs from original prepared evidence')
     if output['target_kind'] == 'file':
