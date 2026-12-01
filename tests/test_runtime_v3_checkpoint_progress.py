@@ -274,12 +274,12 @@ def test_finite_join_after_source_eoi_naturally_checkpoints_and_resumes(tmp_path
             with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 64,
                     'checkpoint_interval_ms': 60000, 'timeout_s': 60}) as run, _local_execution(workers=4):
                 run_ref = run.ref
-                pipeline().count()
+                pipeline().count().take_all(max_rows=1, max_bytes=4096)
     assert 0 < boundary['emitted'] < 1000
     # The two finite-source handoffs may have real ACKs. They are below the
     # unchanged row threshold and cannot be the cause of this output-driven cut.
     assert observed and any(item['acks'] < 64 and item['source_eoi'] for item in observed)
     with RunContext.resume(run_ref) as run, _local_execution(workers=4):
-        assert pipeline().count() == 1000
+        assert pipeline().count().take_all(max_rows=1, max_bytes=4096) == [{'count': 1000}]
         assert any(fact['commit_id'] == boundary['commit_id'] and fact['status'] == 'acked'
                    for fact in run.journal.execution_commits('action-1'))
