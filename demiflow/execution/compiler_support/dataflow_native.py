@@ -618,9 +618,13 @@ def operator_execution_fields(spec, *, operation=None, facts=None):
         from demiflow.execution.contracts.dataflow_codec import _json_config
         fields['options'] = {**_json_config(spec.configuration.get('options', {})),
                              'response_records': record_options}
-    instance_bytes = operator_instance_resident_bytes(operation) + record_bytes + facts.get('request_resource_bytes', 0)
+    shared_bytes = operator_instance_resident_bytes(operation)
+    instance_bytes = shared_bytes + record_bytes + facts.get('request_resource_bytes', 0)
     if instance_bytes:
         fields['instance_resident_bytes'] = instance_bytes
+        # Only the exact original actor-owned cache is common to shared views.
+        # Record/request auxiliaries remain separately bound to each occurrence.
+        fields['shared_instance_resident_bytes'] = shared_bytes
     fetch_declaration = _ordinary_fetch_declaration(operation)
     if fetch_declaration is not None and fetch_declaration.policy.local is not None:
         fields['local_read_roots'] = [fetch_declaration.policy.local.root]
