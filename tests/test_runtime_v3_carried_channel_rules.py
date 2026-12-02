@@ -16,7 +16,8 @@ from demiflow.execution.contracts.dataflow import ExchangeSpec
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import identity
 from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
-from test_runtime_v3_h import BIG, mk_event
+from dataclasses import replace
+from test_runtime_v3_c import bounds as contract_bounds, make as contract_value
 
 
 @pytest.mark.parametrize('command_epoch', [0, 2, None])
@@ -53,8 +54,10 @@ def test_memory_delivery_from_another_route_epoch_is_fenced(tmp_path, command_ep
 
 
 def test_control_request_without_a_reply_stays_unknown_and_is_sent_once():
-    mailbox = mailbox_module.ControlMailbox(bounds=BIG, check_stop=lambda: None)
-    event = mk_event('contribution')
+    bounds = replace(contract_bounds(), max_control_bytes=1 << 24,
+                     max_spill_bytes=1 << 30, max_pending_events=8, timeout_ms=2000)
+    mailbox = mailbox_module.ControlMailbox(bounds=bounds, check_stop=lambda: None)
+    event = contract_value('WorkerEvent', kind='progress', operation_id=identity('contribution'))
     with pytest.raises(DataflowError) as failure:
         mailbox.request(event, deadline_ms=50)
     assert failure.value.code == 'UNKNOWN_EFFECT'

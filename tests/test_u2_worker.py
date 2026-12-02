@@ -307,7 +307,15 @@ def test_retired_launch_never_enters_a_control_connector(tmp_path, invalid):
 
 
 def test_retired_ray_launch_never_enters_provider_staging():
-    pytest.importorskip('ray')
+    from importlib.metadata import PackageNotFoundError, distribution
+    from pathlib import Path
+    try:
+        distribution('ray')
+    except PackageNotFoundError:
+        pytest.skip('Ray Core is not installed; the dedicated Ray environment verifies this optional carrier')
+    import ray
+    assert ray.__file__ is not None and Path(ray.__file__).is_file()
+    assert ray.ObjectRef is ray._raylet.ObjectRef
     from demiflow.execution.hosts.ray_worker_host import RayControlConnector
     connector = RayControlConnector()
     with pytest.raises(ProtocolError, match='retired'):
