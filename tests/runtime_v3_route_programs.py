@@ -25,7 +25,7 @@ def _model_result(row):
 async def _identity(row):
     import asyncio
     # Keep the original twelve-row suffix active across its real ACK barrier.
-    await asyncio.sleep(.02)
+    await asyncio.sleep(.2)
     return row
 
 def _native_consumer(row):

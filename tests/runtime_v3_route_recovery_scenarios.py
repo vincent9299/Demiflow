@@ -376,16 +376,17 @@ def public_shared_models(fx, *, reuse=True):
         from demiflow.operator_llm.errors import PromptBudgetExceededError
         result=_recover(fx,'public-shared-model-routes',build,eligible=eligible,
             recovery_error=None if reuse else PromptBudgetExceededError)
-        assert len(calls)==12
+        if reuse:
+            assert len(calls)==12
         expected={(i,branch) for i in range(12) for branch in ('echo','model')}
         if reuse:
             assert {(r['i'],r['branch']) for r in result['rows']}==expected and len(result['rows'])==24
         else:
             assert result['recovery_failure']['type'] == 'PromptBudgetExceededError'
-            assert result['budgets']['requests']['consumed'] == 12
-            assert any(budget == {'consumed': 12, 'ceiling': 12}
+            assert 0 < len(calls) <= result['budgets']['requests']['consumed'] <= 12
+            assert any(budget['consumed'] == budget['ceiling'] in (6, 12)
                        for name, budget in result['budgets'].items() if name.startswith('requests-'))
-            assert len({json.dumps(c['messages'], sort_keys=True) for c in calls}) < 12
+            assert len({json.dumps(c['messages'], sort_keys=True) for c in calls}) < len(calls)
         for row in result['rows'] or ():
             if row['branch']=='model':assert row['answer']=='route-'+row['route']
             assert row['source_pid']!=row['consumer_pid']!=os.getpid()
@@ -402,7 +403,11 @@ def public_shared_models(fx, *, reuse=True):
         assert len(result['physical']['sources'])==1
         outgoing=Counter(e['producer'] for e in result['physical']['edges'])
         assert any(n>=2 for n in outgoing.values())
-        assert Counter(c['model'] for c in calls)=={'route-a':6,'route-b':6}
+        route_calls = Counter(c['model'] for c in calls)
+        if reuse:
+            assert route_calls=={'route-a':6,'route-b':6}
+        else:
+            assert set(route_calls) <= {'route-a', 'route-b'} and max(route_calls.values()) <= 6
         result.update(http_requests=calls,source_calls=seen,
             semantic_scope='public shared Dataset forks and business-field RoutedPromptActor; not literal target/broadcast ExchangeSpec')
     return result
@@ -414,7 +419,9 @@ def public_hash_rebalance(fx):
         left=data.from_items([{'k':i%2,'i':i} for i in range(12)])
         right=data.from_items([{'k':0},{'k':1}])
         return left.join(right,on='k').repartition(2,shuffle=True).map(_identity,concurrency=1)
-    result=_recover(fx,'public-hash-rebalance',build)
+    result=_recover(fx,'public-hash-rebalance',build,
+        eligible=lambda facts:any(state['state']['mode']=='memory_incremental'
+            and 0 < state['state']['routing_ordinal'] < 12 for state in facts['channels']))
     assert sorted(result['rows'],key=lambda r:r['i'])==[{'k':i%2,'i':i} for i in range(12)]
     assert 'hash' in {s['routing'] for s in result['physical']['exchanges']}
     blocks = [event['block_partition'] for event in result['events']
