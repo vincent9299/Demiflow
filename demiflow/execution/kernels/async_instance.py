@@ -147,7 +147,7 @@ class AsyncInstance:
         if lifecycle is not None:
             lifecycle('created', True)
         if resources is not None:
-            resources.bind_tasks(self.create_service_task)
+            resources.bind_tasks(create_task=self.create_service_task)
 
     def __getattr__(self, name):
         return getattr(self.target, name)
