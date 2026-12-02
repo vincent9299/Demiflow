@@ -1940,9 +1940,34 @@ class WorkerGraphRunner:
                     target=target, validated_raw=validated_raw)
                 while self._advance_local_delivery():
                     pass
-                locator = self._peer.put(body, format=format, row_count=1,
-                    encoded_bytes=record.encoded_bytes, carriers=carriers,
-                    deadline_ms=max(1, int((deadline - time.monotonic()) * 1000)))
+                while True:
+                    self.services.check_stop()
+                    if self.e._cancel_event.is_set():
+                        raise DataflowError('CANCELLED', 'business execution cancelled')
+                    with self._condition:
+                        generation = self._wake_generation
+                    try:
+                        locator = self._peer.put(body, format=format, row_count=1,
+                            encoded_bytes=record.encoded_bytes, carriers=carriers,
+                            deadline_ms=max(1, int((deadline - time.monotonic()) * 1000)))
+                        break
+                    except DataflowError as exc:
+                        # This exact prepared body and channel lease remain on
+                        # the original business stack. No key/physical owner
+                        # has been installed and no source/kernel is rerun.
+                        if (exc.code != 'CAPACITY_PENDING' or not exc.retryable
+                                or not exc.context.get('transport_publication_pending')):
+                            raise
+                        if self._park_mode and not (spec is not None and spec.mode == 'memory_incremental'):
+                            raise DataflowError('RESOURCE_INFEASIBLE',
+                                'one operator invocation exceeds the parked physical output window; co-resident execution required') from exc
+                        if time.monotonic() >= deadline:
+                            raise DataflowError('DEADLINE_EXCEEDED', 'physical output release deadline') from exc
+                        if self._advance_local_delivery():
+                            continue
+                        with self._condition:
+                            if generation == self._wake_generation and not self.e._cancel_event.is_set():
+                                self._condition.wait(.01)
                 key = locator['key']
                 block = TransferBlock('demiflow.transfer_block.v1', delivery, 1,
                                       record.encoded_bytes, None, locator)

@@ -316,20 +316,60 @@ class PeerBuffers:
                 self._close_listeners()
                 raise
 
+    def _retained_cost(self, *, extra=None, adopted=None, after_published_release=False):
+        # Caller holds _lock. Exact parent unions must be measured before an
+        # admission as well as afterwards; forwarding a view does not allocate
+        # its parent again. Every independently owned shell is still charged.
+        entries = (() if after_published_release else tuple(self._buffers.values())) + tuple(
+            entry for entry in self._borrows.values()
+            if not (after_published_release and entry.ready))
+        native, scalar = [], 0
+        for entry in entries:
+            if entry.views:
+                native.extend(entry.views)
+                scalar += max(0, entry.charge - retained_buffer_bytes(entry.views))
+            else:
+                scalar += entry.charge
+        if extra is not None:
+            views, charge = extra
+            if views:
+                native.extend(views)
+                scalar += max(0, charge - retained_buffer_bytes(views))
+            else:
+                scalar += charge
+        # A previous adopted output may remain held by its allocating caller
+        # after publication retires. Do not assume that writable owner exits.
+        allocated = sum(state.size for state in self._allocations.values()
+            if state is not adopted and (not state.adopted or after_published_release))
+        return (scalar + retained_buffer_bytes(tuple(native)) + allocated
+                + sum(size for _, size in self._receiving.values()))
+
     @property
     def retained_bytes(self):
         with self._lock:
-            # Complete parents, not view lengths. Reused in-process parent
-            # objects are charged once; each independently owned shell remains.
-            native, scalar = [], 0
-            for entry in (*self._buffers.values(), *self._borrows.values()):
-                views = entry.views
-                if views:
-                    native.extend(views)
-                    scalar += max(0, entry.charge - retained_buffer_bytes(views))
-                else:
-                    scalar += entry.charge
-            return scalar + retained_buffer_bytes(tuple(native)) + sum(state.size for state in self._allocations.values() if not state.adopted) + sum(size for _, size in self._receiving.values())
+            return self._retained_cost()
+
+    def _admit_publication(self, views, charge, output):
+        # Nothing has been published yet. Only earlier publications and borrows
+        # whose last view already exited can return room independently of this
+        # invocation. Live inputs, in-flight reads and allocated outputs stay.
+        proposed = self._retained_cost(extra=(views, charge), adopted=output)
+        maximum = self._bounds.max_resident_bytes
+        if proposed <= maximum and len(self._buffers) < self._bounds.max_pending_events:
+            return
+        minimum = self._retained_cost(extra=(views, charge), adopted=output,
+                                      after_published_release=True)
+        if minimum > maximum:
+            raise DataflowError('BUDGET_EXCEEDED',
+                'transport publication cannot coexist with original retained input',
+                context={'transport_resident_bytes': proposed, 'transport_minimum_bytes': minimum,
+                         'resident_limit_bytes': maximum})
+        if (proposed > maximum or len(self._buffers) >= self._bounds.max_pending_events):
+            raise DataflowError('CAPACITY_PENDING',
+                'transport publication awaits original physical output release', retryable=True,
+                context={'transport_publication_pending': True,
+                         'transport_resident_bytes': proposed, 'transport_minimum_bytes': minimum,
+                         'resident_limit_bytes': maximum})
 
     @property
     def _bytes(self):
@@ -579,10 +619,10 @@ class PeerBuffers:
         else:
             _fail('INVALID_CONTRACT', 'unknown peer format')
         with self._lock:
-            if self._stopping.is_set() or len(self._buffers) >= self._bounds.max_pending_events:
-                _fail('CAPACITY_PENDING', 'peer outbox has no bounded slot')
+            if self._stopping.is_set():
+                _fail('CANCELLED', 'peer outbox is closing')
             output = self._native_output(views, layout) if format == 'buffer_views' else None
-            self._reserve_bytes(charge - (output.size if output is not None else 0))
+            self._admit_publication(views, charge, output)
             entry = _Stored(data, format, layout, views, charge, row_count, encoded_bytes,
                             offers, None if format == 'records' else _hash(layout, views))
             if output is not None:
