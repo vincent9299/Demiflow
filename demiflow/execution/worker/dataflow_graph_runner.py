@@ -667,9 +667,10 @@ class WorkerGraphRunner:
         if is_reserved(command):
             return command.queue_bytes
         if command['kind'] == 'cut':
-            # CutRequest is the original closed control DTO, not record JSON.
+            # CutRequest is the same already decoded immutable DTO. Queueing
+            # borrows it by reference; copy-admission expansion is not retained RAM.
             from demiflow.execution.contracts.control_memory import owned_control_memory
-            return owned_control_memory(command, maximum=self.bounds.max_resident_bytes)
+            return owned_control_memory(command, maximum=self.bounds.max_resident_bytes, unique=True)
         from demiflow.execution.contracts.record_codec import metadata_bytes
         return metadata_bytes(command)
 
