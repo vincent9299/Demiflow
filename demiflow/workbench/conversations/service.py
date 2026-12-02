@@ -1015,12 +1015,13 @@ class Service:
                     if sdk_identity(coding['catalog']) != coding['sdk_revision']:
                         reject('Native SDK changed before context delivery', 'conflict')
                 # The guidance reaches the agent with its first turn; a resumed agent is first told what changed
-                # since: its write scope, the authoring rules, the skill and the platform.
+                # since: its write scope, the authoring rules, the skill, the platform and the latest review.
                 from demiflow.forge.runtime.context.session_update import session_update
                 write_scope = turn_write_scope(project, mode=policy.mode)
+                review = self.store.recent_review(session_id) if guided else None
                 update = session_update(
                     self.store.delivered_guidance(session_id), scope=write_scope,
-                    resumed=bool(saved_provider_session), coding=coding is not None)
+                    resumed=bool(saved_provider_session), coding=coding is not None, review=review)
                 manifest, context_instructions = assemble(
                     project,
                     ctrl.turn_row['text'],
@@ -1031,7 +1032,8 @@ class Service:
                     allowed_roots=turn_allowed_roots,
                     denied_paths=source_denied,
                     delivery_review=delivery_review is not None,
-                    previous_review=self.store.recent_review(session_id) if guided else None,
+                    # Listed only when the agent receives it: with the instructions, or in the resumed update.
+                    previous_review=review if not saved_provider_session or update['summary']['review'] else None,
                     rules_update=update['rules'],
                     write_scope=write_scope,
                     session_update=update['summary'] if update['text'] else None,

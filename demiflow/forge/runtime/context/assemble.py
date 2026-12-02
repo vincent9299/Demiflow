@@ -9,7 +9,7 @@ from typing import Any, Literal, Sequence
 from demiflow.forge.io import read_file
 from demiflow.forge.project_io import safe_path
 from demiflow.forge.schema import ForgeError, integer, reject
-from demiflow.forge.wire import digest, wire
+from demiflow.forge.wire import digest
 from .facts import build_context, collect_project_facts, render_context
 from .rules_meta import (
     GUIDE_DIGEST,
@@ -24,7 +24,7 @@ from .rules_meta import (
     read_skill_text,
     rules_basis,
 )
-from .session_update import changes_cursor, grant_basis, grant_notice, skill_basis
+from .session_update import changes_cursor, grant_basis, grant_notice, review_page, skill_basis
 
 
 @dataclass(frozen=True)
@@ -193,7 +193,7 @@ def assemble(
             append(
                 'forge-pipeline-review',
                 root,
-                '本会话上次独立评审，当时的源码及报告仅供本轮复核：\n' + wire(previous_review).decode(),
+                review_page(previous_review),
                 origin='forge_review_result',
             )
     if write_scope is not None:
