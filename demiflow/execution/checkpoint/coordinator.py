@@ -194,7 +194,7 @@ def _validate_ref(ref, *, what: str) -> None:
 class _PendingCut:
     __slots__ = ("request", "contributions", "digests", "boots", "aborted", "residency", "inherited",
                  "completion_contributions", "owned_refs", "storage_key", "logical_units", "captures", "initial_request",
-                 "saved_captures", "publication_store", "captured_events", "local_boundaries", "boundary_digests", "chunk_projection", "drained_outputs")
+                 "saved_captures", "publication_store", "captured_events", "local_boundaries", "boundary_digests", "chunk_projection", "drained_outputs", "preparation_uncertain")
 
     def __init__(self, request: CutRequest):
         self.request = request
@@ -217,6 +217,7 @@ class _PendingCut:
         self.boundary_digests = {}
         self.chunk_projection = None
         self.drained_outputs = ()
+        self.preparation_uncertain = False
 
 
 @dataclass(frozen=True)
@@ -1236,6 +1237,9 @@ class DataflowCheckpointCoordinator:
             pending = self._pending.get(cut_id)
             if pending is None or pending.aborted:
                 raise DataflowError("INVALID_CONTRACT", "commit of an unknown or aborted cut")
+            if pending.preparation_uncertain:
+                raise DataflowError('UNKNOWN_EFFECT',
+                    'Original candidate preparation has no confirmed exit; recovery is required')
             if pending.storage_key is not None:
                 registered = {capture.logical_unit for capture in pending.captures.values()
                               if capture.role == 'business'}
@@ -1375,6 +1379,10 @@ class DataflowCheckpointCoordinator:
                 import json
 
                 def finalize_states(context, prepared):
+                    # This original handoff is reached only after every actual
+                    # sink.prepare has returned. Before it, pending/no prepared
+                    # journal state cannot prove that preparation cleaned up.
+                    pending.preparation_uncertain = False
                     confirmed = self._confirmed_sinks(thaw_json(prepared), prepared_sinks)
                     image = (make_image(projection, commit_id=context.commit_id, source_vector=source_vector,
                         confirmed=confirmed, model_bindings=model_bindings, bounds=self._physical.bounds,
@@ -1408,9 +1416,12 @@ class DataflowCheckpointCoordinator:
                     }}
 
             try:
+                if current_work:
+                    pending.preparation_uncertain = True
                 fact = self._commit.commit(request.sequence, outputs=outputs,
                                            position=position, states=states, finalize_states=finalize_states,
                                            acknowledge=None, checkpoint=checkpoint)
+                pending.preparation_uncertain = False
             except UnresolvedCommit as exc:
                 from demiflow.execution.contracts.dataflow_errors import DataflowUnresolvedCommit
                 if isinstance(exc, DataflowUnresolvedCommit):
@@ -1927,6 +1938,8 @@ class DataflowCheckpointCoordinator:
                 del self._pending[cut_id]
 
     def _can_abandon_candidate(self, pending):
+        if pending.preparation_uncertain:
+            return False
         action = self._action
         sequence = pending.request.sequence
         commit_id = identity([action.context.ref.run_id, action.action_id, sequence])
