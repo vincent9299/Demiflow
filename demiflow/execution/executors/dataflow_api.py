@@ -109,7 +109,9 @@ def action_execution_inputs(executor, run=None) -> ActionExecutionInputs:
         if config.worker_mode is not None:
             mode, explicit_mode = config.worker_mode, True
         if config.native_resources is not None:
-            native, inherited = config.native_resources, False
+            # The run's attach path authenticates the original host envelope;
+            # a user ExecutionConfig cannot assert inherited admission itself.
+            native, inherited = config.native_resources, run.native_resources_inherited
     return ActionExecutionInputs(
         workers=workers,
         memory_bytes=memory_bytes,
