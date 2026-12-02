@@ -69,7 +69,7 @@ def test_overwrite_preparation_failure_preserves_original_table_version_and_byte
     old=lance.write_dataset(pa.Table.from_pylist([{'id':'old','value':7}],schema=SCHEMA),str(target),mode='create')
     before={str(path.relative_to(target)):path.read_bytes() for path in target.rglob('*') if path.is_file()}
     spec=LanceWriteSpec(str(target),schema=SCHEMA,mode='overwrite',expected_version=1)
-    with pytest.raises(DataflowError,match='Overwrite changes existing field type: value'):
+    with pytest.raises(ValueError,match="Lance schema mismatch on column 'value': expected int64"):
         with RunContext.start(tmp_path/'run'),_local_execution(batch_rows=1):
             data.from_items([{'id':'bad','value':'not an integer'}]).write(spec,mode='overwrite',commit_scope='batch').run()
     assert lance.dataset(str(target)).version==old.version
@@ -99,7 +99,7 @@ def test_ordinary_append_keeps_duplicates_without_implicit_key_deduplication(tmp
 def test_later_failure_retains_visible_confirmed_microbatch(tmp_path):
     target=tmp_path/'partial.lance'
     spec=LanceWriteSpec(str(target),schema=SCHEMA,mode='create')
-    with pytest.raises((DataflowError, pa.ArrowInvalid),match='int64|convert|integer'):
+    with pytest.raises(ValueError,match="Lance schema mismatch on column 'value': expected int64"):
         with RunContext.start(tmp_path/'run') as run,_local_execution(batch_rows=1):
             data.from_items([{'id':'a','value':1},{'id':'b','value':'invalid'}]).write(
                 spec,mode='create',commit_scope='batch').run()
@@ -274,7 +274,7 @@ def test_original_publication_byte_caps_reject_before_overwrite(tmp_path):
     lance.write_dataset(pa.Table.from_pylist([{'id':'old','value':'preserved'}],schema=schema),str(target),mode='create')
     # F owns conversion copies through its explicit resident grant. The original
     # narrow caps now reject the authenticated carrier even before conversion.
-    with pytest.raises(DataflowError,match='Record carrier exceeds line bound') as failure:
+    with pytest.raises(DataflowError,match='record stream frame exceeds line bound') as failure:
         with RunContext.start(tmp_path/'run',limits={'max_row_bytes':12288,'max_batch_bytes':16384}),_local_execution(batch_rows=1):
             spec=LanceWriteSpec(str(target),schema=schema,mode='overwrite',expected_version=1)
             data.from_items([{'id':'a','value':'x'*10000}]).write(spec,mode='overwrite',commit_scope='batch').run()
