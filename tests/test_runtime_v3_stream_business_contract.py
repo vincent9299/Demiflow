@@ -59,14 +59,15 @@ def test_stream_progress_comes_from_intermediate_business_frontiers():
 def test_stream_cleanup_preserves_primary_failure_and_runs_each_owner(monkeypatch, drain_failure):
     from types import SimpleNamespace
     from demiflow.execution.journal import run_telemetry as dataflow_api
-    from demiflow.execution.journal import dataflow_model_observations
+    from demiflow.operator_llm import history_observations
     from demiflow.execution.journal import dataflow_operator_observations
     from demiflow.execution.action_driver import stream as dataflow_stream
 
     events = []
     failure = RuntimeError('worker failed')
 
-    def pump(*, deadline_ms):
+    def pump(deadline_ms):
+        assert deadline_ms == 50
         raise failure
 
     def observe(execution, stats):
@@ -88,8 +89,9 @@ def test_stream_cleanup_preserves_primary_failure_and_runs_each_owner(monkeypatc
         raise OSError('metadata failed')
 
     action = SimpleNamespace(context=SimpleNamespace(check_stop=lambda: None))
-    execution = SimpleNamespace(pump=pump)
-    handle = SimpleNamespace(_execution=execution, close=lambda: events.append('close'))
+    execution = SimpleNamespace()
+    handle = SimpleNamespace(_execution=execution, _pump=pump,
+                             close=lambda: events.append('close'))
     callbacks = SimpleNamespace(resolve=lambda *args, **kwargs: None,
                                 close=lambda: events.append('callbacks.close'))
     monkeypatch.setattr(dataflow_stream, 'AsyncInstance', lambda *args: callbacks)
@@ -97,15 +99,15 @@ def test_stream_cleanup_preserves_primary_failure_and_runs_each_owner(monkeypatc
     monkeypatch.setattr(action_services, 'resolve_action_runtime', lambda request: (None, None))
     monkeypatch.setattr(dataflow_api, 'record_execution_metadata', metadata)
     monkeypatch.setattr(dataflow_operator_observations, 'stream_observations', observe)
-    monkeypatch.setattr(dataflow_model_observations, 'finish_journal_audit',
-                        lambda execution, stats: events.append('audit'))
+    # Model history is explicit read-only domain data, never an automatic drain owner.
+    assert not hasattr(history_observations, 'finish_journal_audit')
 
     with pytest.raises(RuntimeError) as raised:
         dataflow_stream.run_stream_action(SimpleNamespace(action=action),
                                           on_drain=drain)
 
     assert raised.value is failure
-    assert events == ['observe', 'close', 'observe', 'metadata', 'audit', 'drain', 'callbacks.close']
+    assert events == ['observe', 'close', 'observe', 'metadata', 'drain', 'callbacks.close']
     if hasattr(BaseException, 'add_note'):
         assert any('observation failed' in note for note in failure.__notes__)
         assert any('metadata failed' in note for note in failure.__notes__)

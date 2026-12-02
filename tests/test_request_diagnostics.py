@@ -73,7 +73,7 @@ def test_default_sdk_has_no_parallel_usage_or_timing_report_authority(tmp_path):
     from demiflow.execution.executors.local import LocalDatasetExecutor
     from demiflow.execution.executors.ray import RayDatasetExecutor
     from demiflow.execution.journal import dataflow_operator_observations as observations
-    from demiflow.execution.journal import dataflow_model_observations as model_observations
+    from demiflow.operator_llm import history_observations as model_observations
     for owner in (LocalDatasetExecutor, RayDatasetExecutor):
         assert not hasattr(owner, 'operator_llm_usage')
     assert not hasattr(DataAPI, 'prompt_usage')

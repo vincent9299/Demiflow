@@ -15,7 +15,7 @@ import pytest
 from demiflow import data
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError
-from demiflow.execution.journal.dataflow_model_observations import (
+from demiflow.operator_llm.history_observations import (
     validate_summaries, validate_routed_model_summaries,
 )
 from demiflow.execution.journal.diagnostic_buffer import DiagnosticBuffer, SAMPLE

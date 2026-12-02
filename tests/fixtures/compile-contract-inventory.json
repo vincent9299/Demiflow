@@ -235,7 +235,6 @@
    "concurrency": [
     "execution/action_driver/dataflow.py",
     "execution/contracts/operator_execution.py",
-    "execution/journal/dataflow_model_observations.py",
     "execution/kernels/operator.py",
     "execution/operator_bindings/checkpoint.py",
     "planning/dataflow_budget.py",
@@ -579,7 +578,6 @@
     "operators/relational_region.py"
    ],
    "routes": [
-    "execution/journal/dataflow_model_observations.py",
     "execution/operator_bindings/dataflow_models.py",
     "execution/operator_bindings/dataflow_routed_prompt.py",
     "execution/operator_bindings/model_request_sender.py"
