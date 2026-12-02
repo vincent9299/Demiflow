@@ -30,7 +30,17 @@ def test_public_fetch_catalog_rejects_foreign_export_targets(monkeypatch):
 
 
 def test_public_fetch_materialize_and_write_have_both_original_permissions(tmp_path):
+    from demiflow.forge.project import initialize_project
+    from demiflow.forge.project_bindings import resolve_flow_resources
+    from demiflow.workbench.projects import workspace as ws
+
+    initialize_project(tmp_path)
     source_root, target = tmp_path / 'raw', tmp_path / 'out.lance'
+    source_root.mkdir()
+    control = ws.read_control(tmp_path / 'workspace.json')
+    previous = ws.content_digest(control)
+    control['locations']['local'] = {'root': 'raw', 'writable': False}
+    ws.write_control(tmp_path / 'workspace.json', control, expected=previous)
     flows = tmp_path / 'flows'
     flows.mkdir()
     (flows / 'run.py').write_text('''from demiflow import data
@@ -46,7 +56,9 @@ def run(*, target):
 ''')
     catalog = inspect_modules(PUBLIC_MODULES, Path(demiflow.__file__).parent, LIMITS)
     assert catalog['inspection_complete'], catalog['diagnostics']
-    report = FlowChecker(tmp_path, catalog, {}, {str(target): {'mode': 'create', 'expected_version': None}}).inspect(
+    report = FlowChecker(tmp_path, catalog, {}, {str(target): {'mode': 'create', 'expected_version': None}},
+        resource_resolver=lambda tree, refs, bindings: resolve_flow_resources(
+            tmp_path, tree, refs, bindings, control=control)).inspect(
         'flows/run.py:run', {'target': {'uri': str(target)}})
     assert report['status'] == 'checked', report['diagnostics']
     permissions = action_permissions(report)
@@ -54,4 +66,4 @@ def run(*, target):
     assert [action['action_id'] for action in permissions['actions']] == ['action-1', 'action-2']
     output, = permitted_outputs(permissions)
     assert output['uri'] == str(target) and output['parent_action_id'] == 'action-2'
-    assert not source_root.exists() and not target.exists()
+    assert not list(source_root.iterdir()) and not target.exists()
