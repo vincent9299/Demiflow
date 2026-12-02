@@ -139,6 +139,9 @@ def native_batch(tmp_path, monkeypatch):
             'rows': 4, 'bytes': limits['checkpoint_unconfirmed_bytes']}})
         for _ in range(4):
             producer.worker.step(max_records=1, deadline_ms=50)
+            # This transport test needs four actual independent blocks. Seal
+            # each original row explicitly now ordinary output may aggregate.
+            producer.worker._runner._flush_delivery_blocks(reason='full')
         commands = [dict(thaw_record_value(e.payload), kind='data')
                     for e in _events(producer) if e.kind == 'data']
         assert len(commands) == 4

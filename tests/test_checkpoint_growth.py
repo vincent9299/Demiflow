@@ -221,3 +221,23 @@ def test_failed_restored_output_projection_leaves_all_original_accounting_unchan
         w.restore_outputs({'restore_cut_id': 'a'*64, 'sequence': 1, 'outputs': {
             'first': {'rows': 2, 'deliveries': 2}, 'second': {'rows': 2, 'deliveries': 2}}})
     assert (w._output_held, w._restored_outputs, w._restore_sequence) == original
+
+
+def test_original_block_admission_is_atomic_and_keeps_each_row_output_owner():
+    w = window(4)
+    first = w.reserve(('source', None))
+    before = (w._next, w._active, {k: tuple(v) for k, v in w._output_held.items()})
+    assert w.reserve_many(('source', None), 4) is None
+    assert before == (w._next, w._active, {k: tuple(v) for k, v in w._output_held.items()})
+    batch = w.reserve_many(('source', None), 3)
+    assert [value.sequence for value in batch] == [2, 3, 4]
+    releases = [value.output('edge', 32) for value in batch]
+    first.release()
+    for value in batch:
+        value.release()
+    assert w._output_held['edge'] == [3, 96, 3]
+    w.capture('cut')
+    w.acknowledge('cut')
+    for callback in releases:
+        callback()
+    assert w._output_held['edge'] == [0, 0, 0]

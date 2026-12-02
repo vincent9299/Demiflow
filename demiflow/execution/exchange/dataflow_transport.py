@@ -6,6 +6,7 @@ producer release remain three distinct facts at the original delivery boundary.
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Mapping
 from dataclasses import dataclass
 import array
 import contextlib
@@ -276,6 +277,33 @@ class BorrowedBlock:
         self.close()
 
 
+def _record_body_views(records):
+    """Only standard validated Record body types expose native backing spans."""
+    import numpy as np
+    import pyarrow as pa
+    from ..contracts.buffer_layout import BufferRowRef
+    views, pending, seen = [], [record.inline for record in records], set()
+    while pending:
+        value = pending.pop()
+        if id(value) in seen:
+            continue
+        seen.add(id(value))
+        if type(value) is BufferRowRef:
+            views.extend(value.block.buffers)
+        elif type(value) in (bytes, np.ndarray, memoryview):
+            if type(value) is not np.ndarray or value.flags.c_contiguous:
+                views.append(memoryview(value))
+        elif isinstance(value, Mapping):
+            pending.extend(value.values())
+        elif type(value) in (tuple, list):
+            pending.extend(value)
+        elif isinstance(value, (pa.Array, pa.ChunkedArray)):
+            arrays = value.chunks if isinstance(value, pa.ChunkedArray) else (value,)
+            for array in arrays:
+                views.extend(memoryview(buffer) for buffer in array.buffers() if buffer is not None)
+    return tuple(views)
+
+
 class PeerBuffers:
     def __init__(self, *, bounds, host='127.0.0.1', store=None, endpoint=None,
                  admitted_peers=None, shared_min_bytes=1 << 20, serve=True, local_receiver=None):
@@ -325,9 +353,13 @@ class PeerBuffers:
             if not (after_published_release and entry.ready))
         native, scalar = [], 0
         for entry in entries:
-            if entry.views:
-                native.extend(entry.views)
-                scalar += max(0, entry.charge - retained_buffer_bytes(entry.views))
+            views = entry.views
+            body = entry.body if type(entry) is _Stored else entry.core
+            if not views and type(body) is tuple and all(type(value) is Record for value in body):
+                views = _record_body_views(body)
+            if views:
+                native.extend(views)
+                scalar += max(0, entry.charge - retained_buffer_bytes(views))
             else:
                 scalar += entry.charge
         if extra is not None:
@@ -348,6 +380,19 @@ class PeerBuffers:
     def retained_bytes(self):
         with self._lock:
             return self._retained_cost()
+
+    def pending_record_bytes(self, records):
+        """Additional actual holding beside this same peer's native outbox.
+
+        Pending broadcast targets retain the same backing. Their Record and
+        descriptor shells remain charged; physical spans already owned here
+        are counted once until their last actual holder exits.
+        """
+        from ..contracts.record_codec import retained_records_bytes
+        views = _record_body_views(records)
+        charge = retained_records_bytes(records, self._bounds)
+        with self._lock:
+            return self._retained_cost(extra=(views, charge)) - self._retained_cost()
 
     def _admit_publication(self, views, charge, output):
         # Nothing has been published yet. Only earlier publications and borrows
@@ -622,7 +667,7 @@ class PeerBuffers:
             if self._stopping.is_set():
                 _fail('CANCELLED', 'peer outbox is closing')
             output = self._native_output(views, layout) if format == 'buffer_views' else None
-            self._admit_publication(views, charge, output)
+            self._admit_publication(_record_body_views(data) if format == 'records' else views, charge, output)
             entry = _Stored(data, format, layout, views, charge, row_count, encoded_bytes,
                             offers, None if format == 'records' else _hash(layout, views))
             if output is not None:

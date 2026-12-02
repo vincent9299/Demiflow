@@ -205,33 +205,46 @@ class CheckpointWindow:
         a source, processed row, finite cursor or EOI fact; those stay with the
         original caller after the complete invocation has actually returned.
         """
+        values = self.reserve_many(entry, 1, finishing=finishing)
+        return None if values is None else values[0]
+
+    def reserve_many(self, entry, count, *, finishing=False):
+        """Reserve every original input in one transfer before its first call.
+
+        No prefix is admitted when the complete block cannot fit. Each member
+        still owns its own sequence, semantic call and output-release vector.
+        """
+        if type(count) is not int or not 0 < count <= self.spec.admission_units:
+            raise DataflowError('INVALID_CONTRACT', 'Transfer exceeds its sealed invocation window')
         with self._lock:
             if self._restore_cut_id is not None and self._restore_sequence is None:
                 return None
             bound = self.spec.entries.get(entry)
             if (bound is None or bound.input_rows != 1 or type(finishing) is not bool
-                    or finishing and bound.entry[1] is None):
+                    or finishing and (bound.entry[1] is None or count != 1)):
                 raise DataflowError('INVALID_CONTRACT', 'Input lacks its sealed whole invocation proof')
-            if self._next - self._confirmed + len(self._confirmed_pending) >= self.spec.admission_units:
+            if self._next - self._confirmed + len(self._confirmed_pending) + count > self.spec.admission_units:
                 return None
             vector = _output_vector(bound)
-            if any(self._output_held[edge][index] + value > self._output_limits[edge][index]
+            if any(self._output_held[edge][index] + value * count > self._output_limits[edge][index]
                    for edge, values in vector.items() for index, value in enumerate(values)):
                 return None
             if (sum(values[2] for values in self._output_held.values())
-                    + sum(values[2] for values in vector.values()) > self._delivery_limit):
+                    + count * sum(values[2] for values in vector.values()) > self._delivery_limit):
                 return None
-            if self._next >= 2**63 - 1:
+            if self._next + count > 2**63 - 1:
                 raise DataflowError('BUDGET_EXCEEDED', 'Finite work admission sequence exhausted')
-            self._next += 1
-            self._active += 1
+            values = tuple(GrowthReservation(self, self._next + index + 1, bound)
+                           for index in range(count))
+            self._next += count
+            self._active += count
             self._pressure_sent = False
-            for edge, values in vector.items():
-                for index, value in enumerate(values):
-                    self._output_held[edge][index] += value
-            value = GrowthReservation(self, self._next, bound)
-            self._active_sequences[self._next] = value
-            return value
+            for edge, limits in vector.items():
+                for index, value in enumerate(limits):
+                    self._output_held[edge][index] += value * count
+            for value in values:
+                self._active_sequences[value.sequence] = value
+            return values
 
     def undo_empty(self, reservation):
         """An original source returned EOI/pending without admitting any input."""

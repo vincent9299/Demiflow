@@ -251,6 +251,26 @@ class ChannelSetState:
         return (table_bytes + sum(sys.getsizeof(value) for value in values)
                 + metadata_bytes(fields) - sys.getsizeof(fields))
 
+    def can_reserve_descriptions(self, requests):
+        """Passive physical preflight for closed future lease descriptions.
+
+        Logical payload bytes remain connection credit; durable references do
+        not allocate that payload in this bookkeeping table.
+        """
+        import sys
+        from demiflow.execution.contracts.record_codec import metadata_bytes
+        with self._lock:
+            if len(self._leases) + len(requests) > self.bounds.max_pending_events:
+                return False
+            projected = tuple(self._leases.values()) + tuple(CreditLease(
+                operation_id=f'{index:064x}', channel_id=channel, reader_id=reader,
+                rows=rows, size_bytes=size) for index, (channel, reader, rows, size) in enumerate(requests))
+            fields = tuple(vars(value) for value in projected)
+            table = max(sys.getsizeof(self._leases), 256 + 64 * len(projected))
+            metadata = table + sum(sys.getsizeof(value) for value in projected)
+            metadata += metadata_bytes(fields) - sys.getsizeof(fields)
+            return self._resident_bytes + metadata <= self.bounds.max_resident_bytes
+
     def channel_ids(self):
         return tuple(self._channels)
 

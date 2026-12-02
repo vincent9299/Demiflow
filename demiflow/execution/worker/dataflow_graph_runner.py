@@ -159,6 +159,11 @@ class WorkerGraphRunner:
         windows = (checkpoint_work_windows(executor._graph, physical.stages,
             exchanges=physical.exchanges, splits=physical.splits, policy=physical.policy, bounds=physical.bounds)
             if physical.checkpoint_storage_bytes is not None else None)
+        from .delivery_blocks import DeliveryBlocks
+        self._delivery_blocks = DeliveryBlocks(self, {
+            occurrence: windows[stage.stage_id].admission_units
+            for stage in physical.stages if windows is not None and stage.stage_id in windows
+            for occurrence in stage.occurrences})
         if windows is not None and work.stage_id in windows and work.partition_id in cohort:
             self._checkpoint_window = CheckpointWindow(windows[work.stage_id], wake=self.wake,
                 restore_cut_id=self._restore_contribution.cut_id if boundary is not None and chunk_boundary is None else None,
@@ -448,12 +453,14 @@ class WorkerGraphRunner:
                 # minimum remaining static output cannot fit the fixed table.
                 if len(pending) + terminals + sum(edges.values()) > self._credit_limit:
                     return False
-            slots, channel_bytes = terminals, 0
+            slots, descriptions = terminals, []
             for edge_id, count in edges.items():
                 spec = self._exchange[edge_id]
                 recipients = len(spec.consumer_partitions) if spec.routing == 'broadcast' else 1
                 slots += count * recipients
-                channel_bytes += count * recipients * self.bounds.max_row_bytes
+                for reader in spec.consumer_partitions:
+                    descriptions.extend((spec.channel_id, reader, 1, self.bounds.max_row_bytes)
+                                        for _ in range(count))
                 # Hash/target/rebalance may choose any declared reader; require
                 # enough room in every possible destination before advancing.
                 if spec.mode != 'memory_incremental':
@@ -463,9 +470,7 @@ class WorkerGraphRunner:
                             return False
             if len(self._credits) + slots > self._credit_limit:
                 return False
-            leases = self.e._channels.outstanding_leases()
-            return (self.e._channels.resident_bytes + sum(x.size_bytes for x in leases)
-                    + channel_bytes <= self.bounds.max_resident_bytes)
+            return self.e._channels.can_reserve_descriptions(descriptions)
 
     def start(self):
         if self._thread is not None:
@@ -1143,7 +1148,8 @@ class WorkerGraphRunner:
         if not self._storage_run_exited or not self._step_lock.acquire(blocking=False):
             return False
         try:
-            if self._active_finishes or any(kernel.physical_calls_pending for kernel in self.e._kernels.values()):
+            if (self._active_finishes or getattr(self, '_delivery_blocks', None)
+                    or any(kernel.physical_calls_pending for kernel in self.e._kernels.values())):
                 return False
             self._suspend_storage_readers()
             self._storage_pause_ready = self._storage_pause_id is not None
@@ -1174,6 +1180,7 @@ class WorkerGraphRunner:
         if self._active_finishes:
             processed += self._advance_input_completions(max_records=max_records,
                                                         deadline_ms=deadline_ms, drain_only=True)
+        self._flush_delivery_blocks(reason='pause')
         if (not self._active_finishes and self._read_batch is None
                 and not any(kernel.physical_calls_pending for kernel in self.e._kernels.values())):
             self._suspend_storage_readers()
@@ -1407,6 +1414,8 @@ class WorkerGraphRunner:
                     lambda occ=occurrence, port=kernel.spec.inputs[0].name:
                         self._reserve_checkpoint_entry((occ, port)))
                 calls.activate_restored(reserve)
+        if self.e._checkpoint_command is not None and self.e._checkpoint_handle is None:
+            self._flush_delivery_blocks(reason='pause')
         processed += int(self.e._capture_checkpoint_at_boundary(self))
         # Once idle was reported, freeze the observed output frontier until
         # receipt/resume. Native futures may complete, but their input remains
@@ -1466,7 +1475,8 @@ class WorkerGraphRunner:
             edge = next(edge for edge in self.e._graph.edges if edge.edge_id == head['edge_id'])
             if (head['delivery_id'] in self._checkpoint_ingress
                     or self._checkpoint_window.spec.capture_limits is not None):
-                reservation = self._reserve_checkpoint_entry((edge.consumer, edge.input_port))
+                reservation = self._reserve_checkpoint_entry((edge.consumer, edge.input_port),
+                    rows=head['block']['row_count'])
             head_blocked = reservation is None
         with self._condition:
             command = (self._cut_controls.popleft() if self._cut_controls else
@@ -1480,7 +1490,8 @@ class WorkerGraphRunner:
                 # notification again, before any output crosses the frontier.
                 self._idle_sent = False
         if reservation is not None and command is not head:
-            self._checkpoint_window.undo_empty(reservation)
+            for value in reversed(reservation):
+                self._checkpoint_window.undo_empty(value)
             reservation = None
         if command:
             if command['kind'] in {'source_chunk_accepted', 'source_chunk_consumed'}:
@@ -1489,11 +1500,11 @@ class WorkerGraphRunner:
             elif command['kind'] == 'data':
                 from demiflow.execution.worker.checkpoint_window import growth_scope
                 try:
-                    with growth_scope(reservation):
-                        self._receive_data(command)
+                    self._receive_data(command, reservations=reservation)
                 finally:
                     if reservation is not None:
-                        reservation.release()
+                        for value in reservation:
+                            value.release()
             elif command['kind'] == 'deliver_local':
                 self._deliver_local(command)
             elif command['kind'] == 'finite_input':
@@ -1618,6 +1629,8 @@ class WorkerGraphRunner:
         if time.monotonic() - self._metrics_at >= .5:
             self._flush_metrics()
         done = set(self.e._node_specs).issubset(self._finished)
+        self._flush_delivery_blocks(reason='pause' if self._paused or self._cut else
+                                    'eoi' if done else 'latency')
         with self._condition:
             # Late business belongs to the next generation. It neither
             # changes the sealed frontier nor blocks its receipt/final recut.
@@ -1671,6 +1684,8 @@ class WorkerGraphRunner:
         if snapshot_request is not None and self._cut is snapshot_request:
             self._send_cut(snapshot_request)
             self._cut = None
+        if self.e._checkpoint_command is not None and self.e._checkpoint_handle is None:
+            self._flush_delivery_blocks(reason='pause')
         processed += int(self.e._capture_checkpoint_at_boundary(self))
         if self._work_binding is not None:
             with self._condition:
@@ -1679,6 +1694,8 @@ class WorkerGraphRunner:
         return WorkerStep(processed=processed, blocked=not bool(processed), end_of_input=done, events=())
 
     def _whole_drained(self):
+        if getattr(self, '_delivery_blocks', None):
+            return False
         if self._work_binding is not None and self._work_binding[0].chunk is not None:
             return (not self.e._cancel_event.is_set() and self._finite_input.chunk_eof
                 and set(self.e._node_specs) == self._finished
@@ -1784,7 +1801,7 @@ class WorkerGraphRunner:
             route_sequence = self.e._channels.routing.values().get(spec.channel_id, 0)
             routes, raw = self._frame_call(_route_record_document, routed_input, spec=spec,
                 state=self.e._channels.routing, bounds=self.bounds, producer_partition=self.partition,
-                encode=spec.mode != 'memory_incremental')
+                encode=False)
             for routed in routes:
                 from demiflow.execution.contracts.recovery_contract import identity
                 self._publish(routed.record, edge=edge, spec=spec, target=routed.reader_id,
@@ -1793,7 +1810,7 @@ class WorkerGraphRunner:
 
     def _frame_call(self, function, *args, _frame_retained=0, _frame_reader_growth=False,
                     _frame_source_reader_growth=None, _frame_check_stop=None, _frame_checkpoint_reader=None,
-                    _frame_optional_capture=False, **kwargs):
+                    _frame_optional_capture=False, _frame_block_rows=0, **kwargs):
         """Original peer ACKs release codec room; never add another grant."""
         deadline = time.monotonic() + self.bounds.timeout_ms / 1000
         while True:
@@ -1838,6 +1855,9 @@ class WorkerGraphRunner:
             output = getattr(self, '_chunk_output', None)
             if output is not None:
                 retained += output.retained_bytes
+            blocks = getattr(self, '_delivery_blocks', None)
+            if blocks:
+                retained += blocks.retained_bytes
             admission = getattr(self, '_receiver_admission', None)
             if admission is not None:
                 retained += admission.retained_bytes
@@ -1892,6 +1912,11 @@ class WorkerGraphRunner:
                 with codec_workspace_scope(lambda peak, held, maximum: workspace.claim('business', peak, held, maximum)):
                     return function(*args, resident_bytes=stage_resident_bytes(getattr(self.services, 'assignment', None)), retained=retained, **kwargs)
             except DataflowError as exc:
+                if _frame_block_rows > 1 and exc.code == 'BUDGET_EXCEEDED':
+                    # No body/lease was published: seal a smaller original
+                    # prefix, preserving every row, callback and route ID.
+                    raise DataflowError('CAPACITY_PENDING', 'Original block representation needs a smaller window',
+                        context={'delivery_split_at': _frame_block_rows // 2}, retryable=True) from exc
                 if _frame_optional_capture and exc.code in ('BUDGET_EXCEEDED', 'CAPACITY_PENDING'):
                     raise DataflowError('CAPACITY_PENDING',
                         'Optional capture awaits its original physical workspace') from exc
@@ -1938,6 +1963,28 @@ class WorkerGraphRunner:
                 raise DataflowError('BUDGET_EXCEEDED', 'finite producer exceeds reserved storage')
             stream.append_parts(record, chunks, size=size)
             return
+        if spec is not None:
+            self._delivery_blocks.append(record, edge=edge, spec=spec, target=target,
+                delivery=delivery, sequence=route_sequence, release=output_release)
+            return
+        self._publish_records((record,), edge=edge, spec=spec, target=target, delivery=delivery,
+            first_sequence=route_sequence, last_sequence=route_sequence,
+            output_releases=(output_release,), validated_raw=validated_raw)
+
+    def _flush_delivery_blocks(self, *, reason, edge_id=None):
+        blocks = getattr(self, '_delivery_blocks', None)
+        if blocks:
+            blocks.flush(reason=reason, edge_id=edge_id)
+
+    def _publish_records(self, records, *, edge, spec, target, delivery,
+                         first_sequence, last_sequence, output_releases, validated_raw=None):
+        row_count = len(records)
+        encoded_bytes = sum(record.encoded_bytes for record in records)
+        callbacks = tuple(callback for callback in output_releases if callback is not None)
+        def output_release():
+            for callback in callbacks:
+                callback()
+        output_release = output_release if callbacks else None
         delivery = delivery or self.e._next_operation_id('terminal')
         deadline = time.monotonic() + self.bounds.timeout_ms / 1000
         while True:
@@ -1950,7 +1997,7 @@ class WorkerGraphRunner:
                 if (len(self._credits) >= self._credit_limit
                         or not self.e._transport.has_capacity):
                     raise DataflowError('CAPACITY_PENDING', 'data credit exhausted', retryable=True)
-                lease = (reserve_credit(spec.channel_id, target, rows=1, size_bytes=record.encoded_bytes,
+                lease = (reserve_credit(spec.channel_id, target, rows=row_count, size_bytes=encoded_bytes,
                            operation_id=delivery, state=self.e._channels) if spec is not None else None)
                 break
             except DataflowError as exc:
@@ -1972,14 +2019,14 @@ class WorkerGraphRunner:
         payload = {'delivery_id': delivery, 'producer_partition': self.partition,
                    'target_partition': target, 'edge_id': edge.edge_id if edge else None,
                    'route_epoch': spec.route_epoch if spec is not None else TERMINAL_ROUTE_EPOCH,
-                   'first_route_sequence': route_sequence if spec is not None else self._terminal_delivery_sequence,
-                   'last_route_sequence': route_sequence if spec is not None else self._terminal_delivery_sequence}
+                   'first_route_sequence': first_sequence if spec is not None else self._terminal_delivery_sequence,
+                   'last_route_sequence': last_sequence if spec is not None else self._terminal_delivery_sequence}
         from demiflow.execution.contracts.dataflow import TransferBlock
         from demiflow.execution.contracts.dataflow_codec import encode_wire
         key = None
         try:
             if spec is None or spec.mode == 'memory_incremental':
-                body, format, carriers = self._prepare_transfer(record, edge=edge, spec=spec,
+                body, format, carriers = self._prepare_transfer_records(records, edge=edge, spec=spec,
                     target=target, validated_raw=validated_raw)
                 while self._advance_local_delivery():
                     pass
@@ -1990,8 +2037,8 @@ class WorkerGraphRunner:
                     with self._condition:
                         generation = self._wake_generation
                     try:
-                        locator = self._peer.put(body, format=format, row_count=1,
-                            encoded_bytes=record.encoded_bytes, carriers=carriers,
+                        locator = self._peer.put(body, format=format, row_count=row_count,
+                            encoded_bytes=encoded_bytes, carriers=carriers,
                             deadline_ms=max(1, int((deadline - time.monotonic()) * 1000)))
                         break
                     except DataflowError as exc:
@@ -2012,14 +2059,14 @@ class WorkerGraphRunner:
                             if generation == self._wake_generation and not self.e._cancel_event.is_set():
                                 self._condition.wait(.01)
                 key = locator['key']
-                block = TransferBlock('demiflow.transfer_block.v1', delivery, 1,
-                                      record.encoded_bytes, None, locator)
+                block = TransferBlock('demiflow.transfer_block.v1', delivery, row_count,
+                                      encoded_bytes, None, locator)
             else:
-                frame = self._encode_transfer_frame(record, validated_raw)
+                frame = self._encode_transfer_frames(records, validated_raw)
                 ref = self.services.store.put(iter([frame]), max_bytes=len(frame),
                                               media_type=RECORD_FRAMES_MEDIA_TYPE)
-                block = TransferBlock('demiflow.transfer_block.v1', delivery, 1,
-                                      record.encoded_bytes, ref, None)
+                block = TransferBlock('demiflow.transfer_block.v1', delivery, row_count,
+                                      encoded_bytes, ref, None)
             payload['block'] = json.loads(encode_wire(block, type_name='TransferBlock', bounds=self.bounds))['payload']
             if key is not None or output_release is not None:
                 work, epoch = self._work_binding
@@ -2027,6 +2074,9 @@ class WorkerGraphRunner:
                     partition=self.partition, key=key, lease=lease, channels=self.e._channels,
                     notify=self._peer_admitted, payload=payload,
                     receiver=self._delivery_receiver(edge, spec, target), on_released=output_release)
+                pending = getattr(self, '_delivery_blocks', None)
+                if pending is not None:
+                    pending.handed_off(callbacks)
         except BaseException:
             if key is not None:
                 self._peer.release(key)
@@ -2043,7 +2093,7 @@ class WorkerGraphRunner:
         if spec is None:
             self._terminal_delivery_sequence += 1
         else:
-            self._transport_tails[(edge.edge_id, target)] = route_sequence
+            self._transport_tails[(edge.edge_id, target)] = last_sequence
 
     def _delivery_receiver(self, edge, spec, target):
         if spec is None:
@@ -2093,10 +2143,33 @@ class WorkerGraphRunner:
         return b''.join(chunks)
 
     def _prepare_transfer(self, record, *, edge, spec, target, validated_raw):
+        return self._prepare_transfer_records((record,), edge=edge, spec=spec,
+            target=target, validated_raw=validated_raw)
+
+    def _encode_transfer_frames(self, records, raw=None):
+        if len(records) == 1:
+            return self._encode_transfer_frame(records[0], raw)
+        from demiflow.execution.contracts.record_codec import admit_workspace, encode_frame
+        frames, size = [], 0
+        for index, record in enumerate(records):
+            frame = self._frame_call(encode_frame, record, self.bounds, _frame_retained=size,
+                _frame_block_rows=len(records))
+            if size + len(frame) > self.bounds.max_batch_bytes:
+                raise DataflowError('CAPACITY_PENDING', 'Seal the original bounded frame prefix',
+                    context={'delivery_split_at': index}, retryable=True)
+            frames.append(frame)
+            size += len(frame)
+        self._frame_call(admit_workspace, 2 * size + 64 + len(frames) * 8, self.bounds,
+            _frame_block_rows=len(records))
+        return b''.join(frames)
+
+    def _prepare_transfer_records(self, records, *, edge, spec, target, validated_raw):
         from demiflow.execution.contracts.dataflow import describe_buffer_block
         from demiflow.execution.contracts.record_codec import admit_workspace
         from demiflow.execution.exchange.dataflow_transport import select_transport
 
+        pending = getattr(self, '_delivery_blocks', None)
+        buffered = pending is not None and pending.owns_records(records)
         producer = self._peer.endpoint
         if producer is None:
             raise DataflowError('FENCED', 'Output precedes physical transport installation')
@@ -2116,27 +2189,31 @@ class WorkerGraphRunner:
         same_process = receiver is not None and (producer.host_id, producer.process_key) == (
             receiver.host_id, receiver.process_key)
         if same_process and route[2] and 'records' in receiver.formats:
-            from demiflow.execution.contracts.record_codec import retained_record_bytes
-            self._frame_call(admit_workspace, retained_record_bytes(record, self.bounds) + 4096, self.bounds)
+            from demiflow.execution.contracts.record_codec import retained_records_bytes
+            self._frame_call(admit_workspace,
+                (64 + 8 * len(records) if buffered else retained_records_bytes(records, self.bounds)) + 4096,
+                self.bounds, _frame_block_rows=len(records))
             candidates = ('local_ref', 'local_channel') if receiver.controller_id is None else ('local_channel',)
-            return (record,), 'records', tuple(carrier for carrier in candidates
+            return records, 'records', tuple(carrier for carrier in candidates
                 if carrier in producer.carriers and carrier in receiver.carriers)
-        block = describe_buffer_block((record,), bounds=self.bounds)
+        block = describe_buffer_block(records, bounds=self.bounds)
         if block is None or receiver is not None and 'buffer_views' not in receiver.formats:
             if requirement != 'any':
                 raise DataflowError('RESOURCE_INFEASIBLE', 'Output representation cannot use its required shared carrier')
-            return self._encode_transfer_frame(record, validated_raw), 'record_frames', ('tcp',)
+            return self._encode_transfer_frames(records, validated_raw), 'record_frames', ('tcp',)
         body_bytes = sum(len(view) for view in block.buffers)
         from demiflow.execution.contracts.buffer_layout import layout_bytes
         metadata = len(layout_bytes(block.layout))
-        self._frame_call(admit_workspace, block.resident_bytes + metadata + 4096, self.bounds)
+        source_bytes = 0 if buffered else block.resident_bytes
+        self._frame_call(admit_workspace, source_bytes + metadata + 4096, self.bounds,
+            _frame_block_rows=len(records))
         if receiver is None:
             return block, 'buffer_views', ('tcp',)
         shared_fits = False
         if route[2] and (body_bytes >= self.e.assignment.exchange_shared_min_bytes or requirement != 'any'):
             try:
                 self._frame_call(admit_workspace,
-                    block.resident_bytes + body_bytes + metadata + 4096, self.bounds)
+                    source_bytes + body_bytes + metadata + 4096, self.bounds)
                 shared_fits = True
             except DataflowError as error:
                 if error.code != 'BUDGET_EXCEEDED':
@@ -2150,14 +2227,14 @@ class WorkerGraphRunner:
             raise DataflowError('CAPACITY_PENDING', 'No admitted transport representation', retryable=True)
         return block, 'buffer_views', ('shm', 'tcp') if carrier == 'shm' and requirement == 'any' else (carrier,)
 
-    def _receive_data(self, command):
+    def _receive_data(self, command, *, reservations=None):
         # Reading and decoding a delivery is the consuming node's own work.
         edge = next((e for e in self.e._graph.edges if e.edge_id == command['edge_id']), None)
         if edge is None or edge.consumer not in self.e._node_specs:
-            return self._receive_delivery(command)
+            return self._receive_delivery(command, reservations=reservations)
         previous = self._enter_node(edge.consumer)
         try:
-            return self._receive_delivery(command)
+            return self._receive_delivery(command, reservations=reservations)
         finally:
             self._leave_node(previous)
 
@@ -2175,11 +2252,12 @@ class WorkerGraphRunner:
             raise DataflowError('FENCED', 'Output occupancy differs from its current work binding')
         window.restore_outputs(value)
 
-    def _reserve_checkpoint_entry(self, entry, *, finishing=False):
+    def _reserve_checkpoint_entry(self, entry, *, finishing=False, rows=None):
         window = getattr(self, '_checkpoint_window', None)
         if window is None:
             return None
-        reservation = window.reserve(entry, finishing=finishing)
+        reservation = (window.reserve(entry, finishing=finishing) if rows is None else
+                       window.reserve_many(entry, rows, finishing=finishing))
         if reservation is None:
             notice = window.pressure(self.partition)
             if notice is not None:
@@ -2202,14 +2280,14 @@ class WorkerGraphRunner:
         limit = self._checkpoint_window.spec.ingress.get(payload['edge_id'])
         work, epoch = self._work_binding
         if (spec is None or edge is None or edge.consumer not in self.e._node_specs
-                or limit is None or block.row_count != 1
+                or limit is None or not 0 < block.row_count <= self._checkpoint_window.spec.admission_units
                 or (command.get('work_id'), command.get('assignment_epoch')) != (work.work_id, epoch)
                 or type(command.get('assignment_epoch')) is not int
                 or self.partition not in spec.consumer_partitions
                 or payload['producer_partition'] not in spec.producer_partitions
                 or payload['target_partition'] != self.partition
                 or payload['route_epoch'] != spec.route_epoch):
-            raise DataflowError('FENCED', 'Material admission differs from its sealed scalar input stream')
+            raise DataflowError('FENCED', 'Material admission differs from its sealed input stream')
         with self._condition:
             originals = tuple(item for item in self._checkpoint_ingress.values()
                               if item['payload']['edge_id'] == payload['edge_id'])
@@ -2217,8 +2295,8 @@ class WorkerGraphRunner:
         metadata = metadata_bytes(payload) + 256
         wire = block.peer['bytes'] if block.peer is not None else block.artifact.size_bytes
         dynamic = self._checkpoint_window.spec.capture_limits is not None
-        proposed_body = limit.body_bytes // limit.rows
-        if not dynamic and (wire > limit.frame_bytes // limit.rows
+        proposed_body = block.row_count * (limit.body_bytes // limit.rows)
+        if not dynamic and (wire > block.row_count * (limit.frame_bytes // limit.rows)
                 or metadata > limit.metadata_bytes // limit.rows):
             raise DataflowError('INVALID_CONTRACT', 'Original transfer exceeds its sealed material admission bound')
         if (len(originals) + 1 > limit.descriptor_limit
@@ -2260,7 +2338,7 @@ class WorkerGraphRunner:
             if (count, logical_bytes) != (block.row_count, block.encoded_bytes):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Material admission differs from original transfer body')
             body_bytes = borrowed.held_bytes if borrowed is not None else len(raw)
-            if body_bytes > (proposed_body if dynamic else limit.body_bytes // limit.rows):
+            if body_bytes > proposed_body:
                 raise DataflowError('INVALID_CONTRACT', 'Original body exceeds its sealed material admission bound')
             self.e._capture_delivery_gap(payload, borrowed)
             with self._condition:
@@ -2279,15 +2357,15 @@ class WorkerGraphRunner:
             finally:
                 self._frame_input_hold_bytes = previous_input_hold
 
-    def _receive_delivery(self, command, *, prefetched=None):
+    def _receive_delivery(self, command, *, prefetched=None, reservations=None):
         previous = getattr(self, '_active_input_values', ())
         self._active_input_values = (command,)
         try:
-            return self._receive_delivery_owned(command, prefetched=prefetched)
+            return self._receive_delivery_owned(command, prefetched=prefetched, reservations=reservations)
         finally:
             self._active_input_values = previous
 
-    def _receive_delivery_owned(self, command, *, prefetched=None):
+    def _receive_delivery_owned(self, command, *, prefetched=None, reservations=None):
         from demiflow.execution.contracts.transport import validate_transfer_payload
         from demiflow.execution.contracts.record_codec import admit_workspace
         payload = {key: value for key, value in command.items()
@@ -2386,7 +2464,12 @@ class WorkerGraphRunner:
                 if count >= row_count:
                     raise DataflowError('CORRUPT_ARTIFACT', 'Transfer contains excess records')
                 if memory or consumed is None:
-                    self._push(edge.consumer, edge.input_port, record)
+                    if reservations is None:
+                        self._push(edge.consumer, edge.input_port, record)
+                    else:
+                        from .checkpoint_window import growth_scope
+                        with growth_scope(reservations[count]):
+                            self._push(edge.consumer, edge.input_port, record)
                 count += 1
                 logical_bytes += record.encoded_bytes
             if count != row_count or logical_bytes != encoded_bytes:
@@ -2733,6 +2816,7 @@ class WorkerGraphRunner:
         edge = next(e for e in self.e._graph.edges if e.edge_id == edge_id)
         if edge.producer not in self.e._node_specs:
             raise DataflowError('FENCED', 'closed output is not assigned to this worker')
+        self._flush_delivery_blocks(reason='close', edge_id=edge_id)
         self._closed_outputs.add(edge_id)
         producer = edge.producer
         if (edge_id in self._exchange and edge.consumer not in self.e._node_specs
@@ -3002,6 +3086,7 @@ class WorkerGraphRunner:
                 self._emitted_eoi.add(edge.edge_id)
             else:
                 spec = self._exchange[edge.edge_id]
+                self._flush_delivery_blocks(reason='eoi', edge_id=edge.edge_id)
                 for target in spec.consumer_partitions:
                     self._send('eoi', {'scope': 'edge', 'edge_id': edge.edge_id,
                         'producer_partition': self.partition, 'target_partition': target,
@@ -3373,6 +3458,9 @@ class WorkerGraphRunner:
             output = getattr(self, '_chunk_output', None)
             if output is not None:
                 output.close()
+            blocks = getattr(self, '_delivery_blocks', None)
+            if blocks is not None:
+                blocks.close()
             with self._condition:
                 ingress = tuple(getattr(self, '_checkpoint_ingress', {}).values())
             for item in ingress:
