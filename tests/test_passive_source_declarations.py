@@ -97,4 +97,11 @@ def test_seal_uses_the_source_owner_without_domain_types_or_reader_registry():
                 ('demiflow.execution.sources.declarations', 'describe_source_declaration')]
     connector = ast.parse(Path(declarations.__file__).read_text())
     names = {node.id for node in ast.walk(connector) if isinstance(node, ast.Name)}
-    assert not names & {'KeyedSource', 'UnionSource', 'MaterializedSource', 'source_registry'}
+    assert not names & {'KeyedSource', 'UnionSource', 'source_registry'}
+    # 05 also describes leaf materialized-source facts for compilation. Its
+    # checked connector entry must still reject those handles, and none of
+    # its entries may take over composite graph traversal or a new registry.
+    checked = next(node for node in connector.body if isinstance(node, ast.FunctionDef)
+                   and node.name == 'describe_source_declaration')
+    checked_names = {node.id for node in ast.walk(checked) if isinstance(node, ast.Name)}
+    assert 'MaterializedSource' not in checked_names
