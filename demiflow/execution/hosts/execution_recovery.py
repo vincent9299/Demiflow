@@ -65,7 +65,8 @@ class _OriginalLocalExit:
         remaining = min(terminate_deadline_ms, _remaining(self.deadline))
         scope, allocation = exact_identity['scope_id'], exact_identity['allocation_id']
         row = self.state.read_cleanup_allocation(scope, allocation)
-        if row['effective'].get('accelerators') and 'job_authority' not in self.binding:
+        if (row['effective'].get('accelerators')
+                and not {'job_authority', 'device_authority'}.intersection(self.binding)):
             raise ResourceError('UNSUPPORTED_CAPABILITY', 'original device cleanup binding is unavailable')
         if self.binding.get('provider') != 'local':
             raise ResourceError('UNSUPPORTED_CAPABILITY', 'original provider is unavailable for stopped cleanup')
@@ -137,6 +138,55 @@ class _OriginalLocalExit:
             if devices is None or devices.reservation_view(allocation) is None:
                 raise ResourceError('CLEANUP_UNCONFIRMED', 'original job device reservation cannot be verified')
         provider = LocalResourceProvider(pool, ManagedProcessUnit(self.root / 'units'), device_pool=devices)
+        return provider.ensure_absent(exact_identity, min(remaining, _remaining(self.deadline)))
+
+
+class _OriginalRayExit:
+    """Only the original Ray actor's physical exit can retire its allocation."""
+
+    def __init__(self, state, binding, deadline):
+        if (binding.get('provider') != 'ray_core'
+                or set(binding) - {'provider', 'device_authority'}):
+            raise ResourceError('INVALID_SPEC', 'unknown original Ray resource binding')
+        self.state, self.binding, self.deadline = state, binding, deadline
+
+    def ensure_absent(self, exact_identity, terminate_deadline_ms):
+        remaining = min(terminate_deadline_ms, _remaining(self.deadline))
+        scope, allocation = exact_identity['scope_id'], exact_identity['allocation_id']
+        row = self.state.read_cleanup_allocation(scope, allocation)
+        original = self.state.read_allocation_identity(scope, allocation)
+        placement = {} if original is None else original['observation'].get('placement') or {}
+        required = ('ray_cluster_id', 'actor_id', 'expected_boot_id', 'expected_spec_hash')
+        if (any(type(placement.get(key)) is not str or not placement[key] for key in required)
+                or type(placement.get('ray_namespace')) is not str):
+            raise ResourceError('CLEANUP_UNCONFIRMED', 'original Ray actor identity is incomplete')
+        if (original['spec_hash'] != row['spec_hash']
+                or placement['expected_spec_hash'] != row['spec_hash']
+                or exact_identity.get('boot_id') not in (None, placement['expected_boot_id'])):
+            raise ResourceError('ARTIFACT_MISMATCH', 'original Ray actor binding differs from its allocation')
+        try:
+            import ray
+        except ImportError as exc:
+            raise ResourceError('PROVIDER_UNAVAILABLE', 'original Ray Core provider is unavailable') from exc
+        if not ray.is_initialized():
+            raise ResourceError('PROVIDER_UNAVAILABLE', 'connect to the original Ray Core cluster before recovery')
+        cluster = ray._private.worker.global_worker.node.cluster_id.hex()
+        if placement['ray_cluster_id'] != cluster:
+            raise ResourceError('ARTIFACT_MISMATCH', 'original Ray cluster differs from the current connection')
+        devices = None
+        if row['effective'].get('accelerators'):
+            from demiflow.execution.hosts.devices import device_configuration
+            from demiflow.execution.contracts.recovery_contract import identity
+            devices, _ = device_configuration('ray_core')
+            if (devices is None or self.binding.get('device_authority') != identity(devices.authority())
+                    or devices.reservation_view(allocation) is None):
+                raise ResourceError('CLEANUP_UNCONFIRMED', 'original Ray device authority cannot be verified')
+        from demiflow.resources.ray import RayResourceProvider
+        # No connector, host creation, LocalCapacityPool, or business replay.
+        # The existing provider verifies original actor ID / boot / spec and
+        # reports positive death evidence; a missing name stays unconfirmed.
+        provider = RayResourceProvider(None, device_pool=devices,
+                                       allocation_reader=self.state.read_allocation_identity)
         return provider.ensure_absent(exact_identity, min(remaining, _remaining(self.deadline)))
 
 
@@ -284,6 +334,8 @@ def _recover_scopes(journal, configuration, fence, reader, scopes, deadline, *, 
                 if binding.get('worker_host_ref') != configuration.get('worker_host_ref'):
                     raise ResourceError('ARTIFACT_MISMATCH', 'original native Worker scope deployment differs')
                 provider = _OriginalNativeExit(journal, original, native_sessions, cleanup)
+            elif binding.get('provider') == 'ray_core':
+                provider = _OriginalRayExit(state, binding, deadline)
             else:
                 provider = _OriginalLocalExit(journal, state, binding, deadline)
             manager = ResourceManager(provider, state)

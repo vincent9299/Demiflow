@@ -30,6 +30,12 @@ def resource_scope_binding(resources, policy, *, attempt):
                        capacity_root=str(pool.root))
     elif policy.provider == 'native_remote':
         binding.update(worker_host_ref=resources.provider.deployment_ref, native_attempt=attempt)
+    if policy.provider in {'local', 'ray_core'}:
+        from demiflow.execution.hosts.devices import device_configuration
+        from demiflow.execution.contracts.recovery_contract import identity
+        devices, _ = device_configuration(policy.provider)
+        if devices is not None:
+            binding['device_authority'] = identity(devices.authority())
     return binding
 
 def driver_resources(action: "RunAction", policy: RuntimePolicy, *, store=None, bounds=None):
