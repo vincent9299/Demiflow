@@ -3408,14 +3408,18 @@ class WorkerGraphRunner:
                     non_mapping_values=self._terminal_non_mapping_values, bounds=self.bounds)
                 if (manifest['rows'], manifest['bytes']) != (self._terminal_rows, self._terminal_bytes):
                     raise DataflowError('CORRUPT_ARTIFACT', 'Original terminal totals differ from its output leaves')
-                with blocks.hold_metadata(manifest):
-                    size, chunks = blocks.manifest_chunks(manifest)
-                    try:
-                        sinks[sink_id] = self.services.store.put(chunks, max_bytes=size, media_type=MANIFEST_MEDIA)
-                    finally:
-                        close = getattr(chunks, 'close', None)
-                        if close is not None:
-                            close()
+                # Construction temporarily holds both partition descriptions;
+                # the validated manifest owns its final copies thereafter.
+                blocks._check_workspace(metadata=blocks._retained_metadata((manifest,)))
+            del partitions
+            with blocks.hold_metadata(manifest):
+                size, chunks = blocks.manifest_chunks(manifest)
+                try:
+                    sinks[sink_id] = self.services.store.put(chunks, max_bytes=size, media_type=MANIFEST_MEDIA)
+                finally:
+                    close = getattr(chunks, 'close', None)
+                    if close is not None:
+                        close()
         return sinks
 
     def _capture_channel_frontier(self):
@@ -3553,9 +3557,15 @@ class WorkerGraphRunner:
             raise DataflowError('INVALID_CONTRACT', 'cut requires drained inputs and acknowledged deliveries')
         for reader in self.e._readers.values():
             reader.acknowledge_output()
+        # The cut already froze this work and drained its original deliveries.
+        # Persist the terminal body before constructing sibling state/reference
+        # tables, so its streaming encoder does not retain those future tables.
+        # The resulting durable sink refs stay owned until the same contribution.
+        sinks = self._terminal_manifests(final=request.final, retained=())
         from demiflow.execution.kernels.image_pack import snapshot_kernel_images
         images = {key[0]: kernel.snapshot() for key, kernel in self.e._kernels.items()}
         states = snapshot_kernel_images(images, store=self.services.store, bounds=self.bounds, partition_id=self.partition)
+        del images
         from demiflow.execution.contracts.recovery_contract import identity
         for spec in self.e._output_specs:
             if spec.mode == 'finite_sealed':
@@ -3581,9 +3591,8 @@ class WorkerGraphRunner:
         frontier = document(frontier_value, self.bounds.max_state_bytes)
         states[identity(['worker-frontier', self.partition])] = self.services.store.put(
             iter([frontier]), max_bytes=len(frontier), media_type='application/json')
-        del frontier
+        del frontier, frontier_value
         refs = snapshot_channels(self.e._channels, cut=request, store=self.services.store)
-        sinks = self._terminal_manifests(final=request.final, retained=(states, refs))
         result = CutContribution(cut_id=request.cut_id, participant_id=self.e._participant_ids()[0],
             boot_id=self.e.assignment.lease.boot_id,
             sources=tuple(r.snapshot() for r in self.e._readers.values()),
