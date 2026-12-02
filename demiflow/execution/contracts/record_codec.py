@@ -987,6 +987,12 @@ def record_material_resident_bytes(record):
 
 def retained_record_bytes(record, bounds):
     native = _record_native_bytes(record, bounds)
+    from .buffer_layout import BufferRowRef, buffer_block_resident_charge
+    if type(record.inline) is BufferRowRef:
+        # Only current ownership is projected. The native shape and physical
+        # BufferBlock size stay complete for thaw/copy/codec admissions.
+        block = record.inline.block
+        native -= block.resident_bytes - buffer_block_resident_charge(block)
     return (native + sys.getsizeof(record) + sys.getsizeof(vars(record))
             + _json_shape(record.source_position, bounds.max_control_bytes)[1]
             + metadata_bytes((record.record_id, record.sequence, record.encoded_bytes,
@@ -1005,7 +1011,7 @@ def retained_records_bytes(records, bounds):
     Removing the last row drops that block from this local holding projection.
     It does not release a transport, grant, lease or external view.
     """
-    from .buffer_layout import BufferRowRef
+    from .buffer_layout import BufferRowRef, buffer_block_resident_charge
     from .dataflow import Record
     if type(records) not in (list, tuple) or len(records) > bounds.max_pending_events:
         _frame_budget_error('record collection exceeds its original row bound')
@@ -1018,7 +1024,7 @@ def retained_records_bytes(records, bounds):
         if type(value) is BufferRowRef:
             key = (id(value.block), id(value.block.owner))
             if key in blocks:
-                total -= value.block.resident_bytes + value.block._layout_resident_bytes
+                total -= buffer_block_resident_charge(value.block) + value.block._layout_resident_bytes
             else:
                 blocks.add(key)
             if value.field_map is not None:
@@ -1031,7 +1037,7 @@ def retained_record_suffix_sizes(records, bounds):
     Summing a suffix keeps every live Record shell and exactly one original
     BufferBlock backing. This is local measurement, never a transport release.
     """
-    from .buffer_layout import BufferRowRef
+    from .buffer_layout import BufferRowRef, buffer_block_resident_charge
     if type(records) not in (list, tuple) or len(records) > bounds.max_pending_events:
         _frame_budget_error('record collection exceeds its original row bound')
     sizes, blocks = [], set()
@@ -1041,7 +1047,7 @@ def retained_record_suffix_sizes(records, bounds):
         if type(value) is BufferRowRef:
             key = (id(value.block), id(value.block.owner))
             if key in blocks:
-                amount -= value.block.resident_bytes + value.block._layout_resident_bytes
+                amount -= buffer_block_resident_charge(value.block) + value.block._layout_resident_bytes
             blocks.add(key)
             if value.field_map is not None:
                 amount += metadata_bytes(value.field_map)

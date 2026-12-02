@@ -28,7 +28,8 @@ import time
 import weakref
 
 from ..contracts.dataflow import BufferBlock, Record, TransportEndpoint, thaw_json
-from ..contracts.buffer_layout import borrow_record, layout_bytes, retained_buffer_bytes, validate_buffer_layout
+from ..contracts.buffer_layout import (borrow_record, layout_bytes, retained_buffer_bytes,
+    validate_buffer_layout, buffer_transport_residency, _shared_backing_owner)
 from ..contracts.transport import endpoint_document, endpoint_from_document, validate_peer_locator, validate_probe_descriptor
 from ..contracts.record_codec import _typed_shape, record_material_resident_bytes
 from ..contracts.dataflow_errors import DataflowError
@@ -153,6 +154,15 @@ def _packing(layout, sizes):
     return tuple(offsets), total
 
 
+def _native_residency(layout, *, backing_bytes, shared_backing, direct_output):
+    from ..contracts.record_codec import metadata_structure_bound
+    return buffer_transport_residency(backing_bytes=backing_bytes,
+        layout_encoded_bytes=len(layout_bytes(layout)),
+        layout_resident_bytes=metadata_structure_bound(layout),
+        buffer_count=len(layout['buffers']), shared_backing=shared_backing,
+        direct_output=direct_output)
+
+
 def peer_batch_limit(locator):
     value = locator.get('max_batch_records', 1)
     return value if type(value) is int and 1 <= value <= MAX_PEER_BATCH else 1
@@ -230,6 +240,7 @@ class _Borrow:
     ready: bool = False
     closed: bool = False
     draining: bool = False
+    shared_backing: bool = False
 
 
 class _BorrowOwner:
@@ -353,6 +364,12 @@ class PeerBuffers:
             if not (after_published_release and entry.ready))
         native, scalar = [], 0
         for entry in entries:
+            if type(entry) is _Borrow and entry.shared_backing:
+                # The original producer allocation remains charged by the
+                # established reader dependency; this instance owns the pin
+                # and mapping/layout shells, not a second physical body.
+                scalar += entry.charge
+                continue
             views = entry.views
             body = entry.body if type(entry) is _Stored else entry.core
             if not views and type(body) is tuple and all(type(value) is Record for value in body):
@@ -395,7 +412,13 @@ class PeerBuffers:
         are counted once until their last actual holder exits.
         """
         from ..contracts.record_codec import retained_records_bytes
-        views = _record_body_views(records)
+        from ..contracts.buffer_layout import BufferRowRef, buffer_block_resident_charge
+        # Original restricted input pins already charge their layout here;
+        # adding pending row shells must not reintroduce the producer's body.
+        charged = tuple(record for record in records if not (
+            type(record.inline) is BufferRowRef
+            and buffer_block_resident_charge(record.inline.block) == 0))
+        views = _record_body_views(charged)
         charge = retained_records_bytes(records, self._bounds)
         with self._lock:
             return self._retained_cost(extra=(views, charge)) - self._retained_cost()
@@ -661,7 +684,10 @@ class PeerBuffers:
                 _fail('INVALID_CONTRACT', 'native publication requires validated BufferBlock')
             validate_buffer_layout(data.layout, data.buffers, bounds=self._bounds, row_count=row_count)
             layout, views = thaw_json(data.layout), data.buffers
-            charge = data.resident_bytes + 3 * len(layout_bytes(layout)) + 256
+            charge = (data.resident_bytes + 3 * len(layout_bytes(layout)) + 256)
+            if 'shm' in offers:
+                charge = _native_residency(layout, backing_bytes=data.resident_bytes,
+                    shared_backing=True, direct_output=False).producer_bytes
         elif format == 'record_frames':
             if type(data) not in (bytes, memoryview) or type(data) is memoryview and not data.readonly:
                 _fail('INVALID_CONTRACT', 'frame publication requires immutable bytes')
@@ -744,7 +770,10 @@ class PeerBuffers:
             entry.body = None
             entry.mapping, entry.fd, entry.file_grant = mapping, fd, grant
             entry.offsets, entry.packed_size = offsets, size
-            entry.charge = size + (3 * len(layout_bytes(entry.layout)) if entry.layout else 0) + 256
+            entry.charge = (size + (3 * len(layout_bytes(entry.layout)) if entry.layout else 0) + 256
+                if 'shm' not in entry.offers or entry.layout is None else
+                _native_residency(entry.layout, backing_bytes=size,
+                    shared_backing=True, direct_output=False).producer_bytes)
         except BaseException:
             if writable is not None: writable.close()
             if fd is not None: os.close(fd)
@@ -761,7 +790,8 @@ class PeerBuffers:
         validate_peer_locator(locator, row_count=entry.rows)
         return locator
 
-    def _borrow(self, producer, *, source_key, body, format, layout, views, charge, callback, cleanup, reservation=None):
+    def _borrow(self, producer, *, source_key, body, format, layout, views, charge, callback, cleanup,
+                reservation=None, shared_backing=False):
         with self._lock:
             if reservation is None:
                 self._authorize(producer)
@@ -769,10 +799,11 @@ class PeerBuffers:
                 _fail('FENCED', 'incoming body lost its original receiving responsibility')
             return self._install_borrow(producer, source_key=source_key, body=body,
                 format=format, layout=layout, views=views, charge=charge,
-                callback=callback, cleanup=cleanup, reservation=reservation)
+                callback=callback, cleanup=cleanup, reservation=reservation,
+                shared_backing=shared_backing)
 
     def _install_borrow(self, producer, *, source_key, body, format, layout, views,
-                        charge, callback, cleanup, reservation=None):
+                        charge, callback, cleanup, reservation=None, shared_backing=False):
         # Caller already holds the original transport lock and has proved
         # either the admitted reader or this producer's own stored object.
         with self._lock:
@@ -782,21 +813,36 @@ class PeerBuffers:
             self._reserve_bytes(max(0, charge - reserved))
             token = secrets.token_hex(16)
             entry = _Borrow(producer.identity, source_key, body, views, charge, callback, cleanup)
+            entry.shared_backing = shared_backing
             owner = _BorrowOwner(entry)
             self._borrows[token] = entry
             if reservation is not None: self._receiving.pop(reservation)
             weakref.finalize(owner, self._borrow_ready, token)
-            if format == 'records':
-                value = tuple(borrow_record(record, owner=owner) for record in body)
-            elif format == 'buffer_views':
-                import pyarrow as pa
-                owned_views = tuple(memoryview(pa.foreign_buffer(pa.py_buffer(view).address, view.nbytes, base=owner)) for view in views)
-                value = BufferBlock(layout, owned_views, owner, retained_buffer_bytes(views))
-            else:
-                import pyarrow as pa
-                raw = pa.py_buffer(views[0])
-                value = memoryview(pa.foreign_buffer(raw.address, raw.size, base=owner))
-            return BorrowedBlock(self, token, owner, value, format, charge)
+            try:
+                if format == 'records':
+                    value = tuple(borrow_record(record, owner=owner) for record in body)
+                elif format == 'buffer_views':
+                    import pyarrow as pa
+                    owned_views = tuple(memoryview(pa.foreign_buffer(pa.py_buffer(view).address, view.nbytes, base=owner)) for view in views)
+                    physical = retained_buffer_bytes(views)
+                    view_owner = (_shared_backing_owner(owner, backing_bytes=physical, buffers=views)
+                                  if shared_backing else owner)
+                    value = BufferBlock(layout, owned_views, view_owner, physical)
+                else:
+                    import pyarrow as pa
+                    raw = pa.py_buffer(views[0])
+                    value = memoryview(pa.foreign_buffer(raw.address, raw.size, base=owner))
+                return BorrowedBlock(self, token, owner, value, format, charge)
+            except BaseException:
+                # Installation already transferred the original reservation.
+                # Its owner/finalizer retains any partially exported views;
+                # failure is never a consumption/release acknowledgement.
+                entry.callback = None
+                raise
+
+    def _owns_borrow_cleanup(self, cleanup):
+        with self._lock:
+            return any(entry.cleanup is cleanup for entry in self._borrows.values())
 
     def capture_published(self, locator, *, row_count, encoded_bytes):
         """Hold this producer's exact body for its original checkpoint saver.
@@ -826,10 +872,12 @@ class PeerBuffers:
                     format=entry.format, layout=entry.layout, views=entry.views, charge=entry.charge,
                     callback=None, cleanup=release_capture)
             except BaseException:
-                release_capture()
+                if not self._owns_borrow_cleanup(release_capture):
+                    release_capture()
                 raise
 
-    def acquire(self, key, *, reader, deadline_ms):
+    def acquire(self, key, *, reader, deadline_ms, shared_backing=False,
+                bounds=None, frame_call=None):
         _deadline(deadline_ms)
         with self._lock:
             self._authorize(reader, shared=True)
@@ -854,11 +902,20 @@ class PeerBuffers:
         try:
             with receiver._lock:
                 receiver._authorize(self.endpoint, shared=True)
-                return receiver._borrow(self.endpoint, source_key=key, body=entry.body, format=entry.format,
-                    layout=entry.layout, views=entry.views, charge=entry.charge,
-                    callback=None, cleanup=release_local)
+                shared_backing = shared_backing and entry.format == 'buffer_views'
+                charge = (_native_residency(entry.layout,
+                    backing_bytes=retained_buffer_bytes(entry.views), shared_backing=True,
+                    direct_output=True).receiver_bytes if shared_backing else entry.charge)
+            # Keep the original sender pinned, but never wait for work
+            # capacity while holding the peer lock needed by real releases.
+            _admit_peer_read(charge, receiver._bounds if bounds is None else bounds, frame_call)
+            return receiver._borrow(self.endpoint, source_key=key, body=entry.body, format=entry.format,
+                layout=entry.layout, views=entry.views, charge=charge,
+                callback=None, cleanup=release_local, shared_backing=shared_backing)
         except BaseException:
-            release_local(); raise
+            if not receiver._owns_borrow_cleanup(release_local):
+                release_local()
+            raise
 
     def _bind_release(self, token, callback):
         with self._lock:
@@ -1325,22 +1382,65 @@ class WritableOutput:
         self._transport._close_output(self._key)
 
 
-def read_peer(locator, *, bounds, receiver, transport, deadline_ms, on_released):
+def _read_selection(locator, *, receiver, transport, requirement):
     producer = validate_peer_locator(locator)
     if receiver != transport.endpoint:
         _fail('FENCED', 'read does not belong to bound receiver')
-    deadline = _deadline(deadline_ms)
     transport._authorize(producer)
     with transport._lock:
         shared = transport._peers[producer.identity][1]
     carrier = select_transport(mode='memory_incremental', producer=producer, consumer=receiver,
         format=locator['format'], size_bytes=locator['bytes'], offers=locator['offers'],
         direct_ready=False, independent_progress=True, shared_allowed=shared,
-        shared_budget_fits=True, tcp_budget_fits=True, shm_min_bytes=transport._shared_min_bytes)
+        shared_budget_fits=True, tcp_budget_fits=requirement == 'any',
+        shm_min_bytes=transport._shared_min_bytes, requirement=requirement)
+    return producer, carrier
+
+
+def _peer_read_cost(locator, carrier, *, shared_backing):
+    metadata = 0 if locator['layout'] is None else 3 * len(layout_bytes(locator['layout']))
+    size = locator['body_bytes']
+    if carrier == 'shm':
+        lengths = (size,) if locator['layout'] is None else tuple(b['length'] for b in locator['layout']['buffers'])
+        _, size = _packing(locator['layout'], lengths)
+    if shared_backing:
+        return _native_residency(locator['layout'], backing_bytes=size,
+            shared_backing=True, direct_output=True).receiver_bytes
+    return size + metadata + 256
+
+
+def _admit_peer_read(charge, bounds, frame_call):
+    from ..contracts.record_codec import admit_workspace
+    if frame_call is None:
+        admit_workspace(charge, bounds)
+    else:
+        frame_call(admit_workspace, charge, bounds)
+
+
+def peer_read_resident_bytes(locator, *, receiver, transport, requirement='any'):
+    """Quote this validated pair; actual reading always re-admits its cost.
+
+    The quote opens no connection, adopts no body and grants no capacity.
+    Pass frame_call to read_peer for admission against the original work.
+    """
+    _, carrier = _read_selection(locator, receiver=receiver, transport=transport,
+                                 requirement=requirement)
+    shared = (requirement == 'same_host_shared' and locator['format'] == 'buffer_views'
+              and carrier in ('shm', 'local_channel'))
+    return _peer_read_cost(locator, carrier, shared_backing=shared)
+
+
+def read_peer(locator, *, bounds, receiver, transport, deadline_ms, on_released, requirement='any', frame_call=None):
+    deadline = _deadline(deadline_ms)
+    producer, carrier = _read_selection(locator, receiver=receiver, transport=transport,
+                                       requirement=requirement)
+    shared_backing = (requirement == 'same_host_shared' and locator['format'] == 'buffer_views'
+                      and carrier in ('shm', 'local_channel'))
     if carrier == 'local_channel':
         with _REGISTRY_LOCK: sender = _REGISTRY.get(producer.identity)
         if sender is None: _fail('FENCED', 'original local sender is absent')
-        borrowed = sender.acquire(locator['key'], reader=receiver, deadline_ms=deadline_ms)
+        borrowed = sender.acquire(locator['key'], reader=receiver, deadline_ms=deadline_ms,
+                                  shared_backing=shared_backing, bounds=bounds, frame_call=frame_call)
         borrowed.bind_release(on_released)
         return borrowed
     if carrier not in ('tcp', 'shm'):
@@ -1348,29 +1448,30 @@ def read_peer(locator, *, bounds, receiver, transport, deadline_ms, on_released)
     # Reserve from actual bytes before the network allocation/mapping. Native
     # data stays native; encoded frame decode gets its own original row grant.
     metadata = 0 if locator['layout'] is None else 3 * len(layout_bytes(locator['layout']))
-    physical_size = locator['body_bytes']
-    if carrier == 'shm':
-        lengths = (physical_size,) if locator['layout'] is None else tuple(item['length'] for item in locator['layout']['buffers'])
-        _, physical_size = _packing(locator['layout'], lengths)
-    with transport._receiving_slot(producer, physical_size + metadata + 256, shared=carrier == 'shm') as reservation:
+    read_charge = _peer_read_cost(locator, carrier, shared_backing=shared_backing)
+    _admit_peer_read(read_charge, bounds, frame_call)
+    with transport._receiving_slot(producer, read_charge, shared=carrier == 'shm') as reservation:
         body, views, cleanup, charge = transport._fetch(locator, carrier=carrier, deadline=deadline, reservation=reservation)
         try:
             return transport._borrow(producer, source_key=locator['key'], body=body, format=locator['format'], layout=locator['layout'],
-                views=views, charge=charge + metadata, callback=on_released, cleanup=cleanup, reservation=reservation)
+                views=views, charge=read_charge if shared_backing else charge + metadata,
+                callback=on_released, cleanup=cleanup, reservation=reservation,
+                shared_backing=shared_backing)
         except BaseException:
             views = (); body = None
-            cleanup()
+            if not transport._owns_borrow_cleanup(cleanup):
+                cleanup()
             raise
 
 
-def read_peer_many(locators, *, bounds, receiver, transport, deadline_ms, release_callbacks):
+def read_peer_many(locators, *, bounds, receiver, transport, deadline_ms, release_callbacks, requirement='any', frame_call=None):
     if not isinstance(locators, (tuple, list)) or not 1 <= len(locators) <= MAX_PEER_BATCH:
         _fail('BUDGET_EXCEEDED', 'peer read window exceeds original bound')
     if len(release_callbacks) != len(locators):
         _fail('INVALID_CONTRACT', 'peer callbacks differ from read window')
     for locator, callback in zip(locators, release_callbacks):
         yield read_peer(locator, bounds=bounds, receiver=receiver, transport=transport,
-                        deadline_ms=deadline_ms, on_released=callback)
+                        deadline_ms=deadline_ms, on_released=callback, requirement=requirement, frame_call=frame_call)
 
 
 def deliver_local(payload, *, producer, receiver, deadline_ms, direct=True):

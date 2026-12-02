@@ -58,6 +58,93 @@ def layout_bytes(layout):
 
 
 @dataclass(frozen=True)
+class BufferTransportResidency:
+    """Bytes charged to the original producer and one receiving instance.
+
+    ``preparation_bytes`` includes a private-to-shared copy when required.
+    The body remains owned by the producer even when receiver_bytes omits it;
+    these pure facts never release that owner or authorize a shared mapping.
+    """
+    producer_bytes: int
+    receiver_bytes: int
+    preparation_bytes: int
+    metadata_bytes: int
+
+
+def buffer_transport_residency(*, backing_bytes, layout_encoded_bytes,
+                               layout_resident_bytes, buffer_count,
+                               shared_backing, direct_output, source_backing_bytes=None):
+    """Project bounded native transport costs without allocating a body.
+
+    The compiler supplies proven ceilings; the transport supplies the same
+    facts for its validated layout and complete packed backing. Metadata
+    includes both descriptor forms and bounded mapping/view/pin shells.
+    ``shared_backing`` is a resource premise, not proof of pair permission.
+    Only the original transport may apply it after validating the sealed
+    same-host requirement and actual immutable descriptor. An ordinary socket
+    receiver owns a new body. A private producer copying to shared memory
+    needs both original and new bodies until the copy actually completes.
+    ``source_backing_bytes`` includes a retained private parent, if larger
+    than the packed output; omission means a full source of backing_bytes.
+    """
+    for value, name in ((backing_bytes, 'backing_bytes'),
+                        (layout_encoded_bytes, 'layout_encoded_bytes'),
+                        (layout_resident_bytes, 'layout_resident_bytes'),
+                        (buffer_count, 'buffer_count')):
+        _int(value, name)
+    if type(shared_backing) is not bool or type(direct_output) is not bool:
+        _fail('native transport premises must be booleans')
+    source = backing_bytes if source_backing_bytes is None else _int(source_backing_bytes, 'source_backing_bytes')
+    if buffer_count > 65536:
+        _fail('native transport buffer count exceeds layout bound', budget=True)
+    metadata = 2 * layout_resident_bytes + 2 * layout_encoded_bytes + 1024 + 256 * buffer_count
+    producer = backing_bytes + metadata
+    receiver = metadata + (0 if shared_backing else backing_bytes)
+    peak = producer + (source if shared_backing and not direct_output else 0)
+    for value in (metadata, producer, receiver, peak):
+        _int(value, 'native transport residency')
+    return BufferTransportResidency(producer, receiver, peak, metadata)
+
+
+@dataclass(frozen=True, slots=True)
+class _SharedBackingOwner:
+    """Private local pin of a validated transport borrow, never a wire value.
+
+    The original borrow owner still controls physical close and ACK. This
+    wrapper only carries its accounting projection through trusted row views.
+    """
+    owner: object
+    backing_bytes: int
+    spans: tuple
+
+    def __post_init__(self):
+        _int(self.backing_bytes, 'shared backing')
+
+
+def _shared_backing_owner(owner, *, backing_bytes, buffers):
+    return _SharedBackingOwner(owner, backing_bytes, _retained_buffer_spans(buffers))
+
+
+def buffer_block_resident_charge(block):
+    """Return this instance's body charge while preserving the physical pin.
+
+    A BufferBlock always retains and describes its complete physical body.
+    Only the private owner installed by the validated transport may refer its
+    charge to the original producer. Unknown/public owners remain full cost.
+    """
+    return block._transport_resident_charge
+
+
+def _buffer_block_resident_charge(block):
+    owner = block.owner
+    if (type(owner) is _SharedBackingOwner and block.resident_bytes <= owner.backing_bytes
+            and all(any(start >= low and stop <= high for low, high in owner.spans)
+                    for start, stop in _retained_buffer_spans(block.buffers))):
+        return 0
+    return block.resident_bytes
+
+
+@dataclass(frozen=True)
 class FrozenRowLayoutBound:
     """Native wire metadata, resident metadata and complete backing ceilings.
 
@@ -354,8 +441,8 @@ def _record_metadata(item):
                             for ref in _array(item['material_refs'], 'native material refs')))
 
 
-def retained_buffer_bytes(buffers):
-    """Measure distinct complete backing spans, including retained parents."""
+def _retained_buffer_spans(buffers):
+    """Observe exact backing ranges without retaining additional buffer roots."""
     import numpy as np
     import pyarrow as pa
     spans = set()
@@ -375,11 +462,18 @@ def retained_buffer_bytes(buffers):
         except (TypeError, ValueError, BufferError):
             _fail('native backing must expose a complete contiguous buffer')
         spans.add((raw.address, raw.address + raw.size))
-    total, end = 0, -1
+    merged = []
     for start, stop in sorted(spans):
-        total += max(0, stop - max(start, end))
-        end = max(stop, end)
-    return total
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(stop, merged[-1][1]))
+        else:
+            merged.append((start, stop))
+    return tuple(merged)
+
+
+def retained_buffer_bytes(buffers):
+    """Measure distinct complete backing spans, including retained parents."""
+    return sum(stop - start for start, stop in _retained_buffer_spans(buffers))
 
 
 @dataclass(frozen=True)
@@ -403,6 +497,8 @@ class BufferBlock:
         # This immutable validated descriptor already has its bounded encoding.
         # Native row measurement must not re-encode it for every row/clone.
         object.__setattr__(self, '_layout_resident_bytes', 3 * len(layout_bytes(self.layout)))
+        # Immutable backing identity is proved once, not rescanned per row.
+        object.__setattr__(self, '_transport_resident_charge', _buffer_block_resident_charge(self))
 
 
 def _foreign(view, owner):

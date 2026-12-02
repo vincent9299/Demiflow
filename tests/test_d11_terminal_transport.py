@@ -56,7 +56,7 @@ def test_partial_terminal_read_keeps_credit_and_public_copy_survives_exchange_cl
     a, b, locator, producer, exchange, sub, commands = open_terminal(bounds)
     first = sub.read(max_records=1, deadline_ms=500)
     assert len(first) == 1 and not commands
-    public = _record_row(first[0], None)
+    public = _record_row(first[0], SimpleNamespace(bounds=bounds))
     internal = first[0].inline['array']
     assert not np.shares_memory(public['array'], internal)
     np.testing.assert_array_equal(public['array'], np.arange(4))

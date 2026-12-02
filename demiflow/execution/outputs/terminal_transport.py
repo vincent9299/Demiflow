@@ -55,9 +55,15 @@ class TerminalLiveBlock:
             remaining = int((deadline - time.monotonic()) * 1000)
             if remaining <= 0:
                 raise DataflowError('DEADLINE_EXCEEDED', 'Terminal block read deadline expired')
-            workspace(block.peer['body_bytes'] + 1024)
+            # Terminal publication has no sealed restricted ExchangeSpec.
+            # Its original any-carrier grant therefore remains conservative;
+            # a locator advertising shm is not permission to subtract a body.
+            def admit_read(function, size, bounds, **kwargs):
+                workspace(size + 1024)
+                return function(size, bounds, **kwargs)
             self._borrowed = read_peer(block.peer, bounds=self.bounds, receiver=self.receiver,
-                transport=self.transport, deadline_ms=remaining, on_released=self._release)
+                transport=self.transport, deadline_ms=remaining, on_released=self._release,
+                frame_call=admit_read)
             self._borrow_taken = True
             body = self._borrowed.body
             if self._borrowed.format == 'records':
