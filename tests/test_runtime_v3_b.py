@@ -167,6 +167,11 @@ def _runtime_for(item, launch, **options):
 def _start(worker):
     from demiflow.execution.contracts.transport import endpoint_document
     item = _MANUAL_WORKERS[worker]
+    if item.worker is not worker:
+        previous = item.worker
+        previous.close()
+        _MANUAL_WORKERS.pop(previous, None)
+        item.services, item.mailbox = worker._services, worker._mailbox
     item.worker = worker
     if worker._work_binding is not None:
         return

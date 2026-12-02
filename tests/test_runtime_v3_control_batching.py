@@ -42,7 +42,9 @@ def _endpoint(sock):
     endpoint._sock = sock
     endpoint._business_batch = None
     endpoint._business_bytes = 0
-    endpoint._services = NS(bounds=NS(max_pending_events=4096), policy=NS(control_timeout_ms=1000))
+    from dataclasses import replace
+    from test_runtime_v3_c import bounds
+    endpoint._services = NS(bounds=replace(bounds(), max_pending_events=4096), policy=NS(control_timeout_ms=1000))
     return endpoint
 
 
@@ -161,7 +163,7 @@ def test_business_scope_flushes_on_end_exception_and_before_control():
     capture = Capture(); endpoint = _endpoint(capture)
     endpoint._work_binding = ('b' * 64, 2)
     endpoint._work_started = True
-    commands = [{'kind': 'ack', 'delivery_id': str(i), 'work_id': 'a' * 64, 'assignment_epoch': 1}
+    commands = [{'kind': 'ack', 'phase': 'input_admitted', 'delivery_id': format(i, '064x'), 'work_id': 'a' * 64, 'assignment_epoch': 1}
                 for i in range(12)]
     with pytest.raises(DataflowError, match='original logical owner'):
         endpoint.send_business({'kind': 'ack', 'delivery_id': 'missing-owner'})
@@ -195,7 +197,7 @@ def test_unknown_send_is_propagated_and_never_automatically_retried():
     socket = Lost(); endpoint = _endpoint(socket)
     with pytest.raises(OSError, match='unknown'):
         with endpoint.batch_business():
-            endpoint.send_business({'kind': 'ack', 'delivery_id': 'one',
+            endpoint.send_business({'kind': 'ack', 'phase': 'input_admitted', 'delivery_id': '1' * 64,
                                     'work_id': 'a' * 64, 'assignment_epoch': 1})
     assert socket.calls == 1 and endpoint._business_batch is None
 
@@ -231,7 +233,7 @@ def test_lifecycle_response_and_events_share_one_reader_and_keep_fencing():
     driver, worker = socket.socketpair()
     endpoint = _endpoint(driver)
     endpoint._services.bounds = budget
-    endpoint._services.journal_service = NS(poll_worker_replies=lambda **kwargs: ())
+    endpoint._services.journal_service = NS(control_account_bound=lambda: False, poll_worker_replies=lambda **kwargs: ())
     endpoint._events = deque()
     endpoint._assignment = event
     endpoint._allocation_id = event.allocation_id
