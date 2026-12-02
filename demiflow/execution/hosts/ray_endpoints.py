@@ -164,6 +164,14 @@ class RayHostEndpoint(_EndpointBase):
             residency.finish_frame(response)
         else:
             hold = residency._frames[id(response)]
+            # Canonical validation and all raw/decode temporaries have returned.
+            # The original receive owner still keeps the complete result graph
+            # alive for endpoint/reader borrowers, but its completed parse peak
+            # cannot accumulate across every new work's transport birth.
+            from demiflow.execution.contracts.control_memory import owned_control_memory
+            retained = owned_control_memory(response,
+                maximum=residency.budget.capacity_bytes, unique=True)
+            hold.shrink_to(min(hold.size, retained))
             if not residency.budget.transfer(hold, lane='control', size=hold.size):
                 raise DataflowError('UNKNOWN_EFFECT', 'Original transport result has no retained control room')
         return result
