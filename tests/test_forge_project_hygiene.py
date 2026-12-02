@@ -487,7 +487,7 @@ def test_incremental_paths_check_ignores_filtered_benign_diagnostics_on_unrelate
         encoding='utf-8',
     )
     (root / 'configs' / 'changed.json').write_text('{}\n', encoding='utf-8')
-    (root / 'configs' / 'unrelated.json').write_text('{"approved": false}\n', encoding='utf-8')
+    (root / 'configs' / 'unrelated.json').write_text('{"approved": true}\n', encoding='utf-8')
     register_flow(root, 'flows/changed.py:run', params='configs/changed.json')
     register_flow(root, 'flows/unrelated.py:run', params='configs/unrelated.json')
 
