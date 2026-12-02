@@ -160,7 +160,8 @@ def test_typed_join_completed_resume_does_not_scan_or_match(tmp_path, monkeypatc
         assert run.journal.execution_commits('action-1') == commits
 
 
-def test_illegal_partial_terminal_closure_is_rejected_before_publication(tmp_path, monkeypatch):
+@pytest.mark.parametrize('illegal_satisfaction', [False, True])
+def test_partial_terminal_close_preserves_demand_and_recovery(tmp_path, monkeypatch, illegal_satisfaction):
     from demiflow.execution.action_driver.dataflow import DataflowExecution
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     from demiflow.execution.journal.run_journal import RunJournal
@@ -180,9 +181,14 @@ def test_illegal_partial_terminal_closure_is_rejected_before_publication(tmp_pat
         right = data.read_csv(str(tmp_path/'right.csv'), read_options=pacsv.ReadOptions(block_size=128),
                               convert_options=pacsv.ConvertOptions(column_types={'k':pa.string(),'r':pa.string()}))
         return left.join(right, on='k')
+    class Interrupted(Exception):
+        pass
+    failure = (pytest.raises(DataflowError, match='Terminal input closed without satisfying its declared demand')
+               if illegal_satisfaction else pytest.raises(Interrupted))
     with monkeypatch.context() as patch:
-        patch.setattr(DataflowExecution, 'satisfy_terminal', legacy_close)
-        with pytest.raises(DataflowError, match='Terminal input closed without satisfying its declared demand'):
+        if illegal_satisfaction:
+            patch.setattr(DataflowExecution, 'satisfy_terminal', legacy_close)
+        with failure:
             with RunContext.start(tmp_path/'run', limits={'memory_bytes':1<<30}) as run, _local_execution(
                     workers=1, partitions=1, worker_mode='thread', memory_bytes=1<<30):
                 ref = run.ref
@@ -194,7 +200,16 @@ def test_illegal_partial_terminal_closure_is_rejected_before_publication(tmp_pat
                 # evidence and turn this 51-row result into a final prefix.
                 commits = [fact for fact in run.journal.execution_commits('action-1') if fact['status'] == 'acked']
                 stream.close()
-    assert [fact for fact in RunJournal(ref.directory).execution_commits('action-1') if fact['status'] == 'acked'] == commits
+                manifest = run.journal.execution_commits('action-1')[-1]['prepared']['sinks']['iter_rows']['manifest']
+                assert not manifest['final'] and 0 < manifest['total_rows'] < 51
+                raise Interrupted()
+    if illegal_satisfaction:
+        assert [fact for fact in RunJournal(ref.directory).execution_commits('action-1') if fact['status'] == 'acked'] == commits
+    else:
+        with RunContext.resume(ref), _local_execution(workers=1, partitions=1, worker_mode='thread', memory_bytes=1<<30):
+            resumed = list(build().iter_rows())
+        assert resumed == [{'k': 'x', 'v': str(left), 'r': str(right)}
+                           for left in range(17) for right in range(3)]
 
 
 def test_csv_shared_batch_cursor_and_projection_keep_authenticated_occurrences(tmp_path):
