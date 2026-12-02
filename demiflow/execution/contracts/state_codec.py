@@ -54,13 +54,8 @@ def record_fragment(record, *, max_bytes, bounds=None, resident_bytes=None, reta
 
 def spool_fragment_workspace(raw, maximum):
     """Decode projection for one unchanged state-codec record fragment."""
-    outer = 2 * raw_workspace(raw, typed=False)
-    if outer > maximum:
-        raise DataflowError('BUDGET_EXCEEDED', 'ordering input record exceeds its reader subwindow')
-    item = json.loads(raw)
-    if item[0] != 'record':
-        raise DataflowError('CORRUPT_ARTIFACT', 'ordering input fragment is not a record')
-    size = outer + raw_workspace(item[3].encode('utf-8')) + 256
+    item, parse_peak, retained = _spool_outer(raw, maximum)
+    size = max(parse_peak, _spool_record_workspace(item, retained, maximum)) + 256
     if size + 4096 > maximum:
         raise DataflowError('BUDGET_EXCEEDED', 'decoded ordering input record exceeds its reader subwindow')
     return size
@@ -68,17 +63,43 @@ def spool_fragment_workspace(raw, maximum):
 
 def admit_spool_image(raw, maximum):
     """Pre-admit an existing bounded segment before decoding its record list."""
-    outer = 2 * raw_workspace(raw, typed=False)
-    if outer > maximum:
-        raise DataflowError('BUDGET_EXCEEDED', 'ordering input segment exceeds its reader subwindow')
-    envelope = json.loads(raw)
-    held = outer
+    envelope, _, held = _spool_outer(raw, maximum)
     for item in envelope[1][1]:
-        if item[0] != 'record':
-            raise DataflowError('CORRUPT_ARTIFACT', 'ordering input segment contains a non-record')
-        held += raw_workspace(item[3].encode('utf-8'))
-        if held > maximum:
-            raise DataflowError('BUDGET_EXCEEDED', 'decoded ordering segment exceeds its reader subwindow')
+        # Keep previous decoded records charged while the next one is rebuilt.
+        # Their complete decode windows are conservative retained upper bounds.
+        held = _spool_record_workspace(item, held, maximum)
+
+
+def _spool_outer(raw, maximum):
+    from demiflow.execution.contracts.record_codec import _json_shape
+
+    parse_peak = raw_workspace(raw, typed=False)
+    if parse_peak > maximum:
+        raise DataflowError('BUDGET_EXCEEDED', 'ordering input segment exceeds its reader subwindow')
+    value = json.loads(raw)
+    # json.loads has finished: its temporary Unicode input is gone. Only the
+    # original bytes and the parsed envelope coexist with inner record decode.
+    # Do not add two complete outer parse peaks to that later phase.
+    retained = len(raw) + 64 + _json_shape(value, maximum)[1]
+    if retained > maximum:
+        raise DataflowError('BUDGET_EXCEEDED', 'ordering input envelope exceeds its reader subwindow')
+    return value, parse_peak, retained
+
+
+def _spool_record_workspace(item, retained, maximum):
+    from demiflow.execution.contracts.record_codec import _string_size
+
+    if type(item) is not list or len(item) != 4 or item[0] != 'record' or type(item[3]) is not str:
+        raise DataflowError('CORRUPT_ARTIFACT', 'ordering input fragment is not a record')
+    # JSON string width bounds UTF-8 bytes without constructing them. Admit the
+    # actual temporary encoding before asking the typed scanner for its peak.
+    if retained + _string_size(item[3]) + 512 > maximum:
+        raise DataflowError('BUDGET_EXCEEDED', 'ordering input encoding exceeds its reader subwindow')
+    document = item[3].encode('utf-8')
+    size = retained + raw_workspace(document)
+    if size > maximum:
+        raise DataflowError('BUDGET_EXCEEDED', 'decoded ordering input record exceeds its reader subwindow')
+    return size
 
 
 def record_list_chunks(fragments):
