@@ -121,9 +121,21 @@ def worker_env(tmp_path, *, rows=None):
         try:
             yield SimpleNamespace(make=make, execution=execution, driver=driver, workers=workers)
         finally:
+            # Stop admission everywhere before retiring downstream physical
+            # readers; a producer must never invent release on consumer error.
             for item in workers:
-                item.worker.close()
-                _MANUAL_WORKERS.pop(item.worker, None)
+                item.worker.cancel('test scope finished', deadline_ms=1000)
+            stages = {stage.stage_id: index for index, stage in enumerate(execution._physical.stages)}
+            failures = []
+            for item in sorted(workers, key=lambda item: stages[item.stage.stage_id], reverse=True):
+                try:
+                    item.worker.close()
+                except Exception as error:
+                    failures.append(error)
+                finally:
+                    _MANUAL_WORKERS.pop(item.worker, None)
+            if failures:
+                raise ExceptionGroup('fixture physical cleanup failed', failures)
 
 
 @contextmanager
