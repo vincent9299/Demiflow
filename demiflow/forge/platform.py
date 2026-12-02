@@ -22,7 +22,7 @@ from .schema import ForgeError
 PUBLIC_MODULES = (
     "demiflow", "demiflow.data", "demiflow.lance", "demiflow.execution", "demiflow.operator_llm", "demiflow.agent",
     "demiflow.inference", "demiflow.services", "demiflow.objects", "demiflow.embeddings",
-    "demiflow.collect.raw_contract", "demiflow.secrets",
+    "demiflow.collect", "demiflow.collect.raw_contract", "demiflow.secrets",
 )
 _SDK_ROOT = Path(__file__).resolve().parents[1]
 
@@ -283,7 +283,7 @@ def _record(identifier, value, owner_module, root, limits, member_owner=None, *,
 
 
 def _public_export(module, label, root, *, depth=0):
-    """Resolve the two owned lazy facades without calling arbitrary getters.
+    """Resolve the declared owned lazy facades without calling arbitrary getters.
 
     Public names and canonical targets are data declarations. Underlying module
     imports remain trusted platform imports; class descriptors are not evaluated.
@@ -293,6 +293,7 @@ def _public_export(module, label, root, *, depth=0):
         return namespace[label]
     expected = {"demiflow": root / "__init__.py",
                 "demiflow.data": root / "data/__init__.py",
+                "demiflow.collect": root / "collect/__init__.py",
                 "demiflow.execution": root / "execution/__init__.py",
                 "demiflow.execution.contracts": root / "execution/contracts/__init__.py"}
     name = namespace.get("__name__")

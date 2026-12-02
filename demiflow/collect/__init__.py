@@ -7,30 +7,32 @@ signs and reads COS objects for fetch; caller declarations retain all limits.
 """
 
 import importlib as _il
-import sys as _sys
 
-_LAZY = ("cosio",)
+_EXPORTS = {
+    'cosio': ('.cosio', None),
+    'FetchPolicy': ('.raw_contract', 'FetchPolicy'),
+    'HttpSource': ('.raw_contract', 'HttpSource'),
+    'CosSource': ('.raw_contract', 'CosSource'),
+    'LocalSource': ('.raw_contract', 'LocalSource'),
+    'DocumentLibraryTarget': ('.document_library_target', 'DocumentLibraryTarget'),
+    'ReadDocumentReceipt': ('.document_receipts', 'ReadDocumentReceipt'),
+    'SearchConfig': ('.native_search.config', 'SearchConfig'),
+    'Secret': ('.native_search.config', 'Secret'),
+    'search_source_inventory': ('.native_search.config', 'search_source_inventory'),
+}
 
 
 def __getattr__(name):
     """Submodules and contract names are imported on first use."""
-    if name in _LAZY and f"{__name__}.{name}" in _sys.modules:
-        return _sys.modules[f"{__name__}.{name}"]
-    if name in _LAZY:
-        return _il.import_module(f"{__name__}.{name}")
-    if name in {'FetchPolicy', 'HttpSource', 'CosSource', 'LocalSource'}:
-        return getattr(_il.import_module(f'{__name__}.raw_contract'), name)
-    if name == 'DocumentLibraryTarget':
-        return getattr(_il.import_module(f'{__name__}.document_library_target'), name)
-    if name == 'ReadDocumentReceipt':
-        return getattr(_il.import_module(f'{__name__}.document_receipts'), name)
-    if name in {'SearchConfig', 'Secret', 'search_source_inventory'}:
-        return getattr(_il.import_module(f'{__name__}.native_search'), name)
-    raise AttributeError(name)
+    target = _EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(name)
+    module = _il.import_module(target[0], __name__)
+    return module if target[1] is None else getattr(module, target[1])
 
 
 def __dir__():
     return list(globals()) + __all__
 
 
-__all__ = [*_LAZY, 'SearchConfig', 'Secret', 'search_source_inventory', 'FetchPolicy', 'HttpSource', 'CosSource', 'LocalSource', 'DocumentLibraryTarget', 'ReadDocumentReceipt']
+__all__ = ['cosio', 'SearchConfig', 'Secret', 'search_source_inventory', 'FetchPolicy', 'HttpSource', 'CosSource', 'LocalSource', 'DocumentLibraryTarget', 'ReadDocumentReceipt']
