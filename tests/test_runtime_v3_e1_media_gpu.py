@@ -52,7 +52,7 @@ _CUDA_WORK = '''
 '''
 
 
-def _cpu_media(row, *, root, overlap):
+def _cpu_media(row, *, paths, root, overlap):
     import hashlib
     import json
     import os
@@ -62,7 +62,10 @@ def _cpu_media(row, *, root, overlap):
     from PIL import Image
     if os.environ.get('CUDA_VISIBLE_DEVICES') != '':
         raise RuntimeError('CPU media worker inherited a CUDA device')
-    n = int(Path(row['path']).stem)
+    n = row['id']
+    path = paths[n]
+    if int(Path(path).stem) != n:
+        raise RuntimeError('E1 source ID differs from its fixed media member')
     directory = Path(root)
     first = True
     if overlap:
@@ -79,7 +82,7 @@ def _cpu_media(row, *, root, overlap):
                 raise RuntimeError('E1 CPU/GPU overlap gate never reached actual GPU work')
             time.sleep(.01)
     started, cpu_start = time.monotonic_ns(), time.process_time_ns()
-    with Image.open(row['path']) as image:
+    with Image.open(path) as image:
         if image.size != (64, 64) or image.mode != 'RGB':
             raise RuntimeError('E1 fixed media shape differs before decoding')
         pixels = np.asarray(image)
@@ -235,8 +238,11 @@ def test_sixteen_media_eight_partitions_one_physical_model(
                 local_execution(workers=20, partitions=8, batch_rows=1, block_size=1,
                     worker_mode='process', memory_bytes=memory,
                     native_resources={'max_rss_bytes': 2*1024**3}):
-            dataset = data.from_items([{'path': path} for path in fixed_media]).map(
-                _cpu_media, fn_kwargs={'root': str(tmp_path), 'overlap': mode == 'overlap'},
+            # range owns eight finite split cursors; the sealed CPU callable
+            # maps each of the sixteen IDs to the same immutable media table.
+            dataset = data.range(16).map(
+                _cpu_media, fn_kwargs={'paths': fixed_media, 'root': str(tmp_path),
+                                      'overlap': mode == 'overlap'},
                 backend_options={'ray': {'worker_resources': {'memory_bytes': 96*1024**2}}})
             dataset = dataset.map_embeddings(model=fixture['model'], inputs={'text': 'text'},
                 batch_size=1, concurrency=1, max_requests=16, service=fixture['service'],
