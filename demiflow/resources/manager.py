@@ -118,12 +118,13 @@ class ResourceManager:
         workers = {}
         for worker in parsed.desired_workers:
             request = worker.to_dict()
+            requirements = request["profile"].get("requirements")
             normalized = self.provider.describe_and_normalize(
-                None, worker.profile.requirements, request)
+                None, requirements, request)
             workers[worker.allocation_id] = {
                 "request": request, "spec_hash": normalized["spec_hash"],
                 "effective": normalized["effective"],
-                "requirements": worker.profile.requirements,
+                "requirements": requirements,
             }
             if normalized.get("warnings"):
                 workers[worker.allocation_id]["warnings"] = normalized["warnings"]
