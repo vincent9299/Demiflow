@@ -67,7 +67,7 @@ def test_facts_never_enter_identity_wire_or_checkpoint(monkeypatch):
     from demiflow.execution.contracts.dataflow_codec import _identity_project
     from demiflow.execution.contracts.state_codec import record_fragment
     b = bounds(max_row_bytes=4096, max_resident_bytes=2**20)
-    row = record({'x': b'original-body'})
+    row = record({'x': 'original-body'})
     identity = _identity_project(row)
     before = codec.encode_document(row, b)
     checkpoint = record_fragment(row, max_bytes=2**20)
@@ -120,6 +120,7 @@ def test_buffer_facts_never_read_large_payload_and_deduplicate_backing(monkeypat
     assert block is not None
     rows = restore_buffer_block(block.layout, block.buffers, owner=block.owner, bounds=b)
     row = rows[0]
+    projected = row.inline.project((('blob', 'payload'),))
     monkeypatch.setattr(buffer_layout.BufferRowRef, '__getitem__', no_encoding)
     monkeypatch.setattr(buffer_layout, 'layout_bytes', no_encoding)
     facts = codec.record_body_facts(row, b, need='all')
@@ -130,7 +131,6 @@ def test_buffer_facts_never_read_large_payload_and_deduplicate_backing(monkeypat
     individual = codec.retained_record_bytes(row, b) + codec.retained_record_bytes(twin, b)
     assert combined == (individual + sys.getsizeof((row, twin))
                         - row.inline.block.resident_bytes - row.inline.block._layout_resident_bytes)
-    projected = row.inline.project((('blob', 'payload'),))
     projected_record = record(projected)
     assert codec.record_body_facts(projected_record, b, need='encoded').typed_bytes < facts.typed_bytes
 
@@ -149,3 +149,31 @@ def test_frame_join_error_releases_original_document_and_record(monkeypatch):
     with pytest.raises(RuntimeError, match='actual join failed'):
         codec.encode_frame(row, b)
     assert saved[0]._record is saved[0]._raw is saved[0]._suffix is saved[0]._chunks is None
+
+
+def test_size_only_keeps_original_invalid_utf8_rejection():
+    from demiflow.execution.sources.source_readers import _encoded_size
+    for value in ({'bad': '\ud800'}, {'\udfff': 1}):
+        with pytest.raises(UnicodeEncodeError):
+            codec._encode_payload(value, max_bytes=4096)
+        with pytest.raises(UnicodeEncodeError):
+            _encoded_size(value, max_bytes=4096)
+
+
+def test_freeze_admission_does_not_reserve_unperformed_encoding():
+    value = {'payload': b'x' * 4096}
+    b = bounds(max_row_bytes=8192, max_resident_bytes=2**20)
+    _, native, _ = codec._typed_shape(value, b.max_row_bytes, need='native')
+    assert codec.admit_row_copies(value, b, resident_bytes=2 * native) == native
+    row = record(value)
+    with pytest.raises(DataflowError, match='workspace'):
+        codec.encode_document(row, b, resident_bytes=2 * native)
+
+
+def test_decode_reuses_authenticated_payload_fact_without_another_size_walk(monkeypatch):
+    b = bounds(max_row_bytes=4096, max_resident_bytes=2**20)
+    row = record({'payload': b'original-content'})
+    raw = codec.encode_document(row, b)
+    restored = codec.decode_document(raw, record_id=row.record_id, sequence=0, bounds=b)
+    monkeypatch.setattr(codec, '_typed_shape', no_encoding)
+    assert codec.record_body_facts(restored, b, need='encoded').typed_bytes == row.encoded_bytes

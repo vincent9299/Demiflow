@@ -381,6 +381,7 @@ def _encode_record_document(record, *, max_bytes, payload_max_bytes=None):
             _fail("BUDGET_EXCEEDED", "encoded record exceeds the row byte budget")
         if record.encoded_bytes != len(payload_raw):
             _fail("INVALID_CONTRACT", "record encoded_bytes misreports the inline payload size")
+        record._body_facts.typed_bytes = len(payload_raw)
         doc["p"] = payload
     return _record_document_bytes(doc, payload_raw=payload_raw, max_bytes=max_bytes)
 
@@ -486,6 +487,7 @@ def _decode_record_document(raw, *, record_id, sequence, max_bytes,
         row = _decode_value(doc["p"])
         if row is None:
             _fail("CORRUPT_ARTIFACT", "record document payload must be a non-null data value")
+        typed_workspace = None
         if payload_max_bytes is None:
             payload_raw = _encode_payload(row, max_bytes=payload_limit)
         else:
@@ -493,7 +495,7 @@ def _decode_record_document(raw, *, record_id, sequence, max_bytes,
             # complete tagged tree AND both its JSON text/byte copies. Those
             # are separate peaks inside the caller's original codec grant.
 
-            _typed_shape(row, payload_limit)
+            _, _, typed_workspace = _typed_shape(row, payload_limit, need='typed')
             expected = _encode_value(row)
             if not _same_codec_tree(expected, doc['p']):
                 _fail('CORRUPT_ARTIFACT', 'record document bytes are not canonical')
@@ -505,9 +507,14 @@ def _decode_record_document(raw, *, record_id, sequence, max_bytes,
             _fail("CORRUPT_ARTIFACT", "record document payload size mismatch")
         if _record_document_bytes(doc, payload_raw=payload_raw, max_bytes=max_bytes) != raw:
             _fail("CORRUPT_ARTIFACT", "record document bytes are not canonical")
-        return Record(record_id=record_id, source_position=doc["sp"], payload_ref=None,
-                      inline=row, encoded_bytes=doc["eb"], sequence=sequence, schema_ref=schema_ref,
-                      block_partition=block_partition, material_refs=material_refs)
+        result = Record(record_id=record_id, source_position=doc["sp"], payload_ref=None,
+                        inline=row, encoded_bytes=doc["eb"], sequence=sequence, schema_ref=schema_ref,
+                        block_partition=block_partition, material_refs=material_refs)
+        # Canonical validation above already established this exact frozen
+        # body's typed representation. Native container sizes are measured later.
+        result._body_facts.typed_bytes = len(payload_raw)
+        result._body_facts.typed_workspace_bytes = typed_workspace
+        return result
     ref_doc = doc["r"]
     if _record_document_bytes(doc, payload_raw=None, max_bytes=max_bytes) != raw:
         _fail("CORRUPT_ARTIFACT", "record document bytes are not canonical")
@@ -685,8 +692,11 @@ def _string_size(value):
         controls = sum(value.count(chr(n)) for n in range(32) if n not in (8, 9, 10, 12, 13))
         return len(value) + 2 + escaped + 5 * controls
     size = 2
-    for char in value:
+    for offset, char in enumerate(value):
         n = ord(char)
+        if 0xD800 <= n <= 0xDFFF:
+            # Size-only consumers keep the original UTF-8 encoder rejection.
+            raise UnicodeEncodeError('utf-8', value, offset, offset + 1, 'surrogates not allowed')
         size += (2 if char in '"\\\b\f\n\r\t' else 6 if n < 32
                  else 1 if n < 128 else 2 if n < 2048 else 3 if n < 65536 else 4)
     return size
@@ -981,7 +991,9 @@ def retained_record_bytes(record, bounds):
             + _json_shape(record.source_position, bounds.max_control_bytes)[1]
             + metadata_bytes((record.record_id, record.sequence, record.encoded_bytes,
                               record.payload_ref, record.schema_ref))
-            + record_material_resident_bytes(record))
+            + record_material_resident_bytes(record)
+            + (0 if record.block_partition is None else
+               _json_shape(asdict(record.block_partition), bounds.max_control_bytes)[1]))
 
 def retained_records_bytes(records, bounds):
     """Measure a bounded original collection with exact native-block sharing.
