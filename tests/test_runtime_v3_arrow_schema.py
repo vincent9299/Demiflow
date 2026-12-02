@@ -1,4 +1,6 @@
 """Real typed rows must retain their schema across the unified execution."""
+from _publication_consumer_fixtures import consume_lance
+from demiflow.lance.model import LanceWriteSpec
 from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 
@@ -40,7 +42,11 @@ def test_schema_survives_worker_exchange_and_materialized_reread(tmp_path, reade
         materialized = source.map_batches(check, batch_format='pyarrow').materialize()
         actual = materialized.take(8, format='pyarrow')
         assert actual.equals(table, check_metadata=True)
-        assert materialized.schema().equals(table.schema, check_metadata=True)
+        # Query the original confirmed source's actual schema carrier. The SDK
+        # declaration query does not execute or scan materialized business rows.
+        typed = list(materialized._source.handle.typed_rows())
+        assert len(typed) == len(table)
+        assert all(schema.equals(table.schema, check_metadata=True) for _, schema in typed)
         batches = list(materialized.iter_batches(batch_size=3, batch_format='pyarrow'))
         assert [len(batch) for batch in batches] == [3, 3, 2]
         assert pa.concat_tables(batches).equals(table, check_metadata=True)
@@ -60,8 +66,8 @@ def test_exact_global_default_batch_and_native_write(tmp_path):
         yield result.slice(0, 1).to_batches()[0]
         yield result.slice(1)
     with RunContext.start(tmp_path / 'run') as run, _local_execution(batch_rows=3) as session:
-        data.read_lance(source, version=1, filter='id >= 1', limit=6, batch_size=2).map_batches(
-            callback, batch_format='pyarrow').write_lance(target, mode='create', schema=output_schema)
+        consume_lance(data.read_lance(source, version=1, filter='id >= 1', limit=6, batch_size=2).map_batches(
+            callback, batch_format='pyarrow'), LanceWriteSpec(target, mode='create', schema=output_schema))
         assert session.stats['status'] == 'complete'
         assert session.stats['engine'] == 'dataflow_v3'
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
