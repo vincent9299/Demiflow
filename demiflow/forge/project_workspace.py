@@ -444,6 +444,73 @@ def register_workflow(root, path, *, authorize=None):
         )
 
 
+def workflow_selectors(root, value, entry):
+    """Declared workflow nodes running ``entry`` of this project: (workflow path, node id, params as written)."""
+    from demiflow.forge.workflow import load_workflow
+    found = []
+    for rel in value.get('workflows') or ():
+        try:
+            _, document, _ = load_workflow(root, rel)
+        except (OSError, ValueError):
+            continue  # an unreadable workflow is reported by its own check
+        nodes = document.get('nodes')
+        for node in nodes if type(nodes) is list else ():
+            if type(node) is dict and node.get('project', 'self') == 'self' and node.get('entry') == entry:
+                found.append((rel, node.get('id'), node.get('params')))
+    return found
+
+
+def single_binding(root, entry):
+    """The only parameter file of a registered entry: what a rebind without the old file replaces."""
+    _, value = load_workspace_control(root)
+    bound = (value.get('entries') or {}).get(entry)
+    if bound is None:
+        raise ForgeError(f'Entry is not registered in workspace.json: {entry}', code='not_found')
+    if len(bound) != 1:
+        raise ForgeError(f'{entry} has several parameter files; name the one to replace: ' + ', '.join(bound),
+                         code='invalid_request')
+    return bound[0]
+
+
+def unregister_flow(root, entry, *, params=None, authorize=None):
+    """Remove one parameter file from a registered entry, or the entry with all of them.
+
+    Removing an entry's last parameter file removes the entry. The files themselves stay; a pair that a declared
+    workflow node still runs is kept.
+    """
+    root, value = load_workspace_control(root)
+    if value['format'] != FORMAT_V3:
+        raise ForgeError('Flow registration requires a v3 project', code='invalid_request')
+    validate_entry(root, entry)
+    bound = list((value.get('entries') or {}).get(entry) or ())
+    if not bound:
+        raise ForgeError(f'Entry is not registered in workspace.json: {entry}', code='not_found')
+    if params is not None and params not in bound:
+        raise ForgeError(f'{params} is not a parameter file of {entry}; registered: ' + ', '.join(bound),
+                         code='not_found')
+    remaining = [] if params is None else [p for p in bound if p != params]
+    for workflow, node, written in workflow_selectors(root, value, entry):
+        if not remaining or written == params or (written is None and len(remaining) != 1):
+            raise ForgeError(f'Workflow {workflow} node {node} still runs {entry}'
+                             + (f' with {written}' if written else '') + '; change the workflow first.',
+                             code='conflict')
+    manifest = root / 'workspace.json'
+    with control_lock(root):
+        if authorize is not None:
+            authorize()
+        if load_workspace_control(root)[1] != value:
+            raise ForgeError('Project declaration changed before the registration change', code='inputs_changed')
+        expected = content_digest(value)
+        if remaining:
+            value['entries'][entry] = remaining
+        else:
+            del value['entries'][entry]
+        save_workspace_control(root, value, expected=expected)
+    return dict(status='updated' if remaining else 'unregistered', role='flow', root=str(root), entry=entry,
+                removed=bound if params is None else [params], bound=remaining, registered=bool(remaining),
+                manifest_sha256=hashlib.sha256(read_bounded(manifest, 1024**2)).hexdigest(), diagnostics=[])
+
+
 _STANDARD_PROJECT_DIRS = frozenset({
     'flows', 'operators', 'prompts', 'configs', 'workflows', 'data', 'logs', 'tests', 'docs',
 })
@@ -538,33 +605,12 @@ def run_project_layout(project_root, arguments, *, allowed_roots=None, denied_pa
         if not isinstance(wf_path, str) or not wf_path:
             raise ForgeError('register_workflow requires path (e.g. workflows/demo.json)', code='invalid_request')
         return register_workflow(root, wf_path)
-    if action == 'bind_params':
+    if action == 'unregister_flow':
         entry = arguments.get('entry')
         params = arguments.get('params')
-        old_params = arguments.get('old_params')
-        if not isinstance(entry, str) or not isinstance(params, str):
-            raise ForgeError('bind_params requires entry and params', code='invalid_request')
-        validate_entry(root, entry)
-        param_file = validate_parameter_path(root, params)
-        if not param_file.is_file():
-            raise ForgeError(f'Parameter file does not exist: {params}', code='not_found')
-        with control_lock(root):
-            _, value = load_workspace_control(root)
-            expected = content_digest(value)
-            entries = value.get('entries') or {}
-            if entry not in entries:
-                raise ForgeError(f'Entry is not registered in workspace.json: {entry}', code='not_found')
-            bound = list(entries[entry])
-            if old_params is not None:
-                if old_params not in bound:
-                    raise ForgeError(f'old_params not bound to {entry}: {old_params}', code='not_found')
-                bound = [params if p == old_params else p for p in bound]
-                bound = list(dict.fromkeys(bound))
-            else:
-                bound = [params]
-            value['entries'][entry] = bound
-            save_workspace_control(root, value, expected=expected)
-        return dict(status='updated', entry=entry, params=bound)
+        if not isinstance(entry, str) or not entry or (params is not None and not isinstance(params, str)):
+            raise ForgeError('unregister_flow requires entry and an optional params path', code='invalid_request')
+        return unregister_flow(root, entry, params=params)
     if action == 'move_path':
         src_raw = arguments.get('src')
         dst_raw = arguments.get('dst')

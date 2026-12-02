@@ -61,6 +61,53 @@ def test_plan_check_passes_without_the_platform_owned_check(tmp_path):
     assert not (root / 'data' / 'gen.lance').exists()  # resolving the plan writes nothing
 
 
+def _reader(root):
+    from demiflow import data
+    for name in ('a', 'b', 'c'):
+        data.from_items([{'id': 1, 'name': name}]).write_lance(str(root / 'data' / f'{name}.lance'), mode='create')
+    (root / 'flows' / 'union.py').write_text(
+        'from demiflow import data\n'
+        'def run(*, a, b, c, output_table):\n'
+        '    return data.read_lance(a["uri"], version=a["version"]).write_lance(\n'
+        '        output_table["uri"], mode=output_table["mode"], return_receipt=True)\n', encoding='utf-8')
+    tables = {name: {'uri': f'data/{name}.lance', 'version': 1} for name in ('a', 'b', 'c')}
+    (root / 'configs' / 'union.json').write_text(
+        json.dumps({**tables, 'output_table': {'kind': 'output', 'uri': 'data/union.lance'}}), encoding='utf-8')
+    register_flow(root, 'flows/union.py:run', params='configs/union.json')
+
+
+def test_check_describes_its_input_tables_in_one_worker(tmp_path, monkeypatch):
+    from demiflow.forge import pipeline_check, platform_worker
+    root = _project(tmp_path, guarded=False)
+    _reader(root)
+    requests = []
+    original = platform_worker.capture
+
+    def recording(argv, request, *args, **kwargs):
+        requests.append(sorted(request))
+        return original(argv, request, *args, **kwargs)
+
+    monkeypatch.setattr(platform_worker, 'capture', recording)
+    report = pipeline_check.check_project(root)
+    assert report['status'] == 'passed', report['diagnostics']
+    assert requests.count(['fixed_tables']) == 1 and ['fixed_table', 'version'] not in requests
+    described = platform_worker.describe_fixed_tables([(root / 'data' / 'a.lance', 1), (root / 'data' / 'missing.lance', 1)])
+    assert described[0]['metadata']['row_count'] == 1 and 'error' in described[1]
+
+
+def test_plan_checks_share_project_facts_and_keep_the_pairs_order(tmp_path, monkeypatch):
+    from demiflow.forge.runs import plan
+    root = _project(tmp_path, guarded=False)
+    _reader(root)
+    calls = []
+    original = plan._plan_dependencies
+    monkeypatch.setattr(plan, '_plan_dependencies', lambda *args: calls.append(args) or original(*args))
+    summary = check_plans(root, registered_pairs(root))
+    assert summary['status'] == 'passed' and summary['covered'] == summary['total'] == 2
+    assert [item['entry'] for item in summary['pairs']] == ['flows/generate.py:run', 'flows/union.py:run']
+    assert len(calls) == 1
+
+
 def test_workbench_preview_runs_the_same_plan_step_and_reports_the_same_error(tmp_path):
     import sys
 

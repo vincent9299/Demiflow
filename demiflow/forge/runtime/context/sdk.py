@@ -156,6 +156,29 @@ def _is_inherited_duplicate(item, mod, sym, by_id):
     return bool(defined and defined != sym and f'{mod}:{defined}' in by_id)
 
 
+def api_suggestions(raw_symbol: str, catalog: dict, limit: int = 5) -> list[str]:
+    """Public symbol IDs close to an unresolved selector (same name on another class first)."""
+    import difflib
+    allowed = set(catalog.get('modules', ()))
+    names: dict[str, str] = {}
+    for item in catalog.get('objects', ()):
+        mod, _, sym = item['id'].partition(':')
+        if mod in allowed:
+            names.setdefault(sym, item['id'])
+    query = raw_symbol.partition(':')[2] if ':' in raw_symbol else raw_symbol
+    tail = query.rsplit('.', 1)[-1]
+    found = [sym for sym in names if sym != query and sym.rsplit('.', 1)[-1] == tail]
+    found += [sym for sym in difflib.get_close_matches(query, list(names), n=limit, cutoff=0.6) if sym not in found]
+    return [names[sym] for sym in found[:limit]]
+
+
+def _unknown_symbol(raw_symbol: str, catalog: dict, prefix: str = 'Unknown SDK symbol: ') -> ForgeError:
+    similar = api_suggestions(raw_symbol, catalog)
+    return ForgeError(prefix + raw_symbol + ('; similar: ' + ', '.join(similar) if similar else
+                                              '; `demiflow forge context --root . --topic sdk` lists public symbols'),
+                      code='invalid_request')
+
+
 def resolve_api_symbol(raw_symbol: str, catalog: dict, by_id: dict[str, dict]) -> str:
     """Resolve `module:Symbol` or unqualified `Symbol` / `Class.method` against the public catalogue."""
     allowed_modules = tuple(catalog.get('modules', ()))
@@ -163,9 +186,9 @@ def resolve_api_symbol(raw_symbol: str, catalog: dict, by_id: dict[str, dict]) -
     if ':' in raw_symbol:
         mod, _, _ = raw_symbol.partition(':')
         if mod not in allowed_set:
-            raise ForgeError('SDK symbol outside inspected modules: ' + raw_symbol, code='invalid_request')
+            raise _unknown_symbol(raw_symbol, catalog, 'SDK symbol outside inspected modules: ')
         if raw_symbol not in by_id:
-            raise ForgeError('Unknown SDK symbol: ' + raw_symbol, code='invalid_request')
+            raise _unknown_symbol(raw_symbol, catalog)
         return raw_symbol
 
     mod_rank = {m: idx for idx, m in enumerate((*MODULES, *allowed_modules))}
@@ -179,7 +202,7 @@ def resolve_api_symbol(raw_symbol: str, catalog: dict, by_id: dict[str, dict]) -
             continue
         matches.append(item)
     if not matches:
-        raise ForgeError('Unknown SDK symbol: ' + raw_symbol, code='invalid_request')
+        raise _unknown_symbol(raw_symbol, catalog)
     matches.sort(key=lambda entry: mod_rank.get(entry['id'].partition(':')[0], 999))
     deduped: list[dict] = []
     seen_origins: set[tuple] = set()
@@ -820,8 +843,12 @@ def _format_api_row(symbol, item, *, detailed=False, doc_limit=720):
     return row
 
 
-def select_apis(reference, api=None, *, apis=None, extra_apis=(), maximum=20 * 1024):
-    """Project complete signatures, bounded documentation, and related callback contracts from the public catalogue."""
+def select_apis(reference, api=None, *, apis=None, extra_apis=(), maximum=20 * 1024, unresolved=None):
+    """Project complete signatures, bounded documentation, and related callback contracts from the public catalogue.
+
+    With an ``unresolved`` list, selectors that name no public symbol are collected there (with suggestions) and the
+    rest are still returned; the query fails only when none resolves.
+    """
     catalog = reference['catalog']
     if not catalog['inspection_complete']:
         raise ForgeError('SDK catalogue inspection incomplete', code='resource_limit')
@@ -830,7 +857,17 @@ def select_apis(reference, api=None, *, apis=None, extra_apis=(), maximum=20 * 1
     explicit = bool(selectors)
 
     if explicit:
-        target_symbols = tuple(dict.fromkeys(resolve_api_symbol(sel, catalog, by_id) for sel in selectors))
+        resolved = []
+        for sel in selectors:
+            try:
+                resolved.append(resolve_api_symbol(sel, catalog, by_id))
+            except ForgeError as exc:
+                if unresolved is None or exc.code != 'invalid_request':
+                    raise
+                unresolved.append(dict(selector=sel, detail=str(exc)))
+        if not resolved:
+            raise ForgeError('; '.join(item['detail'] for item in unresolved), code='invalid_request')
+        target_symbols = tuple(dict.fromkeys(resolved))
         per_doc_limit = max(1200, min(6000, (maximum // max(1, len(target_symbols))) // 2))
     else:
         target_symbols = ESSENTIAL

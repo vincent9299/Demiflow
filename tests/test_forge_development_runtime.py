@@ -501,6 +501,20 @@ for raw_line in sys.stdin:
             "usage": {"turns": turn_index},
         })
 
+    elif kind == "run_shim":
+        shim = Path(os.environ["MOCK_SHIM_BIN"]) / action["command"]
+        done = subprocess.run([str(shim), *action["args"]], cwd=str(Path.cwd()), capture_output=True, text=True,
+                              timeout=180)
+        emit({
+            "event": "turn.completed",
+            "session_id": session_id,
+            "turn": turn_index,
+            "pid": os.getpid(),
+            "text": json.dumps({"code": done.returncode, "stdout": done.stdout, "stderr": done.stderr[-4000:]}),
+            "changed_files": [],
+            "usage": {"turns": turn_index},
+        })
+
     elif kind == "hang_tree":
         c1 = subprocess.Popen([
             sys.executable, "-I", "-B", "-c",
@@ -1492,6 +1506,30 @@ def test_session_control_channel_registers_flow_through_development_callback(moc
     assert answer['status'] == 'registered' and answer['params'] == 'configs/demo.json'
     assert load_project(root)[1]['entries'] == {'flows/demo.py:run': ['configs/demo.json']}
     assert 'configs/demo.json' in turn.authorized_paths
+
+
+def test_trusted_local_session_cli_registration_survives_the_end_of_turn_guard(mock_agent_env: dict[str, Path]) -> None:
+    """In a trusted_local session, `demiflow forge register` goes through the host turn and is kept by its guard."""
+    from demiflow.forge.development import run_development_turn
+    from demiflow.forge.project import initialize_project, load_project
+
+    root = mock_agent_env['project']
+    initialize_project(root, existing=True)
+    (root / 'flows').mkdir()
+    (root / 'flows' / 'demo.py').write_text(
+        'from demiflow import data\n\ndef run():\n    return data.range(2).count()\n', encoding='utf-8')
+    options = SessionOptions(project_root=root, role='developer', mode='trusted_local', agent='mock_agent_cli',
+                             bridge_handlers={})
+    request = json.dumps({'kind': 'run_shim', 'command': 'demiflow',
+                          'args': ['forge', 'register', '--root', '.', '--entry', 'flows/demo.py:run', '--json']})
+    violations: list[str] = []
+    with open_session(options) as session:
+        outcome = run_development_turn(root, request, session=session, inspect=False, on_violation=violations.extend)
+    shell = json.loads(outcome['turn_result'].output_text)
+    assert shell['code'] == 0, shell
+    assert json.loads(shell['stdout'])['status'] == 'registered'
+    assert violations == [] and outcome['protected_violations'] == []
+    assert load_project(root)[1]['entries'] == {'flows/demo.py:run': ['configs/demo.json']}
 
 
 def test_registration_over_the_control_channel_survives_the_end_of_turn_guard(mock_agent_env: dict[str, Path]) -> None:

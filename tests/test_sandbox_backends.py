@@ -447,14 +447,9 @@ def test_manage_project_layout_bridge_tool(tmp_path):
     reg = register_flow(root, 'flows/alpha.py:run', params='configs/alpha.json')
     assert reg['params'] == 'configs/alpha.json'
 
-    rebound = _run_project_layout(root, {
-        'action': 'bind_params',
-        'entry': 'flows/alpha.py:run',
-        'params': 'parameters/legacy.json',
-        'old_params': 'configs/alpha.json',
-    })
-    assert rebound['status'] == 'updated'
-    assert rebound['params'] == ['parameters/legacy.json']
+    rebound = register_flow(root, 'flows/alpha.py:run', params='parameters/legacy.json', replaces='configs/alpha.json')
+    assert rebound['status'] == 'rebound'
+    assert rebound['bound'] == ['parameters/legacy.json']
 
     with pytest.raises(ForgeError):
         _run_project_layout(root, {'action': 'ensure_dirs', 'dirs': ['.forge']})

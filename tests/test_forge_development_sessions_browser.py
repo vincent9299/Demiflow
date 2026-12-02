@@ -97,6 +97,20 @@ def send(page, text):
     return current_session(page)
 
 
+def test_composer_names_the_project_and_an_ended_turn_says_when_and_why(tmp_path):
+    with conversation_app(tmp_path) as (server, workspace, root), browser_page(server) as (page, expect):
+        target = page.locator('.development-composer .dc-project')
+        expect(target).to_have_text(root.name)
+        assert str(root) in target.get_attribute('title')
+        assert '「' + root.name + '」' in page.get_by_label('开发要求').get_attribute('placeholder')
+        page.get_by_label('开发要求').fill('flood')
+        page.get_by_role('button', name='发送', exact=True).click()
+        details = page.locator('.dfc-system', has_text='Run details')
+        expect(details).to_contain_text('本轮失败于 ')
+        expect(details).to_contain_text('本轮记录的事件数超过上限，平台停止了本轮。')
+        expect(details).to_contain_text('原始信息：')
+
+
 def test_new_conversations_have_independent_cli_contexts_drafts_and_writer(tmp_path):
     with conversation_app(tmp_path) as (server, workspace, root), browser_page(server) as (page, expect):
         creates = []

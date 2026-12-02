@@ -67,6 +67,89 @@ def test_authorized_registration_survives_then_restores_exact_published_version(
         bridge.close()
 
 
+def _variant(root, name, **arguments):
+    rel = f'configs/step_a_{name}.json'
+    (root / rel).write_text(json.dumps({'output_table': {'kind': 'output', 'uri': f'data/a_{name}.lance'}, **arguments}))
+    return rel
+
+
+def test_an_entry_gains_and_loses_checked_parameter_files_over_the_bridge(tmp_path):
+    from demiflow.forge.development.check import register_flow
+    root = _make_project(tmp_path/'project')
+    small, big, bad = _variant(root, 'small', scale=2), _variant(root, 'big', scale=9), _variant(root, 'bad', unknown=1)
+    snap = capture_protected_files(root)
+    active = SimpleNamespace(tid='turn', epoch='grant', require_active=lambda: None)
+    bridge = BridgeServer(active, project_root=root, protected_snapshot=snap, register_flow=register_flow)
+
+    def layout(**request):
+        return bridge.dispatch('forge/layout', request, active)
+
+    def bound():
+        return load_project(root)[1]['entries'][ENTRY]
+
+    try:
+        assert layout(action='register_flow', entry=ENTRY, params=small)['status'] == 'registered'
+        assert bound() == [PARAMS, small]
+        with pytest.raises(ForgeError, match='several parameter files'):
+            layout(action='register_flow', entry=ENTRY)
+        with pytest.raises(ForgeError, match='verified native flow'):
+            layout(action='register_flow', entry=ENTRY, params=bad)  # every pair is checked
+        assert bound() == [PARAMS, small]
+        rebound = layout(action='bind_params', entry=ENTRY, params=big, old_params=small)
+        assert (rebound['status'], rebound['replaced'], bound()) == ('rebound', small, [PARAMS, big])
+        with pytest.raises(ForgeError, match='several parameter files'):
+            layout(action='bind_params', entry=ENTRY, params=small)
+        assert layout(action='unregister_flow', entry=ENTRY, params=big)['bound'] == [PARAMS] == bound()
+        published = (root/'workspace.json').read_bytes()
+        authorized = bridge.finish_turn()
+        assert enforce_protected_files(root, snap, authorized) == []  # the turn's own guard keeps them
+        assert (root/'workspace.json').read_bytes() == published
+    finally:
+        bridge.close()
+
+
+def test_registration_changes_keep_declared_workflow_nodes_runnable(tmp_path):
+    from demiflow.forge.development.check import register_flow
+    from demiflow.forge.project_workspace import unregister_flow
+    root = _make_project(tmp_path/'project')
+    small = _variant(root, 'small', scale=2)
+    write_workflow(root, nodes=[dict(id='a', entry=ENTRY)])  # runs the entry's only parameter file
+    register_workflow(root, PATH)
+    with pytest.raises(ForgeError, match='without naming params'):
+        register_flow(root, ENTRY, params=small)
+    with pytest.raises(ForgeError, match='still runs'):
+        unregister_flow(root, ENTRY)
+    write_workflow(root, nodes=[dict(id='a', entry=ENTRY, params=PARAMS)])
+    assert register_flow(root, ENTRY, params=small)['bound'] == [PARAMS, small]
+    with pytest.raises(ForgeError, match='point the node at it'):
+        register_flow(root, ENTRY, params=small, replaces=PARAMS)
+    with pytest.raises(ForgeError, match=f'still runs {ENTRY} with {PARAMS}'):
+        unregister_flow(root, ENTRY, params=PARAMS)
+    assert unregister_flow(root, ENTRY, params=small)['bound'] == [PARAMS]
+    removed = unregister_flow(root, 'flows/step_b.py:run')
+    assert (removed['status'], removed['removed']) == ('unregistered', ['configs/step_b.json'])
+    assert 'flows/step_b.py:run' not in load_project(root)[1]['entries'] and (root/'configs/step_b.json').is_file()
+
+
+def test_cli_adds_rebinds_and_removes_parameter_files(tmp_path):
+    from click.testing import CliRunner
+    from demiflow.cli import main
+    root = _make_project(tmp_path/'project')
+    small, big = _variant(root, 'small', scale=2), _variant(root, 'big', scale=9)
+
+    def forge(*args):
+        result = CliRunner().invoke(main, ['forge', *args, '--root', str(root), '--json'])
+        return json.loads(result.output)
+
+    assert forge('register', '--entry', ENTRY, '--params', small)['bound'] == [PARAMS, small]
+    assert forge('layout', 'bind-params', '--entry', ENTRY, '--params', big, '--old-params', small)['bound'] == [PARAMS, big]
+    assert 'several parameter files' in forge('layout', 'bind-params', '--entry', ENTRY, '--params', small)['diagnostics'][0]['detail']
+    assert forge('unregister', '--entry', ENTRY, '--params', big)['bound'] == [PARAMS]
+    assert forge('layout', 'bind-params', '--entry', ENTRY, '--params', small)['bound'] == [small]
+    assert forge('unregister', '--entry', ENTRY)['status'] == 'unregistered'
+    assert ENTRY not in load_project(root)[1]['entries']
+
+
 def test_slim_migration_through_tool_protects_both_published_controls(tmp_path):
     root = _make_project(tmp_path/'project')
     manifest, state = root/'workspace.json', root/'.forge/state.json'

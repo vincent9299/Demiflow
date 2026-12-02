@@ -83,6 +83,29 @@ def test_parse_from_ref_supports_tables_and_dotted_model_files():
     assert parse_from_ref('train.models.default.files.../secret.uri') is None
 
 
+def test_from_names_an_output_the_upstream_parameter_file_declares(tmp_path):
+    root = _make_project(tmp_path / 'wf_outputs')
+    (root / 'workflows').mkdir()
+
+    def check(expr):
+        doc = {'format': WORKFLOW_FORMAT, 'name': 'outputs', 'nodes': [
+            {'id': 'a', 'entry': 'flows/step_a.py:run', 'params': 'configs/step_a.json'},
+            {'id': 'b', 'entry': 'flows/step_b.py:run', 'params': 'configs/step_b.json',
+             'overrides': {'input_table': {'$from': expr}}},
+        ]}
+        (root / 'workflows' / 'outputs.json').write_text(json.dumps(doc))
+        return validate_workflow(root, 'workflows/outputs.json')
+
+    for expr in ('a.outputs.output_table', 'a.outputs.default', 'a.outputs.output_table.uri'):
+        assert check(expr)['status'] == 'passed', check(expr)['diagnostics']
+    result = check('a.outputs.output')
+    assert result['status'] == 'failed'
+    assert [d['rule'] for d in result['diagnostics']] == ['WF-03']
+    assert "'output'" in result['diagnostics'][0]['detail'] and 'output_table' in result['diagnostics'][0]['detail']
+    (root / 'configs' / 'step_a.json').write_text(json.dumps({'scale': 1}))  # the Flow's own target names it
+    assert check('a.outputs.result')['status'] == 'passed'
+
+
 def test_valid_workflow_passes_validation_registration_and_hygiene(tmp_path):
     root = _make_project(tmp_path / 'wf_clean')
     (root / 'workflows').mkdir()

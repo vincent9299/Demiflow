@@ -942,12 +942,15 @@ class Service:
                     peaks['rss_bytes'] = max(peaks['rss_bytes'], usage['rss_bytes'])
                     peaks['processes'] = max(peaks['processes'], usage['processes'])
                     if usage['rss_bytes'] > limits.rss_bytes or usage['processes'] > limits.processes:
-                        reject('Development process tree exceeded sampled budget', 'resource_limit')
+                        reject(f"Development process tree exceeded sampled budget: {usage['rss_bytes'] // 1024**2} MiB "
+                               f"RSS of {limits.rss_bytes // 1024**2} MiB, {usage['processes']} processes of "
+                               f"{limits.processes}", 'resource_limit')
                 exe_map = {k: v.get('executable') for k, v in policy.providers.items()}
                 used = directory_bytes(home, provider_executables=exe_map)
                 peaks['private_bytes'] = max(peaks['private_bytes'], used)
                 if used > limits.provider_bytes:
-                    reject('Provider private directory exceeded sampled budget', 'resource_limit')
+                    reject(f'Provider private directory exceeded sampled budget: {used // 1024**2} MiB of '
+                           f'{limits.provider_bytes // 1024**2} MiB, $TMPDIR included', 'resource_limit')
             self._deliver_pending_steers(ctrl)
             events.due()
 

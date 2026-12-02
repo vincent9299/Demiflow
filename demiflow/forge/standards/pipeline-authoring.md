@@ -73,7 +73,7 @@ Flow 不读取参数文件，也不直接处理数据。平台先把参数文件
 - 直接把收到的 `uri`、`version` 交给 `data.read_lance` / `write_lance`，不要拼接、改写或转换为相对路径，也不要用 `__file__` 或当前目录拼接数据路径。
 - 不要重复平台已负责的检查（位置是否在 `data/` 下、是否为 `.lance`、版本是否存在）。例如 `output["uri"].startswith("data/")` 在解析和运行时永远不成立。
 - 参数检查只写业务约束：版本是否固定、取值范围、分母或行数、参数组合是否合法。
-- 测试 Flow 时用 `demiflow.forge.testing.bind`（项目测试可以导入，Flow 与算子不可以）取得平台实际传给 `run()` 的入参，不要直接拿参数文件原文调用 `run()`：`run(**bind('flows/x.py:run', 'configs/x.json', outputs=tmp_path))`。`outputs` 把输出表改到测试临时目录、按新表写入，入参形状不变；输入表须已存在，版本按解析当时固定。
+- 测试 Flow 时用 `demiflow.forge.testing.bind`（项目测试可以导入，Flow 与算子不可以）取得平台实际传给 `run()` 的入参，不要直接拿参数文件原文调用 `run()`：`run(**bind('flows/x.py:run', 'configs/x.json', outputs=tmp_path))`。`outputs` 把输出表改到测试临时目录、按新表写入，入参形状不变；输入表须已存在，版本按解析当时固定。这样调用会真实运行 Flow 并写出输出。入口尚未登记时，给出参数文件或参数文档同样可以 bind；省略参数时使用入口唯一登记的参数文件。
 - `demiflow forge check` 的静态检查标出已知的错误写法：对表 `uri` 做 `data/` 前缀判断、在 Flow 或算子里读取参数文件、用 `__file__` 或当前目录拼接数据路径。静态检查通过后，它按本条机制解析每个已登记入口与参数文件的执行计划；受管闭环的轮末检查对改动涉及 Flow、算子、Prompt、配置或依赖的回合自动执行。两类问题都按 DF-08 报出，执行计划的报错与工作台“解析执行计划”一致，必须修复后再交付。
 
 ### 建议与示例
@@ -141,7 +141,7 @@ CLI、可选 Notebook 和后台使用同一入口、同一份实际参数。参�
 
 ### 建议与示例
 
-多管线编排使用 `workflows/<name>.json`。顶层必填 `format`、`name`、`nodes`，可选 `description`、`projects`、`inputs`、`concurrency_groups`、`policy`。每个节点填写唯一的 `id` 和已登记的 `entry`，还可以填写 `title`、`description`、`project`、`params`、`overrides`、`after` 和 `concurrency_group`。同一入口绑定多个参数文件时要写明选用的项目相对路径。两个节点可以复用同一入口。节点省略 `project` 或显式填写 `"project":"self"` 都引用本项目。`self` 是内置别名，`projects` 仅声明外部项目。
+多管线编排使用 `workflows/<name>.json`。顶层必填 `format`、`name`、`nodes`，可选 `description`、`projects`、`inputs`、`concurrency_groups`、`policy`。每个节点填写唯一的 `id` 和已登记的 `entry`，还可以填写 `title`、`description`、`project`、`params`、`overrides`、`after` 和 `concurrency_group`。同一入口绑定多个参数文件时要写明选用的项目相对路径（入口的参数文件用 `demiflow forge register --params` 追加、`demiflow forge unregister --params` 去掉）。两个节点可以复用同一入口。节点省略 `project` 或显式填写 `"project":"self"` 都引用本项目。`self` 是内置别名，`projects` 仅声明外部项目。
 
 ```json
 {
@@ -165,13 +165,13 @@ CLI、可选 Notebook 和后台使用同一入口、同一份实际参数。参�
 
 训练和预测优先按公开 Dataset 契约接线。`Dataset.fit(recipe=TrainingRecipe(...))` 把训练交给项目的 trainer，回调上报各步权重文件。图内用 `checkpoints.select(...).predict(on=holdout)` 选择模型并预测，业务推理由 `PredictorSpec` 描述。拆成多个 Flow 时，通过编排引用训练交付的模型及上游提交的表版本，保留模型身份和数据来源。
 
-`after` 是上游节点 ID 数组，用于表达控制顺序。`$from` 自动形成数据依赖。表引用为 `node.outputs.name` 或追加 `uri`、`version`、`row_count`、`schema_hash`、`dataset_id` 字段。模型文件引用为 `train.models.default.files.adapter.safetensors.uri`，指定步骤可写 `train.models.default.steps.1000.files.adapter.safetensors.sha256`，文件字段支持 `uri`、`sha256`、`size_bytes`。模型本身可取 `manifest_uri`、`manifest_digest`、`final_step`、`instance_id`、`fit_key`。并发组限制组内同时运行数，`policy.max_parallel` 限制整个编排。`on_failure` 取字符串 `fail_fast` 或 `continue_independent`。
+`after` 是上游节点 ID 数组，用于表达控制顺序。`$from` 自动形成数据依赖。表引用为 `node.outputs.name` 或追加 `uri`、`version`、`row_count`、`schema_hash`、`dataset_id` 字段。输出名取自上游参数文件里声明输出的键：`{"output_table": {"kind": "output", ...}}` 的输出名是 `output_table`，嵌套的键用 `_` 连接；上游只有一个输出时也可写 `default`。上游参数文件没有声明输出、由 Flow 自己的写表目标决定时，以执行计划为准。模型文件引用为 `train.models.default.files.adapter.safetensors.uri`，指定步骤可写 `train.models.default.steps.1000.files.adapter.safetensors.sha256`，文件字段支持 `uri`、`sha256`、`size_bytes`。模型本身可取 `manifest_uri`、`manifest_digest`、`final_step`、`instance_id`、`fit_key`。并发组限制组内同时运行数，`policy.max_parallel` 限制整个编排。`on_failure` 取字符串 `fail_fast` 或 `continue_independent`。
 
 | 规则 | 触发示例及核验阶段 |
 |---|---|
 | WF-01 | 声明字段或类型无效，例如把失败策略写成数组 |
 | WF-02 | 节点依赖自身或形成环 |
-| WF-03 | 引用了未声明输入、未知节点或项目别名 |
+| WF-03 | 引用了未声明输入、未知节点或项目别名，或上游参数文件没有声明的输出名 |
 | WF-04 | 目标入口未登记，或参数文件未绑定到该入口 |
 | WF-05 | 宿主实际提交前核验参与项目的运行权限 |
 | WF-06 | 调度时解析上游已提交的表或模型产物，核实名称、版本和文件 |

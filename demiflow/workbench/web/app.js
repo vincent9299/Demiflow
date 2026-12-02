@@ -472,7 +472,8 @@
         const project=workspaceId,developmentApi=(path,query,body)=>{if(epoch!==viewEpoch)throw staleRequest();return api(path,query,body,project);};
         const operatorTarget=pendingOperatorTarget;pendingOperatorTarget=null;
         const openOperators=value?.panel==='operators'||!!operatorTarget;
-        const mounted = await ForgeDevelopment.mount({main, api:developmentApi, workspaceId:project, view:value, mountText, disposeReaders,
+        const listed=projectList.find(p=>p.workspace_id===project);
+        const mounted = await ForgeDevelopment.mount({main, api:developmentApi, workspaceId:project, projectName:listed?.name||'', projectRoot:listed?.root||'', view:value, mountText, disposeReaders,
           openOperators, operatorTarget,
           openNew:()=>epoch===viewEpoch?openView(target('development_new')):undefined,
           openSession:id=>epoch===viewEpoch?openView(target('development_session',{session_id:id})):undefined,

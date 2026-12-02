@@ -166,6 +166,27 @@ def run_inspection(modules, limits, *, version=3):
                     {"modules": list(modules), "limits": limits, "version": version}, limits)
 
 
+MAX_FIXED_TABLES = 32
+
+
+def describe_fixed_tables(items):
+    """Load several tables' native metadata in one inspection process: one entry per item, metadata or an error.
+
+    Starting the worker dominates a single description, so a caller that knows its tables asks for them at once.
+    """
+    items = [[str(uri), version] for uri, version in items]
+    if not 1 <= len(items) <= MAX_FIXED_TABLES:
+        raise ValueError('Describe 1..32 tables at once')
+    limits = {'timeout_seconds': 90, 'catalog_bytes': 8*1024**2, 'stderr_bytes': 64*1024}
+    response = capture([sys.executable, '-I', '-B', str(Path(__file__).resolve())],
+                       {'fixed_tables': items}, limits, input_limit=256*1024,
+                       response_formats={'demiflow_forge_fixed_table_metadata_v2'})
+    tables = response.get('tables')
+    if type(tables) is not list or len(tables) != len(items):
+        raise ValueError('Invalid table inspection response')
+    return tables
+
+
 def describe_fixed_table(uri, version):
     """Load native table metadata in a one-shot inspection process."""
     limits = {'timeout_seconds': 45, 'catalog_bytes': 2*1024**2, 'stderr_bytes': 64*1024}
@@ -180,10 +201,31 @@ def main():
     bind_parent()
     from demiflow.forge.platform import bounded_json, inspect_modules, limits_with, module_scope
 
-    raw = sys.stdin.buffer.read(16385)
-    if len(raw) > 16384:
+    raw = sys.stdin.buffer.read(256 * 1024 + 1)
+    if len(raw) > 256 * 1024:
         raise ValueError("Inspection request exceeds byte budget")
     request = json.loads(raw)
+    if set(request) == {'fixed_tables'}:
+        import resource
+        from demiflow.lance.preview import describe_table
+        items = request['fixed_tables']
+        if type(items) is not list or not 1 <= len(items) <= MAX_FIXED_TABLES or any(
+                type(item) is not list or len(item) != 2 or type(item[0]) is not str
+                or (item[1] is not None and (type(item[1]) is not int or item[1] < 1)) for item in items):
+            raise ValueError('Metadata inspection requires 1..32 [uri, positive version or null] items')
+        maximum = 4 * 1024**3
+        soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+        ceiling = min(n for n in (soft, hard, maximum) if n != resource.RLIM_INFINITY)
+        resource.setrlimit(resource.RLIMIT_AS, (ceiling, hard))
+        tables = []
+        for uri, version in items:
+            try:
+                tables.append({'metadata': describe_table(uri, version)})
+            except Exception as exc:  # the caller describes this table again on its own, with its own error
+                tables.append({'error': str(exc)[:512]})
+        sys.stdout.buffer.write(bounded_json(
+            {'format': 'demiflow_forge_fixed_table_metadata_v2', 'tables': tables}, 8*1024**2))
+        return
     if set(request) == {'fixed_table', 'version'}:
         import resource
         from demiflow.lance.preview import describe_table

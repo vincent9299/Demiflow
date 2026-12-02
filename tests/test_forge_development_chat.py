@@ -243,6 +243,23 @@ def test_flood_and_connection_loss_leave_truthful_results(tmp_path):
         service.close()
 
 
+def test_a_full_private_directory_ends_the_turn_naming_its_budget(tmp_path):
+    root, path, config = configuration(tmp_path)
+    config['limits'].update(provider_bytes=1024**2, private_total_bytes=128 * 1024**2)
+    path.write_text(json.dumps(config))
+    service = Service(path)
+    try:
+        sid = service.create('wfixture', root, 'c', 'codex')['id']
+        tid = service.start('wfixture', root, sid, 's', 0, 'fill home')['id']
+        result = wait_turn(service, tid)
+        assert result['state'] == 'failed', result
+        reason = json.loads(service.store.turn(tid)['result'])['reason']
+        assert 'Provider private directory exceeded sampled budget' in reason
+        assert 'MiB of 1 MiB, $TMPDIR included' in reason
+    finally:
+        service.close()
+
+
 def test_thinking_beyond_the_turn_event_budget_completes_with_whole_blocks(tmp_path):
     root, path, _ = configuration(tmp_path)
     service = Service(path)

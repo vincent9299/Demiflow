@@ -39,15 +39,19 @@ def _directory(path, create=False):
     path = Path(path).absolute()
     if '..' in path.parts or len(path.parts) > 64:
         raise RecoveryContractError('Invalid raw storage root')
-    fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+    # Ancestors are only looked up (O_PATH): a sandbox may grant no directory read on / or other parents. The
+    # returned directory is opened for reading, since callers create, link and fsync through it.
+    parts = path.parts[1:]
+    lookup, use = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open('/', (lookup if parts else use) & ~os.O_NOFOLLOW)
     try:
-        for part in path.parts[1:]:
+        for index, part in enumerate(parts):
             if create:
                 try:
                     os.mkdir(part, 0o700, dir_fd=fd)
                 except FileExistsError:
                     pass
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            child = os.open(part, use if index == len(parts) - 1 else lookup, dir_fd=fd)
             os.close(fd)
             fd = child
         return fd

@@ -45,8 +45,9 @@ def test_interrupted_registration_rechecks_and_completes(candidate, monkeypatch)
     assert project.load_project(candidate)[1]['entries'] == {}
     assert development_check.register_flow(candidate, 'flows/counts.py:run')['status'] == 'registered'
     assert development_check.register_flow(candidate, 'flows/counts.py:run')['status'] == 'unchanged'
-    with pytest.raises(ForgeError, match='existing parameter binding'):
+    with pytest.raises(ForgeError, match='verified native flow'):  # a second parameter file is checked first
         development_check.register_flow(candidate, 'flows/counts.py:run', params='configs/different.json')
+    assert project.load_project(candidate)[1]['entries'] == {'flows/counts.py:run': ['configs/counts.json']}
 
 
 def test_registration_rejects_changes_to_checked_source(candidate, monkeypatch):

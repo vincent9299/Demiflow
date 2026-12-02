@@ -59,6 +59,23 @@
   const scope=(event,kind,id)=>JSON.stringify([event.session_id,event.turn_id,event.provider_epoch||'',kind,id]);
   const turnKey=event=>JSON.stringify([event.session_id,event.turn_id]);
   const timestamp=value=>Number.isFinite(value)&&value>0?value:null;
+  // Plain wording for reasons the platform itself records when it ends a turn; the original text always follows.
+  const ENDED_REASONS=[
+    [/event budget exceeded/i,'本轮记录的事件数超过上限，平台停止了本轮。'],
+    [/backpressure timeout|provider stalled/i,'开发代理长时间没有读取平台发来的数据，平台停止了本轮。'],
+    [/connection lost|stdout closed|disconnected|exited unexpectedly|exit=/i,'开发代理进程退出或连接中断，本轮没有完成。'],
+    [/private directory exceeded/i,'开发代理的私有目录（含 $TMPDIR 与直接运行 Flow 的引擎暂存）超过了容量上限，平台停止了本轮；用小样本验证 Flow，完整数据量的运行交给工作台的受管运行。'],
+    [/process tree exceeded/i,'开发代理及其子进程的内存或进程数超过了上限，平台停止了本轮。'],
+    [/^stop_requested$/,'本轮已按要求停止。'],
+    [/服务已重启/,'工作台服务重启，本轮没有完成。'],
+  ];
+  function endedDetails(state,observedAt,reason){
+    const ended=timestamp(observedAt);
+    const when=ended?new Date(ended*1000).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}):'';
+    const verb=({failed:'失败',interrupted:'中断',cancelled:'取消'})[state]||'结束';
+    const plain=ENDED_REASONS.find(([pattern])=>pattern.test(reason))?.[1];
+    return '本轮'+verb+(when?'于 '+when:'')+(plain?'：'+plain:'。')+'\n原始信息：'+reason;
+  }
   function localTime(seconds){if(!seconds)return '';const date=new Date(seconds*1000);return (date.getMonth()+1)+'/'+date.getDate()+' '+String(date.getHours()).padStart(2,'0')+':'+String(date.getMinutes()).padStart(2,'0');}
   function duration(seconds){const value=Math.max(0,Math.floor(seconds));return value<60?value+'s':value<3600?Math.floor(value/60)+'m '+value%60+'s':Math.floor(value/3600)+'h '+Math.floor(value%3600/60)+'m';}
   function create({flow,onRaw=()=>{},onChange=()=>{},onTrim=()=>{},onOpenFile=null,onContinue=null}={}){
@@ -305,7 +322,7 @@
           const result=(typeof data.result==='string'?JSON.parse(data.result):data.result)||{};
           if(turn.done||['failed','cancelled','interrupted'].includes(turn.state))closeReview(turn,event,result);
           if(result.reason){
-            const runItem=system(event,'Run details',result.reason,null,'run-details');
+            const runItem=system(event,'Run details',endedDetails(turn.state,event.observed_at,String(result.reason)),null,'run-details');
             if(['interrupted','failed'].includes(turn.state)&&runItem.inProcess){
               runItem.turn.answers.append(runItem.node);
               runItem.inProcess=false;runItem.turn.processCount--;paintTurn(runItem.turn);

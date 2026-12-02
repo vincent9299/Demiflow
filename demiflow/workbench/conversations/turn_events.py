@@ -6,10 +6,13 @@ deltas of the same message item are merged until FLUSH_BYTES of text wait or
 WINDOW seconds passed since the last flush; ``due`` flushes what waited that
 long while the provider was silent. Usage samples keep their order among
 themselves but do not end a merge, because statistics never read them against
-message text. Identical consecutive review progress is stored once.
+message text. Identical consecutive review progress is stored once, and so is a
+message item that a provider completes again with the same text (only an
+interruption it reports is stored again).
 """
 from __future__ import annotations
 
+import hashlib
 import threading
 import time
 from typing import Any, Callable
@@ -38,6 +41,7 @@ class TurnEvents:
         self._bytes = 0
         self._last_flush = clock()
         self._progress: dict[str, Any] | None = None
+        self._completed: dict[str, tuple[Any, str]] = {}
         self._lock = threading.RLock()
 
     def flush(self) -> None:
@@ -77,7 +81,18 @@ class TurnEvents:
     def _waited(self) -> bool:
         return bool(self._pending) and self._clock() - self._last_flush >= WINDOW
 
+    def _repeated(self, data: dict[str, Any]) -> bool:
+        item = data.get('item_id')
+        if not isinstance(item, str):
+            return False
+        seen = (data.get('channel'), hashlib.sha256(str(data.get('text', '')).encode()).hexdigest())
+        repeated = self._completed.get(item) == seen and not data.get('interrupted')
+        self._completed[item] = seen
+        return repeated
+
     def _text(self, kind: str, data: dict[str, Any]) -> None:
+        if kind == 'message.completed' and self._repeated(data):
+            return
         content = data.get('text', '')
         size = len(content.encode())
         if size > PAGE_BYTES:

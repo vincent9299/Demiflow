@@ -188,6 +188,48 @@ def test_operator_breakages(composition, old, new, rule, status):
     assert result["diagnostics"][0]["rule"] == rule, result["diagnostics"]
 
 
+@pytest.mark.parametrize('prefix,old,new,expected', [
+    ('', 'from demiflow import data\n', 'from demiflow import data\nprint("loading")\n',
+     "a module's top level may hold only a docstring, imports"),
+    ('', 'def select_a(*, candidates, scores, target):', 'def select_a(*, candidates, scores, target, limit=len("ab")):',
+     'compute other values inside the function body'),
+    ('', '    joined = normalized', '    keys = {"case_id"}\n    joined = normalized',
+     'Use a list or tuple: a set has no stable order'),
+    ('import json\n', '    joined = normalized', '    seed = json.load("x")\n    joined = normalized',
+     'resolve to native APIs or checked flow helpers: json.load. A Flow and the helpers it calls run while'),
+    ('', '    joined = normalized', '    total = int(grades.count())\n    joined = normalized',
+     'int runs while the plan is built and cannot take values the pipeline computes at run time'),
+    ('', '    joined = normalized', '    rows = grades.take(5)\n    joined = normalized',
+     'cannot be used inside a Flow: it has no native flow semantics'),
+    ('', 'fn_kwargs={"max_chars": 4096}', 'fn_kwargs={"max_chars": 4096, "measure": len}',
+     'Pass plain data to fn_kwargs, or call the function inside the transform'),
+    ('import re\nPATTERN = re.compile("x")\n', 'fn_kwargs={"max_chars": 4096}',
+     'fn_kwargs={"max_chars": 4096, "pattern": PATTERN}', 'a value built by module code that the check cannot read'),
+])
+def test_wiring_diagnostics_state_the_accepted_form(composition, prefix, old, new, expected):
+    _, flow, _, _, _, inspect = composition
+    text = prefix + flow.read_text()
+    assert old in text
+    flow.write_text(text.replace(old, new, 1))
+    result = inspect()
+    assert result['status'] in ('invalid', 'incomplete')
+    assert expected in result['diagnostics'][0]['detail'], result['diagnostics']
+
+
+def test_entry_arguments_that_do_not_match_the_parameter_file_say_how_to_fix_it(composition, catalog):
+    root, _, _, tables, args, _ = composition
+
+    def detail(arguments):
+        result = FlowChecker(root, catalog, tables, [args['target']['uri']]).inspect('flows/questions.py:select_a', arguments)
+        assert result['status'] == 'invalid' and result['diagnostics'][0]['rule'] == 'FL-03'
+        return result['diagnostics'][0]['detail']
+
+    missing = detail({key: value for key, value in args.items() if key != 'scores'})
+    assert "missing a required argument: 'scores'" in missing and 'demiflow forge register --entry' in missing
+    extra = detail({**args, 'extra': 1})
+    assert "unexpected keyword argument 'extra'" in extra and 'Remove it from the parameter file' in extra
+
+
 def test_helper_alias_preserves_effect_check(composition):
     root, _, op, _, _, inspect = composition
     (root / "operators/helper.py").write_text(
