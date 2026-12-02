@@ -124,8 +124,9 @@ def validate_cli_options(options):
             raise ValueError('cli.cwd must be an absolute directory path')
 
 
-def create_cli_prompt_client(model, options, max_requests=None, *, native_journal=None):
-    return CliExecPromptClient(model, options, max_requests, native_journal=native_journal)
+def create_cli_prompt_client(model, options, max_requests=None, *, native_journal=None, retain_call_output=True):
+    return CliExecPromptClient(model, options, max_requests, native_journal=native_journal,
+                               retain_call_output=retain_call_output)
 
 
 from .journal import records_enabled
@@ -135,7 +136,9 @@ from .response_records import record_response, record_failure, drain_records
 class CliExecPromptClient:
     """Generic non-interactive local CLI transport with argv template substitution."""
 
-    def __init__(self, model, options, max_requests=None, *, native_journal=None):
+    def __init__(self, model, options, max_requests=None, *, native_journal=None, retain_call_output=True):
+        from .client import _checked_retention
+        self._retain_call_output = _checked_retention(retain_call_output)
         validate_cli_options(options)
         if native_journal is not None:
             from demiflow.execution.contracts.dataflow import (
@@ -227,11 +230,12 @@ class CliExecPromptClient:
             'model': request.model,
             'model_source': 'requested',
             'command': self.command_template[0],
-            'elapsed_s': record['elapsed_s'],
             'reused': reused,
             'exit_code': record['exit_code'],
             'execution_status': record['status'],
         }
+        if self._retain_call_output and 'elapsed_s' in record:
+            metadata['elapsed_s'] = record['elapsed_s']
         if self.artifact_store:
             metadata.update(artifacts=record.get('artifacts', []), artifact_store=self.artifact_options)
         if record.get('artifact_error'):
@@ -260,7 +264,7 @@ class CliExecPromptClient:
         if request.response_format == 'json':
             content = _extract_json_content(content)
         return OperatorLLMResponse(
-            content, OperatorLLMRequestUsage(), endpoint='cli', metadata=metadata,
+            content, OperatorLLMRequestUsage() if self._retain_call_output else None, endpoint='cli', metadata=metadata,
         )
 
     def lookup(self, request):

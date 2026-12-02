@@ -1065,10 +1065,12 @@ def create_async_operator_llm_client(model: PromptModel, options=None, max_reque
         raise ValueError('codex_agent transport requires map_agent with runtime=codex')
     if options and 'cli' in options:
         from .cli_exec import create_cli_prompt_client
-        return create_cli_prompt_client(model, options, max_requests, native_journal=native_journal)
+        return create_cli_prompt_client(model, options, max_requests, native_journal=native_journal,
+                                        retain_call_output=retain_call_output)
     if options and 'codex_exec' in options:
         from .codex_exec import CodexExecPromptClient
-        return CodexExecPromptClient(model, options, max_requests, native_journal=native_journal)
+        return CodexExecPromptClient(model, options, max_requests, native_journal=native_journal,
+                                     retain_call_output=retain_call_output)
     if options and 'offline_store' in options:
         if native_journal is not None:
             from demiflow.operator_llm.offline import RemoteOfflinePromptClient

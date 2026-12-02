@@ -93,10 +93,22 @@ def evaluate(tmp_path, cli, *, effort='low', model='fixture-model', limit=1, tas
     options = {'codex_exec': {'bin': str(cli), 'reasoning_effort': effort, 'web_search': web_search},
                'sqlite_journal': {'path': str(tmp_path / 'calls.sqlite')}, 'timeout_s': timeout_s}
     options['codex_exec'].update(codex_settings or {})
-    return (data.from_items([{'task': task, 'images': list(images)}])
-            .map_prompt('author', config=pack, options=options, max_requests=limit,
-                              inputs=['task', 'images'], output='answer', call_output='call', error_output='error')
-            .materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)[0])
+    # Independent CLI caching is a lower-level contract. Managed Dataset has
+    # one native journal authority and deliberately rejects private CLI SQLite.
+    from demiflow.operator_llm.runtime import AsyncOperatorLLMRuntime, InProcessOperatorLLMCoordinator
+    from demiflow.operator_llm.errors import error_category
+    async def run():
+        runtime = AsyncOperatorLLMRuntime(pack, InProcessOperatorLLMCoordinator(limit), options)
+        try:
+            result, trace = await runtime.call_with_trace('author', {'task': task, 'images': list(images)})
+            return {'answer': result['result'], 'call': trace}
+        except Exception as exc:
+            return {'error': {'type': type(exc).__name__, 'category': error_category(exc),
+                              'detail': str(exc), 'call': getattr(exc, 'call', {})}}
+        finally:
+            await runtime.aclose()
+    return asyncio.run(run())
+
 
 
 def test_cli_roundtrip_schema_images_and_cache(tmp_path, fake_cli):
@@ -333,3 +345,41 @@ def journal_rows(root, kind):
         return {row['request_id']: row[kind] for row in journal.calls() if row[kind] is not None}
     finally:
         journal.close()
+
+
+@pytest.mark.parametrize('transport', ['codex_exec', 'cli'])
+@pytest.mark.parametrize('retain', [False, True])
+def test_cli_business_retention_is_explicit_and_absent_timing_is_legal(fake_cli, transport, retain, monkeypatch):
+    from demiflow.operator_llm.client import create_async_operator_llm_client
+    from demiflow.operator_llm.model import OperatorLLMRequestUsage
+    cli, _ = fake_cli
+    prompt = parse_prompt_pack(PACK).prompt_definitions['author']
+    request = OperatorLLMRequest('author', 'v1', prompt.model.name, (TextPart('one'),),
+                                response_schema=prompt.response_schema)
+    options = ({'codex_exec': {'bin': str(cli)}} if transport == 'codex_exec'
+               else {'cli': {'command': [str(cli)]}})
+    client = create_async_operator_llm_client(prompt.model, options, retain_call_output=retain)
+    record = {'status': 'completed', 'exit_code': 0, 'stdout': json.dumps({
+        'type': 'turn.completed', 'usage': {'input_tokens': 12, 'output_tokens': 3}}),
+        'stderr': '', 'content': '{"result":7}'}
+    if not retain:
+        monkeypatch.setattr(OperatorLLMRequestUsage, 'from_value',
+                            lambda *args: pytest.fail('default managed CLI parsed unused usage'))
+    response = client.decode(request, record, reused=True)
+    assert json.loads(response.content) == {'result': 7}
+    assert response.metadata['reused'] is True
+    assert 'elapsed_s' not in response.metadata
+    assert (response.usage is not None) is retain
+    if transport == 'codex_exec':
+        assert ('usage' in response.metadata) is retain
+    asyncio.run(client.aclose())
+
+
+def test_managed_cli_private_cache_rejects_before_subprocess(tmp_path, fake_cli):
+    cli, capture = fake_cli
+    with pytest.raises(ValueError, match='single explicit HTTP journal'):
+        data.from_items([{'task': 'one', 'images': []}]).map_prompt(
+            'author', config=parse_prompt_pack(PACK), inputs=['task', 'images'], output='answer',
+            options={'codex_exec': {'bin': str(cli)},
+                     'sqlite_journal': {'path': str(tmp_path / 'private.sqlite')}})
+    assert not capture.exists() and not (tmp_path / 'private.sqlite').exists()

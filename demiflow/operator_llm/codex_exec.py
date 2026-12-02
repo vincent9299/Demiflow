@@ -27,7 +27,9 @@ from .response_records import record_response, record_failure, drain_records
 
 
 class CodexExecPromptClient:
-    def __init__(self, model, options, max_requests=None, *, native_journal=None):
+    def __init__(self, model, options, max_requests=None, *, native_journal=None, retain_call_output=True):
+        from .client import _checked_retention
+        self._retain_call_output = _checked_retention(retain_call_output)
         if set(options) - {'codex_exec', 'sqlite_journal', 'timeout_s', 'response_records'}:
             raise ValueError('Unknown Codex execution options')
         if native_journal is not None:
@@ -132,12 +134,16 @@ class CodexExecPromptClient:
             except (ValueError, TypeError):
                 malformed = True
         completed = [e for e in events if e.get('type') == 'turn.completed']
-        usage = completed[-1].get('usage') or {} if completed else {}
+        usage = (completed[-1].get('usage') or {} if completed else {}) if self._retain_call_output else None
         metadata = {'transport': 'codex_exec', 'model': request.model, 'model_source': 'requested',
                     'reasoning_effort': self.settings.get('reasoning_effort'),
                     'web_search': self.web_search,
-                    'elapsed_s': record['elapsed_s'], 'usage': usage, 'reused': reused,
+                    'reused': reused,
                     'exit_code': record['exit_code'], 'execution_status': record['status']}
+        if self._retain_call_output:
+            metadata['usage'] = usage
+            if 'elapsed_s' in record:
+                metadata['elapsed_s'] = record['elapsed_s']
         if self.image_generation is not None:
             metadata['image_generation'] = self.image_generation
         if self.artifact_store:
@@ -164,7 +170,8 @@ class CodexExecPromptClient:
                 error = PromptResponseContractError('Cached Codex artifact is unavailable: ' + str(exc))
                 error.call = metadata
                 raise error from exc
-        return OperatorLLMResponse(record['content'], OperatorLLMRequestUsage.from_value(usage),
+        return OperatorLLMResponse(record['content'],
+                                   OperatorLLMRequestUsage.from_value(usage) if self._retain_call_output else None,
                                    endpoint='codex_exec', metadata=metadata)
 
     def lookup(self, request):
