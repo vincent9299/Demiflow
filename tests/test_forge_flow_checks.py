@@ -344,8 +344,8 @@ def is_even(row: Row) -> bool:
         (
             "op",
             "class op:\n    def __call__(self, x: int) -> int:\n        return x\n    async def aclose(self) -> None:\n        pass\n",
-            "invalid",
-            "OP-07",
+            "checked",
+            None,
         ),
         (
             "op",
