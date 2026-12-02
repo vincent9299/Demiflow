@@ -98,7 +98,7 @@ def test_decoder_separates_document_and_actual_payload_and_admits_before_parse(m
 def test_external_record_keeps_original_row_limit_above_document_workspace(monkeypatch, sidecar):
     from demiflow.execution.contracts.dataflow import ArtifactRef
     payload = ArtifactRef('b'*64, 32768, 'local', 'original-payload', 'application/octet-stream')
-    material = ArtifactRef('c'*64, 128, 'local', 'original-material', 'application/octet-stream')
+    material = ArtifactRef('c'*64, 128, 'local', 'c'*64, 'application/octet-stream')
     rec = Record('a'*64, {'offset': 4}, payload, None, payload.size_bytes, 0,
                  material_refs=(material,) if sidecar else ())
     b = bounds(max_row_bytes=65536, max_control_bytes=4096, max_resident_bytes=16384)
