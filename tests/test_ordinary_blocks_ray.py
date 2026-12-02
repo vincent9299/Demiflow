@@ -17,11 +17,12 @@ def test_actual_ray_ordinary_block_cold_resume_retains_original_prefix(tmp_path,
     from ordinary_blocks_business import slow_identity
 
     assert Path(ray.__file__).is_file() and not ray.is_initialized()
-    observed, blocks = [], []
+    observed, blocks, events = [], [], []
     original = DataflowExecution._handle_event
     def event(execution, value):
         result = original(execution, value)
         observed.append(execution._policy.provider)
+        events.append((value.kind, execution._policy.fusion, execution._policy.durability))
         if value.kind == 'data':
             blocks.append(value.payload['block']['row_count'])
         return result
@@ -43,8 +44,12 @@ def test_actual_ray_ordinary_block_cold_resume_retains_original_prefix(tmp_path,
                 ray.init(address='local', num_cpus=4, num_gpus=0, include_dashboard=False,
                     object_store_memory=100 * 1024**2, _temp_dir=directory)
                 with _use_executor(executor):
-                    proof.test_separate_real_workers_cold_resume_original_boundary_without_duplicate_rows(
-                        tmp_path, monkeypatch, 'ephemeral', 'thread', ack_index)
+                    try:
+                        proof.test_separate_real_workers_cold_resume_original_boundary_without_duplicate_rows(
+                            tmp_path, monkeypatch, 'ephemeral', 'thread', ack_index)
+                    except BaseException as error:
+                        error.add_note('Actual provider/block/policy events: ' + repr((observed, blocks, events)))
+                        raise
                 assert observed and set(observed) == {'ray_core'}
                 assert any(rows > 1 for rows in blocks)
                 assert not blocker.attempts
