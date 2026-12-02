@@ -16,8 +16,7 @@ from demiflow.execution.action_driver.dataflow import DataflowExecution
 from demiflow.execution.contracts.dataflow_codec import _thaw_json
 from demiflow.execution.hosts.devices import device_pool
 from demiflow.execution.hosts.managed_devices import physical_devices
-from demiflow.execution.pipeline.local_kernel import local_execution
-from demiflow.execution.pipeline.run_context import RunContext
+from demiflow.execution.pipeline.run_context import ExecutionConfig, RunContext
 from demiflow.lance.model import LanceWriteSpec
 from runtime_v3_managed_http_scenarios import managed_fixture, events, _SERVER
 from test_runtime_v3_physical_gpu import physical_gpu, _idle_physical_gpu, _smi
@@ -52,7 +51,7 @@ _CUDA_WORK = '''
 '''
 
 
-def _cpu_media(row, *, paths, root, overlap):
+def _cpu_media(row, *, root, overlap):
     import hashlib
     import json
     import os
@@ -62,10 +61,8 @@ def _cpu_media(row, *, paths, root, overlap):
     from PIL import Image
     if os.environ.get('CUDA_VISIBLE_DEVICES') != '':
         raise RuntimeError('CPU media worker inherited a CUDA device')
-    n = row['id']
-    path = paths[n]
-    if int(Path(path).stem) != n:
-        raise RuntimeError('E1 source ID differs from its fixed media member')
+    path = row['path']
+    n = int(Path(path).stem)
     directory = Path(root)
     first = True
     if overlap:
@@ -130,11 +127,15 @@ def test_sixteen_media_eight_partitions_one_physical_model(
     fixture['service'].gpus = (next(i for i, item in enumerate(physical_devices())
                                   if item['uuid'] == selected['uuid']),)
     fixture['service'].startup_timeout_s = 30
+    # The generic CPU HTTP fixture's 0.5 seconds can expire while CUDA's
+    # interpreter teardown is still alive. Keep a finite GPU teardown window
+    # inside the original five-second run cancellation grace.
+    fixture['service'].shutdown_timeout_s = 3
     fixture['expected_uuid'] = selected['uuid']
     monkeypatch.setenv('CUDA_DEVICE_ORDER', 'PCI_BUS_ID')
     evidence = {'mode': mode, 'run_memory': memory, 'service_rss': 2*1024**3,
                 'hardware_uuid': selected['uuid'], 'work_started': [], 'charged_samples': [],
-                'confirmed_phases': [], 'media': [{'path': path,
+                'service_shutdown_s': 3, 'confirmed_phases': [], 'media': [{'path': path,
                     'sha256': hashlib.sha256(Path(path).read_bytes()).hexdigest()}
                     for path in fixed_media]}
     prepare, handle = DataflowExecution.prepare, DataflowExecution._handle_event
@@ -234,15 +235,14 @@ def test_sixteen_media_eight_partitions_one_physical_model(
                 'memory_bytes': memory, 'max_rss_bytes': 2*1024**3,
                 'max_row_bytes': 65536, 'max_batch_bytes': 65536,
                 'timeout_s': 90, 'cancel_grace_s': 5,
-                'checkpoint_interval_ms': 60000, 'max_requests': 16}) as run, \
-                local_execution(workers=20, partitions=8, batch_rows=1, block_size=1,
+                'checkpoint_interval_ms': 60000, 'max_requests': 16},
+                execution=ExecutionConfig(workers=20, partitions=8, batch_rows=1, block_size=1,
                     worker_mode='process', memory_bytes=memory,
-                    native_resources={'max_rss_bytes': 2*1024**3}):
-            # range owns eight finite split cursors; the sealed CPU callable
-            # maps each of the sixteen IDs to the same immutable media table.
-            dataset = data.range(16).map(
-                _cpu_media, fn_kwargs={'paths': fixed_media, 'root': str(tmp_path),
-                                      'overlap': mode == 'overlap'},
+                    native_resources={'max_rss_bytes': 2*1024**3})) as run:
+            # The original RunContext configuration fixes eight logical split
+            # cursors over the same sixteen immutable media paths in both runs.
+            dataset = data.from_items([{'path': path} for path in fixed_media]).map(
+                _cpu_media, fn_kwargs={'root': str(tmp_path), 'overlap': mode == 'overlap'},
                 backend_options={'ray': {'worker_resources': {'memory_bytes': 96*1024**2}}})
             dataset = dataset.map_embeddings(model=fixture['model'], inputs={'text': 'text'},
                 batch_size=1, concurrency=1, max_requests=16, service=fixture['service'],
