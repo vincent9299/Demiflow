@@ -1328,8 +1328,15 @@ class WorkerGraphRunner:
                     occurrence=producer.occurrence_id, sequence=self._terminal_rows, bounds=self.bounds)
                 size = pa.ipc.get_record_batch_size(packed) + len(packed.schema.serialize()) + 8
                 if size <= size_limit:
-                    break
-                if count == 1:
+                    from .arrow_output import native_arrow_records
+                    try:
+                        native = native_arrow_records(packed, schema_ref=self._terminal_schema_ref,
+                            bounds=self.bounds, admit=lambda size: self._frame_call(admit_workspace, size, self.bounds))
+                        break
+                    except DataflowError as error:
+                        if error.code != 'BUDGET_EXCEEDED' or count == 1:
+                            raise
+                elif count == 1:
                     raise DataflowError('BUDGET_EXCEEDED', 'terminal Arrow row exceeds admitted transfer bytes')
                 count //= 2
             # Only one leased IPC leaf may await acknowledgement. Cursor movement
@@ -1347,13 +1354,31 @@ class WorkerGraphRunner:
             first = self._terminal_rows
             ref = self._terminal_blocks.append_arrow_batch(packed)
             self._terminal_rows, self._terminal_bytes = self._terminal_blocks.rows, self._terminal_blocks.bytes
-            delivery = self.e._next_operation_id('terminal')
-            with self._condition:
-                self._credits[delivery] = (None, None)
-            self._send('terminal', {'delivery_id': delivery, 'producer_partition': self.partition,
-                'result_batch': _artifact_json(ref), 'rows': count, 'sequence': first,
-                'schema_ref': _artifact_json(self._terminal_schema_ref)})
-            self._terminal_delivery_sequence = first + count
+            if native is None:
+                delivery = self.e._next_operation_id('terminal')
+                with self._condition:
+                    self._credits[delivery] = (None, None)
+                self._send('terminal', {'delivery_id': delivery, 'producer_partition': self.partition,
+                    'result_batch': _artifact_json(ref), 'rows': count, 'sequence': first,
+                    'schema_ref': _artifact_json(self._terminal_schema_ref)})
+                self._terminal_delivery_sequence = first + count
+            else:
+                # The durable leaf owns the checkpoint/result root; live
+                # consumption borrows these same calculated Arrow buffers.
+                offset, prefix = 0, len(native)
+                while offset < len(native):
+                    try:
+                        self._publish_records(native[offset:offset + prefix], edge=None, spec=None,
+                            target=None, delivery=None, first_sequence=None, last_sequence=None,
+                            output_releases=())
+                    except DataflowError as error:
+                        split = error.context.get('delivery_split_at')
+                        if error.code != 'CAPACITY_PENDING' or not isinstance(split, int) or not 0 < split < prefix:
+                            raise
+                        prefix = split
+                        continue
+                    offset += prefix
+                    prefix = min(prefix, len(native) - offset)
             self._note_input(terminal_occurrence, count)
             self._metrics[terminal_occurrence]['rows_output'] += count
             self._dirty_metrics.add(terminal_occurrence)
@@ -2024,7 +2049,7 @@ class WorkerGraphRunner:
                    'target_partition': target, 'edge_id': edge.edge_id if edge else None,
                    'route_epoch': spec.route_epoch if spec is not None else TERMINAL_ROUTE_EPOCH,
                    'first_route_sequence': first_sequence if spec is not None else self._terminal_delivery_sequence,
-                   'last_route_sequence': last_sequence if spec is not None else self._terminal_delivery_sequence}
+                   'last_route_sequence': last_sequence if spec is not None else self._terminal_delivery_sequence + row_count - 1}
         from demiflow.execution.contracts.dataflow import TransferBlock
         from demiflow.execution.contracts.dataflow_codec import encode_wire
         key = None
@@ -2116,7 +2141,7 @@ class WorkerGraphRunner:
             self._remember_checkpoint_block(payload, output=True)
         self._send('terminal' if edge is None else 'data', payload)
         if spec is None:
-            self._terminal_delivery_sequence += 1
+            self._terminal_delivery_sequence += row_count
         else:
             self._transport_tails[(edge.edge_id, target)] = last_sequence
 
