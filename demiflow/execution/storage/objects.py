@@ -214,6 +214,22 @@ class RunArtifactStore:
         view.__dict__.pop('_arrow_payload_cache', None)
         return view
 
+    def artifact(self, command: ArtifactCommand):
+        """Forward through this view's original authority without reopening it.
+
+        Closing a writer stops new growth and ownership. Existing publication
+        settlement and cleanup keep their original reservation and may finish;
+        the journal still authenticates every phase, owner and fixed purpose.
+        """
+        if type(command) is not ArtifactCommand:
+            raise DataflowError('INVALID_CONTRACT', 'Artifact control needs the original command value')
+        if self._readonly:
+            raise DataflowError('FENCED', 'Historical artifact store has no mutation authority')
+        if command.kind not in {'inspect', 'settle_staging', 'release_staging',
+                                'unpin', 'release_closure', 'retire_scope'}:
+            self._check_writer_open()
+        return self._journal.artifact(command)
+
     def _check_writer_open(self):
         parent = getattr(self, '_writer_parent', None)
         if self._writer_closed or (parent is not None and parent._writer_closed):
@@ -532,7 +548,7 @@ class RunArtifactStore:
         size = 0
         try:
             try:
-                self._journal.artifact(ArtifactCommand(operation_id, 'begin_staging', None, self.store_id, reserved))
+                self.artifact(ArtifactCommand(operation_id, 'begin_staging', None, self.store_id, reserved))
             except RecoveryContractError:
                 # A native transaction rejection is a definite non-admission.
                 # Transport/unknown failures retain the inode for reconciliation.
@@ -553,7 +569,7 @@ class RunArtifactStore:
                             # Admission precedes every write beyond the owned extent.
                             # Do not reserve an entire source/spill ceiling up front.
                             from demiflow.execution.storage.staging import grow_staging
-                            reserved = grow_staging(self._journal, operation_id,
+                            reserved = grow_staging(self, operation_id,
                                 reserved=reserved, required=size, maximum=max_bytes,
                                 spill_budget=self._bounds.max_spill_bytes)
                         with memoryview(chunk) as view:
@@ -581,7 +597,7 @@ class RunArtifactStore:
                     _sync_directory(self._staging)
                 if begun and not prepared:
                     try:
-                        self._journal.artifact(ArtifactCommand(identity([operation_id, 'release']),
+                        self.artifact(ArtifactCommand(identity([operation_id, 'release']),
                             'release_staging', None, operation_id, 0))
                         settled = True
                     except BaseException:
@@ -598,7 +614,7 @@ class RunArtifactStore:
         from .staging import staging_paths
         if staging != staging_paths(self._root, self.store_id, operation_id)[1]:
             raise DataflowError('FENCED', 'Artifact publication differs from the owned staging path')
-        self._journal.artifact(ArtifactCommand(identity([operation_id, 'prepare']),
+        self.artifact(ArtifactCommand(identity([operation_id, 'prepare']),
             'prepare_staging', ref, operation_id, ref.size_bytes))
         target = self._object_path(ref)
         try:
@@ -611,7 +627,7 @@ class RunArtifactStore:
         _sync_directory(self._objects)
         staging.unlink()
         _sync_directory(self._staging)
-        self._journal.artifact(ArtifactCommand(identity([operation_id, 'settle']),
+        self.artifact(ArtifactCommand(identity([operation_id, 'settle']),
             'settle_staging', ref, operation_id, ref.size_bytes))
 
     @store_iterator
@@ -709,6 +725,7 @@ class RunArtifactStore:
 
     @store_operation
     def retain(self, ref: ArtifactRef, *, owner: str) -> None:
+        self._check_writer_open()
         from .lease import shared_access
         with self.file_slots(self.READ_FILES), shared_access(self._root, self._lease_identity, require_protocol=self._protocol_required) as root_lease:
             try:
@@ -750,6 +767,7 @@ class RunArtifactStore:
     @store_operation
     def retain_observed(self, ref, *, owner, observe, chunk_bytes):
         """Share the existing pin's checksum pass with a bounded content observer."""
+        self._check_writer_open()
         from .lease import shared_access
         try:
             with self.file_slots(self.READ_FILES), shared_access(self._root, self._lease_identity,
@@ -780,7 +798,7 @@ class RunArtifactStore:
         identifier(owner)
         self._object_path(ref)
         operation_id = hashlib.sha256(("pin:" + _pin_identity(ref, owner)).encode()).hexdigest()
-        self._journal.artifact(ArtifactCommand(operation_id=operation_id, kind="pin", ref=ref,
+        self.artifact(ArtifactCommand(operation_id=operation_id, kind="pin", ref=ref,
                                                owner=owner, size_bytes=ref.size_bytes))
 
     @store_operation
@@ -802,7 +820,7 @@ class RunArtifactStore:
         identifier(owner)
         self._object_path(ref)
         operation_id = identity([kind, asdict(ref), owner, None])
-        return self._journal.artifact(ArtifactCommand(operation_id, kind, ref, owner, 0))
+        return self.artifact(ArtifactCommand(operation_id, kind, ref, owner, 0))
 
     @store_operation
     def release(self, ref: ArtifactRef, *, owner: str) -> None:
@@ -812,7 +830,7 @@ class RunArtifactStore:
         identifier(owner)
         self._object_path(ref)
         operation_id = hashlib.sha256(("unpin:" + _pin_identity(ref, owner)).encode()).hexdigest()
-        self._journal.artifact(ArtifactCommand(operation_id=operation_id, kind="unpin", ref=ref,
+        self.artifact(ArtifactCommand(operation_id=operation_id, kind="unpin", ref=ref,
                                                owner=owner, size_bytes=ref.size_bytes))
 
     @store_operation

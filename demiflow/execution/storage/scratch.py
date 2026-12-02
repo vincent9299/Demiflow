@@ -51,11 +51,12 @@ class KernelScratch:
             slots.__exit__(None,None,None)
 
     def _open(self):
+        self.store._check_writer_open()
         original = getattr(self.store._journal, 'program_scratch_identity', lambda: None)()
         self.lease = StagingLease.create(self.owner, original_program_owner=original)
         try:
             self.reserved = min(65536, self.maximum)
-            self.store._journal.artifact(ArtifactCommand(self.operation, 'begin_staging',
+            self.store.artifact(ArtifactCommand(self.operation, 'begin_staging',
                 None, self.store.store_id, self.reserved))
             self.begun = True
             self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
@@ -98,6 +99,7 @@ class KernelScratch:
         original lease, physical close and promotion rules still settle it.
         Unknown authority replies remain charged and are never retried here.
         """
+        self.store._check_writer_open()
         self._check(0, 0)
         if type(required) is not int or required <= 0:
             raise DataflowError('INVALID_CONTRACT', 'Scratch capacity requires a positive integer')
@@ -105,12 +107,13 @@ class KernelScratch:
             raise DataflowError('BUDGET_EXCEEDED', 'Scratch capacity exceeds its original maximum')
         if required > self.reserved:
             from demiflow.execution.storage.staging import grow_staging
-            self.reserved = grow_staging(self.store._journal, self.operation,
+            self.reserved = grow_staging(self.store, self.operation,
                 reserved=self.reserved, required=required, maximum=self.maximum,
                 spill_budget=self.store._bounds.max_spill_bytes)
 
     @scratch_operation
     def write_at(self, offset, raw):
+        self.store._check_writer_open()
         if type(raw) is not bytes:
             raise TypeError('Scratch writes require bytes')
         self._check(offset, len(raw))
@@ -121,7 +124,7 @@ class KernelScratch:
             raise DataflowError('BUDGET_EXCEEDED', 'Kernel scratch exceeds max_spill_bytes')
         if end > self.reserved:
             from demiflow.execution.storage.staging import grow_staging
-            self.reserved = grow_staging(self.store._journal, self.operation,
+            self.reserved = grow_staging(self.store, self.operation,
                 reserved=self.reserved, required=end, maximum=self.maximum,
                 spill_budget=self.store._bounds.max_spill_bytes)
         view = memoryview(raw)
@@ -141,6 +144,7 @@ class KernelScratch:
     @scratch_operation
     def promote(self, *, digest, media_type):
         """Hand the exact staged inode to the existing immutable publication path."""
+        self.store._check_writer_open()
         self._check(0, 0)
         os.fsync(self.fd)
         ref = ArtifactRef(digest, self.size, self.store.store_id, digest, media_type)
@@ -193,7 +197,7 @@ class KernelScratch:
             self.path.unlink(missing_ok=True)
             _sync_directory(self.path.parent)
             if self.begun:
-                self.store._journal.artifact(ArtifactCommand(identity([self.operation, 'release']),
+                self.store.artifact(ArtifactCommand(identity([self.operation, 'release']),
                     'release_staging', None, self.operation, 0))
                 self.lease.remove()
         finally:

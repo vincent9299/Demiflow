@@ -407,6 +407,11 @@ class CheckpointArtifactPort:
         from dataclasses import replace
         if command.kind not in {'begin_staging', 'grow_staging', 'prepare_staging', 'settle_staging', 'release_staging'}:
             raise DataflowError('FENCED', 'Checkpoint storage view only admits original staging operations')
+        if (command.allocation_scope_id not in (None, self._scope)
+                or command.checkpoint_id not in (None, self._cut)
+                or command.checkpoint_capture_id not in (None, self._capture)
+                or command.scope_proposal is not None):
+            raise DataflowError('FENCED', 'Artifact command differs from its original checkpoint capture')
         return self._original.artifact(replace(command, allocation_scope_id=self._scope,
             checkpoint_id=self._cut, checkpoint_capture_id=self._capture))
 
