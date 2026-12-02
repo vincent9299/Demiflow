@@ -2484,27 +2484,40 @@ class WorkerGraphRunner:
             from demiflow.execution.contracts.dataflow import restore_buffer_block
             yield from restore_buffer_block(body.layout, body.buffers, owner=body.owner, bounds=self.bounds)
         elif format == 'record_frames':
-            from demiflow.execution.contracts.record_codec import admit_workspace
+            from demiflow.execution.contracts.record_codec import admit_workspace, metadata_bytes
+            import re
             # A live peer borrow already pays for this exact body through
             # _peer.retained_bytes. Artifact bytes and conversion copies have
             # their own owner here; no transport credit is returned early.
             body_bytes = 0 if body_is_retained else len(body)
-            if type(body) is not bytes:
-                self._frame_call(admit_workspace, 2 * len(body), self.bounds)
-                body = bytes(body)
-                body_bytes = len(body)
+            if type(body) not in (bytes, bytearray, memoryview) or (
+                    type(body) is memoryview and (not body.c_contiguous or body.ndim != 1 or body.itemsize != 1)):
+                raise DataflowError('INVALID_CONTRACT', 'Record transfer requires a contiguous byte buffer')
+            # The transport lends a view rooted in its original borrow. Scan
+            # it directly; copying the entire body would coexist with that
+            # still-live parent merely to extract one bounded frame.
+            newline = re.compile(b'\n') if type(body) is memoryview else None
             offset = 0
             while offset < len(body):
-                end = body.find(b'\n', offset)
+                match = newline.search(body, offset) if newline is not None else None
+                end = (-1 if match is None else match.start()) if newline is not None else body.find(b'\n', offset)
                 if end < 0:
                     raise DataflowError('CORRUPT_ARTIFACT', 'Transfer ends inside a record frame')
-                line = body[offset:end + 1]
+                if type(body) is bytes and offset == 0 and end + 1 == len(body):
+                    line = body
+                else:
+                    self._frame_call(admit_workspace, end + 1 - offset + 512, self.bounds,
+                                     _frame_retained=body_bytes)
+                    line = bytes(memoryview(body)[offset:end + 1])
                 raw, metadata = self._frame_call(decode_frame, line, self.bounds,
                                                  _frame_retained=body_bytes)
+                # The outer envelope is no longer needed when decoding its
+                # document. Keep only the original body and actual metadata.
+                del line, match
                 yield self._frame_call(decode_document, raw,
                     record_id=metadata['record_id'], sequence=metadata['sequence'],
-                    bounds=self.bounds, _frame_retained=body_bytes + (0 if line is body else len(line)))
-                del raw, metadata, line
+                    bounds=self.bounds, _frame_retained=body_bytes + metadata_bytes(metadata))
+                del raw, metadata
                 offset = end + 1
         else:
             raise DataflowError('INVALID_CONTRACT', 'Unknown prepared transfer format')
