@@ -97,13 +97,16 @@ class CommitCoordinator:
         adapters from its recorded intent; `_finish` still checks exact identity.
         Other callers retain the fixed sink set supplied for their native scope.
         """
-        facts = self.journal.execution_commits(self.action.action_id)
-        for fact in facts:
+        # The journal owns the 16-item indexed page and original 16384-commit
+        # bound. Preserve the public list result without retaining two histories.
+        result = []
+        for fact in self.journal.iter_execution_commits(self.action.action_id):
             if fact["status"] == "pending" or (skip_acked and fact["status"] == "acked"):
+                result.append(fact)
                 continue
             selected = sinks if select_sinks is None else select_sinks(fact, sinks)
-            self._finish(fact, selected, acknowledge)
-        return self.journal.execution_commits(self.action.action_id)
+            result.append(self._finish(fact, selected, acknowledge))
+        return result
 
     def inspect_completed(self, fact, sinks, *, inspect_state=True):
         """Read-only verification; never reacquires or uses a former owner lease.
@@ -111,11 +114,15 @@ class CommitCoordinator:
         Completion proofs are immutable. Missing bytes or inconsistent native
         states are integrity failures, never invitations to repair a done task.
         """
-        if fact['status'] != 'acked' or fact['prepared'] is None:
-            raise RecoveryContractError('Completion has inconsistent native commit state')
+        if (fact['status'] != 'acked' or fact['prepared'] is None
+                or fact['action_id'] != self.action.action_id
+                or fact['commit_id'] != identity([self.run.ref.run_id, self.action.action_id, fact['sequence']])):
+            raise RecoveryContractError('Completion has inconsistent native commit state or identity')
         context = self._context(fact['commit_id'])
-        if set(sinks) != set(fact['intent']['sinks']) or set(sinks) != set(fact['receipts']):
-            raise RecoveryContractError('Completion sink set differs')
+        if (set(sinks) != set(fact['intent']['sinks']) or set(sinks) != set(fact['receipts'])
+                or set(sinks) != set(fact['prepared']['sinks'])
+                or set(fact['prepared']['state']) != set(fact['intent']['states'])):
+            raise RecoveryContractError('Completion participant set differs')
         if fact['prepared'].get('raw_acquisitions'):
             raise RecoveryContractError('Retired queue acquisition history cannot be resumed')
         if inspect_state:
@@ -138,11 +145,20 @@ class CommitCoordinator:
 
     def _finish(self, fact, sinks, acknowledge, *, initial_dispatch=False):
         context = self._context(fact["commit_id"])
+        if (fact['action_id'] != self.action.action_id
+                or fact['commit_id'] != identity([self.run.ref.run_id, self.action.action_id, fact['sequence']])):
+            raise RecoveryContractError("Recovery commit belongs to a different action or sequence")
         if set(sinks) != set(fact["intent"]["sinks"]):
             raise RecoveryContractError("Recovery sink set differs")
         if bool(acknowledge is not None) != fact["intent"]["requires_ack"]:
             raise RecoveryContractError("Recovery source ACK contract differs")
+        if fact['status'] == 'acked':
+            return self.inspect_completed(fact, sinks)
         prepared = fact["prepared"]
+        if (prepared is None or set(prepared['sinks']) != set(sinks)
+                or not set(fact['receipts']) <= set(sinks)
+                or set(prepared['state']) != set(fact['intent']['states'])):
+            raise RecoveryContractError("Recovery participant set differs")
         if prepared.get('raw_acquisitions'):
             raise RecoveryContractError('Retired queue acquisition history cannot be resumed')
         refs = self._generation_state_refs(fact) if fact['status'] == 'acked' else None
