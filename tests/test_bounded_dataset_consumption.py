@@ -132,7 +132,7 @@ def test_retired_unconfirmed_consumption_is_rejected_before_driver(tmp_path, mon
         pytest.fail('retired action entered driver services')
 
     monkeypatch.setattr(dataflow, 'make_driver_services', fail_if_activated)
-    with pytest.raises(RecoveryContractError, match='start a new run'), RunContext.resume(
+    with pytest.raises(RecoveryContractError, match='only as an original confirmed result'), RunContext.resume(
             run_ref) as run, _local_execution(
                 workers=1, worker_mode='thread', temp_directory=str(tmp_path)):
         data.range(1).take_all(max_rows=1, max_bytes=65536)

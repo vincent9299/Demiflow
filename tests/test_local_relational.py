@@ -388,7 +388,7 @@ def test_wide_sort_writes_payload_once_across_merge_passes(
         budget = replace(base.bounds, max_resident_bytes=2 << 20, max_row_bytes=210000,
                          max_batch_bytes=1 << 20, max_spill_bytes=32 << 20)
         services = replace(base, bounds=budget, assignment=replace(base.assignment,
-            bounds=replace(budget, max_depth=512, max_control_bytes=1 << 20)))
+            bounds=replace(budget, max_depth=512)), sealed_bounds=replace(budget, max_depth=512))
         spec = make('KernelSpec', kind='SortOp', configuration={
             'keys':['k'], 'descending':False, 'wide_body_refs':True,
             'occurrence_id':'a'*64},

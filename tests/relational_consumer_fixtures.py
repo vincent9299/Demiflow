@@ -40,7 +40,7 @@ def run_lance_write(dataset, target):
     return LanceWriteReceipt.from_dict(native['data'])
 
 
-def execution_memory(original, *, graph_metadata_bytes=1 << 20):
+def execution_memory(original, *, graph_metadata_bytes=1 << 20, raw_window_bytes=65536 + 4):
     """Fund control separately; callers preserve explicit row/batch/state windows.
 
     Process bootstrap holds three 64KiB+4 raw carrier copies, seven 64KiB
@@ -49,7 +49,7 @@ def execution_memory(original, *, graph_metadata_bytes=1 << 20):
     The unchanged planner reserves one eighth of total memory for this owner.
     This is a finite fixture grant, not a promise that every graph fits it.
     """
-    control = 3 * (65536 + 4) + 7 * 65536 + 20 * 1024 + 64 * 1024
+    control = 3 * raw_window_bytes + 7 * 65536 + 20 * 1024 + 64 * 1024
     needed = 8 * (control + graph_metadata_bytes)
     rounded = ((needed + (1 << 20) - 1) // (1 << 20)) * (1 << 20)
     return max(original, rounded)

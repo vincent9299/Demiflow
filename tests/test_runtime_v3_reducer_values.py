@@ -77,9 +77,21 @@ def value_executor(request):
 
 
 @pytest.fixture
-def provider(value_executor):
+def provider(value_executor, monkeypatch):
     from demiflow.data.api import _use_executor
     name, executor = value_executor
+    if name == 'ray_core':
+        from relational_consumer_fixtures import execution_memory
+        from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES
+        from demiflow.execution.scheduler.driver_control import bind_run_control
+        raw_window = 2 * MAX_DOCUMENT_BYTES
+        # The old 32 MiB run total cannot fund three copies of Ray's original
+        # indivisible mailbox pull in its one-eighth control reservation.
+        with pytest.raises(DataflowError, match='Original control reservation'):
+            bind_run_control(None, capacity_bytes=LIMITS['memory_bytes'] // 8,
+                             raw_window_bytes=raw_window)
+        monkeypatch.setitem(LIMITS, 'memory_bytes', execution_memory(
+            LIMITS['memory_bytes'], raw_window_bytes=raw_window))
     with _use_executor(executor):
         yield name
 

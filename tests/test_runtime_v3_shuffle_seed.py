@@ -55,7 +55,7 @@ def _services(store, port, *, stop=lambda: None):
                     max_batch_bytes=32768, max_open_files=12, max_spill_bytes=16 << 20)
     return make('RuntimeServices', store=store, journal=port, check_stop=stop,
                 bounds=window, assignment=make('WorkerAssignment', bounds=replace(window,
-                    max_row_bytes=32768, max_batch_bytes=1 << 20, max_depth=512, max_control_bytes=1 << 20)))
+                    max_row_bytes=32768, max_batch_bytes=1 << 20, max_depth=512)))
 
 
 def _spec(*, version=True, occurrence='shuffle-a'):
@@ -458,7 +458,11 @@ def test_legacy_formula_and_old_sealed_configuration_remain_unchanged(tmp_path, 
             # Reload after the original coordinator has surrendered its lease.
             execution.close()
             patch.setattr(execution_module, 'lower_action', lambda *a, **k: pytest.fail('sealed plan was recompiled'))
-            reloaded = execution_module.DataflowExecution(execution._request, services=services)
+            # Closing the first driver closes its original writer/scratch scope.
+            # Reopen the same run through its normal service factory.
+            fresh = execution_module.make_driver_services(execution._action,
+                policy=services.policy, bounds=services.bounds)
+            reloaded = execution_module.DataflowExecution(execution._request, services=fresh)
             try:
                 assert reloaded.prepare() == execution._sealed
                 shuffle = next(n for n in reloaded._graph.nodes if n.kernel.kind == 'RandomShuffleOp')
