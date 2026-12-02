@@ -39,20 +39,12 @@
    "AggregateOp",
    "BoundMapOp",
    "Count",
-   "DatasourceSource",
-   "FileSource",
    "FitJobNode",
-   "ItemsSource",
-   "IterableSource",
    "KeyedSource",
-   "LanceSource",
    "MapBatchesOp",
    "MapOp",
-   "MaterializedSource",
    "NativeOperation",
    "PredictOp",
-   "RangeSource",
-   "SqlSource",
    "Sum",
    "UnionSource",
    "WriteOp"
@@ -174,6 +166,9 @@
     "execution/seal/plan.py",
     "execution/worker/dataflow_graph_runner.py"
    ],
+   "batch_format": [
+    "planning/dataflow_budget.py"
+   ],
    "batch_size": [
     "execution/journal/dataflow_authority.py",
     "execution/kernels/operator.py",
@@ -227,7 +222,8 @@
    "commit_scope": [
     "execution/action_driver/dataflow.py",
     "execution/compiler_support/dataflow_native.py",
-    "execution/outputs/write_operator.py"
+    "execution/outputs/write_operator.py",
+    "planning/dataflow_budget.py"
    ],
    "completion_barrier": [
     "execution/action_driver/dataflow.py",
@@ -244,6 +240,7 @@
     "execution/operator_bindings/checkpoint.py",
     "planning/dataflow_budget.py",
     "planning/dataflow_compile.py",
+    "planning/dataflow_configuration.py",
     "planning/dataflow_finite_fusion.py",
     "planning/dataflow_fusion.py",
     "planning/dataflow_graph_adapter.py",
@@ -352,7 +349,6 @@
    ],
    "input_carrier": [
     "execution/action_driver/dataflow.py",
-    "execution/outputs/sinks.py",
     "execution/worker/dataflow_graph_runner.py",
     "planning/dataflow_configuration.py",
     "planning/dataflow_fusion.py",
@@ -404,6 +400,7 @@
     "execution/operator_bindings/dataflow_prompt_service.py"
    ],
    "material_output": [
+    "execution/kernels/dataflow.py",
     "execution/operator_bindings/work.py",
     "execution/worker/checkpoint_budget.py",
     "planning/dataflow_configuration.py",
@@ -492,12 +489,15 @@
    ],
    "output_carrier": [
     "execution/kernels/relational.py",
+    "planning/dataflow_budget.py",
     "planning/dataflow_configuration.py"
    ],
    "output_ref": [
     "execution/kernels/dataflow.py",
     "execution/kernels/operator.py",
-    "execution/outputs/write_projection.py"
+    "execution/outputs/write_projection.py",
+    "planning/dataflow_budget.py",
+    "planning/dataflow_place.py"
    ],
    "outputs": [
     "execution/kernels/operator.py"
@@ -570,6 +570,7 @@
     "execution/operator_bindings/work.py"
    ],
    "response_format": [
+    "execution/compiler_support/dataflow_native.py",
     "execution/operator_bindings/dataflow_models.py"
    ],
    "right_on": [
@@ -647,7 +648,6 @@
     "execution/kernels/operator.py",
     "execution/seal/plan.py",
     "execution/worker/checkpoint_budget.py",
-    "planning/dataflow_compile.py",
     "planning/dataflow_configuration.py",
     "planning/dataflow_finite_fusion.py",
     "planning/dataflow_fusion.py",
@@ -664,8 +664,10 @@
     "execution/outputs/write_projection.py"
    ],
    "target_kind": [
+    "execution/action_driver/dataflow.py",
     "execution/action_driver/fit.py",
     "execution/outputs/write_batches.py",
+    "execution/outputs/write_operator.py",
     "planning/dataflow_compile.py"
    ],
    "target_num_rows_per_block": [
@@ -719,7 +721,10 @@
    ],
    "write_selection": [
     "execution/kernels/operator.py",
-    "execution/outputs/write_operator.py"
+    "execution/outputs/write_batches.py",
+    "execution/outputs/write_operator.py",
+    "planning/dataflow_budget.py",
+    "planning/dataflow_place.py"
    ]
   },
   "written": {
@@ -765,6 +770,9 @@
    "hard_timeout": [
     "planning/dataflow_compile.py"
    ],
+   "input_carrier": [
+    "planning/dataflow_budget.py"
+   ],
    "integer_aggregate_blocks": [
     "planning/dataflow_compile.py"
    ],
@@ -792,6 +800,9 @@
    ],
    "occurrence_id": [
     "planning/dataflow_compile.py"
+   ],
+   "output_carrier": [
+    "planning/dataflow_budget.py"
    ],
    "payload_columns": [
     "planning/dataflow_compile.py"
@@ -855,7 +866,7 @@
   "input_finite_complete": "finite = kind in _FINITE_COMPLETE_KINDS or name in {\"left\", \"right\"}",
   "native_batch_membership": "if self._spec.kind in KINDS or self._fixed_write_batch:",
   "needs_instance": "if self._spec.kind in _INSTANCE_KINDS or self._spec.configuration.get('write_selection'):",
-  "task_scoped": "if kernel.kind in TASK_KINDS and not kernel.configuration.get('streaming_map'):"
+  "task_scoped": "return (kind in TASK_KINDS and not configuration.get('streaming_map')\n            and type(concurrency) is int and concurrency == 1)"
  },
  "differences": {
   "ordering_kinds_runtime_minus_compiler": [

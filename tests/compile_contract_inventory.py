@@ -193,7 +193,9 @@ PREDICATES = (
      lambda t, kind: kind in t['runtime.batch_membership_kinds']),
     ('layout_preserving', TERMINAL_BLOCKS, "preserving = kinds_with('keeps_layout')",
      lambda t, kind: kind in t['runtime.layout_preserving_kinds']),
-    ('task_scoped', COMPILER, "if kernel.kind in TASK_KINDS and not kernel.configuration.get('streaming_map'):",
+    ('task_scoped', 'planning/dataflow_configuration.py',
+     "return (kind in TASK_KINDS and not configuration.get('streaming_map')\n"
+     "            and type(concurrency) is int and concurrency == 1)",
      lambda t, kind: kind in t['runtime.task_kinds']),
     ('input_finite_complete', COMPILER, 'finite = kind in _FINITE_COMPLETE_KINDS or name in {"left", "right"}',
      lambda t, kind: kind in t['compiler.finite_complete_kinds']),
