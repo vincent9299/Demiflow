@@ -135,8 +135,8 @@ async def test_operator_uses_slot_endpoint_and_journals_remain_row_local(tmp_pat
         nonlocal active,peak
         active+=1; peak=max(peak,active); urls.append(str(request.url)); await asyncio.sleep(.03); active-=1
         return httpx.Response(200,json={'answers':{'match':{'type':'noul','noul':.75}}})
-    def create(model,options):
-        client=AsyncOperatorLLMClient(model,options)
+    def create(model,options,**binding):
+        client=AsyncOperatorLLMClient(model,options,**binding)
         client.client=httpx.AsyncClient(transport=httpx.MockTransport(handle)); client.configure_capacity=lambda _:None
         return client
     monkeypatch.setattr(module,'create_async_operator_llm_client',create)

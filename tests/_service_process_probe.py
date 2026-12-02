@@ -22,7 +22,7 @@ def install(monkeypatch=None):
                 os.write(descriptor, raw)
             finally:
                 os.close(descriptor)
-            polls = os.environ.get('DEMIFLOW_TEST_SERVICE_POLL_EVENTS')
+            polls = kwargs.get('env', {}).get('DEMIFLOW_TEST_SERVICE_POLL_EVENTS') or os.environ.get('DEMIFLOW_TEST_SERVICE_POLL_EVENTS')
             if polls:
                 original_poll = process.poll
                 def poll(*args, **kwargs):

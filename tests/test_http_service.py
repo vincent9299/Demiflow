@@ -76,7 +76,7 @@ def test_generic_service_refuses_occupied_port_without_killing_owner(managed):
 
 def test_generic_service_cancelled_startup_cleans_process(managed):
     spec=declaration(managed)
-    spec.command=(sys.executable,'-c','import time;time.sleep(30)')
+    spec.command=(sys.executable,'-c','# '+str(spec.root/'server.py')+'\nimport time;time.sleep(30)')
     async def use():
         owner=spec.bind()
         pending=asyncio.create_task(owner.ensure_ready())
@@ -90,7 +90,7 @@ def test_generic_service_cancelled_startup_cleans_process(managed):
 
 def test_cancelled_context_entry_cleans_without_explicit_close(managed):
     spec = declaration(managed)
-    spec.command = (sys.executable, '-c', 'import time;time.sleep(30)')
+    spec.command = (sys.executable, '-c', '# '+str(spec.root/'server.py')+'\nimport time;time.sleep(30)')
     async def use():
         owner = spec.bind()
         async def enter():

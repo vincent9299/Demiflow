@@ -14,7 +14,8 @@ from demiflow.services.request_limits import RequestGate
 
 def test_shared_start_uses_real_instance_task_owner_after_first_waiter_cancels():
     from demiflow.execution.kernels.async_instance import AsyncInstance, _CALLBACK_WORK, _CallbackWork
-    instance=AsyncInstance(lambda value:value, SimpleNamespace(bounds=SimpleNamespace(timeout_ms=5000)))
+    instance=AsyncInstance(lambda value:value, SimpleNamespace(
+        bounds=SimpleNamespace(timeout_ms=5000),check_stop=lambda:None))
     async def exercise():
         started, release=asyncio.Event(),asyncio.Event()
         observed=[]
@@ -157,3 +158,31 @@ async def test_waiting_sender_holds_no_local_rate_ticket_or_service_slot(blocked
         assert len(requests)==1 and gate.active==0 and not sender.pending_close
     await control.detach()
     assert not control._shares and not control._permits
+
+
+def test_same_endpoint_requires_original_replica_identity():
+    from demiflow.execution.contracts.request_shares import RequestPolicyDeclaration,RequestResourceDeclaration,QuotaLimit
+    from demiflow.execution.journal.request_shares import RequestShareState
+    from demiflow.execution.operator_bindings.http_request_route import HttpRequestRoute
+    from demiflow.services.sender_requests import SenderRequestAccess,SenderRequestControl
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from test_runtime_v3_request_shares import authority,binding
+    bounds=authority()._bounds
+    state=RequestShareState(run_id='run',fence='fence',quota_epoch=1,bounds=bounds,
+        policies={'p':RequestPolicyDeclaration(services=('one','two'))},
+        resources={name:RequestResourceDeclaration('replica',name,endpoint='https://native.example/v1',
+            limit=QuotaLimit(2)) for name in ('one','two')})
+    worker=binding(state,'worker',policies=('p',));state.register_sender(worker)
+    journal=SimpleNamespace(request_share_sender=lambda:(worker.sender_id,state.quota_epoch),
+        bind_request_share_receiver=lambda callback:None,bind_request_share_wakeup=lambda callback:None)
+    control=SenderRequestControl(journal,'run',state.keys.bindings,bounds)
+    route=HttpRequestRoute(control,SenderRequestAccess(lambda:None,lambda value:None,lambda value:None),
+        'p',select_resources=False)
+    request=dict(origin='https://native.example',path='/v1/models',credentials={},other_auth=False,
+        interface=None,proxy=None)
+    with pytest.raises(DataflowError,match='unambiguous'):route.for_request(request)
+    assert route.for_request(request,resource_id='two')[0][0].replica=='two'
+    with pytest.raises(DataflowError,match='declared endpoint'):
+        route.for_request({**request,'origin':'https://another.example'},resource_id='two')
+    with pytest.raises(DataflowError,match='declared endpoint'):
+        route.for_request(request,resource_id='missing')

@@ -54,7 +54,7 @@ class _RequestReservation:
 
     async def __aenter__(self):
         if self.used: raise RuntimeError('Request reservation already consumed')
-        self.gate.check()
+        await self.gate.wait_ready()
         self.used = True
         gate = self.gate
         gate.next_start = time.monotonic() + gate.interval_s
@@ -102,7 +102,8 @@ class RequestGate:
         service slot, rate ticket or local active count is held during this wait.
         """
         while not self._ready(deadline=deadline):
-            delay = min(.02, max(.001, self.next_start - time.monotonic()))
+            delay = (.02 if self.active >= getattr(self, 'capacity', self.concurrency)
+                     else min(.02, max(.001, self.next_start-time.monotonic())))
             if deadline is not None:
                 delay = min(delay, max(0, deadline-time.monotonic()))
             await asyncio.sleep(delay)
