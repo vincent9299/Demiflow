@@ -141,6 +141,15 @@ def business_sources(kind, value, *, discovery=PROJECT_IMPORTS):
         _add_declared_members(value.target, sources)
     elif kind == 'source':
         sources = business_dependency_modules(LogicalPlan(()), source=value, discovery=discovery)
+    elif kind in ('aggregate', 'sink'):
+        # These declarations carry business classes, method globals and
+        # captured factories just like a callable. Seed the same bounded,
+        # passive walk; do not invent a second dependency discovery policy.
+        roots = value if kind == 'aggregate' and type(value) is tuple else (value,)
+        sources = business_dependency_modules(LogicalPlan(()), declaration_roots=roots,
+                                              discovery=discovery)
+        for root in roots:
+            _add_declared_members(root, sources)
     else:
         sources = {}
     # A package initializer executes before its member; pin it as actual code.
@@ -969,7 +978,7 @@ def _ast_import_dependencies(module_name: str, path: Path, *, discovery=PROJECT_
     return tuple(discovered)
 
 
-def business_dependency_modules(plan, *, source=None, discovery=PROJECT_IMPORTS):
+def business_dependency_modules(plan, *, source=None, discovery=PROJECT_IMPORTS, declaration_roots=()):
     """Transitive closure of business modules a plan's pure UDF maps import.
 
     ``describe`` binds a UDF's own source/bytecode/closure but never ``__globals__``,
@@ -1039,6 +1048,12 @@ def business_dependency_modules(plan, *, source=None, discovery=PROJECT_IMPORTS)
     # through cells + composite state and seed the SAME module BFS (unchanged).
     for function in by_value_udfs():
         pending.extend(_by_value_business_modules(function, discovery=discovery))
+    if type(declaration_roots) is not tuple or len(declaration_roots) > _DEP_MAX_NODES:
+        raise RecoveryContractError('Program dependency roots exceed the original declaration budget')
+    if declaration_roots:
+        # One walk keeps the original aggregate function/value budget shared
+        # by all declared members and handles instance/class cycles once.
+        pending.extend(_by_value_business_modules(declaration_roots, discovery=discovery))
     # Source side of gap④: a native source's reducer/factory imports business
     # helpers through its own __globals__/captures, which describe(source) never
     # walks. Same roots, same by-reference split, same BFS and budgets.
