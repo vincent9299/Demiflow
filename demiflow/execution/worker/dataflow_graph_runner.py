@@ -177,9 +177,11 @@ class WorkerGraphRunner:
             else:
                 reader.batch_carrier = carrier
                 reader._shared_frame_call = self._frame_call
-        self._park_mode = (any(e.mode == 'durable_incremental' for e in physical.exchanges)
-            and sum(s.resident_bytes * s.replica_target for s in physical.stages)
-                + physical.residency.control_reserved_bytes > self.bounds.max_resident_bytes)
+        # Global resident-group selection belongs to 03/07. This work's
+        # narrowed codec grant cannot prove that other stages are absent.
+        # The original authenticated park_policy installs a real whole-phase
+        # handoff before resume; chunk work keeps its own finite-input bounds.
+        self._park_mode = False
         # Pause before reading a record that cannot be retained while the next
         # resident group is absent. Expansion inside one invocation is separately
         # rejected if it cannot fit the actual channel credit window.
