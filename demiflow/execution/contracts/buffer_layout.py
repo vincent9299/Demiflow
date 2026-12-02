@@ -400,6 +400,9 @@ class BufferBlock:
         if self.resident_bytes < retained_buffer_bytes(self.buffers):
             _fail('native resident bytes omit retained buffers')
         object.__setattr__(self, 'layout', _freeze_json(thaw_json(self.layout), 'BufferBlock.layout'))
+        # This immutable validated descriptor already has its bounded encoding.
+        # Native row measurement must not re-encode it for every row/clone.
+        object.__setattr__(self, '_layout_resident_bytes', 3 * len(layout_bytes(self.layout)))
 
 
 def _foreign(view, owner):
@@ -542,13 +545,18 @@ def borrow_record(record, *, owner):
         attach = None
 
 
-def native_row_shape(row, maximum, *, depth=0, count=None):
-    """Measure the original tagged codec from layout, without reading bytes leaves."""
+def native_row_shape(row, maximum, *, depth=0, count=None, need="all"):
+    """Measure validated layout facts without materializing native payload leaves."""
     import sys
     from .record_codec import _typed_shape, _json_shape, _string_size, _decode_value, mapped_row_bytes
     from .dataflow import thaw_json
-    if type(row) is not BufferRowRef:
-        _fail('native measurement requires a validated row view')
+    if type(row) is not BufferRowRef or need not in ('native', 'encoded', 'typed', 'all'):
+        _fail('native measurement requires a validated row view and measurement need')
+    native = (sys.getsizeof(row) + row.block.resident_bytes + row.block._layout_resident_bytes
+              if need in ('native', 'all') else None)
+    if need == 'native':
+        return None, native, None
+    temporary = need in ('typed', 'all')
     count = [0] if count is None else count
     def measure(index, level):
         count[0] += 1
@@ -556,41 +564,46 @@ def native_row_shape(row, maximum, *, depth=0, count=None):
             _fail('native measurement exceeds structural bounds', budget=True)
         node = row.block.layout['values'][index]
         kind = node['kind']
+        tree = None
         if kind == 'scalar':
-            size, _, tree = _typed_shape(_decode_value(thaw_json(node['value'])), maximum, depth=level, count=count)
+            size, _, tree = _typed_shape(_decode_value(thaw_json(node['value'])), maximum,
+                depth=level, count=count, need='typed' if temporary else 'encoded')
         elif kind == 'bytes':
             encoded = 4 * ((node['length'] + 2) // 3)
-            size, tree = 20 + encoded, 320 + encoded
+            size = 20 + encoded
+            if temporary: tree = 320 + encoded
         elif kind == 'ndarray':
             import numpy as np
             length = math.prod(node['shape']) * np.dtype(node['dtype']).itemsize
             size = _json_shape(dict(t='numpy_array', dtype=node['dtype'], shape=node['shape'], v=''), maximum)[0]
             size += 4 * ((length + 2) // 3)
-            tree = 256 + size + length
+            if temporary: tree = 256 + size + length
         elif kind == 'mapping':
             size, tree = mapping(node['fields'], level)
         elif kind in ('list', 'tuple'):
-            size, tree = 15 + len(kind) + max(0, len(node['items']) - 1), 320 + 16 * len(node['items'])
+            size = 15 + len(kind) + max(0, len(node['items']) - 1)
+            if temporary: tree = 320 + 16 * len(node['items'])
             for item in node['items']:
                 child_size, child_tree = measure(item, level + 1)
-                size, tree = size + child_size, tree + child_tree
+                size += child_size
+                if temporary: tree += child_tree
         elif kind == 'arrow_element':
             import pyarrow as pa
             array = _value(row.block, node['array_index'])
             batch = pa.record_batch([array], names=['value'])
             size = mapped_row_bytes(batch, node['row_index'], maximum) - 21 - _string_size('value')
-            tree = 256 + 2 * size
+            if temporary: tree = 256 + 2 * size
         else:
             _fail('an Arrow array must be addressed through its row element')
         if size > maximum:
             _fail('encoded native row exceeds original byte budget', budget=True)
         return size, tree
     def mapping(fields, level):
-        size, tree = 18 + max(0, len(fields) - 1), 320 + 16 * len(fields)
+        size, tree = 18 + max(0, len(fields) - 1), 320 + 16 * len(fields) if temporary else None
         for key, index in fields:
             child_size, child_tree = measure(index, level + 1)
             size += 3 + _string_size(key) + child_size
-            tree += 80 + child_tree
+            if temporary: tree += 80 + child_tree
             if size > maximum:
                 _fail('encoded native row exceeds original byte budget', budget=True)
         return size, tree
@@ -599,7 +612,6 @@ def native_row_shape(row, maximum, *, depth=0, count=None):
               if row.field_map is not None else row._fields())
     try:
         size, tree = mapping(fields, depth)
-        native = sys.getsizeof(row) + row.block.resident_bytes + 3 * len(layout_bytes(row.block.layout))
         return size, native, tree
     finally:
         measure = mapping = None

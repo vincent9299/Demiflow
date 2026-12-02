@@ -770,6 +770,18 @@ class MaterialOutput:
         validate_record_material_refs(self.material_refs)
 
 
+class _RecordBodyFacts:
+    """Lazy measurements owned only by an engine-frozen Record body.
+
+    These are sizes, never encoded data, resource grants or shell metadata.
+    The private object is not a dataclass field or a wire/checkpoint member.
+    """
+    __slots__ = ('native_bytes', 'typed_bytes', 'typed_workspace_bytes')
+
+    def __init__(self):
+        self.native_bytes = self.typed_bytes = self.typed_workspace_bytes = None
+
+
 @dataclass(frozen=True)
 class Record:
     """One typed business value or payload ref; None still means no inline value.
@@ -801,6 +813,9 @@ class Record:
         if self.block_partition is not None and type(self.block_partition) is not BlockPartition:
             raise _err("Record.block_partition must be a BlockPartition")
         validate_record_material_refs(self.material_refs)
+        # Deliberately outside dataclass fields: public construction cannot
+        # inject another body's measurements, and identity/wire stay unchanged.
+        object.__setattr__(self, '_body_facts', _RecordBodyFacts())
 
 
 @dataclass(frozen=True)
@@ -3372,6 +3387,7 @@ def clone_record(record, **changes):
         # only this exact Record's already frozen body. No public bypass flag.
         result = replace(record, inline=False, **changes)
         object.__setattr__(result, 'inline', record.inline)
+        object.__setattr__(result, '_body_facts', record._body_facts)
         return result
     return replace(record, **changes)
 

@@ -104,8 +104,8 @@ def _source_plan(snapshot: SourceSnapshot, services: RuntimeServices) -> Any:
 
 
 def _encoded_size(row: Any, *, max_bytes: int) -> int:
-    from demiflow.execution.contracts.record_codec import _encode_payload
-    return len(_encode_payload(row, max_bytes=max_bytes))
+    from demiflow.execution.contracts.record_codec import _typed_shape
+    return _typed_shape(row, max_bytes, need='encoded')[0]
 
 
 class _BaseReader:
@@ -460,8 +460,8 @@ class ItemsReader(_BaseReader):
         record = self._pending_record
         if self._literal_rows is None or record is None or record.inline is None:
             return 0
-        from demiflow.execution.contracts.record_codec import _typed_shape
-        return _typed_shape(record.inline, self._services.bounds.max_row_bytes)[1]
+        from demiflow.execution.contracts.record_codec import record_body_facts
+        return record_body_facts(record, self._services.bounds, need='native').native_bytes
 
     @property
     def pending_record_bytes(self):

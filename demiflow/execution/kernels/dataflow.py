@@ -118,21 +118,25 @@ def _output_record(
     if retained is not None:
         from demiflow.execution.contracts.record_codec import admit_row_copies
         admit_row_copies(row, services.bounds, resident_bytes=stage_resident_bytes(getattr(services, 'assignment', None)), retained=retained)
-    from demiflow.execution.contracts.record_codec import _encode_payload
+    from demiflow.execution.contracts.record_codec import _typed_shape
     from demiflow.execution.contracts.dataflow_codec import _thaw_json
-    data = _encode_payload(row, max_bytes=services.bounds.max_row_bytes)
-    if len(data) > services.bounds.max_row_bytes:
-        raise _err("BUDGET_EXCEEDED", "output row exceeds max_row_bytes", size=len(data))
-    return Record(
+    # Construct and freeze through the original validating constructor first.
+    # This local shell cannot escape until its exact immutable body is measured.
+    output = Record(
         record_id=record_id,
         source_position=_thaw_json(source_position),
         payload_ref=None,
         inline=row,
-        encoded_bytes=len(data),
+        encoded_bytes=0,
         sequence=sequence,
         schema_ref=schema_ref,
         material_refs=material_refs,
     )
+    size = _typed_shape(output.inline, services.bounds.max_row_bytes, need='encoded')[0]
+    object.__setattr__(output, 'encoded_bytes', size)
+    output._body_facts.typed_bytes = size
+    return output
+
 
 
 def invocation_output_bound(spec: KernelSpec, *, bounds, input_rows=1):

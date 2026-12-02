@@ -750,68 +750,140 @@ def json_copy_workspace(value):
     resident, encoded, width = json_encoding_shape(value)
     return encoded + width * encoded + resident
 
-def _typed_shape(value, maximum, *, depth=0, count=None):
-    """Measure the existing tagged format before constructing its JSON tree."""
-    from demiflow.execution.contracts.buffer_layout import BufferRowRef, native_row_shape
+def _typed_shape(value, maximum, *, depth=0, count=None, need="all"):
+    """Measure only requested parts of the original tagged format, without encoding.
+
+    The tuple is (encoded bytes, native holding, typed-tree workspace); unused
+    components are None. Native holding alone does not establish a row limit.
+    """
+    if need not in ('native', 'encoded', 'typed', 'all'):
+        raise DataflowError('INVALID_CONTRACT', 'unknown record measurement need')
+    encoded, held, temporary = need != 'native', need in ('native', 'all'), need in ('typed', 'all')
+    from .buffer_layout import BufferRowRef, native_row_shape
     if type(value) is BufferRowRef:
-        return native_row_shape(value, maximum, depth=depth, count=count)
-    from demiflow.execution.contracts.dataflow import _FrozenRowList, _FrozenRowSet
+        return native_row_shape(value, maximum, depth=depth, count=count, need=need)
     count = [0] if count is None else count
     count[0] += 1
-    if depth > 32 or count[0] > 65536: _frame_budget_error('record structure exceeds depth/node budget')
+    if depth > _MAX_DEPTH or count[0] > _MAX_NODES:
+        _frame_budget_error('record structure exceeds depth/node budget')
     kind = type(value)
-    native, tree = sys.getsizeof(value), 256
+    native, tree, size = sys.getsizeof(value) if held else None, 256 if temporary else None, None
     if value is None:
-        size = 12  # {"t":"null"}
+        if encoded: size = 12
     elif kind in (bool, int, float, str):
-        tag = {bool:'bool', int:'int', float:'float', str:'str'}[kind]
-        n, _ = _json_shape(value, maximum)
-        size = 13 + len(tag) + n
+        if encoded:
+            tag = {bool:'bool', int:'int', float:'float', str:'str'}[kind]
+            n, _ = _json_shape(value, maximum)
+            size = 13 + len(tag) + n
     elif kind is bytes:
-        n = 4 * ((len(value) + 2) // 3)
-        size, tree = 20 + n, tree + n + 64
+        if encoded:
+            n = 4 * ((len(value) + 2) // 3)
+            size = 20 + n
+            if temporary: tree += n + 64
     elif isinstance(value, Mapping):
-        size, tree = 18 + max(0, len(value) - 1), tree + 64 + 16 * len(value)
+        if encoded: size = 18 + max(0, len(value) - 1)
+        if temporary: tree += 64 + 16 * len(value)
         for key, child in value.items():
             if type(key) is not str:
                 raise DataflowError('INVALID_CONTRACT', 'record mapping keys must be strings')
-            n, m, t = _typed_shape(child, maximum, depth=depth + 1, count=count)
-            size += 3 + _string_size(key) + n
-            native += sys.getsizeof(key) + m
-            tree += 80 + t
-            if size > maximum: _frame_budget_error('encoded record exceeds the row byte budget')
+            n, m, t = _typed_shape(child, maximum, depth=depth + 1, count=count, need=need)
+            if encoded:
+                size += 3 + _string_size(key) + n
+                if size > maximum: _frame_budget_error('encoded record exceeds the row byte budget')
+            if held: native += sys.getsizeof(key) + m
+            if temporary: tree += 80 + t
     elif kind in (list, tuple, _FrozenRowList, set, frozenset, _FrozenRowSet):
-        tag = ('tuple' if kind is tuple else 'frozenset' if kind is frozenset
-               else 'set' if kind in (set, _FrozenRowSet) else 'list')
-        size, tree = 15 + len(tag) + max(0, len(value) - 1), tree + 64 + 16 * len(value)
+        if encoded:
+            tag = ('tuple' if kind is tuple else 'frozenset' if kind is frozenset
+                   else 'set' if kind in (set, _FrozenRowSet) else 'list')
+            size = 15 + len(tag) + max(0, len(value) - 1)
+        if temporary: tree += 64 + 16 * len(value)
         for child in value:
-            n, m, t = _typed_shape(child, maximum, depth=depth + 1, count=count)
-            size, native, tree = size + n, native + m, tree + t
-        if kind in (set, frozenset, _FrozenRowSet): tree += size + 64 * len(value)
+            n, m, t = _typed_shape(child, maximum, depth=depth + 1, count=count, need=need)
+            if encoded: size += n
+            if held: native += m
+            if temporary: tree += t
+        if temporary and kind in (set, frozenset, _FrozenRowSet): tree += size + 64 * len(value)
     else:
-        from demiflow.execution.contracts.array_values import numpy_value
+        from .array_values import numpy_value, validate_array
         if numpy_value(value) is not None:
-            # Original array validation/encoding is still authoritative. Bound
-            # the data/base64 copies before constructing their descriptor.
+            try:
+                validate_array(value)
+            except ValueError as exc:
+                raise DataflowError('INVALID_CONTRACT', str(exc)) from exc
             n = int(value.nbytes)
-            if n > maximum: _frame_budget_error('NumPy payload exceeds row byte budget')
-            shape = tuple(value.shape)
-            import numpy as np
-            tag = 'numpy_scalar' if isinstance(value, np.generic) else 'numpy_array'
-            node = {'t':tag,'dtype':value.dtype.str,'shape':shape,'v':''}
-            size, _ = _json_shape(node, maximum)
-            size += 4 * ((n + 2) // 3)
-            native += n
-            tree += size + n
+            if held: native += n
+            if encoded:
+                if n > maximum: _frame_budget_error('NumPy payload exceeds row byte budget')
+                import numpy as np
+                tag = 'numpy_scalar' if isinstance(value, np.generic) else 'numpy_array'
+                node = {'t':tag, 'dtype':value.dtype.str, 'shape':tuple(value.shape), 'v':''}
+                size = _json_shape(node, maximum)[0] + 4 * ((n + 2) // 3)
+                if temporary: tree += size + n
         else:
-            from demiflow.execution.contracts.scalar_values import scalar_node
-            if native > maximum: _frame_budget_error('scalar value exceeds row byte budget')
-            node = scalar_node(value, max_bytes=maximum)
-            if node is None:
+            from .scalar_values import scalar_node, _TYPES, _timezone_node
+            if kind not in _TYPES:
                 raise DataflowError('INVALID_CONTRACT', 'record payload carries a non-data object')
-            size, tree = _json_shape(node, maximum)
-    if size > maximum: _frame_budget_error('encoded record exceeds the row byte budget')
+            try:
+                if encoded:
+                    node = scalar_node(value, max_bytes=maximum)
+                    size, scalar_tree = _json_shape(node, maximum)
+                    if temporary: tree = scalar_tree
+                elif hasattr(value, 'tzinfo'):
+                    # Validate the same closed timezone domain. In particular,
+                    # native-only Decimal measurement never creates its text.
+                    _timezone_node(value.tzinfo, sys.maxsize)
+            except OverflowError as exc:
+                raise DataflowError('BUDGET_EXCEEDED', str(exc)) from exc
+            except ValueError as exc:
+                raise DataflowError('INVALID_CONTRACT', str(exc)) from exc
+    if encoded and size > maximum:
+        _frame_budget_error('encoded record exceeds the row byte budget')
     return size, native, tree
+
+
+def record_body_facts(record, bounds, *, need):
+    """Fill requested facts for this exact frozen body, never shell or grant data.
+
+    Unchanged-body clones share this private cache. Every caller still admits
+    current metadata, coexistence and resource bounds independently.
+    """
+    if type(record) is not Record or need not in ('native', 'encoded', 'typed', 'all'):
+        raise DataflowError('INVALID_CONTRACT', 'record facts require a validated Record and measurement need')
+    if record.encoded_bytes > bounds.max_row_bytes:
+        _frame_budget_error('encoded record exceeds the row byte budget')
+    facts = record._body_facts
+    if record.inline is None:
+        return facts
+    native = need in ('native', 'all') and facts.native_bytes is None
+    typed = need in ('typed', 'all') and facts.typed_workspace_bytes is None
+    encoded = need != 'native' and facts.typed_bytes is None
+    if native or typed or encoded:
+        measure = ('all' if native and (typed or encoded) else 'native' if native
+                   else 'typed' if typed else 'encoded')
+        n, m, t = _typed_shape(record.inline, bounds.max_row_bytes, need=measure)
+        # Publication of each immutable integer is independent. Concurrent
+        # first readers may repeat a pure measurement, but never publish a grant.
+        if m is not None: facts.native_bytes = m
+        if n is not None: facts.typed_bytes = n
+        if t is not None: facts.typed_workspace_bytes = t
+    if need != 'native':
+        if facts.typed_bytes > bounds.max_row_bytes:
+            _frame_budget_error('encoded record exceeds the row byte budget')
+        if facts.typed_bytes != record.encoded_bytes:
+            raise DataflowError('INVALID_CONTRACT', 'record encoded_bytes misreports the inline payload size')
+    return facts
+
+
+def _body_facts_bytes(record):
+    facts = record._body_facts
+    return sys.getsizeof(facts) + sum(sys.getsizeof(value) for value in
+        (facts.native_bytes, facts.typed_bytes, facts.typed_workspace_bytes) if value is not None)
+
+
+def _record_native_bytes(record, bounds):
+    facts = record_body_facts(record, bounds, need='native')
+    return (facts.native_bytes or 0) + _body_facts_bytes(record)
 
 from contextvars import ContextVar
 from contextlib import contextmanager
@@ -904,7 +976,7 @@ def record_material_resident_bytes(record):
     return metadata_bytes(record.material_refs) if record.material_refs else 0
 
 def retained_record_bytes(record, bounds):
-    native = _typed_shape(record.inline, bounds.max_row_bytes)[1] if record.inline is not None else 0
+    native = _record_native_bytes(record, bounds)
     return (native + sys.getsizeof(record) + sys.getsizeof(vars(record))
             + _json_shape(record.source_position, bounds.max_control_bytes)[1]
             + metadata_bytes((record.record_id, record.sequence, record.encoded_bytes,
@@ -921,7 +993,7 @@ def retained_records_bytes(records, bounds):
     Removing the last row drops that block from this local holding projection.
     It does not release a transport, grant, lease or external view.
     """
-    from .buffer_layout import BufferRowRef, layout_bytes
+    from .buffer_layout import BufferRowRef
     from .dataflow import Record
     if type(records) not in (list, tuple) or len(records) > bounds.max_pending_events:
         _frame_budget_error('record collection exceeds its original row bound')
@@ -934,7 +1006,7 @@ def retained_records_bytes(records, bounds):
         if type(value) is BufferRowRef:
             key = (id(value.block), id(value.block.owner))
             if key in blocks:
-                total -= value.block.resident_bytes + 3 * len(layout_bytes(value.block.layout))
+                total -= value.block.resident_bytes + value.block._layout_resident_bytes
             else:
                 blocks.add(key)
             if value.field_map is not None:
@@ -942,16 +1014,17 @@ def retained_records_bytes(records, bounds):
     return total
 
 def admit_row_copies(value, bounds, *, resident_bytes, retained=0):
-    """Check the actual input/frozen copy and the native typed row codec peak."""
-    size, native, tree = _typed_shape(value, bounds.max_row_bytes)
-    _admit(retained + max(2 * native, native + tree + 2 * size), resident_limit(bounds, resident_bytes), retained=retained)
+    """Admit input and frozen copy; encoding workspace belongs to actual encoding."""
+    _typed_shape(value, bounds.max_row_bytes, need='encoded')
+    _, native, _ = _typed_shape(value, bounds.max_row_bytes, need='native')
+    _admit(retained + 2 * native, resident_limit(bounds, resident_bytes), retained=retained)
     return native
 
 def admit_encoded_record(record, raw, bounds, *, resident_bytes=None, retained=0):
     """Re-admit a same-invocation validated document after other owners grew."""
     if type(raw) is not bytes or len(raw) > document_limit(bounds):
         _frame_budget_error('record document exceeds its frame bound')
-    native = _typed_shape(record.inline, bounds.max_row_bytes)[1] if record.inline is not None else 0
+    native = _record_native_bytes(record, bounds)
     native += record_material_resident_bytes(record)
     _, metadata = _json_shape(_record_metadata(record), bounds.max_control_bytes)
     _admit(retained + native + metadata + len(raw) + 4096, resident_limit(bounds, resident_bytes), retained=retained)
@@ -959,11 +1032,12 @@ def admit_encoded_record(record, raw, bounds, *, resident_bytes=None, retained=0
 def encode_document(record, bounds, *, resident_bytes=None, payload_limit=None, retained=0):
 
     maximum = bounds.max_row_bytes if payload_limit is None else min(bounds.max_row_bytes, payload_limit)
+    facts = record_body_facts(record, bounds, need='all')
     if record.inline is not None:
-        size, native, tree = _typed_shape(record.inline, maximum)
+        size, native, tree = facts.typed_bytes, facts.native_bytes, facts.typed_workspace_bytes
     else:
         size, native, tree = record.encoded_bytes, 0, 0
-    native += record_material_resident_bytes(record)
+    native += _body_facts_bytes(record) + record_material_resident_bytes(record)
     if type(size) is not int or size < 0 or size > maximum:
         _frame_budget_error('encoded record exceeds the row byte budget')
     meta_size, meta_memory = _json_shape(_record_metadata(record), bounds.max_control_bytes)
@@ -1193,7 +1267,7 @@ def frame_parts(record, bounds, *, resident_bytes=None, target=None, raw=None, r
     escaped = len(raw) + raw.count(b'\\') + raw.count(b'"')
     size = len(b'{"document":"') + escaped + 2 + meta_size - 1 + int(newline)
     if size > line_limit(bounds): _frame_budget_error('record JSONL frame exceeds its frame bound')
-    native = _typed_shape(record.inline, bounds.max_row_bytes)[1] if record.inline is not None else 0
+    native = _record_native_bytes(record, bounds)
     native += record_material_resident_bytes(record)
     _admit(retained + native + len(raw) + meta_memory + 4096, resident_limit(bounds, resident_bytes), retained=retained)
     suffix = b'",' + document(metadata, bounds.max_control_bytes)[1:] + (b'\n' if newline else b'')
@@ -1201,13 +1275,14 @@ def frame_parts(record, bounds, *, resident_bytes=None, target=None, raw=None, r
 
 def encode_frame(record, bounds, *, resident_bytes=None, target=None, retained=0):
     size, chunks = frame_parts(record, bounds, resident_bytes=resident_bytes, target=target, retained=retained)
-    native = _typed_shape(record.inline, bounds.max_row_bytes)[1] if record.inline is not None else 0
-    native += record_material_resident_bytes(record)
-    # The suspended generator retains its document while escaped pieces and
-    # the joined return value coexist; the previous partition rows stay live.
-    _admit(retained + 3 * size + native + 4096,
-           resident_limit(bounds, resident_bytes), retained=retained)
-    return b''.join(chunks)
+    try:
+        # Fragments already own the measured body/metadata and encoded document.
+        # Escaped pieces and the joined frame coexist until the iterator closes.
+        _admit(retained + 3 * size + chunks._native + chunks._metadata + 4096,
+               resident_limit(bounds, resident_bytes), retained=retained)
+        return b''.join(chunks)
+    finally:
+        chunks.close()
 
 def _frame_fields_match(item, expected, finite):
     # None is used only by the read-only dependency consumer: the original
@@ -1477,7 +1552,7 @@ def mapped_row_bytes(batch, index, maximum):
         if pa.types.is_list(dtype) or pa.types.is_large_list(dtype) or pa.types.is_fixed_size_list(dtype):
             values = value.values
             return 19 + max(0, len(values) - 1) + sum(value_size(v, depth + 1) for v in values)
-        return _typed_shape(value.as_py(), maximum)[0]
+        return _typed_shape(value.as_py(), maximum, need="encoded")[0]
 
     def mapping_size(fields, depth=0):
         size = 18
