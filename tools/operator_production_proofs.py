@@ -640,17 +640,35 @@ def observe_optional(closure, meta, owner, fail):
                 continue
             node = _node(meta, reference)
             actual = owner(reference, meta["path"])
-            driver_selector = (closure["feature"] == "ray-core"
-                and reference == "demiflow.execution.pipeline.driver:execute_driver"
+            pipeline_selector = (closure["feature"] == "ray-core"
+                and reference == "demiflow.execution.hosts.pipeline_deployment:driver_worker_scope"
                 and activation["target"] == "demiflow.execution.hosts.ray_connection:connect_ray_core")
-            if (not actual or actual["module_id"] != ("01" if driver_selector else "08") or meta["source_sha256"] != activation["module_sha256"]
+            if (not actual or actual["module_id"] != "08" or meta["source_sha256"] != activation["module_sha256"]
                     or digest(node) != activation["ast_sha256"]):
                 raise ValueError("only the original 08 selector may activate RayCore")
             guard = locate(node, activation["guard_path"])
             guards = ({"target.backend == 'ray'"} if closure["feature"] == "ray-jobs" else
                       {"policy.provider == 'ray_core'", "host.provider == 'ray_core'", "provider == 'ray_core'", "self._ray_host"})
-            if driver_selector:
-                guards = {"request.backend == 'ray'"}
+            if pipeline_selector:
+                # Driver submission no longer selects its Worker carrier. The
+                # original host scope first resolves the admitted reference;
+                # only that binding can activate the optional connection.
+                expected = ast.parse("""def driver_worker_scope(request):
+    binding = admitted_pipeline_worker(request)
+    with ExitStack() as stack:
+        if binding.provider == 'ray_core':
+            from .ray_connection import connect_ray_core
+            stack.enter_context(connect_ray_core(namespace=binding.namespace))
+        yield binding
+""").body[0]
+                body = node.body
+                if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and type(body[0].value.value) is str:
+                    body = body[1:]
+                if (ast.dump(node.args) != ast.dump(expected.args)
+                        or [ast.unparse(item) for item in node.decorator_list] != ["contextmanager"]
+                        or [ast.dump(item) for item in body] != [ast.dump(item) for item in expected.body]):
+                    raise ValueError("Pipeline Worker connection lost its original admitted binding scope")
+                guards = {"binding.provider == 'ray_core'"}
             positive = isinstance(guard, ast.If) and ast.unparse(guard.test) in guards
             negative_exit = (closure["feature"] == "ray-core" and isinstance(guard, ast.If) and ast.unparse(guard.test) == "not self._ray_host"
                     and len(activation["guard_path"]) == 2 and activation["guard_path"][0] == "body"
