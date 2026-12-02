@@ -58,25 +58,18 @@ def test_upstream_continues_before_commit_and_snapshot_is_detached(tmp_path, mon
         executions[:] = [execution]
         return original_start(execution)
 
-    def slow_commit(coordinator, fact, sinks, acknowledge):
+    def slow_commit(coordinator, fact, sinks, acknowledge, *, initial_dispatch=False):
         if fact['intent']['sinks'] == ['materialize'] and fact['sequence'] == 1:
             deadline = time.monotonic() + 5
             while not marker.exists() and time.monotonic() < deadline:
                 time.sleep(.005)
             assert marker.exists(), 'upstream remained blocked on global publication'
-            cut = StateArtifacts(coordinator.run).read(fact['prepared']['state']['dataflow-cut-v3'])
+            from _checkpoint_observation_fixtures import read_prepared_image, kernel_trace
             execution = executions[0]
-            states = []
-            for contribution in cut['contributions']:
-                for ref in contribution['operator_states'].values():
-                    ref = _artifact_from_json(ref)
-                    if ref.media_type == 'application/x-demiflow-kernel-image-v3':
-                        state = state_codec.loads(b''.join(execution._store.read(ref,
-                            max_bytes=execution._bounds.max_state_bytes)),
-                            max_bytes=execution._bounds.max_state_bytes)
-                        if state.get('state') is not None:
-                            states.append(state['state'])
-            assert states == [{'mode': 'hooks', 'value': {'seen': [0, 1, 2, 3]}}]
+            cut = read_prepared_image(coordinator.run, fact, execution._bounds)
+            trace = kernel_trace(cut, store=execution._store, bounds=execution._bounds)
+            assert [state for _, state in trace['states']] == [
+                {'mode': 'hooks', 'value': {'seen': [0, 1, 2, 3]}}]
             from demiflow.execution.outputs.replay import PublishedRecordReader
             prepared = fact['prepared']['sinks']['materialize']
             publication = json.loads(b''.join(execution._store.read(_artifact_from_json(prepared['ref']),
@@ -94,7 +87,7 @@ def test_upstream_continues_before_commit_and_snapshot_is_detached(tmp_path, mon
                 reader.close()
             assert rows == [{'id': i} for i in range(4)]
             recorded.append(cut)
-        return original(coordinator, fact, sinks, acknowledge)
+        return original(coordinator, fact, sinks, acknowledge, initial_dispatch=initial_dispatch)
 
     monkeypatch.setattr(DataflowExecution, '_start_publication', capture)
     monkeypatch.setattr(CommitCoordinator, '_finish', slow_commit)
@@ -113,7 +106,9 @@ async def batch_identity(rows):
     return [{**row, 'group': [r['id'] for r in rows]} for row in rows]
 
 
-def test_fixed_batch_spans_barriers_without_checkpoint_flush(tmp_path):
+def test_fixed_batch_spans_barriers_without_checkpoint_flush(tmp_path, monkeypatch):
+    from _checkpoint_observation_fixtures import observe_acked_images
+    images = observe_acked_images(monkeypatch)
     with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 2, 'checkpoint_interval_ms': 60000}) as run:
         result = data.from_items([{'id': i} for i in range(11)]).map_batches(
             batch_identity, batch_size=3, concurrency=1, batch_format='rows').materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
@@ -123,13 +118,17 @@ def test_fixed_batch_spans_barriers_without_checkpoint_flush(tmp_path):
     assert facts[0]['receipts']['materialize']['data']['rows'] == 0
     # The original scalar now sequences global cuts; the original journal's
     # source vector, not that scalar, proves the precise two-row frontier.
-    saved = StateArtifacts(run).read(facts[0]['prepared']['state']['dataflow-cut-v3'])
-    assert saved['dataflow.sources.v3'][0]['offset']['index'] == 2
+    saved = next(image for image in images if image.commit_id == facts[0]['commit_id'])
+    assert saved.source_vector[0].offset['index'] == 2
 
 
 class SharedCounter:
-    def __init__(self):
-        self.count = 0
+    def __init__(self, path):
+        self.count, self.path = 0, path
+
+    def record(self, event):
+        with Path(self.path).open('a') as stream:
+            stream.write(json.dumps({'event': event, 'count': self.count}) + '\n')
 
     async def __call__(self, row):
         self.count += 1
@@ -137,27 +136,49 @@ class SharedCounter:
         return row
 
     def snapshot_state(self):
+        self.record('snapshot')
         return {'count': self.count}
 
     def restore_state(self, value):
         self.count = value['count']
 
+    async def aclose(self):
+        self.record('close')
+
 
 def test_shared_actor_uses_one_snapshot_at_last_owner(tmp_path, monkeypatch):
-    from test_dataflow_shared_actor import capture_images
-    traces = capture_images(monkeypatch)
-    actor = SharedCounter()
+    from _checkpoint_observation_fixtures import observe_acked_images, kernel_trace
+    traces, completed = [], []
+    def capture(execution, image):
+        trace = kernel_trace(image, store=execution._store, bounds=execution._bounds)
+        if execution._action.action_id == 'action-1' and image.cut.final:
+            assert not trace['states']
+            assert set(image.completed_work) == set(image.cut.work_specs)
+            completed.append(image)
+        if trace['states']:
+            traces.append(trace)
+    observe_acked_images(monkeypatch, capture)
+    actor = SharedCounter(str(tmp_path/'actor-lifecycle.jsonl'))
     with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 4, 'checkpoint_interval_ms': 60000}):
         result = data.from_items([{'id': i} for i in range(12)]).map(actor, concurrency=3).map(
             identity, concurrency=2).map(actor, concurrency=2).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
-    assert len(traces) >= 2
+    assert traces and all(not trace['final'] for trace in traces)
+    assert len(completed) == 1 and all(cursor.end_of_input for cursor in completed[0].source_vector)
+    assert sum(cursor.next_sequence for cursor in completed[0].source_vector) == 12
     for trace in traces:
         hooks = [(o, state) for o, state in trace['states'] if state['mode'] == 'hooks']
         aliases = [(o, state) for o, state in trace['states'] if state['mode'] == 'shared_owner']
         assert len(hooks) == len(aliases) == 1
         assert aliases[0][1]['owner'] == hooks[0][0]
         assert hooks[0][1]['value']['count'] == sum(trace['outputs'][o] for o, _ in hooks + aliases)
-    assert next(s['value']['count'] for _, s in traces[-1]['states'] if s['mode'] == 'hooks') == 24
+    # The final WorkCompletion retires semantic state; it does not resnapshot
+    # a finished actor. Prove every live cut calls the shared owner once and
+    # actual lifecycle exit has performed the two calls per original row.
+    events = [json.loads(line) for line in Path(actor.path).read_text().splitlines()]
+    snapshots = [event['count'] for event in events if event['event'] == 'snapshot']
+    assert snapshots == [next(state['value']['count'] for _, state in trace['states']
+                              if state['mode'] == 'hooks') for trace in traces]
+    assert [event for event in events if event['event'] == 'close'] == [{'event': 'close', 'count': 24}]
     assert sorted(result, key=lambda r: r['id']) == [{'id': i} for i in range(12)]
 
 
@@ -261,44 +282,56 @@ class ObservedCounter:
 def test_direct_lance_prepares_before_source_finishes_and_publishes_once(tmp_path, monkeypatch):
     import lance
     from demiflow.execution.outputs.lance_sink import LanceSink
-    from demiflow.execution.outputs.sinks import _DataflowArtifactSink
-    from demiflow.execution.contracts.dataflow import ArtifactRef
+    from demiflow.lance.model import LanceWriteSpec
+    from _publication_consumer_fixtures import consume_lance, write_facts
+    from _checkpoint_observation_fixtures import observe_acked_images
     progress = tmp_path/'actual-worker-count'
-    original = _DataflowArtifactSink.prepare
     native_commit = LanceSink.commit
     observed, publications = [], []
-    def prepare(sink, manifest, context):
-        prepared = original(sink, manifest, context)
-        if not observed:
-            # The unified terminal stages immutable data before the input is
-            # exhausted. Native Lance encoding/publication happens at final
-            # commit; the early durable prefix is the actual bounded handoff.
-            seen = int(progress.read_text())
-            assert 0 < seen < 1024
-            assert 0 < prepared['rows'] <= seen
-            assert sink._store.inspect(ArtifactRef(**prepared['ref']))
-            observed.append(seen)
-        return prepared
+
+    def prepared_prefix(execution, image):
+        if observed or image.cut.final:
+            return
+        produced = sum(cursor.offset['index'] for cursor in image.source_vector)
+        if not 0 < produced < 1024:
+            return
+        # WriteOp's original finite input belongs to 11. Its durable prefix is
+        # checkpointed before EOI; 12 may prepare/publish only the whole seal.
+        seen = int(progress.read_text())
+        assert produced <= seen < 1024
+        refs = [ref for contribution in image.contributions for ref in contribution.buffers]
+        assert refs and all(execution._store.inspect(ref) for ref in refs)
+        observed.append((produced, seen))
+
     def publish(sink, prepared, context):
         result = native_commit(sink, prepared, context)
         publications.append(context.commit_id)
         return result
-    monkeypatch.setattr(_DataflowArtifactSink, 'prepare', prepare)
+
+    images = observe_acked_images(monkeypatch, prepared_prefix)
     monkeypatch.setattr(LanceSink, 'commit', publish)
     with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 64, 'checkpoint_interval_ms': 60000}):
-        data.from_items([{'id': i} for i in range(1024)]).map(ObservedCounter(str(progress))).write_lance(
-            str(tmp_path/'out.lance'), mode='overwrite')
+        receipt = consume_lance(data.from_items([{'id': i} for i in range(1024)]).map(
+            ObservedCounter(str(progress))), LanceWriteSpec(str(tmp_path/'out.lance'), mode='overwrite'))
     assert observed and int(progress.read_text()) == 1024
     dataset = lance.dataset(str(tmp_path/'out.lance'))
     assert dataset.version == 1 and dataset.count_rows() == 1024
     assert dataset.to_table().to_pylist() == [{'id': i} for i in range(1024)]
-    facts = RunJournal(tmp_path/'run').execution_commits('action-1')
-    assert 2 <= len(facts) <= 17 and all(f['status'] == 'acked' for f in facts)
-    # An exact multiple may need its own final EOF cut; it cannot publish twice.
-    receipts = [f['receipts']['write_lance']['data'] for f in facts]
-    assert all('native_receipt' not in value for value in receipts[:-1])
-    assert receipts[-1]['native_receipt']['data']['committed_version'] == 1
-    assert publications == [facts[-1]['commit_id']]
+    journal = RunJournal(tmp_path/'run')
+    facts = journal.execution_commits('action-1')
+    assert len(facts) >= 2 and all(f['status'] == 'acked' for f in facts)
+    assert [image.commit_id for image in images] == [fact['commit_id'] for fact in facts]
+    # The new WriteOp has two real row-producing epochs: upstream staging,
+    # then pass-through output after whole-input publication. Each keeps the
+    # original 64-row checkpoint cadence; EOF can add its own final cut.
+    pre_write = [image for image in images if sum(c.next_sequence for c in image.source_vector) < 1024]
+    post_write = [image for image in images if image not in pre_write]
+    assert 1 <= len(pre_write) <= 16 and 1 <= len(post_write) <= 17
+    assert not any(image.cut.final for image in images[:-1]) and images[-1].cut.final
+    committed = write_facts(journal)
+    assert len(committed) == 1 and committed[0]['status'] == 'acked'
+    assert receipt.committed_version == 1 and receipt.written_rows == 1024
+    assert publications == [committed[0]['commit_id']]
 
 
 def test_temporary_release_rejects_live_files_and_stale_fence(tmp_path):
@@ -611,13 +644,20 @@ class RecoveryEmitter:
 
 def test_recovery_rows_are_in_final_checkpoint_and_not_republished(tmp_path, monkeypatch):
     import demiflow.execution.checkpoint.commit as protocol
-    stopped = []
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
+    stopped, original_bounds = [], []
+    start = DataflowExecution._start_publication
+    def capture_bounds(execution):
+        original_bounds[:] = [execution._bounds]
+        return start(execution)
+    monkeypatch.setattr(DataflowExecution, '_start_publication', capture_bounds)
     def stop(name, commit_id):
         fact = RunJournal(tmp_path/'run').execution_commit(commit_id)
         if name != 'after_acked' or fact['intent']['sinks'] != ['materialize']:
             return
-        carrier = StateArtifacts(run).read(fact['prepared']['state']['dataflow-cut-v3'])
-        if carrier['cut']['final']:
+        from _checkpoint_observation_fixtures import read_prepared_image
+        carrier = read_prepared_image(run, fact, original_bounds[0])
+        if carrier.cut.final:
             stopped.append(commit_id)
             raise RuntimeError('stop after recovered outputs')
     monkeypatch.setattr(protocol, 'fault_point', stop)

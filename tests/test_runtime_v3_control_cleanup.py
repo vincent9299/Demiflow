@@ -37,7 +37,10 @@ def test_repeated_real_failure_releases_driver_sockets_with_tracebacks_alive(tmp
 
 
 def test_real_phase_retirement_and_stream_terminal_close_owned_transports(tmp_path,monkeypatch):
-    from test_runtime_v3_residency import LIMITS,dataset
+    from test_runtime_v3_residency import RUN_LIMITS,dataset
+    from _phase_residency_fixtures import phase_contract
+    from _publication_consumer_fixtures import consume_lance
+    from demiflow.lance.model import LanceWriteSpec
     import pyarrow as pa
     executions=_capture(monkeypatch);launches=[]
     launch=DataflowExecution._launch_phase
@@ -48,15 +51,16 @@ def test_real_phase_retirement_and_stream_terminal_close_owned_transports(tmp_pa
         result=launch(execution);launches.append(execution._phase_index)
         return result
     monkeypatch.setattr(DataflowExecution,'_launch_phase',launched)
-    with RunContext.start(tmp_path/'phases',limits=LIMITS),_local_execution():
-        assert dataset().take_all(max_rows=1_000_000, max_bytes=1024**3)==[{'n':n} for n in range(1,5)]
+    with monkeypatch.context() as phase_patch, phase_contract(phase_patch, proof_path=tmp_path/'phase-observations.json'):
+        with RunContext.start(tmp_path/'phases',limits=RUN_LIMITS),_local_execution(workers=1):
+            assert dataset().take_all(max_rows=1_000_000, max_bytes=1024**3)==[{'n':n} for n in range(1,5)]
     assert len(launches)>=3
     assert executions[-1].services.resources.provider._control.driver_socks=={}
     launches.clear()
     with RunContext.start(tmp_path/'native'),_local_execution():
-        result=data.from_items([{'id':1}]).save_lance(tmp_path/'saved.lance',schema=pa.schema([('id',pa.int64())]),
-            key='id',stage='saved').run_stream()
-        assert result.outputs['saved']['version']==1
+        result=consume_lance(data.from_items([{'id':1}]), LanceWriteSpec(str(tmp_path/'saved.lance'),
+            schema=pa.schema([('id',pa.int64())]), mode='overwrite'))
+        assert result.committed_version==1 and result.written_rows==1
     assert executions[-1].services.resources.provider._control.driver_socks=={}
 
 
