@@ -377,3 +377,49 @@ def test_datasink_commit_contract_does_not_promise_idempotence():
     from demiflow.data.datasink import Datasink
     text = Datasink.commit.__doc__
     assert 'idempotently' not in text and 'does not promise idempotence' in text
+
+
+# -- Lance target receipt and marker ---------------------------------------------------
+
+def _receipt_check(mode, *, table_rows, written, inserted=None):
+    from demiflow.execution.outputs.lance_sink import verify_target_write_receipt
+    from demiflow.lance.model import LanceWriteReceipt
+    options = dict(on=('id',)) if mode == 'merge' else {}
+    spec = LanceWriteSpec('/data/target.lance', mode=mode, **options)
+    declaration = {'kind': 'write_table', 'sink': {
+        'type': 'demiflow.lance.model.LanceWriteSpec',
+        'fields': dict(uri=spec.uri, mode=mode, **options)}}
+    stats = None if inserted is None else dict(updated_rows=written - inserted, inserted_rows=inserted, ignored_rows=0)
+    parsed = LanceWriteReceipt(spec.content_hash, spec.uri, None, 5, written, written, 'schema', 'committed',
+                               merge_stats=stats)
+    metadata = dict(version=5, schema_hash='schema', schema_identity='identity', row_count=table_rows)
+    return verify_target_write_receipt(parsed, declaration, None, expected_uri=spec.uri,
+        require_current_head=False, deadline=None, metadata_reader=lambda uri, version: metadata,
+        check_deadline=lambda deadline: None)
+
+
+def test_receipt_row_check_separates_this_write_from_the_whole_table():
+    from demiflow.execution.contracts.errors import PublicationMismatch
+    # An append onto earlier rows: the table total is not this write's row count.
+    assert _receipt_check('append', table_rows=10, written=3)['row_count'] == 10
+    assert _receipt_check('merge', table_rows=10, written=4, inserted=1)['row_count'] == 10
+    with pytest.raises(PublicationMismatch, match='fewer rows'):
+        _receipt_check('append', table_rows=2, written=3)
+    with pytest.raises(PublicationMismatch, match='fewer rows'):
+        _receipt_check('merge', table_rows=0, written=4, inserted=1)
+    # create/overwrite publish the whole table, so the counts must be equal.
+    assert _receipt_check('create', table_rows=3, written=3)['row_count'] == 3
+    for mode in ('create', 'overwrite'):
+        with pytest.raises(PublicationMismatch, match='differs from receipt'):
+            _receipt_check(mode, table_rows=10, written=3)
+
+
+@pytest.mark.parametrize('commit_id', ['../escape', 'a/b', '', 'x' * 400])
+def test_lance_marker_path_requires_a_strict_commit_identifier(tmp_path, commit_id):
+    from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+    from demiflow.execution.outputs.lance_sink import LanceSink
+    sink = object.__new__(LanceSink)
+    sink.root = tmp_path
+    assert sink._marker(SimpleNamespace(commit_id='commit-1')) == tmp_path / 'commit-1.receipt.json'
+    with pytest.raises(RecoveryContractError):
+        sink._marker(SimpleNamespace(commit_id=commit_id))
