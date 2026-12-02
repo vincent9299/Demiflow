@@ -99,6 +99,32 @@ def test_conflict_corruption_and_read_into_release_the_original_fd_window(tmp_pa
         assert store.open_file_slots == before and _exclusive_probe(path)
 
 
+@pytest.mark.parametrize('corrupted', [b'short', b'original!', b'altered!'])
+@pytest.mark.parametrize('operation', ['read', 'read_into', 'inspect'])
+def test_original_artifact_corruption_is_distinct_from_an_invalid_request(tmp_path, corrupted, operation):
+    with store_fixture(tmp_path) as (run, store, port):
+        ref = put(store, b'original')
+        path = store._object_path(ref)
+        original_slots, original_charge = store.open_file_slots, consumed(run)
+        path.write_bytes(corrupted)
+        with pytest.raises(DataflowError) as failure:
+            if operation == 'read':
+                list(store.read(ref, max_bytes=8))
+            elif operation == 'read_into':
+                store.read_into(ref, bytearray(8))
+            else:
+                store.inspect(ref)
+        assert failure.value.code == 'CORRUPT_ARTIFACT'
+        assert store.open_file_slots == original_slots
+        assert consumed(run) == original_charge
+        assert _exclusive_probe(path)
+        # A malformed caller bound remains a contract failure even when the
+        # referenced physical content also happens to have been corrupted.
+        with pytest.raises(DataflowError) as invalid:
+            list(store.read(ref, max_bytes=True))
+        assert invalid.value.code == 'INVALID_CONTRACT'
+
+
 def test_object_lease_fences_replacement_and_follows_its_original_renamed_inode(tmp_path):
     path, quarantine = tmp_path / 'object', tmp_path / 'quarantine'
     path.write_bytes(b'one')

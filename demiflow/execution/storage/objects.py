@@ -650,7 +650,7 @@ class RunArtifactStore:
                     if not stat.S_ISREG(held.st_mode):
                         raise DataflowError('INVALID_CONTRACT', 'Artifact object is not a regular file')
                     if held.st_size != ref.size_bytes:
-                        raise DataflowError('INVALID_CONTRACT', 'artifact size differs from its reference')
+                        raise DataflowError('CORRUPT_ARTIFACT', 'artifact size differs from its reference')
                     os.lseek(fd, 0, os.SEEK_SET)
                     target = memoryview(destination) if destination is not None else None
                     try:
@@ -668,12 +668,12 @@ class RunArtifactStore:
                                     break
                                 total += len(chunk)
                                 if total > ref.size_bytes:
-                                    raise DataflowError('INVALID_CONTRACT', 'artifact grew beyond its reference')
+                                    raise DataflowError('CORRUPT_ARTIFACT', 'artifact grew beyond its reference')
                                 digest.update(chunk)
                                 yield chunk
                                 del chunk
                             if total != ref.size_bytes or digest.hexdigest() != ref.digest:
-                                raise DataflowError('INVALID_CONTRACT', 'artifact bytes do not match its reference')
+                                raise DataflowError('CORRUPT_ARTIFACT', 'artifact bytes do not match its reference')
                             if lease is not None:
                                 lease.check()
                     finally:
@@ -698,9 +698,9 @@ class RunArtifactStore:
         try:
             with self._object_access(ref, object_lease=object_lease, root_lease=root_lease) as lease:
                 if path.stat().st_size != ref.size_bytes:
-                    raise DataflowError('INVALID_CONTRACT', 'artifact size differs from its reference')
+                    raise DataflowError('CORRUPT_ARTIFACT', 'artifact size differs from its reference')
                 if _file_digest(path, max_bytes=ref.size_bytes, object_lease=lease, deadline=deadline) != ref.digest:
-                    raise DataflowError('INVALID_CONTRACT', 'artifact bytes do not match its reference')
+                    raise DataflowError('CORRUPT_ARTIFACT', 'artifact bytes do not match its reference')
         except FileNotFoundError:
             return False
         except OSError as exc:
@@ -879,7 +879,7 @@ def _file_digest(path: Path, *, max_bytes: int, object_lease=None, deadline=None
                     break
                 total += len(chunk)
                 if total > max_bytes:
-                    raise DataflowError('INVALID_CONTRACT', 'Artifact grew beyond its reference')
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Artifact grew beyond its reference')
                 digest.update(chunk)
         object_lease.check(path=path)
     finally:

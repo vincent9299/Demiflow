@@ -141,7 +141,7 @@ class ObjectFileLease:
         if not stat.S_ISREG(held.st_mode) or (held.st_dev, held.st_ino) != self.inode:
             raise DataflowError('FENCED', 'Artifact object lease inode changed')
         if held.st_size != self.size:
-            raise DataflowError('INVALID_CONTRACT', 'artifact size differs from its reference')
+            raise DataflowError('CORRUPT_ARTIFACT', 'artifact size differs from its reference')
         if self.root_identity is not None:
             if self._root_lease is not None:
                 if self._root_lease.fd is None:
