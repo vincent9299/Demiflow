@@ -220,7 +220,26 @@ class ChannelSetState:
     @property
     def resident_bytes(self):
         with self._lock:
-            return self._resident_bytes
+            return self._resident_bytes + self._credit_metadata_bytes()
+
+    def _credit_metadata_bytes(self, extra=None):
+        """Actual lease descriptions; their logical byte credit is not a body.
+
+        Payload storage belongs to the original peer/frame or durable owner.
+        This ledger owns only its bounded descriptions and its legacy encoded
+        buffer. The same logical size survives a snapshot without becoming an
+        in-memory allocation on restore.
+        """
+        import sys
+        from demiflow.execution.contracts.record_codec import metadata_bytes
+        values = tuple(self._leases.values()) + (() if extra is None else (extra,))
+        # Reserve a bounded dictionary slot before insertion; never allocate
+        # a shadow lease table merely to discover its capacity.
+        table_bytes = (sys.getsizeof(self._leases) if extra is None else
+                       max(sys.getsizeof(self._leases), 64 + 64 * len(values)))
+        fields = tuple(vars(value) for value in values)
+        return (table_bytes + sum(sys.getsizeof(value) for value in values)
+                + metadata_bytes(fields) - sys.getsizeof(fields))
 
     def channel_ids(self):
         return tuple(self._channels)
@@ -268,7 +287,7 @@ class ChannelSetState:
             size = encoded.encoded_bytes
             if channel["buffer_bytes"] + size > channel["buffer_cap"]:
                 raise DataflowError("CAPACITY_PENDING", "channel buffer is full", retryable=True)
-            if self._resident_bytes + self._lease_bytes + size > self.bounds.max_resident_bytes:
+            if self._resident_bytes + self._credit_metadata_bytes() + size > self.bounds.max_resident_bytes:
                 raise DataflowError("CAPACITY_PENDING", "resident window is full", retryable=True)
             channel["buffer"].append((sequence, encoded))
             channel["buffer_bytes"] += size
@@ -306,22 +325,22 @@ class ChannelSetState:
                                         "operation_id already reserved different credit")
                 return existing
             spec = channel["spec"]
-            if size_bytes > reader["bytes_total"] or size_bytes > self.bounds.max_resident_bytes:
+            if size_bytes > reader["bytes_total"] or rows > reader["rows_total"]:
                 raise DataflowError("BUDGET_EXCEEDED",
                                     "record exceeds the credit window and can never be admitted")
             if len(self._leases) >= self.bounds.max_pending_events:
                 raise DataflowError("BUDGET_EXCEEDED", "outstanding credit ledger is full")
+            lease = CreditLease(operation_id=operation_id, channel_id=channel_id,
+                                reader_id=reader_id, rows=rows, size_bytes=size_bytes)
+            metadata = self._credit_metadata_bytes(lease)
             if (reader["rows_left"] < rows or reader["bytes_left"] < size_bytes
-                    or self._resident_bytes + self._lease_bytes + size_bytes
-                    > self.bounds.max_resident_bytes):
+                    or self._resident_bytes + metadata > self.bounds.max_resident_bytes):
                 raise DataflowError("CAPACITY_PENDING",
                                     "credit window exhausted; wait within the deadline",
                                     retryable=True)
             reader["rows_left"] -= rows
             reader["bytes_left"] -= size_bytes
             self._lease_bytes += size_bytes
-            lease = CreditLease(operation_id=operation_id, channel_id=channel_id,
-                                reader_id=reader_id, rows=rows, size_bytes=size_bytes)
             self._leases[operation_id] = lease
             return lease
 
@@ -340,6 +359,8 @@ class ChannelSetState:
             reader["bytes_left"] = min(reader["bytes_total"], reader["bytes_left"] + lease.size_bytes)
             self._lease_bytes -= lease.size_bytes
             del self._leases[lease.operation_id]
+            if not self._leases:
+                self._leases.clear()  # Drop the retired dictionary allocation, too.
 
     def outstanding_leases(self):
         with self._lock:
@@ -470,6 +491,8 @@ class ChannelSetState:
                                     rows=lease_doc["rows"], size_bytes=lease_doc["size_bytes"])
                 self._leases[lease.operation_id] = lease
                 self._lease_bytes += lease.size_bytes
+            if self._resident_bytes + self._credit_metadata_bytes() > self.bounds.max_resident_bytes:
+                raise DataflowError("BUDGET_EXCEEDED", "restored credit descriptions exceed the original resident window")
 
     def snapshot_document(self, channel_id):
         with self._lock:

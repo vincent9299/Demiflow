@@ -687,8 +687,8 @@ def _validate_completion_state(doc, spec, bounds):
             "sequence_next", "routing_ordinal", "buffer_bytes", "resident_bytes", "lease_bytes")):
         _fail("CORRUPT_ARTIFACT", "channel completion has an invalid sequence or budget")
     if (doc["buffer_bytes"] > doc["resident_bytes"]
-            or doc["resident_bytes"] + doc["lease_bytes"] > bounds.max_resident_bytes):
-        _fail("CORRUPT_ARTIFACT", "channel completion exceeds its recorded resident or lease window")
+            or doc["resident_bytes"] > bounds.max_resident_bytes):
+        _fail("CORRUPT_ARTIFACT", "channel completion exceeds its recorded resident window")
     eoi = doc["eoi"]
     if (type(eoi) is not list or any(type(part) is not str for part in eoi)
             or eoi != sorted(set(eoi)) or set(eoi) - set(spec.producer_partitions)):
@@ -1258,7 +1258,14 @@ def restore_channels(specs, refs, *, services):
             _fail("FENCED", "saved channel state belongs to another route_epoch")
         if doc["plan_revision"] != services.assignment.plan_revision:
             _fail("FENCED", "saved channel state belongs to another plan revision")
+        state_doc = _channel_evidence_state(doc, refs[spec.channel_id].media_type)
+        _validate_completion_state(dict(state_doc, schema=_STATE_SCHEMA), spec, bounds)
         docs[spec.channel_id] = doc
+    totals = {(doc["resident_bytes"], doc["lease_bytes"]) for doc in docs.values()}
+    actual = (sum(doc["buffer_bytes"] for doc in docs.values()),
+              sum(lease["size_bytes"] for doc in docs.values() for lease in doc["leases"]))
+    if docs and totals != {actual}:
+        _fail("CORRUPT_ARTIFACT", "saved channels do not conserve the shared physical and logical ledgers")
     state = ChannelSetState(specs, bounds=bounds)
     counters = RoutingCounters(values={ch: doc["routing_ordinal"] for ch, doc in docs.items()},
                                route_epoch=state.route_epoch)

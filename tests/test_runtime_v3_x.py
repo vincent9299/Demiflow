@@ -280,12 +280,15 @@ def test_x001():
                  (make_spec("ch-a", consumers=()),), services=services)
     expect_error("INVALID_CONTRACT", channels.open_channels,
                  (make_spec("ch-a"), make_spec("ch-a")), services=services)
-    # per-connection windows shrink to the shared resident budget, never over-allocate
+    # The sealed logical grant is conserved even when the local physical
+    # workspace cannot admit a lease description, let alone its payload.
     tight = make_services(bounds=make_bounds(max_resident_bytes=100))
     small = channels.open_channels((make_spec("ch-a", credit_rows=64, credit_bytes=65536),),
                                    services=tight)
     credit = small.reader_credit("ch-a", "r0")
-    assert credit["bytes_total"] == 100 and credit["rows_total"] == 64
+    assert credit["bytes_total"] == 65536 and credit["rows_total"] == 64
+    expect_error("CAPACITY_PENDING", small.reserve, "ch-a", "r0", rows=1,
+                 size_bytes=1, operation_id=identity("tiny-physical"))
 
 
 # -- X002 encode_record ---------------------------------------------------------
@@ -438,8 +441,8 @@ def test_x004():
 # -- X005 reserve_credit --------------------------------------------------------
 
 def test_x005():
-    services = make_services(bounds=make_bounds(max_resident_bytes=100))
-    state = channels.open_channels((make_spec("ch-a", credit_rows=64, credit_bytes=65536),),
+    services = make_services(bounds=make_bounds(max_resident_bytes=16384))
+    state = channels.open_channels((make_spec("ch-a", credit_rows=64, credit_bytes=100),),
                                    services=services)
     lease = channels.reserve_credit("ch-a", "r0", rows=1, size_bytes=100,
                                     operation_id=identity("op-1"), state=state)
@@ -460,6 +463,45 @@ def test_x005():
     channels.reserve_credit("ch-a", "r0", rows=1, size_bytes=100, operation_id=identity("op-4"), state=state)
     expect_error("INVALID_CONTRACT", channels.reserve_credit, "ch-a", "ghost", rows=1,
                  size_bytes=1, operation_id=identity("op-5"), state=state)
+
+
+def test_logical_reference_credit_survives_snapshot_without_allocating_its_payload():
+    store = FakeStore()
+    logical = 6 * 1024 * 1024
+    bounds = make_bounds(max_resident_bytes=14 * 1024)
+    services = make_services(store=store, bounds=bounds)
+    spec = make_spec("ch-ref", credit_bytes=logical, credit_rows=2)
+    state = channels.open_channels((spec,), services=services)
+    lease = state.reserve(spec.channel_id, "r0", rows=1, size_bytes=logical,
+                          operation_id=identity("large-reference"))
+    assert state.resident_bytes < bounds.max_resident_bytes < lease.size_bytes
+    assert state.reader_credit(spec.channel_id, "r0")["bytes_left"] == 0
+    refs = channels.snapshot_channels(state, cut=make_cut(), store=store)
+    restored = channels.restore_channels((spec,), refs, services=services)
+    assert restored.outstanding_leases() == (lease,)
+    assert restored.reader_credit(spec.channel_id, "r0")["bytes_left"] == 0
+    assert restored.resident_bytes < bounds.max_resident_bytes
+    restored.release(lease)
+    assert restored.reader_credit(spec.channel_id, "r0")["bytes_left"] == logical
+
+
+def test_credit_description_and_actual_buffer_share_the_original_physical_window():
+    bounds = make_bounds(max_resident_bytes=4096)
+    spec = make_spec("ch-physical", credit_bytes=1 << 20)
+    state = channels.open_channels((spec,), services=make_services(bounds=bounds))
+    before = state.resident_bytes
+    lease = state.reserve(spec.channel_id, "r0", rows=1, size_bytes=1 << 20,
+                          operation_id=identity("large-logical-small-metadata"))
+    assert before < state.resident_bytes < bounds.max_resident_bytes
+    # The producing codec has its own original workspace; this test admits
+    # the already encoded body to a smaller receiving buffer.
+    record = channels.encode_record(make_record("x" * 2500), bounds=make_bounds())
+    state.enqueue(spec.channel_id, 0, record)
+    expect_error("CAPACITY_PENDING", state.enqueue, spec.channel_id, 1, record)
+    assert state.resident_bytes <= bounds.max_resident_bytes
+    state.drain_buffer(spec.channel_id)
+    state.release(lease)
+    assert state.resident_bytes == before
 
 
 # -- X006 publish_segment -------------------------------------------------------
