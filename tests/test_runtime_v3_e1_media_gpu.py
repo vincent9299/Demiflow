@@ -265,8 +265,10 @@ def test_sixteen_media_eight_partitions_one_physical_model(
             evidence['cpu_gpu_coexistence_minimum'] = (gpu['resident_bytes'] + cpu['resident_bytes'] +
                                                       evidence['plan']['control_reserved_bytes'])
             assert evidence['cpu_gpu_coexistence_minimum'] > memory
-            gpu_cuts = [cut for cut in evidence['confirmed_phases'] if cut['phase_complete'] and
-                        gpu['id'] in cut['active_stages']]
+            # Parking may confirm a partial GPU input prefix. It is still an
+            # original ACK/retirement boundary, not whole-stage EOI.
+            gpu_cuts = [cut for cut in evidence['confirmed_phases']
+                        if gpu['id'] in cut['active_stages']]
             assert len(starts) == len(gpu_cuts)
             assert len({item['worker_process_id'] for item in evidence['work_started']
                         if item['stage_id'] == gpu['id']}) == len(starts)

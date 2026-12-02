@@ -1,7 +1,7 @@
 """Opt-in physical CUDA proofs, distinct from logical inventory unit tests.
 
 Run only on explicitly authorised, idle hardware with
-DEMIFLOW_PHYSICAL_GPU=1.  Inventory is derived from nvidia-smi, never invented.
+DEMIFLOW_PHYSICAL_GPU=1 and DEMIFLOW_PHYSICAL_GPU_UUID. Inventory comes from nvidia-smi.
 The test reserves one whole real card; tensor peaks are measured, not presented
 as CUDA-driver/cgroup hard isolation or as a fractional GPU reservation.
 """
