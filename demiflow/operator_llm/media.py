@@ -366,3 +366,29 @@ def store_image(raw, options, *, store=None):
     picture = checked_image(raw, media_limits(options))
     picture.close()
     return LocalObjectStore(options['object_store']).put(raw).to_dict()
+
+
+def reusable_image_bytes(record, options):
+    """Read a self-contained optional response, or return an ordinary miss.
+
+    URI-only records cannot prove retention beyond a checkpoint. This decoder
+    performs no file/network access and no publication; the original bound
+    writer still validates and adopts the received bytes under current work.
+    """
+    import hashlib
+    body = record.get('body') if type(record) is dict else None
+    if (type(body) is not dict or set(body) != {'image_response', 'sha256', 'data'}
+            or body['image_response'] != 'demiflow.image-response.v1'
+            or type(body['sha256']) is not str or not re.fullmatch('[0-9a-f]{64}', body['sha256'])
+            or type(body['data']) is not str):
+        return None
+    maximum = media_limits(options)['max_image_bytes']
+    if len(body['data']) > 4 * ((maximum + 2) // 3):
+        return None
+    try:
+        raw = base64.b64decode(body['data'], validate=True)
+    except (ValueError, UnicodeError):
+        return None
+    if not raw or len(raw) > maximum or hashlib.sha256(raw).hexdigest() != body['sha256']:
+        return None
+    return raw

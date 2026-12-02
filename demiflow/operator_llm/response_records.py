@@ -9,6 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import math
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class _ImageBytes:
+    """Received, already validated image bytes awaiting optional admission."""
+    raw: bytes
 
 
 _DEFAULTS = dict(reuse=False, max_record_bytes=64 << 10, buffer_bytes=1 << 20,
@@ -60,7 +67,12 @@ def _record_shape(value, maximum):
         if nodes > 65536 or depth > 32:
             raise OverflowError
         kind = type(item)
-        if kind is str:
+        if kind is _ImageBytes:
+            # This closed internal carrier is encoded only after admission.
+            # Include the original bytes and base64 bytes/string coexistence.
+            size = 4 * ((len(item.raw) + 2) // 3)
+            encoded, resident = size + 2, 512 + len(item.raw) + 5 * size
+        elif kind is str:
             encoded, resident = 2 + 6 * len(item), 256 + 4 * len(item)
         elif kind is int:
             encoded, resident = 2 + item.bit_length(), 256 + item.bit_length()
@@ -97,6 +109,9 @@ def _record_shape(value, maximum):
 
 def _clone(value):
     # Called only after the complete closed shape has acquired its finite slot.
+    if type(value) is _ImageBytes:
+        import base64
+        return base64.b64encode(value.raw).decode('ascii')
     if isinstance(value, dict):
         return {key: _clone(child) for key, child in value.items()}
     if type(value) in (list, tuple):
@@ -238,12 +253,22 @@ class OptionalResponseRecords:
         return self.failure
 
 
-async def record_response(journal, request, record, io):
+async def record_response(journal, request, record, io, *, image_bytes=None):
     """Offer optional records without awaiting disk; preserve strong journals."""
     from .journal import records_enabled
     if not records_enabled(journal):
         return None
     if optional_records(journal):
+        if image_bytes is not None:
+            if type(image_bytes) is not bytes:
+                raise TypeError('Optional image response requires received bytes')
+            # A URI is a business output, not durable response content. Keep
+            # the received bytes in the existing opaque, bounded document.
+            # The clone below encodes only after its complete slot is owned.
+            record = {**record, 'body': {
+                'image_response': 'demiflow.image-response.v1',
+                'sha256': record['body']['image']['sha256'],
+                'data': _ImageBytes(image_bytes)}}
         journal.optional_records.offer(journal, 'response', request, record, io)
         return None
     return await io(journal.response, request, record)

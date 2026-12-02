@@ -460,10 +460,19 @@ class AsyncOperatorLLMClient:
         source = self.record(request)
         lookup_with_references = getattr(self.journal, 'lookup_with_references', None)
         if lookup_with_references is not None:
-            return lookup_with_references(source)
-        saved = self.journal.lookup(source)
-        refs = (self.journal.references(source) if saved is not None
-                and hasattr(self.journal, 'references') else None)
+            saved, refs = lookup_with_references(source)
+        else:
+            saved = self.journal.lookup(source)
+            refs = (self.journal.references(source) if saved is not None
+                    and hasattr(self.journal, 'references') else None)
+        if saved is not None and self.model.provider and optional_records(self.journal):
+            from .media import reusable_image_bytes
+            raw = reusable_image_bytes(saved, self.options)
+            if raw is None:
+                return None, None
+            # Drop the encoded body before handoff to the response pool. The
+            # received bytes share the original bounded media workspace.
+            saved = {**saved, 'body': {'image_bytes': raw}}
         return saved, refs
 
     def _reserve_or_lookup(self, source, retry):
@@ -490,7 +499,11 @@ class AsyncOperatorLLMClient:
         from .errors import PromptResponseContractError
         source=self.record(request)
         if self.model.provider:
-            image = record.get('image') or (record.get('body') or {}).get('image')
+            if reused and optional_records(self.journal):
+                from .media import store_image
+                image = store_image(record['body']['image_bytes'], self.options, store=self.artifact_store)
+            else:
+                image = record.get('image') or (record.get('body') or {}).get('image')
             metadata = {**(refs or {}), 'reused': reused, 'model': self.model.name,
                 'input_ref': record.get('input_ref'),
                 'seconds': record.get('seconds', record.get('elapsed_s', 0)),
@@ -632,6 +645,7 @@ class AsyncOperatorLLMClient:
             retain_call_output=self._retain_call_output) if self.options.get('stream') else None
         metadata = {'transport': 'sse' if assembler else 'json'}
         raw_log_path = None
+        image_bytes = None
         try:
             input_ref = None
             if self.model.provider:
@@ -672,6 +686,8 @@ class AsyncOperatorLLMClient:
                     raw = await self._native.execute(source)
                     image = await self._response_pool.run(store_image, raw, self.options,store=self.artifact_store)
                     body = {'image': image}
+                    if optional_records(self.journal):
+                        image_bytes = raw
                     response = httpx.Response(200, json=body,
                         request=httpx.Request('POST', 'http://local.invalid/diffusers'))
                 else:
@@ -682,7 +698,7 @@ class AsyncOperatorLLMClient:
                     response, body = await self._exchange_http(source, metadata, assembler, raw_log_path, started, **exchange_args)
                 if self.model.provider and self._native is None:
                     response.raise_for_status()
-                    body = await self._materialize_media(body)
+                    body, image_bytes = await self._materialize_media(body)
             if (not self._retain_call_output and not self.model.provider
                     and self.model.transport in {'openai_compatible', 'azure_openai'} and isinstance(body, dict)):
                 # Own HTTP envelope only: never prune an arbitrary provider's business result.
@@ -723,7 +739,8 @@ class AsyncOperatorLLMClient:
             raise
         # A cancellation during this shielded commit must not overwrite a saved
         # response with an uncertain error or attempt a second journal commit.
-        refs = await record_response(self.journal, source, record, self._journal_pool.run)
+        refs = await record_response(self.journal, source, record, self._journal_pool.run,
+                                     image_bytes=image_bytes)
         # Without a journal preserve the public HTTP error type/catch contract.
         if not self.journal:
             try:response.raise_for_status()
@@ -924,7 +941,7 @@ class AsyncOperatorLLMClient:
                     payload.extend(chunk)
                 raw = bytes(payload)
         image = await self._response_pool.run(store_image, raw, self.options,store=self.artifact_store)
-        return {'image': image}
+        return {'image': image}, raw if optional_records(self.journal) else None
 
     from contextlib import asynccontextmanager
 

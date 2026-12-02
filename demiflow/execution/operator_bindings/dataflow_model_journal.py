@@ -472,7 +472,8 @@ class _PromptRecoveryMethods:
             client.execute_retry = admit(client.execute_retry)
         decode = client.decode
         def saved(request, value, reused=False, refs=None):
-            if reused:
+            from demiflow.operator_llm.response_records import optional_records
+            if reused and not (client.model.provider and optional_records(client.journal)):
                 self.journal.media_references(value, register=True)
             response = decode(request, value, reused, refs)
             return native_response(response, provider=client.model.provider)
