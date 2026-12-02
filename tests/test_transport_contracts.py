@@ -130,7 +130,7 @@ def test_native_routing_has_no_document_encoding_and_failed_target_keeps_ordinal
     spec = make('ExchangeSpec', producer_partitions=('p0',), consumer_partitions=('p1',),
                 routing='target', keys=('target',), mode='memory_incremental', credit_rows=4,
                 credit_bytes=bounds.max_batch_bytes, storage_bytes=0)
-    counters = RoutingCounters(values={}, route_epoch=spec.route_epoch)
+    counters = RoutingCounters(values={spec.channel_id: 0}, route_epoch=spec.route_epoch)
     monkeypatch.setattr(record_codec, 'encode_document', lambda *args, **kwargs: pytest.fail('encoded a native route'))
     routed, raw = _route_record_document(native, spec=spec, state=counters, bounds=bounds,
                                          producer_partition='p0', encode=False)

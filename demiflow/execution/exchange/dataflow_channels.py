@@ -252,7 +252,7 @@ def route_record(record, *, spec, state, producer_partition=None):
     before routing. K4 control envelopes remain a separate explicit bridge;
     routing never embeds business bytes in a discarded control document.
     """
-    ordinal, window = _route_context(record, spec=spec, state=state)
+    _, window = _route_context(record, spec=spec, state=state, advance=False)
     if record.inline is not None:
         payload_raw = _encode_payload(record.inline, max_bytes=window)
         if len(payload_raw) != record.encoded_bytes:
@@ -263,7 +263,14 @@ def route_record(record, *, spec, state, producer_partition=None):
     # business payload into a legacy control envelope just to discard it: v3
     # sends bounded data bytes and small authenticated control locators. The
     # explicit frozen K4 bridge still validates its own inline/ref callers.
-    return _routed_records(record, spec=spec, ordinal=ordinal, window=window, producer_partition=producer_partition)
+    if producer_partition is not None and producer_partition not in spec.producer_partitions:
+        _fail('FENCED', 'routing producer is outside the sealed channel')
+    ordinal = state.current_ordinal(spec.channel_id)
+    targets = _route_targets(record, spec=spec, ordinal=ordinal, window=window,
+                             producer_partition=producer_partition)
+    if state.next_ordinal(spec.channel_id) != ordinal:
+        _fail('FENCED', 'routing counter changed outside its original serial owner')
+    return _routed_records(record, spec=spec, ordinal=ordinal, targets=targets)
 
 
 def _route_record_document(record, *, spec, state, bounds, resident_bytes=None, retained=0,
@@ -296,11 +303,11 @@ def _route_record_document(record, *, spec, state, bounds, resident_bytes=None, 
         raw = None
     # Codec admission can wait for original peer ACKs. A refused/retried
     # workspace must not consume a routing ordinal or change delivery identity.
-    ordinal = state.values().get(spec.channel_id, 0)
+    ordinal = state.current_ordinal(spec.channel_id)
     targets = _route_targets(record, spec=spec, ordinal=ordinal, window=window, producer_partition=producer_partition)
     if state.next_ordinal(spec.channel_id) != ordinal:
         _fail('FENCED', 'routing counter changed outside its original serial owner')
-    return _routed_records(record, spec=spec, ordinal=ordinal, window=window, targets=targets), raw
+    return _routed_records(record, spec=spec, ordinal=ordinal, targets=targets), raw
 
 
 def _route_context(record, *, spec, state, advance=True, validate=True):
@@ -310,8 +317,13 @@ def _route_context(record, *, spec, state, advance=True, validate=True):
         _fail("INVALID_CONTRACT", "value must be a Record")
     if not isinstance(spec, ExchangeSpec):
         _fail("INVALID_CONTRACT", "spec must be an ExchangeSpec")
-    if not callable(getattr(state, "next_ordinal", None)):
+    if not isinstance(state, RoutingCounters):
         _fail("INVALID_CONTRACT", "state must be a RoutingState ledger")
+    if state.route_epoch != spec.route_epoch:
+        _fail('FENCED', 'routing ledger belongs to another route_epoch')
+    state.current_ordinal(spec.channel_id)
+    if spec.chunk_domain_id is not None:
+        _fail('FENCED', 'chunk domain cannot use per-record channel routing')
     if spec.routing not in _ROUTINGS:
         _fail("INVALID_CONTRACT", "unsupported routing kind")
     consumers = spec.consumer_partitions
@@ -324,9 +336,7 @@ def _route_context(record, *, spec, state, advance=True, validate=True):
     return ordinal, window
 
 
-def _routed_records(record, *, spec, ordinal, window, targets=None, producer_partition=None):
-    targets = _route_targets(record, spec=spec, ordinal=ordinal, window=window,
-                             producer_partition=producer_partition) if targets is None else targets
+def _routed_records(record, *, spec, ordinal, targets):
     return tuple(RoutedRecord(reader_id=target,
                               delivery_id=identity(["dataflow-delivery-v3", record.record_id,
                                                     spec.edge_id, target, ordinal]),

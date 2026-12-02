@@ -55,7 +55,7 @@ def make_seal(svc,spec,*,edit=None):
     members=[]; expected=[]; refs=[]
     for part in spec.producer_partitions:
         raw_lines=[]
-        state=RoutingCounters(values={},route_epoch=spec.route_epoch)
+        state=RoutingCounters(values={spec.channel_id:0},route_epoch=spec.route_epoch)
         for i in range(4):
             row={'part':part,'key':i,'target':'c'+str(i%2), 'value':(date(2026,11,16),
                 Decimal('1.230'),b'\x00bytes',frozenset({2,3}),-0.0)}

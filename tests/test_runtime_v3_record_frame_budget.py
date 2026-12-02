@@ -185,14 +185,14 @@ def test_codec_credit_retry_does_not_advance_route_or_identity():
     from test_runtime_v3_finite_borrow import fixture
     service, spec = fixture(None, routing='rebalance')
     record = _record({'value':'x'*256})
-    counters = RoutingCounters(values={}, route_epoch=spec.route_epoch)
+    counters = RoutingCounters(values={spec.channel_id: 0}, route_epoch=spec.route_epoch)
     with pytest.raises(DataflowError, match='workspace'):
         _route_record_document(record, spec=spec, state=counters, bounds=service.bounds,
                                retained=service.bounds.max_resident_bytes)
-    assert counters.values() == {}
+    assert counters.values() == {spec.channel_id: 0}
     actual, _ = _route_record_document(record, spec=spec, state=counters, bounds=service.bounds)
     expected, _ = _route_record_document(record, spec=spec,
-        state=RoutingCounters(values={}, route_epoch=spec.route_epoch), bounds=service.bounds)
+        state=RoutingCounters(values={spec.channel_id: 0}, route_epoch=spec.route_epoch), bounds=service.bounds)
     assert actual == expected and counters.values() == {spec.channel_id:1}
 
 

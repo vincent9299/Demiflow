@@ -20,8 +20,8 @@ def main():
             spec=make('ExchangeSpec',channel_id='bench',edge_id='b'*64,producer_partitions=('p0',),
                       consumer_partitions=readers,mode='memory_incremental',routing=routing,
                       credit_bytes=limits.max_row_bytes)
-            old_state=RoutingCounters(values={},route_epoch=0)
-            new_state=RoutingCounters(values={},route_epoch=0)
+            old_state=RoutingCounters(values={'route':0},route_epoch=0)
+            new_state=RoutingCounters(values={'route':0},route_epoch=0)
             expected=channels.route_record(record,spec=spec,state=old_state)
             actual,encoded=channels._route_record_document(record,spec=spec,state=new_state,bounds=limits)
             assert actual==expected and encoded==raw

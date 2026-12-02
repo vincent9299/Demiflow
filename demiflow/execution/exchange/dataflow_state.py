@@ -88,6 +88,13 @@ class RoutingCounters:
         with self._lock:
             return dict(self._values)
 
+    def current_ordinal(self, channel_id):
+        """Query a bound original channel without copying all routing state."""
+        with self._lock:
+            if channel_id not in self._values:
+                raise DataflowError('FENCED', 'routing channel is not bound to its original ledger')
+            return self._values[channel_id]
+
     def next_ordinal(self, channel_id):
         _ident(channel_id, "routing channel_id")
         with self._lock:
@@ -206,6 +213,11 @@ class ChannelSetState:
         with self._lock:
             if self.routing is not None:
                 raise DataflowError("INVALID_CONTRACT", "routing ledger already bound")
+            with counters._lock:
+                if not set(counters._values) <= set(self._channels):
+                    raise DataflowError('FENCED', 'routing ledger contains an unbound channel')
+                for channel_id in self._channels:
+                    counters._values.setdefault(channel_id, 0)
             self.routing = counters
 
     def add_carrier(self, carrier):

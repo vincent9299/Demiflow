@@ -161,3 +161,24 @@ def test_all_routes_validate_parent_metadata_before_encoding_or_ordinal(routing,
     with pytest.raises(DataflowError,match='parent_record_id'):
         channels._route_record_document(record,spec=spec_for(routing),state=ledger,bounds=bounds())
     assert calls==[] and ledger.values()=={'route':0}
+
+
+@pytest.mark.parametrize('entry', ['public', 'document'])
+def test_failed_route_preserves_bound_ordinal_and_rejects_other_epoch(entry):
+    spec = spec_for('target')
+    ledger = state(19)
+    def route(record, spec=spec, ledger=ledger):
+        if entry == 'public':
+            return channels.route_record(record, spec=spec, state=ledger)
+        return channels._route_record_document(record, spec=spec, state=ledger, bounds=bounds())
+    with pytest.raises(DataflowError, match='not a reader'):
+        route(row_record({'target': 'outside'}))
+    assert ledger.values() == {'route': 19}
+    with pytest.raises(DataflowError, match='route_epoch'):
+        route(row_record({'target': 'r0'}), ledger=RoutingCounters(values={'route': 19}, route_epoch=1))
+    with pytest.raises(DataflowError, match='not bound'):
+        route(row_record({'target': 'r0'}), ledger=RoutingCounters(values={}, route_epoch=0))
+    with pytest.raises(DataflowError, match='chunk domain'):
+        route(row_record({'target': 'r0'}), spec=replace(spec, chunk_domain_id='a' * 64))
+    actual = route(row_record({'target': 'r0'}))
+    assert ledger.values() == {'route': 20}

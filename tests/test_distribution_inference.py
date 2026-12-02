@@ -76,7 +76,7 @@ def test_actual_hash_router_uses_the_same_mapping_equality_as_relational_kernels
     for key in ({'a': 1, 'b': [2, None]}, {'b': [2, None], 'a': 1}, -0.0, 0.0, 1, True, (1,), [1]):
         row = {'k': key}
         record = make('Record', inline=row, encoded_bytes=len(_encode_payload(row, max_bytes=65536)))
-        routed, = route_record(record, spec=edge, state=RoutingCounters(values={}, route_epoch=0))
+        routed, = route_record(record, spec=edge, state=RoutingCounters(values={edge.channel_id: 0}, route_epoch=0))
         expected = int.from_bytes(hashlib.sha256(group_key(row, ('k',)).encode()).digest()[:8], 'big') % len(consumers)
         assert routed.reader_id == consumers[expected]
     assert group_key({'k': {'a': 1, 'b': 2}}, ('k',)) == group_key({'k': {'b': 2, 'a': 1}}, ('k',))

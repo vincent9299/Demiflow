@@ -425,11 +425,14 @@ def test_x004():
     expect_error("INVALID_CONTRACT", channels.route_record, make_record({"dest": "ghost"}),
                  spec=tspec, state=tstate.routing)
     # forward needs exactly one reader; oversize and lying sizes rejected
+    forward = make_spec(routing="forward", consumers=("r0", "r1"))
+    forward_state = channels.open_channels((forward,), services=services)
     expect_error("INVALID_CONTRACT", channels.route_record, make_record({"x": 1}),
-                 spec=make_spec(routing="forward", consumers=("r0", "r1")),
-                 state=bstate.routing)
+                 spec=forward, state=forward_state.routing)
+    small = make_spec("ch-small", credit_bytes=64)
+    small_state = channels.open_channels((small,), services=services)
     expect_error("BUDGET_EXCEEDED", channels.route_record, make_record({"s": "x" * 200}),
-                 spec=make_spec("ch-small", credit_bytes=64), state=bstate.routing)
+                 spec=small, state=small_state.routing)
     # slow branch does not consume sibling credit
     cstate = channels.open_channels((make_spec("ch-c", consumers=("r0", "r1"),
                                                routing="broadcast"),), services=services)
