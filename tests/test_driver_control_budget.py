@@ -44,16 +44,16 @@ def test_original_request_and_unread_reply_share_one_hold_until_real_ack(tmp_pat
 
 
 def test_rejected_program_rpc_replies_without_dispatch_and_keeps_original_hold(tmp_path, monkeypatch):
-    from dataclasses import asdict
-    from demiflow.execution.contracts.dataflow import ArtifactCommand
     with service_env(tmp_path) as env:
         service = env.service
         lease = service._leases['allocation']
         service.register_worker(lease, (), business_enabled=False, program_loading=False)
         first = event(env, 1)
-        request = replace(first, kind='artifact', payload=asdict(ArtifactCommand(
-            first.operation_id, 'begin_staging', None, 'original-store', 32)))
-        budget, _ = budget_for(first)
+        # The physical loading RPC has the original five fields; work/cut
+        # scope fields are added only after a logical work is bound.
+        request = replace(first, kind='artifact', payload={'operation_id': first.operation_id,
+            'kind': 'begin_staging', 'ref': None, 'owner': 'original-store', 'size_bytes': 32})
+        budget, _ = budget_for(request)
         service.bind_control_budget(budget)
         monkeypatch.setattr(service, 'dispatch', lambda request: pytest.fail('denied RPC executed'))
         monkeypatch.setattr(service, '_failure_reply', lambda *args: pytest.fail('driver waited for failure formatting'))
