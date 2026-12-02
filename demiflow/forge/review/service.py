@@ -71,6 +71,8 @@ Citation rules:
   path and a literal nonempty excerpt (`quote`) from that exact line.
 - When the only existing source on a side is zero bytes (and the other side is absent or empty),
   cite that present side with `"empty_file": true` and omit `line` and `quote`.
+- An entry marked `"deleted": true` was removed by the candidate: it is no longer in the workspace and
+  exists only as its complete `before` side. Assess the removal itself and cite that `before` side.
 - If either side has content, cite a real 1-based source line on a side that has content.
 - For `workflows/*.json`, `workspace_registration` reflects Forge's observation of `workspace.json`
   and its local entry/parameter bindings. For staged goals, evaluate the candidate at the stage
@@ -104,6 +106,8 @@ def _build_file_manifest(captured: dict[str, Any]) -> dict[str, dict[str, Any]]:
     for path, item in raw_files.items():
         role_label = 'target' if item['role'] == 'target' else 'context'
         entry_info: dict[str, Any] = {'role': role_label}
+        if item.get('after') is None and item.get('before') is not None:
+            entry_info['deleted'] = True  # removed by the candidate; only the earlier version can be read
         if 'workspace_registration' in item:
             entry_info['workspace_registration'] = item['workspace_registration']
         for side in ('before', 'after'):

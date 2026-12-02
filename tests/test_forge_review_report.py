@@ -95,6 +95,42 @@ def test_empty_file_citation_matches_the_present_side_and_only_empty_content(pro
         assert f'{name} ({side})' in render_review(result)
 
 
+def test_removed_target_reaches_the_reviewer_marked_deleted_and_is_cited_on_its_before_side(project):
+    name, added = 'operators/legacy.py', 'operators/normalize.py'
+    prior = {
+        name: dict(before='def legacy(row):\n    return row\n', after_sha256=None),
+        added: dict(before=None, after_sha256=sha256((project / added).read_bytes()).hexdigest()),
+    }
+    seen = []
+
+    def reviewer(prompt):
+        seen.append(prompt)
+        candidate = response()
+        candidate['report']['checks'].append(dict(
+            topic='intent',
+            path=name,
+            side='before',
+            line=2,
+            quote='return row',
+            reason='The removed pass-through had no remaining caller.',
+        ))
+        return candidate
+
+    result = review_project(
+        project,
+        paths=(added, name),
+        prior_sources=prior,
+        goal='Normalize names and remove the legacy pass-through',
+        reviewer=reviewer,
+    )
+    files = json.loads(seen[0].split('\n')[-1])['files']
+    assert files[name]['deleted'] is True and files[name]['role'] == 'target'
+    assert 'after' not in files[name] and files[name]['before_lines'] == 2
+    assert 'deleted' not in files[added] and 'before' not in files[added]
+    assert '"deleted": true' in seen[0]
+    assert result['status'] == 'passed' and result['checks'][1]['side'] == 'before'
+
+
 def test_dependency_credentials_stay_out_of_provider_requests_and_still_invalidate_review(project):
     config = project / 'pyproject.toml'
     req = 'widgets @ https://fixture-user:fixture-pass@packages.example.org/widgets.whl?token=fixture-signature'
