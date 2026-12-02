@@ -34,12 +34,20 @@ def _write(target, rows, right, *, schema=None):
     return consume_lance(data.from_items(rows).join(data.from_items(right), on='k', how='left'), LanceWriteSpec(str(target), mode='create', schema=schema))
 
 
+def _completed_stages(execution):
+    if execution._durable_residency is None:
+        return execution._completed_stages
+    return {stage.stage_id for stage in execution._physical.stages
+            if set(stage.partitions) <= execution._durable_residency.completed}
+
+
 def _assert_physical_publication(execution, observations):
     scheduler = execution._scheduler
     active = {scheduler._lease_stage[a] for a in scheduler._resident_by_allocation}
     reservation = execution._scheduler._publication_reservation
     assert reservation.scoped and active <= reservation.stages
-    assert execution._completed_stages and not execution._completed_stages.intersection(active)
+    completed = _completed_stages(execution)
+    assert completed and not completed.intersection(active)
     assert scheduler._resident_used + reservation.reserved(active, publishing=True) <= execution._bounds.max_resident_bytes
     observations.append((active, scheduler._resident_used, reservation.bytes))
 
@@ -145,7 +153,7 @@ def test_join_phase_ack_keeps_payload_roots_and_resumes_or_rejects_corruption(tm
         if any(nodes[o].kernel.kind=='join' for s in execution._physical.stages if s.stage_id in stages for o in s.occurrences):
             assert execution._action.context.journal.execution_commit(image.commit_id)['status']=='acked'
             first.update(commit=image.commit_id, facts=execution._action.context.journal.execution_commits('action-1'),
-                         completed=set(execution._completed_stages)|set(stages), plan_id=execution._physical.plan_id,
+                         completed=set(_completed_stages(execution))|set(stages), plan_id=execution._physical.plan_id,
                          payloads=_finite_payloads(execution))
             assert first['payloads']
             raise Interrupted('after original join phase ACK')
