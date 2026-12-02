@@ -4,6 +4,7 @@ All HTTP is bounded loopback synthetic PNG/JSON. No provider or GPU is used.
 """
 from _local_fetch_fixture import VALUE_PROJECTION_SOURCE
 from demiflow.forge.project import initialize_project
+from demiflow.forge.platform import SDK_MODULES
 from _forge_project_fixtures import declare_existing_flow
 import base64
 import contextlib
@@ -95,7 +96,7 @@ def joint_http():
 @pytest.fixture(scope='module')
 def image_workspace_base(tmp_path_factory):
     root = tmp_path_factory.mktemp('joint-base')/'workspace'
-    initialize_project(root)
+    initialize_project(root, modules=(*SDK_MODULES, 'demiflow.collect'))
     for name in ('flows','operators','tables','data'):(root/name).mkdir()
     _, control, _ = ws.load_workspace(root);expected = ws.content_digest(control)
     control['locations']['local'] = dict(root='data',writable=True)
