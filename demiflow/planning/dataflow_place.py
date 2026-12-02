@@ -539,7 +539,8 @@ def _seal_whole_replica_targets(stages, residency):
                  else stage for stage in stages)
 
 
-def _prove_host_groups(ordered_components, *, hosts, source_domains, transport_groups=None, chunk_stages=()):
+def _prove_host_groups(ordered_components, *, hosts, source_domains, transport_groups=None, chunk_stages=(),
+                       shared_stages=frozenset()):
     # A cluster sum cannot prove that one real instance fits on any real host,
     # nor that all fused source capabilities coexist on that host. This is a
     # conservative deterministic packing witness, not a placement authority.
@@ -553,8 +554,11 @@ def _prove_host_groups(ordered_components, *, hosts, source_domains, transport_g
         demands = []
         for stage in group:
             required_domains = {source_domains[occ] for occ in stage.occurrences if occ in source_domains}
+            # A sealed same_host_shared edge may only run where the actual
+            # 08 probe proved host-local shared memory; B rechecks the pair.
             eligible = tuple(sorted(host.host_id for host in _source_hosts(hosts, stage.occurrences, source_domains)
-                if set(_isolation_tokens(stage.profile)) <= set(host.isolation_capabilities)))
+                if set(_isolation_tokens(stage.profile)) <= set(host.isolation_capabilities)
+                and (stage.stage_id not in shared_stages or getattr(host, 'shared_memory', False) is True)))
             need = (stage.profile.requests['cpu_millis'],
                     max(stage.resident_bytes, stage.profile.requests['memory_bytes']), gpu_count(stage.profile))
             count = _resident_replicas(stage, group, chunk_stages=chunk_stages)
@@ -740,8 +744,10 @@ def solve_residency(
         raise _error("RESOURCE_INFEASIBLE", "provider lacks required isolation", isolation=sorted(missing)[0])
 
     from demiflow.execution.contracts.transport_requirements import transport_stage_groups
+    from .dataflow_transport_candidates import shared_stage_ids
     _prove_host_groups(ordered_components, hosts=hosts, source_domains=source_domains,
-                       transport_groups=transport_stage_groups(stages, exchanges), chunk_stages=chunk_stages)
+                       transport_groups=transport_stage_groups(stages, exchanges), chunk_stages=chunk_stages,
+                       shared_stages=shared_stage_ids(stages, exchanges))
 
     return ResidencyPlan(
         simultaneous_groups=tuple(simultaneous),
@@ -856,6 +862,8 @@ def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow,
         from .dataflow_distribution import validate_layouts
         validate_layouts(graph, physical)
     _validate_execution_progress(graph, physical, bound=progress_bound)
+    from .dataflow_transport_candidates import validate_transport_requirements
+    validate_transport_requirements(graph, physical)
     nodes = _node_map(graph)
     if physical.chunk_policies:
         from .dataflow_chunks import validate_chunk_candidate
@@ -1433,8 +1441,15 @@ def compile_physical_dataflow(
     """
     if not graph.terminals:
         raise _error('INVALID_CONTRACT', 'A static schema graph has no executable terminal')
-    physical = _select_physical_dataflow(graph, snapshots, splits, policy=policy,
-        hosts=hosts, bounds=bounds, constants_ref=constants_ref, finite_spool_bound=finite_spool_bound, source_domains=source_domains)
+    try:
+        # D11: the universal (any) candidate is always proved first.
+        physical = _select_physical_dataflow(graph, snapshots, splits, policy=policy,
+            hosts=hosts, bounds=bounds, constants_ref=constants_ref, finite_spool_bound=finite_spool_bound, source_domains=source_domains)
+    except DataflowError as error:
+        if error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
+            raise
+        _restricted_transport_fallback(graph, snapshots, splits, hosts=hosts, bounds=bounds, error=error)
+        raise
     if source_domains is not None and len(physical.residency.simultaneous_groups) > 1:
         # A proved finite window lets originally parked stages hand off before
         # the full source finishes. Co-resident whole execution already has a
@@ -1446,11 +1461,29 @@ def compile_physical_dataflow(
         # final groups after every optional fusion/parking choice; no fallback
         # may silently place a source on a host lacking its original access.
         from demiflow.execution.contracts.transport_requirements import transport_stage_groups
+        from .dataflow_transport_candidates import shared_stage_ids
         stage_by_id = {stage.stage_id: stage for stage in physical.stages}
         _prove_host_groups(tuple(tuple(stage_by_id[key] for key in group)
                                 for group in physical.residency.simultaneous_groups),
-                           hosts=hosts, source_domains=source_domains, transport_groups=transport_stage_groups(physical.stages, physical.exchanges))
+                           hosts=hosts, source_domains=source_domains, transport_groups=transport_stage_groups(physical.stages, physical.exchanges),
+                           shared_stages=shared_stage_ids(physical.stages, physical.exchanges))
     return _bind_execution_progress(graph, physical, node_groups={} if node_groups is None else node_groups)
+
+
+def _restricted_transport_fallback(graph, snapshots, splits, *, hosts, bounds, error):
+    """Explain why no restricted transport candidate can replace a failed any proof.
+
+    Only a candidate whose neutral facts give positive consumer relief could
+    change feasibility. The receiver keeps its full copy until a sealed 10 fact
+    proves in-place consumption, so today the original refusal stands.
+    """
+    from .dataflow_transport_candidates import relieved_source_edges
+    candidates = relieved_source_edges(graph, snapshots=snapshots, splits=splits, bounds=bounds, hosts=hosts)
+    if candidates:
+        raise _error('UNSUPPORTED_CAPABILITY',
+                     'A proved shared transport candidate needs consumer-window relief wiring',
+                     edges=sorted(candidates)) from error
+    error.add_note('transport: no proved restricted candidate; universal any refusal retained')
 
 
 def _bind_execution_progress(graph, physical, *, node_groups):

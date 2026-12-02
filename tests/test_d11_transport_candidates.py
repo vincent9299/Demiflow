@@ -1,0 +1,132 @@
+"""D11 compiler side: any first, restricted shared candidate only from neutral facts."""
+import sys
+import types
+from types import SimpleNamespace
+
+import pytest
+
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.planning import dataflow_transport_candidates as candidates
+
+SRC, MID, EDGE = 's' * 64, 'm' * 64, 'e' * 64
+MiB = 1024 ** 2
+
+
+def _frozen_cost(*, backing_bytes, layout_encoded_bytes, layout_resident_bytes, buffer_count,
+                 shared_backing, direct_output, source_backing_bytes=None):
+    """The frozen 11 formula (D11-SHARED-TRANSPORT-INTERFACE.json)."""
+    metadata = 2 * layout_resident_bytes + 2 * layout_encoded_bytes + 1024 + 256 * buffer_count
+    producer = backing_bytes + metadata
+    source = backing_bytes if source_backing_bytes is None else source_backing_bytes
+    return SimpleNamespace(producer_bytes=producer, metadata_bytes=metadata,
+                           receiver_bytes=metadata + (0 if shared_backing else backing_bytes),
+                           preparation_bytes=producer + (source if shared_backing and not direct_output else 0))
+
+
+@pytest.fixture
+def facts(monkeypatch):
+    """Install the two neutral owner interfaces; tests choose the native bound."""
+    from demiflow.execution.contracts import buffer_layout
+    from demiflow.execution.contracts.buffer_layout import FrozenRowLayoutBound
+    monkeypatch.setattr(buffer_layout, 'buffer_transport_residency', _frozen_cost, raising=False)
+    state = {'bound': FrozenRowLayoutBound(512, 2048, 4 * MiB)}
+    module = types.ModuleType('demiflow.execution.sources.native_output')
+    module.source_native_output_bound = lambda snapshot, splits, *, bounds: state['bound']
+    monkeypatch.setitem(sys.modules, 'demiflow.execution.sources.native_output', module)
+    return state
+
+
+def _graph():
+    node = lambda occ: SimpleNamespace(occurrence_id=occ, kernel=SimpleNamespace(configuration={}))
+    return SimpleNamespace(sources=(SRC,), nodes=(node(SRC), node(MID)),
+                           edges=(SimpleNamespace(edge_id=EDGE, producer=SRC, consumer=MID),))
+
+
+def _exchange(requirement='any', mode='memory_incremental', distribution=object()):
+    return SimpleNamespace(edge_id=EDGE, mode=mode, distribution=distribution, chunk_domain_id=None,
+                           transport_requirement=requirement, credit_rows=4, credit_bytes=8 * MiB,
+                           producer_partitions=('p-src',), consumer_partitions=('p-mid',))
+
+
+SNAP = (SimpleNamespace(source_id=SRC),)
+SPLITS = (SimpleNamespace(source_id=SRC),)
+SHARED_HOST = SimpleNamespace(host_id='h', shared_memory=True)
+PLAIN_HOST = SimpleNamespace(host_id='h')
+
+
+def _restricted(hosts=(SHARED_HOST,), **exchange):
+    return candidates.restricted_candidates(_graph(), (_exchange(**exchange),), snapshots=SNAP, splits=SPLITS,
+                                            bounds=None, hosts=hosts)
+
+
+def test_conservative_consumer_copy_keeps_any(facts):
+    """Without a sealed in-place consumer fact the shared receiver still holds a full copy: no relief, stay any."""
+    candidate = candidates.edge_candidate(_graph(), _exchange(), snapshots=SNAP, splits=SPLITS, bounds=None)
+    assert candidate.universal.receiver_bytes == candidate.shared.receiver_bytes + 4 * MiB
+    assert candidate.consumer_relief_bytes == 0
+    assert _restricted() == {}
+    assert candidates.relieved_source_edges(_graph(), snapshots=SNAP, splits=SPLITS, bounds=None, hosts=(SHARED_HOST,)) == ()
+
+
+def test_missing_owner_facts_keep_any(facts, monkeypatch):
+    monkeypatch.setattr(candidates, 'consumer_materialization_bytes', lambda node, bound: 0)
+    facts['bound'] = None  # 05: other formats / empty binary file / old metadata.
+    assert _restricted() == {}
+    monkeypatch.delitem(sys.modules, 'demiflow.execution.sources.native_output')
+    monkeypatch.setattr(candidates, '_bound_function', lambda: None)
+    assert _restricted() == {}
+
+
+def test_in_place_consumer_relief_yields_candidate_only_on_proved_hosts(facts, monkeypatch):
+    monkeypatch.setattr(candidates, 'consumer_materialization_bytes', lambda node, bound: 0)
+    found = _restricted()
+    assert set(found) == {EDGE}
+    # credit_bytes 8 MiB / 4 MiB backing -> two rows in flight, each saving one backing.
+    assert found[EDGE].window_rows == 2 and found[EDGE].consumer_relief_bytes == 8 * MiB
+    assert _restricted(hosts=(PLAIN_HOST,)) == {}
+    assert _restricted(mode='durable_incremental') == {}
+    assert _restricted(distribution=None) == {}
+    assert _restricted(requirement='same_host_shared') == {}  # already sealed, not re-proposed
+
+
+def _physical(exchange, *, producer_buffer=64 * MiB, consumer_buffer=64 * MiB):
+    stage = lambda sid, part, buffer: SimpleNamespace(stage_id=sid, partitions=(part,), work_buffer_bytes=buffer)
+    return SimpleNamespace(exchanges=(exchange,), sources=SNAP, splits=SPLITS, bounds=None,
+                           stages=(stage('s0', 'p-src', producer_buffer), stage('s1', 'p-mid', consumer_buffer)))
+
+
+def test_validation_recomputes_sealed_restricted_edges(facts, monkeypatch):
+    graph = _graph()
+    candidates.validate_transport_requirements(graph, _physical(_exchange()))  # any needs nothing
+    with pytest.raises(DataflowError, match='only a proved shared native edge'):
+        candidates.validate_transport_requirements(graph, _physical(_exchange('same_process')))
+    with pytest.raises(DataflowError, match='no proved relief'):
+        candidates.validate_transport_requirements(graph, _physical(_exchange('same_host_shared')))
+    monkeypatch.setattr(candidates, 'consumer_materialization_bytes', lambda node, bound: 0)
+    candidates.validate_transport_requirements(graph, _physical(_exchange('same_host_shared')))
+    with pytest.raises(DataflowError) as small:
+        candidates.validate_transport_requirements(graph, _physical(_exchange('same_host_shared'), producer_buffer=8 * MiB))
+    assert small.value.code == 'RESOURCE_INFEASIBLE'
+    facts['bound'] = None
+    with pytest.raises(DataflowError, match='lacks its native source'):
+        candidates.validate_transport_requirements(graph, _physical(_exchange('same_host_shared')))
+
+
+def test_host_groups_place_shared_stages_only_on_probed_hosts():
+    from test_compiler_completion import _shared_stage
+    from demiflow.planning.dataflow_place import _prove_host_groups
+    stage = _shared_stage('s0', 'a', memory=MiB)
+    host = lambda **extra: SimpleNamespace(host_id='h', source_domains=(), isolation_capabilities=(),
+                                           logical_resources={'cpu_millis': 8000, 'memory_bytes': 64 * MiB}, **extra)
+    _prove_host_groups(((stage,),), hosts=(host(),), source_domains=None)
+    with pytest.raises(DataflowError) as refused:
+        _prove_host_groups(((stage,),), hosts=(host(),), source_domains=None, shared_stages=frozenset({'s0'}))
+    assert refused.value.code == 'RESOURCE_INFEASIBLE'
+    _prove_host_groups(((stage,),), hosts=(host(shared_memory=True),), source_domains=None,
+                       shared_stages=frozenset({'s0'}))
+
+
+def test_shared_stage_ids_cover_both_endpoints():
+    stages = (SimpleNamespace(stage_id='s0', partitions=('p-src',)), SimpleNamespace(stage_id='s1', partitions=('p-mid',)))
+    assert candidates.shared_stage_ids(stages, (_exchange(),)) == frozenset()
+    assert candidates.shared_stage_ids(stages, (_exchange('same_host_shared'),)) == {'s0', 's1'}
