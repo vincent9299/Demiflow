@@ -1433,7 +1433,10 @@ class Dataset:
     ) -> Dataset:
         if on is None:
             schema = self.schema()
-            on = tuple(schema.names) if schema is not None else None
+            # Declared column names do not require complete Arrow field types.
+            # Preserve the original name-only inference for range/projection
+            # and aggregate outputs when the common schema is still unknown.
+            on = tuple(schema.names) if schema is not None else self._static_columns()
             if on is None:
                 raise ValueError("Aggregate input columns are unknown. Pass explicit column names in on.")
         columns = _columns(on, "Dataset aggregation")
