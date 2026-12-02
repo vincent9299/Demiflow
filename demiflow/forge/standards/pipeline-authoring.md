@@ -77,7 +77,7 @@ Flow 不读取参数文件，也不直接处理数据。平台先把参数文件
 
 ### 建议与示例
 
-最小接线示例：从 `demiflow.data` 导入 `from_items`，在 Flow 入口返回 `from_items([{'id': 1}]).count()`。需要筛选时把业务判断写成普通谓词，在 Flow 中用 Dataset.filter 接入。具体签名与关联回调公开契约取自 `demiflow forge context --root . --api SYM1 --api SYM2` 查询（带回调的接口会自动附带相关契约），禁止全盘盲搜平台源码。
+最小接线示例：从 `demiflow.data` 导入 `from_items`，在 Flow 入口返回 `from_items([{'id': 1}]).count().take_all(max_rows=1, max_bytes=65536)`（`count()` 只声明聚合，结果由 `take_all` 等消费动作取回）。需要筛选时把业务判断写成普通谓词，在 Flow 中用 Dataset.filter 接入。具体签名与关联回调公开契约取自 `demiflow forge context --root . --api SYM1 --api SYM2` 查询（带回调的接口会自动附带相关契约），禁止全盘盲搜平台源码。
 
 现有项目先核对入口职责、参数、实际输入输出（可用 `demiflow forge input --table <表路径> --root .` 查看输入表 Schema 与有界样本）及相关测试。改动公开契约时同步维护已有说明。需求与平台约束冲突时说明冲突点。遇到当前 SDK 缺失的能力，记录所缺能力及证据，切勿导入 `demiflow.execution.*` 等内部模块绕过。平台工程契约的 FE-01 至 FE-07 给出编排、职责、资源与交付依据。
 

@@ -376,7 +376,7 @@ def test_thin_operator_wrapper_shim_detection(tmp_path):
         'from demiflow.data import range\n'
         'from operators import wrapped\n'
         'def run():\n'
-        '    return range(2).map(wrapped.pool_group, inputs={"row": "id"}, output="y").count()\n',
+        '    return range(2).map(wrapped.pool_group, inputs={"row": "id"}, output="y").count().take(1)\n',
         encoding='utf-8',
     )
     (proj / 'operators' / '_util.py').write_text(
@@ -474,7 +474,7 @@ def test_mece_operator_richness_anti_bypass_rules(tmp_path):
         'from demiflow.data import range\n'
         'from operators import wrapped, _codec\n'
         'def run():\n'
-        '    return range(2).map(wrapped.pool_group, inputs={"row": "id"}, output="y").count()\n',
+        '    return range(2).map(wrapped.pool_group, inputs={"row": "id"}, output="y").count().take(1)\n',
         encoding='utf-8',
     )
     (proj / 'operators' / '_codec.py').write_text(
@@ -545,7 +545,7 @@ def test_mece_operator_richness_anti_bypass_rules(tmp_path):
         'from demiflow.data import range\n'
         'from operators import wrapped\n'
         'def run():\n'
-        '    return range(2).map(wrapped.pool_group, inputs={"row": "id"}, output="y").count()\n',
+        '    return range(2).map(wrapped.pool_group, inputs={"row": "id"}, output="y").count().take(1)\n',
         encoding='utf-8',
     )
     (proj / 'operators' / 'wrapped.py').write_text(
@@ -638,7 +638,7 @@ def test_op_e1_example_and_ast_field_flow_extraction(tmp_path):
         'from demiflow.data import range\n'
         'from operators import transforms\n'
         'def run():\n'
-        '    return range(2).map(transforms.enrich, inputs={"row": "id"}, output="y").count()\n',
+        '    return range(2).map(transforms.enrich, inputs={"row": "id"}, output="y").count().take(1)\n',
         encoding='utf-8',
     )
     (proj / 'operators' / 'transforms.py').write_text(
