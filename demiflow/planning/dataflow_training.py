@@ -70,24 +70,43 @@ def _fit(capture, decl, path):
         capture.active_fits.remove(decl)
 
 
-def capture_predict(capture, operation, holdout, path):
-    from .dataflow_compile import compile_kernel_spec, _plain, _callable_code_identity
-    from ..data.training_schema import prediction_columns
-    job = _fit(capture, operation.fit, path + ("fit",))
-    recipe = operation.fit.recipe
-    predictor = recipe.predictor
+def predict_batch_operation(operation):
+    """The one map_batches operation a PredictOp lowers to; constructs nothing.
+
+    Both graph capture and run preflight compile this same declaration, so a
+    preflight never rejects a predictor that capture would accept.
+    """
+    from .dataflow_compile import _plain
+    predictor = operation.fit.recipe.predictor
     spec = CallableSpec.create(predictor.factory)
-    identity = _callable_code_identity(spec)
-    batch = MapBatchesOp(spec, predictor.batch_size, predictor.batch_format, False,
+    return spec, MapBatchesOp(spec, predictor.batch_size, predictor.batch_format, False,
                          operation.native_options or parse_native_options(_plain(predictor.native_options), family="batch_transform"),
                          concurrency=operation.concurrency, node_concurrency=operation.node_concurrency,
                          concurrency_group=operation.concurrency_group, _execution_token=operation._execution_token,
                          batch_semantics=operation.batch_semantics, flush_interval=operation.flush_interval,
                          queue_depth=operation.queue_depth, catch=operation.catch, label=operation.label,
                          hard_timeout=operation.hard_timeout, request_policy=operation.request_policy)
-    kernel = compile_kernel_spec(batch, program_ref=None, bounds=capture.bounds)
-    if len(operation.steps) > capture.bounds.max_partitions:
+
+
+def validate_predict_declaration(operation, *, bounds, batch=None):
+    """Static run preflight of a PredictOp: its predictor batch kernel and step bound."""
+    from .dataflow_compile import compile_kernel_spec
+    if batch is None:
+        _, batch = predict_batch_operation(operation)
+    if len(operation.steps) > bounds.max_partitions:
         raise DataflowError("BUDGET_EXCEEDED", "selected model count exceeds partition bound")
+    return compile_kernel_spec(batch, program_ref=None, bounds=bounds), batch
+
+
+def capture_predict(capture, operation, holdout, path):
+    from .dataflow_compile import _plain, _callable_code_identity
+    from ..data.training_schema import prediction_columns
+    job = _fit(capture, operation.fit, path + ("fit",))
+    recipe = operation.fit.recipe
+    predictor = recipe.predictor
+    spec, batch = predict_batch_operation(operation)
+    identity = _callable_code_identity(spec)
+    kernel, _ = validate_predict_declaration(operation, bounds=capture.bounds, batch=batch)
     branches = []
     for step in operation.steps:
         facts = {"predict_step": step, "predict_inputs": _plain(operation.inputs),

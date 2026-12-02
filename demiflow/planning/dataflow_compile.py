@@ -1241,6 +1241,12 @@ def validate_run_plan(plan, *, source=None):
             validate_stream_native_options(getattr(operation, 'native_options', None))
             if isinstance(operation, (ops.MapOp, ops.BoundMapOp)) and operation.stream_options is not None:
                 operation.stream_options.validate_callable(operation.callable)
+            if type(operation) is ops.PredictOp:
+                # Capture lowers prediction to its predictor batch kernel plus a
+                # fit value edge (capture_predict); preflight checks the same kernel.
+                from .dataflow_training import validate_predict_declaration
+                validate_predict_declaration(operation, bounds=bounds)
+                continue
             compile_kernel_spec(operation, program_ref=None, bounds=bounds)
         visiting.add(key)
         pending.append((current_source, current_plan, path, children))
