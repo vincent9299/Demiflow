@@ -184,7 +184,7 @@ def test_sixteen_media_eight_partitions_one_physical_model(
                 local_execution(workers=20, partitions=8, batch_rows=1, block_size=1,
                     worker_mode='process', memory_bytes=memory,
                     native_resources={'max_rss_bytes': 2*1024**3}):
-            dataset = data.read_images(str(media / '*.png'), include_paths=True).map(
+            dataset = data.read_images([str(media / f'{n:02d}.png') for n in range(16)], include_paths=True).map(
                 _cpu_media, fn_kwargs={'root': str(tmp_path), 'overlap': mode == 'overlap'},
                 backend_options={'ray': {'worker_resources': {'memory_bytes': 96*1024**2}}})
             dataset = dataset.map_embeddings(model=fixture['model'], inputs={'text': 'text'},
