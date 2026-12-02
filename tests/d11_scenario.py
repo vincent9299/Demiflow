@@ -1,14 +1,15 @@
 """D11 graphs across an original stage boundary (fusion=False).
 
-compile_limit is fully real: binary-file source with the 05 native bound
-(36e2f539), 16 HostDescriptor.shared_memory, 10 LimitOp preserve_backing
-(0e84485c) and the 11 buffer_transport_residency (117fda04).
+compile_limit and compile_limit_private_prompt are fully real: binary-file
+source with the 05 native bound (36e2f539), 16 HostDescriptor.shared_memory,
+10 LimitOp preserve_backing (0e84485c), 11 buffer_transport_residency (117fda04).
 
 A real native file snapshot is always seek-replayable and Bounds keeps at least
 one spill byte, so the original durable parking plan stays a legal any plan:
-the shared candidate must never displace it. compile_range_unparkable is the
-only shared-only case: a non-replayable source makes parking ineligible, and
-since 05 certifies only seek file sources its native bound is a stand-in.
+the shared candidate must never displace it. Parking is ineligible only with a
+nonrecoverable stage: compile_limit_private_prompt adds a legal private-journal
+prompt downstream. compile_range_unparkable is a component case whose
+non-replayable source bound is a stand-in (05 certifies only seek file sources).
 """
 from dataclasses import replace
 from types import SimpleNamespace as NS
@@ -70,4 +71,32 @@ def compile_range_unparkable(memory, *, shared, monkeypatch, bound, pending=2, b
     host = replace(_host(), source_domains=('range',), shared_memory=shared)
     physical = place.compile_physical_dataflow(graph, (snapshot,), splits, policy=policy, bounds=bounds,
         hosts=(host,), constants_ref=_constants(), source_domains={graph.sources[0]: 'range'})
+    return graph, physical
+
+
+def compile_limit_private_prompt(tmp_path, memory, *, shared, pending=2, row=1 << 20, batch=2 << 20):
+    """Fully real shared-only case: file -> LimitOp -> private-journal prompt -> take_all.
+
+    The legal SDK declaration map_prompt(options={'sqlite_journal': ...}) seals a
+    nonrecoverable prompt, so the original parking candidate is ineligible and the
+    universal memory plan is the only any plan. Every D11 fact is real.
+    """
+    from demiflow.operator_llm.parser import parse_prompt_pack
+    from test_runtime_v3_native_execution import PACK
+    from test_runtime_v3_s import first_split
+    path = tmp_path / 'payload.bin'
+    path.write_bytes(bytes(range(256)) * (row // 256))
+    policy, bounds = resolve_runtime_policy({'max_active_workers': 8, 'max_replicas': 1, 'fusion': False},
+        {'memory_bytes': memory, 'max_row_bytes': row, 'max_batch_bytes': batch}, provider='local')
+    dataset = data.read_binary_files(str(path)).limit(1).map_prompt(
+        'enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'path'}, output='answer',
+        options={'sqlite_journal': {'path': str(tmp_path / 'private.sqlite')}}, concurrency=1)
+    graph = lower_action(request(dataset, pending), bounds=bounds).graph
+    plan = FileSource('binary_files', (str(path),), {})
+    snapshot = snapshots.snapshot_source(plan, action=NS(action_id='action'), store=_Store(),
+                                         bounds=bounds, source_id=graph.sources[0])
+    splits = (first_split(snapshot, plan, bounds=bounds),)
+    host = replace(_host(), source_domains=(splits[0].required_domain,), shared_memory=shared)
+    physical = place.compile_physical_dataflow(graph, (snapshot,), splits, policy=policy, bounds=bounds,
+        hosts=(host,), constants_ref=_constants(), source_domains={graph.sources[0]: splits[0].required_domain})
     return graph, physical

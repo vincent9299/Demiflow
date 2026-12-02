@@ -5,8 +5,8 @@ function. Real-graph tests are named by what is real:
 
 * ``test_real_*``: every fact is the real owner implementation (05 file native
   bound, 16 HostDescriptor.shared_memory, 10 LimitOp preserve_backing, 11 cost).
-* ``test_stub_source_*``: shared-only feasibility needs a non-replayable source,
-  which 05 never certifies, so only that source bound is injected.
+* ``test_stub_source_*``: component cases on a non-replayable source, which 05
+  never certifies, so only that source bound is injected.
 """
 from types import SimpleNamespace
 
@@ -173,6 +173,44 @@ def test_real_file_source_facts_feed_the_candidate(tmp_path):
     # Real 05 bound: complete 4096-byte file backing; real 10 fact: LimitOp copies nothing.
     assert candidate.backing_bytes == 4096 and candidate.consumer_materialization_bytes == 0
     assert candidate.window_rows == source_edge.credit_rows == 2
+
+
+REAL_SHARED_ONLY = 29_000_000  # any fails (parking ineligible), shared fits
+
+
+def test_real_private_prompt_downstream_makes_source_to_limit_shared_only(tmp_path):
+    """Fully real: the nonrecoverable private-journal prompt blocks parking; only shared fits."""
+    from d11_scenario import compile_limit_private_prompt
+    from demiflow.planning.dataflow_place import validate_physical_dataflow
+    graph, physical = compile_limit_private_prompt(tmp_path, REAL_SHARED_ONLY, shared=True)
+    assert _modes(physical) == [('memory_incremental', 'same_host_shared'),
+                                ('memory_incremental', 'any'), ('memory_incremental', 'any')]
+    limit = next(node for node in graph.nodes if node.kernel.kind == 'LimitOp')
+    stage = next(stage for stage in physical.stages if limit.occurrence_id in stage.occurrences)
+    window = stage.kernel_memory_bytes[limit.occurrence_id]
+    edge = physical.exchanges[0]
+    candidate = candidates.edge_candidate(graph, edge, snapshots=physical.sources, splits=physical.splits,
+                                          bounds=physical.bounds)
+    assert candidate.backing_bytes == 1 << 20 and candidate.consumer_materialization_bytes == 0
+    assert candidates.native_floor(limit, [candidate], physical.bounds) <= window < limit.kernel.configuration['codec_min_bytes']
+    validate_physical_dataflow(graph, physical)
+
+
+@pytest.mark.parametrize('case', ['plain_host', 'too_small'])
+def test_real_private_prompt_refusal_kept_without_host_or_room(tmp_path, case):
+    from d11_scenario import compile_limit_private_prompt
+    memory, shared = (REAL_SHARED_ONLY, False) if case == 'plain_host' else (27_000_000, True)
+    with pytest.raises(DataflowError) as refused:
+        compile_limit_private_prompt(tmp_path, memory, shared=shared)
+    assert refused.value.code == 'RESOURCE_INFEASIBLE'
+    note = refused.value.__notes__[-1]
+    assert ('no proved restricted candidate' in note) if case == 'plain_host' else ('also infeasible' in note)
+
+
+def test_real_private_prompt_keeps_any_when_it_fits(tmp_path):
+    from d11_scenario import compile_limit_private_prompt
+    _, physical = compile_limit_private_prompt(tmp_path, 30_000_000, shared=True)
+    assert {edge.transport_requirement for edge in physical.exchanges} == {'any'}
 
 
 def _bound():
