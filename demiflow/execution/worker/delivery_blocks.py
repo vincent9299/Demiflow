@@ -97,6 +97,16 @@ class DeliveryBlocks:
             while value['items']:
                 items = value['items']
                 count = len(items)
+                credit = self.runner.e._channels.reader_credit(value['spec'].channel_id, value['target'])
+                admitted, payload = 0, 0
+                for record, _, _, _ in items:
+                    if admitted >= credit['rows_left'] or payload + record.encoded_bytes > credit['bytes_left']:
+                        break
+                    admitted += 1
+                    payload += record.encoded_bytes
+                # If no whole first record fits, the existing publish wait
+                # services control/consumers. Otherwise seal the actual room.
+                count = admitted or 1
                 while True:
                     members = items[:count]
                     delivery = (members[0][1] if count == 1 else identity([

@@ -458,7 +458,9 @@ class WorkerGraphRunner:
                 spec = self._exchange[edge_id]
                 recipients = len(spec.consumer_partitions) if spec.routing == 'broadcast' else 1
                 slots += count * recipients
-                for reader in spec.consumer_partitions:
+                readers = (spec.consumer_partitions if spec.routing == 'broadcast' else
+                           (max(spec.consumer_partitions, key=len),))
+                for reader in readers:
                     descriptions.extend((spec.channel_id, reader, 1, self.bounds.max_row_bytes)
                                         for _ in range(count))
                 # Hash/target/rebalance may choose any declared reader; require

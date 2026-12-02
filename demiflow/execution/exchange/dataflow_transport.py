@@ -371,8 +371,14 @@ class PeerBuffers:
                 scalar += charge
         # A previous adopted output may remain held by its allocating caller
         # after publication retires. Do not assume that writable owner exits.
-        allocated = sum(state.size for state in self._allocations.values()
-            if state is not adopted and (not state.adopted or after_published_release))
+        allocated = 0
+        for state in self._allocations.values():
+            if state is adopted or state.adopted and not after_published_release:
+                continue
+            if state.body is None:
+                allocated += state.size  # Original allocation/seal reservation.
+            else:
+                native.append(memoryview(state.body))
         return (scalar + retained_buffer_bytes(tuple(native)) + allocated
                 + sum(size for _, size in self._receiving.values()))
 
