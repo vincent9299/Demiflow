@@ -1182,14 +1182,22 @@ class PeerBuffers:
                 state.grant.__exit__(None, None, None); state.grant = None
             self._allocations.pop(key)
 
-    def allocate_output(self, size_bytes, *, alignment=64, shared=False, deadline_ms):
+    def allocate_output(self, size_bytes, *, alignment=64, shared=False, deadline_ms, owner=None):
         _deadline(deadline_ms)
-        return WritableOutput(self, size_bytes, alignment=alignment, shared=shared)
+        if owner is not None and (type(owner) is not tuple or len(owner) != 2
+                or type(owner[0]) is not str or type(owner[1]) is not int or owner[1] <= 0):
+            _fail('INVALID_CONTRACT', 'Output allocation requires its original work identity')
+        return WritableOutput(self, size_bytes, alignment=alignment, shared=shared, owner=owner)
+
+    def unpublished_outputs(self, owner):
+        with self._lock:
+            return any(state.owner == owner and not state.adopted for state in self._allocations.values())
 
 
 @dataclass
 class _OutputState:
     size: int
+    owner: tuple | None = None
     mapping: object = None
     fd: int | None = None
     grant: object = None
@@ -1201,13 +1209,13 @@ class _OutputState:
 
 class WritableOutput:
     """Original producer allocation; owner finalization only wakes its pump."""
-    def __init__(self, transport, size, *, alignment, shared):
+    def __init__(self, transport, size, *, alignment, shared, owner=None):
         if (type(size) is not int or size <= 0 or type(alignment) is not int or alignment <= 0
                 or alignment > 4096 or alignment & (alignment - 1) or type(shared) is not bool):
             _fail('INVALID_CONTRACT', 'output allocation requires bounded size/alignment')
         self._transport, self._size = transport, size
         self._key = secrets.token_hex(16)
-        state = self._state = _OutputState(size)
+        state = self._state = _OutputState(size, owner=owner)
         self.buffer = None
         with transport._lock:
             transport._reserve_bytes(size)

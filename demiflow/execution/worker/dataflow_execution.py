@@ -814,8 +814,16 @@ class DataflowWorkerExecutor:
         from ..hosts.managed_http_child import bind_work_processes
         processes = bind_work_processes(assignment=self.assignment, work=work, assignment_epoch=epoch,
             constants=parent.constants, journal=journal, check_stop=parent.check_stop)
+        import weakref
+        executor = weakref.ref(self)
+        def output_buffer(size_bytes, *, alignment, deadline_ms):
+            current = executor()
+            if current is None:
+                raise _dataflow_error('FENCED', 'Output allocation lost its original Worker')
+            return current._allocate_work_output(work, epoch, size_bytes,
+                alignment=alignment, deadline_ms=deadline_ms)
         self._services = parent.with_work(work, assignment_epoch=epoch, journal=journal, store=store,
-                                          processes=processes)
+                                          processes=processes, output_buffer=output_buffer)
         if self._execution_slots is not None:
             self._execution_ports[(work.work_id, epoch)] = journal
             self._execution_slots.bind_work(work, assignment_epoch=epoch)
@@ -823,6 +831,47 @@ class DataflowWorkerExecutor:
             self._restore_work(restore_ref, work=work)
         self.start()
         self.run()
+
+    def _allocate_work_output(self, work, epoch, size_bytes, *, alignment, deadline_ms):
+        """Use the actual current work grant and observed outbound topology."""
+        from ..exchange.dataflow_transport import select_transport
+        from ..contracts.record_codec import admit_workspace
+        if (type(size_bytes) is not int or size_bytes <= 0 or type(deadline_ms) is not int or deadline_ms <= 0
+                or type(alignment) is not int or alignment <= 0 or alignment > 4096
+                or alignment & (alignment - 1)):
+            raise _dataflow_error('INVALID_CONTRACT', 'Output allocation requires positive finite size/deadline')
+        with self._control_lock:
+            if (self._work_binding != (work, epoch) or self._state not in ('starting', 'started')
+                    or self._cancel_event.is_set() or self._closed or self._peer is None):
+                raise _dataflow_error('FENCED', 'Output allocation belongs to a closed or different work')
+            routes = tuple(value for key, value in self._transport_routes.items()
+                           if key[:2] == (work.work_id, epoch))
+        self._services.check_stop()
+        runner = getattr(self, '_runner', None)
+        if runner is not None and runner._work_binding == (work, epoch):
+            runner._frame_call(admit_workspace, size_bytes, self._services.bounds)
+        else:
+            retained = self._peer.retained_bytes
+            self._frame_workspace.observe_business(retained)
+            self._frame_workspace.claim('business', retained + size_bytes, retained)
+        shared = False
+        for fields, receiver, allowed in routes:
+            spec = next((item for item in self._output_specs if item.edge_id == fields['edge_id']), None)
+            if spec is None:
+                raise _dataflow_error('FENCED', 'Output allocation route lost its sealed edge')
+            selected = select_transport(mode=spec.mode, producer=self._peer.endpoint, consumer=receiver,
+                format='buffer_views', size_bytes=size_bytes, offers=self._peer.endpoint.carriers,
+                direct_ready=False, independent_progress=True, shared_allowed=allowed,
+                shared_budget_fits=True, tcp_budget_fits=True,
+                shm_min_bytes=self.assignment.exchange_shared_min_bytes,
+                requirement=spec.transport_requirement)
+            shared = shared or selected == 'shm'
+        with self._control_lock:
+            if (self._work_binding != (work, epoch) or self._state not in ('starting', 'started')
+                    or self._cancel_event.is_set() or self._closed):
+                raise _dataflow_error('FENCED', 'Output allocation lost its work during admission')
+            return self._peer.allocate_output(size_bytes, alignment=alignment, shared=shared,
+                deadline_ms=min(deadline_ms, self._services.bounds.timeout_ms), owner=(work.work_id, epoch))
 
     def _wake_frame_workspace(self, owner):
         with self._work_condition:
@@ -1426,6 +1475,8 @@ class DataflowWorkerExecutor:
         runner.close(cancel=False, deadline=deadline)
         self._peer.set_local_receiver(None)
         self._drain_transport()
+        if self._peer.unpublished_outputs((work_id, assignment_epoch)):
+            raise _dataflow_error('CAPACITY_PENDING', 'Original work still owns an unpublished output buffer')
         if self._channels.outstanding_leases():
             raise _dataflow_error('CAPACITY_PENDING', 'Original channel still owns delivery credit')
         remaining_ms = int((deadline - time.monotonic()) * 1000)

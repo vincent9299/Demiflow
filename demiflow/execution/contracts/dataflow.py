@@ -2549,6 +2549,8 @@ class RuntimeServices:
     # Already bound by09 after its original work/epoch admission;10 consumes
     # only the operator's spawn/device/actual-exit port, never host constructors.
     processes: WorkerProcessControl | None = None
+    # Original work-scoped producer buffer port; never a wire grant.
+    output_buffer: Callable[..., object] | None = None
 
     def __post_init__(self):
         if not isinstance(self.bounds, Bounds):
@@ -2588,6 +2590,8 @@ class RuntimeServices:
         object.__setattr__(self, 'sealed_bounds', sealed)
         if (self.work is None) != (self.assignment_epoch is None):
             raise _err('RuntimeServices work and assignment_epoch must be bound together')
+        if self.output_buffer is not None and (self.work is None or not callable(self.output_buffer)):
+            raise _err('RuntimeServices.output_buffer requires its original work and callable port')
         if self.work is not None:
             if not isinstance(self.work, PartitionWork):
                 raise _err('RuntimeServices.work must be a PartitionWork')
@@ -2612,7 +2616,7 @@ class RuntimeServices:
                         self.assignment.plan_revision, self.work.stage_id, self.work.partition_id):
                     raise _err('RuntimeServices.work differs from its sealed logical identity')
 
-    def with_work(self, work, *, assignment_epoch, journal, store, bounds=None, processes=None):
+    def with_work(self, work, *, assignment_epoch, journal, store, bounds=None, processes=None, output_buffer=None):
         """Make a private work view while borrowing the physical sealed services.
 
         The caller supplies already authenticated journal/store views. This
@@ -2629,7 +2633,7 @@ class RuntimeServices:
         bound = copy(self)
         for name, value in (('work', work), ('assignment_epoch', assignment_epoch),
                             ('journal', journal), ('store', store),
-                            ('bounds', working), ('processes', processes)):
+                            ('bounds', working), ('processes', processes), ('output_buffer', output_buffer)):
             object.__setattr__(bound, name, value)
         bound._validate_work_view()
         return bound
