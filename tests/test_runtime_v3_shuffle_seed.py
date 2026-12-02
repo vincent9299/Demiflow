@@ -313,9 +313,14 @@ def test_borrowed_metadata_is_admitted_while_first_sort_runs_exist(tmp_path, mon
             routing='forward', scope_id='shuffle-scope', route_epoch=0, storage_bytes=16 << 20)
         seal = seal_scope(exchange.scope_id, tuple(ProducerCompletion(p, 0, 'succeeded', -1, manifest)
             for p in producers), store=store)
-        assignment = replace(services.assignment, inputs=(exchange,),
-            lease=replace(services.assignment.lease, partition_ids=('p0',)))
-        services = replace(services, assignment=assignment)
+        from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
+        stage = make('StagePlan', stage_id='shuffle-stage', partitions=('p0',),
+                     resident_bytes=services.bounds.max_resident_bytes)
+        assignment = replace(services.assignment, inputs=(exchange,), stages=(stage,),
+            lease=replace(services.assignment.lease, stage_id=stage.stage_id, partition_ids=('p0',)))
+        work = make('PartitionWork', stage_id=stage.stage_id, partition_id='p0', chunk=None,
+            work_id=compute_whole_work_id(assignment.action_id, assignment.plan_revision, stage.stage_id, 'p0'))
+        services = replace(services, assignment=assignment, work=work, assignment_epoch=1)
         entry = {'schema': 'demiflow.borrowed-finite-input.v1', 'seal_ref': seal,
             'manifest_ref': manifest, 'edge_id': exchange.edge_id, 'producer': producers[0],
             'target': 'p0', 'rows': 0, 'bytes': 0, 'total_rows': 0, 'total_bytes': 0}
@@ -490,9 +495,12 @@ def test_same_typed_input_order_on_local_and_ray_core(tmp_path):
     results = []
     with private_ray():
         for provider in ('local', 'ray_core'):
+            from relational_consumer_fixtures import execution_memory
+            from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES
+            raw_window = 2 * MAX_DOCUMENT_BYTES if provider == 'ray_core' else 65536 + 4
             with executor(provider), RunContext.start(tmp_path / provider,
-                    limits={'memory_bytes': 32 << 20, 'max_row_bytes': 4096,
-                            'max_batch_bytes': 1 << 20}):
+                    limits={'memory_bytes': execution_memory(32 << 20, raw_window_bytes=raw_window),
+                            'max_row_bytes': 4096, 'max_batch_bytes': 1 << 20}):
                 source = data.range(30).map(lambda row: {
                     'a': row['id'] % 3, 'b': row['id'], 'v': float(row['id'])})
                 same = source.random_shuffle(seed=7, num_blocks=2)

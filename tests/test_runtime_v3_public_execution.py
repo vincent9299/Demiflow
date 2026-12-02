@@ -222,7 +222,7 @@ def test_public_lance_write_recovery_after_prepared(tmp_path, monkeypatch):
             raise Interrupted('controlled prepared-write interruption')
     target = tmp_path / 'output.lance'
     from demiflow.execution.contracts.dataflow_errors import DataflowError
-    with pytest.raises(DataflowError, match='Interrupted') as failure:
+    with pytest.raises(DataflowError, match='controlled prepared-write interruption') as failure:
         with RunContext.start(tmp_path / 'run') as run, _local_execution():
             ref = run.ref
             with monkeypatch.context() as patch:
