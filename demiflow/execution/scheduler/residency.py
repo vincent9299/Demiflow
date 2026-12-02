@@ -27,23 +27,53 @@ def value_predecessors(physical):
     return {stage: set().union(*(row_producers(job, set()) for job in inputs[stage]))
             for stage in row_stages & inputs.keys()}
 
+def exchange_stage_owners(physical):
+    """Resolve every sealed endpoint, never infer ownership from its first member."""
+    owners = {}
+    stages = set()
+    for stage in physical.stages:
+        if stage.stage_id in stages:
+            raise DataflowError('INVALID_CONTRACT', 'Residency repeats a sealed stage')
+        stages.add(stage.stage_id)
+        for partition in stage.partitions:
+            if partition in owners:
+                raise DataflowError('INVALID_CONTRACT', 'Residency partition has multiple owners')
+            owners[partition] = stage.stage_id
+    result = []
+    for edge in physical.exchanges:
+        endpoints = []
+        for members in (edge.producer_partitions, edge.consumer_partitions):
+            if not members or len(set(members)) != len(members) or any(p not in owners for p in members):
+                raise DataflowError('INVALID_CONTRACT', 'Exchange has unknown or repeated residency endpoints')
+            owned = {owners[p] for p in members}
+            if len(owned) != 1:
+                raise DataflowError('INVALID_CONTRACT', 'Exchange endpoints cross sealed stage owners')
+            endpoints.append(next(iter(owned)))
+        if edge.chunk_domain_id is not None:
+            policy = physical.chunk_policies.get(edge.chunk_domain_id)
+            stage_nodes = {s.stage_id: set(s.occurrences) for s in physical.stages}
+            if policy is None or any(not stage_nodes[sid] <= set(policy.occurrences) for sid in endpoints):
+                raise DataflowError('INVALID_CONTRACT', 'Exchange is outside its sealed chunk domain')
+        result.append((edge, *endpoints))
+    return tuple(result)
+
 def finite_phases(physical, *, split_durable=False):
     stages = {s.stage_id: s for s in physical.stages}
-    owners = {p: s.stage_id for s in physical.stages for p in s.partitions}
+    edges = exchange_stage_owners(physical)
     parent = {sid: sid for sid in stages}
     def find(sid):
         while parent[sid] != sid:
             sid = parent[sid]
         return sid
-    for edge in physical.exchanges:
+    for edge, producer, consumer in edges:
         if edge.mode == 'memory_incremental' or not split_durable and edge.mode != 'finite_sealed':
-            parent[find(owners[edge.producer_partitions[0]])] = find(owners[edge.consumer_partitions[0]])
+            parent[find(producer)] = find(consumer)
     groups = {}
     for sid in stages:
         groups.setdefault(find(sid), []).append(sid)
     dependencies = {key: set() for key in groups}
-    for edge in physical.exchanges:
-        a, b = find(owners[edge.producer_partitions[0]]), find(owners[edge.consumer_partitions[0]])
+    for edge, producer, consumer in edges:
+        a, b = find(producer), find(consumer)
         if a != b:
             dependencies[b].add(a)
     for consumer, producers in value_predecessors(physical).items():
@@ -67,10 +97,9 @@ def pack_finite_phases(physical, *, fits, prior=None):
     original unfinished active cohort exactly; completed workers never restart.
     """
     groups = list(finite_phases(physical))
-    owners = {p: s.stage_id for s in physical.stages for p in s.partitions}
+    edges = exchange_stage_owners(physical)
     dependencies = {s.stage_id: set() for s in physical.stages}
-    for edge in physical.exchanges:
-        producer, consumer = owners[edge.producer_partitions[0]], owners[edge.consumer_partitions[0]]
+    for edge, producer, consumer in edges:
         if producer != consumer:
             dependencies[consumer].add(producer)
     model_dependencies = value_predecessors(physical)

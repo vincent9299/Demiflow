@@ -15,9 +15,11 @@ import sys
 import time
 import uuid
 from collections import deque
+from collections.abc import Mapping
 from dataclasses import replace
 
-from ..contracts.dataflow import ArtifactRef, PartitionWork, PhysicalDataflow, ReadyWork, ScheduleChoice, WorkerLease
+from ..contracts.dataflow import (ArtifactRef, ChunkFrontier, PartitionWork, PhysicalDataflow,
+                                  ReadyWork, ScheduleChoice, WorkerLease, WorkCompletion)
 from ..contracts.dataflow_errors import DataflowError
 from ...planning.dataflow_policy import gpu_count
 from ...resources.contracts import (
@@ -61,6 +63,7 @@ class DataflowScheduler:
         self._hosts = tuple(hosts)
         self._source_domains = dict(source_domains or {})
         self._job_budget = None
+        self._allocator_budget = None
         self._job_hosts = ()
         self.scope_id = scope_id or ("df-" + physical.plan_id)
         identifier(self.scope_id)
@@ -81,8 +84,9 @@ class DataflowScheduler:
         self._publication_reservation = publication_reservation
         self._consumer_slots = self._residency.consumer_reserved_slots
         self._ready_limit = self._bounds.max_pending_events
-        self._worker_limit = self._policy.max_active_workers or self._bounds.max_partitions
-        self._lease_limit = self._bounds.max_partitions
+        self._worker_limit = min(sum(stage.replica_max for stage in physical.stages),
+                                 self._policy.max_active_workers or sum(stage.replica_max for stage in physical.stages))
+        self._lease_limit = self._worker_limit
         self._ready: deque[ReadyWork] = deque()
         self._ready_index: dict[str, ReadyWork] = {}
         self._deficit: dict[str, int] = {stage_id: 0 for stage_id in self._stages}
@@ -95,6 +99,7 @@ class DataflowScheduler:
         self._work_assignments = {}
         self._allocation_by_work = {}
         self._released_works = {}
+        self._released_work_specs = {}
         self._released_for_phase = set()
         self._assignment_epoch = 0
         self._resident_used = 0
@@ -156,17 +161,25 @@ class DataflowScheduler:
             from ..contracts.chunk_work import validate_chunk_work
             validate_chunk_work(work.work, action_id=self._action_id, plan_revision=self._physical.plan_revision,
                 stages=self._physical.stages, splits=self._physical.splits, policies=self._physical.chunk_policies)
-        else:
-            payload_bytes = sum(ref.size_bytes for ref in work.input_refs)
-            if payload_bytes > self._bounds.max_batch_bytes:
-                raise DataflowError("BUDGET_EXCEEDED", "work payload exceeds batch budget")
+        # Input refs describe bounded reliable roots, not one in-memory batch.
+        # Their data extent is admitted by the existing material/work owners.
         existing = self._ready_index.get(work.operation_id)
         if existing is not None:
             if existing != work:
                 raise DataflowError("INVALID_CONTRACT", "operation_id reused with different content")
             return
-        if work.operation_id in self._allocation_by_work or work.operation_id in self._released_for_phase:
-            raise DataflowError("INVALID_CONTRACT", "operation_id already scheduled")
+        allocation = self._allocation_by_work.get(work.operation_id)
+        if allocation is not None:
+            if self._work_assignments[allocation][0] != work.work:
+                raise DataflowError('INVALID_CONTRACT', 'Original bound work changed its payload')
+            return
+        for allocation, released in self._released_works.items():
+            if released[0] == work.operation_id:
+                if self._released_work_specs.get(allocation) != work.work:
+                    raise DataflowError('INVALID_CONTRACT', 'Released work changed its payload')
+                return
+        if work.operation_id in self._released_for_phase:
+            raise DataflowError('FENCED', 'Work belongs to an already completed prefix')
         if len(self._ready) >= self._ready_limit:
             raise DataflowError("CAPACITY_PENDING", "ready queue is full", retryable=True)
         self._ready.append(work)
@@ -248,18 +261,34 @@ class DataflowScheduler:
             work, lease, *_ = self._pending_apply
             live.append((work.stage_id, lease.host_id, work.resident_bytes))
         count = len(pending) + len(live)
-        if count > self._lease_limit:
-            raise DataflowError('RESOURCE_INFEASIBLE', 'resident group exceeds partition limit')
-        if count > self._worker_limit:
+        jobs = {stage.stage_id for stage in self._physical.jobs}
+        is_job = bool(pending) and all(stage_id in jobs for stage_id, _, _, _ in pending)
+        if any(stage_id in jobs for stage_id, _, _, _ in pending) and (not is_job or live):
+            raise DataflowError('INVALID_CONTRACT', 'Job and data instance demands cannot share a placement phase')
+        budget = self._job_budget if is_job else self._scope_budget()
+        workers = (budget.get('max_workers', 1) if is_job else
+                   min(self._worker_limit, budget.get('max_workers', self._worker_limit)))
+        if count > workers:
             raise DataflowError('RESOURCE_INFEASIBLE', 'resident group exceeds active worker budget')
+        for stage_id in {sid for sid, _, _, _ in pending}:
+            if stage_id in self._stages and (sum(sid == stage_id for sid, _, _, _ in pending)
+                    + sum(sid == stage_id for sid, _, _ in live)) > self._stages[stage_id].replica_max:
+                raise DataflowError('RESOURCE_INFEASIBLE', 'Resident group exceeds sealed stage replica range')
         resident = sum(amount for _, _, _, amount in pending) + sum(amount for _, _, amount in live)
         stages = {stage_id for stage_id, _, _, _ in pending} | {stage_id for stage_id, _, _ in live}
         if not self._fits_resident(resident, stages):
             raise DataflowError('RESOURCE_INFEASIBLE', 'resident group exceeds admitted memory budget')
+        requested = {
+            'cpu_millis': sum(profile.requests['cpu_millis'] for _, profile, _, _ in pending)
+                         + sum(self._stages[sid].profile.requests['cpu_millis'] for sid, _, _ in live),
+            'memory_bytes': sum(max(amount, profile.requests['memory_bytes']) for _, profile, _, amount in pending)
+                            + sum(max(amount, self._stages[sid].profile.requests['memory_bytes']) for sid, _, amount in live)}
+        if any(key in budget and amount > budget[key] for key, amount in requested.items()):
+            raise DataflowError('RESOURCE_INFEASIBLE', 'Resident group exceeds original allocator scope budget')
         remaining = {h.host_id: dict(h.logical_resources) for h in (self._hosts if hosts is None else hosts)}
         for stage_id, host, resident_bytes in live:
             if host not in remaining:
-                continue
+                raise DataflowError('CAPACITY_PENDING', 'Original live allocation has no current verified host', retryable=True)
             profile = self._stages[stage_id].profile
             remaining[host]['cpu_millis'] = remaining[host].get('cpu_millis', 0) - profile.requests['cpu_millis']
             remaining[host]['memory_bytes'] = remaining[host].get('memory_bytes', 0) - max(
@@ -347,7 +376,10 @@ class DataflowScheduler:
             return True  # This pending allocation already holds its reservation.
         active = {self._lease_stage[allocation] for allocation in self._resident_by_allocation}
         active.add(work.stage_id)
-        return (len(self._resident_by_allocation) < self._worker_limit
+        stage = self._stages[work.stage_id]
+        workers = min(self._worker_limit, self._scope_budget().get('max_workers', self._worker_limit))
+        return (len(self._resident_by_allocation) < workers
+                and sum(sid == work.stage_id for sid in self._lease_stage.values()) < stage.replica_max
                 and self._fits_resident(self._resident_used + work.resident_bytes, active))
 
     def _reusable_lease(self, work, *, host_id=None, excluded=()):
@@ -390,9 +422,107 @@ class DataflowScheduler:
                 resident += pending_work.resident_bytes
             self._publication_reservation.admit(active, resident, self._resident_budget, publishing=True)
 
-    def choose(self, *, now_ms: int) -> ScheduleChoice:
+    def _scope_budget(self):
+        """Read the existing allocator scope; pure preflight has only sealed limits."""
+        if self._allocator_budget is not None:
+            return self._allocator_budget
+        read = getattr(self._resources.state, 'scope', None)
+        scope = None if read is None else read(self.scope_id)
+        if scope is None:
+            return {}
+        self._allocator_budget = dict(scope['document']['budget'])
+        return self._allocator_budget
+
+    def _chunk_admissible(self, ready, frontiers):
+        """Protect the real ordered head without creating another position ledger."""
+        work = ready.work
+        if work is None or work.chunk is None:
+            return True
+        if not isinstance(frontiers, Mapping):
+            raise DataflowError('INVALID_CONTRACT', 'Chunk scheduling requires the current frozen frontier')
+        chunk = work.chunk
+        frontier = frontiers.get(chunk.domain_id)
+        policy = self._physical.chunk_policies.get(chunk.domain_id)
+        if type(frontier) is not ChunkFrontier or policy is None or frontier.domain_id != chunk.domain_id:
+            raise DataflowError('INVALID_CONTRACT', 'Chunk work lacks its original domain frontier')
+        if work not in frontier.ready_work:
+            raise DataflowError('INVALID_CONTRACT', 'Chunk work is not ready in the current original frontier')
+        stages = sorted((stage for stage in self._physical.stages
+            if set(stage.occurrences).intersection(policy.occurrences)),
+            key=lambda stage: min(policy.occurrences.index(occ) for occ in stage.occurrences))
+        order = {stage.stage_id: index for index, stage in enumerate(stages)}
+        head = frontier.next_split_ordinal, frontier.next_chunk_ordinal
+        position = chunk.split_ordinal, chunk.chunk_ordinal
+        positions = set()
+        head_stage = None
+        head_ready = None
+        head_complete = False
+        def include(part, stage_id=None):
+            nonlocal head_stage
+            if part.domain_id != policy.domain_id:
+                raise DataflowError('INVALID_CONTRACT', 'Window member belongs to another chunk domain')
+            coord = part.split_ordinal, part.chunk_ordinal
+            if coord < frontier.released_position:
+                raise DataflowError('INVALID_CONTRACT', 'Window contains an already physically released position')
+            positions.add(coord)
+            if coord == head and stage_id is not None:
+                head_stage = max(head_stage if head_stage is not None else -1, order[stage_id])
+        for value in frontier.ready_work:
+            include(value.chunk, value.stage_id)
+            if (value.chunk.split_ordinal, value.chunk.chunk_ordinal) == head:
+                head_ready = value
+        for value in frontier.building_chunks:
+            include(value)
+        for value in (*frontier.completed.values(), *frontier.retained_deliveries.values()):
+            if type(value) is not WorkCompletion:
+                raise DataflowError('INVALID_CONTRACT', 'Scheduling requires resolved original completion positions')
+            include(value.chunk, value.stage_id)
+            if (value.chunk.split_ordinal, value.chunk.chunk_ordinal) == head:
+                head_complete = True
+        active_head = set()
+        for active, _, _ in self._work_assignments.values():
+            if active.chunk is not None and active.chunk.domain_id == chunk.domain_id:
+                include(active.chunk, active.stage_id)
+                if (active.chunk.split_ordinal, active.chunk.chunk_ordinal) == head:
+                    active_head.add(active.stage_id)
+        if len(positions) > policy.max_pending_chunks or (head not in positions
+                and len(positions) >= policy.max_pending_chunks and not frontier.finished):
+            raise DataflowError('INVALID_CONTRACT', 'Chunk window consumed its sealed head reservation')
+        if frontier.finished or position < head:
+            raise DataflowError('INVALID_CONTRACT', 'Ready work is behind its original consumed head')
+        if position == head or head_complete:
+            return True
+        # A later position must leave a slot for the stage the head still needs.
+        # A head already active/past this stage needs no second reservation here.
+        target_index = order[work.stage_id]
+        if head_stage is not None and (target_index < head_stage or work.stage_id in active_head):
+            return True
+        stage = self._stages[work.stage_id]
+        busy = sum(current.stage_id == work.stage_id for current, _, _ in self._work_assignments.values())
+        if busy + 1 >= stage.replica_max:
+            return False
+        # If the current head itself lacks an allocated slot, a suffix cannot
+        # spend the last global slot or its complete sealed resident requirement.
+        required_stage = self._stages[head_ready.stage_id] if head_ready is not None else stages[min(1, len(stages)-1)]
+        head_demand = (ReadyWork(work=head_ready, resident_bytes=max(required_stage.resident_bytes,
+                       required_stage.profile.requests['memory_bytes'])) if head_ready is not None else None)
+        head_has_slot = (head_demand is not None and self._reusable_lease(head_demand) is not None)
+        if not head_has_slot and (head_ready is not None or not active_head):
+            own_new = self._reusable_lease(ready) is None
+            workers = min(self._worker_limit, self._scope_budget().get('max_workers', self._worker_limit))
+            if len(self.leases) + int(own_new) + 1 > workers:
+                return False
+            resident = self._resident_used + (ready.resident_bytes if own_new else 0)
+            if not self._fits_resident(resident + max(required_stage.resident_bytes,
+                    required_stage.profile.requests['memory_bytes']), set(self._lease_stage.values()) | {work.stage_id, required_stage.stage_id}):
+                return False
+        return True
+
+    def choose(self, *, now_ms: int, chunk_frontiers=None) -> ScheduleChoice:
         if self._closed or self._closing:
             raise DataflowError("CANCELLED", "scheduler is closed")
+        if type(now_ms) is not int or now_ms < 0:
+            raise DataflowError('INVALID_CONTRACT', 'Scheduling time must be a nonnegative local timestamp')
         if not self._ready:
             return ScheduleChoice(None, self._policy.control_timeout_ms, "idle")
         groups = [stage_id for stage_id in self._rotation
@@ -404,12 +534,19 @@ class DataflowScheduler:
             stage_id = groups[self._cursor % len(groups)]
             self._cursor += 1
             candidates = [w for w in self._ready if w.stage_id == stage_id]
+            # The head is defined by the original frontier, never ready-min.
+            def head_priority(item):
+                part = None if item.work is None else item.work.chunk
+                frontier = (chunk_frontiers or {}).get(part.domain_id) if part is not None else None
+                return 0 if frontier is not None and (part.split_ordinal, part.chunk_ordinal) == (
+                    frontier.next_split_ordinal, frontier.next_chunk_ordinal) else 1
+            candidates.sort(key=head_priority)
             limit = max(w.resident_bytes for w in candidates)
             self._deficit[stage_id] = min(limit, self._deficit[stage_id] + self._quantum)
             for work in candidates:
                 if work.resident_bytes > self._deficit[stage_id]:
                     continue
-                if not self._feasible(work):
+                if not self._chunk_admissible(work, chunk_frontiers) or not self._feasible(work):
                     resources_pending = True
                     continue
                 self._ready.remove(work)
@@ -624,7 +761,7 @@ class DataflowScheduler:
                                 context={'allocation_id': allocation_id})
         return lease
 
-    def assign_work(self, lease: WorkerLease, work, *, restore_ref=None) -> int:
+    def assign_work(self, lease: WorkerLease, work, *, restore_ref=None, chunk_frontiers=None) -> int:
         """Reserve the logical slot on a lease that already passed physical admission."""
         run_id, attempt, fence = self._owner_binding()
         current = self.leases.get(lease.allocation_id)
@@ -658,6 +795,9 @@ class DataflowScheduler:
                 return epoch
             raise DataflowError('CAPACITY_PENDING', 'Work assignment would replace an occupied logical slot',
                                 retryable=True)
+        if work.chunk is not None and not self._chunk_admissible(
+                ReadyWork(work=work, resident_bytes=self._resident_by_allocation[lease.allocation_id]), chunk_frontiers):
+            raise DataflowError('CAPACITY_PENDING', 'Original ordered head retains its scheduling capacity', retryable=True)
         if (work.work_id in self._allocation_by_work or work.work_id in self._released_for_phase
                 or any(previous[0] == work.work_id for previous in self._released_works.values())):
             raise DataflowError('FENCED', 'Work already has an assignment or release')
@@ -854,6 +994,7 @@ class DataflowScheduler:
             self._execution_shares.complete_work((allocation, lease.boot_id),
                 work_id=work_id, assignment_epoch=assignment_epoch)
         self._released_works[allocation] = released
+        self._released_work_specs[allocation] = work
         self._released_for_phase.add(work_id)
         del self._work_assignments[allocation]
         del self._allocation_by_work[work_id]
@@ -958,6 +1099,7 @@ class DataflowScheduler:
         del self.leases[allocation]
         del self._lease_stage[allocation]
         self._released_works.pop(allocation, None)
+        self._released_work_specs.pop(allocation, None)
         self.grants.pop(allocation, None)
         self.grant_refs.pop(allocation, None)
         self.grants.pop(allocation, None)

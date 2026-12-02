@@ -571,7 +571,7 @@ class DataflowExecution:
             self._controller_transport.bind_peer(source, shared_allowed=shared)
             producer.bind_transport(source, destination, shared_allowed=shared, deadline_ms=remaining())
 
-    def _dispatch_work(self, lease, stage, work):
+    def _dispatch_work(self, lease, stage, work, *, chunk_frontiers=None):
         """Freeze the original recovery input, then authorize one logical work."""
         from ..contracts.dataflow_codec import encode_wire
 
@@ -629,7 +629,11 @@ class DataflowExecution:
         restore_ref = self._work_restore_refs[work.work_id]
         if self._services.execution_shares is not None:
             self._action.context.record_execution_control_admission()
-        epoch = self._scheduler.assign_work(lease, work, restore_ref=restore_ref)
+        if chunk_frontiers is None:
+            from .chunk_domains import capture_frontiers
+            chunk_frontiers = capture_frontiers(self) if self._chunk_domains else {}
+        epoch = self._scheduler.assign_work(lease, work, restore_ref=restore_ref,
+                                            chunk_frontiers=chunk_frontiers)
         if work.chunk is not None and restore_ref is not None:
             # The saved active work's cumulative counter is already present in
             # restored node metrics. Its first new-epoch event must not add it
@@ -1337,33 +1341,42 @@ class DataflowExecution:
         from demiflow.execution.scheduler.native_limits import admission_timeout_ms
         started = time.monotonic()
         deadline = started + admission_timeout_ms(self._policy) / 1000
+        waiting = DataflowError('CAPACITY_PENDING', 'Original worker resources are pending', retryable=True)
         while pending:
-            deferred = []
+            self._check_stop()
             for stage, work in pending:
-                self._check_stop()
+                try:
+                    self._scheduler.enqueue(work)
+                except DataflowError as exc:
+                    if exc.code != 'CAPACITY_PENDING':
+                        raise
+                    break  # The original bounded queue drains before more descriptors enter.
+            from .chunk_domains import capture_frontiers
+            frontiers = capture_frontiers(self) if self._chunk_domains else {}
+            choice = self._scheduler.choose(now_ms=int(time.monotonic() * 1000), chunk_frontiers=frontiers)
+            if choice.work is not None:
+                work = choice.work
+                stage = next(stage for stage, item in pending if item == work)
                 try:
                     remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
                     lease = self._scheduler.place(work, prepare=self._prepare_launch,
                         host_id=hosts[work.operation_id], deadline_ms=remaining_ms,
                         excluded_allocations=tuple(item[0].allocation_id for item in ready))
                 except DataflowError as exc:
-                    if exc.retryable:
-                        deferred.append((stage, work))
-                        waiting = exc
-                        continue
-                    raise
-                ready.append((lease, stage, work))
-            pending = deferred
-            if pending:
-                now = time.monotonic()
-                if now >= deadline:
-                    # Say what the scheduler was still waiting for, not only that time ran out.
-                    conditions = [str(item) for item in waiting.context.get('conditions') or ()]
-                    raise DataflowError('CAPACITY_PENDING', ('Worker admission deadline exceeded before business activation'
-                        + (': ' + ', '.join(conditions) if conditions else ''))[:1024], retryable=True,
-                        context={'conditions': conditions}) from waiting
-                # A wait that has lasted a second is no longer a launch in progress:
-                # each round costs journal transactions, so poll it less often.
+                    if not exc.retryable:
+                        raise
+                    waiting = exc
+                else:
+                    ready.append((lease, stage, work))
+                    pending.remove((stage, work))
+                    continue
+            now = time.monotonic()
+            if now >= deadline:
+                conditions = [str(item) for item in waiting.context.get('conditions') or ()]
+                raise DataflowError('CAPACITY_PENDING', ('Worker admission deadline exceeded before business activation'
+                    + (': ' + ', '.join(conditions) if conditions else ''))[:1024], retryable=True,
+                    context={'conditions': conditions}) from waiting
+            if choice.reason != 'deficit_wait':
                 time.sleep(min(.01 if now - started < 1 else .05, max(0, deadline - now)))
         if (can_start_clock and ready and self._restore_image is handoff_image
                 and self._checkpoint.is_latest_image(handoff_image)

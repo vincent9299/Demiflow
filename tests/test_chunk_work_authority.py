@@ -8,7 +8,7 @@ import pytest
 
 from demiflow import data
 from demiflow.execution.contracts.dataflow import (ArtifactRef, SourceCursor, WorkChunk, PartitionWork,
-    WorkCompletion, WorkerEvent, WorkerLease, ReadyWork)
+    WorkCompletion, WorkerEvent, WorkerLease, ReadyWork, ChunkFrontier)
 from demiflow.execution.contracts.dataflow_codec import compute_chunk_work_id, compute_participant_id, encode_wire
 from demiflow.execution.contracts.chunk_work import validate_chunk_work
 from demiflow.execution.contracts.dataflow_errors import DataflowError
@@ -121,7 +121,9 @@ def test_scheduler_and_endpoint_keep_physical_owner_after_chunk_logical_release(
         scheduler.enqueue(ready)
         # Admission still uses the original provider observation and grant.
         lease = scheduler.place(ready, prepare=resources.prepare)
-        epoch = scheduler.assign_work(lease, work)
+        frontier = ChunkFrontier('demiflow.chunk_frontier.v1', cp.domain_id, 0, 0,
+            (work.chunk.start_cursor,), (work,), {}, False, (), 0, (0, 0), {})
+        epoch = scheduler.assign_work(lease, work, chunk_frontiers={cp.domain_id: frontier})
         assert scheduler.assign_work(lease, work) == epoch
         bytes_before = scheduler._resident_used
         digest = 'e' * 64
@@ -153,3 +155,29 @@ def test_same_sealed_work_rejects_source_execution_and_changed_identity(tmp_path
                         replace(work, work_id='f'*64)):
             with pytest.raises(DataflowError):
                 validate_chunk_work(changed, **args)
+
+
+def test_scheduler_uses_confirmed_head_not_minimum_ready_position(tmp_path, monkeypatch):
+    with actual_memory_plan(tmp_path, monkeypatch) as (ex, cp, stage, head):
+        scheduler = DataflowScheduler(ex._physical, resources=ResourceObservations(),
+            action_id=ex._action.action_id, hosts=ex.services.hosts)
+        chunk = replace(head.chunk, chunk_ordinal=1, start_cursor=head.chunk.end_cursor,
+            end_cursor=replace(head.chunk.end_cursor, offset={'next': 2}, next_sequence=2))
+        tail = replace(head, chunk=chunk, work_id=compute_chunk_work_id(ex._action.action_id,
+            ex._physical.plan_revision, stage.stage_id, head.partition_id, cp.domain_id, 0, 1))
+        scheduler.enqueue(ReadyWork(work=tail, resident_bytes=stage.resident_bytes))
+        frontier = ChunkFrontier('demiflow.chunk_frontier.v1', cp.domain_id, 0, 0,
+            (head.chunk.start_cursor,), (tail,), {}, False, (), 0, (0, 0), {})
+        with pytest.raises(DataflowError, match='frontier'):
+            scheduler.choose(now_ms=0, chunk_frontiers={})
+        choice = scheduler.choose(now_ms=0, chunk_frontiers={cp.domain_id: frontier})
+        assert choice.work is None and choice.reason == 'resident_backpressure'
+        assert scheduler._ready_index[tail.work_id].work == tail
+        scheduler.enqueue(ReadyWork(work=head, resident_bytes=stage.resident_bytes))
+        frontier = replace(frontier, ready_work=(tail, head))
+        for _ in range(100):
+            choice = scheduler.choose(now_ms=0, chunk_frontiers={cp.domain_id: frontier})
+            if choice.work is not None:
+                break
+        assert choice.work.work == head
+        assert list(scheduler._ready_index) == [tail.work_id]

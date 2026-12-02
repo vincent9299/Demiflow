@@ -324,23 +324,52 @@ def advance(ex, domain_id):
         return
     _retire_confirmed_memory(ex, domain_id)
     _retire_confirmed_durable(ex, domain_id)
-    for position, entry in sorted(tuple(state['ready'].items())):
-        if not entry['source_accepted']:
-            _source_accept(ex, entry)
-        work = entry['work']
+    from demiflow.execution.contracts.dataflow import ReadyWork
+    # Feed the one bounded scheduler queue across domains. A blocked domain
+    # cannot hide another domain's head, and no local ready-min becomes a head.
+    for candidate_state in ex._chunk_domains.values():
+        for position, entry in sorted(candidate_state['ready'].items()):
+            if not entry['source_accepted']:
+                _source_accept(ex, entry)
+            work = entry['work']
+            stage = next(stage for stage in ex._physical.stages if stage.stage_id == work.stage_id)
+            try:
+                ex._scheduler.enqueue(ReadyWork(work=work, resident_bytes=max(
+                    stage.resident_bytes, stage.profile.requests['memory_bytes'])))
+            except DataflowError as error:
+                if error.code != 'CAPACITY_PENDING':
+                    raise
+                break
+    # Bound one control turn even when newly arrived completions make more work.
+    for _ in range(ex._bounds.max_pending_events):
+        if ex._cut is not None or ex._checkpoint_requested or ex._stopping:
+            break
+        frontiers = capture_frontiers(ex)
+        choice = ex._scheduler.choose(now_ms=int(time.monotonic() * 1000), chunk_frontiers=frontiers)
+        if choice.work is None:
+            break
+        ready, work = choice.work, choice.work.work
+        selected_state = ex._chunk_domains[work.chunk.domain_id]
+        position = work.chunk.split_ordinal, work.chunk.chunk_ordinal
+        entry = selected_state['ready'][position]
         stage = next(stage for stage in ex._physical.stages if stage.stage_id == work.stage_id)
-        endpoint = next((endpoint for endpoint in ex._endpoints.values()
-            if endpoint._assignment.lease.stage_id == work.stage_id and endpoint._work_binding is None
-            and work.partition_id in endpoint._assignment.lease.partition_ids), None)
-        if endpoint is None:
-            continue
-        lease = ex._scheduler.leases[endpoint._allocation_id]
-        ex._dispatch_work(lease, stage, work)
-        state['active'][position] = entry
-        del state['ready'][position]
+        try:
+            host = ex._scheduler.place_hosts([(stage, ready)])[ready.operation_id]
+            lease = ex._scheduler.place(ready, prepare=ex._prepare_launch, host_id=host,
+                                        deadline_ms=ex._policy.control_timeout_ms)
+        except DataflowError as error:
+            if not error.retryable and error.code != 'RESOURCE_INFEASIBLE':
+                raise
+            ex._scheduler.enqueue(ready)
+            # The original phase election may retire an idle incompatible stage.
+            # An occupied instance is never rebound to another stage here.
+            break
+        ex._activate(lease, stage)
+        endpoint = ex._endpoints[lease.allocation_id]
+        ex._dispatch_work(lease, stage, work, chunk_frontiers=frontiers)
+        selected_state['active'][position] = entry
+        del selected_state['ready'][position]
         ex._await_work_starts((work.work_id,), deadline=time.monotonic() + ex._policy.control_timeout_ms / 1000)
-        # Startup installs its work identity but leaves business paused. The
-        # receiver's route must be authenticated against that real binding.
         epoch = ex._phase_work_assignments[work.work_id][2]
         bind_input(ex, work, lease, epoch)
         endpoint.send_business(dict(kind='resume', publishing=False, observation_rows=0,
