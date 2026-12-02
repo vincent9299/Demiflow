@@ -416,7 +416,6 @@ DataflowError = ERRORS.DataflowError
 # --- production symbols under test (imported AFTER doubles are installed) ----
 from demiflow.execution.operator_bindings import dataflow_models as models
 from demiflow.planning import dataflow_models as model_plan
-from demiflow.execution.kernels import model_state
 from demiflow.execution.operator_bindings import dataflow_model_journal as journal
 from demiflow.execution.contracts.recovery_contract import identity, RecoveryContractError
 from demiflow.operator_llm.journal import RequestRecord, request_key, canonical
@@ -875,88 +874,7 @@ def test_m003():
         transport.lookup(bad)
 
 
-# --- M004 restore_actor_state -----------------------------------------------
-class StatefulActor:
-    def __init__(self):
-        self.total = 0
-        self._lock = threading.Lock()
-        self._task = None
-
-    def snapshot_state(self):
-        return {'total': self.total}
-
-    def restore_state(self, state):
-        self.total = state['total']
-
-
-def test_m004():
-    services, store, port = make_services()
-    actor = StatefulActor()
-    actor.total = 7
-    actor._task = 'astart-task-handle'
-    ref = model_state.snapshot_actor_state(actor, services=services)
-    fresh = StatefulActor()
-    fresh._lock = threading.Lock()
-    model_state.restore_actor_state(fresh, ref=ref, services=services)
-    assert fresh.total == 7  # business accumulator restored
-    assert hasattr(fresh._lock, 'acquire') and hasattr(fresh._lock, 'release')  # resource rebuilt, not erased
-    # None ref is a no-op
-    before = fresh.total
-    model_state.restore_actor_state(fresh, ref=None, services=services)
-    assert fresh.total == before
-    # half a hook pair is rejected
-    class HalfHook:
-        def snapshot_state(self):
-            return {}
-    with pytest.raises(DataflowError) as half:
-        model_state.restore_actor_state(HalfHook(), ref=ref, services=services)
-    assert half.value.code == 'INVALID_CONTRACT'
-    # auto_json fallback restores public business attrs; empty vars are not stateful
-    class Plain:
-        def __init__(self):
-            self.count = 3
-            self._private = 'resource'
-    plain = Plain()
-    pref = model_state.snapshot_actor_state(plain, services=services)
-    restored = Plain()
-    restored.count = 0
-    model_state.restore_actor_state(restored, ref=pref, services=services)
-    assert restored.count == 3 and restored._private == 'resource'
-    class Empty:
-        pass
-    eref = model_state.snapshot_actor_state(Empty(), services=services)
-    assert json.loads(b''.join(store.read(eref, max_bytes=1024))) == {}
-
-
-# --- M005 snapshot_actor_state ----------------------------------------------
-def test_m005():
-    services, store, port = make_services()
-    actor = StatefulActor()
-    actor.total = 42
-    ref = model_state.snapshot_actor_state(actor, services=services)
-    assert isinstance(ref, ArtifactRef)
-    assert json.loads(b''.join(store.read(ref, max_bytes=services.bounds.max_state_bytes))) == {'total': 42}
-    # opaque public state cannot be honestly reported as stateless then upgraded
-    class Opaque:
-        def __init__(self):
-            self.handle = object()
-    with pytest.raises(DataflowError) as opaque:
-        model_state.snapshot_actor_state(Opaque(), services=services)
-    assert opaque.value.code == 'INVALID_CONTRACT'
-    # size is bounded up front
-    small = make_services()
-    small_services = small[0]
-    object.__setattr__(small_services.bounds, 'max_state_bytes', 8) if False else None
-    tight = RuntimeServices(store=small[1], journal=small[2],
-                            bounds=make_bounds(max_state_bytes=8),
-                            assignment=small_services.assignment, clock_ms=lambda: 0,
-                            check_stop=lambda: None, constants={}, programs={})
-    big = StatefulActor()
-    big.total = 10**9
-    with pytest.raises(DataflowError) as budget:
-        model_state.snapshot_actor_state(big, services=tight)
-    assert budget.value.code == 'BUDGET_EXCEEDED'
-
+# M004/M005 independent model snapshots retired with their unused production path.
 
 # --- M006 retired bypass / original CacheFactory -----------------------------
 def test_m006(tmp_path):
@@ -978,7 +896,6 @@ def test_m006(tmp_path):
     assert image['fn']['mode'] == 'function_slots_v1'
     assert image['fn']['value']['cell:calls'] == [1, 0]
     assert calls == []  # admitted function data is owned by the worker instance
-    assert not hasattr(model_state, 'bind_cached_map')
     def bytes_compute(n):
         return b'\x00\x01binary'
     cached = _bind(CacheFactory(CallableSpec.create(bytes_compute), tmp_path / 'bytes', 'v1',

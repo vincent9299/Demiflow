@@ -572,7 +572,6 @@ class DataflowWorkerExecutor:
 
     # ---- B004 start ----
     def start(self) -> None:
-        from demiflow.execution.kernels.model_state import restore_actor_state
         from demiflow.execution.sources.snapshots import open_source_reader
         pass
         from demiflow.execution.exchange.dataflow_channels import open_channels
@@ -624,9 +623,6 @@ class DataflowWorkerExecutor:
                 state_ref = self._restored_states.get(occ)
                 if state_ref is not None:
                     kernel.restore(state_ref)
-                    instance = getattr(kernel, "instance", None)
-                    if instance is not None:
-                        restore_actor_state(instance, ref=state_ref, services=self._services)
             # Only an explicitly versioned sealed stage may bind this finite
             # compute optimization. Old stages never infer a new region.
             from demiflow.execution.contracts.relational_region import interpret_region
