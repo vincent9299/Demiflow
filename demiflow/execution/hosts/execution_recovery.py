@@ -182,11 +182,14 @@ class _OriginalRayExit:
                     or devices.reservation_view(allocation) is None):
                 raise ResourceError('CLEANUP_UNCONFIRMED', 'original Ray device authority cannot be verified')
         from demiflow.resources.ray import RayResourceProvider
-        # No connector, host creation, LocalCapacityPool, or business replay.
+        from demiflow.execution.hosts.ray_endpoints import DataflowRayConnector
+        # This original connector has no staged or adopted endpoints. Recovery
+        # creates no host, LocalCapacityPool, or business execution.
         # The existing provider verifies original actor ID / boot / spec and
         # reports positive death evidence; a missing name stays unconfirmed.
-        provider = RayResourceProvider(None, device_pool=devices,
-                                       allocation_reader=self.state.read_allocation_identity)
+        provider = RayResourceProvider(
+            DataflowRayConnector(command_timeout_s=remaining / 1000), device_pool=devices,
+            allocation_reader=self.state.read_allocation_identity)
         return provider.ensure_absent(exact_identity, min(remaining, _remaining(self.deadline)))
 
 
