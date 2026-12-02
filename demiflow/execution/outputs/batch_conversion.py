@@ -41,9 +41,8 @@ def table_from_pylist(rows, schema):
         raise ValueError(f'Lance schema mismatch: {exc}') from None
 
 
-def native_arrow_table(rows, schema):
-    """Construct already-admitted native columns with original blob semantics."""
-    import pyarrow as pa
+def validate_native_rows(rows, schema):
+    """Keep one original batch's field contract before internal conversion splits."""
     if rows:
         if schema is None:
             # Arrow infers top-level columns from the first dictionary only.
@@ -57,6 +56,11 @@ def native_arrow_table(rows, schema):
             from .write_schema import check_declared_row_fields
             for row in rows:
                 check_declared_row_fields(row, schema)
+
+def native_arrow_table(rows, schema):
+    """Construct already-admitted native columns with original blob semantics."""
+    import pyarrow as pa
+    validate_native_rows(rows, schema)
     if schema is None or not any(is_lance_blob_type(f.type) for f in schema):
         return table_from_pylist(rows, schema)
     import lance

@@ -553,7 +553,9 @@ def publication_blocks(manifest, *, store, bounds, batch_rows, publication_works
     def tables():
         from sys import getsizeof
         from demiflow.execution.contracts.record_codec import admit_batch_conversion
-        from demiflow.execution.outputs.batch_conversion import native_arrow_table, native_writer_workspace
+        from demiflow.execution.outputs.batch_conversion import native_arrow_table, native_writer_workspace, validate_native_rows
+        if staged_writer:
+            validate_native_rows(batch, schema)
         start = 0
         while start < len(batch):
             count = len(batch) - start
