@@ -108,8 +108,11 @@ class MapStreamOptions:
     hard_timeout: float | None = None
     node_concurrency: int | None = None
     concurrency_group: str | None = None
+    request_policy: str | None = None
 
     def __post_init__(self):
+        from .batch_options import validate_request_policy
+        validate_request_policy(self.request_policy)
         _validate_execution_limits(self.concurrency, self.node_concurrency, self.concurrency_group)
         for name in ("concurrency", "queue_depth"):
             value = getattr(self, name)
@@ -173,9 +176,12 @@ class FlatMapOp(LogicalOp):
     concurrency: int = field(default=1, kw_only=True)
     node_concurrency: int | None = field(default=None, kw_only=True)
     concurrency_group: str | None = field(default=None, kw_only=True)
+    request_policy: str | None = field(default=None, kw_only=True)
     _execution_token: str | None = field(default=None, repr=False, compare=False, kw_only=True)
 
     def __post_init__(self):
+        from .batch_options import validate_request_policy
+        validate_request_policy(self.request_policy)
         _initialize_execution_control(self)
 
 
@@ -227,9 +233,12 @@ class FilterOp(LogicalOp):
     concurrency: int = field(default=1, kw_only=True)
     node_concurrency: int | None = field(default=None, kw_only=True)
     concurrency_group: str | None = field(default=None, kw_only=True)
+    request_policy: str | None = field(default=None, kw_only=True)
     _execution_token: str | None = field(default=None, repr=False, compare=False, kw_only=True)
 
     def __post_init__(self):
+        from .batch_options import validate_request_policy
+        validate_request_policy(self.request_policy)
         _initialize_execution_control(self)
 
 

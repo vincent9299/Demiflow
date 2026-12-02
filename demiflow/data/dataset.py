@@ -325,6 +325,7 @@ class Dataset:
         hard_timeout: Optional[float] = None,
         node_concurrency: int | None = None,
         concurrency_group: str | None = None,
+        request_policy: str | None = None,
     ) -> "Dataset":
         """Append a synchronous or asynchronous one-row transformation.
 
@@ -369,6 +370,8 @@ class Dataset:
         See docs/streaming-map.md for lifecycle, resource and replay contracts.
         ``node_concurrency`` caps this declaration across its replicas in the
         run; ``concurrency_group`` shares the run's named execution cap.
+        ``request_policy`` names the run's actual request policy. Ordinary
+        callbacks must explicitly receive a matching controlled RequestClient.
         """
         from .training import managed_transform, validate_model_call_options
         if isinstance(fn, ModelSelection):
@@ -377,11 +380,12 @@ class Dataset:
                 'cache': cache, 'queue_depth': queue_depth, 'execution': execution, 'catch': catch,
                 'label': label, 'callable_scope': callable_scope, 'hard_timeout': hard_timeout,
                 'concurrency': concurrency, 'node_concurrency': node_concurrency,
-                'concurrency_group': concurrency_group}, scalar=True)
+                'concurrency_group': concurrency_group, 'request_policy': request_policy}, scalar=True)
             return managed_transform(self, fn, scalar=True, inputs=inputs, parameters=fn_kwargs,
                 native_options=backend_options, concurrency=1 if concurrency is None else concurrency,
                 node_concurrency=node_concurrency, concurrency_group=concurrency_group,
-                queue_depth=queue_depth, catch=() if catch is None else catch, label=label, hard_timeout=hard_timeout)
+                queue_depth=queue_depth, catch=() if catch is None else catch, label=label,
+                hard_timeout=hard_timeout, request_policy=request_policy)
         from .result_cache import normalize_cache_configuration
         cache = normalize_cache_configuration(cache)
         spec = CallableSpec.create(
@@ -394,7 +398,8 @@ class Dataset:
         native_options = parse_native_options(backend_options, family="row_transform")
         values = dict(concurrency=concurrency, queue_depth=queue_depth, execution=execution,
                       catch=catch, label=label, callable_scope=callable_scope, hard_timeout=hard_timeout,
-                      node_concurrency=node_concurrency, concurrency_group=concurrency_group)
+                      node_concurrency=node_concurrency, concurrency_group=concurrency_group,
+                      request_policy=request_policy)
         # Read passive actor policy only. Descriptors must never execute during
         # plan construction; explicit map arguments always take precedence.
         import inspect
@@ -452,12 +457,14 @@ class Dataset:
         concurrency: int = 1,
         node_concurrency: int | None = None,
         concurrency_group: str | None = None,
+        request_policy: str | None = None,
     ) -> "Dataset":
         """Append a lazy transform emitting zero or more mappings per input.
 
         ``concurrency`` caps one replica; ``node_concurrency`` and the named
         ``concurrency_group`` also constrain calls across the run. A generator
         keeps its execution slot until it is exhausted or actually closed.
+        ``request_policy`` requires an explicitly supplied matching RequestClient.
         """
         operation = FlatMapOp(
             CallableSpec.create(
@@ -467,6 +474,7 @@ class Dataset:
             ),
             parse_native_options(backend_options, family="row_transform"),
             concurrency=concurrency, node_concurrency=node_concurrency, concurrency_group=concurrency_group,
+            request_policy=request_policy,
         )
         return Dataset(
             self._source, self._plan.append(operation), self._executor, self._stages,
@@ -1141,11 +1149,13 @@ class Dataset:
         concurrency: int = 1,
         node_concurrency: int | None = None,
         concurrency_group: str | None = None,
+        request_policy: str | None = None,
     ) -> "Dataset":
         """Append a lazy predicate with bounded callback parallelism.
 
         ``concurrency`` caps one replica; optional ``node_concurrency`` and
         ``concurrency_group`` also constrain actual calls across the run.
+        ``request_policy`` requires an explicitly supplied matching RequestClient.
         """
         spec = CallableSpec.create(
             fn,
@@ -1158,6 +1168,7 @@ class Dataset:
             spec,
             parse_native_options(backend_options, family="row_transform"),
             concurrency=concurrency, node_concurrency=node_concurrency, concurrency_group=concurrency_group,
+            request_policy=request_policy,
         )
         return Dataset(
             self._source, self._plan.append(operation), self._executor, self._stages,
