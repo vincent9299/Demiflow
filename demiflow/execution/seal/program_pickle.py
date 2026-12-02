@@ -125,12 +125,11 @@ def load_private_payload(store, ref):
     Reads into the same buffer for every storage window, including tighter
     live windows when resuming a previously admitted stage.
     """
-    import hashlib
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     buffer = bytearray(ref.size_bytes)
     store.read_into(ref, buffer)
-    if hashlib.sha256(buffer).hexdigest() != ref.digest:
-        raise DataflowError('CORRUPT_ARTIFACT', 'Private task program digest differs')
+    # The original read_into contract returns only after extent and digest
+    # verification. Do not scan this full admitted buffer a second time.
     try:
         return cloudpickle.loads(buffer)
     except Exception as exc:

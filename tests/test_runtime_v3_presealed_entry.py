@@ -58,7 +58,7 @@ def _prepared(tmp_path,*,thread=False,wrong_program_pin=False):
                         bounds=bounds,source_id=declaration.occurrence_id)
                     snapshots.append(snapshot)
                     splits.extend(plan_source_splits(snapshot,declaration.source_spec,target_partitions=policy.default_partitions,bounds=bounds))
-                constants=resolve_execution_constants(graph,action=request.action,store=services.store,policy=policy)
+                constants=resolve_execution_constants(graph,action=request.action,store=services.store,bounds=bounds,policy=policy)
                 physical=compile_physical_dataflow(graph,tuple(snapshots),tuple(splits),policy=policy,
                     hosts=services.hosts,bounds=bounds,constants_ref=constants)
                 sealed=seal_dataflow(request.action,graph,physical,store=services.store)

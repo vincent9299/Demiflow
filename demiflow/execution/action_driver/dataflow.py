@@ -838,7 +838,7 @@ class DataflowExecution:
                 and source.immutable_identity['query']['kind'] == 'scan'
             )
             constants_ref = resolve_execution_constants(
-                graph, action=self._action, store=self._store, policy=self._policy,
+                graph, action=self._action, store=self._store, bounds=self._bounds, policy=self._policy,
                 column_bindings=exclusion_read_bindings(graph, scan_columns))
             from ..storage.segments import finite_spool_storage_bound
             physical = compile_physical_dataflow(

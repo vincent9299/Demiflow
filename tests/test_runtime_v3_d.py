@@ -166,7 +166,8 @@ def make_graph(action_id=ACTION, *, kinds=("source", "transform", "terminal"), s
 def make_physical(action_id, graph, store, *, partitions=("p0", "p1"), with_sources=False,
                   plan_revision=1, route_epoch=0, bounds=None):
     bounds = make_bounds() if bounds is None else bounds
-    constants_raw = document({"schema": "demiflow.dataflow_constants.v3", "constants": {}})
+    constants_raw = document({"schema": "demiflow.dataflow_constants.v3", "action_id": action_id,
+                              "dag_id": graph.dag_id, "constants": {}})
     constants_ref = store.put(iter([constants_raw]), max_bytes=bounds.max_state_bytes,
                               media_type=seal.CONSTANTS_MEDIA)
     # This plan has one stage, so the stage is granted the plan's whole resident budget.
@@ -265,10 +266,22 @@ def env(tmp_path):
         declaration = {"kind": "dataflow", "source": {"source_id": "fixed"}}
         run.journal.bind_execution_action(run.fence, ACTION, declaration)
         action = RunAction(run, ACTION, declaration)
-        store = FakeStore(run_dir / "fake-store")
+        from demiflow.execution.storage.objects import RunArtifactStore
+        from demiflow.execution.storage.staging import DriverArtifactPort
+        class FaultStore(RunArtifactStore):
+            # Fault injection changes only stored bytes. All allocation,
+            # scratch, reading, authentication and release stay production.
+            def _path(self, key):
+                return self._root / 'objects' / key
+            def tamper(self, ref, raw):
+                self._object_path(ref).write_bytes(raw)
+        bounds = make_bounds()
+        store = FaultStore(root=run_dir / '.dataflow-store', store_id='test',
+            journal=DriverArtifactPort(action, bounds=bounds), bounds=bounds)
         try:
             yield types.SimpleNamespace(run=run, action=action, store=store, run_dir=run_dir)
         finally:
+            store.close()
             with run.journal._connection() as db:
                 pending = [r[0] for r in db.execute(
                     "SELECT action_id FROM runtime_actions WHERE result IS NULL").fetchall()]
@@ -974,13 +987,13 @@ def test_d017(env):
                      shared_token="0")
     graph = DataflowGraph(schema="demiflow.dataflow_graph.v3", action_id=ACTION, dag_id=identity("d"),
                           nodes=(node,), edges=(), terminals=(), sources=(node.occurrence_id,))
-    ref1 = seal.resolve_execution_constants(graph, action=env.action, store=env.store)
+    ref1 = seal.resolve_execution_constants(graph, action=env.action, store=env.store, bounds=bounds)
     constants1 = json.loads(b"".join(env.store.read(ref1, max_bytes=bounds.max_state_bytes)))["constants"]
     generated = constants1[node.occurrence_id]
     assert isinstance(generated["seed"], int) and isinstance(generated["shuffle_seed"], int)
     assert "sample_seed" not in generated  # explicit seed preserved, not overwritten
     # a second call (e.g. after crash recovery) reads the ORIGINAL constants
-    ref2 = seal.resolve_execution_constants(graph, action=env.action, store=env.store)
+    ref2 = seal.resolve_execution_constants(graph, action=env.action, store=env.store, bounds=bounds)
     assert ref2 == ref1
     constants2 = json.loads(b"".join(env.store.read(ref2, max_bytes=bounds.max_state_bytes)))["constants"]
     assert constants2 == constants1
@@ -989,7 +1002,7 @@ def test_d017(env):
     graph2 = replace(graph, action_id="action-explicit", nodes=(explicit,))
     env.run.journal.bind_execution_action(env.run.fence, "action-explicit", {"kind": "dataflow"})
     action2 = RunAction(env.run, "action-explicit", {"kind": "dataflow"})
-    ref3 = seal.resolve_execution_constants(graph2, action=action2, store=env.store)
+    ref3 = seal.resolve_execution_constants(graph2, action=action2, store=env.store, bounds=bounds)
     constants3 = json.loads(b"".join(env.store.read(ref3, max_bytes=bounds.max_state_bytes)))["constants"]
     assert constants3 == {}
 from demiflow.resources.contracts import ResourceProfile

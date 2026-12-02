@@ -85,6 +85,19 @@ def _validate_seal_marker(marker):
             raise DataflowError("INVALID_CONTRACT", "training seal requires original unique fit occurrences")
     if not required <= set(marker) <= required | {"sealed_at", "observation_labels"}:
         raise DataflowError("INVALID_CONTRACT", "v3 seal marker key set is unsupported")
+    from demiflow.execution.contracts.dataflow import _ident, _sha256, _int
+    for name in ("run_id", "action_id"):
+        _ident(marker[name], "seal " + name)
+    for name in ("dag_id", "plan_id", "graph_digest", "physical_digest"):
+        _sha256(marker[name], "seal " + name)
+    _int(marker["plan_revision"], "seal plan_revision", maximum=2**63 - 1)
+    for name in ("logical_ref", "physical_ref", "code_pin_ref", "identity_bridge_ref", "constants_ref"):
+        artifact_reference_from_fields(marker[name])
+    for name in ("programs", "source_refs"):
+        if type(marker[name]) is not list:
+            raise DataflowError("INVALID_CONTRACT", "Seal artifact membership must be a list")
+        for ref in marker[name]:
+            artifact_reference_from_fields(ref)
     if "sealed_at" in marker:
         value = marker["sealed_at"]
         if type(value) is not int or not 0 <= value <= 2**63 - 1:
@@ -350,13 +363,27 @@ def _verified_program_manifest(ref, *, expected_pin, store, bounds):
     manifest = _read_json(store, ref, max_bytes=bounds.max_control_bytes, media_type=PROGRAM_MEDIA)
     if type(manifest) is not dict or manifest.get("schema") != PROGRAM_SCHEMA:
         raise DataflowError("INVALID_CONTRACT", "Unsupported program artifact schema")
-    kind = manifest["kind"]
-    code_identity = manifest["code_identity"]
+    from demiflow.execution.contracts.dataflow import _sha256
+    if manifest.get("kind") not in ("callable", "source", "aggregate", "sink"):
+        raise DataflowError("INVALID_CONTRACT", "Unsupported sealed program kind")
+    _sha256(manifest.get("occurrence_id"), "program occurrence")
+    code_identity = manifest.get("code_identity")
+    if type(code_identity) is not dict:
+        raise DataflowError("INVALID_CONTRACT", "Program code identity must be a declaration")
     if identity(code_identity) != identity(expected_pin):
         raise DataflowError("INVALID_CONTRACT", "Program code pin differs from the sealed expectation")
     shared_sources = manifest.get('shared_sources')
     if 'shared_actor' in manifest and (type(shared_sources) is not dict or set(shared_sources) != {'refs', 'imports'}):
         raise DataflowError('CORRUPT_ARTIFACT', 'Shared actor program has no complete source bundle')
+    if 'thread_attempt' in manifest:
+        if 'payload_ref' in manifest:
+            raise DataflowError('CORRUPT_ARTIFACT', 'live program cannot also claim a pickle payload')
+    else:
+        if 'payload_ref' not in manifest:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Program has no original payload reference')
+        payload = artifact_reference_from_fields(manifest['payload_ref'])
+        if payload.media_type != PAYLOAD_MEDIA or payload.size_bytes <= 0:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Program payload lacks its original finite extent')
     return manifest
 
 

@@ -191,3 +191,33 @@ def test_constants_writer_and_reader_share_smallest_document_limit(tmp_path):
             column_bindings={occurrence: {'resolved_columns': ['x' * 1024]}})
         with pytest.raises(DataflowError, match='size|bound|budget|limit'):
             plan.read_execution_constants(ref, store=store, bounds=bounds)
+
+
+@pytest.mark.parametrize('fault', [None, 'kind', 'occurrence', 'media', 'missing_payload', 'live_payload'])
+def test_passive_program_requirement_verifies_manifest_without_executing_payload(tmp_path, fault):
+    from demiflow.execution.seal import plan
+    from demiflow.execution.contracts.recovery_contract import document, identity
+    from demiflow.execution.contracts.dataflow_codec import artifact_reference_fields
+    marker = tmp_path / 'payload-executed'
+    class Effect:
+        def __reduce__(self):
+            return eval, (f"open({str(marker)!r}, 'w').write('executed')",)
+    with store_fixture(tmp_path) as (_, store, _):
+        raw = cloudpickle.dumps(Effect())
+        payload = store.put([raw], max_bytes=len(raw), media_type=plan.PAYLOAD_MEDIA)
+        pin = {'source': 'sealed-test-program'}
+        manifest = dict(schema=plan.PROGRAM_SCHEMA, kind='callable', occurrence_id=identity('original'),
+            code_identity=pin, payload_ref=artifact_reference_fields(payload))
+        if fault == 'kind': manifest['kind'] = 'unknown'
+        if fault == 'occurrence': manifest['occurrence_id'] = 'foreign'
+        if fault == 'media': manifest['payload_ref']['media_type'] = 'application/unknown'
+        if fault == 'missing_payload': del manifest['payload_ref']
+        if fault == 'live_payload': manifest['thread_attempt'] = {}
+        encoded = document(manifest)
+        ref = store.put([encoded], max_bytes=len(encoded), media_type=plan.PROGRAM_MEDIA)
+        if fault is None:
+            assert plan.program_load_scratch_bytes(ref, expected_pin=pin, store=store, bounds=store._bounds) == len(raw)
+        else:
+            with pytest.raises(DataflowError):
+                plan.program_load_scratch_bytes(ref, expected_pin=pin, store=store, bounds=store._bounds)
+        assert not marker.exists()
