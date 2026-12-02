@@ -1119,7 +1119,12 @@ class DataflowScheduler:
             self._pending_retirement = None
         while True:
             self._resources.reconcile_once(fence, deadline, 16)
-            observation = self._observation(allocation_id, deadline=deadline)
+            try:
+                observation = self._observation(allocation_id, deadline=deadline)
+            except DataflowError as error:
+                if error.code != 'CAPACITY_PENDING':
+                    raise
+                observation = None
             if (observation is not None and observation.get('cleanup') == 'CONFIRMED'
                     and observation.get('boot_id') in (None, self.leases[allocation_id].boot_id)):
                 if self._execution_shares is not None:

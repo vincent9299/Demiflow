@@ -119,3 +119,21 @@ def test_exact_allocation_observation_uses_original_snapshot_pages(change):
     else:
         assert scheduler._observation('original') == target
     assert visited == [None, 'next']
+
+
+def test_retirement_resync_preserves_physical_duty_through_original_deadline():
+    from test_runtime_v3_e import new_scheduler, make_work, place
+    from demiflow.resources.contracts import ResourceError
+    scheduler = new_scheduler()
+    lease = place(scheduler, make_work())
+    get = scheduler._resources.get
+    def changed(*args):
+        raise ResourceError('RESYNC_REQUIRED', 'snapshot changed')
+    scheduler._resources.get = changed
+    with pytest.raises(DataflowError) as error:
+        scheduler.retire_worker(lease, deadline_ms=10)
+    assert error.value.code == 'DEADLINE_EXCEEDED'
+    assert scheduler._resident_used == 16 and lease.allocation_id in scheduler.leases
+    scheduler._resources.get = get
+    scheduler.retire_worker(lease, deadline_ms=100)
+    assert scheduler._resident_used == 0 and not scheduler.leases
