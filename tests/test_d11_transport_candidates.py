@@ -69,7 +69,7 @@ def test_conservative_consumer_copy_keeps_any(facts):
 
 
 def test_missing_owner_facts_keep_any(facts, monkeypatch):
-    monkeypatch.setattr(candidates, 'consumer_materialization_bytes', lambda node, bound: 0)
+    monkeypatch.setattr(candidates, 'consumer_materialization_bytes', lambda node, bound, *, bounds: 0)
     facts['bound'] = None  # 05: other formats / empty binary file / old metadata.
     assert _restricted() == {}
     monkeypatch.delitem(sys.modules, 'demiflow.execution.sources.native_output')
@@ -78,7 +78,7 @@ def test_missing_owner_facts_keep_any(facts, monkeypatch):
 
 
 def test_in_place_consumer_relief_yields_candidate_only_on_proved_hosts(facts, monkeypatch):
-    monkeypatch.setattr(candidates, 'consumer_materialization_bytes', lambda node, bound: 0)
+    monkeypatch.setattr(candidates, 'consumer_materialization_bytes', lambda node, bound, *, bounds: 0)
     found = _restricted()
     assert set(found) == {EDGE}
     # credit_bytes 8 MiB / 4 MiB backing -> two rows in flight, each saving one backing.
@@ -102,7 +102,7 @@ def test_validation_recomputes_sealed_restricted_edges(facts, monkeypatch):
         candidates.validate_transport_requirements(graph, _physical(_exchange('same_process')))
     with pytest.raises(DataflowError, match='no proved relief'):
         candidates.validate_transport_requirements(graph, _physical(_exchange('same_host_shared')))
-    monkeypatch.setattr(candidates, 'consumer_materialization_bytes', lambda node, bound: 0)
+    monkeypatch.setattr(candidates, 'consumer_materialization_bytes', lambda node, bound, *, bounds: 0)
     candidates.validate_transport_requirements(graph, _physical(_exchange('same_host_shared')))
     with pytest.raises(DataflowError) as small:
         candidates.validate_transport_requirements(graph, _physical(_exchange('same_host_shared'), producer_buffer=8 * MiB))
@@ -141,21 +141,33 @@ def _contract_graph(contract):
 def test_consumer_copy_requires_sealed_preserve_backing_and_its_bound(facts, monkeypatch):
     bound = facts['bound']
     node = lambda contract: _contract_graph(contract).nodes[1]
-    monkeypatch.setattr(candidates, '_input_workspace_function', lambda: lambda spec, layout: 4096)
-    assert candidates.consumer_materialization_bytes(node({'native_input': 'preserve_backing'}), bound) == 4096
-    assert candidates.consumer_materialization_bytes(node({}), bound) == bound.backing_bytes
-    assert candidates.consumer_materialization_bytes(_graph().nodes[1], bound) == bound.backing_bytes
-    monkeypatch.setattr(candidates, '_input_workspace_function', lambda: lambda spec, layout: None)
-    assert candidates.consumer_materialization_bytes(node({'native_input': 'preserve_backing'}), bound) == bound.backing_bytes
+    monkeypatch.setattr(candidates, '_input_workspace_function', lambda: lambda spec, layout, *, bounds: 4096)
+    assert candidates.consumer_materialization_bytes(node({'native_input': 'preserve_backing'}), bound, bounds=None) == 4096
+    assert candidates.consumer_materialization_bytes(node({}), bound, bounds=None) == bound.backing_bytes
+    assert candidates.consumer_materialization_bytes(_graph().nodes[1], bound, bounds=None) == bound.backing_bytes
+    monkeypatch.setattr(candidates, '_input_workspace_function', lambda: lambda spec, layout, *, bounds: None)
+    assert candidates.consumer_materialization_bytes(node({'native_input': 'preserve_backing'}), bound, bounds=None) == bound.backing_bytes
     monkeypatch.setattr(candidates, '_input_workspace_function', lambda: None)
-    assert candidates.consumer_materialization_bytes(node({'native_input': 'preserve_backing'}), bound) == bound.backing_bytes
+    assert candidates.consumer_materialization_bytes(node({'native_input': 'preserve_backing'}), bound, bounds=None) == bound.backing_bytes
 
 
 def test_sealed_preserving_consumer_makes_a_candidate(facts, monkeypatch):
-    monkeypatch.setattr(candidates, '_input_workspace_function', lambda: lambda spec, layout: 4096)
+    monkeypatch.setattr(candidates, '_input_workspace_function', lambda: lambda spec, layout, *, bounds: 4096)
     graph = _contract_graph({'native_input': 'preserve_backing'})
     found = candidates.restricted_candidates(graph, (_exchange(),), snapshots=SNAP, splits=SPLITS,
                                              bounds=None, hosts=(SHARED_HOST,))
     assert set(found) == {EDGE} and found[EDGE].consumer_materialization_bytes == 4096
     assert candidates.relieved_source_edges(graph, snapshots=SNAP, splits=SPLITS, bounds=None,
                                             hosts=(SHARED_HOST,)) == (EDGE,)
+
+
+def test_real_compiled_limit_seals_zero_workspace_and_projection_keeps_copy(facts):
+    """The real 10 fact (root 0e84485c): LimitOp preserves the backing, a projection copies it."""
+    from demiflow.data.plan import LimitOp, SelectColumnsOp
+    from demiflow.planning.dataflow_compile import compile_kernel_spec
+    from demiflow.planning.dataflow_policy import resolve_runtime_policy
+    bounds = resolve_runtime_policy({}, {}, provider='local')[1]
+    node = lambda op: SimpleNamespace(kernel=compile_kernel_spec(op, program_ref=None, bounds=bounds))
+    bound = facts['bound']
+    assert candidates.consumer_materialization_bytes(node(LimitOp(1)), bound, bounds=bounds) == 0
+    assert candidates.consumer_materialization_bytes(node(SelectColumnsOp(('id',))), bound, bounds=bounds) == bound.backing_bytes

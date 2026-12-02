@@ -85,7 +85,7 @@ def _input_workspace_function():
     return native_input_workspace_bound
 
 
-def consumer_materialization_bytes(node, bound):
+def consumer_materialization_bytes(node, bound, *, bounds):
     """Receiver bytes the consuming kernel holds besides the shared backing.
 
     Only the sealed 10 fact execution_contract.native_input=preserve_backing,
@@ -95,9 +95,10 @@ def consumer_materialization_bytes(node, bound):
     """
     contract = node.kernel.configuration.get('execution_contract')
     query = _input_workspace_function()
-    if not isinstance(contract, dict) or contract.get('native_input') != 'preserve_backing' or query is None:
+    if (not hasattr(contract, 'get') or contract.get('native_input') != 'preserve_backing'
+            or query is None):
         return bound.backing_bytes
-    workspace = query(node.kernel, bound)
+    workspace = query(node.kernel, bound, bounds=bounds)
     if type(workspace) is not int or workspace < 0:
         return bound.backing_bytes
     return workspace
@@ -133,7 +134,7 @@ def edge_candidate(graph, exchange, *, snapshots, splits, bounds):
         return None
     node = next(item for item in graph.nodes if item.occurrence_id == edge.consumer)
     return TransportCandidate(exchange.edge_id, edge.producer, edge.consumer, window_rows(exchange, bound),
-                              costs[0], costs[1], consumer_materialization_bytes(node, bound))
+                              costs[0], costs[1], consumer_materialization_bytes(node, bound, bounds=bounds))
 
 
 def restricted_candidates(graph, exchanges, *, snapshots, splits, bounds, hosts):
@@ -161,7 +162,7 @@ def relieved_source_edges(graph, *, snapshots, splits, bounds, hosts):
         costs = None if bound is None else _costs(bound)
         if costs is None:
             continue
-        materialized = consumer_materialization_bytes(nodes[edge.consumer], bound)
+        materialized = consumer_materialization_bytes(nodes[edge.consumer], bound, bounds=bounds)
         if costs[0].receiver_bytes - costs[1].receiver_bytes - materialized > 0:
             result.append(edge.edge_id)
     return tuple(sorted(result))
