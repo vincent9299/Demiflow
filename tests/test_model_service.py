@@ -68,10 +68,25 @@ prompts:
     spec = VLLMService({'model_path': str(tmp_path), 'startup_timeout_s': 5,
                         'poll_interval_s': .01, 'shutdown_timeout_s': .1},
                        root=tmp_path, log_path=tmp_path / 'service.log')
-    def node(rows=None, **kwargs):
+    def node(rows=None, *, native_service=None, **kwargs):
+        # This fixture's executable is a CPU HTTP server. Its Dataset cases
+        # exercise native service ownership honestly; GPU/VLLM gates and the
+        # real lower-level VLLM command/lock owner are verified separately.
+        if native_service is None:
+            from demiflow.services.http import ManagedHTTPService
+            model = pack.prompt_definitions['test'].model
+            command, env = vllm._service_command(spec._config,
+                {'name': model.name, 'base_url': model.base_url}, spec.root)
+            cfg = spec._config
+            native_service = ManagedHTTPService(command, base_url=model.base_url,
+                root=spec.root, env={k:v for k,v in env.items() if k != 'CUDA_VISIBLE_DEVICES'},
+                ready_path='/v1/models', expected_model=model.name, model_match='exact',
+                log_path=spec.log_path, log=spec.log,
+                startup_timeout_s=cfg['startup_timeout_s'], shutdown_timeout_s=cfg['shutdown_timeout_s'],
+                readiness_timeout_s=cfg['readiness_timeout_s'], poll_interval_s=cfg['poll_interval_s'])
         return data.from_items(rows if rows is not None else [{'value': i} for i in range(8)]).map_prompt(
             'test', config=pack, inputs={'value': 'value'}, output='result',
-            service=spec, concurrency=4, **kwargs)
+            service=native_service, concurrency=4, **kwargs)
     yield spec, node, processes, logs, port, pack
     # Even assertion failures must not leave test children behind.
     for p in processes:
@@ -405,7 +420,7 @@ def test_vllm_normalizes_once_to_passive_native_service_before_sealing(managed, 
         pytest.fail('passive declaration constructed a live HTTP owner')
     monkeypatch.setattr(http, '_HTTPOwner', forbid)
     if kind == 'prompt':
-        actor = node()._stages[-1]
+        actor = node(native_service=spec)._stages[-1]
         service = actor._runtime._service
     else:
         from demiflow.embeddings import EmbeddingModel
@@ -420,3 +435,21 @@ def test_vllm_normalizes_once_to_passive_native_service_before_sealing(managed, 
     monkeypatch.setenv('DECLARATION_AFTER_FREEZE', 'changed')
     assert freeze_managed_http(service) == frozen
     assert service.gpus == (0,)
+
+
+@pytest.mark.parametrize('capability', ['thread', 'process_without_rss', 'process_without_inventory'])
+def test_real_vllm_deployment_gates_refuse_before_any_service_start(managed, monkeypatch, capability):
+    from demiflow.execution.pipeline.local_kernel import local_execution
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    spec, node, processes, _, _, _ = managed
+    monkeypatch.setenv('CUDA_DEVICE_ORDER', 'PCI_BUS_ID')
+    monkeypatch.delenv('DEMIFLOW_DEVICE_INVENTORY', raising=False)
+    options = {'workers': 1, 'worker_mode': 'thread' if capability == 'thread' else 'process'}
+    expected = 'Local process host' if capability == 'thread' else 'explicit native_resources.max_rss_bytes'
+    if capability == 'process_without_inventory':
+        options['native_resources'] = {'max_rss_bytes': 64 << 20}
+        expected = 'explicit deployment inventory'
+    with pytest.raises(DataflowError, match=expected) as failed, local_execution(**options):
+        node(native_service=spec).materialize()
+    assert failed.value.code == 'UNSUPPORTED_CAPABILITY'
+    assert not processes
