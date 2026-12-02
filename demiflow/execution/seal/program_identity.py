@@ -9,6 +9,7 @@ from types import MappingProxyType
 import inspect
 from pathlib import Path
 import types
+import functools
 from contextvars import ContextVar
 from demiflow.execution.contracts.recovery_contract import code_record
 from demiflow.execution.contracts.recovery_contract import identity, document, RecoveryContractError, MAX_DOCUMENT_BYTES
@@ -134,6 +135,8 @@ _SOURCE_WALK = ContextVar('demiflow_source_identity_walk', default=None)
 def describe(value, depth=0):
     if depth > 32:
         raise RecoveryContractError("Plan identity exceeds depth budget")
+    if type(value) is str and len(value) > MAX_DOCUMENT_BYTES:
+        raise RecoveryContractError('Plan declaration exceeds byte budget')
     if value is None or type(value) in (str, int, float, bool):
         return value
     from enum import Enum
@@ -154,11 +157,28 @@ def describe(value, depth=0):
                 digest.update(document(describe(item, depth + 1)))
                 digest.update(b"\n")
             return {"items": len(value), "sha256": digest.hexdigest()}
-        return [describe(v, depth + 1) for v in value]
-    if type(value) is dict:
-        return {str(k): describe(v, depth + 1) for k, v in value.items()}
-    if isinstance(value, types.MappingProxyType):
-        return {str(k): describe(v, depth + 1) for k, v in value.items()}
+        result, size = [], 2
+        for item in value:
+            described = describe(item, depth + 1)
+            size += len(document(described)) + bool(result)
+            if size > MAX_DOCUMENT_BYTES:
+                raise RecoveryContractError('Plan declaration exceeds byte budget')
+            result.append(described)
+        return result
+    if type(value) in (dict, types.MappingProxyType):
+        if len(value) > 16384:
+            raise RecoveryContractError('Plan declaration exceeds item budget')
+        result, size = {}, 2
+        for key, item in value.items():
+            key = str(key)
+            if len(key) > MAX_DOCUMENT_BYTES or key in result:
+                raise RecoveryContractError('Plan declaration has an oversized or ambiguous key')
+            described = describe(item, depth + 1)
+            size += len(document(key)) + len(document(described)) + 1 + bool(result)
+            if size > MAX_DOCUMENT_BYTES:
+                raise RecoveryContractError('Plan declaration exceeds byte budget')
+            result[key] = described
+        return result
     if type(value) in (set, frozenset):
         # Canonicalize only unordered value identities, never Dataset rows.
         # Retain at most 16384 fixed-size hashes and one bounded descriptor.
@@ -190,6 +210,10 @@ def describe(value, depth=0):
         return {"path": str(value.absolute())}
     if isinstance(value, types.ModuleType):
         return {"module": value.__name__}
+    if type(value) is functools.partial:
+        return {'partial': describe(value.func, depth + 1),
+                'args': describe(value.args, depth + 1),
+                'keywords': describe(value.keywords, depth + 1)}
     if inspect.ismethod(value):
         return {"method": value.__name__, "owner": describe(value.__self__, depth + 1)}
     if inspect.isfunction(value):
@@ -223,6 +247,9 @@ def describe(value, depth=0):
     from demiflow.data.sources import PlanInput
     if isinstance(value, PlanInput):
         return plan_identity('input', value.source, value.plan)
+    from demiflow.data.datasource import Datasource
+    if isinstance(value, Datasource):
+        return _datasource_identity(value, depth=depth)
     if type(value).__module__.startswith('numpy') and hasattr(value, 'dtype'):
         if getattr(value.dtype, 'hasobject', False):
             raise RecoveryContractError('Object arrays need a fixed source adapter')
@@ -248,7 +275,6 @@ def describe(value, depth=0):
     # Native CSV option objects are previously unsupported declarations. Bind
     # every native field, preserving the old identity path for all other types.
     if type(value).__module__ == "pyarrow._csv":
-        import functools
         import pyarrow as pa
         import pyarrow.csv as pacsv
         declarations = {
@@ -323,6 +349,34 @@ def describe(value, depth=0):
         return {"runtime_resource": type(value).__module__ + "." + type(value).__qualname__}
     raise RecoveryContractError("No native semantic identity for " + type(value).__name__)
 
+def _datasource_identity(datasource, *, depth=0):
+    """The original passive source declaration, also valid inside ReadTasks.
+
+    Configuration stays strict: capturing a live runtime or opaque handle does
+    not become legal merely because its parent implements Datasource. Snapshot
+    facts are the source's declared metadata, not permission to read its rows.
+    """
+    facts = datasource.snapshot_identity()
+    document(facts)
+    configuration = describe(vars(datasource), depth + 1)
+    slots = {}
+    for owner in type(datasource).__mro__:
+        for name, descriptor in vars(owner).items():
+            if not isinstance(descriptor, types.MemberDescriptorType):
+                continue
+            try:
+                item = descriptor.__get__(datasource, type(datasource))
+            except AttributeError:
+                continue
+            key = owner.__module__ + '.' + owner.__qualname__ + '.' + name
+            slots[key] = describe(item, depth + 1)
+            document(slots)
+    if slots:
+        configuration = {'attributes': configuration, 'slots': slots}
+    return {'datasource': describe(type(datasource), depth + 1),
+            'snapshot': facts, 'declaration': identity(configuration)}
+
+
 def source_identity(source):
     prior = _SOURCE_WALK.get()
     stack, count = prior if prior is not None else ((), [0])
@@ -362,9 +416,7 @@ def _source_identity(source):
         return {'literal_materialization': literal_source_digest(source.handle.blocks),
                 'rows': source.handle.row_count}
     if isinstance(source, DatasourceSource):
-        facts = source.datasource.snapshot_identity()
-        return {"datasource": describe(type(source.datasource)),
-                "snapshot": facts, "declaration": identity(describe(vars(source.datasource)))}
+        return _datasource_identity(source.datasource)
     from demiflow.execution.sources.declarations import describe_source_program
     declaration = describe_source_program(source, describe=describe)
     return describe(source) if declaration is None else declaration
