@@ -43,11 +43,14 @@ def test_identically_named_exception_outside_whitelist_still_fails():
 
 
 def test_stream_progress_comes_from_intermediate_business_frontiers():
-    seen = []
-    stats = (DataAPI().from_items([{'id': i} for i in range(25)])
-             .map(lambda row: row, label='actual', concurrency=2)
-             .run_stream(log_every=5, on_progress=lambda value: seen.append(
-                 (value.stage('actual')['in'], value.emitted))))
+    seen, drained = [], []
+    result = (DataAPI().from_items([{'id': i} for i in range(25)])
+              .map(lambda row: row, label='actual', concurrency=2)
+              .run(log_every=5, on_progress=lambda value: seen.append(
+                  (value.stage('actual')['in'], value.emitted)), on_drain=drained.append))
+    assert result.completion == 'source_exhausted' and result.committed_output_rows == 25
+    assert len(drained) == 1
+    stats = drained[0]
     assert [count for count, _ in seen] == [5, 10, 15, 20, 25]
     assert all(0 <= output <= count for count, output in seen)
     assert stats.emitted == 25
