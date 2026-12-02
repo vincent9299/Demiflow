@@ -20,13 +20,14 @@ from demiflow.execution.outputs.sinks import resolve_native_target
 from demiflow.execution.pipeline.run_context import RunAction, RunContext
 from demiflow.lance.model import LanceWriteSpec
 from demiflow.planning.dataflow_policy import resolve_runtime_policy
+from _publication_consumer_fixtures import protocol_action
 
 
 @contextmanager
 def original_parent(path, *, unfinished=False):
     with (pytest.raises(RecoveryContractError, match='Run has unconfirmed') if unfinished else nullcontext()), \
             RunContext.start(path / 'run') as run:
-        with run.action({'kind': 'object-write-fixture'}) as parent:
+        with protocol_action(run) as parent:
             owner = ObjectRowsSink(parent, rows_sink=BlockSink(parent),
                 object_specs={str(path / 'assets'): 4096})
             parent.object_sinks = owner.object_sinks
@@ -280,7 +281,7 @@ def test_empty_selection_has_no_row_effect_to_mistake_for_early_publication(tmp_
 
 def test_declared_but_unused_object_root_does_not_block_ordinary_error_rows(tmp_path):
     with RunContext.start(tmp_path / 'run') as run:
-        with run.action({'kind': 'declared-empty-objects-fixture'}) as parent:
+        with protocol_action(run) as parent:
             owner = ObjectRowsSink(parent, rows_sink=BlockSink(parent),
                 object_specs={str(tmp_path / 'assets'): 4096})
             parent.object_sinks = owner.object_sinks

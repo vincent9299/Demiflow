@@ -16,6 +16,7 @@ from demiflow.execution.outputs.object_sink import ObjectRowsSink, object_rows_f
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.lance.model import LanceWriteSpec
 from test_write_object_commit import child, bounds_for
+from _publication_consumer_fixtures import protocol_action
 
 root, window = Path(sys.argv[1]), sys.argv[2]
 prior = RunJournal(root / 'run').recovery_identity()
@@ -29,7 +30,7 @@ def cut(name, commit_id):
 protocol.fault_point = objects.fault_point = cut
 
 with run_scope as run:
-    with run.action({'kind': 'object-write-process-fixture'}) as parent:
+    with protocol_action(run) as parent:
         owner = ObjectRowsSink(parent, rows_sink=BlockSink(parent),
             object_specs={str(root / 'assets'): 4096})
         parent.object_sinks = owner.object_sinks
