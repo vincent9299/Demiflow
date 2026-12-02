@@ -240,6 +240,7 @@ def test_lifecycle_response_and_events_share_one_reader_and_keep_fencing():
     endpoint._assignment = event
     endpoint._allocation_id = event.allocation_id
     endpoint._boot_id = event.boot_id
+    endpoint._work_binding = None
     endpoint._control_reader = ControlFrameReader(driver, timeout_s=1)
     endpoint._k3_envelope = lambda kind, payload: {'operation_id': 'command-op', 'kind': kind, 'payload': payload}
     endpoint._model = NS(handle=lambda *a, **k: None)
@@ -295,7 +296,11 @@ def test_real_ray_terminal_acks_use_bounded_batch_rpcs(tmp_path, monkeypatch, pr
     monkeypatch.setenv('DEMIFLOW_RESOURCE_ROOT', str(tmp_path/'capacity'))
     with RunContext.start(tmp_path/'run', limits={'timeout_s':120,
             'memory_bytes':256*1024**2, 'checkpoint_rows':512}) as run:
-        assert list(data.range(512).map(lambda row: {'id': row['id'] * 2}).iter_rows()) == [
+        # The current implicit input credit is one. Declare a real bounded
+        # multi-delivery opportunity without changing business concurrency,
+        # input, run bytes or timeout; no transport sleeps manufacture a batch.
+        assert list(data.range(512).map(lambda row: {'id': row['id'] * 2},
+                concurrency=1, queue_depth=64).iter_rows()) == [
             {'id':i*2} for i in range(512)]
         facts = run.journal.execution_commits('action-1')
         assert facts and facts[-1]['status'] == 'acked'
@@ -372,7 +377,8 @@ def test_received_control_frame_stays_owned_until_decode_room_returns(tmp_path):
     from demiflow.execution.scheduler.driver_control import bind_run_control
     from test_runtime_v3_journal_wakeup import service_env, event
     with service_env(tmp_path) as env:
-        budget = bind_run_control(env.run, capacity_bytes=1 << 20, raw_window_bytes=65536)
+        budget = bind_run_control(env.run, capacity_bytes=8 * MAX_DOCUMENT_BYTES,
+                                  raw_window_bytes=MAX_DOCUMENT_BYTES)
         execution = NS(_action=env.action, _polled_events=deque(),
                        **{field: {} for field in _RETAINED_FIELDS})
         owner = DriverControlResidency(execution, budget)

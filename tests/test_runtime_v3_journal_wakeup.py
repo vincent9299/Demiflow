@@ -18,12 +18,15 @@ from demiflow.planning.dataflow_policy import resolve_runtime_policy
 
 
 @contextmanager
-def service_env(tmp_path):
+def service_env(tmp_path, *, bindings=None):
     _, bounds = resolve_runtime_policy({}, {}, provider='local')
     with RunContext.start(tmp_path / 'run') as run:
         action = RunAction(run, 'action-1', {'kind': 'test'})
         run.journal.bind_execution_action(run.fence, action.action_id, action.declaration)
         service = DriverJournalService(action, store=None, bounds=replace(bounds, max_pending_events=8))
+        if bindings is not None:
+            from demiflow.execution.journal.driver_operator_ports import bind_operator_bindings
+            bind_operator_bindings(service, bindings)
         digest = hashlib.sha256(b'grant').hexdigest()
         service.register_worker(WorkerLease('allocation', 'boot', 'stage', ('p0',), 'host',
             'endpoint', ArtifactRef(digest, 0, 'local', digest, 'application/json'),
@@ -240,18 +243,19 @@ def test_closed_service_discards_late_result_and_closes_only_its_pair(tmp_path, 
 
 
 def test_native_close_failure_still_closes_both_notification_descriptors(tmp_path):
-    with service_env(tmp_path) as env:
+    from demiflow.execution.contracts.driver_operators import DriverOperatorBindings
+    def fail(deadline):
+        raise ValueError('owned native close failure')
+    bindings = DriverOperatorBindings(handle=lambda *args: pytest.fail('close cannot dispatch business'),
+        close=fail, physically_stopped=lambda: False, retained_bytes=4096)
+    with service_env(tmp_path, bindings=bindings) as env:
         service = env.service
         sockets = (waitable(service), service._reply_writer)
-
-        def fail():
-            raise ValueError('owned native close failure')
-
-        service.bind_queue(SimpleNamespace(action_id=env.action.action_id, close=fail))
         with pytest.raises(ValueError, match='owned native close failure'):
             service.close(deadline_ms=1000)
         assert all(sock.fileno() == -1 for sock in sockets)
         assert service.reply_waitable() is None
+        assert not service.physically_stopped()
         service.close(deadline_ms=0)
 
 
@@ -313,6 +317,15 @@ def test_original_pump_waits_for_reply_readiness_only_on_local(tmp_path, monkeyp
             driver._cancelled, driver._publication_future, driver._checkpoint_deadline = False, None, None
             driver._check_stop = driver._renew_workers = driver._advance_cut = lambda: None
             driver._checkpoint_progress = lambda: 0
+            from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
+            policy, _ = resolve_runtime_policy({}, {}, provider=provider)
+            driver._physical = SimpleNamespace(policy=policy)
+            driver._checkpoint = object.__new__(DataflowCheckpointCoordinator)
+            driver._checkpoint._physical = driver._physical
+            driver._checkpoint._lock = threading.Lock()
+            driver._checkpoint._pending = None
+            driver._checkpoint_pending_work_count = lambda: 0
+            driver._checkpoint_at = time.monotonic()
             driver._bounds = env.bounds
             driver._services = SimpleNamespace(journal_service=env.service)
             driver._endpoints = {'allocation': endpoint}

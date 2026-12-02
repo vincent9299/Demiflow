@@ -67,6 +67,7 @@ def test_closed_service_exit_cleanup_refuses_missing_proof_without_locking_itsel
     code = r"""
 import sys
 from pathlib import Path
+sys.path.insert(0, sys.argv[2])
 from test_runtime_v3_journal_wakeup import service_env,event,wait_dispatched
 from test_driver_control_budget import budget_for
 from demiflow.execution.contracts.dataflow_errors import DataflowError
@@ -93,7 +94,9 @@ with service_env(Path(sys.argv[1])) as env:
     env.service.acknowledge_reply(reply)
     assert held.released and not any(budget.usage().values())
 """
-    result=subprocess.run([sys.executable,'-B','-c',code,str(tmp_path)],text=True,capture_output=True,timeout=12)
+    from pathlib import Path
+    result=subprocess.run([sys.executable,'-B','-c',code,str(tmp_path),str(Path(__file__).resolve().parent)],
+                          text=True,capture_output=True,timeout=12)
     assert result.returncode==0,result.stdout+result.stderr
 
 
