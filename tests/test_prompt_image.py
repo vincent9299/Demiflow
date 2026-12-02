@@ -14,6 +14,7 @@ from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.objects import ObjectRef
 from demiflow.operator_llm.parser import parse_prompt_pack
 from image_http_fixture import fixture_http,definition,picture,SlowConsumer
+from _file_signal_fixture import FileSignal
 from test_managed_image_execution import native_dataset,run_limits
 
 
@@ -28,24 +29,6 @@ def node(root,server,rows,**changes):
         inputs={'instruction':'instruction','refs':'refs'},output='image',call_output='call',error_output='error',
         max_requests=2,options=settings(root))
     return data.from_items(rows).map_prompt('generate',**(arguments|changes))
-
-
-class _FileSignal:
-    """Serializable test signal, with no live lock in the sealed program."""
-    def __init__(self, path):
-        self.path = path
-
-    def set(self):
-        self.path.write_bytes(b'1')
-
-    def is_set(self):
-        return self.path.is_file()
-
-    def wait(self, timeout):
-        deadline = time.monotonic() + timeout
-        while not self.is_set() and time.monotonic() < deadline:
-            time.sleep(.01)
-        return self.is_set()
 
 
 def test_output_binding_and_when_preserve_native_rows(tmp_path,fixture_http):
@@ -125,7 +108,7 @@ def test_enospc_cleans_unprepared_object_and_returns_no_reference(tmp_path,fixtu
 
 
 def test_slow_consumer_applies_finite_queue_backpressure(tmp_path,fixture_http):
-    entered,release=_FileSignal(tmp_path/'entered'),_FileSignal(tmp_path/'released')
+    entered,release=FileSignal(tmp_path/'entered'),FileSignal(tmp_path/'released')
     def execute():
         with RunContext.start(tmp_path/'run',limits=run_limits()):
             return native_dataset(tmp_path/'assets',fixture_http,16).map(SlowConsumer(entered,release),
