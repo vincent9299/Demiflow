@@ -1397,16 +1397,14 @@ def encode_wire(value: object, *, type_name: str, bounds: Bounds) -> bytes:
     if not isinstance(value, cls):
         raise _err(type_name + " encode requires the frozen DTO instance")
     payload = _project_payload(value, type_name)
-    state = _walk_budget(payload, bounds.max_depth)
-    if state[1] > bounds.max_control_bytes:
-        raise _budget_err("wire frame exceeds control byte budget")
-    _validate_payload(payload, type_name)
     frame = {"schema": _frame_schema(type_name, payload), "type": type_name, "payload": payload}
+    size = _measure_document(frame, bounds)
+    _validate_payload(payload, type_name)
     raw = json.dumps(
         frame, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
     ).encode("utf-8")
-    if len(raw) > bounds.max_control_bytes:
-        raise _budget_err("wire frame exceeds control byte budget")
+    if len(raw) != size:
+        raise _err("wire frame size differs from admission")
     return raw
 
 
