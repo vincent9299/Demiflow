@@ -1,3 +1,5 @@
+from relational_consumer_fixtures import run_lance_write
+from demiflow.lance import LanceWriteSpec
 """Latest P0–P2/resource + image joint acceptance, using actual Forge lifecycle.
 
 All HTTP is bounded loopback synthetic PNG/JSON. No provider or GPU is used.

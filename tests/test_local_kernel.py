@@ -1,3 +1,5 @@
+from operator_test_callbacks import _slow_map
+from relational_consumer_fixtures import execution_memory
 from demiflow.lance import LanceWriteSpec
 """Single-machine stage execution: semantics, real worker use, bounded cleanup."""
 from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
@@ -56,9 +58,6 @@ def _assert_workers_returned(session, mode):
         assert not held and released, (held, released)
 
 
-def _slow_map(row):
-    time.sleep(.003)
-    return {'k': row['id'] % 13, 'v': row['id'], 'pid': os.getpid()}
 
 
 def test_temp_directory_is_accepted_and_left_untouched(tmp_path):
@@ -75,9 +74,13 @@ def test_temp_directory_is_accepted_and_left_untouched(tmp_path):
 
 @pytest.mark.slow
 @pytest.mark.parametrize('mode', ['thread', 'process'])
-def test_fused_map_shuffle_reduce_uses_workers_and_preserves_fold_order(mode):
-    with _local_execution(workers=3, worker_mode=mode, partitions=7, batch_rows=12,
-                              memory_bytes=3*65536) as local:
+def test_fused_map_shuffle_reduce_uses_workers_and_preserves_fold_order(mode, tmp_path):
+    # Preserve the original local payload windows; fund control independently.
+    from demiflow.execution.pipeline.run_context import RunContext
+    with RunContext.start(tmp_path / 'run', limits={'memory_bytes': execution_memory(3*65536),
+            'max_row_bytes': 3*65536//4, 'max_batch_bytes': 3*65536//4}), \
+            _local_execution(workers=3, worker_mode=mode, partitions=7, batch_rows=12,
+                              memory_bytes=execution_memory(3*65536)) as local:
         result = (data.range(120).map(_slow_map).filter(lambda r: r['v'] % 2 == 0)
                   .reduce_by_key('k', lambda a,r: {'k':r['k'], 'values':(a or {}).get('values',[])+[r['v']],
                                                 'pid':os.getpid()}, chunk_bytes=300).take_all(max_rows=1_000_000, max_bytes=1024**3))
@@ -98,13 +101,16 @@ def test_fused_map_shuffle_reduce_uses_workers_and_preserves_fold_order(mode):
 
 @pytest.mark.parametrize('how', ['inner','left','semi','anti'])
 @pytest.mark.parametrize('mode', ['thread','process'])
-def test_join_matches_legacy_canonical_semantics(how, mode):
+def test_join_matches_legacy_canonical_semantics(how, mode, tmp_path):
     from datetime import datetime, timezone
     keys=[None,True,False,1,1.0,'1','中"文',['nested'],{'k':2}]
     left=[{'a':keys[i%len(keys)],'b':i%2,'v':i,'native':datetime(2026,1,1,tzinfo=timezone.utc),'bytes':b'\xff'} for i in range(36)]
     right=[{'x':keys[i%len(keys)],'y':i%2,'v':[i]} for i in range(29)]
-    with _local_execution(workers=2, worker_mode=mode, partitions=5, batch_rows=7,
-                              memory_bytes=2*65536) as local:
+    from demiflow.execution.pipeline.run_context import RunContext
+    with RunContext.start(tmp_path / 'run', limits={'memory_bytes': execution_memory(2*65536),
+            'max_row_bytes': 32768, 'max_batch_bytes': 32768}), \
+            _local_execution(workers=2, worker_mode=mode, partitions=5, batch_rows=7,
+                              memory_bytes=execution_memory(2*65536)) as local:
         result=data.from_items(left).join(data.from_items(right),on=['a','b'],right_on=['x','y'],how=how,chunk_bytes=150).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert_same_rows(result, _oracle_join(left,right,['a','b'],['x','y'],how))
     _assert_workers_returned(local, mode)

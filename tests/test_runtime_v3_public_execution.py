@@ -1,3 +1,5 @@
+from relational_consumer_fixtures import run_stats, run_lance_write
+from demiflow.lance import LanceWriteSpec
 """Public Dataset proofs: genuine managed workers and native commit journal."""
 from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import math
@@ -215,11 +217,11 @@ def test_public_lance_write_recovery_after_prepared(tmp_path, monkeypatch):
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(commit, 'fault_point', fault)
-                _resume_dataset().write_lance(str(target), mode='create', return_receipt=True)
+                run_lance_write(_resume_dataset(), LanceWriteSpec(str(target), mode='create'))
             raise AssertionError('fault was not reached')
     assert not target.exists()
     with RunContext.resume(ref) as run, _local_execution():
-        receipt = _resume_dataset().write_lance(str(target), mode='create', return_receipt=True)
+        receipt = run_lance_write(_resume_dataset(), LanceWriteSpec(str(target), mode='create'))
         assert receipt.status == 'committed' and receipt.written_rows == 6
         assert receipt.committed_version == 1
         assert len(run.journal.execution_commits('action-1')) == 1
@@ -286,7 +288,7 @@ def test_public_automatic_cuts_lance_publishes_once(tmp_path):
     import lance
     target = tmp_path / 'destination.lance'
     with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 2}) as run, _local_execution():
-        receipt = _resume_dataset().write_lance(str(target), mode='create', return_receipt=True)
+        receipt = run_lance_write(_resume_dataset(), LanceWriteSpec(str(target), mode='create'))
         assert receipt.committed_version == 1
         assert lance.dataset(str(target)).to_table().to_pylist() == [{'n': i + 10} for i in range(6)]
         cuts = run.journal.execution_commits('action-1')
@@ -455,7 +457,7 @@ def test_logical_limit_stops_unbounded_source_and_commits_native_output(tmp_path
         finally:
             Path(closed).write_text('closed')
     with RunContext.start(tmp_path / 'run', limits={'timeout_s': 30}) as run, _local_execution():
-        receipt = data.from_iter(rows).map(lambda r: r).limit(3).write_lance(str(tmp_path / 'out.lance'), mode='create', return_receipt=True)
+        receipt = run_lance_write(data.from_iter(rows).map(lambda r: r).limit(3), LanceWriteSpec(str(tmp_path / 'out.lance'), mode='create'))
         assert receipt.written_rows == 3
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
     assert lance.dataset(str(tmp_path / 'out.lance')).to_table().to_pylist() == [{'n': 0}, {'n': 1}, {'n': 2}]
@@ -488,7 +490,7 @@ def test_run_stream_uses_real_workers_and_commit_with_driver_hooks(tmp_path):
         assert os.getpid() == driver
         progress.append(stats.emitted)
     with RunContext.start(tmp_path / 'run') as run, _local_execution():
-        stats = data.from_items(_rows()).map(worker).run_stream(on_progress=report, on_drain=drained.append)
+        stats = run_stats(data.from_items(_rows()).map(worker), on_progress=report, on_drain=drained.append)
         assert stats.emitted == 6
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
         assert run.journal.source_binding('action-1-dataflow-sealed')

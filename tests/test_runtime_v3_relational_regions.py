@@ -1,3 +1,4 @@
+from relational_consumer_fixtures import execution_memory
 from _native_relational_fixtures import observe_native_regions
 """Real Dataset values, original seals, and measured relational reuse."""
 from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
@@ -69,7 +70,7 @@ def test_region_planner_preserves_legacy_disable_isolation_and_budget():
         interpret_region(graph,replace(regions[0],stage_id='relational-v1-'+'0'*64))
 
 
-def test_region_original_final_ack_replay_does_not_repeat_reducer(tmp_path):
+def test_region_original_final_ack_replay_does_not_repeat_reducer(tmp_path, monkeypatch):
     import pytest
     from demiflow.data.api import DataAPI
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
@@ -95,11 +96,13 @@ def test_region_original_final_ack_replay_does_not_repeat_reducer(tmp_path):
             original=run.journal.execution_commits('action-1')
             original_calls=calls.read_text()
             raise Interrupted('after action ACK before enclosing run completion')
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
+    monkeypatch.setattr(DataflowExecution, '_prepare_launch',
+                        lambda *args: pytest.fail('completed ACK replay launched a Worker'))
     with RunContext.resume(reference) as run, _local_execution(workers=2) as local:
         assert flow().take_all(max_rows=1_000_000, max_bytes=1024**3)==rows
         assert run.journal.execution_commits('action-1')==original
         assert calls.read_text()==original_calls
-        assert local.stats['observed_worker_count']==0
 
 
 def test_region_pure_join_nonfinal_ack_restores_original_input_refs(tmp_path,monkeypatch):
@@ -169,7 +172,7 @@ def _small_budget_region(tmp_path, row_bytes, key_bytes):
     expected={}
     for row in oracle_join(oracle_join(left,right,how='left'),last,how='left'):
         expected.setdefault(row['k'],[]).append((row['v'],row.get('r'),row.get('z')))
-    limits={'memory_bytes':256*row_bytes,'max_row_bytes':row_bytes,'max_batch_bytes':2*row_bytes,
+    limits={'memory_bytes':execution_memory(256*row_bytes),'max_row_bytes':row_bytes,'max_batch_bytes':2*row_bytes,
             'max_state_bytes':32768,'checkpoint_rows':64}
     with RunContext.start(tmp_path/'run',limits=limits),_local_execution(workers=2) as local:
         actual=data.from_items(left).join(data.from_items(right),on='k',how='left').join(

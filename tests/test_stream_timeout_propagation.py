@@ -1,3 +1,5 @@
+from relational_consumer_fixtures import run_stats, run_lance_write
+from demiflow.lance import LanceWriteSpec
 """Callback timeouts, declared misses and runtime deadlines have distinct origins.
 
 Fixtures use at most 515 small rows, two workers and local bounded waits. No
@@ -47,8 +49,7 @@ def test_callback_timeout_propagates_original_error(tmp_path, kind, hard_timeout
     drained = []
     threads = {t.ident for t in threading.enumerate()}
     with pytest.raises(TimeoutError) as failure:
-        mapped([{'id': 0}], kind, fn, hard_timeout=hard_timeout).run_stream(
-            on_drain=drained.append)
+        run_stats(mapped([{'id': 0}], kind, fn, hard_timeout=hard_timeout), on_drain=drained.append)
     assert str(failure.value) == message
     assert len(drained) == 1
     assert drained[0].miss == {} and drained[0].dead_batches == []
@@ -66,8 +67,8 @@ def test_synchronous_callback_timeout_is_fatal_with_unexpired_deadline(kind):
         raise TimeoutError(message)
 
     with pytest.raises(TimeoutError) as failure:
-        mapped([{'id': 0}], kind, callback, hard_timeout=30,
-               catch=(ValueError,)).run_stream()
+        run_stats(mapped([{'id': 0}], kind, callback, hard_timeout=30,
+               catch=(ValueError,)))
     assert str(failure.value) == message
 
 
@@ -78,8 +79,8 @@ def test_explicit_catch_keeps_callback_timeout_policy(kind, hard_timeout, catch)
     async def callback(value):
         raise TimeoutError('declared miss')
 
-    stats = mapped([{'id': i} for i in range(3)], kind, callback,
-                   catch=catch, hard_timeout=hard_timeout).run_stream()
+    stats = run_stats(mapped([{'id': i} for i in range(3)], kind, callback,
+                   catch=catch, hard_timeout=hard_timeout))
     assert stats.emitted == 0
     assert stats.miss == {'probe:TimeoutError': 2 if kind == 'batch' else 3}
     if kind == 'batch':
@@ -106,8 +107,8 @@ def test_real_deadline_keeps_miss_and_declared_catch_precedence(tmp_path, kind, 
             return await callback(value)
 
     fn = callback if form == 'function' else Actor
-    stats = mapped([{'id': i} for i in range(3)], kind, fn,
-                   catch=catch, hard_timeout=.01).run_stream()
+    stats = run_stats(mapped([{'id': i} for i in range(3)], kind, fn,
+                   catch=catch, hard_timeout=.01))
     calls = 2 if kind == 'batch' else 3
     reason = 'TimeoutError' if catch else 'hard_timeout'
     assert stats.emitted == 0 and [e['event'] for e in events(cancelled)] == ['cancelled'] * calls
@@ -132,8 +133,8 @@ def test_prior_deadline_does_not_reclassify_later_callback_error(tmp_path, kind)
 
     drained = []
     with pytest.raises(TimeoutError) as failure:
-        mapped([{'id': i} for i in range(3)], kind, callback,
-               hard_timeout=.01).run_stream(on_drain=drained.append)
+        run_stats(mapped([{'id': i} for i in range(3)], kind, callback,
+               hard_timeout=.01), on_drain=drained.append)
     assert str(failure.value) == message and len(events(observed)) == 2
     assert drained[0].miss == {'probe:hard_timeout': 1}
     assert len(drained[0].dead_batches) == (1 if kind == 'batch' else 0)
@@ -154,11 +155,11 @@ def test_wait_for_preserves_callback_outcome_during_deadline_cancellation(kind, 
 
     ds = mapped([{'id': 0}], kind, callback, hard_timeout=.01)
     if return_on_cancel:
-        stats = ds.run_stream()
+        stats = run_stats(ds)
         assert stats.emitted == 1 and stats.miss == {}
     else:
         with pytest.raises(TimeoutError) as failure:
-            ds.run_stream()
+            run_stats(ds)
         assert str(failure.value) == message
 
 
@@ -169,8 +170,8 @@ def test_unexpired_deadline_keeps_normal_none_and_empty_list(kind):
         first = rows[0]['id']
         return None if first == 0 else [] if first == 2 else value
 
-    stats = mapped([{'id': i} for i in range(6)], kind, callback,
-                   hard_timeout=30).run_stream()
+    stats = run_stats(mapped([{'id': i} for i in range(6)], kind, callback,
+                   hard_timeout=30))
     assert stats.emitted == (2 if kind == 'batch' else 4)
     assert stats.miss == {'probe:drop': 1}
     assert [b['reason'] for b in stats.dead_batches] == (['drop'] if kind == 'batch' else [])
@@ -215,8 +216,7 @@ def test_native_failure_after_output_never_completes_action_or_publishes(tmp_pat
             if action == 'materialize':
                 ds.materialize()
             else:
-                ds.write_lance(target, mode=action, expected_version=1 if action == 'overwrite' else None,
-                               schema=schema, return_receipt=True)
+                run_lance_write(ds, LanceWriteSpec(target, mode=action, expected_version=1 if action == 'overwrite' else None, schema=schema))
     assert str(failure.value) == message
     actual = events(observed)
     calls = [e['value'] for e in actual if e['event'] == 'call']
@@ -290,8 +290,7 @@ def test_native_intentional_results_remain_successful(tmp_path, kind, action, ou
             count = ds.materialize().count()
         else:
             target = str(tmp_path / 'out.lance')
-            receipt = ds.write_lance(target, mode='create', return_receipt=True,
-                                    schema=pa.schema([('id', pa.int64())]))
+            receipt = run_lance_write(ds, LanceWriteSpec(target, mode='create', schema=pa.schema([('id', pa.int64())])))
             assert receipt.status == 'committed'
             count = lance.dataset(target).count_rows()
     assert count == (3 if outcome == 'normal' else 0)

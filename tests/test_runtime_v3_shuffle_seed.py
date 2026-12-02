@@ -1,3 +1,4 @@
+from demiflow.execution.contracts.dataflow import thaw_record_value
 """Explicit shuffle seeds keep the same value order across native actions."""
 from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from collections import Counter
@@ -50,9 +51,11 @@ def _record(row, index, action='a', *, max_bytes=4096):
 
 def _services(store, port, *, stop=lambda: None):
     from test_runtime_v3_c import make, bounds
+    window = bounds(max_resident_bytes=1 << 20, max_row_bytes=4096,
+                    max_batch_bytes=32768, max_open_files=12, max_spill_bytes=16 << 20)
     return make('RuntimeServices', store=store, journal=port, check_stop=stop,
-        bounds=bounds(max_resident_bytes=1 << 20, max_row_bytes=4096,
-                      max_batch_bytes=32768, max_open_files=12, max_spill_bytes=16 << 20))
+                bounds=window, assignment=make('WorkerAssignment', bounds=replace(window,
+                    max_row_bytes=32768, max_batch_bytes=1 << 20)))
 
 
 def _spec(*, version=True, occurrence='shuffle-a'):
@@ -447,7 +450,7 @@ def test_legacy_formula_and_old_sealed_configuration_remain_unchanged(tmp_path, 
     compile_kernel = dataflow_compile.compile_kernel_spec
     def original_config(*args, **kwargs):
         result = compile_kernel(*args, **kwargs)
-        return replace(result, configuration={k: v for k, v in result.configuration.items()
+        return replace(result, configuration={k: dataflow_compile._plain(v) for k, v in result.configuration.items()
                                              if k != 'shuffle_order_version'})
     with monkeypatch.context() as patch:
         patch.setattr(dataflow_compile, 'compile_kernel_spec', original_config)

@@ -1,0 +1,53 @@
+"""Exact component snapshot persistence and confirmed public write facts."""
+from demiflow.execution.kernels.operator import IMAGE_MEDIA_TYPE
+
+
+def persisted_snapshot(kernel, services):
+    """Persist actual kernel bytes before invoking its ArtifactRef restore port."""
+    raw = kernel.snapshot()
+    assert type(raw) is bytes
+    return services.store.put(iter((raw,)), max_bytes=len(raw), media_type=IMAGE_MEDIA_TYPE)
+
+
+def sole_write_receipt(result):
+    """Select the original sole WriteOp ACK, without fabricating a legacy receipt."""
+    receipt, = result.write_receipts.values()
+    assert receipt['status'] == 'committed'
+    return receipt['data']['native']
+
+
+def run_stats(dataset, **options):
+    """Use the public RunResult and the original driver observation callback."""
+    observed = []
+    after = options.pop('on_drain', None)
+    def drain(stats):
+        observed.append(stats)
+        if after is not None:
+            return after(stats)
+    result = dataset.run(on_drain=drain, **options)
+    assert result.completion == 'source_exhausted'
+    assert len(observed) == 1 and observed[0].emitted == result.committed_output_rows
+    return observed[0]
+
+
+def run_lance_write(dataset, target):
+    """Compose the graph write barrier and original confirmed native receipt."""
+    from demiflow.lance.model import LanceWriteReceipt
+    native = sole_write_receipt(dataset.write(target, mode=target.mode).run())
+    assert native['status'] == 'committed'
+    return LanceWriteReceipt.from_dict(native['data'])
+
+
+def execution_memory(original, *, graph_metadata_bytes=1 << 20):
+    """Fund control separately; callers preserve explicit row/batch/state windows.
+
+    Process bootstrap holds three 64KiB+4 raw carrier copies, seven 64KiB
+    replies, 20KiB framing and the existing 64KiB optional tail. These small
+    graphs retain at most the declared 1MiB metadata allowance above bootstrap.
+    The unchanged planner reserves one eighth of total memory for this owner.
+    This is a finite fixture grant, not a promise that every graph fits it.
+    """
+    control = 3 * (65536 + 4) + 7 * 65536 + 20 * 1024 + 64 * 1024
+    needed = 8 * (control + graph_metadata_bytes)
+    rounded = ((needed + (1 << 20) - 1) // (1 << 20)) * (1 << 20)
+    return max(original, rounded)

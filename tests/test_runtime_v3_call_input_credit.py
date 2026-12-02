@@ -1,3 +1,5 @@
+from operator_test_callbacks import _same, _same_async, _same_batch, _slow_async
+from relational_consumer_fixtures import run_stats
 """Concurrent per-record calls share one byte window: each call holds its actual input and one output row."""
 from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import threading
@@ -17,16 +19,10 @@ from test_runtime_v3_codec_profile_groups import physical, request
 from test_runtime_v3_k import InputPort, program, rec, rows_of, services as kernel_services, spec
 
 
-def _same(row):
-    return row
 
 
-async def _same_async(row):
-    return row
 
 
-async def _same_batch(rows):
-    return rows
 
 
 def _compiled(dataset, kind, limits=None):
@@ -48,7 +44,7 @@ def _stage_of(selected, graph, kind):
 # ---- what the planner seals ---------------------------------------------------------------
 
 @pytest.mark.parametrize('build,kind', [(_thread_map, 'MapOp'),
-    (lambda calls: data.from_items([{'i': 1}]).map_async(_same_async, concurrency=calls), 'AsyncMapOp')])
+    (lambda calls: data.from_items([{'i': 1}]).map(_same_async, concurrency=calls), 'MapOp')])
 @pytest.mark.parametrize('calls', [2, 4, 64])
 def test_the_minimum_holds_one_call_whatever_the_declared_concurrency(build, kind, calls):
     one, *_ = _compiled(build(1), kind)
@@ -83,7 +79,7 @@ def test_the_planner_and_the_kernel_read_one_definition_of_the_per_record_route(
     assert record_call_kinds() == dataflow._UNARY_KINDS | (dataflow._MODEL_KINDS - kinds_with('batch_instance'))
     # A batch call takes a tuple of records; its input cannot be charged per record.
     assert not record_call_kinds() & kinds_with('batch_instance')
-    assert {'MapOp', 'AsyncMapOp', 'prompt', 'agent', 'fetch', 'document'} <= record_call_kinds()
+    assert {'MapOp', 'prompt', 'agent'} <= record_call_kinds()
     assert 'embedding' not in record_call_kinds()
 
 
@@ -179,7 +175,7 @@ def test_plans_sealed_before_the_output_reserve_keep_their_original_admission():
         kernel.close()
     # Async map alone already had a one-row credit inside its sealed minimum.
     kernel, services = _kernel(_same_async, {'concurrency': 3, 'codec_min_bytes': 1000}, memory=1500,
-                               kind='AsyncMapOp')
+                               kind='MapOp')
     try:
         assert kernel._calls.byte_limit == services.bounds.max_row_bytes + 500
     finally:
@@ -291,16 +287,12 @@ def test_restored_calls_are_charged_with_their_output_reserve():
 
 # ---- what the user sees -------------------------------------------------------------------
 
-async def _slow_async(row):
-    import asyncio
-    await asyncio.sleep(.05)
-    return row
 
 
 def test_stream_stats_report_declared_and_reached_concurrency(tmp_path):
     from demiflow.execution.pipeline.run_context import RunContext
     with RunContext.start(tmp_path / 'run'):
-        stats = data.from_items([{'i': i} for i in range(6)]).map_async(_slow_async, concurrency=4).run_stream()
+        stats = run_stats(data.from_items([{'i': i} for i in range(6)]).map(_slow_async, concurrency=4))
     assert stats.emitted == 6
     entry, = [item for item in stats.metrics['call_concurrency'] if item['capacity'] == 4]
     assert 1 <= entry['peak'] <= 4 and entry['scope'] == 'attempt'
@@ -314,7 +306,7 @@ def test_memory_limited_concurrency_is_visible_in_stats(tmp_path):
     # Each admitted call holds its input and one 16 MiB output row: the default
     # budget holds far fewer than 64 at once, and the stats say memory limited it.
     with RunContext.start(tmp_path / 'run'):
-        stats = data.from_items([{'i': i} for i in range(24)]).map_async(_slow_async, concurrency=64).run_stream()
+        stats = run_stats(data.from_items([{'i': i} for i in range(24)]).map(_slow_async, concurrency=64))
     assert stats.emitted == 24
     entry, = [item for item in stats.metrics['call_concurrency'] if item['capacity'] == 64]
     assert 1 <= entry['peak'] < 64
@@ -324,7 +316,7 @@ def test_memory_limited_concurrency_is_visible_in_stats(tmp_path):
 
 def test_local_stats_carry_the_same_concurrency_facts(tmp_path):
     with _local_execution(workers=2, worker_mode='thread') as local:
-        rows = data.from_items([{'i': i} for i in range(6)]).map_async(_slow_async, concurrency=3).take_all(max_rows=1_000_000, max_bytes=1024**3)
+        rows = data.from_items([{'i': i} for i in range(6)]).map(_slow_async, concurrency=3).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(row['i'] for row in rows) == list(range(6))
     entry, = [item for item in local.stats['call_concurrency'] if item['capacity'] == 3]
     assert 1 <= entry['peak'] <= 3 and entry['limited_by'] is None
@@ -337,7 +329,7 @@ def test_a_concurrency_that_does_not_fit_as_slots_runs_with_fewer_calls(tmp_path
     # plan used to be refused before starting; it now runs with fewer calls.
     with RunContext.start(tmp_path / 'run', limits={'max_row_bytes': 32 * 1024, 'max_batch_bytes': 32 * 1024}), \
             _local_execution(workers=1, memory_bytes=128 * 1024) as local:
-        rows = data.from_items([{'n': n} for n in range(5)]).map_async(_slow_async, concurrency=4).take_all(max_rows=1_000_000, max_bytes=1024**3)
+        rows = data.from_items([{'n': n} for n in range(5)]).map(_slow_async, concurrency=4).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(row['n'] for row in rows) == list(range(5))
     entry, = [item for item in local.stats['call_concurrency'] if item['capacity'] == 4]
     assert 1 <= entry['peak'] < 4
@@ -355,7 +347,7 @@ def test_waiting_input_and_output_encoding_keep_a_batch_window(tmp_path, mode):
     # its encoding overran the grant by a few dozen bytes (found in review).
     limits = dict(memory_bytes=160 * 1024, max_row_bytes=8192, max_batch_bytes=32768, max_state_bytes=16384)
     with RunContext.start(tmp_path / 'run', limits=limits), _local_execution(workers=2, worker_mode=mode):
-        rows = data.from_items([{'i': i} for i in range(6)]).map_async(_enrich, concurrency=2).take_all(max_rows=1_000_000, max_bytes=1024**3)
+        rows = data.from_items([{'i': i} for i in range(6)]).map(_enrich, concurrency=2).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(rows, key=lambda r: r['i']) == [{'i': i, 'payload': list(range(100))} for i in range(6)]
 
 
@@ -372,7 +364,7 @@ def test_a_fetch_call_reserves_the_receipt_it_can_append(tmp_path):
     from demiflow.collect import FetchPolicy
     from demiflow.execution.compiler_support.dataflow_native import OUTPUT_FIELD_BYTES, TYPED_ROW_EXPANSION
     kernel, *_, bounds = _compiled(_fetch(tmp_path, [{'request': {'uri': 'http://127.0.0.1:9/x'}}], concurrency=16),
-                                   'AsyncMapOp')  # a fetch is an async map over the platform fetch actor
+                                   'MapOp')  # a fetch is an async map over the platform fetch actor
     receipt = FetchPolicy().max_receipt_bytes
     # The fetch actor checks its receipt against max_receipt_bytes before
     # returning the row; object bytes stay in the store.

@@ -1,3 +1,4 @@
+from relational_consumer_fixtures import execution_memory
 """Known reducer initial/copy/encoding allocations share the admitted grant."""
 from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow.execution.contracts.relational_region import reducer_contract, reducer_resident_bytes
@@ -39,7 +40,7 @@ def test_large_initial_is_admitted_before_copy_on_general_and_region_paths(tmp_p
                     target.write(json.dumps({'known_live':sum(sys.getsizeof(x['pad']) for x in (initial,state,value)),
                         'ids':[id(x['pad']) for x in (initial,state,value)]})+'\n')
                 return value if row['i']==0 else {'k':1,'n':value['n']}
-            limits={'memory_bytes':memory,'max_row_bytes':4096,'max_batch_bytes':4096,'max_state_bytes':state_bytes}
+            limits={'memory_bytes':memory if memory==1024*1024 else execution_memory(memory),'max_row_bytes':4096,'max_batch_bytes':4096,'max_state_bytes':state_bytes}
             launches=[]
             launch=DataflowExecution._prepare_launch
             def observed(execution,*args,**kwargs):
@@ -78,7 +79,7 @@ def test_none_initial_reserves_replacement_state_without_charging_full_initial(t
             with log.open('a') as target:
                 target.write(json.dumps({'known_live':sum(sys.getsizeof(x['pad']) for x in (state,value) if x is not None)})+'\n')
             return value if row['i']==0 else {'k':1,'n':value['n']}
-        limits={'memory_bytes':1024*1024,'max_row_bytes':4096,'max_batch_bytes':4096,'max_state_bytes':state_bytes}
+        limits={'memory_bytes':execution_memory(1024*1024),'max_row_bytes':4096,'max_batch_bytes':4096,'max_state_bytes':state_bytes}
         with RunContext.start(directory/'run',limits=limits) as run,_local_execution(workers=2):
             assert _flow(reducer,None,region=region).take_all(max_rows=1_000_000, max_bytes=1024**3)==[{'k':1,'n':2}]
             bundle=load_sealed_plan(run.directory,'action-1',version='v3')

@@ -1,3 +1,4 @@
+from relational_consumer_fixtures import execution_memory
 from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import pytest
 from demiflow.data.api import DataAPI
@@ -364,7 +365,7 @@ def test_wide_sort_writes_payload_once_across_merge_passes(
         i = row['id']
         return {'k': str(i % 3) + 'z' * key_padding, 'i': i, 'wide': 'x' * width}
 
-    limits = {'memory_bytes': 2 << 20, 'max_row_bytes': 210000,
+    limits = {'memory_bytes': execution_memory(2 << 20), 'max_row_bytes': 210000,
               'max_batch_bytes': 1 << 20, 'checkpoint_interval_ms': 1000000}
     with RunContext.start(tmp_path/'run', limits=limits), _local_execution(
             workers=1, worker_mode='thread', partitions=1):

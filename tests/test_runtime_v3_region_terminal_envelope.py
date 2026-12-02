@@ -1,3 +1,4 @@
+from relational_consumer_fixtures import execution_memory
 from _native_relational_fixtures import observe_native_regions
 """The original full-value reducer counterexample, through the native region."""
 from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
@@ -23,7 +24,7 @@ def test_region_legal_fold_payload_survives_terminal_envelope(tmp_path, row_byte
     expected = [{'k': key, 'values': groups[key]}
                 for key in [*sorted(k for k in groups if k is not None), None]]
     assert all(len(_encode_payload(row, max_bytes=row_bytes)) <= row_bytes for row in expected)
-    limits = {'memory_bytes': 256 * row_bytes, 'max_row_bytes': row_bytes,
+    limits = {'memory_bytes': execution_memory(256 * row_bytes), 'max_row_bytes': row_bytes,
               'max_batch_bytes': 2 * row_bytes, 'max_state_bytes': 32768, 'checkpoint_rows': 64}
     with RunContext.start(tmp_path / 'run', limits=limits) as run, _local_execution(workers=2) as local:
         actual = data.from_items(left).join(data.from_items(right), on='k', how='left').join(

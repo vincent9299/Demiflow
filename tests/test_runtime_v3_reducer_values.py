@@ -19,51 +19,8 @@ LIMITS = {'memory_bytes': 32 * 1024**2, 'max_row_bytes': 4096,
           'max_scratch_bytes': 64 * 1024**2, 'timeout_s': 90}
 
 
-def _check_tree(expected_tree):
-    import demiflow
-    assert Path(demiflow.__file__).resolve().is_relative_to(expected_tree)
-
-
-def _fold_list(state, row, *, expected_tree):
-    _check_tree(expected_tree)
-    return state + [row['v']]
-
-
-def _fold_scalar(state, row, *, expected_tree):
-    _check_tree(expected_tree)
-    return state * 10 + row['v']
-
-
-def _fold_dict(state, row, *, expected_tree):
-    _check_tree(expected_tree)
-    return {'k': row['k'], 'values': state['values'] + [row['v']]}
-
-
-def _box(value, *, expected_tree):
-    _check_tree(expected_tree)
-    return {'type': type(value).__name__, 'value': value}
-
-
-def _fold_typed(state, row, *, calls):
-    with Path(calls).open('a') as target:
-        target.write(str(row['v']) + '\n')
-    return state + [(row['v'], b'\x00\xff', -0.0)]
-
-
-def _slow_keep(value):
-    import time
-    # A module callback must have identical bytecode in pytest and the worker;
-    # pytest rewrites bare asserts only in the driver import.
-    if type(value) is not list or type(value[0]) is not tuple:
-        raise AssertionError('materialized reducer value changed type')
-    time.sleep(.02)
-    return True
-
-
-def _oversized_value(state, row, *, calls, width):
-    with Path(calls).open('a') as target:
-        target.write('called\n')
-    return ['x' * width]
+from reducer_value_callbacks import (_fold_list, _fold_scalar, _fold_dict, _box,
+                                     _fold_typed, _slow_keep, _oversized_value)
 
 
 def _assert_rows(actual, expected):
@@ -138,7 +95,7 @@ def _typed_flow(calls, count=3):
 
 
 def test_original_list_scalar_dict_outputs_and_map_inputs(provider, tmp_path):
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
     cases = [('list', _fold_list, [], [[3, 5], [7]]),
              ('scalar', _fold_scalar, 0, [35, 7]),
              ('dict', _fold_dict, {'values': []},
@@ -151,7 +108,7 @@ def test_original_list_scalar_dict_outputs_and_map_inputs(provider, tmp_path):
                     flow = flow.map(_box, fn_kwargs={'expected_tree': str(ROOT)})
                 want = ([{'type': type(v).__name__, 'value': v} for v in expected] if mapped else expected)
                 _assert_rows(flow.take_all(max_rows=1_000_000, max_bytes=1024**3), want)
-                assert load_sealed_plan(run.directory, 'action-1')['physical'].policy.provider == provider
+                assert load_execution_plan(run.directory, 'action-1')['physical'].policy.provider == provider
                 assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
         assert initial == ({'values': []} if name == 'dict' else [] if name == 'list' else 0)
 
@@ -204,14 +161,14 @@ def test_mixed_values_do_not_invent_table_columns(provider, tmp_path, reverse):
 
 
 def test_relational_region_keeps_nonmapping_reducer_result(provider, tmp_path):
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
     with RunContext.start(tmp_path / 'run', limits=LIMITS) as run:
         left = data.from_items([{'k': 1, 'v': 3}, {'k': 1, 'v': 5}])
         joined = left.join(data.from_items([{'k': 1, 'r': 2}]), on='k').join(
             data.from_items([{'k': 1, 'z': 4}]), on='k')
         _assert_rows(joined.reduce_by_key('k', _fold_list, initial=[],
             fn_kwargs={'expected_tree': str(ROOT)}).take_all(max_rows=1_000_000, max_bytes=1024**3), [[3, 5]])
-        physical = load_sealed_plan(run.directory, 'action-1')['physical']
+        physical = load_execution_plan(run.directory, 'action-1')['physical']
         assert any(stage.stage_id.startswith('relational-v1-') for stage in physical.stages)
 
 
