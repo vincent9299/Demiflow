@@ -1238,16 +1238,7 @@ class _RecordFrameParts:
         # both replace/concatenation temporaries and the final joined row.
         # This conservatively covers the previous fragment too. No large
         # escape/join allocation occurs until the current owner returns True.
-        try:
-            _, source_metadata = _json_shape(_record_metadata(record), bounds.max_control_bytes)
-        except DataflowError as error:
-            # Optional sizing cannot add a new refusal to historical callers
-            # whose original fragments already passed their existing checks.
-            if error.code == 'BUDGET_EXCEEDED':
-                return None
-            raise
-        workspace = (self._native + len(self._raw) + self._metadata + source_metadata
-                     + 3 * size + 4096)
+        workspace = self._native + len(self._raw) + self._metadata + 3 * size + 4096
         if not admit(workspace, record):
             return None
         escaped = raw = None
@@ -1271,11 +1262,16 @@ class _RecordFrameParts:
 
 def frame_parts(record, bounds, *, resident_bytes=None, target=None, raw=None, retained=0, newline=True):
     """Return exact size and a one-use bounded stream of the OLD JSONL bytes."""
-    if raw is None: raw = encode_document(record, bounds, resident_bytes=resident_bytes, retained=retained)
+    if raw is None:
+        raw = encode_document(record, bounds, resident_bytes=resident_bytes, retained=retained)
+    else:
+        admit_encoded_record(record, raw, bounds, resident_bytes=resident_bytes, retained=retained)
     from demiflow.execution.contracts.recovery_contract import document
     metadata = {'record_id':record.record_id, 'sequence':record.sequence}
     if target is not None: metadata['target'] = target
     meta_size, meta_memory = _json_shape(metadata, bounds.max_control_bytes)
+    # The iterator pins the original Record as well as its outer frame shell.
+    meta_memory += _json_shape(_record_metadata(record), bounds.max_control_bytes)[1]
     escaped = len(raw) + raw.count(b'\\') + raw.count(b'"')
     size = len(b'{"document":"') + escaped + 2 + meta_size - 1 + int(newline)
     if size > line_limit(bounds): _frame_budget_error('record JSONL frame exceeds its frame bound')

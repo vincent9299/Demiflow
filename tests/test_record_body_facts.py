@@ -179,3 +179,11 @@ def test_decode_reuses_authenticated_payload_fact_without_another_size_walk(monk
     restored = codec.decode_document(raw, record_id=row.record_id, sequence=0, bounds=b)
     monkeypatch.setattr(codec, '_typed_shape', no_encoding)
     assert codec.record_body_facts(restored, b, need='encoded').typed_bytes == row.encoded_bytes
+
+
+def test_given_frame_document_rechecks_current_provenance_bound():
+    original = bounds(max_row_bytes=4096, max_control_bytes=4096, max_resident_bytes=2**20)
+    row = record({'x': 1}, {'provenance': 'z' * 512})
+    raw = codec.encode_document(row, original)
+    with pytest.raises(DataflowError, match='control byte budget'):
+        codec.frame_parts(row, replace(original, max_control_bytes=128), raw=raw)
