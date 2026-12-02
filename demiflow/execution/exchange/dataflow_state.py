@@ -164,7 +164,6 @@ class ChannelSetState:
                 "eoi": {},
                 "seal_ref": None,
                 "tombstone": None,
-                "published": {},
                 "completions": {},
                 "stopped": set(),
             }
@@ -399,18 +398,9 @@ class ChannelSetState:
             return tuple(self._leases.values())
 
     # -- reader frontier / lifecycle facts --------------------------------
-    def note_cursor(self, channel_id, reader_id, sequence):
-        _nonneg_int(sequence, "reader cursor")
-        with self._lock:
-            reader = self._reader(channel_id, reader_id)
-            if sequence < reader["cursor"]:
-                raise DataflowError("INVALID_CONTRACT", "reader cursor cannot regress")
-            reader["cursor"] = sequence
-
-    def reader_cursor(self, channel_id, reader_id):
-        with self._lock:
-            return self._reader(channel_id, reader_id)["cursor"]
-
+    # The persisted cursor is a historical decoded field, not a live
+    # reclamation authority. Actual consumption is the original stream/block
+    # coverage in the Worker boundary and its confirmed checkpoint receipt.
     def reader_credit(self, channel_id, reader_id):
         with self._lock:
             reader = self._reader(channel_id, reader_id)
@@ -474,27 +464,6 @@ class ChannelSetState:
     def seal_ref(self, channel_id):
         with self._lock:
             return self._channel(channel_id)["seal_ref"]
-
-    # -- live segment index (GC owns removal, pins retain) -----------------
-    def register_segment(self, channel_id, ref, *, seq_end, pinned=False):
-        _nonneg_int(seq_end, "segment seq_end")
-        with self._lock:
-            channel = self._channel(channel_id)
-            channel["published"][ref.digest] = {"ref": ref, "seq_end": seq_end, "pinned": pinned}
-
-    def pin_segment(self, channel_id, digest):
-        with self._lock:
-            entry = self._channel(channel_id)["published"].get(digest)
-            if entry is not None:
-                entry["pinned"] = True
-
-    def published_segments(self, channel_id):
-        with self._lock:
-            return dict(self._channel(channel_id)["published"])
-
-    def drop_segment(self, channel_id, digest):
-        with self._lock:
-            self._channel(channel_id)["published"].pop(digest, None)
 
     # -- cut snapshot document (plain Json, no live objects) ---------------
     def restore_channel(self, channel_id, doc):
@@ -571,8 +540,9 @@ class ChannelSetState:
 
         Confirmed transient leases (buffers fully drained) are returned; when
         data remains buffered the outstanding ownership stays recorded as
-        unknown instead of being fake-released. Recovery pins on published
-        segments are never touched here - reclaim_segments owns that decision.
+        unknown instead of being fake-released. Recovery materials remain
+        with their original artifact/capture owners; this credit ledger cannot
+        reclaim them or manufacture a channel_id storage owner.
         """
         with self._lock:
             if self._closed:
