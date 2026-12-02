@@ -298,10 +298,15 @@ def test_actual_forge_multibatch_cancel_resume_prefix(image_workspace_base,tmp_p
     from demiflow.execution.contracts.dataflow_codec import decode_wire_document
     from demiflow.execution.seal.sealed_plans import load_execution_plan
     bounds = load_execution_plan(runs.directory(root, value['run_id']), ready['fact']['action_id'])['physical'].bounds
-    cuts = [decode_wire_document(states.read(f['prepared']['state']['dataflow-cut-v3'])['image'],
-                                 type_name='RecoveryImage', bounds=bounds) for f in outputs]
-    assert [sum(source.next_sequence for source in cut.source_vector) for cut in cuts] == [128,130]
-    assert [cut.cut.final for cut in cuts] == [False, True]
+    assert len(outputs) == 2 and outputs[0]['commit_id'] == ready['fact']['commit_id']
+    # The fault observer read the actual prefix image before cancellation.
+    # Once the final generation is acknowledged, its obsolete predecessor
+    # may be reclaimed; historical commit facts are not a second retention root.
+    final_cut = decode_wire_document(states.read(outputs[-1]['prepared']['state']['dataflow-cut-v3'])['image'],
+                                     type_name='RecoveryImage', bounds=bounds)
+    assert [sum(source['next_sequence'] for source in ready['cut']['source_vector']),
+            sum(source.next_sequence for source in final_cut.source_vector)] == [128,130]
+    assert [ready['cut']['final'], final_cut.cut.final] == [False, True]
     assert all(f['status']=='acked' for f in outputs) and joint_http['peak']<=2
     assert len({r['body']['prompt'] for r in joint_http['requests']})==130
     save_facts(root,value,result,joint_http,prefix_window=window,prefix_fact=ready['fact'],before_budgets=before_budgets)
