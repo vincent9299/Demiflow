@@ -119,7 +119,7 @@ def make_run(root, server, *, count=2, chain=False, materialize=False, limits=No
         limits=dict(max_images=2,max_image_bytes=4096,max_text_bytes=1024,max_pixels=64,max_total_pixels=128,max_request_bytes=8192,max_response_bytes=8192))
     if response_reuse:
         options['response_records'] = dict(reuse=True, max_record_bytes=16384,
-            buffer_bytes=65536, max_pending=2, max_records=count, storage_bytes=1024**2)
+            buffer_bytes=128*1024, max_pending=2, max_records=count, storage_bytes=1024**2)
     items = [dict(instruction='paint-'+str(i)) for i in range(count)]
     concurrency = 1 if max_requests is not None else 2
     fixed_input = count>128
