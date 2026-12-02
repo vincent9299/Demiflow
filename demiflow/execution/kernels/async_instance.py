@@ -103,13 +103,23 @@ class _AsyncWorkPool(concurrent.futures.ThreadPoolExecutor):
 
 class AsyncInstance:
     def __init__(self, target, services, *, timeout=None, owner=None, await_calls=True, lifecycle=None,
-                 resident=False):
+                 resident=False, resources=None):
         self._shared = None
         self.target = target
         self.owner = target if owner is None else owner
         self.services = services
         self.await_calls = await_calls
         self.resident = resident
+        # Explicit platform resources share the real instance loop; they are
+        # not the callable's semantic state owner or lifecycle observer.
+        self.resources = resources
+        self._resources_closed = resources is None
+        if resources is not None:
+            methods = ('bind_tasks', 'astart', 'aclose')
+            if resident:
+                methods += ('detach_work', 'rebind_work')
+            if any(not callable(getattr(resources, method, None)) for method in methods):
+                raise DataflowError('INVALID_CONTRACT', 'Explicit resources lack their instance lifecycle contract')
         self._work_open = True
         self.timeout = services.bounds.timeout_ms / 1000
         self.callback_timeout = timeout
@@ -136,6 +146,8 @@ class AsyncInstance:
         self._observe_lifecycle = lifecycle
         if lifecycle is not None:
             lifecycle('created', True)
+        if resources is not None:
+            resources.bind_tasks(self.create_service_task)
 
     def __getattr__(self, name):
         return getattr(self.target, name)
@@ -303,15 +315,18 @@ class AsyncInstance:
         # Even a partially failed start is owned and cleaned exactly once.
         self._started = True
         hook = getattr(self.owner, "astart", None)
-        if hook is not None:
+        if hook is not None or self.resources is not None:
             async def start_owner():
                 started = asyncio.Event()
                 self._owner_release = asyncio.Event()
                 async def lifetime():
                     try:
-                        result = hook()
-                        if inspect.isawaitable(result):
-                            await result
+                        if self.resources is not None:
+                            await self.resources.astart()
+                        if hook is not None:
+                            result = hook()
+                            if inspect.isawaitable(result):
+                                await result
                         started.set()
                         await self._owner_release.wait()
                     except BaseException as exc:
@@ -380,19 +395,29 @@ class AsyncInstance:
 
         async def drain_and_detach():
             current = asyncio.current_task()
-            while True:
-                pending = asyncio.all_tasks() - {current, self._owner_task}
-                if not pending and not self._async_work.pending():
-                    break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise DataflowError('DEADLINE_EXCEEDED', 'Previous operator work still has live tasks')
-                if pending:
-                    await asyncio.wait(pending, timeout=min(.01, remaining))
-                else:
-                    await asyncio.sleep(min(.01, remaining))
+            async def drain_tasks(*, include_services):
+                while True:
+                    pending = asyncio.all_tasks() - {current, self._owner_task}
+                    if not include_services:
+                        pending.difference_update(self._service_tasks)
+                    if not pending and not self._async_work.pending():
+                        return
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise DataflowError('DEADLINE_EXCEEDED', 'Previous operator work still has live tasks')
+                    if pending:
+                        await asyncio.wait(pending, timeout=min(.01, remaining))
+                    else:
+                        await asyncio.sleep(min(.01, remaining))
+            # A resource's original service task can live until detach closes
+            # its HTTP owner. First drain business, then trigger that actual
+            # cleanup and finally require the service task's physical exit.
+            await drain_tasks(include_services=self.resources is None)
             self.check_lifecycle()
             await detach(self.target, deadline=deadline)
+            if self.resources is not None:
+                await self.resources.detach_work(deadline=deadline)
+                await drain_tasks(include_services=True)
 
         timeout = self._remaining(deadline)
         self.resolve(drain_and_detach(), closing=True, timeout=timeout)
@@ -411,6 +436,8 @@ class AsyncInstance:
             bound = bind(self.target)
             if inspect.isawaitable(bound):
                 await bound
+            if self.resources is not None:
+                await self.resources.rebind_work(services, deadline=deadline)
 
         timeout = self._remaining(deadline)
         self.resolve(install(), closing=True, timeout=timeout)
@@ -512,6 +539,20 @@ class AsyncInstance:
                     if self._observe_lifecycle is not None:
                         self._observe_lifecycle('closed', completed)
         finally:
+            if not self._resources_closed:
+                # Business aclose may still use its explicit client. Only
+                # after callbacks and that hook really exit may the resource
+                # owner close connections and its managed service tasks.
+                # Failed physical cleanup keeps this loop/owner available for
+                # the original close retry instead of inventing a release.
+                try:
+                    self.resolve(self.resources.aclose(), closing=True,
+                                 timeout=self._remaining(deadline))
+                except BaseException as error:
+                    if first_error is not None:
+                        raise first_error from error
+                    raise
+                self._resources_closed = True
             if self.loop is not None:
                 if self._owner_task is not None:
                     async def end_owner():
