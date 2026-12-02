@@ -386,7 +386,9 @@ def _admitted(node) -> frozenset | None:
     if kind == 'AggregateOp':
         keys |= {'aggregate_names', 'integer_aggregate_blocks', 'aggregate_batch_rows'}
     if kind == 'WriteOp':
-        keys |= {'completion_barrier', 'target_kind', 'publication_workspace', 'publication_min_bytes', 'batch_size', 'write_selection', 'fixed_input_batch_rows', 'reference_kind', 'input_carrier', 'output_carrier'}
+        # The same bounded Arrow codec carries the producer's passive input
+        # structure here. It is not the write's output_ref-enriched schema.
+        keys |= {SCHEMA_KEY, 'completion_barrier', 'target_kind', 'publication_workspace', 'publication_min_bytes', 'batch_size', 'write_selection', 'fixed_input_batch_rows', 'reference_kind', 'input_carrier', 'output_carrier'}
     if kind == 'RandomShuffleOp':
         keys |= {'shuffle_order_version'}
     if kind in TASK_KINDS:

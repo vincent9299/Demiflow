@@ -351,6 +351,45 @@ def graph_write_configuration(operation):
             'write_selection': operation.when is not None, 'output_ref': operation.output_ref}
 
 
+def bind_graph_write_schemas(graph, *, bounds):
+    """Seal each write's known input schema, before its output_ref projection.
+
+    Reuse the passive graph interpreter and original bounded schema codec.
+    Unknown inputs stay absent; neither sources nor business callables run.
+    Recovery consumes this original configuration, not a newly inferred schema.
+    """
+    from dataclasses import replace
+    from demiflow.execution.compiler_support.dataflow_schema import node_schemas
+    from demiflow.execution.contracts.dataflow import thaw_json
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.execution.contracts.record_schema import KEY, encode
+
+    writes = {node.occurrence_id for node in graph.nodes if node.kernel.kind == 'WriteOp'}
+    if not writes:
+        return graph
+    schemas = node_schemas(graph, bounds=bounds)
+    inputs = {key: [] for key in writes}
+    for edge in graph.edges:
+        if edge.consumer in writes:
+            inputs[edge.consumer].append(edge.producer)
+    nodes, metadata_bytes = [], 0
+    for node in graph.nodes:
+        if node.occurrence_id in writes:
+            parents = inputs[node.occurrence_id]
+            if len(parents) != 1:
+                raise DataflowError('INVALID_CONTRACT', 'Write schema requires its one original input')
+            schema = schemas[parents[0]]
+            if schema is not None:
+                value = encode(schema, bounds=bounds)
+                metadata_bytes += len(value)
+                if metadata_bytes > bounds.max_control_bytes:
+                    raise DataflowError('BUDGET_EXCEEDED', 'Write schema metadata exceeds control budget')
+                node = replace(node, kernel=replace(node.kernel,
+                    configuration={**thaw_json(node.kernel.configuration), KEY: value}))
+        nodes.append(node)
+    return replace(graph, nodes=tuple(nodes))
+
+
 def native_operator_declaration(operation):
     from demiflow.execution.operator_bindings.dataflow_model_factory import native_model_declaration
     return native_model_declaration(operation)

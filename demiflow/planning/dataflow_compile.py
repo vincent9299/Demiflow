@@ -1117,6 +1117,8 @@ def capture_graph(request: ActionRequest | None, *, bounds: Bounds, inputs=None,
         action_id=capture.action_id, dag_id="0" * 64,
         nodes=bound_nodes, edges=edges, terminals=terminals, sources=sources,
     )
+    from demiflow.execution.compiler_support.dataflow_native import bind_graph_write_schemas
+    graph = bind_graph_write_schemas(graph, bounds=bounds)
     graph = replace(graph, dag_id=compute_graph_digest(graph))
     validate_graph(graph, bounds=bounds)
     if graph.jobs:

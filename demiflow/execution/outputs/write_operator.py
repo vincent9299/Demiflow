@@ -24,6 +24,32 @@ def write_scope_id(action, occurrence, work_id, ordinal):
     return identity([_SCHEMA, action, occurrence, _invocation(occurrence, work_id, ordinal)])
 
 
+def write_input_schema(node, *, target, bounds, selection, graph, physical):
+    """Read the original sealed input structure for the publication decoder.
+
+    Selected writes project columns after reading the full input. A target's
+    narrower schema must therefore not stand in for unknown input structure.
+    A source snapshot may already carry a schema that was unknown to passive
+    compilation. Read that original sealed fact, never reopen the source or
+    rewrite the graph. Truly unknown inputs retain the original target fallback.
+    """
+    from demiflow.execution.contracts.record_schema import KEY, decode
+    configuration = node.kernel.configuration
+    declared = decode(configuration[KEY], bounds=bounds) if KEY in configuration else None
+    from demiflow.execution.compiler_support.dataflow_schema import node_schemas
+    parents = [edge.producer for edge in graph.edges if edge.consumer == node.occurrence_id]
+    if len(parents) != 1:
+        raise DataflowError('INVALID_CONTRACT', 'Write schema requires its one original input')
+    schema = node_schemas(graph, physical, bounds=bounds)[parents[0]]
+    if declared is not None:
+        if schema is not None and not declared.equals(schema, check_metadata=True):
+            raise DataflowError('SOURCE_CHANGED', 'Write input schema differs from its original sealed declaration')
+        return declared
+    if schema is not None:
+        return schema
+    return getattr(target, 'schema', None) if not selection else None
+
+
 def submit_write_batch(spec, records, *, services, ordinal, finish=False, selected=None):
     from .write_batches import spool_batch
 
@@ -626,7 +652,9 @@ class GraphWriteService:
                         original = publication_blocks(manifest, store=self.store, bounds=read_bounds,
                             batch_rows=self.batch_rows,
                             publication_workspace=read_bounds.max_resident_bytes,
-                            declared_schema=getattr(target, 'schema', None) if selection is None else None,
+                            declared_schema=write_input_schema(node, target=target, bounds=read_bounds,
+                                selection=selection is not None, graph=self.execution._graph,
+                                physical=self.execution._physical),
                             publication_metadata=True, finite=True,
                             split_conversion_batches=config['target_kind'] in {'lance_whole', 'lance_schema_merge'})
                         return selected_blocks(original,
