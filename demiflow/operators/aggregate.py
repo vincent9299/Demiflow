@@ -4,6 +4,17 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 
+def retains_input_materials(aggregates):
+    """Only the exact native row/count result proves no retained input value.
+
+    An arbitrary aggregate can return a value from any earlier input. Its
+    dependency union is bounded by the same ordinary output Record contract.
+    """
+    from demiflow.data.aggregate import Count, _zero_int
+    return any(type(aggregate) is not Count or aggregate._zero_factory is not _zero_int
+               or any(hasattr(Count, name) for name in vars(aggregate)) for aggregate in aggregates)
+
+
 def _merge_block(aggregates, states, rows, *, max_bytes, workspace):
     """Charge each partial together with the current state before user merge code runs."""
     from demiflow.execution.contracts import state_codec

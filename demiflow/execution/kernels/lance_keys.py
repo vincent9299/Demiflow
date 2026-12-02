@@ -77,7 +77,7 @@ def exclude_keys(left, right, *, spec, services):
             # never enter either the hash relation or the ordering scratch.
             order = source.scan_order(pos)
             yield _output_record(record.record_id, pos, {'ordinal':order, 'row_id':pos['row_id']},
-                                 record.sequence, services)
+                                 record.sequence, services, material_refs=record.material_refs)
     from demiflow.operators.ordering import field_sort_key
     runs = build_sort_runs(ids(), spec=spec, services=services,
                            key_for_row=lambda row: field_sort_key(row, ('ordinal',), False))
@@ -98,7 +98,8 @@ def exclude_keys(left, right, *, spec, services):
         for original, row in zip(batch, source.read_rows(
                 [r.source_position['row_id'] for r in batch], bulk=bulk), strict=True):
             out = _output_record(_hash_id([spec.configuration['occurrence_id'],original.record_id]),
-                                 original.source_position, row, sequence, services)
+                                 original.source_position, row, sequence, services,
+                                 material_refs=original.material_refs)
             budget.charge(out)
             sequence += 1
             yield clone_record(out, schema_ref=schema_ref)

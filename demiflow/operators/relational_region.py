@@ -40,37 +40,46 @@ class RegionSpool(JoinSpool):
         return self.hydrate_with_schema(ref)[0]
 
     def hydrate_with_schema(self, ref, depth=0):
+        row, schema, _ = self.hydrate_with_materials(ref, depth)
+        return row, schema
+
+    def hydrate_with_materials(self, ref, depth=0):
+        """Follow the same bounded ancestry, preserving each original leaf's dependencies."""
+        from demiflow.execution.kernels.materials import collect_material_dependencies
         if depth > 2:
             raise DataflowError('CORRUPT_ARTIFACT', 'region reference exceeds sealed join depth')
         start = ref.offset + SPOOL_HEADER.size + RECORD_ID_BYTES + ref.header[2]
         tag = self.file.read_at(start, 1)
         if tag != b'@':
             record = super().record(ref.offset, ref.header)
-            return self.hydrate_record(record)
+            row, schema = self.hydrate_record(record)
+            return row, schema, record.material_refs
         if ref.header[3] != 1 + _REF.size:
             raise DataflowError('CORRUPT_ARTIFACT', 'invalid region reference frame')
         left, right, index, size = _REF.unpack(self.file.read_at(start + 1, _REF.size))
         if not 0 <= left < ref.offset or right != NO_OFFSET and not 0 <= right < ref.offset or index >= len(self.configurations):
             raise DataflowError('CORRUPT_ARTIFACT', 'invalid region reference ancestry')
-        lrow, schema = self.hydrate_with_schema(RowReference(left, self.header(left)), depth + 1)
+        lrow, schema, materials = self.hydrate_with_materials(RowReference(left, self.header(left)), depth + 1)
         configuration = self.configurations[index]
         if right == NO_OFFSET:
-            return lrow, schema if configuration.get('how', 'inner') in ('semi', 'anti') else None
-        rrow, _ = self.hydrate_with_schema(RowReference(right, self.header(right)), depth + 1)
+            return lrow, schema if configuration.get('how', 'inner') in ('semi', 'anti') else None, materials
+        rrow, _, right_materials = self.hydrate_with_materials(RowReference(right, self.header(right)), depth + 1)
         return merge_join_rows(lrow, rrow, tuple(configuration['on']),
                           tuple(configuration.get('right_on') or configuration['on']),
-                          configuration.get('suffix', '_right')), None
+                          configuration.get('suffix', '_right')), None, collect_material_dependencies((materials, right_materials))
 
     def append_reference(self, left, right, *, index, sequence, admit_size):
         configuration = self.configurations[index]
         # Preserve validation at the original logical output boundary. This
         # bounded transient size encoding is counted separately; no encoded
         # intermediate payload is retained or sent through another finite port.
-        lrow = self.hydrate(left)
+        from demiflow.execution.kernels.materials import collect_material_dependencies
+        lrow, _, left_materials = self.hydrate_with_materials(left)
         if right is None:
             row = lrow
         else:
-            rrow = self.hydrate(right)
+            rrow, _, right_materials = self.hydrate_with_materials(right)
+            collect_material_dependencies((left_materials, right_materials))
             row = merge_join_rows(lrow, rrow, tuple(configuration['on']),
                              tuple(configuration.get('right_on') or configuration['on']),
                              configuration.get('suffix', '_right'))

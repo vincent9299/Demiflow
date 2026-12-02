@@ -145,10 +145,10 @@ class RelationalRegionRuntime:
                         for chain in outputs:
                             for offset, header in arena.entries(chain):
                                 ref = RowReference(offset, header)
-                                row, schema = arena.hydrate_with_schema(ref)
+                                row, schema, materials = arena.hydrate_with_materials(ref)
                                 rid = _hash_id([RECORD_DOMAIN, occurrence, 'join', header[4]])
                                 yield _output_record(rid, {'join_index': header[4]}, row, header[4], self.services,
-                                                     schema_ref=schema)
+                                                     schema_ref=schema, material_refs=materials)
             finally:
                 self.active = False
 
@@ -189,11 +189,12 @@ class RelationalRegionRuntime:
                 offset = record.sequence
                 header = arena.header(offset)
                 token = arena.key(offset, header)
-                row = arena.hydrate(RowReference(offset, header))
+                row, _, materials = arena.hydrate_with_materials(RowReference(offset, header))
                 # A preserved nonnull key is already the exact equality token,
                 # including scalar types. Group output still needs its row.
                 group = token.decode('utf-8') if token else null_key or group_key(row, keys)
-                yield group, row, record
+                from demiflow.execution.contracts.dataflow import clone_record
+                yield group, row, clone_record(record, material_refs=materials)
                 del row,record
         rows = ordered()
         try:

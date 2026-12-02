@@ -52,8 +52,13 @@ def finish_aggregate(port, *, spec, services):
         raise DataflowError('INVALID_CONTRACT', 'AggregateOp requires true input EOI')
     reader, workspace = aggregate_window(spec, services)
     records, _ = port.bounded_order_records(services, reader, reader, ordered_members=True)
+    from demiflow.operators.aggregate import retains_input_materials
+    from .materials import collect_material_dependencies
+    keep_materials = retains_input_materials(program.value)
+    materials = ()
 
     def read_records(*, codec_call):
+        nonlocal materials
         arrow = ArrowBatchCache(services.store, services.bounds, assignment=getattr(services, 'assignment', None))
 
         def cached_bytes():
@@ -63,9 +68,11 @@ def finish_aggregate(port, *, spec, services):
         with closing(records):
             for record in records:
                 services.check_stop()
+                if keep_materials:
+                    materials = collect_material_dependencies((materials, record.material_refs))
                 if record.encoded_bytes > min(services.bounds.max_row_bytes, services.bounds.max_batch_bytes):
                     raise DataflowError('BUDGET_EXCEEDED', 'aggregate row exceeds its sealed payload budget')
-                cached = cached_bytes()
+                cached = cached_bytes() + metadata_bytes(materials)
                 if record.inline is not None:
                     charge = codec_call(admit_row_copies, record.inline, services.bounds, retained_input=cached)
                     row = _materialize_row(record, store=services.store, bounds=services.bounds)
@@ -74,7 +81,7 @@ def finish_aggregate(port, *, spec, services):
                                services.bounds, retained_input=cached)
                     row = arrow.row(record)
                     charge = _typed_shape(row, services.bounds.max_row_bytes)[1] + 512
-                    cached = cached_bytes()
+                    cached = cached_bytes() + metadata_bytes(materials)
                 else:
                     raw = codec_call(read_document, record.payload_ref, services.store, services.bounds,
                                      retained_input=cached, _maximum=services.bounds.max_row_bytes)
@@ -90,4 +97,5 @@ def finish_aggregate(port, *, spec, services):
                                node_empty=True, batch_rows=spec.configuration.get('aggregate_batch_rows'))
     services.check_stop()
     return _output_record(record_identity([RECORD_DOMAIN, occurrence, 'aggregate', 0]),
-                          {'aggregate_index': 0}, values, 0, services, retained=reader)
+                          {'aggregate_index': 0}, values, 0, services,
+                          retained=reader + metadata_bytes(materials), material_refs=materials)
