@@ -29,6 +29,40 @@ def test_original_1mib_socket_decode_after_actual_short_recv():
     assert not any(budget.usage().values())
 
 
+def test_coalesced_socket_input_cannot_occupy_next_frames_decode_room():
+    from demiflow.execution.contracts.control_memory import control_frame_memory, SMALL_REPLY_BYTES
+    from demiflow.execution.contracts.recovery_contract import document
+    from demiflow.execution.hosts.worker_bootstrap import send_messages
+    run = SimpleNamespace(_object_resource_lock=Lock(), _driver_control_budget=None)
+    budget = bind_run_control(run, capacity_bytes=(14 << 20) // 8, raw_window_bytes=65536)
+    execution = SimpleNamespace(_action=SimpleNamespace(action_id='a'), _polled_events=deque(),
+                                **{field: {} for field in _RETAINED_FIELDS})
+    owner = DriverControlResidency(execution, budget)
+    receiver, sender = socket.socketpair()
+    reader = ControlFrameReader(receiver, timeout_s=2)
+    messages = [{'sequence': n, 'members': [{'key': 'value', 'value': i} for i in range(80)]}
+                for n in range(32)]
+    raw = document(messages[0])
+    decode = 3 * control_frame_memory(raw) + SMALL_REPLY_BYTES
+    assert 4096 + 3 * (len(raw) + 64) + decode < budget.capacities['ingress']
+    assert 4096 + 3 * 65536 + decode > budget.capacities['ingress']
+    try:
+        send_messages(sender, messages)
+        port = owner.frame_admission(receiver)
+        for expected in messages:
+            received = reader.read_ready(max_messages=64, admission=port)
+            assert received == (expected,)
+            assert not reader._buffer and not owner._raw
+            held = owner._frames[id(received[0])]
+            assert not held.released
+            owner.finish_frame(received[0])
+            assert held.released and budget.usage()['ingress'] == 0
+    finally:
+        reader._buffer.clear()
+        receiver.close(); sender.close(); owner.close()
+    assert not any(budget.usage().values())
+
+
 def test_closed_service_exit_cleanup_refuses_missing_proof_without_locking_itself(tmp_path):
     code = r"""
 import sys

@@ -160,7 +160,12 @@ class ControlFrameReader:
                     raise TimeoutError('Partial control message deadline elapsed')
             if read_bytes >= _MAX_CONTROL_BYTES or not select.select([self.sock], [], [], 0)[0]:
                 break
-            needed = (_CONTROL_READ_CHUNK if frame_bytes is None
+            # An admitted reader shares raw storage with the current frame's
+            # decode workspace. Do not pin later frames in that lane before
+            # the first frame's size and demand are known: read its header,
+            # then its body. The unmetered Worker receiver keeps read-ahead.
+            header_bytes = 4 - len(self._buffer) if admission is not None else _CONTROL_READ_CHUNK
+            needed = (header_bytes if frame_bytes is None
                       else min(_CONTROL_READ_CHUNK, frame_bytes - len(self._buffer)))
             needed = min(needed, _MAX_CONTROL_BYTES - read_bytes)
             read_room = getattr(admission, 'read_room', None)
