@@ -38,6 +38,7 @@ import re
 from demiflow.data.datasink import WriteResult
 from demiflow.resources.contracts import ResourceProfile, ResourceError
 
+from .dataflow import CONTROL_INT_MAX
 from .dataflow import thaw_json as _thaw_json, AggregateState, ArtifactCommand, ArtifactRef, ArtifactReply, Bounds, CapabilityReport, CompletedControl, ControlReply, CreditLease, CutContribution, CutRequest, DataLocation, DataflowGraph, FitJobNode, FitJobStage, ValueEdge, DomainProof, EffectCommand, EffectReply, ExchangeSpec, ExecutionStatus, FiniteScope, GraphEdge, GraphNode, HistoricalBinding, HostDescriptor, InputPort, KernelSpec, NativeJournalCommand, NativeJournalReply, NodeObservation, OperatorDefinition, PhysicalDataflow, ProducerCompletion, ReadyWork, Record, BlockPartition, RecoveryImage, ResidencyPlan, RoutedRecord, RuntimePolicy, ScheduleChoice, SealedExecution, SourceCursor, SourceDefinition, SourcePoll, SourceSnapshot, SourceSplit, StageSpec, TerminalDefinition, TerminalResult, WorkerAssignment, WorkerEvent, WorkerLease, WorkerStep, _artifact_key
 from .dataflow import JOURNAL_EVENT_KINDS, NATIVE_JOURNAL_OPERATIONS, WORKER_PROVIDERS, PartitionWork, RECOVERY_IMAGE_SCHEMA, WorkCompletion, canonical_recovery_roots
 from .dataflow import RunResult, _validate_result_write_receipts, WorkChunk, ChunkFrontier, ChunkPolicy, DrainedDomainOutput
@@ -119,12 +120,12 @@ _P = ("profile",)
 _PS = ("profiles",)
 
 
-def _i(minimum=0):
-    return ("int", minimum)
+def _i(minimum=0, maximum=None):
+    return ("int", minimum, maximum)
 
 
-def _oi(minimum=0):
-    return ("opt_int", minimum)
+def _oi(minimum=0, maximum=None):
+    return ("opt_int", minimum, maximum)
 
 
 def _t(maxlen=256):
@@ -161,7 +162,7 @@ _WIRE_TYPES = {
         ('cut_id', _I), ('domain_id', _S), ('sink_id', _I),
         ('start_cursors', ('dtomap', 'SourceCursor')),
         ('end_cursors', ('dtomap', 'SourceCursor')), ('data_ref', _R),
-        ('row_count', _i()), ('encoded_bytes', _i()),
+        ('row_count', _i(maximum=CONTROL_INT_MAX)), ('encoded_bytes', _i(maximum=CONTROL_INT_MAX)),
         ('completion', _e({'prefix', 'source_exhausted', 'terminal_satisfied'})),
     )),
     'Distribution': (Distribution, (
@@ -171,26 +172,26 @@ _WIRE_TYPES = {
     )),
     "WorkChunk": (WorkChunk, (
         ('schema', ('lit', 'demiflow.work_chunk.v1')), ('domain_id', _S),
-        ('split_ordinal', _i()), ('chunk_ordinal', _i()),
+        ('split_ordinal', _i(maximum=CONTROL_INT_MAX)), ('chunk_ordinal', _i(maximum=CONTROL_INT_MAX)),
         ('input_ref', ('union', ('ArtifactRef', 'TransferBlock'))),
         ('start_cursor', _dto('SourceCursor')), ('end_cursor', _dto('SourceCursor')),
-        ('row_count', _i()), ('encoded_bytes', _i()), ('last_in_split', _B),
+        ('row_count', _i(maximum=CONTROL_INT_MAX)), ('encoded_bytes', _i(maximum=CONTROL_INT_MAX)), ('last_in_split', _B),
     )),
     "ChunkPolicy": (ChunkPolicy, (
         ('schema', ('lit', 'demiflow.chunk-policy.v1')), ('domain_id', _S),
-        ('occurrences', _STRS), ('source_split_ids', _STRS), ('max_rows', _i(1)),
-        ('max_input_bytes', _i(1)), ('max_pending_chunks', _i(1)),
+        ('occurrences', _STRS), ('source_split_ids', _STRS), ('max_rows', _i(1, maximum=CONTROL_INT_MAX)),
+        ('max_input_bytes', _i(1, maximum=CONTROL_INT_MAX)), ('max_pending_chunks', _i(1, maximum=CONTROL_INT_MAX)),
         ('handoff_mode', _e({'memory_incremental', 'durable_incremental'})),
-        ('max_chunk_resident_bytes', _i(1)), ('max_chunk_spill_bytes', _i()),
-        ('max_chunk_metadata_bytes', _i(1)), ('source_cursor_metadata_bytes', _i(1)),
-        ('source_record_metadata_bytes', _i(1)), ('ordered', ('lit', True)),
+        ('max_chunk_resident_bytes', _i(1, maximum=CONTROL_INT_MAX)), ('max_chunk_spill_bytes', _i(maximum=CONTROL_INT_MAX)),
+        ('max_chunk_metadata_bytes', _i(1, maximum=CONTROL_INT_MAX)), ('source_cursor_metadata_bytes', _i(1, maximum=CONTROL_INT_MAX)),
+        ('source_record_metadata_bytes', _i(1, maximum=CONTROL_INT_MAX)), ('ordered', ('lit', True)),
     )),
     "ChunkFrontier": (ChunkFrontier, (
         ('schema', ('lit', 'demiflow.chunk_frontier.v1')), ('domain_id', _S),
-        ('next_split_ordinal', _i()), ('next_chunk_ordinal', _i()),
+        ('next_split_ordinal', _i(maximum=CONTROL_INT_MAX)), ('next_chunk_ordinal', _i(maximum=CONTROL_INT_MAX)),
         ('source_cursors', _dtos('SourceCursor')), ('ready_work', _dtos('PartitionWork')),
         ('completed', ('unionmap', ('ArtifactRef', 'WorkCompletion'))), ('finished', _B),
-        ('building_chunks', _dtos('WorkChunk')), ('head_output_rows', _i()),
+        ('building_chunks', _dtos('WorkChunk')), ('head_output_rows', _i(maximum=CONTROL_INT_MAX)),
         ('released_position', ('position',)),
         ('retained_deliveries', ('unionmap', ('ArtifactRef', 'WorkCompletion'))),
     )),
@@ -201,12 +202,12 @@ _WIRE_TYPES = {
     )),
     "TransferBlock": (TransferBlock, (
         ("schema", ("lit", "demiflow.transfer_block.v1")), ("block_id", _S),
-        ("row_count", _i()), ("encoded_bytes", _i()), ("artifact", _OR), ("peer", _OJM),
+        ("row_count", _i(maximum=CONTROL_INT_MAX)), ("encoded_bytes", _i(maximum=CONTROL_INT_MAX)), ("artifact", _OR), ("peer", _OJM),
     )),
     "ArtifactRef": (ArtifactRef, (
-        ("digest", _S), ("size_bytes", _i()), ("store_id", _I), ("key", ("key",)), ("media_type", _t()),
+        ("digest", _S), ("size_bytes", _i(maximum=CONTROL_INT_MAX)), ("store_id", _I), ("key", ("key",)), ("media_type", _t()),
     )),
-    "Bounds": (Bounds, tuple((name, _i(1)) for name in (
+    "Bounds": (Bounds, tuple((name, _i(1, maximum=CONTROL_INT_MAX)) for name in (
         "max_nodes", "max_edges", "max_partitions", "max_depth", "max_control_bytes",
         "max_row_bytes", "max_batch_bytes", "max_resident_bytes", "max_spill_bytes",
         "max_state_bytes", "max_pending_events", "max_open_files", "max_output_rows", "timeout_ms",
@@ -217,7 +218,7 @@ _WIRE_TYPES = {
     "KernelSpec": (KernelSpec, (
         ("kind", _I), ("implementation_ref", _OR), ("configuration", _JM), ("inputs", _dtos("InputPort")),
         ("state", _e(_KERNEL_STATES)), ("effect", _e(_KERNEL_EFFECTS)), ("resource_role", _e(_RESOURCE_ROLES)),
-        ("profile", _P), ("output_bound_bytes", _i()), ("mergeable", _B),
+        ("profile", _P), ("output_bound_bytes", _i(maximum=CONTROL_INT_MAX)), ("mergeable", _B),
     )),
     "GraphNode": (GraphNode, (
         ("occurrence_id", _S), ("semantic_id", _S), ("kind", _e(_NODE_KINDS)), ("kernel", _dto("KernelSpec")),
@@ -232,7 +233,7 @@ _WIRE_TYPES = {
     "FitJobStage": (FitJobStage, (("stage_id", _I), ("occurrence_id", _S))),
     "ValueEdge": (ValueEdge, (
         ("producer", _I), ("output_port", _I), ("consumer", _I), ("input_port", _I),
-        ("kind", _e({"fixed_dataset", "model_manifest"})), ("step", _oi(1)),
+        ("kind", _e({"fixed_dataset", "model_manifest"})), ("step", _oi(1, maximum=CONTROL_INT_MAX)),
     )),
     "DataflowGraph": (DataflowGraph, (
         ("schema", ("lit", "demiflow.dataflow_graph.v3")), ("action_id", _I), ("dag_id", _S),
@@ -244,50 +245,50 @@ _WIRE_TYPES = {
     )),
     "SourceSplit": (SourceSplit, (
         ("split_id", _S), ("source_id", _S), ("locator", _JM), ("start_cursor", _JM),
-        ("estimated_bytes", _oi()), ("required_domain", _I),
+        ("estimated_bytes", _oi(maximum=CONTROL_INT_MAX)), ("required_domain", _I),
     )),
     "SourceCursor": (SourceCursor, (
-        ("split_id", _S), ("offset", _JM), ("next_sequence", _i()), ("end_of_input", _B),
+        ("split_id", _S), ("offset", _JM), ("next_sequence", _i(maximum=CONTROL_INT_MAX)), ("end_of_input", _B),
         ("lease_ref", _OR), ("pending_refs", _RS),
     )),
-    "BlockPartition": (BlockPartition, (("occurrence_id", _S), ("index", _i()), ("count", _i(1)))),
+    "BlockPartition": (BlockPartition, (("occurrence_id", _S), ("index", _i(maximum=CONTROL_INT_MAX)), ("count", _i(1, maximum=CONTROL_INT_MAX)))),
     "Record": (Record, (
         ("record_id", _S), ("source_position", _JM), ("payload_ref", _OR), ("inline", ("opt_row",)),
-        ("encoded_bytes", _i()), ("sequence", _i()), ("schema_ref", _OR), ("block_partition", _odto("BlockPartition")),
+        ("encoded_bytes", _i(maximum=CONTROL_INT_MAX)), ("sequence", _i(maximum=CONTROL_INT_MAX)), ("schema_ref", _OR), ("block_partition", _odto("BlockPartition")),
     )),
     "SourcePoll": (SourcePoll, (
-        ("status", _e(_POLL_STATUSES)), ("record", _odto("Record")), ("retry_after_ms", _i()),
+        ("status", _e(_POLL_STATUSES)), ("record", _odto("Record")), ("retry_after_ms", _i(maximum=CONTROL_INT_MAX)),
     )),
     "StageSpec": (StageSpec, (
         ("stage_id", _I), ("occurrences", _STRS), ("partitions", _STRS), ("profile", _P),
-        ("replica_min", _i(1)), ("replica_target", _i(1)), ("replica_max", _i(1)),
-        ("resident_bytes", _i()), ("output_bytes", _i()), ("state_bytes", _i()), ("kernel_refs", _RS),
+        ("replica_min", _i(1, maximum=CONTROL_INT_MAX)), ("replica_target", _i(1, maximum=CONTROL_INT_MAX)), ("replica_max", _i(1, maximum=CONTROL_INT_MAX)),
+        ("resident_bytes", _i(maximum=CONTROL_INT_MAX)), ("output_bytes", _i(maximum=CONTROL_INT_MAX)), ("state_bytes", _i(maximum=CONTROL_INT_MAX)), ("kernel_refs", _RS),
         ("kernel_memory_bytes", _OJM),
     )),
     "ExchangeSpec": (ExchangeSpec, (
         ("channel_id", _I), ("edge_id", _S), ("producer_partitions", _STRS), ("consumer_partitions", _STRS),
-        ("mode", _e(_MODES)), ("routing", _e(_ROUTINGS)), ("keys", _STRS), ("scope_id", _OI),
-        ("route_epoch", _i()), ("credit_rows", _i(1)), ("credit_bytes", _i(1)), ("storage_bytes", _i()),
+        ("mode", _e(_MODES)), ("routing", _e(_ROUTINGS)), ("keys", ("texts", 256)), ("scope_id", _OI),
+        ("route_epoch", _i(maximum=CONTROL_INT_MAX)), ("credit_rows", _i(1, maximum=CONTROL_INT_MAX)), ("credit_bytes", _i(1, maximum=CONTROL_INT_MAX)), ("storage_bytes", _i(maximum=CONTROL_INT_MAX)),
         ("read_domain", _I), ("reason", _t(1024)),
     )),
     "RuntimePolicy": (RuntimePolicy, (
-        ("provider", _e(WORKER_PROVIDERS)), ("durability", _e(_DURABILITIES)), ("default_partitions", _i(1)),
-        ("max_replicas", _i(1)), ("fusion", _B), ("checkpoint_rows", _i(1)), ("checkpoint_interval_ms", _i(1)),
-        ("fairness_quantum_bytes", _i(1)), ("control_timeout_ms", _i(1)), ("store_id", _I),
+        ("provider", _e(WORKER_PROVIDERS)), ("durability", _e(_DURABILITIES)), ("default_partitions", _i(1, maximum=CONTROL_INT_MAX)),
+        ("max_replicas", _i(1, maximum=CONTROL_INT_MAX)), ("fusion", _B), ("checkpoint_rows", _i(1, maximum=CONTROL_INT_MAX)), ("checkpoint_interval_ms", _i(1, maximum=CONTROL_INT_MAX)),
+        ("fairness_quantum_bytes", _i(1, maximum=CONTROL_INT_MAX)), ("control_timeout_ms", _i(1, maximum=CONTROL_INT_MAX)), ("store_id", _I),
         ("required_recovery", _e(_RECOVERIES)),
-        ("max_active_workers", _oi(1)), ("worker_mode", _ot(16)),
+        ("max_active_workers", _oi(1, maximum=CONTROL_INT_MAX)), ("worker_mode", _ot(16)),
         ("native_limits", _OJM),
     )),
     "ResidencyPlan": (ResidencyPlan, (
-        ("simultaneous_groups", ("strs_nested",)), ("control_reserved_bytes", _i()),
-        ("consumer_reserved_slots", _i()), ("required_spill_bytes", _i()),
+        ("simultaneous_groups", ("strs_nested",)), ("control_reserved_bytes", _i(maximum=CONTROL_INT_MAX)),
+        ("consumer_reserved_slots", _i(maximum=CONTROL_INT_MAX)), ("required_spill_bytes", _i(maximum=CONTROL_INT_MAX)),
     )),
     "FiniteScope": (FiniteScope, (
-        ("scope_id", _I), ("generation", _i()), ("membership", _STRS), ("completion_condition", _e(_SCOPE_CONDITIONS)),
+        ("scope_id", _I), ("generation", _i(maximum=CONTROL_INT_MAX)), ("membership", _STRS), ("completion_condition", _e(_SCOPE_CONDITIONS)),
     )),
     "PhysicalDataflow": (PhysicalDataflow, (
         ("schema", ("lit", "demiflow.physical_dataflow.v3")), ("dag_id", _S), ("plan_id", _S),
-        ("plan_revision", _i()), ("stages", _dtos("StageSpec")), ("exchanges", _dtos("ExchangeSpec")),
+        ("plan_revision", _i(maximum=CONTROL_INT_MAX)), ("stages", _dtos("StageSpec")), ("exchanges", _dtos("ExchangeSpec")),
         ("residency", _dto("ResidencyPlan")), ("scopes", _dtos("FiniteScope")), ("sources", _dtos("SourceSnapshot")),
         ("splits", _dtos("SourceSplit")), ("policy", _dto("RuntimePolicy")), ("bounds", _dto("Bounds")),
         ("recovery", _e(_RECOVERIES)), ("limitations", ("texts", 1024)), ("constants_ref", _R),
@@ -297,11 +298,11 @@ _WIRE_TYPES = {
         ("identity_bridge_ref", _R), ("source_refs", _RS), ("constants_ref", _R),
     )),
     "ReadyWork": (ReadyWork, (
-        ("stage_id", _I), ("partition_id", _I), ("input_refs", _RS), ("resident_bytes", _i()), ("operation_id", _S),
+        ("stage_id", _I), ("partition_id", _I), ("input_refs", _RS), ("resident_bytes", _i(maximum=CONTROL_INT_MAX)), ("operation_id", _S),
     )),
     "WorkerLease": (WorkerLease, (
         ("allocation_id", _I), ("boot_id", _I), ("stage_id", _I), ("partition_ids", _STRS),
-        ("host_id", _I), ("endpoint_ref", _t(1024)), ("grant_ref", _R), ("expires_at_ms", _i()),
+        ("host_id", _I), ("endpoint_ref", _t(1024)), ("grant_ref", _R), ("expires_at_ms", _i(maximum=CONTROL_INT_MAX)),
     )),
     "PartitionWork": (PartitionWork, (
         ("schema", ("lit", "demiflow.partition_work.v1")), ("work_id", _S),
@@ -310,22 +311,22 @@ _WIRE_TYPES = {
     )),
     "WorkCompletion": (WorkCompletion, (
         ("schema", ("lit", "demiflow.work_completion.v1")), ("run_id", _I), ("action_id", _I),
-        ("attempt", _i(1)), ("fence", _I), ("plan_id", _S), ("plan_revision", _i()),
+        ("attempt", _i(1, maximum=CONTROL_INT_MAX)), ("fence", _I), ("plan_id", _S), ("plan_revision", _i(maximum=CONTROL_INT_MAX)),
         ("stage_id", _I), ("partition_id", _I), ("work_id", _S), ("participant_id", _I),
-        ("allocation_id", _I), ("boot_id", _I), ("assignment_epoch", _i(1)),
+        ("allocation_id", _I), ("boot_id", _I), ("assignment_epoch", _i(1, maximum=CONTROL_INT_MAX)),
         ("sources", _dtos("SourceCursor")), ("operator_states", _RM), ("channels", _JMM),
         ("buffers", _RS), ("effects", _RS), ("sinks", _RM),
         ("completion_reason", _e({"source_exhausted", "terminal_satisfied"})), ("chunk", ("lit", None)),
     )),
     "WorkerAssignment": (WorkerAssignment, (
         ("schema", ("lit", "demiflow.dataflow_assignment.v3")), ("run_id", _I), ("action_id", _I),
-        ("attempt", _i()), ("fence", _I), ("plan_id", _S), ("plan_revision", _i()),
+        ("attempt", _i(maximum=CONTROL_INT_MAX)), ("fence", _I), ("plan_id", _S), ("plan_revision", _i(maximum=CONTROL_INT_MAX)),
         ("lease", _dto("WorkerLease")), ("sealed", _dto("SealedExecution")), ("stages", _dtos("StageSpec")),
         ("inputs", _dtos("ExchangeSpec")), ("outputs", _dtos("ExchangeSpec")), ("source_splits", _dtos("SourceSplit")),
         ("restore_refs", _RS), ("bounds", _dto("Bounds")), ("native_limits", _OJM),
     )),
     "CutRequest": (CutRequest, (
-        ("cut_id", _S), ("sequence", _i()), ("plan_revision", _i()), ("route_epoch", _i()),
+        ("cut_id", _S), ("sequence", _i(maximum=CONTROL_INT_MAX)), ("plan_revision", _i(maximum=CONTROL_INT_MAX)), ("route_epoch", _i(maximum=CONTROL_INT_MAX)),
         ("participants", _STRS), ("final", _B),
     )),
     "CutContribution": (CutContribution, (
@@ -346,18 +347,18 @@ _WIRE_TYPES = {
     )),
     "WorkerEvent": (WorkerEvent, (
         ("schema", ("lit", "demiflow.dataflow_event.v3")), ("kind", _e(_EVENT_KINDS)), ("operation_id", _S),
-        ("run_id", _I), ("attempt", _i()), ("fence", _I), ("allocation_id", _I), ("boot_id", _I),
-        ("plan_revision", _i()), ("scope_id", _I), ("controller_epoch", _i()),
+        ("run_id", _I), ("attempt", _i(maximum=CONTROL_INT_MAX)), ("fence", _I), ("allocation_id", _I), ("boot_id", _I),
+        ("plan_revision", _i(maximum=CONTROL_INT_MAX)), ("scope_id", _I), ("controller_epoch", _i(maximum=CONTROL_INT_MAX)),
         ("payload_ref", _OR), ("payload", _OJM),
     )),
     "TerminalResult": (TerminalResult, (
-        ("kind", _I), ("rows", _oi()), ("scalar", _J), ("result_ref", _OR),
+        ("kind", _I), ("rows", _oi(maximum=CONTROL_INT_MAX)), ("scalar", _J), ("result_ref", _OR),
         ("write_result", ("opt_writeresult",)), ("complete", _B), ("completion", _e(_COMPLETIONS)),
     )),
     "RunResult": (RunResult, (
         ("schema", ("lit", "demiflow.run_result.v1")), ("run_ref", ("runref",)),
         ("action_id", _I), ("completion", _e(_COMPLETIONS)),
-        ("committed_output_rows", _oi()), ("write_receipts", _JMM),
+        ("committed_output_rows", _oi(maximum=CONTROL_INT_MAX)), ("write_receipts", _JMM),
     )),
     "CapabilityReport": (CapabilityReport, (
         ("supported", _B), ("reasons", ("texts", 1024)), ("recovery", _e(_RECOVERIES)),
@@ -384,14 +385,14 @@ _WIRE_TYPES = {
         ("reader_id", _I), ("delivery_id", _I), ("record", _dto("Record")),
     )),
     "ProducerCompletion": (ProducerCompletion, (
-        ("partition_id", _I), ("generation", _i()), ("status", _e(_PRODUCER_STATUSES)),
-        ("last_sequence", _i(-1)), ("manifest_ref", _R),
+        ("partition_id", _I), ("generation", _i(maximum=CONTROL_INT_MAX)), ("status", _e(_PRODUCER_STATUSES)),
+        ("last_sequence", _i(-1, maximum=CONTROL_INT_MAX)), ("manifest_ref", _R),
     )),
     "CreditLease": (CreditLease, (
-        ("operation_id", _S), ("channel_id", _I), ("reader_id", _I), ("rows", _i()), ("size_bytes", _i()),
+        ("operation_id", _S), ("channel_id", _I), ("reader_id", _I), ("rows", _i(maximum=CONTROL_INT_MAX)), ("size_bytes", _i(maximum=CONTROL_INT_MAX)),
     )),
     "AggregateState": (AggregateState, (
-        ("kind", _I), ("schema_version", _t()), ("state_ref", _R), ("count", _i()),
+        ("kind", _I), ("schema_version", _t()), ("state_ref", _R), ("count", _i(maximum=CONTROL_INT_MAX)),
     )),
     "DomainProof": (DomainProof, (
         ("host_id", _I), ("store_id", _I), ("challenge_digest", _S), ("namespace_digest", _S), ("durable", _B),
@@ -400,24 +401,24 @@ _WIRE_TYPES = {
         ("domain", _I), ("temporary_locator", _ot(1024)), ("durable_ref", _R),
     )),
     "WorkerStep": (WorkerStep, (
-        ("processed", _i()), ("blocked", _B), ("end_of_input", _B), ("events", _dtos("WorkerEvent")),
+        ("processed", _i(maximum=CONTROL_INT_MAX)), ("blocked", _B), ("end_of_input", _B), ("events", _dtos("WorkerEvent")),
     )),
     "ExecutionStatus": (ExecutionStatus, (
-        ("state", _e(_EXECUTION_STATES)), ("pending_events", _i()), ("confirmed_rows", _i()),
+        ("state", _e(_EXECUTION_STATES)), ("pending_events", _i(maximum=CONTROL_INT_MAX)), ("confirmed_rows", _i(maximum=CONTROL_INT_MAX)),
     )),
     "NodeObservation": (NodeObservation, (
-        ("occurrence_id", _S), ("attempt", _i()), ("plan_id", _S), ("observed", _B), ("metrics", _JM),
+        ("occurrence_id", _S), ("attempt", _i(maximum=CONTROL_INT_MAX)), ("plan_id", _S), ("observed", _B), ("metrics", _JM),
     )),
     "ScheduleChoice": (ScheduleChoice, (
-        ("work", _odto("ReadyWork")), ("retry_after_ms", _i()), ("reason", _ot(1024)),
+        ("work", _odto("ReadyWork")), ("retry_after_ms", _i(maximum=CONTROL_INT_MAX)), ("reason", _ot(1024)),
     )),
     "ArtifactCommand": (ArtifactCommand, (
-        ("operation_id", _S), ("kind", _e(_ARTIFACT_KINDS)), ("ref", _OR), ("owner", _I), ("size_bytes", _i()),
+        ("operation_id", _S), ("kind", _e(_ARTIFACT_KINDS)), ("ref", _OR), ("owner", _I), ("size_bytes", _i(maximum=CONTROL_INT_MAX)),
         ("allocation_scope_id", _OS), ("scope_proposal", _OJM), ("transfer_operation_id", _OS), ("checkpoint_id", _OI),
         ("checkpoint_capture_id", _OS),
     )),
     "ArtifactReply": (ArtifactReply, (
-        ("operation_id", _S), ("present", _OB), ("charged_bytes", _i()),
+        ("operation_id", _S), ("present", _OB), ("charged_bytes", _i(maximum=CONTROL_INT_MAX)),
     )),
     "ControlReply": (ControlReply, (
         ("operation_id", _S), ("status", _e(_REPLY_STATUSES)), ("payload", _OJM),
@@ -466,8 +467,8 @@ def _check_text(value, label, maxlen):
         raise _err(label + " must be a bounded nonempty string")
 
 
-def _check_int(value, label, minimum):
-    if type(value) is not int or value < minimum:
+def _check_int(value, label, minimum, maximum=CONTROL_INT_MAX):
+    if type(value) is not int or value < minimum or (maximum is not None and value > maximum):
         raise _err(label + " must be an integer >= " + str(minimum))
 
 
@@ -521,10 +522,10 @@ def _validate_field(value, spec, label, *, wire_schema=None):
         if value is not None:
             _check_text(value, label, spec[1])
     elif kind == "int":
-        _check_int(value, label, spec[1])
+        _check_int(value, label, spec[1], spec[2])
     elif kind == "opt_int":
         if value is not None:
-            _check_int(value, label, spec[1])
+            _check_int(value, label, spec[1], spec[2])
     elif kind == "bool":
         if type(value) is not bool:
             raise _err(label + " must be a bool")
@@ -551,7 +552,7 @@ def _validate_field(value, spec, label, *, wire_schema=None):
         if value is not None:
             _validate_jmap(value, label)
     elif kind == "opt_errorcode":
-        if value is not None and value not in DATAFLOW_ERROR_CODES:
+        if value is not None and (type(value) is not str or value not in DATAFLOW_ERROR_CODES):
             raise _err(label + " must be a closed dataflow error code")
     elif kind in ("ref", "opt_ref"):
         if value is None and kind == "opt_ref":
@@ -635,10 +636,16 @@ def _check_finite_nonneg(value, label):
 def _validate_profile(value, label):
     if type(value) is not dict or not {"requests"} <= set(value) or set(value) - {"requests", "limits", "requirements"}:
         raise _err(label + " must be a closed ResourceProfile object")
-    for section in ("requests", "limits", "requirements"):
-        if section in value and value[section] is not None:
-            if not _is_json(value[section]):
-                raise _err(label + "." + section + " must be finite Json")
+    from demiflow.resources.contracts import ResourceError, _validate_requests, _measure_document as resource_size
+    try:
+        _validate_requests(value["requests"], label + ".requests")
+        if value.get("limits") is not None:
+            _validate_requests(value["limits"], label + ".limits")
+        if value.get("requirements") is not None:
+            resource_size(value["requirements"], 4096)
+        resource_size(value)
+    except ResourceError as error:
+        raise _err(label + " has invalid resource declarations: " + error.reason) from error
 
 
 def _validate_writeresult(value, label):
@@ -672,7 +679,7 @@ _V4_FIELDS = {
     "DataflowGraph": ("demiflow.dataflow_graph.v4", (("jobs", _dtos("FitJobNode")), ("value_edges", _dtos("ValueEdge")))),
     "PhysicalDataflow": ("demiflow.physical_dataflow.v4", (("jobs", _dtos("FitJobStage")), ("value_edges", _dtos("ValueEdge")))),
     "WorkerAssignment": ("demiflow.dataflow_assignment.v4", (("model_bindings", _JM),)),
-    "WorkerEvent": ("demiflow.dataflow_event.v4", (("work_id", _S), ("assignment_epoch", _i(1)))),
+    "WorkerEvent": ("demiflow.dataflow_event.v4", (("work_id", _S), ("assignment_epoch", _i(1, maximum=CONTROL_INT_MAX)))),
     "RecoveryImage": (None, (("model_bindings", _JM),)),
 }
 
@@ -680,8 +687,8 @@ _V4_FIELDS = {
 _CHUNK_CHANNEL_FIELDS = (
     ('kind', ('lit', 'chunk_output')),
     ('root_ref', ('union', ('ArtifactRef', 'TransferBlock'))),
-    ('rows', _i()), ('encoded_bytes', _i()), ('domain_id', _S),
-    ('split_ordinal', _i()), ('chunk_ordinal', _i()),
+    ('rows', _i(maximum=CONTROL_INT_MAX)), ('encoded_bytes', _i(maximum=CONTROL_INT_MAX)), ('domain_id', _S),
+    ('split_ordinal', _i(maximum=CONTROL_INT_MAX)), ('chunk_ordinal', _i(maximum=CONTROL_INT_MAX)),
 )
 
 
@@ -709,7 +716,7 @@ def _wire_fields(type_name, payload, *, wire_schema=None):
             return (('schema', ('lit', schema)), *original[1:], *extra)
         return original
     if type_name == 'StageSpec' and payload.get('output_distributions') is not None:
-        return (*original, ('instance_resident_bytes', _i()), ('work_buffer_bytes', _i()),
+        return (*original, ('instance_resident_bytes', _i(maximum=CONTROL_INT_MAX)), ('work_buffer_bytes', _i(maximum=CONTROL_INT_MAX)),
                 ('output_distributions', ('dtomap', 'Distribution')))
     if type_name == 'ExchangeSpec' and payload.get('distribution') is not None:
         return (*original, ('distribution', _dto('Distribution')),
@@ -719,7 +726,7 @@ def _wire_fields(type_name, payload, *, wire_schema=None):
         from .chunk_control import CHUNK_EVENT_KINDS
         return tuple((name, ('lit', 'demiflow.dataflow_event.v5') if name == 'schema'
                       else _e(CHUNK_EVENT_KINDS) if name == 'kind' else spec)
-                     for name, spec in original) + (('work_id', _S), ('assignment_epoch', _i(1)))
+                     for name, spec in original) + (('work_id', _S), ('assignment_epoch', _i(1, maximum=CONTROL_INT_MAX)))
     if type_name == 'HostDescriptor':
         domains = ((('source_domains', _STRS), ('online_reclamation_domains', _STRS))
                    if 'source_domains' in payload or 'online_reclamation_domains' in payload else ())
@@ -742,8 +749,8 @@ def _wire_fields(type_name, payload, *, wire_schema=None):
         return (*original, ("write_receipts", _JMM))
     if type_name == 'WorkerAssignment' and payload.get('schema') in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9'):
         fields = (('schema', ('lit', payload['schema'])), *original[1:],
-                ('model_bindings', _OJM), ('exchange_shared_min_bytes', _i(1)), ('chunk_policies', ('dtomap', 'ChunkPolicy') if payload['schema'] == 'demiflow.dataflow_assignment.v9' else _OJM))
-        return fields + ((('diagnostics', _J), ('diagnostic_buffer_bytes', _i()))
+                ('model_bindings', _OJM), ('exchange_shared_min_bytes', _i(1, maximum=CONTROL_INT_MAX)), ('chunk_policies', ('dtomap', 'ChunkPolicy') if payload['schema'] == 'demiflow.dataflow_assignment.v9' else _OJM))
+        return fields + ((('diagnostics', _J), ('diagnostic_buffer_bytes', _i(maximum=CONTROL_INT_MAX)))
                          if payload['schema'] in ('demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9') else ()) + (
                              (('capture_cohort', _STRS),) if payload['schema'] in ('demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9') else ()) + (
                              (('track_input_progress', _B),) if payload['schema'] in ('demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9') else ())
@@ -753,11 +760,11 @@ def _wire_fields(type_name, payload, *, wire_schema=None):
         fields = (('schema', ('lit', payload['schema'])), *original[1:],
                   ('jobs', _dtos('FitJobStage')), ('value_edges', _dtos('ValueEdge')),
                   ('chunk_policies', ('dtomap', 'ChunkPolicy') if payload['schema'] in ('demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8') else _JM))
-        return fields + ((('checkpoint_storage_bytes', _oi(1)),) if payload['schema'] == 'demiflow.physical_dataflow.v8' else ()) + ((('checkpoint_storage_bytes', _i(1)),) if payload['schema'] in ('demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7') else ())
+        return fields + ((('checkpoint_storage_bytes', _oi(1, maximum=CONTROL_INT_MAX)),) if payload['schema'] == 'demiflow.physical_dataflow.v8' else ()) + ((('checkpoint_storage_bytes', _i(1, maximum=CONTROL_INT_MAX)),) if payload['schema'] in ('demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7') else ())
     if type_name == 'ReadyWork' and 'work' in payload:
         if payload['work'] is None:
             return (("work", ("lit", None)), *original)
-        return (("work", _dto('PartitionWork')), ("resident_bytes", _i()))
+        return (("work", _dto('PartitionWork')), ("resident_bytes", _i(maximum=CONTROL_INT_MAX)))
     if type_name == "NativeJournalCommand" and (payload.get("operation") in {"resource_budget", "optional_document"}
             or payload.get('reservation') is not None):
         return tuple((name, ("lit", None) if name == "request_ref" else spec) for name, spec in original)
@@ -769,7 +776,7 @@ def _wire_fields(type_name, payload, *, wire_schema=None):
                 ("handoff_completions", ('unionmap', ('ArtifactRef', 'WorkCompletion'))))
     if type_name == 'CutContribution' and payload.get('schema') == CONTRIBUTION_SCHEMA:
         return (("schema", ("lit", CONTRIBUTION_SCHEMA)), *original,
-                ("work_id", _S), ("allocation_id", _I), ("assignment_epoch", _i(1)),
+                ("work_id", _S), ("allocation_id", _I), ("assignment_epoch", _i(1, maximum=CONTROL_INT_MAX)),
                 ("chunk", _odto('WorkChunk')), ("completion_ref", _OR), ("local_boundary_ref", _OR))
     if type_name == 'RecoveryImage' and payload.get('schema') == IMAGE_SCHEMA:
         return (("schema", ("lit", IMAGE_SCHEMA)), *original,
@@ -783,7 +790,7 @@ def _wire_fields(type_name, payload, *, wire_schema=None):
     if work_schema is not None and payload.get('schema') == work_schema:
         extra = (("work_assignments", _JM), ("work_specs", ("dtomap", "PartitionWork")),
                  ("chunk_frontiers", _JM), ("handoff_completions", _RM)) if type_name == 'CutRequest' else (
-                 ("work_id", _S), ("allocation_id", _I), ("assignment_epoch", _i(1)),
+                 ("work_id", _S), ("allocation_id", _I), ("assignment_epoch", _i(1, maximum=CONTROL_INT_MAX)),
                  ("chunk", ("lit", None)), ("completion_ref", _OR))
         if work_schema == 'demiflow.dataflow_cut_contribution.v5':
             extra += (("local_boundary_ref", _R),)
@@ -1027,7 +1034,7 @@ def _cross_workerevent(p):
                 or set(payload) != {"worker_process_id", "runner_thread_id"}):
             raise _err("work_started requires a work identity and actual worker PID/TID")
         for name, value in payload.items():
-            _validate_field(value, _i(1), "work_started." + name)
+            _validate_field(value, _i(1, maximum=CONTROL_INT_MAX), "work_started." + name)
 
 
 def _cross_controlreply(p):
@@ -1896,9 +1903,11 @@ def worker_rpc_id(*, run_id, action_id, attempt, fence, allocation_id, boot_id,
 
 def runtime_scope_id(plan_id: str, attempt: int) -> str:
     """Resource authority is attempt-scoped; semantic plan identity is unchanged."""
-    if type(attempt) is not int or attempt < 1:
-        raise _err("runtime scope needs a positive attempt")
-    return "df-" + plan_id + ("-a" + str(attempt) if attempt > 1 else "")
+    _check_sha(plan_id, "runtime scope plan_id")
+    _check_int(attempt, "runtime scope attempt", 1)
+    result = "df-" + plan_id + ("-a" + str(attempt) if attempt > 1 else "")
+    _check_ident(result, "runtime scope")
+    return result
 
 
 def _json_config(value):
@@ -1943,6 +1952,9 @@ def validate_control_payload(event: WorkerEvent, bounds: "Bounds") -> None:
             raise DataflowError("BUDGET_EXCEEDED", "control payload exceeds max_control_bytes")
 
 def decode_effect_command(payload) -> EffectCommand:
+    required = {"operation_id", "kind", "effect_id", "actor_id", "request_digest"}
+    if type(payload) is not dict or not required <= payload.keys() <= required | {"payload_ref", "budget"}:
+        raise _err("Effect command fields are not closed")
     return EffectCommand(operation_id=payload["operation_id"], kind=payload["kind"],
                          effect_id=payload["effect_id"], actor_id=payload["actor_id"],
                          request_digest=payload["request_digest"],
@@ -1990,6 +2002,8 @@ def image_request_budget(action_id):
 
 
 def artifact_reference_fields(ref: "ArtifactRef") -> dict:
+    if type(ref) is not ArtifactRef:
+        raise _err("artifact reference requires its exact frozen type")
     return {"digest": ref.digest, "size_bytes": ref.size_bytes, "store_id": ref.store_id,
             "key": ref.key, "media_type": ref.media_type}
 
@@ -1998,41 +2012,39 @@ def artifact_reference_from_fields(value) -> ArtifactRef:
     if type(value) is not dict or set(value) != {
             "digest", "size_bytes", "store_id", "key", "media_type"}:
         raise DataflowError("CORRUPT_ARTIFACT", "Invalid artifact reference in sealed execution")
-    return ArtifactRef(digest=value["digest"], size_bytes=value["size_bytes"],
-                       store_id=value["store_id"], key=value["key"],
-                       media_type=value["media_type"])
+    try:
+        return ArtifactRef(**value)
+    except DataflowError as error:
+        if error.code == "BUDGET_EXCEEDED":
+            raise
+        raise DataflowError("CORRUPT_ARTIFACT", "Invalid artifact reference in sealed execution") from error
 
 
 def history_carrier_reference(ref, *, media_type=_JSON_MEDIA):
     """Present a run-relative {path, sha256, bytes} carrier as an ArtifactRef."""
+    if type(ref) is not dict or set(ref) != {"path", "sha256", "bytes"}:
+        raise _err("history carrier requires only path, sha256 and bytes")
     return ArtifactRef(digest=ref["sha256"], size_bytes=ref["bytes"],
                        store_id=RUN_STORE_ID, key=ref["path"], media_type=media_type)
 
 def decode_history_reference(value, label):
-    if type(value) is not dict or set(value) != {"digest", "size_bytes", "store_id", "key", "media_type"}:
-        raise _err("INVALID_CONTRACT", label + " is not a closed artifact reference")
     try:
-        return ArtifactRef(digest=value["digest"], size_bytes=value["size_bytes"],
-                           store_id=value["store_id"], key=value["key"],
-                           media_type=value["media_type"])
-    except DataflowError:
-        raise
-    except (ValueError, TypeError) as exc:
-        raise _err("INVALID_CONTRACT", label + " invalid: " + str(exc))
+        return artifact_reference_from_fields(value)
+    except DataflowError as error:
+        if error.code == "BUDGET_EXCEEDED":
+            raise
+        raise _err(label + " is not a valid closed artifact reference") from error
+
 
 def history_reference_list(value):
     if type(value) is not list:
-        raise _err("INVALID_CONTRACT", "sealed reference sequence is not a list")
+        raise _err("sealed reference sequence is not a list")
     return value
 
 
 def decode_sink_reference(value) -> ArtifactRef:
-    if type(value) is not dict or set(value) != {
-            "digest", "size_bytes", "store_id", "key", "media_type"}:
-        raise DataflowError("CORRUPT_ARTIFACT", "Invalid artifact reference in sink manifest")
-    return ArtifactRef(digest=value["digest"], size_bytes=value["size_bytes"],
-                       store_id=value["store_id"], key=value["key"],
-                       media_type=value["media_type"])
+    return artifact_reference_from_fields(value)
+
 
 def validate_sink_reference(ref, *, what: str) -> None:
     if not isinstance(ref, ArtifactRef):

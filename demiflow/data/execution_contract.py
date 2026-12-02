@@ -44,8 +44,9 @@ class Materialize(_DatasetAction):
 
 @dataclass(frozen=True)
 class Take(_DatasetAction):
+    """Consume up to limit rows in the requested format; rows is the default."""
     limit: int
-    format: str
+    format: str = "rows"
 
     def __post_init__(self):
         validate_take(self.limit, self.format)

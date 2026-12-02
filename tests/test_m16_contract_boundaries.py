@@ -1,0 +1,222 @@
+"""Reject malformed boundary values before hooks, mutation or wire admission."""
+from collections.abc import Mapping
+from dataclasses import replace
+from types import MappingProxyType
+import inspect
+import json
+import sys
+
+import pytest
+
+from demiflow.data.execution_contract import Take
+from demiflow.execution.contracts import dataflow as d, dataflow_codec as wire
+from demiflow.execution.contracts.control_memory import json_memory, owned_control_memory
+from demiflow.resources import contracts as resources
+from test_runtime_v3_c import bounds, make
+
+
+class HookMapping(Mapping):
+    def __iter__(self):
+        raise AssertionError('untrusted mapping iteration')
+
+    def __getitem__(self, key):
+        raise AssertionError('untrusted mapping lookup')
+
+    def __len__(self):
+        raise AssertionError('untrusted mapping length')
+
+
+@pytest.mark.parametrize('operation', [
+    lambda value: resources.document(value),
+    lambda value: resources._resource_value(value, freeze=True),
+    lambda value: resources.ResourceProfile(value),
+    lambda value: resources.decode_allocation_envelope(value),
+    lambda value: resources.validate_budget(value),
+    lambda value: resources.negotiate_version(resources.RESOURCE_PROTOCOL_VERSION, value),
+    lambda value: owned_control_memory(value, maximum=1 << 20),
+    lambda value: owned_control_memory(value, maximum=1 << 20, unique=True),
+    lambda value: json_memory(value, maximum=1 << 20),
+])
+def test_proxy_cannot_hide_user_mapping_hooks(operation):
+    with pytest.raises((resources.ResourceError, d.DataflowError)):
+        operation(MappingProxyType(HookMapping()))
+
+
+def test_proxy_backing_capacity_is_counted_and_alias_is_not_duplicated():
+    backing = {str(i): i for i in range(2000)}
+    for key in tuple(backing):
+        del backing[key]
+    proxy = MappingProxyType(backing)
+    measured = owned_control_memory(proxy, maximum=1 << 20, unique=True, retained_only=True)
+    assert measured >= sys.getsizeof(proxy) + sys.getsizeof(backing)
+    assert resources.document(proxy) == b'{}'
+    with pytest.raises(d.DataflowError, match='BUDGET_EXCEEDED'):
+        owned_control_memory(proxy, maximum=sys.getsizeof(backing), unique=True)
+
+
+def test_nested_residency_freezes_actual_members_before_caller_mutates():
+    group = ['stage']
+    plan = d.ResidencyPlan([group], 1, 1, 1)
+    before = wire.encode_wire(plan, type_name='ResidencyPlan', bounds=bounds())
+    group.append('later')
+    assert plan.simultaneous_groups == (('stage',),)
+    assert wire.encode_wire(plan, type_name='ResidencyPlan', bounds=bounds()) == before
+
+
+def test_opaque_source_positions_keep_negative_and_large_business_values():
+    value = make('SourceCursor', offset={'signed': -1, 'opaque': -(2 ** 100)})
+    raw = wire.encode_wire(value, type_name='SourceCursor', bounds=bounds())
+    assert wire.decode_wire(raw, type_name='SourceCursor', bounds=bounds()) == value
+    with pytest.raises(d.DataflowError):
+        replace(value, next_sequence=2 ** 63)
+    frame = json.loads(raw)
+    frame['payload']['next_sequence'] = 2 ** 63
+    with pytest.raises(d.DataflowError):
+        wire.validate_dataflow_record(frame['payload'], type_name='SourceCursor', bounds=bounds())
+
+
+@pytest.mark.parametrize('name,field', [
+    ('BlockPartition', 'count'), ('Record', 'sequence'), ('WorkerEvent', 'controller_epoch'),
+    ('ProducerCompletion', 'generation'), ('ArtifactCommand', 'size_bytes'),
+])
+def test_control_integer_overflow_rejected_at_constructor_and_dictionary_entry(name, field):
+    original = make(name)
+    with pytest.raises(d.DataflowError):
+        replace(original, **{field: 2 ** 63})
+    frame = json.loads(wire.encode_wire(original, type_name=name, bounds=bounds()))
+    frame['payload'][field] = 2 ** 63
+    with pytest.raises(d.DataflowError):
+        wire.validate_dataflow_record(frame['payload'], type_name=name, bounds=bounds())
+
+
+def test_business_exchange_columns_match_distribution_text_contract():
+    exchange = make('ExchangeSpec', keys=('中文 列',))
+    raw = wire.encode_wire(exchange, type_name='ExchangeSpec', bounds=bounds())
+    assert wire.decode_wire(raw, type_name='ExchangeSpec', bounds=bounds()).keys == ('中文 列',)
+
+
+def test_inline_record_cannot_misreport_encoded_length():
+    with pytest.raises(d.DataflowError, match='inline byte length'):
+        make('EncodedRecord', data=b'actual', encoded_bytes=1)
+
+
+@pytest.mark.parametrize('operation', [
+    lambda: resources.ReleaseSpec('allocation', [], 'receipt', 1, 'reason'),
+    lambda: resources.validate_budget({5: 1, 'cpu_millis': 1, 'memory_bytes': 1}),
+    lambda: resources.validate_observation(dict(allocation_id='allocation', phase=[],
+        observation='FRESH', observed_at_ms=0, cleanup='NONE', observation_revision=0)),
+])
+def test_bad_resource_types_have_the_resource_error_category(operation):
+    with pytest.raises(resources.ResourceError) as error:
+        operation()
+    assert error.value.code == 'INVALID_SPEC'
+
+
+def launch():
+    return resources.WorkerLaunchSpec({'code': {'digest': 'a' * 64, 'location': '/code'}},
+        'worker', (), 'bootstrap', {}, {'major': 1, 'minor': 1}).to_dict()
+
+
+def plan():
+    return {'scope_id': 'scope', 'desired_workers': [dict(worker_id='worker',
+        allocation_id='allocation', profile={'requests': {'cpu_millis': 1, 'memory_bytes': 1}},
+        launch=launch(), provision_deadline_ms=1)]}
+
+
+@pytest.mark.parametrize('field', ['profile', 'launch'])
+def test_plan_requires_exactly_one_inline_or_template(field):
+    value = plan()
+    value['profiles' if field == 'profile' else 'launches'] = {'template': value['desired_workers'][0][field]}
+    value['desired_workers'][0][field + '_ref'] = 'template'
+    with pytest.raises(resources.ResourceError, match='exactly one'):
+        resources.parse_plan(value)
+    del value['desired_workers'][0][field]
+    assert resources.parse_plan(value).desired_workers[0].allocation_id == 'allocation'
+
+
+def test_plan_rejects_unsupported_groups_and_bounds_ignored_note():
+    value = plan()
+    value['reservation_groups'] = ['group']
+    with pytest.raises(resources.ResourceError) as error:
+        resources.parse_plan(value)
+    assert error.value.code == 'UNSUPPORTED_CAPABILITY'
+    value['reservation_groups'] = []
+    value['note'] = 'x' * (resources.MAX_DOCUMENT_BYTES + 1)
+    with pytest.raises(resources.ResourceError, match='byte budget'):
+        resources.parse_plan(value)
+
+
+def test_launch_never_consumes_arbitrary_iterators_as_argv():
+    def arbitrary():
+        raise AssertionError('user generator invoked')
+        yield 'bad'
+    for argv in ('abc', arbitrary()):
+        value = launch()
+        value['argv'] = argv
+        with pytest.raises(resources.ResourceError, match='argv'):
+            resources._launch(value)
+
+
+def test_agreed_public_defaults_and_deadline_are_explicit():
+    assert Take(None, None, 0).format == 'rows'
+    for name in ('ensure_present', 'inspect'):
+        parameter = inspect.signature(getattr(resources.ResourceProvider, name)).parameters['deadline']
+        assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+        assert parameter.default is inspect.Parameter.empty
+
+
+def test_validate_only_profile_uses_resource_rules_without_encoding(monkeypatch):
+    payload = json.loads(wire.encode_wire(make('KernelSpec'), type_name='KernelSpec', bounds=bounds()))['payload']
+    payload['profile']['requests']['memory_bytes'] = 0
+    def encode_forbidden(*args, **kwargs):
+        raise AssertionError('validation cannot encode')
+    monkeypatch.setattr(resources.json, 'dumps', encode_forbidden)
+    with pytest.raises(d.DataflowError, match='resource declarations'):
+        wire.validate_dataflow_record(payload, type_name='KernelSpec', bounds=bounds())
+
+
+def test_reference_error_categories_are_stable_and_history_labels_survive():
+    ref = wire.artifact_reference_fields(make('ArtifactRef'))
+    ref['digest'] = 'bad'
+    for decode in (wire.artifact_reference_from_fields, wire.decode_sink_reference):
+        with pytest.raises(d.DataflowError) as error:
+            decode(ref)
+        assert error.value.code == 'CORRUPT_ARTIFACT'
+    for value in (ref, {}):
+        with pytest.raises(d.DataflowError, match='original source') as error:
+            wire.decode_history_reference(value, 'original source')
+        assert error.value.code == 'INVALID_CONTRACT'
+    with pytest.raises(d.DataflowError):
+        wire.history_reference_list(())
+    with pytest.raises(d.DataflowError):
+        wire.history_carrier_reference({})
+
+
+def test_effect_and_write_commands_reject_unrecognized_fields_and_combinations():
+    command = make('EffectCommand')
+    payload = json.loads(wire.encode_wire(command, type_name='EffectCommand', bounds=bounds()))['payload']
+    assert wire.decode_effect_command(payload) == command
+    with pytest.raises(d.DataflowError, match='closed'):
+        wire.decode_effect_command(dict(payload, extra=True))
+    command = make('NativeJournalCommand', operation='write')
+    for change in ({'options': {'extra': 1}}, {'value_ref': make('ArtifactRef')},
+                   {'reservation': ('reservation', {})}):
+        with pytest.raises(d.DataflowError, match='write carries'):
+            replace(command, **change)
+
+
+def test_runtime_scope_requires_original_plan_digest_and_finite_attempt():
+    assert wire.runtime_scope_id('a' * 64, 1) == 'df-' + 'a' * 64
+    for plan_id, attempt in [('not a digest', 1), ('a' * 64, 2 ** 63), ('a' * 64, True)]:
+        with pytest.raises(d.DataflowError):
+            wire.runtime_scope_id(plan_id, attempt)
+
+
+def test_optional_document_limit_counts_utf8_not_codepoints():
+    options = dict(schema='demiflow.optional_document.v1', method='read',
+        input_document='中' * ((16 * 1024**2) // 3 + 1), value_document=None, arguments={})
+    with pytest.raises(d.DataflowError, match='finite wire maximum'):
+        d._optional_document_options(options)
+    options.update(input_document='valid', method=[])
+    with pytest.raises(d.DataflowError, match='closed'):
+        d._optional_document_options(options)
