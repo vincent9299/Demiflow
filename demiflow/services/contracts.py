@@ -25,8 +25,20 @@ def served_model_names(value):
 async def bounded_metadata_get(client, url, *, request_context=None):
     """Discovery/health documents are small; enforce the bound while reading."""
     import httpx
-    stream = client.stream if request_context is None else request_context
-    async with stream('GET',url) as response:
+    from sys import modules
+    module = modules.get('demiflow.operator_llm.client')
+    job_client = module is not None and type(client) is module.AsyncOperatorLLMClient
+    if request_context is not None and (type(request_context) is not ServiceRequestContext or not job_client):
+        raise TypeError('Job metadata requires its bound client and ServiceRequestContext')
+    if job_client:
+        # The original domain adapter owns transport. The caller supplies only
+        # current request context, never a send callback or a reusable permit.
+        if client._request_sender is not None and request_context is None:
+            raise TypeError('Controlled job metadata requires current request context')
+        stream = client._http_stream('GET', url, request_context=request_context)
+    else:
+        stream = client.stream('GET', url)
+    async with stream as response:
         response.raise_for_status(); raw=bytearray()
         async for chunk in response.aiter_bytes(chunk_size=65536):
             if len(raw)+len(chunk)>65536: raise ValueError('Service metadata exceeds 64 KiB')

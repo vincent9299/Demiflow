@@ -272,6 +272,10 @@ def _resident_slots(target, *, call_args=(), call_kwargs=None, task_private=Fals
             return 'function state slots exceed structural budget'
         if value is function:
             return None  # The cloned function self-reference is rebound, not serialized.
+        if name.startswith(('call:arg:', 'call:keyword:')):
+            from demiflow.operators.request_client import RequestClient
+            if type(value) is RequestClient:
+                return None  # Explicit resource, rebound before use; never checkpoint live HTTP state.
         mutable = type(value) in (list, dict)
         if not (mutable or written or attribute):
             if dependency(value):

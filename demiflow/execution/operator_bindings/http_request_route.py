@@ -28,7 +28,10 @@ class HttpRequestRoute:
             account = self.resources[name]
             if account.credential_ref is None:
                 raise _unsupported('HTTP account requires a verifiable HTTP credential')
-            value = account.credential_prefix + account.credential_ref.resolve()
+            secret = account.credential_ref.resolve()
+            if type(secret) is not str or len(secret) > 4096 - len(account.credential_prefix):
+                raise DataflowError('INVALID_CONTRACT', 'Resolved HTTP credential exceeds its bound')
+            value = account.credential_prefix + secret
             if len(value) > 4096 or any(not 32 <= ord(c) <= 126 for c in value):
                 raise DataflowError('INVALID_CONTRACT', 'Invalid resolved HTTP account credential')
             self.credentials[name] = (account.credential_header.lower(), value)
@@ -37,7 +40,10 @@ class HttpRequestRoute:
             egress = self.resources[name]
             if egress.egress_identity_kind != 'entry':
                 raise _unsupported('HTTP has no independent physical egress IP proof')
-            self.proxies[name] = resolve(egress.proxy) if egress.proxy is not None else None
+            proxy = resolve(egress.proxy) if egress.proxy is not None else None
+            if proxy is not None and (type(proxy) is not str or len(proxy) > 8192 or not proxy.isascii()):
+                raise DataflowError('INVALID_CONTRACT', 'Resolved HTTP proxy exceeds its bound')
+            self.proxies[name] = proxy
         self.credential_headers = tuple(sorted({header for header, _ in self.credentials.values()}))
 
     def _expand(self, names):

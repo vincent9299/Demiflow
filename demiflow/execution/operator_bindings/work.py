@@ -27,6 +27,17 @@ class OperatorAdapter:
 _DEFAULT_ADAPTER = OperatorAdapter()
 
 
+def bind_explicit_resources(declaration, *, spec, services, occurrence):
+    """Bind only passive explicit resources before the original user factory.
+
+    The Worker sees a neutral lifecycle owner and keeps the original business
+    state owner. Binding is cold: no loop, socket, task or grant is created here.
+    """
+    from .request_client import bind_explicit_resources as bind
+    resources = bind(declaration, spec=spec, services=services, occurrence=occurrence)
+    return (declaration, None) if resources is None else (resources.declaration, resources)
+
+
 def resolve_operator_adapter(spec: KernelSpec) -> OperatorAdapter:
     """Resolve the trusted lifecycle implementation for this sealed adapter."""
     from demiflow.execution.contracts.dataflow_kinds import PROMPT_WORK_ADAPTER, binding_adapter_for

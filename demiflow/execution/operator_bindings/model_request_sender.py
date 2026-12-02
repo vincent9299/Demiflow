@@ -5,7 +5,7 @@ cannot create quota authority, change request identities or acknowledge rows.
 """
 from contextlib import AsyncExitStack, asynccontextmanager
 from functools import partial
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.request_shares import request_origin
@@ -15,12 +15,13 @@ from .http_request_route import HttpRequestRoute
 
 
 class ModelRequestSender:
-    def __init__(self, services, occurrence, reference, concurrency):
+    def __init__(self, services, occurrence, reference, concurrency, *, select_resources=False):
         self.services, self.occurrence, self.reference = services, occurrence, reference
         self.concurrency = concurrency
         self.route = self.pool = None
         self.pending_close = set()
         self.failed_send = False
+        self.select_resources = select_resources
 
     async def start(self):
         if self.route is not None:
@@ -33,9 +34,24 @@ class ModelRequestSender:
         pool = BlockingIOPool(1, name='demiflow-model-request-control')
         try:
             control = await pool.run(journal.sender_request_control)
+            if self.select_resources:
+                # Explicit callable resources reserve fixed per-instance route
+                # workspace. Check its finite selected graph before resolving
+                # credentials or constructing any transport owner.
+                policy = control.keys.bindings.policies.get(self.reference)
+                if policy is None:
+                    raise DataflowError('FENCED', 'Request resource has no sealed policy')
+                selected = set()
+                for name in (*policy.accounts, *policy.egresses, *policy.services):
+                    resource = control.keys.bindings.resources[name]
+                    for member in resource.members if resource.kind == 'pool' else (name,):
+                        selected.add(member)
+                        if len(selected) > 32:
+                            raise DataflowError('BUDGET_EXCEEDED', 'Explicit HTTP route exceeds 32 selected resources')
             access = SenderRequestAccess(check_active,
                 partial(journal.request_quota_shares, self.occurrence), journal.return_quota_shares)
-            route = HttpRequestRoute(control, access, self.reference, adaptive=True, select_resources=False)
+            route = HttpRequestRoute(control, access, self.reference, adaptive=True,
+                                     select_resources=self.select_resources)
             control.attach(desired_concurrency=self.concurrency)
         except BaseException:
             await pool.aclose()
@@ -49,23 +65,30 @@ class ModelRequestSender:
         from demiflow.inference import resolve_request_gate
         return resolve_request_gate(policy=dict(policy), gate=None, concurrency=self.concurrency)
 
-    def _identity(self, request, selection=None):
+    def request_context(self, *, gate, deadline):
+        from demiflow.services.contracts import ServiceRequestContext
+        if self.route is None:
+            raise DataflowError('FENCED', 'Request sender has no current work binding')
+        return ServiceRequestContext(self.reference, self.route.control.keys.bindings,
+                                     gate, deadline, self.route.access.check_active)
+
+    def _identity(self, request, selection=None, *, proxy=None):
         route = self.route
         headers = {name.lower(): value for name, value in request.headers.items()}
         credential_names = set(route.credential_headers)
-        known_auth = {'authorization', 'proxy-authorization', 'api-key', 'x-api-key', 'x-goog-api-key'}
+        known_auth = {'authorization', 'proxy-authorization', 'api-key', 'x-api-key', 'x-goog-api-key', 'cookie'}
         url = urlsplit(str(request.url))
         return route.for_request({
-            'origin': request_origin(str(request.url), endpoint=True), 'path': url.path or '/',
+            'origin': request_origin(urlunsplit((url.scheme, url.netloc, '', '', ''))), 'path': url.path or '/',
             'credentials': {name: headers[name] for name in credential_names if name in headers},
             'other_auth': bool((known_auth - credential_names) & headers.keys() or url.username or url.password),
-            'interface': None, 'proxy': None,
+            'interface': None, 'proxy': proxy,
         }, resource_id=getattr(selection, 'resource_id', None))[0]
 
     @asynccontextmanager
     async def stream(self, client, method, url, *, timeout, select=None, rewrite=None,
                      detached=False, before_send=None, prepare_send=None, observations=None, sample_rows=None,
-                     gate=None, **kwargs):
+                     gate=None, request_context=None, route_proxy=None, **kwargs):
         """Wait outside the service slot, admit, send, then release after real close.
 
         select is the original model service context. rewrite receives its actual
@@ -81,9 +104,14 @@ class ModelRequestSender:
             route = self.route
             deadline = asyncio.get_running_loop().time() + timeout
             from demiflow.services.contracts import ServiceRequestContext
-            context = ServiceRequestContext(self.reference, route.control.keys.bindings,
-                gate, deadline, route.access.check_active)
+            context = request_context or self.request_context(gate=gate, deadline=deadline)
+            if (type(context) is not ServiceRequestContext or context.policy_ref != self.reference
+                    or context.bindings is not route.control.keys.bindings or context.gate is not gate):
+                raise DataflowError('FENCED', 'Request context differs from the original bound sender')
+            if context.deadline is not None:
+                deadline = min(deadline, context.deadline)
             while True:
+                route.access.check_active()
                 context.check_active()
                 if gate is not None:
                     await gate.wait_ready(deadline=deadline)
@@ -98,7 +126,7 @@ class ModelRequestSender:
                     actual_kwargs = {**kwargs, **(prepare_send() if prepare_send is not None else {})}
                     request = (httpx.Request(method, actual_url, **actual_kwargs) if detached
                                else client.build_request(method, actual_url, **actual_kwargs))
-                    selected = self._identity(request, endpoint)
+                    selected = self._identity(request, endpoint, proxy=route_proxy)
                     # Selection may have awaited another member's local slot.
                     # Recheck before spending shared capacity; on failure exit
                     # this slot before observing local readiness again.
@@ -118,11 +146,16 @@ class ModelRequestSender:
                                 if not entered:
                                     raise DataflowError('INVALID_CONTRACT', 'Local request admission changed without yielding')
                             if before_send is not None:
-                                before_send()
+                                import inspect
+                                admitted = before_send()
+                                if inspect.isawaitable(admitted):
+                                    await admitted
+                                route.access.check_active()
                             from .request_diagnostics import request_sample
                             count = sample_rows() if callable(sample_rows) else sample_rows
                             sample = stack.enter_context(request_sample(observations, count)) if count is not None else None
-                            # No await between the original permit and actual send.
+                            # Internal necessary accounting, when present, has
+                            # completed under both original admission controls.
                             request_started = True
                             response = await client.send(request, stream=True, auth=None, follow_redirects=False)
                             if sample is not None:

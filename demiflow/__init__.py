@@ -7,6 +7,7 @@ __all__ = [
     "PipelineProgram",
     "ResourceAPI",
     "AdmissionQuotaReader",
+    "RequestClient",
     "data",
     "Dataset",
     "MaterializedDataset",
@@ -39,6 +40,7 @@ __all__ = [
 _EXPORTS = {
     **{name: (".pipeline", name) for name in ("Pipeline", "PipelineProgram", "ResourceAPI")},
     "AdmissionQuotaReader": ('demiflow.operators.admission', "AdmissionQuotaReader"),
+    "RequestClient": ('demiflow.operators.request_client', "RequestClient"),
     "data": (".data", None),
     **{name: (".data", name) for name in (
         "Dataset", "MaterializedDataset", "Datasource", "Datasink", "ReadTask",

@@ -621,7 +621,7 @@ class AsyncOperatorLLMClient:
         if self.options.get('verify_model') and not self.checked and self.model.deployment is None:
             async with self._verification_lock:
                 if not self.checked:
-                    response=await bounded_metadata_get(self.client,self.base+'/models', request_context=self._http_stream)
+                    response=await bounded_metadata_get(self,self.base+'/models', request_context=self._metadata_request_context())
                     names=served_model_names(response.json())
                     matched = (self.model.name in names if self.options['verify_model'] == 'listed'
                                else names == [self.model.name])
@@ -678,7 +678,7 @@ class AsyncOperatorLLMClient:
                 if self.options.get('verify_model') and not self.checked and self.model.deployment is not None and not use_batch:
                     async with self._verification_lock:
                         if not self.checked:
-                            check = await bounded_metadata_get(self.client,(transport_base or self.base).rstrip('/')+'/models', request_context=self._http_stream)
+                            check = await bounded_metadata_get(self,(transport_base or self.base).rstrip('/')+'/models', request_context=self._metadata_request_context())
                             check.raise_for_status()
                             names = served_model_names(check.json())
                             if (self.model.name not in names if self.options['verify_model']=='listed'
@@ -949,9 +949,21 @@ class AsyncOperatorLLMClient:
 
     from contextlib import asynccontextmanager
 
+    def _metadata_request_context(self):
+        if self._request_sender is None:
+            return None
+        import asyncio
+        from demiflow.execution.kernels.async_instance import CALLBACK_DEADLINE
+        deadline = asyncio.get_running_loop().time() + self.options.get('timeout_s', 120)
+        current = CALLBACK_DEADLINE.get()
+        if current is not None:
+            deadline = min(deadline, current)
+        return self._request_sender.request_context(gate=self._request_gate, deadline=deadline)
+
     @asynccontextmanager
     async def _http_stream(self, method, url, *, service=True, detached=False, before_send=None,
-                           prepare_send=None, select_service=False, check_endpoint=None, sample_rows=None, **kwargs):
+                           prepare_send=None, select_service=False, check_endpoint=None, sample_rows=None,
+                           request_context=None, **kwargs):
         def rewrite(endpoint):
             from demiflow.services.contracts import ServiceSelection
             if isinstance(endpoint, ServiceSelection):
@@ -967,6 +979,8 @@ class AsyncOperatorLLMClient:
                 check_endpoint(actual)
             return actual
         if self._request_sender is None:
+            if request_context is not None:
+                raise ValueError('Job request context requires the original controlled sender')
             import httpx
             from contextlib import AsyncExitStack
             async with AsyncExitStack() as stack:
@@ -992,6 +1006,7 @@ class AsyncOperatorLLMClient:
         async with self._request_sender.stream(self.client, method, url,
                 timeout=self.options.get('timeout_s', 120), detached=detached,
                 gate=self._request_gate,
+                request_context=request_context,
                 select=self.transport_context if service else None, rewrite=rewrite,
                 before_send=before_send, prepare_send=prepare_send, observations=self._diagnostics,
                 sample_rows=sample_rows, **kwargs) as response:

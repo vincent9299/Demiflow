@@ -187,6 +187,12 @@ def _local_read_roots(value):
         return False
 
 
+def _explicit_request_resources(value):
+    return (_mapping(value) and value.keys() == {'policy_refs', 'count'}
+            and _policy_refs(value['policy_refs']) and type(value['count']) is int
+            and len(value['policy_refs']) <= value['count'] <= 32)
+
+
 COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
     _key('fixed_dataset_source', 'capture', fixed_dataset_source,
          'passive complete source reference capability; snapshot/version proof is separate'),
@@ -197,6 +203,8 @@ COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
     _key('resource_budget', 'lowering', _mapping, 'sealed cumulative sender admission'),
     _key('request_policy_ref', 'lowering', _text, 'declared request policy of the authenticated sender occurrence'),
     _key('request_policy_refs', 'lowering', _policy_refs, 'canonical bounded policies of one authenticated sender occurrence'),
+    _key('explicit_request_resources', 'lowering', _explicit_request_resources,
+         'passive original callable HTTP resource declarations, copied and bound per instance'),
     _key('material_output', 'lowering', _true, 'trusted adapter emits the common material sidecar'),
     _key('occurrence_id', 'capture', _text, 'the occurrence this kernel was captured as; equals the node identity'),
     _key('execution_contract', 'lowering', _mapping, 'sealed operator execution capabilities'),
@@ -260,7 +268,7 @@ COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
 STREAM_KEYS = frozenset({'streaming_map', 'concurrency', 'callable_scope', 'execution', 'queue_depth', 'catch',
                          'row_result', 'hard_timeout', 'node_concurrency', 'concurrency_group'})
 CONTROL_KEYS = frozenset({'concurrency', 'node_concurrency', 'concurrency_group', 'control_declaration_id'})
-VARIANT_KEYS = frozenset({'resource_budget', 'request_policy_ref', 'request_policy_refs'})
+VARIANT_KEYS = frozenset({'resource_budget', 'request_policy_ref', 'request_policy_refs', 'explicit_request_resources'})
 GRAPH_MARKS = frozenset({'graph_route', 'graph_reader', 'graph_observe', 'graph_private_tag', 'graph_literal_prefix'})
 SHARED_KEYS = frozenset({'actor_binding_version', 'actor_recovery_rows', 'shared_actor', 'shared_auxiliary_state'})
 

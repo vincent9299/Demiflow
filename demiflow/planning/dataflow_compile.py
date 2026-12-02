@@ -258,6 +258,8 @@ def _with_operator_facts(kernel, *, operation=None, facts=None):
 
     fields, effect = operator_execution_fields(kernel, operation=operation, facts=facts)
     configuration = {**_plain(kernel.configuration), **fields}
+    if 'request_policy_refs' in fields:
+        configuration.pop('request_policy_ref', None)
     if operation is not None and hasattr(operation, '_execution_token'):
         options = getattr(operation, 'stream_options', None) or operation
         from demiflow.execution.contracts.dataflow import ExecutionLimits
@@ -309,8 +311,10 @@ def compile_kernel_spec(
 
     facts = describe_operator(operation, bounds=bounds)
     if type(operation) is ops.MapBatchesOp and operation.request_policy is not None:
-        raise _error('UNSUPPORTED_CAPABILITY',
-                     'Ordinary batch callback has no controlled actual-send adapter for request_policy')
+        resources = facts.get('explicit_request_resources')
+        if resources is None or operation.request_policy not in resources['policy_refs']:
+            raise _error('UNSUPPORTED_CAPABILITY',
+                         'Ordinary batch request_policy requires its explicit controlled RequestClient resource')
     # A recognised model declaration is lowered by the function registered for it,
     # and a kind that registers its own lowering is lowered by that function. Both
     # are resolved from their registered symbols; neither module is named here.

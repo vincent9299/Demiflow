@@ -436,12 +436,20 @@ def describe_operator(operation, *, bounds=None, projection='execution', describ
     from demiflow.execution.operator_bindings.dataflow_model_media import declaration_driver_workspace
     from demiflow.operator_llm.response_records import declaration_record_facts
     record_facts = declaration_record_facts(declaration)
+    from demiflow.execution.operator_bindings.request_client import request_client_facts, request_resource_bytes
+    resource_refs, resource_count = request_client_facts(callable_spec)
+    concurrency = getattr(getattr(operation, 'stream_options', None) or operation, 'concurrency', 1)
+    resource_bytes = request_resource_bytes(count=resource_count, concurrency=concurrency,
+                                            row_bytes=bounds.max_row_bytes)
     return dict(declaration=declaration, model=model, variant=variant, state=state, ownership=ownership,
                 prompt_residency=prompt_residency_declared(declaration),
                 request_budgets=declaration_budgets(declaration),
                 driver_model_configuration=offline_driver_configuration(declaration),
                 driver_workspace_bytes=declaration_driver_workspace(declaration, bounds),
-                response_record_facts=record_facts, additional_instance_bytes=record_facts[0])
+                explicit_request_resources=({'policy_refs': list(resource_refs), 'count': resource_count}
+                                            if resource_count else None),
+                request_resource_bytes=resource_bytes,
+                response_record_facts=record_facts, additional_instance_bytes=record_facts[0] + resource_bytes)
 
 
 def _effect(spec, operation, ordinary_fetch, verified_read=False):
@@ -523,6 +531,8 @@ def operator_execution_fields(spec, *, operation=None, facts=None):
              or kind == 'WriteOp' and spec.configuration.get('commit_scope') == 'batch')
     field_only = kind in {'SelectColumnsOp', 'DropColumnsOp', 'RenameColumnsOp'}
     effect = _effect(spec, operation, fetch, variant is not None and variant.name == 'verified_read')
+    if facts.get('explicit_request_resources'):
+        effect = 'unknown_replay_forbidden'
     state_owner = 'none'
     if spec.state != 'none':
         state_owner = 'partition' if facts.get('ownership') == 'partitionable' else 'semantic_owner'
@@ -547,6 +557,15 @@ def operator_execution_fields(spec, *, operation=None, facts=None):
         contract['business_wait'] = business_wait
     ordered = kind in {'SortOp', 'WriteOp'} or kind == 'union' and spec.configuration.get('ordered', False)
     fields = dict(execution_contract=contract, ordered_output=ordered, binding_adapter=adapter)
+    resources = facts.get('explicit_request_resources')
+    if resources is not None:
+        from demiflow.execution.contracts.request_shares import request_policy_ref_set
+        prior = spec.configuration.get('request_policy_refs', ())
+        single = spec.configuration.get('request_policy_ref')
+        refs = request_policy_ref_set(tuple(sorted(set(resources['policy_refs']) | set(prior)
+                                                  | ({single} if single is not None else set()))))
+        fields['explicit_request_resources'] = resources
+        fields['request_policy_refs'] = list(refs)
     if kind == 'prompt' and spec.configuration.get('response_format') == 'image':
         fields['material_output'] = True
     if facts.get('driver_workspace_bytes'):
@@ -560,7 +579,7 @@ def operator_execution_fields(spec, *, operation=None, facts=None):
         from demiflow.execution.contracts.dataflow_codec import _json_config
         fields['options'] = {**_json_config(spec.configuration.get('options', {})),
                              'response_records': record_options}
-    instance_bytes = operator_instance_resident_bytes(operation) + record_bytes
+    instance_bytes = operator_instance_resident_bytes(operation) + record_bytes + facts.get('request_resource_bytes', 0)
     if instance_bytes:
         fields['instance_resident_bytes'] = instance_bytes
     fetch_declaration = _ordinary_fetch_declaration(operation)
