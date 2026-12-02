@@ -154,6 +154,24 @@ def colocate_shared_actors(graph, stages, *, bounds, hosts, source_domains=None)
                         and not config.get('shared_auxiliary_state', False)):
                     resident -= stage.state_bytes
                     state_bytes -= stage.state_bytes
+        # Every member grant includes the fixed instance bytes of the one shared
+        # instance (e.g. its explicit resources). That instance exists once, as
+        # instance_residency counts it when the final layout is bound.
+        instance_owners = {}
+        for stage in members:
+            for occ in stage.occurrences:
+                config = by_occ[occ].kernel.configuration
+                binding = shared_binding(config, occ)
+                amount = config.get('instance_resident_bytes', 0)
+                if binding is None or not amount:
+                    continue
+                owner = binding['owner']
+                if owner not in instance_owners:
+                    instance_owners[owner] = amount
+                elif instance_owners[owner] != amount:
+                    raise DataflowError('INVALID_CONTRACT', 'Shared instance residency facts disagree')
+                else:
+                    resident -= amount
         if resident > bounds.max_resident_bytes - max(1, min(bounds.max_control_bytes, bounds.max_resident_bytes // 8)) or not any(
                 cpu <= h.logical_resources.get('cpu_millis', h.logical_resources.get('cpu', 0)*1000)
                 and resident <= h.logical_resources.get('memory_bytes', 0) for h in _source_hosts(hosts, selected, source_domains)):

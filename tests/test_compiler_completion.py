@@ -117,3 +117,49 @@ def test_seal_validation_rejects_progress_without_declarations(monkeypatch):
         residency=SimpleNamespace(execution_progress={'cohort': {'decl': 1}}, execution_group_progress={}))
     with pytest.raises(DataflowError):
         dataflow_place._validate_execution_progress(None, physical)
+
+
+def _shared_stage(stage_id, occurrence, *, memory, state=0):
+    from dataclasses import make_dataclass
+    from demiflow.resources.contracts import ResourceProfile
+    Stage = make_dataclass('Stage', ['stage_id', 'occurrences', 'partitions', 'replica_min', 'profile', 'resident_bytes',
+                                     'state_bytes', 'output_bytes', 'kernel_refs', ('replica_target', int, 1), ('replica_max', int, 1)])
+    return Stage(stage_id=stage_id, occurrences=(occurrence,), partitions=(stage_id + '-p0',), replica_min=1,
+        profile=ResourceProfile(requests={'cpu_millis': 1000, 'memory_bytes': memory}), resident_bytes=memory,
+        state_bytes=state, output_bytes=0, kernel_refs=())
+
+
+def _shared_graph(instance_bytes):
+    from types import SimpleNamespace
+    binding = {'owner': 'a', 'members': ['a', 'b'], 'state_owner': 'b'}
+    node = lambda occ: SimpleNamespace(occurrence_id=occ, kernel=SimpleNamespace(
+        configuration={'shared_actor': binding, 'instance_resident_bytes': instance_bytes}, inputs=()))
+    return SimpleNamespace(nodes=(node('a'), node('b')), edges=(SimpleNamespace(producer='a', consumer='b'),))
+
+
+def test_shared_actor_instance_bytes_count_once():
+    """Two members of one shared instance: its fixed instance bytes are granted once, windows still add."""
+    from types import SimpleNamespace
+    from demiflow.planning.dataflow_shared import colocate_shared_actors
+    MiB = 1024 ** 2
+    host = SimpleNamespace(host_id='h', logical_resources={'cpu_millis': 8000, 'memory_bytes': 4096 * MiB},
+                           source_domains=(), isolation_capabilities=())
+    bounds = SimpleNamespace(max_resident_bytes=256 * MiB, max_control_bytes=64 * MiB)
+    stages = (_shared_stage('s-a', 'a', memory=120 * MiB), _shared_stage('s-b', 'b', memory=120 * MiB))
+    merged, = colocate_shared_actors(_shared_graph(40 * MiB), stages, bounds=bounds, hosts=(host,))
+    # 120 + 120 - 40 (one instance) = 200 MiB <= 256 - 32 control; previously 240 MiB was refused.
+    assert merged.resident_bytes == 200 * MiB and merged.profile.requests['memory_bytes'] == 200 * MiB
+    assert merged.occurrences == ('a', 'b')
+
+
+def test_shared_actor_window_overflow_still_refused():
+    from types import SimpleNamespace
+    from demiflow.planning.dataflow_shared import colocate_shared_actors
+    MiB = 1024 ** 2
+    host = SimpleNamespace(host_id='h', logical_resources={'cpu_millis': 8000, 'memory_bytes': 4096 * MiB},
+                           source_domains=(), isolation_capabilities=())
+    bounds = SimpleNamespace(max_resident_bytes=256 * MiB, max_control_bytes=64 * MiB)
+    stages = (_shared_stage('s-a', 'a', memory=140 * MiB), _shared_stage('s-b', 'b', memory=140 * MiB))
+    with pytest.raises(DataflowError) as refused:   # 140 + 140 - 40 = 240 MiB > 224 MiB
+        colocate_shared_actors(_shared_graph(40 * MiB), stages, bounds=bounds, hosts=(host,))
+    assert refused.value.code == 'BUDGET_EXCEEDED'
