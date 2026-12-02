@@ -415,12 +415,17 @@ class LogicalPlan:
 
 def normalize_bound_inputs(inputs: Mapping[str, str] | Sequence[str]) -> Mapping[str, str]:
     if isinstance(inputs, Mapping):
-        normalized = {str(k): str(v) for k, v in inputs.items()}
+        normalized = dict(inputs)
     elif isinstance(inputs, Sequence) and not isinstance(inputs, (str, bytes, bytearray)):
-        normalized = {str(name): str(name) for name in inputs}
+        if any(type(name) is not str or not name for name in inputs):
+            raise TypeError('Dataset.map input fields must be nonempty strings')
+        if len(set(inputs)) != len(inputs):
+            raise ValueError('Dataset.map input fields must be unique')
+        normalized = {name: name for name in inputs}
     else:
         raise TypeError("Dataset.map inputs must be a mapping or sequence of field names")
-    if not normalized or any(not k or not v for k, v in normalized.items()):
+    if not normalized or any(type(k) is not str or type(v) is not str or not k or not v
+                             for k, v in normalized.items()):
         raise TypeError("Dataset.map field-bound inputs must be non-empty")
     return normalized
 
@@ -428,9 +433,14 @@ def normalize_bound_inputs(inputs: Mapping[str, str] | Sequence[str]) -> Mapping
 def normalize_outputs(outputs: Optional[Mapping[str, str]]) -> Optional[Mapping[str, str]]:
     if outputs is None:
         return None
-    normalized = {str(k): str(v) for k, v in outputs.items()}
-    if not normalized or any(not k or not v for k, v in normalized.items()):
+    if not isinstance(outputs, Mapping):
+        raise TypeError('Dataset.map outputs must be a mapping')
+    normalized = dict(outputs)
+    if not normalized or any(type(k) is not str or type(v) is not str or not k or not v
+                             for k, v in normalized.items()):
         raise TypeError("Dataset.map outputs must be a non-empty mapping")
+    if len(set(normalized.values())) != len(normalized):
+        raise ValueError('Dataset.map output fields must be unique')
     return normalized
 
 
@@ -470,16 +480,10 @@ class BoundCallable:
         if self._validation is not None:
             self._validation.inputs(args, kwargs)
         result = self._fn(*args, **kwargs)
-        options = self._operation.stream_options
-        if options is not None and inspect.isawaitable(result):
-            if options.row_result == 'mapping':
-                async def project_completed():
-                    return self._project(row, await result)
-
-                return project_completed()
-            if inspect.iscoroutine(result):
-                result.close()
-            raise TypeError('sealed synchronous map callable returned an awaitable')
+        if inspect.isawaitable(result):
+            async def project_completed():
+                return self._project(row, await result)
+            return project_completed()
         return self._project(row, result)
 
     def _project(self, row, result):
@@ -500,15 +504,9 @@ class BoundCallable:
                     )
                 updates[row_field] = result[result_key]
             return {**row, **updates}
-        if self._operation.stream_options is not None and self._operation.stream_options.row_result == 'mapping':
-            if not isinstance(result, Mapping):
-                raise TypeError(f'{self._operation.callable.name}: field-bound map must return a mapping row')
-            return dict(result)
-        if result is not None:
-            raise TypeError(
-                f"{self._operation.callable.name}: field-bound map without output(s) must return None"
-            )
-        return dict(row)
+        if not isinstance(result, Mapping):
+            raise TypeError(f'{self._operation.callable.name}: field-bound map must return a mapping row')
+        return dict(result)
 
 
 class StandardCallable:
@@ -526,7 +524,7 @@ class StandardCallable:
             self._validation.inputs(args, kwargs)
         result = self._fn(*args, **kwargs)
         if self._validation is not None:
-            if self._spec.runtime_contract.get('awaitable') and inspect.isawaitable(result):
+            if inspect.isawaitable(result):
                 async def checked_result():
                     value = await result
                     return self._validation.output(value)

@@ -68,7 +68,7 @@ def dataset_executor_scope(executor):
     from demiflow.execution.pipeline.run_context import current_run
     run = current_run()
     if run is not None:
-        executor.bind_declaration_scope(run.ref)
+        executor.bind_declaration_scope(run.ref, execution_binding=run.execution_binding)
     return _use_executor(executor)
 
 

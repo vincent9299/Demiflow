@@ -73,6 +73,14 @@ class IterBatches(_DatasetAction):
     normalized_format: str
     drop_last: bool
 
+    def __post_init__(self):
+        if type(self.prefetch_batches) is not int or self.prefetch_batches < 0:
+            raise ValueError('iter_batches prefetch_batches must be a nonnegative integer')
+        if self.batch_size is not None and (type(self.batch_size) is not int or self.batch_size <= 0):
+            raise ValueError('iter_batches batch_size must be a positive integer or None')
+        if type(self.drop_last) is not bool:
+            raise TypeError('iter_batches drop_last must be a bool')
+
 
 @dataclass(frozen=True)
 class Run(_DatasetAction):

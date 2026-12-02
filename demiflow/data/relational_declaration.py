@@ -35,6 +35,9 @@ def compose_keyed_source(
 ) -> KeyedSource:
     reject_streaming_map_options(left.plan, 'local relational')
     if right is not None:
+        from .execution_contract import same_declaration_scope
+        if not same_declaration_scope(left.executor, right.executor):
+            raise ValueError('relational inputs require the same execution scope')
         reject_streaming_map_options(right.plan, 'local relational')
     fields = tuple(keys(on))
     rfields = tuple(keys(right_on or on))

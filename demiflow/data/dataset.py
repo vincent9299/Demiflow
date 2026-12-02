@@ -141,13 +141,15 @@ class Dataset:
         """
         from ..data.sources import PlanInput
         from .relational_declaration import compose_keyed_source
+        if not isinstance(other, Dataset):
+            raise TypeError('join requires another Dataset')
         source = compose_keyed_source(
             PlanInput(self._source, self._plan, self._executor), 'join', on,
             right=PlanInput(other._source, other._plan, other._executor) if other is not None else None,
             right_on=right_on,
             how=how, suffix=suffix, chunk_bytes=chunk_bytes,
         )
-        return Dataset(source, LogicalPlan(), self._executor)
+        return Dataset(source, LogicalPlan(), self._executor, self._stages + other._stages)
 
     @_flow_api('reduce', datasets=('self',), callable='reducer', version=2)
     def reduce_by_key(self, on, reducer, *, initial=None, chunk_bytes=32*1024*1024, fn_kwargs=None):
@@ -168,25 +170,20 @@ class Dataset:
             PlanInput(self._source, self._plan, self._executor), 'reduce', on,
             reducer=reducer, initial=initial, chunk_bytes=chunk_bytes, reducer_kwargs=fn_kwargs,
         )
-        return Dataset(source, LogicalPlan(), self._executor)
+        return Dataset(source, LogicalPlan(), self._executor, self._stages)
 
     def exclude_keys(self, other, *, on):
-        """Exclude matching keys from a Lance scan, retaining scan order.
+        """Return left rows with no matching key in the other Dataset.
 
-        Only keys and internal row IDs enter the managed native relation. Read
-        surviving payloads from the same pinned snapshot in bounded batches.
         Duplicate left rows survive independently; null keys do not match.
-        This requires an untransformed read_lance scan without SQL projection;
-        put row transforms after this filter. It does not collect a Python set
-        of all keys or materialize the payload into a join/sort scratch table.
+        The planner may use fixed key positions when the source proves that
+        capability. Other inputs use the bounded native anti join. Output order
+        is unspecified; neither path collects an unbounded Python key set.
         """
-        from .sources import LanceSource
-        from ..lance.model import LanceScanSpec
         from .relational_declaration import keys, compose_keyed_source
         from ..data.sources import PlanInput
-        if (not isinstance(self._source,LanceSource) or not isinstance(self._source.query,LanceScanSpec)
-                or self._plan.operations or self._source.query.projection or self._source.native_options is not None):
-            raise ValueError('exclude_keys requires an untransformed read_lance scan without projection/native options')
+        if not isinstance(other, Dataset):
+            raise TypeError('exclude_keys requires another Dataset')
         fields=keys(on)
         if not fields or len(set(fields))!=len(fields) or any(not isinstance(k,str) or not k or k=='_rowid' for k in fields):
             raise ValueError('exclude_keys requires distinct nonempty key names excluding _rowid')
@@ -195,7 +192,7 @@ class Dataset:
             PlanInput(self._source, self._plan, self._executor), 'exclude_keys', fields,
             right=PlanInput(right._source, right._plan, right._executor), how='anti',
         )
-        return Dataset(source, LogicalPlan(), self._executor)
+        return Dataset(source, LogicalPlan(), self._executor, self._stages + other._stages)
 
     @_flow_api('group_batches', datasets=('self',),
                normalize=_flow_grouping.normalize_grouping, analyze=_flow_grouping.analyze_grouping)
@@ -240,7 +237,7 @@ class Dataset:
             PlanInput(self._source, self._plan, self._executor), 'groups', on,
             max_rows=max_rows, output=output, chunk_bytes=chunk_bytes,
         )
-        return Dataset(source, LogicalPlan(), self._executor)
+        return Dataset(source, LogicalPlan(), self._executor, self._stages)
 
     @_flow_api('lookup', datasets=('self',), execution='stream', effects=('read_table',),
                normalize=_normalize_lookup, resource_references=_lookup_resources, analyze=_analyze_lookup,
@@ -427,8 +424,8 @@ class Dataset:
                 raise TypeError("Dataset.map accepts either output or outputs, not both")
             normalized_inputs = normalize_bound_inputs(inputs)
             normalized_outputs = normalize_outputs(outputs)
-            normalized_output = str(output) if output is not None else None
-            if normalized_output == "":
+            normalized_output = output
+            if normalized_output is not None and (type(normalized_output) is not str or not normalized_output):
                 raise TypeError("Dataset.map output must be non-empty")
             validate_bound_signature(spec, normalized_inputs)
             operation = BoundMapOp(
@@ -1169,11 +1166,11 @@ class Dataset:
     @_flow_api("limit", datasets=("self",))
     def limit(self, limit: int) -> "Dataset":
         """Append an early-stop limit; Local stops upstream iteration promptly."""
-        value = int(limit)
-        if value < 0:
+        value = limit
+        if type(value) is not int or value < 0:
             raise ValueError("Dataset.limit requires a non-negative limit")
         return Dataset(
-            self._source, self._plan.append(LimitOp(value)), self._executor,
+            self._source, self._plan.append(LimitOp(value)), self._executor, self._stages,
         )
 
     @_flow_api("project", datasets=("self",))
@@ -1206,11 +1203,10 @@ class Dataset:
     ) -> "Dataset":
         """Append a lazy transform that renames columns using a mapping or aligned name sequence."""
         if isinstance(names, Mapping):
-            normalized: tuple[str, ...] | Mapping[str, str] = {
-                str(old): str(new) for old, new in names.items()
-            }
+            normalized: tuple[str, ...] | Mapping[str, str] = dict(names)
             if not normalized or any(
-                not old or not new for old, new in normalized.items()
+                type(old) is not str or type(new) is not str or not old or not new
+                for old, new in normalized.items()
             ):
                 raise ValueError(
                     "Dataset.rename_columns requires non-empty names"
@@ -1220,7 +1216,22 @@ class Dataset:
                     "Dataset.rename_columns target names must be unique"
                 )
         else:
+            if isinstance(names, (str, bytes)):
+                raise TypeError('Dataset.rename_columns requires a mapping or name sequence')
             normalized = _columns(tuple(names), "Dataset.rename_columns")
+        schema = self.schema()
+        if schema is not None:
+            fields = tuple(schema.names)
+            if isinstance(normalized, Mapping):
+                if set(normalized) - set(fields):
+                    raise ValueError('Dataset.rename_columns names an unknown input column')
+                result = tuple(normalized.get(name, name) for name in fields)
+            else:
+                if len(normalized) != len(fields):
+                    raise ValueError('Dataset.rename_columns needs one name per input column')
+                result = normalized
+            if len(set(result)) != len(result):
+                raise ValueError('Dataset.rename_columns collides with an input column')
         operation = RenameColumnsOp(normalized)
         return Dataset(self._source, self._plan.append(operation), self._executor, self._stages)
 
@@ -1239,7 +1250,7 @@ class Dataset:
         return Dataset(
             self._source,
             self._plan.append(RandomSampleOp(value, seed)),
-            self._executor,
+            self._executor, self._stages,
         )
 
     @_flow_api("sort", datasets=("self",))
@@ -1263,9 +1274,10 @@ class Dataset:
             )
         normalized_boundaries = None
         if boundaries is not None:
+            import math
             normalized_boundaries = tuple(boundaries)
             if any(
-                isinstance(item, bool) or not isinstance(item, (int, float))
+                isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(item)
                 for item in normalized_boundaries
             ):
                 raise TypeError("Dataset.sort boundaries must be numeric")
@@ -1274,7 +1286,7 @@ class Dataset:
             self._plan.append(SortOp(
                 keys, normalized_descending, normalized_boundaries,
             )),
-            self._executor,
+            self._executor, self._stages,
         )
 
     @_flow_api("repartition", datasets=("self",))
@@ -1290,15 +1302,17 @@ class Dataset:
                 "Dataset.repartition requires exactly one of num_blocks or "
                 "target_num_rows_per_block"
             )
-        if num_blocks is not None and int(num_blocks) <= 0:
+        if num_blocks is not None and (type(num_blocks) is not int or num_blocks <= 0):
             raise ValueError("Dataset.repartition num_blocks must be positive")
         if (
             target_num_rows_per_block is not None
-            and int(target_num_rows_per_block) <= 0
+            and (type(target_num_rows_per_block) is not int or target_num_rows_per_block <= 0)
         ):
             raise ValueError(
                 "Dataset.repartition target_num_rows_per_block must be positive"
             )
+        if type(shuffle) is not bool or type(sort) is not bool:
+            raise TypeError('Dataset.repartition shuffle and sort must be bools')
         normalized_keys = None if keys is None else _columns(
             tuple(keys), "Dataset.repartition keys",
         )
@@ -1310,7 +1324,7 @@ class Dataset:
                 else int(target_num_rows_per_block),
                 bool(shuffle), normalized_keys, bool(sort),
             )),
-            self._executor,
+            self._executor, self._stages,
         )
 
     @_flow_api("shuffle", datasets=("self",))
@@ -1320,7 +1334,7 @@ class Dataset:
     ) -> "Dataset":
         """Append a global random shuffle planned by the unified engine."""
         normalized_seed = _optional_seed(seed, "Dataset.random_shuffle")
-        if num_blocks is not None and int(num_blocks) <= 0:
+        if num_blocks is not None and (type(num_blocks) is not int or num_blocks <= 0):
             raise ValueError("Dataset.random_shuffle num_blocks must be positive")
         return Dataset(
             self._source,
@@ -1328,7 +1342,7 @@ class Dataset:
                 normalized_seed,
                 None if num_blocks is None else int(num_blocks),
             )),
-            self._executor,
+            self._executor, self._stages,
         )
 
     @_flow_api("block_order", datasets=("self",))
@@ -1341,7 +1355,7 @@ class Dataset:
             self._plan.append(RandomizeBlockOrderOp(
                 _optional_seed(seed, "Dataset.randomize_block_order"),
             )),
-            self._executor,
+            self._executor, self._stages,
         )
 
     @_flow_api("materialize", datasets=("self",), effects=("materialize",), execution="bridge")
@@ -1418,7 +1432,8 @@ class Dataset:
         **kwargs: Any,
     ) -> Dataset:
         if on is None:
-            on = self._static_columns()
+            schema = self.schema()
+            on = tuple(schema.names) if schema is not None else None
             if on is None:
                 raise ValueError("Aggregate input columns are unknown. Pass explicit column names in on.")
         columns = _columns(on, "Dataset aggregation")
@@ -1484,8 +1499,8 @@ class Dataset:
         drop_last: bool = False,
     ) -> Iterable[Any]:
         """Execute and consume bounded blocks with executor-native batch formats."""
-        size = None if batch_size is None else int(batch_size)
-        if size is not None and size <= 0:
+        size = batch_size
+        if size is not None and (type(size) is not int or size <= 0):
             raise ValueError("Dataset.iter_batches batch_size must be positive or None")
         normalized_format = _batch_format(batch_format)
         return self._executor.execute(_actions.IterBatches(
@@ -1553,10 +1568,21 @@ class MaterializedDataset(Dataset):
         release()
 
     def __enter__(self):
+        handle = self._source.handle
+        check = getattr(handle, 'check_open', None) or getattr(handle, '_check_open', None)
+        if check is None:
+            raise NotImplementedError('This materialized handle cannot prove it is open')
+        check()
         return self
 
-    def __exit__(self, *_):
-        self.release()
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            self.release()
+        except BaseException as cleanup:
+            if exc is None:
+                raise
+            if cleanup is not exc:
+                exc.add_note('Materialized result release also failed: ' + str(cleanup))
 
 
 def _write_options(options, filesystem, backend_options):

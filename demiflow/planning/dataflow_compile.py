@@ -711,11 +711,17 @@ class _Capture:
     def _capture_relational(self, source: SourcePlan, path: tuple[str, ...]) -> int:
         bindings = expand_relational_inputs(source, path=path, bounds=self.bounds)
         kind = _source_kind(source)
+        fixed_exclusion = None
+        if kind == 'exclude_keys':
+            from demiflow.execution.compiler_support.dataflow_native import key_exclusion_input
+            if not source.left.plan.operations:
+                fixed_exclusion = key_exclusion_input(source.left.source, source.on)
+            if fixed_exclusion is None:
+                kind = 'join'
         child_indices = []
         for binding in bindings:
-            if isinstance(source, KeyedSource) and source.kind == "exclude_keys" and binding.port == "left":
-                from demiflow.execution.compiler_support.dataflow_native import narrow_to_keys
-                narrowed = narrow_to_keys(binding.source, source.on)
+            if fixed_exclusion is not None and binding.port == "left":
+                narrowed = fixed_exclusion[0]
                 # Reading only the keys is still reading the declared source: the node keeps
                 # that source's report binding, so the report covers every node of the plan.
                 self.declared_as[id(narrowed)] = (narrowed, binding.source)
@@ -749,10 +755,10 @@ class _Capture:
         if reducer_memory is not None:
             field, declared = reducer_memory
             kernel = replace(kernel, configuration={**_plain(kernel.configuration), field: declared})
-        if isinstance(source, KeyedSource) and source.kind == "exclude_keys":
+        if fixed_exclusion is not None:
             configuration = _plain(kernel.configuration)
             configuration.update(bulk_key_hydration=True, lance_key_source=self.nodes[child_indices[0][0]].occurrence_id,
-                                 payload_columns=list(source.left.source.query.columns))
+                                 payload_columns=list(fixed_exclusion[1]))
             kernel = replace(kernel, configuration=configuration)
         index = self._add_node("relational", kernel, semantic, {}, code_identity, None)
         self._remember_codec_window(index)

@@ -143,13 +143,13 @@ def make_action_request(executor: "DatasetExecutor", source: SourcePlan, plan: L
     provider = _PROVIDER.get(getattr(executor, "NAME", ""))
     if provider is None:
         raise DataflowError("INVALID_CONTRACT", "unsupported executor provider")
+    from .base import _validate_declaration_scope
+    independent_result = _validate_declaration_scope(executor, source)
     if getattr(executor, '_local_kernel_closed', False) or getattr(executor, '_closed', False):
-        from demiflow.data.sources import MaterializedSource
-        from demiflow.execution.outputs.dataflow_handles import StoredMaterializedHandle
         # Published immutable materializations own their original pins and may
         # outlive the context which computed them. Lazy source declarations do
         # not acquire that independent lifetime by retaining an old executor.
-        if type(source) is not MaterializedSource or type(source.handle) is not StoredMaterializedHandle:
+        if not independent_result:
             raise RuntimeError('Dataset execution context is closed')
         source.handle._check_open()
     if type(kind) is not str or kind not in _ACTION_KINDS:

@@ -23,8 +23,9 @@ class DatasetExecutor:
         from demiflow.execution.pipeline.run_context import current_run
         run = current_run()
         self._declaration_run = run.ref if run is not None else None
+        self._run_context_binding = getattr(run, 'execution_binding', None)
 
-    def bind_declaration_scope(self, reference):
+    def bind_declaration_scope(self, reference, *, execution_binding=None):
         """Bind this original host port to its owner's already admitted run.
 
         Composition reads this identity only. It grants no action permission,
@@ -36,16 +37,27 @@ class DatasetExecutor:
         previous = getattr(self, '_declaration_run', None)
         if previous is not None and previous != reference:
             raise ValueError('Dataset executor is already bound to another declaration scope')
+        previous_binding = getattr(self, '_run_context_binding', None)
+        if previous_binding is not None and previous_binding != execution_binding:
+            raise ValueError('Dataset executor is already bound to another run attempt')
+        if execution_binding is not None and (
+                type(execution_binding) is not tuple or len(execution_binding) != 4
+                or execution_binding[0] != reference.run_id):
+            raise ValueError('Declaration scope requires its original run binding')
         self._declaration_run = reference
+        self._run_context_binding = execution_binding
 
     @property
     def declaration_scope(self):
         """Passive scope identity shared by independently created public readers."""
-        return (self.NAME, self.resource_root, getattr(self, '_declaration_run', None))
+        binding = getattr(self, '_run_context_binding', None)
+        return ('run', binding) if binding is not None else (
+            self.NAME, self.resource_root, getattr(self, '_declaration_run', None))
 
     def execute(self, request: ActionSpec):
         """Run one SDK action through the execution-owned lifecycle."""
         from demiflow.execution.executors.dataset_runtime import execute_action
+        _validate_declaration_scope(self, request.source)
         return execute_action(self, request)
 
     def prepare_input(self, request: InputSpec):
@@ -104,6 +116,21 @@ class DatasetExecutor:
 
     def close(self) -> None:
         pass
+
+
+def _validate_declaration_scope(executor, source):
+    """Check the original run binding before any action admission or dispatch."""
+    from demiflow.data.sources import MaterializedSource
+    from demiflow.execution.outputs.dataflow_handles import StoredMaterializedHandle
+    from demiflow.execution.pipeline.run_context import current_run
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    independent = type(source) is MaterializedSource and type(source.handle) is StoredMaterializedHandle
+    binding = getattr(executor, '_run_context_binding', None)
+    if binding is not None and binding != getattr(current_run(), 'execution_binding', None):
+        if not independent:
+            raise DataflowError('INVALID_CONTRACT', 'Dataset belongs to another or closed run attempt')
+        source.handle._check_open()
+    return independent
 
 
 def prepare_public_items(request: InputSpec, *, select_executor):

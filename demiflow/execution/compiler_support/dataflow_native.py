@@ -164,6 +164,20 @@ def narrow_to_keys(source, columns):
     return LanceKeySource(replace(source.query, columns=tuple(columns)), request_policy=source.request_policy)
 
 
+def key_exclusion_input(source, columns):
+    """Describe the existing key-position capability without opening the source.
+
+    Return its narrowed declaration and payload projection, or None when the
+    ordinary anti join must retain the original full left input.
+    """
+    from demiflow.data.sources import LanceSource
+    from demiflow.lance.model import LanceScanSpec
+    if (type(source) is not LanceSource or type(source.query) is not LanceScanSpec
+            or source.query.projection or source.native_options is not None):
+        return None
+    return narrow_to_keys(source, columns), tuple(source.query.columns)
+
+
 def publishes_natively(sink) -> bool:
     """A datasink publishes through the common native output path."""
     return True
