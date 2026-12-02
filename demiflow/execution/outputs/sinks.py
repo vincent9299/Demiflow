@@ -504,7 +504,7 @@ def completion_business_minimum(*, bounds):
 
 def publication_blocks(manifest, *, store, bounds, batch_rows, publication_workspace,
                        publication_metadata, declared_schema=None, fixed_scan_batches=False, finite=False,
-                       staged_writer=False):
+                       split_conversion_batches=False):
     """Read an ACKed or pending row publication inside its admitted memory envelope."""
     import contextlib
     import itertools
@@ -554,7 +554,7 @@ def publication_blocks(manifest, *, store, bounds, batch_rows, publication_works
         from sys import getsizeof
         from demiflow.execution.contracts.record_codec import admit_batch_conversion
         from demiflow.execution.outputs.batch_conversion import native_arrow_table, native_writer_workspace, validate_native_rows
-        if staged_writer:
+        if split_conversion_batches:
             validate_native_rows(batch, schema)
         start = 0
         while start < len(batch):
@@ -577,18 +577,9 @@ def publication_blocks(manifest, *, store, bounds, batch_rows, publication_works
                     writer_metadata=publication_metadata,
                     observe_writer_workspace=writer_window.append if publication_metadata else None)
                 try:
-                    try:
-                        admit_batch_conversion(values, 'pyarrow', **options)
-                    except DataflowError as exc:
-                        if not (staged_writer and publication_workspace and exc.code == 'BUDGET_EXCEEDED'):
-                            raise
-                        # Lance's IPC writer is created only after conversion
-                        # returns, and closes before requesting the next block.
-                        # Its actual copies are admitted below before yielding;
-                        # the previous returned array remains in held().
-                        admit_batch_conversion(values, 'pyarrow', **{**options, 'writer_copies': 0})
+                    admit_batch_conversion(values, 'pyarrow', **options)
                 except DataflowError as exc:
-                    if not staged_writer or exc.code != 'BUDGET_EXCEEDED' or count == 1:
+                    if not split_conversion_batches or exc.code != 'BUDGET_EXCEEDED' or count == 1:
                         raise
                     del values
                     count = max(1, count // 2)
