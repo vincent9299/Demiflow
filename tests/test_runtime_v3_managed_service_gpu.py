@@ -20,10 +20,11 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 @pytest.fixture
 def gpu_service(tmp_path, monkeypatch, request):
-    if os.environ.get('DEMIFLOW_PHYSICAL_GPU') != '1':
-        pytest.skip('explicit real-GPU execution opt-in required')
+    from test_runtime_v3_physical_gpu import _idle_physical_gpu
+    selected, _ = _idle_physical_gpu()
     physical = _physical_devices()
     expected = os.environ['DEMIFLOW_MANAGED_TEST_GPU_UUID']
+    assert expected == selected['uuid']
     index = next(i for i, row in enumerate(physical) if row['uuid'] == expected)
     device = physical[index]
     inventory = tmp_path / 'inventory.json'

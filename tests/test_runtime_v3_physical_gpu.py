@@ -23,19 +23,41 @@ def _smi(fields, kind='gpu'):
         '--format=csv,noheader,nounits'], text=True, timeout=15).strip()
 
 
-@pytest.fixture
-def physical_gpu(tmp_path, monkeypatch):
+def _idle_physical_gpu():
+    """Require a named, currently idle device before any real CUDA execution."""
     if os.environ.get('DEMIFLOW_PHYSICAL_GPU') != '1':
         pytest.skip('explicit real-GPU execution opt-in required')
-    pytest.importorskip('torch')
+    expected = os.environ.get('DEMIFLOW_PHYSICAL_GPU_UUID')
+    assert expected, 'DEMIFLOW_PHYSICAL_GPU_UUID must name the authorised physical device'
     inventory = []
     for line in _smi('index,uuid,name,memory.total,memory.used,utilization.gpu').splitlines():
         index, uuid, name, total, used, utilization = [part.strip() for part in line.split(',')]
         inventory.append(dict(index=int(index), uuid=uuid, name=name,
                               memory_mib=int(total), used_mib=int(used), utilization=int(utilization)))
-    selected = next(gpu for gpu in inventory if gpu['index'] == 0)
+    matches = [gpu for gpu in inventory if gpu['uuid'] == expected]
+    assert len(matches) == 1, (expected, inventory)
+    selected, = matches
     assert selected['used_mib'] == 0 and selected['utilization'] == 0, selected
     assert selected['uuid'] not in _smi('pid,gpu_uuid,used_gpu_memory', 'compute-apps')
+    # Respect an existing cooperative service owner even before it loads CUDA.
+    # Checking this lock does not replace the original allocation authority.
+    import fcntl
+    import socket
+    roots = {Path.home() / '.cache/demiflow/resources',
+             Path(os.environ.get('DEMIFLOW_RESOURCE_HOME', str(Path.home() / '.cache/demiflow/resources')))}
+    for root in roots:
+        lock = root / socket.gethostname() / f"gpu_{selected['index']}.lock"
+        if lock.exists():
+            with lock.open('r') as stream:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(stream, fcntl.LOCK_UN)
+    return selected, inventory
+
+
+@pytest.fixture
+def physical_gpu(tmp_path, monkeypatch):
+    selected, inventory = _idle_physical_gpu()
+    pytest.importorskip('torch')
     path = tmp_path / 'physical-inventory.json'
     path.write_text(json.dumps({'devices': [{'device_id': selected['uuid'], 'type': 'gpu',
         'memory_bytes': selected['memory_mib'] * 1024**2, 'max_residents': 1}]}))

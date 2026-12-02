@@ -1,0 +1,240 @@
+"""Opt-in E1 composition on one explicitly authorised, idle physical GPU.
+
+The tiny local model is a deterministic CUDA tensor computation. This proves
+the original Dataset/service/resource path, not model quality or throughput.
+"""
+import json
+import os
+from pathlib import Path
+import threading
+import time
+
+import pytest
+
+from demiflow import data
+from demiflow.execution.action_driver.dataflow import DataflowExecution
+from demiflow.execution.contracts.dataflow_codec import _thaw_json
+from demiflow.execution.hosts.devices import device_pool
+from demiflow.execution.hosts.managed_devices import physical_devices
+from demiflow.execution.pipeline.local_kernel import local_execution
+from demiflow.execution.pipeline.run_context import RunContext
+from demiflow.lance.model import LanceWriteSpec
+from runtime_v3_managed_http_scenarios import managed_fixture, events, _SERVER
+from test_runtime_v3_physical_gpu import physical_gpu, _idle_physical_gpu, _smi
+from test_runtime_v3_managed_service_gpu import _released
+
+
+_CUDA_WORK = '''
+        vectors=[]
+        for text in body['input']:
+            feature=json.loads(text)
+            record('gpu_begin', n=feature['n'], monotonic_ns=time.monotonic_ns())
+            ledger.with_suffix('.gpu-started').touch()
+            before=torch.cuda.Event(enable_timing=True)
+            after=torch.cuda.Event(enable_timing=True)
+            before.record()
+            vector=torch.tensor(feature['rgb'],device='cuda')*weights
+            # The first real GPU request remains computing while the CPU gate
+            # releases other media. Both intervals contain actual arithmetic.
+            deadline=time.monotonic()+(.5 if feature['n']==0 else .01)
+            steps=0
+            while time.monotonic()<deadline:
+                torch.mm(matrix,matrix,out=product)
+                torch.cuda.synchronize()
+                steps+=1
+            after.record(); torch.cuda.synchronize()
+            vectors.append(vector.cpu().tolist())
+            record('gpu_end', n=feature['n'], monotonic_ns=time.monotonic_ns(),
+                   elapsed_ms=before.elapsed_time(after), steps=steps,
+                   allocated_peak=torch.cuda.max_memory_allocated(),
+                   reserved_peak=torch.cuda.max_memory_reserved())
+'''
+
+
+def _cpu_media(row, *, root, overlap):
+    import hashlib
+    import json
+    import os
+    from pathlib import Path
+    import time
+    import numpy as np
+    if os.environ.get('CUDA_VISIBLE_DEVICES') != '':
+        raise RuntimeError('CPU media worker inherited a CUDA device')
+    n = int(Path(row['path']).stem)
+    directory = Path(root)
+    if overlap and n != 0:
+        deadline = time.monotonic() + 20
+        while not (directory / 'service/events.gpu-started').exists():
+            if time.monotonic() >= deadline:
+                raise RuntimeError('E1 CPU/GPU overlap gate never reached actual GPU work')
+            time.sleep(.01)
+    started, cpu_start = time.monotonic_ns(), time.process_time_ns()
+    pixels = np.asarray(row['image'])
+    rgb = pixels.mean(axis=(0, 1)).tolist()
+    payload = memoryview(pixels).cast('B')
+    deadline = time.monotonic() + (.2 if overlap and n != 0 else .01)
+    turns = 0
+    while time.monotonic() < deadline:
+        digest = hashlib.sha256(payload).hexdigest()
+        turns += 1
+    observation = {'n': n, 'pid': os.getpid(), 'start_ns': started,
+        'end_ns': time.monotonic_ns(), 'cpu_ns': time.process_time_ns()-cpu_start,
+        'iterations': turns, 'sha256': digest}
+    (directory / 'cpu' / f'{n}.json').write_text(json.dumps(observation))
+    return {'n': n, 'text': json.dumps({'n': n, 'rgb': rgb})}
+
+
+@pytest.mark.parametrize('mode,memory', [('overlap', 8*1024**3), ('serial', 2304*1024**2)])
+def test_sixteen_media_eight_partitions_one_physical_model(
+        tmp_path, monkeypatch, request, physical_gpu, mode, memory):
+    import lance
+    import numpy as np
+    import pyarrow as pa
+    from PIL import Image
+
+    selected, _ = physical_gpu
+    media = tmp_path / 'media'
+    media.mkdir()
+    (tmp_path / 'cpu').mkdir()
+    for n in range(16):
+        Image.new('RGB', (64, 64), (n+1, n+2, n+3)).save(media / f'{n:02d}.png')
+    fixture = managed_fixture(tmp_path / 'service', monkeypatch, mode='cuda_e1', request=request)
+    source = _SERVER.replace("        record('request')", "        record('request')\n"+_CUDA_WORK)
+    source = source.replace("gpu_vector if mode.startswith('cuda') else [3,4,0]", 'vectors[i]')
+    source = source.replace("    torch.cuda.synchronize()\nserver=", "    torch.cuda.synchronize()\n"
+        "    weights=torch.tensor([1.,2.,3.],device='cuda')\n"
+        "    matrix=torch.ones((256,256),device='cuda'); product=torch.empty_like(matrix)\nserver=")
+    fixture['script'].write_text(source)
+    fixture['service'].gpus = (next(i for i, item in enumerate(physical_devices())
+                                  if item['uuid'] == selected['uuid']),)
+    fixture['service'].startup_timeout_s = 30
+    fixture['expected_uuid'] = selected['uuid']
+    monkeypatch.setenv('CUDA_DEVICE_ORDER', 'PCI_BUS_ID')
+    evidence = {'mode': mode, 'run_memory': memory, 'service_rss': 2*1024**3,
+                'hardware_uuid': selected['uuid'], 'work_started': [], 'charged_samples': []}
+    prepare, handle = DataflowExecution.prepare, DataflowExecution._handle_event
+
+    def save():
+        (tmp_path / 'e1-proof.json').write_text(json.dumps(evidence, indent=2))
+
+    def prepared(execution):
+        result = prepare(execution)
+        graph, physical = execution._graph, execution._physical
+        kinds = {node.occurrence_id: node.kernel.kind for node in graph.nodes}
+        evidence['plan'] = {'stages': [dict(id=stage.stage_id,
+            kinds=[kinds[occ] for occ in stage.occurrences],
+            partitions=list(stage.partitions), replicas=stage.replica_target,
+            resident_bytes=stage.resident_bytes, profile=_thaw_json(stage.profile.requests))
+            for stage in physical.stages],
+            'source_splits': len(physical.splits),
+            'groups': [list(group) for group in physical.residency.simultaneous_groups],
+            'exchanges': [dict(mode=edge.mode, producers=list(edge.producer_partitions),
+                               consumers=list(edge.consumer_partitions)) for edge in physical.exchanges]}
+        save()
+        source_stages = [stage for stage in physical.stages if set(stage.occurrences) & set(graph.sources)]
+        assert sum(len(stage.partitions) for stage in source_stages) == 8, evidence['plan']
+        return result
+
+    def observed(execution, event):
+        result = handle(execution, event)
+        if event.kind == 'work_started':
+            assert len(evidence['work_started']) < 80
+            evidence['work_started'].append(dict(event.payload, work_id=event.work_id,
+                allocation_id=event.allocation_id, boot_id=event.boot_id))
+            snapshot = device_pool('local').snapshot()
+            if snapshot['active']:
+                evidence['charged_samples'].append({'devices': snapshot,
+                    'scheduler_resident': execution._scheduler._resident_used,
+                    'original_limit': execution._bounds.max_resident_bytes})
+            save()
+        return result
+
+    monkeypatch.setattr(DataflowExecution, 'prepare', prepared)
+    monkeypatch.setattr(DataflowExecution, '_handle_event', observed)
+    stop = threading.Event()
+    monitor_errors = []
+
+    def monitor():
+        try:
+            deadline = time.monotonic() + 90
+            while time.monotonic() < deadline and not stop.wait(.05):
+                history = events(fixture)
+                if any(row['event'] == 'gpu_begin' for row in history):
+                    process = next(row for row in history if row['event'] == 'start')
+                    nvml = _smi('pid,gpu_uuid,used_gpu_memory', 'compute-apps')
+                    assert any(line.split(',')[0].strip() == str(process['pid']) and
+                               line.split(',')[1].strip() == selected['uuid']
+                               for line in nvml.splitlines()), nvml
+                    evidence['active_cuda_process'] = {'pid': process['pid'], 'nvml': nvml,
+                                                       'devices': device_pool('local').snapshot()}
+                    return
+        except BaseException as exc:
+            monitor_errors.append(repr(exc))
+
+    monitor_thread = threading.Thread(target=monitor, daemon=True)
+    monitor_thread.start()
+    failure = None
+    try:
+        _idle_physical_gpu()  # Recheck immediately before original admission.
+        with RunContext.start(tmp_path / 'run', limits={
+                'memory_bytes': memory, 'max_rss_bytes': 2*1024**3,
+                'max_row_bytes': 65536, 'max_batch_bytes': 65536,
+                'timeout_s': 90, 'cancel_grace_s': 5,
+                'checkpoint_interval_ms': 60000, 'max_requests': 16}) as run, \
+                local_execution(workers=20, partitions=8, batch_rows=1, block_size=1,
+                    worker_mode='process', memory_bytes=memory,
+                    native_resources={'max_rss_bytes': 2*1024**3}):
+            dataset = data.read_images(str(media / '*.png'), include_paths=True).map(
+                _cpu_media, fn_kwargs={'root': str(tmp_path), 'overlap': mode == 'overlap'},
+                backend_options={'ray': {'worker_resources': {'memory_bytes': 96*1024**2}}})
+            dataset = dataset.map_embeddings(model=fixture['model'], inputs={'text': 'text'},
+                batch_size=1, concurrency=1, max_requests=16, service=fixture['service'],
+                options={'timeout_s': 30, 'max_response_bytes': 65536})
+            target = tmp_path / 'output.lance'
+            dataset.select_columns(['n', 'embedding']).write(LanceWriteSpec(str(target), mode='create',
+                schema=pa.schema([('n', pa.int64()), ('embedding', pa.list_(pa.float32(), 3))])),
+                mode='create').run()
+            assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
+            actual = sorted(lance.dataset(str(target)).to_table().to_pylist(), key=lambda row: row['n'])
+            assert [row['n'] for row in actual] == list(range(16))
+            for row in actual:
+                n = row['n']
+                vector = np.array([n+1, 2*(n+2), 3*(n+3)], dtype=np.float32)
+                np.testing.assert_allclose(row['embedding'], vector/np.linalg.norm(vector), rtol=1e-6)
+            evidence['output'] = actual
+        history = events(fixture)
+        evidence['service_events'] = history
+        evidence['cpu_work'] = [json.loads(path.read_text()) for path in sorted((tmp_path/'cpu').glob('*.json'))]
+        begins = {row['n']: row for row in history if row['event'] == 'gpu_begin'}
+        ends = {row['n']: row for row in history if row['event'] == 'gpu_end'}
+        assert set(begins) == set(ends) == set(range(16))
+        assert all(row['steps'] > 0 and row['elapsed_ms'] > 0 and
+                   0 < row['allocated_peak'] < 8*1024**2 and row['reserved_peak'] <= 16*1024**2
+                   for row in ends.values())
+        assert sum(row['event'] == 'start' for row in history) == 1, history
+        overlaps = [(cpu['n'], n) for cpu in evidence['cpu_work'] for n in ends
+            if cpu['cpu_ns'] > 0 and max(cpu['start_ns'], begins[n]['monotonic_ns']) <
+            min(cpu['end_ns'], ends[n]['monotonic_ns'])]
+        evidence['actual_cpu_gpu_overlaps'] = overlaps
+        if mode == 'overlap':
+            assert overlaps, 'No actual CPU/GPU compute interval overlapped'
+        else:
+            assert len(evidence['plan']['groups']) > 1, 'Reduced budget did not exercise finite phases'
+        assert evidence['charged_samples']
+        assert not monitor_errors, monitor_errors
+        assert evidence['active_cuda_process']['devices']['active']
+        assert all(sample['scheduler_resident'] <= sample['original_limit']
+                   for sample in evidence['charged_samples'])
+        evidence['released'] = _released(fixture)
+        evidence['compute_apps_after'] = _smi('pid,gpu_uuid,used_gpu_memory', 'compute-apps')
+    except BaseException as exc:
+        failure = repr(exc)
+        raise
+    finally:
+        stop.set()
+        monitor_thread.join(16)
+        evidence['failure'] = failure
+        evidence['monitor_errors'] = monitor_errors
+        evidence['service_events'] = events(fixture)
+        evidence['cpu_work'] = [json.loads(path.read_text()) for path in sorted((tmp_path/'cpu').glob('*.json'))]
+        save()
