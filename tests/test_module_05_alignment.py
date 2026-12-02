@@ -311,3 +311,34 @@ def test_queue_delivery_datasource_is_refused():
         def get_read_tasks(self, parallelism, per_task_row_limit=None, data_context=None):
             return []
     assert source._datasource_kind(Plain()) == 'task'
+
+
+# -- R1 split planning ---------------------------------------------------------
+
+def test_partition_ranges_cover_without_overflowing_ceiling():
+    assert source._partition_ranges(0, 4) == [(0, 0)]
+    assert source._partition_ranges(10, 3) == [(0, 4), (4, 8), (8, 10)]
+    ranges = source._partition_ranges(CONTROL_INT_MAX, 2)
+    assert ranges[0][0] == 0 and ranges[-1][1] == CONTROL_INT_MAX
+    for count, parts in ((True, 1), (-1, 1), (3, 0), (3, True)):
+        with pytest.raises(DataflowError):
+            source._partition_ranges(count, parts)
+
+
+def test_split_locator_counters_are_checked_before_construction():
+    with pytest.raises(DataflowError):
+        source._split('a' * 64, {'start': -1, 'end': 2}, {'index': 0}, estimated_bytes=None, required_domain='local')
+    with pytest.raises(DataflowError):
+        source._split('a' * 64, {'file_index': 0}, {'file_index': 0, 'record_index': True},
+                      estimated_bytes=None, required_domain='local')
+    # Opaque connector cursor values are not coerced into engine counters.
+    split = source._split('a' * 64, {'partition': '0'}, {'snapshot_id': None, 'partition': '0',
+                          'last_key': -5}, estimated_bytes=None, required_domain='local')
+    assert split.start_cursor['last_key'] == -5
+
+
+def test_target_partitions_must_be_strict_positive_int():
+    plan, snapshot, split, services = _range()
+    for target in (True, 0, -1, 1.0):
+        with pytest.raises(DataflowError):
+            source.plan_source_splits(snapshot, plan, target_partitions=target, bounds=make_bounds())

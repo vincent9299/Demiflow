@@ -24,7 +24,7 @@ from demiflow.data.sources import DatasourceSource, FileSource, ItemsSource, Ite
 from demiflow.lance.model import LanceScanSpec
 from demiflow.execution.contracts.dataflow import ArtifactRef, Bounds, Record, RuntimeServices, SourceCursor, SourceReader, SourceSnapshot, SourceSplit
 from demiflow.execution.contracts.dataflow_errors import DataflowError
-from demiflow.execution.contracts.dataflow import thaw_record_value
+from demiflow.execution.contracts.dataflow import thaw_record_value, CONTROL_INT_MAX
 from demiflow.execution.contracts.recovery_contract import document, identity
 
 _RECORD_MEDIA_TYPE = "application/vnd.demiflow.record.v3"
@@ -511,8 +511,10 @@ def snapshot_source(
     fixed_dataset = declared_fixed_dataset_source(source, bounds=bounds)
     manifest_ref: ArtifactRef | None = None
 
+    from .chunk_metadata import source_control_integer
     if isinstance(source, ItemsSource):
         kind, replay, finite = "ItemsSource", "seek", True
+        source_control_integer(facts['count'], 'Items count')
         immutable = facts
         from demiflow.execution.sources.literal_source import literal_reference, stage_literal
         reference = literal_reference(source, bounds)
@@ -535,6 +537,7 @@ def snapshot_source(
                 entries.append(entry)
         else:
             entries = [_file_entry(path) for path in source.paths]
+        source_control_integer(len(entries), 'File count')
         manifest_ref = _put_manifest(store, {"files": entries}, bounds)
         immutable = {"kind": "FileSource", "format": source.format,
                      "file_count": len(entries), "manifest_digest": manifest_ref.digest,
@@ -576,6 +579,7 @@ def snapshot_source(
             immutable[KEY] = encode(lance_scan_schema(replace(source.query, version=version)), bounds=bounds)
     elif isinstance(source, MaterializedSource):
         kind, replay, finite = "MaterializedSource", "seek", True
+        source_control_integer(facts['row_count'], 'Materialized row count')
         immutable = facts
         from demiflow.execution.sources.literal_source import literal_reference, stage_literal
         reference = literal_reference(source, bounds)
@@ -616,9 +620,25 @@ def snapshot_source(
     return snapshot
 
 
+# Engine-managed integer fields of built-in split locators/start cursors.
+# Opaque connector fields (SQL keys, Lance version/fragment ids) are excluded.
+_LOCATOR_COUNTERS = ('start', 'end', 'file_index', 'partition_index', 'task_index', 'task_count',
+                     'planning_parallelism', 'start_position')
+_CURSOR_COUNTERS = ('next', 'index', 'file_index', 'record_index', 'row_offset')
+
+
 def _split(source_id: str, locator: Mapping[str, Any], start_cursor: Mapping[str, Any],
            *, estimated_bytes: int | None, required_domain: str) -> SourceSplit:
+    from .chunk_metadata import source_control_integer
     locator = dict(locator)
+    for name in _LOCATOR_COUNTERS:
+        if name in locator:
+            source_control_integer(locator[name], 'Split locator ' + name)
+    if type(locator.get('partition')) in (int, bool):
+        source_control_integer(locator['partition'], 'Split locator partition')
+    for name in _CURSOR_COUNTERS:
+        if name in start_cursor:
+            source_control_integer(start_cursor[name], 'Split start ' + name)
     return SourceSplit(
         split_id=identity([source_id, locator]), source_id=source_id, locator=locator,
         start_cursor=dict(start_cursor), estimated_bytes=estimated_bytes,
@@ -627,10 +647,18 @@ def _split(source_id: str, locator: Mapping[str, Any], start_cursor: Mapping[str
 
 
 def _partition_ranges(count: int, target_partitions: int) -> list[tuple[int, int]]:
-    if count <= 0:
+    """Half-open ranges covering [0, count); an empty source keeps one range."""
+    from .chunk_metadata import source_control_integer
+    source_control_integer(count, 'Split row count')
+    source_control_integer(target_partitions, 'Split target partitions')
+    if target_partitions < 1:
+        raise DataflowError('INVALID_CONTRACT', 'Split target partitions must be positive')
+    if count == 0:
         return [(0, 0)]
-    parts = max(1, min(target_partitions, count))
-    step = (count + parts - 1) // parts
+    parts = min(target_partitions, count)
+    # Ceiling by quotient/remainder: never forms count + parts - 1.
+    step, remainder = divmod(count, parts)
+    step += bool(remainder)
     return [(start, min(start + step, count)) for start in range(0, count, step)]
 
 
@@ -639,8 +667,9 @@ def plan_source_splits(
     required_domain: str | None = None,
 ) -> tuple[SourceSplit, ...]:
     """Build bounded splits with stable start cursors; reads stay on the worker."""
-    if isinstance(target_partitions, bool) or not isinstance(target_partitions, int) or target_partitions <= 0:
-        raise DataflowError("INVALID_CONTRACT", "target_partitions must be a positive integer")
+    if (type(target_partitions) is not int or target_partitions <= 0
+            or target_partitions > CONTROL_INT_MAX):
+        raise DataflowError("INVALID_CONTRACT", "target_partitions must be a positive control integer")
     if target_partitions > bounds.max_partitions:
         raise DataflowError("BUDGET_EXCEEDED", "target_partitions exceeds partition budget")
     source_id = snapshot.source_id
@@ -653,15 +682,17 @@ def plan_source_splits(
         count = snapshot.immutable_identity.get("count")
         if count is None:
             count = snapshot.immutable_identity.get("row_count")
-        if type(count) is not int or count < 0:
+        if type(count) is not int or not 0 <= count <= CONTROL_INT_MAX:
             raise DataflowError('INCOMPATIBLE_HISTORY', 'Sealed materialized source has no finite row count')
         splits = []
-        for index, (start, end) in enumerate(_partition_ranges(int(count), target_partitions)):
+        for index, (start, end) in enumerate(_partition_ranges(count, target_partitions)):
             splits.append(_split(source_id, {"partition": index, "start": start, "end": end},
                                  {"index": start}, estimated_bytes=None, required_domain=domain))
         return tuple(splits)
     if kind == "range":
-        count = int(snapshot.immutable_identity["count"])
+        from .chunk_metadata import source_control_integer
+        count = source_control_integer(snapshot.immutable_identity.get("count"), 'Sealed range count',
+                                       history=True)
         splits = []
         for index, (start, end) in enumerate(_partition_ranges(count, target_partitions)):
             splits.append(_split(source_id, {"partition": index, "start": start, "end": end},
@@ -669,6 +700,9 @@ def plan_source_splits(
         return tuple(splits)
     if kind == "file":
         paths = list(source.paths) if isinstance(source, FileSource) else []
+        if (len(paths) > CONTROL_INT_MAX
+                or len(paths) != snapshot.immutable_identity.get('file_count')):
+            raise DataflowError('SOURCE_CHANGED', 'File declaration differs from its sealed file count')
         if not paths:
             return (_split(source_id, {"file_index": 0, "empty": True},
                            {"file_index": 0, "record_index": 0},
