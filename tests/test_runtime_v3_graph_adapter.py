@@ -268,7 +268,7 @@ def test_actual_graph_recovers_native_routes_and_target_identities(runtime_v3_fi
     assert result['verified_suffix']
     assert result['duplicate_delivery'][0]['source'] == 'native durable entries'
     owner_attempt = {entry['payload']['worker_process_id']: entry['attempt']
-                     for entry in result['events'] if entry['kind'] == 'ready'}
+                     for entry in result['events'] if entry['kind'] in ('ready', 'work_started')}
     seen = [json.loads(line) for line in (directory / 'ancestor.jsonl').read_text().splitlines()]
     from collections import Counter
     # Reprocessing an uncommitted suffix across attempts is legal. Sharing
