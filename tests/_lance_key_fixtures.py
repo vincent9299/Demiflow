@@ -36,7 +36,7 @@ if 'DEMIFLOW_WORKER_CONTROL_FD' in os.environ:
         row = join_spool.materialize_row(record, store=services.store, bounds=services.bounds, assignment=getattr(services, 'assignment', None))
         assert set(row) == set(fields), 'wide payload entered the key relation'
         return append(spool, record, fields, **kwargs)
-    def observed_build(records, *, spec, services):
+    def observed_build(records, *, spec, services, **options):
         count = 0
         def checked():
             nonlocal count
@@ -45,7 +45,7 @@ if 'DEMIFLOW_WORKER_CONTROL_FD' in os.environ:
                 assert set(row) == {'ordinal', 'row_id'}
                 count += 1
                 yield record
-        refs = build(checked(), spec=spec, services=services)
+        refs = build(checked(), spec=spec, services=services, **options)
         emit(LOG_PATH, 'key_order', rows=count, runs=len(refs))
         return refs
     def observed_take(dataset, ids, *args, **kwargs):
