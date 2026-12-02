@@ -254,6 +254,7 @@ class _BaseReader:
             raise DataflowError("INVALID_CONTRACT", "split belongs to another source")
         if split.split_id != identity([self._snapshot.source_id, thaw_record_value(split.locator)]):
             raise DataflowError("INVALID_CONTRACT", "split_id does not match its locator")
+        self._restoring = cursor is not None
         if cursor is not None:
             if cursor.split_id != split.split_id:
                 raise DataflowError("INVALID_CONTRACT", "cursor belongs to another split")
@@ -583,23 +584,40 @@ class FileReader(_BaseReader):
         plan = _source_plan(self._snapshot, self._services)
         if not isinstance(plan, FileSource):
             raise DataflowError("INVALID_CONTRACT", "FileReader requires a file source")
+        from .snapshots import _read_source_manifest, _options_digest
+        facts = self._snapshot.immutable_identity
+        if (facts.get('format') != plan.format or facts.get('options_digest') != _options_digest(plan.options)
+                or self._snapshot.manifest_ref is None
+                or facts.get('manifest_digest') != self._snapshot.manifest_ref.digest):
+            raise DataflowError('SOURCE_CHANGED', 'File declaration differs from its sealed snapshot')
+        manifest = _read_source_manifest(self._snapshot, store=self._services.store, bounds=self._services.bounds)
+        files = manifest.get('files')
+        if (type(files) is not list or len(files) != facts.get('file_count')
+                or len(files) != len(plan.paths)
+                or any(type(entry) is not dict or entry.get('path') != str(Path(path))
+                       for entry, path in zip(files, plan.paths))):
+            raise DataflowError('SOURCE_CHANGED', 'File manifest membership differs from its declaration')
         self._plan = plan
-        self._paths = tuple(plan.paths)
+        self._display_paths = tuple(str(Path(path)) for path in plan.paths)
+        self._paths = tuple(entry.get('read_path', entry['path']) for entry in files)
+        if any(not Path(path).is_absolute() for path in self._paths):
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Relative historical file source lacks a sealed read location')
         self._format = plan.format
         self._options = dict(plan.options)
-        self._is_csv = self._format == 'csv' or self._snapshot.immutable_identity.get('format') == 'csv'
-        start = split.locator.get("file_index", 0)
-        offset = self._offset.get("file_index", start)
-        ordinal = self._offset.get("record_index", 0)
-        if self._is_csv and any(type(value) is not int or not 0 <= value < 2**63
-                                for value in (start, offset, ordinal)):
-            raise DataflowError("INVALID_CONTRACT", "CSV cursor requires bounded integer positions")
-        self._file_start, self._file_index, self._record_index = int(start), int(offset), int(ordinal)
-        self._file_stop = min(len(self._paths), self._file_start + 1)
-        if (not self._file_start <= self._file_index <= self._file_stop
-                or self._is_csv and (self._file_index == self._file_stop and self._record_index
-                                     or self._eoi and self._file_index != self._file_stop)):
-            raise DataflowError("INVALID_CONTRACT", "file cursor outside assigned split")
+        self._is_csv = self._format == 'csv'
+        start = source_control_integer(split.locator.get('file_index', 0), 'File split ordinal')
+        offset = source_control_integer(self._offset.get('file_index', start), 'File cursor ordinal')
+        ordinal = source_control_integer(self._offset.get('record_index', 0), 'File record ordinal')
+        count = source_control_integer(len(files), 'File manifest count')
+        empty = split.locator.get('empty', False)
+        if type(empty) is not bool or (empty and (count or start or offset or ordinal)):
+            raise DataflowError('INVALID_CONTRACT', 'Empty file split differs from its sealed range')
+        self._file_start, self._file_index, self._record_index = start, offset, ordinal
+        self._file_stop = min(count, start + 1)
+        if (not empty and not start < count or not start <= offset <= self._file_stop
+                or offset == self._file_stop and ordinal
+                or self._eoi and offset != self._file_stop):
+            raise DataflowError('INVALID_CONTRACT', 'File cursor outside assigned split')
         self._iter: Iterator[Any] | None = None
         self._stream: Any = None
         self._csv_read_path = None
@@ -618,22 +636,27 @@ class FileReader(_BaseReader):
         self._iter = self._file_rows(path)
         try:
             for _ in range(skip):
-                if self._is_csv:
-                    self._services.check_stop()
-                    next(self._iter)
-                elif next(self._iter, None) is None:
-                    break
+                self._services.check_stop()
+                next(self._iter)
         except StopIteration as exc:
-            self._close_stream()
-            raise DataflowError("SOURCE_CHANGED", "source file ended before its saved cursor") from exc
-        except BaseException:
-            self._close_stream()
+            error = DataflowError("SOURCE_CHANGED", "source file ended before its saved cursor")
+            try:
+                self._close_stream()
+            except BaseException as cleanup:
+                error.add_note('File seek cleanup failed: ' + type(cleanup).__name__)
+            raise error from exc
+        except BaseException as error:
+            try:
+                self._close_stream()
+            except BaseException as cleanup:
+                error.add_note('File seek cleanup failed: ' + type(cleanup).__name__)
             raise
         self._record_index = skip
 
     def _file_rows(self, path: str) -> Iterator[Any]:
         fmt = self._format
         options = self._options
+        display_path = self._display_paths[self._file_index]
         if fmt in ("json", "jsonl"):
             opener = gzip.open if path.endswith(".gz") else open
             with opener(path, "rb") as stream:
@@ -659,7 +682,7 @@ class FileReader(_BaseReader):
                     if not isinstance(row, dict):
                         raise DataflowError("INVALID_CONTRACT", "JSON Dataset requires object rows")
                     if options.get("include_paths"):
-                        row = {**row, "path": path}
+                        row = {**row, "path": display_path}
                     yield row
             return
         if fmt == "records":
@@ -690,7 +713,7 @@ class FileReader(_BaseReader):
                 data = stream.read(maximum + 1)
             if len(data) > maximum:
                 raise DataflowError('BUDGET_EXCEEDED', 'Binary file exceeds max_row_bytes')
-            yield {'bytes': data, **({'path': path} if include_paths else {})}
+            yield {'bytes': data, **({'path': display_path} if include_paths else {})}
             return
         if fmt == "csv":
             if any(options.get(key) is not None for key in
@@ -885,17 +908,25 @@ class LanceReader(_BaseReader):
             raise DataflowError("INVALID_CONTRACT", "LanceReader requires a Lance source")
         self._plan = plan
         self._version = self._snapshot.immutable_identity["version"]
-        if int(self._offset.get("version", self._version)) != self._version:
+        if (type(self._offset.get('version', self._version)) is not int
+                or self._offset.get('version', self._version) != self._version):
             raise DataflowError("INCOMPATIBLE_HISTORY", "Lance cursor differs from the pinned source version")
         self._fragment_ids = tuple(split.locator.get("fragment_ids", ()))
         self._global = bool(split.locator.get("global_query", False))
         self._arrow_cursor = None
-        target_fragment = int(self._offset.get("fragment_id", 0))
-        target_offset = int(self._offset.get("row_offset", 0))
+        target_fragment = self._offset.get('fragment_id', 0)
+        target_offset = source_control_integer(self._offset.get('row_offset', 0), 'Lance row offset')
+        if (type(target_fragment) is not int or target_fragment < 0
+                or not self._global and self._fragment_ids and target_fragment not in self._fragment_ids
+                or (self._global or not self._fragment_ids) and target_fragment != 0):
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Lance cursor names a fragment outside its sealed split')
+        if not self._global and not self._fragment_ids and target_offset:
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Empty Lance split has a nonempty cursor')
         self._fragment_id = target_fragment
         self._row_offset = target_offset
         saved = self._offset.get('arrow_batch')
-        self._rows = self._iter_rows()
+        self._scan_rows = self._iter_rows()
+        self._rows = self._scan_rows
         prefix = None
         if saved is not None:
             from demiflow.execution.storage.arrow_payload import ArrowBatchCache
@@ -905,28 +936,53 @@ class LanceReader(_BaseReader):
             from demiflow.execution.contracts.record_codec import ARROW_BATCH_MEDIA
             if ref.media_type != ARROW_BATCH_MEDIA:
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'Lance cursor does not reference a source batch')
-            batch, header = cache.load(ref)
-            if (header['source_id'] != self._snapshot.source_id or header['split_id'] != split.split_id
-                    or header['version'] != self._version or header['fragment_id'] != target_fragment
-                    or not header['start'] <= target_offset <= header['start'] + header['count']):
-                raise DataflowError('INCOMPATIBLE_HISTORY', 'Arrow cursor differs from the original source binding')
-            self._schema_ref = self._schemas.put(batch.schema)
-            begin = target_offset
-            target_offset = header['start'] + header['count']
-            prefix = ((target_fragment, offset, ArrowPayload(ref, header['sizes'][offset - header['start']]))
-                      for offset in range(begin, target_offset))
-            cache.close()
-            del batch
+            try:
+                batch, header = cache.load(ref)
+                if (header['source_id'] != self._snapshot.source_id or header['split_id'] != split.split_id
+                        or header['version'] != self._version or header['fragment_id'] != target_fragment
+                        or not header['start'] <= target_offset <= header['start'] + header['count']):
+                    raise DataflowError('INCOMPATIBLE_HISTORY', 'Arrow cursor differs from the original source binding')
+                source_control_integer(header['start'], 'Lance batch start', advance=header['count'])
+                self._schema_ref = self._schemas.put(batch.schema)
+                begin = target_offset
+                target_offset = header['start'] + header['count']
+                prefix = ((target_fragment, offset, ArrowPayload(ref, header['sizes'][offset - header['start']]))
+                          for offset in range(begin, target_offset))
+                del batch
+            finally:
+                cache.close()
         if target_fragment or target_offset:
-            # Offset denotes the next unread row. Keep the matching row and
-            # advance into the following fragment when the saved fragment ended.
-            order = {fragment: index for index, fragment in enumerate(self._fragment_ids)}
-            target_index = order.get(target_fragment, 0)
-            self._rows = itertools.dropwhile(
-                lambda item: (order.get(item[0], 0), item[1]) < (target_index, target_offset),
-                self._rows)
+            self._rows = self._resume_rows(self._scan_rows, target_fragment, target_offset)
         if prefix is not None:
-            self._rows = itertools.chain(prefix, self._rows)
+            self._rows = self._prepend_rows(prefix, self._rows)
+
+    def _resume_rows(self, rows, fragment, offset):
+        order = {value: index for index, value in enumerate(self._fragment_ids)}
+        target = (0 if self._global else order[fragment], offset)
+        seen = 0
+        try:
+            for item in rows:
+                rank = 0 if self._global else order[item[0]]
+                if rank == target[0]:
+                    seen = item[1] + 1
+                if (rank, item[1]) >= target:
+                    if rank > target[0] and seen != offset:
+                        raise DataflowError('SOURCE_CHANGED', 'Lance source ended before its saved row cursor')
+                    yield item
+                    yield from rows
+                    return
+            if seen != offset:
+                raise DataflowError('SOURCE_CHANGED', 'Lance source ended before its saved row cursor')
+        finally:
+            rows.close()
+
+    @staticmethod
+    def _prepend_rows(prefix, rows):
+        try:
+            yield from prefix
+            yield from rows
+        finally:
+            rows.close()
 
     def pinned_keys(self, field, *, positions):
 
@@ -1150,7 +1206,7 @@ class LanceReader(_BaseReader):
 
     def _teardown(self):
         try:
-            _close_source_handles(self, ('_batch_scan', '_rows'))
+            _close_source_handles(self, ('_batch_scan', '_rows', '_scan_rows'))
         finally:
             self._batch_remainder = self._native_dataset = self._arrow_cursor = None
 
@@ -1163,6 +1219,10 @@ class SqlReader(_BaseReader):
         if not isinstance(plan, SqlSource):
             raise DataflowError("INVALID_CONTRACT", "SqlReader requires a SQL source")
         self._plan = plan
+        if self._snapshot.replay not in ('attempt_only', 'durable_spool'):
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Ordinary SQL cannot resume an unproven seek snapshot')
+        if self._snapshot.replay == 'durable_spool' and self._restoring and self._offset.get('spool') is None:
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'SQL recovery requires its already completed spool')
         self._snapshot_id = self._offset.get("snapshot_id")
         self._keyset = self._snapshot.immutable_identity.get("keyset")
         self._last_key = self._offset.get("last_key")
@@ -1170,7 +1230,7 @@ class SqlReader(_BaseReader):
         self._cursor = None
         self._columns: tuple[str, ...] = ()
         self._spooled: Iterator[Any] | None = None
-        self._spool_index = 0
+        self._spool_index = source_control_integer(0 if self._offset.get('last_key') is None else self._offset['last_key'], 'SQL source ordinal')
         if self._snapshot.replay == "durable_spool":
             self._open_spool()
         else:
@@ -1199,7 +1259,8 @@ class SqlReader(_BaseReader):
                 "key": ref.key, "media_type": ref.media_type}}
         else:
             ref = ArtifactRef(**dict(spool))
-        self._spool_index = int(self._offset.get("last_key") or 0)
+        position = self._offset.get('last_key')
+        self._spool_index = source_control_integer(0 if position is None else position, 'SQL spool ordinal')
         if ref.media_type == "application/vnd.demiflow.sql-spool.v3":
             # Already sealed legacy images keep their identity. Admit their
             # whole-object format before decoding; new captures never use it.
@@ -1230,29 +1291,65 @@ class SqlReader(_BaseReader):
     def _connect(self) -> Any:
         return self._plan.connection_factory()
 
+    @staticmethod
+    def _column_names(cursor):
+        description = cursor.description
+        if type(description) not in (tuple, list) or not 0 < len(description) <= 65536:
+            raise DataflowError('INVALID_CONTRACT', 'SQL cursor has no complete column description')
+        if any(type(item) not in (tuple, list) or not item for item in description):
+            raise DataflowError('INVALID_CONTRACT', 'SQL cursor column description is incomplete')
+        names = tuple(item[0] for item in description)
+        if (any(type(name) is not str or not name for name in names)
+                or len(set(names)) != len(names)):
+            raise DataflowError('INVALID_CONTRACT', 'SQL column names must be unique strings')
+        return names
+
     def _capture(self) -> Iterator[Any]:
         connection = self._connect()
+        cursor = None
+        failure = None
         try:
             cursor = connection.cursor()
-            params = self._plan.options.get("sql_params") or ()
+            params = self._plan.options.get('sql_params') or ()
             cursor.execute(self._plan.sql, params)
-            names = tuple(item[0] for item in cursor.description)
-            for values in cursor:
+            names = self._column_names(cursor)
+            count = 0
+            while True:
+                following = source_control_integer(count, 'SQL captured rows', advance=1)
+                self._services.check_stop()
+                values = cursor.fetchone()
+                if values is None:
+                    return
+                if len(values) != len(names):
+                    raise DataflowError('INVALID_CONTRACT', 'SQL row does not cover its declared columns')
+                count = following
                 yield dict(zip(names, values))
+        except BaseException as error:
+            failure = error
+            raise
         finally:
-            connection.close()
+            cleanup = None
+            for handle in (cursor, connection):
+                if handle is None:
+                    continue
+                try:
+                    handle.close()
+                except BaseException as error:
+                    if cleanup is None:
+                        cleanup = error
+                    else:
+                        cleanup.add_note('Additional SQL cleanup failed: ' + type(error).__name__)
+            if cleanup is not None:
+                if failure is None or isinstance(failure, GeneratorExit):
+                    raise cleanup
+                failure.add_note('SQL capture cleanup failed: ' + type(cleanup).__name__)
 
     def _open_cursor(self) -> None:
         self._connection = self._connect()
         self._cursor = self._connection.cursor()
-        params = self._plan.options.get("sql_params") or ()
-        if self._keyset and self._last_key is not None:
-            column = self._keyset[0]
-            sql = f"SELECT * FROM ({self._plan.sql}) AS _snapshot WHERE {column} > ? ORDER BY {column}"
-            self._cursor.execute(sql, (*params, self._last_key))
-        else:
-            self._cursor.execute(self._plan.sql, params)
-        self._columns = tuple(item[0] for item in self._cursor.description)
+        params = self._plan.options.get('sql_params') or ()
+        self._cursor.execute(self._plan.sql, params)
+        self._columns = self._column_names(self._cursor)
 
     def suspend_storage(self):
         if self._snapshot.replay == 'durable_spool' and self._spooled is not None:
@@ -1263,6 +1360,7 @@ class SqlReader(_BaseReader):
             self._storage_suspended = True
 
     def _advance(self) -> tuple[Any, dict[str, Any]] | None:
+        following = source_control_integer(self._spool_index, 'SQL source ordinal', advance=1)
         if getattr(self, '_storage_suspended', False):
             self._open_spool()
             self._storage_suspended = False
@@ -1271,19 +1369,16 @@ class SqlReader(_BaseReader):
                 row = next(self._spooled)
             except StopIteration:
                 return None
-            position = {"snapshot_id": self._snapshot_id, "partition": "0",
-                        "last_key": self._spool_index}
-            self._spool_index += 1
-            self._offset = {**self._offset, "last_key": self._spool_index}
-            return row, position
-        values = self._cursor.fetchone()
-        if values is None:
-            return None
-        row = dict(zip(self._columns, values))
-        last_key = row.get(self._keyset[0]) if self._keyset else None
-        position = {"snapshot_id": self._snapshot_id, "partition": "0", "last_key": last_key}
-        self._last_key = last_key
-        self._offset = dict(position)
+        else:
+            values = self._cursor.fetchone()
+            if values is None:
+                return None
+            if len(values) != len(self._columns):
+                raise DataflowError('INVALID_CONTRACT', 'SQL row does not cover its declared columns')
+            row = dict(zip(self._columns, values))
+        position = {'snapshot_id': self._snapshot_id, 'partition': '0', 'last_key': self._spool_index}
+        self._spool_index = following
+        self._offset = {**self._offset, 'last_key': following}
         return row, position
 
     def _teardown(self) -> None:

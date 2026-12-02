@@ -242,8 +242,11 @@ def _file_entry(path: str) -> dict[str, Any]:
     with resolved.open("rb") as stream:
         size, digest = _hash_file(stream, chunk_bytes=1024 * 1024, check_stop=None)
     stat = resolved.stat()
-    return {"path": str(resolved), "size": size, "sha256": digest,
-            "mtime_ns": stat.st_mtime_ns, "inode": stat.st_ino}
+    entry = {"path": str(resolved), "size": size, "sha256": digest,
+             "mtime_ns": stat.st_mtime_ns, "inode": stat.st_ino}
+    if not resolved.is_absolute():
+        entry['read_path'] = str(resolved.absolute())
+    return entry
 
 
 def _version_stamp(stat):
@@ -409,7 +412,7 @@ def _datasource_kind(datasource: Datasource) -> str:
 
 def snapshot_source(
     source: SourcePlan, *, action: Any, store: Any, bounds: Bounds,
-    source_id: str | None = None,
+    source_id: str | None = None, policy=None,
 ) -> SourceSnapshot:
     """Freeze version/membership with bounded metadata; never list the whole source."""
     from demiflow.execution.compiler_support.capabilities import validate_source_request_policy
@@ -459,10 +462,16 @@ def snapshot_source(
         kind, finite = "SqlSource", True
         snapshot_id = source.options.get("snapshot_id")
         keyset = source.options.get("keyset")
-        if isinstance(snapshot_id, str) and snapshot_id and keyset:
-            replay = "seek"
-        else:
-            replay = "durable_spool"
+        # A DB-API query has no protocol for reopening a fixed database view
+        # or seeking a complete ordered key. Text options cannot grant that.
+        if snapshot_id is not None or keyset:
+            raise DataflowError('UNSUPPORTED_CAPABILITY',
+                'SQL snapshot/keyset recovery needs a proven connector; ordinary DB-API has no seek capability')
+        if policy is not None:
+            from demiflow.execution.contracts.dataflow import RuntimePolicy
+            if type(policy) is not RuntimePolicy:
+                raise DataflowError('INVALID_CONTRACT', 'SQL recovery requires the original runtime policy')
+        replay = 'attempt_only' if policy is not None and policy.required_recovery == 'attempt_only' else 'durable_spool'
         immutable = {"kind": "SqlSource", "sql": source.sql,
                      "snapshot_id": snapshot_id if isinstance(snapshot_id, str) else None,
                      "keyset": list(keyset) if isinstance(keyset, (list, tuple)) else None,

@@ -873,9 +873,9 @@ def _sql_setup(tmp_path, *, keyset):
     connection.commit()
     connection.close()
     counter = []
-    options = {"snapshot_id": "snap-1"}
-    if keyset:
-        options["keyset"] = ["k"]
+    # Ordinary SQL has no connector-proven snapshot/keyset seek. All normal
+    # cases use its original durable spool; unsupported claims are tested apart.
+    options = {}
     plan = SqlSource("SELECT k, v FROM t ORDER BY k", _sqlite_factory(path, counter), options)
     store = FakeStore()
     snap = make_snapshot(plan, store)
@@ -924,12 +924,13 @@ def test_s028(tmp_path):
 def test_s029(tmp_path):
     assert_worktree()
     store, plan, snap, split, services, counter = _sql_setup(tmp_path, keyset=True)
-    assert snap.replay == "seek"
+    assert snap.replay == "durable_spool"
     reader = open_reader(snap, split, services)
     reader.next_record()
     cursor = reader.snapshot()
-    assert cursor.offset["snapshot_id"] == "snap-1"
-    assert cursor.offset["last_key"] == 0
+    assert cursor.offset["spool"] is not None
+    assert cursor.offset["last_key"] == 1
+    assert len(cursor.pending_refs) == 1  # unacknowledged row keeps its original bytes
     reader.close()
 
 
