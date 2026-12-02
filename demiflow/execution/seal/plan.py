@@ -792,7 +792,44 @@ def load_dataflow(directory: Path, action_id: str, *, store, bounds: Bounds, _re
         if check is not None:
             check()
     check_read()
-    journal = RunJournal(directory) if _reader is None else _reader
+    from demiflow.execution.journal.run_reader import _ReadonlyJournal
+    journal = _ReadonlyJournal(directory, deadline=_deadline) if _reader is None else _reader
+    original_store = store
+
+    class CheckedStore:
+        # Carry the one caller's read scope through constants, pins and every
+        # membership check, including reads initiated by nested helpers.
+        def read(self, ref, *, max_bytes):
+            check_read()
+            if _max_carrier_bytes is not None:
+                max_bytes = min(max_bytes, _max_carrier_bytes)
+            chunks = iter(original_store.read(ref, max_bytes=max_bytes))
+            try:
+                while True:
+                    check_read()
+                    try:
+                        chunk = next(chunks)
+                    except StopIteration:
+                        check_read()
+                        return
+                    check_read()
+                    yield chunk
+                    del chunk
+            finally:
+                close = getattr(chunks, 'close', None)
+                if close is not None:
+                    close()
+
+        def inspect(self, ref):
+            check_read()
+            if _max_carrier_bytes is not None and ref.size_bytes > _max_carrier_bytes:
+                raise DataflowError('BUDGET_EXCEEDED', 'Sealed carrier exceeds read budget')
+            result = (original_store.inspect(ref) if _deadline is None else
+                      original_store.inspect(ref, deadline=_deadline))
+            check_read()
+            return result
+
+    store = CheckedStore()
     if not journal.path.is_file():
         raise DataflowError("INCOMPATIBLE_HISTORY", "Run journal is absent")
     facts = journal.source_binding(action_id + _SEAL_KEY)
@@ -1112,8 +1149,13 @@ def validate_graph_replay(action, declaration, credit):
     originals = [node.kernel.configuration['arguments'].get('graph') for node in graph.nodes if node.occurrence_id in graph.terminals]
     if [thaw_json(value) for value in originals] != [declaration]:
         raise DataflowError('INCOMPATIBLE_HISTORY', 'graph declaration differs from the sealed routing')
-    router = next(node.occurrence_id for node in graph.nodes if 'graph_route' in node.kernel.configuration)
+    routers = [node.occurrence_id for node in graph.nodes if 'graph_route' in node.kernel.configuration]
+    if len(routers) != 1:
+        raise DataflowError('INVALID_CONTRACT', 'Sealed graph requires one routing occurrence')
+    router = routers[0]
     selected = {edge.edge_id for edge in graph.edges if edge.producer == router or edge.consumer == router}
+    if not selected or not selected <= {exchange.edge_id for exchange in physical.exchanges}:
+        raise DataflowError('INVALID_CONTRACT', 'Sealed graph routing membership is incomplete')
     for exchange in physical.exchanges:
         if exchange.edge_id in selected and (exchange.credit_rows > credit['rows'] or exchange.credit_bytes > credit['bytes']):
             raise DataflowError('BUDGET_EXCEEDED', 'sealed graph credit exceeds the current admitted grant')
@@ -1286,19 +1328,20 @@ def sealed_service_placements(graph, physical, *, store):
     return placements
 
 
-def validate_literal_schema_replay(request, graph, *, bounds, current_graph=None):
+def validate_literal_schema_replay(request, graph, *, bounds: Bounds, compiled: CompiledDataflow) -> None:
     """Compare only explicit new-seal type facts, without rewriting old identity.
 
     Historical literal action identities intentionally retain their old bytes.
     New schema facts close the empty-literal ambiguity at the original seal gate.
     Old graphs lacking these facts continue through the existing history checks.
     """
+    if not isinstance(compiled, CompiledDataflow):
+        raise DataflowError('INVALID_CONTRACT', 'Literal replay requires the action revalidation result')
     expected = {node.occurrence_id: node.kernel.configuration[KEY]
         for node in graph.nodes if node.kind == 'source' and KEY in node.kernel.configuration}
     if not expected:
         return
-    from demiflow.planning.dataflow_compile import revalidate_action
-    current = current_graph if current_graph is not None else revalidate_action(request, bounds=bounds).graph
+    current = compiled.graph
     actual = {node.occurrence_id: node.kernel.configuration.get(KEY)
         for node in current.nodes if node.kind == 'source'}
     for occurrence, value in expected.items():
