@@ -24,7 +24,7 @@ from ..contracts.dataflow_errors import DataflowError
 from ...planning.dataflow_policy import gpu_count
 from ...resources.contracts import (
     RESOURCE_PROTOCOL_VERSION, MutationContext, ReleaseSpec, ResourceError, ResourcePlan,
-    WorkerLaunchSpec, WorkerRequest, identifier,
+    WorkerLaunchSpec, WorkerRequest, ResourceProfile, identifier,
 )
 from ...resources.manager import ResourceManager
 
@@ -215,6 +215,10 @@ class DataflowScheduler:
         """
         assigned, selected, remaining = {}, set(), []
         for stage, work in pending:
+            if (self._stages.get(stage.stage_id) != stage or work.stage_id != stage.stage_id
+                    or work.partition_id not in stage.partitions
+                    or work.resident_bytes < max(stage.resident_bytes, stage.profile.requests['memory_bytes'])):
+                raise DataflowError('INVALID_CONTRACT', 'Placement demand differs from its sealed stage')
             original = self._allocation_by_operation.get(work.operation_id)
             if original is not None:
                 if original[0] != work or original[1] in selected:
@@ -256,12 +260,37 @@ class DataflowScheduler:
             raise DataflowError('RESOURCE_INFEASIBLE', 'Training GPU group exceeds the authorized inventory')
         return self._place_demands([demand], hosts=self._job_hosts)[operation_id], dict(self._job_budget)
 
+    def _live_demands(self):
+        """Original observations determine occupied capacity; no grant is created."""
+        live = []
+        for key, lease in self.leases.items():
+            stage = self._stages[self._lease_stage[key]]
+            observation = self._observation(key)
+            effective = None if observation is None else observation.get('effective_resources')
+            if effective is None:
+                raise DataflowError('CAPACITY_PENDING', 'Original allocation capacity is not observed', retryable=True)
+            try:
+                observed_profile = ResourceProfile(requests=effective)
+            except ResourceError as error:
+                raise DataflowError('INVALID_CONTRACT', 'Original allocation has invalid effective resources') from error
+            capacity = {'cpu_millis': max(stage.profile.requests['cpu_millis'], effective['cpu_millis']),
+                        'memory_bytes': max(self._resident_by_allocation[key],
+                            stage.profile.requests['memory_bytes'], effective['memory_bytes']),
+                        'gpu': max(gpu_count(stage.profile), gpu_count(observed_profile))}
+            # Even CONFIRMED observations stay charged until the original
+            # retirement path removes this lease and records physical exit.
+            live.append((stage.stage_id, lease.host_id, capacity))
+        return live
+
     def _place_demands(self, pending, *, hosts=None, include_live=False):
-        live = [(self._lease_stage[key], lease.host_id, self._resident_by_allocation[key])
-                for key, lease in self.leases.items()] if include_live else []
+        live = self._live_demands() if include_live else []
         if include_live and self._pending_apply is not None:
             work, lease, *_ = self._pending_apply
-            live.append((work.stage_id, lease.host_id, work.resident_bytes))
+            profile = self._stages[work.stage_id].profile
+            live.append((work.stage_id, lease.host_id, {
+                'cpu_millis': profile.requests['cpu_millis'],
+                'memory_bytes': max(work.resident_bytes, profile.requests['memory_bytes']),
+                'gpu': gpu_count(profile)}))
         count = len(pending) + len(live)
         jobs = {stage.stage_id for stage in self._physical.jobs}
         is_job = bool(pending) and all(stage_id in jobs for stage_id, _, _, _ in pending)
@@ -276,26 +305,28 @@ class DataflowScheduler:
             if stage_id in self._stages and (sum(sid == stage_id for sid, _, _, _ in pending)
                     + sum(sid == stage_id for sid, _, _ in live)) > self._stages[stage_id].replica_max:
                 raise DataflowError('RESOURCE_INFEASIBLE', 'Resident group exceeds sealed stage replica range')
-        resident = sum(amount for _, _, _, amount in pending) + sum(amount for _, _, amount in live)
+        resident = sum(max(amount, profile.requests['memory_bytes']) for _, profile, _, amount in pending)
+        resident += sum(capacity['memory_bytes'] for _, _, capacity in live)
         stages = {stage_id for stage_id, _, _, _ in pending} | {stage_id for stage_id, _, _ in live}
         if not self._fits_resident(resident, stages):
             raise DataflowError('RESOURCE_INFEASIBLE', 'resident group exceeds admitted memory budget')
         requested = {
             'cpu_millis': sum(profile.requests['cpu_millis'] for _, profile, _, _ in pending)
-                         + sum(self._stages[sid].profile.requests['cpu_millis'] for sid, _, _ in live),
+                         + sum(capacity['cpu_millis'] for _, _, capacity in live),
             'memory_bytes': sum(max(amount, profile.requests['memory_bytes']) for _, profile, _, amount in pending)
-                            + sum(max(amount, self._stages[sid].profile.requests['memory_bytes']) for sid, _, amount in live)}
+                            + sum(capacity['memory_bytes'] for _, _, capacity in live),
+            'accelerator_gpu': sum(gpu_count(profile) for _, profile, _, _ in pending)
+                               + sum(capacity['gpu'] for _, _, capacity in live)}
         if any(key in budget and amount > budget[key] for key, amount in requested.items()):
             raise DataflowError('RESOURCE_INFEASIBLE', 'Resident group exceeds original allocator scope budget')
         remaining = {h.host_id: dict(h.logical_resources) for h in (self._hosts if hosts is None else hosts)}
-        for stage_id, host, resident_bytes in live:
+        for stage_id, host, capacity in live:
             if host not in remaining:
                 raise DataflowError('CAPACITY_PENDING', 'Original live allocation has no current verified host', retryable=True)
-            profile = self._stages[stage_id].profile
-            remaining[host]['cpu_millis'] = remaining[host].get('cpu_millis', 0) - profile.requests['cpu_millis']
-            remaining[host]['memory_bytes'] = remaining[host].get('memory_bytes', 0) - max(
-                resident_bytes, profile.requests['memory_bytes'])
-            remaining[host]['gpu'] = remaining[host].get('gpu', 0) - gpu_count(profile)
+            for key, amount in capacity.items():
+                remaining[host][key] = remaining[host].get(key, 0) - amount
+                if remaining[host][key] < 0:
+                    raise DataflowError('RESOURCE_INFEASIBLE', 'Observed allocation exceeds verified host capacity')
         assigned, groups = {}, {}
         for demand in pending:
             affinity = self._transport_groups.get(demand[0], frozenset((demand[0],)))
@@ -607,12 +638,37 @@ class DataflowScheduler:
         self.grant_refs[allocation_id] = ref
         return ref
 
-    def _observation(self, allocation_id):
+    def _observation(self, allocation_id, *, deadline=None):
         reader = getattr(self._resources.state, 'read_allocation', None)
         if reader is not None:
             return reader(self.scope_id, allocation_id)
-        return next((a for a in self._resources.get(self.scope_id)['allocations']
-                     if a['allocation_id'] == allocation_id), None)
+        # The public paged view is also usable, but a first-page miss cannot
+        # prove absence. Never accumulate history or join different snapshots.
+        deadline = min(deadline if deadline is not None else float('inf'),
+                       time.monotonic() + self._policy.control_timeout_ms / 1000)
+        token = snapshot_id = None
+        while time.monotonic() < deadline:
+            try:
+                page = (self._resources.get(self.scope_id) if token is None
+                        else self._resources.get(self.scope_id, token))
+            except ResourceError as error:
+                if error.code != 'RESYNC_REQUIRED':
+                    raise
+                raise DataflowError('CAPACITY_PENDING', 'Original allocation snapshot changed', retryable=True) from error
+            if token is None:
+                snapshot_id = page.get('snapshot_id')
+            elif snapshot_id is None or page.get('snapshot_id') != snapshot_id:
+                raise DataflowError('CAPACITY_PENDING', 'Original allocation snapshot changed', retryable=True)
+            for value in page['allocations']:
+                if value['allocation_id'] == allocation_id:
+                    return value
+            following = page.get('next_page_token')
+            if following is None:
+                return None
+            if following == token:
+                raise DataflowError('INVALID_CONTRACT', 'Resource snapshot page did not advance')
+            token = following
+        raise DataflowError('CAPACITY_PENDING', 'Original allocation observation exhausted its deadline', retryable=True)
 
     def _matches_running_worker(self, lease, observation, *, work_authority):
         if (not observation or observation.get('allocation_id') != lease.allocation_id
@@ -753,7 +809,7 @@ class DataflowScheduler:
             raise DataflowError('CAPACITY_PENDING', 'Worker placement exhausted its deadline', retryable=True,
                                 context={'allocation_id': allocation_id})
         self._resources.reconcile_once(fence, deadline, 16)
-        observed = self._observation(allocation_id)
+        observed = self._observation(allocation_id, deadline=deadline)
         phase = observed["phase"] if observed else "absent"
         if phase != "RUNNING":
             pending = phase in ("REQUESTED", "PENDING", "STARTING", "absent")
@@ -763,6 +819,10 @@ class DataflowScheduler:
                                 "conditions": list((observed or {}).get("conditions") or ())})
         if not self._matches_running_worker(lease, observed, work_authority=False):
             raise DataflowError('FENCED', 'Provider has no matching original physical worker evidence')
+        if self._hosts:
+            # Normalization can round the provider's actual occupation upward.
+            # Recheck the whole live group before handing its lease to 03.
+            self._place_demands((), include_live=True)
         if lease.expires_at_ms <= _now_ms():
             raise DataflowError('FENCED', 'Physical worker lease expired before placement')
         if time.monotonic() >= deadline:
@@ -1059,7 +1119,7 @@ class DataflowScheduler:
             self._pending_retirement = None
         while True:
             self._resources.reconcile_once(fence, deadline, 16)
-            observation = self._observation(allocation_id)
+            observation = self._observation(allocation_id, deadline=deadline)
             if (observation is not None and observation.get('cleanup') == 'CONFIRMED'
                     and observation.get('boot_id') in (None, self.leases[allocation_id].boot_id)):
                 if self._execution_shares is not None:

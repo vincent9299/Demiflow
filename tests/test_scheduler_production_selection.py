@@ -41,3 +41,81 @@ def test_residency_checks_every_endpoint(members, packed):
     with pytest.raises(DataflowError) as error:
         (pack_finite_phases(physical, fits=lambda group: True) if packed else finite_phases(physical))
     assert error.value.code == 'INVALID_CONTRACT'
+
+
+def allocation_scheduler():
+    from test_runtime_v3_e import make_physical, ResourceObservations
+    physical = make_physical()
+    stage = replace(physical.stages[0], replica_target=2, replica_max=2)
+    resources = ResourceObservations()
+    scheduler = DataflowScheduler(replace(physical, stages=(stage,)), resources=resources,
+        hosts=(NS(host_id='machine', logical_resources={'cpu_millis': 250, 'memory_bytes': 512}),))
+    return scheduler, stage, resources
+
+
+@pytest.mark.parametrize('capacity', [dict(cpu_millis=200, memory_bytes=16),
+                                     dict(cpu_millis=100, memory_bytes=500)])
+def test_original_effective_capacity_stays_charged_before_physical_retirement(capacity):
+    from test_runtime_v3_e import make_work
+    scheduler, stage, resources = allocation_scheduler()
+    original = make_work()
+    lease = scheduler.place(original, prepare=resources.prepare, host_id='machine')
+    resources.allocations[lease.allocation_id]['effective_resources'] = capacity
+    resources.allocations[lease.allocation_id]['cleanup'] = 'CONFIRMED'
+    # A fact on the read interface does not run the sole physical-release path.
+    with pytest.raises(DataflowError, match='No verified host'):
+        scheduler.place_hosts([(stage, make_work())])
+    assert scheduler._resident_used == original.resident_bytes
+    scheduler.retire_worker(lease, deadline_ms=100)
+    assert scheduler.place_hosts([(stage, make_work())])
+
+
+def test_provider_normalization_is_rechecked_before_lease_delivery():
+    from test_runtime_v3_e import make_work
+    scheduler, _, resources = allocation_scheduler()
+    apply = resources.apply
+    def normalized(context, plan):
+        receipt = apply(context, plan)
+        for value in resources.allocations.values():
+            value['effective_resources'] = dict(cpu_millis=300, memory_bytes=16)
+        return receipt
+    resources.apply = normalized
+    with pytest.raises(DataflowError, match='exceeds verified host'):
+        scheduler.place(make_work(), prepare=resources.prepare, host_id='machine')
+    # It was physically accepted, so rejection must retain original cleanup duty.
+    assert len(scheduler.leases) == len(resources.applied) == 1
+    assert scheduler._resident_used == 16
+
+
+def test_missing_effective_capacity_is_waiting_not_zero_occupation():
+    from test_runtime_v3_e import make_work
+    scheduler, stage, resources = allocation_scheduler()
+    lease = scheduler.place(make_work(), prepare=resources.prepare, host_id='machine')
+    resources.allocations[lease.allocation_id]['effective_resources'] = None
+    with pytest.raises(DataflowError, match='capacity is not observed') as error:
+        scheduler.place_hosts([(stage, make_work())])
+    assert error.value.code == 'CAPACITY_PENDING' and error.value.retryable
+
+
+@pytest.mark.parametrize('change', [False, True, 'resync'])
+def test_exact_allocation_observation_uses_original_snapshot_pages(change):
+    from test_runtime_v3_e import new_scheduler
+    from demiflow.resources.contracts import ResourceError
+    scheduler = new_scheduler()
+    visited = []
+    target = {'allocation_id': 'original'}
+    def get(scope, token=None):
+        visited.append(token)
+        if token is None:
+            return dict(snapshot_id='first', allocations=[], next_page_token='next')
+        if change == 'resync':
+            raise ResourceError('RESYNC_REQUIRED', 'observed revision changed')
+        return dict(snapshot_id='changed' if change else 'first', allocations=[target], next_page_token=None)
+    scheduler._resources.get = get
+    if change:
+        with pytest.raises(DataflowError) as error:
+            scheduler._observation('original')
+        assert error.value.code == 'CAPACITY_PENDING' and error.value.retryable
+    else:
+        assert scheduler._observation('original') == target
+    assert visited == [None, 'next']

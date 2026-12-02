@@ -84,7 +84,8 @@ class ResourceObservations:
         self.applied.append(plan)
         for worker in plan.desired_workers:
             self.allocations[worker.allocation_id] = dict(allocation_id=worker.allocation_id,
-                phase=self.phase, boot_id=self.boots[worker.allocation_id], cleanup='PENDING')
+                phase=self.phase, boot_id=self.boots[worker.allocation_id], cleanup='PENDING',
+                effective_resources=worker.profile.to_dict()['requests'])
         for release in plan.retirements:
             self.allocations[release.allocation_id]['cleanup'] = self.cleanup
         return {'desired_revision': len(self.applied)}
@@ -448,7 +449,12 @@ def test_group_placement_reserves_publication_and_checks_each_host():
                                     publication_reservation=NS(reserved=lambda stages: 128))
     work = make_work(resident=400)
     too_big = replace(stage, profile=ResourceProfile(requests={'cpu_millis': 3000, 'memory_bytes': 16}))
+    oversized = S.DataflowScheduler(replace(physical, stages=(too_big,)),
+        resources=ResourceObservations(), hosts=hosts,
+        publication_reservation=NS(reserved=lambda stages: 128))
     with pytest.raises(DataflowError, match='No verified host'):
+        oversized.place_hosts([(too_big, work)])
+    with pytest.raises(DataflowError, match='sealed stage'):
         scheduler.place_hosts([(too_big, work)])
     with pytest.raises(DataflowError, match='memory budget'):
         scheduler.place_hosts([(stage, work), (stage, make_work(resident=500))])
