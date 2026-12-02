@@ -77,7 +77,8 @@ def test_retired_capture_receipt_must_repeat_the_entire_confirmed_prefix():
                             assignment_epoch=command['assignment_epoch'])
     prefix = dict(inputs=[], outputs=[], output_positions=[])
     from demiflow.execution.contracts.local_boundary import decode_checkpoint_prefix
-    executor._checkpoint_released = saved, work, identity('commit'), decode_checkpoint_prefix(prefix, bounds=bounds)
+    executor._checkpoint_released = (saved, work, identity('commit'),
+        decode_checkpoint_prefix(prefix, bounds=bounds), ((saved, work),))
     replies = []
     executor._emit_checkpoint_released = lambda *args: replies.append(args)
     receipt = dict(kind='receipt', cut_id=saved.cut.cut_id, capture_id=saved.capture_id,

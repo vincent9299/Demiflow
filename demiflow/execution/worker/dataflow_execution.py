@@ -1234,20 +1234,24 @@ class DataflowWorkerExecutor:
             return
         if self._checkpoint_saver.busy or not self._checkpoint_saved:
             raise _dataflow_error('CAPACITY_PENDING', 'Checkpoint handle still owns an actual save call')
+        # Keep only the already bounded original identities for notification
+        # retries. No released handle or material becomes a second authority.
+        released_members = tuple((member.command, member.work)
+                                 for member in (handle, *handle.completed_handles))
         handle.close_roots()
         handle.services.store.close()
         self._frame_workspace.release_capture(handle.command.capture_id)
         with self._work_condition:
             self._checkpoint_released = (handle.command, handle.work, self._checkpoint_release_requested,
-                                         self._checkpoint_receipt_prefix)
+                                         self._checkpoint_receipt_prefix, released_members)
             self._checkpoint_handle = self._checkpoint_command = None
             self._checkpoint_release_requested = None
             self._checkpoint_receipt_prefix = None
             self._checkpoint_retained_bytes = 0
             self._checkpoint_waiting = self._checkpoint_saved = False
             self._work_condition.notify_all()
-        for member in (handle, *handle.completed_handles):
-            self._emit_checkpoint_released(member.command, member.work)
+        for command, work in released_members:
+            self._emit_checkpoint_released(command, work)
 
     def _pump_checkpoint(self):
         with self._control_lock:
@@ -1577,17 +1581,18 @@ class DataflowWorkerExecutor:
                         raise _dataflow_error('FENCED', 'Repeated receipt changed its confirmed prefix')
                     self._checkpoint_receipt_prefix = command['next_prefix']
                     if handle.completed_material is not None:
-                        self._snapshot_contributions.pop(handle.command.cut.cut_id, None)
                         self._request_checkpoint_release(handle.command.cut.cut_id, command['commit_id'])
+                        self._snapshot_contributions.pop(handle.command.cut.cut_id, None)
                         return
                 elif released is not None and command['capture_id'] == released[0].capture_id:
-                    old, work, commit, prefix = released
+                    old, work, commit, prefix, released_members = released
                     if (command.get('cut_id'), command.get('work_id'), command.get('assignment_epoch'),
                             command.get('commit_id')) != (old.cut.cut_id, work.work_id, old.assignment_epoch, commit):
                         raise _dataflow_error('FENCED', 'Repeated receipt changed its retired capture')
                     if command['next_prefix'] != prefix:
                         raise _dataflow_error('FENCED', 'Repeated receipt changed its retired prefix')
-                    self._emit_checkpoint_released(old, work)
+                    for member_command, member_work in released_members:
+                        self._emit_checkpoint_released(member_command, member_work)
                     return
                 else:
                     raise _dataflow_error('FENCED', 'Receipt has no original checkpoint capture')
@@ -1638,8 +1643,8 @@ class DataflowWorkerExecutor:
                         raise _dataflow_error('FENCED', 'Late receipt differs from its original work')
                     if previous is not None and previous != commit_id:
                         raise _dataflow_error('INVALID_CONTRACT', 'Conflicting receipt for a released work')
-                    self._last_work_receipts[cut_id] = (owner, commit_id)
                     self._request_checkpoint_release(cut_id, commit_id)
+                    self._last_work_receipts[cut_id] = (owner, commit_id)
                     return
                 if cut_id not in self._snapshot_contributions and cut_id not in self._released_cuts:
                     raise _dataflow_error('FENCED', 'Receipt does not name an original worker contribution')
@@ -1845,6 +1850,7 @@ class DataflowWorkerExecutor:
                 if self._receipts.get(cut_id) not in (None, commit_id):
                     raise _dataflow_error("INVALID_CONTRACT", "conflicting receipt for cut",
                                           context={"cut_id": cut_id})
+                self._request_checkpoint_release(cut_id, commit_id)
                 return
             if cut_id not in self._snapshot_contributions:
                 raise _dataflow_error("INVALID_CONTRACT", "receipt for an unknown cut",
@@ -1852,10 +1858,10 @@ class DataflowWorkerExecutor:
             if cut_id in self._receipts and self._receipts[cut_id] != commit_id:
                 raise _dataflow_error("INVALID_CONTRACT", "conflicting receipt for cut",
                                       context={"cut_id": cut_id})
+            self._request_checkpoint_release(cut_id, commit_id)
             self._receipts[cut_id] = commit_id
             self._released_cuts.add(cut_id)
             self._snapshot_contributions.pop(cut_id, None)
-            self._request_checkpoint_release(cut_id, commit_id)
 
     # ---- B009 cancel ----
     def cancel(self, reason: str, *, deadline_ms: int) -> None:
