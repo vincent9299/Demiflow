@@ -149,6 +149,29 @@ def _program_value(declaration: ProgramDeclaration):
     raise DataflowError("INVALID_CONTRACT", "ProgramDeclaration has no program body")
 
 
+def _verify_node_program_manifest(node, manifest, *, expected_pin=None):
+    """Check one graph occurrence's program metadata without loading its code."""
+    if type(manifest) is not dict or manifest.get('schema') != PROGRAM_SCHEMA:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Unsupported node program manifest')
+    if manifest.get('occurrence_id') != node.occurrence_id:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Program manifest belongs to another occurrence')
+    kernel = getattr(node, 'kernel', None)
+    if kernel is None:
+        kind = 'callable'  # Training declarations carry the same CallableSpec.
+    elif node.kind == 'source':
+        kind = 'source'
+    elif kernel.kind in {'AggregateOp', 'aggregate'}:
+        kind = 'aggregate'
+    elif kernel.kind == 'WriteOp' or node.kind == 'terminal':
+        kind = 'sink'
+    else:
+        kind = 'callable'
+    if manifest.get('kind') != kind or type(manifest.get('code_identity')) is not dict:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Program kind differs from its sealed occurrence')
+    if expected_pin is not None and identity(manifest['code_identity']) != identity(expected_pin):
+        raise DataflowError('CODE_MISMATCH', 'Program manifest differs from its sealed code pin')
+
+
 def _base_code_identity_from_value(kind: str, value, *, discovery=PROJECT_IMPORTS):
     """Recompute the historical code-pin from an actually-loaded program value."""
     try:
@@ -282,6 +305,9 @@ def stage_dataflow_programs(compiled: CompiledDataflow, *, action: RunAction,
         if node.program_ref is not None:
             if not store.inspect(node.program_ref):
                 raise DataflowError("CORRUPT_ARTIFACT", "Declared program artifact is absent")
+            manifest = _read_json(store, node.program_ref, max_bytes=bounds.max_control_bytes,
+                                  media_type=PROGRAM_MEDIA)
+            _verify_node_program_manifest(node, manifest)
             nodes.append(node)
             continue
         declaration = declarations.get(node.occurrence_id)
@@ -609,6 +635,7 @@ def seal_dataflow(action: RunAction, graph: DataflowGraph, physical: PhysicalDat
             raise DataflowError("CORRUPT_ARTIFACT", "Sealed program artifact is absent")
         manifest = _read_json(store, node.program_ref, max_bytes=bounds.max_control_bytes,
                               media_type=PROGRAM_MEDIA)
+        _verify_node_program_manifest(node, manifest)
         programs.append(node.program_ref)
         code_pin[node.occurrence_id] = manifest["code_identity"]
     code_pin_raw = document({"schema": CODE_PIN_SCHEMA, "action_id": action.action_id,
@@ -663,16 +690,18 @@ def seal_dataflow(action: RunAction, graph: DataflowGraph, physical: PhysicalDat
     # Older v3 seals omitted the timestamp. Re-sealing must preserve that exact
     # fact rather than inventing a time or rewriting immutable history.
     _validate_seal_marker(facts)
+    sealed = SealedExecution(logical_ref=logical_ref, physical_ref=physical_ref,
+        programs=tuple(programs), code_pin_ref=code_pin_ref,
+        identity_bridge_ref=identity_bridge_ref, source_refs=source_refs,
+        constants_ref=constants_ref)
+    _verify_sealed_membership(sealed, action.action_id, graph, physical, store, bounds)
     # The immutable journal fact is written last: a failed seal never starts a worker,
     # and a differing re-seal of the same action is refused by the native binding.
     try:
         context.journal.bind_source(context.fence, action.action_id + _SEAL_KEY, facts)
     except RecoveryContractError as exc:
         raise DataflowError("INVALID_CONTRACT", "Action already sealed with a different plan: " + str(exc)) from exc
-    return SealedExecution(logical_ref=logical_ref, physical_ref=physical_ref,
-                           programs=tuple(programs), code_pin_ref=code_pin_ref,
-                           identity_bridge_ref=identity_bridge_ref, source_refs=source_refs,
-                           constants_ref=constants_ref)
+    return sealed
 
 
 # -- D013 -----------------------------------------------------------------
@@ -706,6 +735,9 @@ def load_dataflow(directory: Path, action_id: str, *, store, bounds: Bounds, _re
                             "Historical action schema " + str(binding.schema_version)
                             + " is not a v3 sealed dataflow")
     _validate_seal_marker(facts)
+    run_identity = journal.recovery_identity()
+    if type(run_identity) is not dict or facts['run_id'] != run_identity.get('run_id'):
+        raise DataflowError('CORRUPT_ARTIFACT', 'Sealed run differs from its original journal')
     if _max_carrier_bytes is not None:
         if type(_max_carrier_bytes) is not int or _max_carrier_bytes <= 0:
             raise DataflowError('INVALID_CONTRACT', 'Invalid carrier read budget')
@@ -735,6 +767,8 @@ def load_dataflow(directory: Path, action_id: str, *, store, bounds: Bounds, _re
         raise DataflowError("INVALID_CONTRACT", "Sealed graph identity differs")
     if physical.plan_id != facts["plan_id"] or physical.dag_id != facts["dag_id"]:
         raise DataflowError("INVALID_CONTRACT", "Sealed physical identity differs")
+    if physical.plan_revision != facts['plan_revision']:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Sealed physical revision differs from its journal')
     programs = tuple(artifact_reference_from_fields(r) for r in facts["programs"])
     code_pin_ref = artifact_reference_from_fields(facts["code_pin_ref"])
     identity_bridge_ref = artifact_reference_from_fields(facts["identity_bridge_ref"])
@@ -749,6 +783,8 @@ def load_dataflow(directory: Path, action_id: str, *, store, bounds: Bounds, _re
                              programs=programs, code_pin_ref=code_pin_ref,
                              identity_bridge_ref=identity_bridge_ref, source_refs=source_refs,
                              constants_ref=constants_ref)
+    check_read()
+    _verify_sealed_membership(sealed, action_id, graph, physical, store, bounds)
     check_read()
     return graph, physical, sealed
 
@@ -945,6 +981,12 @@ def _verify_sealed_membership(sealed, action_id, graph, physical, store, bounds)
     if (pin.get("schema") != CODE_PIN_SCHEMA or pin.get("action_id") != action_id
             or type(pin.get("programs")) is not dict or set(pin["programs"]) != expected):
         raise DataflowError("CODE_MISMATCH", "Code-pin manifest membership differs")
+    for node in (*graph.nodes, *graph.jobs):
+        if node.program_ref is None:
+            continue
+        manifest = _read_json(store, node.program_ref, max_bytes=bounds.max_control_bytes,
+                              media_type=PROGRAM_MEDIA)
+        _verify_node_program_manifest(node, manifest, expected_pin=pin['programs'][node.occurrence_id])
     for ref in (*programs, sealed.identity_bridge_ref, *sealed.source_refs, sealed.constants_ref):
         if not store.inspect(ref):
             raise DataflowError("CORRUPT_ARTIFACT", "Sealed artifact is absent")
@@ -1054,6 +1096,9 @@ def load_worker_programs(assignment: WorkerAssignment, *, store: RunArtifactStor
         raise DataflowError("CODE_MISMATCH", "loaded plan_id differs from the assignment")
     if physical.plan_revision != assignment.plan_revision:
         raise DataflowError("FENCED", "loaded plan_revision differs from the assignment")
+    sealed_stages = {stage.stage_id: stage for stage in physical.stages}
+    if any(sealed_stages.get(stage.stage_id) != stage for stage in assignment.stages):
+        raise DataflowError('CODE_MISMATCH', 'Program assignment stage differs from its sealed physical plan')
     if physical.policy.worker_mode == "thread":
         cache = None  # Never mutate sys.path/module namespaces in the hosting process.
     programs = _VerifiedPrograms()
