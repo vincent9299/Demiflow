@@ -86,9 +86,9 @@ def test_actual_function_keeps_stage_state_across_worker_parking(tmp_path, worke
         maps = [node for node in bundle['graph'].nodes if node.kernel.kind == 'MapOp']
         assert len(maps) == 2 and maps[0].kernel.state == 'none' and maps[1].kernel.state == 'adapter'
         assert all('task_batch_rows' not in node.kernel.configuration for node in maps)
-        assert len(bundle['physical'].splits) == 1
+        assert len(bundle['physical']['splits']) == 1
         if workers == 1:
-            assert any(edge.mode == 'durable_incremental' for edge in bundle['physical'].exchanges)
+            assert any(edge['mode'] == 'durable_incremental' for edge in bundle['physical']['exchanges'])
         commits = run.journal.execution_commits('action-1')
         assert commits and all(c['status'] == 'acked' for c in commits)
         materialized.release()
@@ -232,11 +232,11 @@ def test_instances_do_not_mutate_sealed_importable_function_or_other_occurrence(
 
 
 @pytest.mark.parametrize('form', ['default','partial'])
-def test_task_function_keeps_original_batch_boundary_through_parking(tmp_path, form, separate_stages):
+def test_stage_function_keeps_state_across_executor_batches_and_parking(tmp_path, form, separate_stages):
     callback = counter(tmp_path/'calls',form)
     with RunContext.start(tmp_path/'run',limits={'checkpoint_rows':1,'checkpoint_interval_ms':60000}), _local_execution(
             workers=1,worker_mode='thread',partitions=1,batch_rows=3):
-        assert [r['count'] for r in data.from_items([{'i':i} for i in range(8)]).map(callback).take_all(max_rows=1_000_000, max_bytes=1024**3)] == [1,2,3,1,2,3,1,2]
+        assert [r['count'] for r in data.from_items([{'i':i} for i in range(8)]).map(callback).take_all(max_rows=1_000_000, max_bytes=1024**3)] == list(range(1, 9))
 
 
 def test_nonrecoverable_alias_can_run_resident_but_never_silently_park(tmp_path, separate_stages):
@@ -339,7 +339,7 @@ def test_call_bindings_share_alias_detection_with_cells_defaults_and_partial():
         assert snapshot_resident_function(callback,call_kwargs={'bound':state},max_bytes=4096)['mode']=='nonrecoverable'
 
 
-def test_readonly_task_dependencies_need_no_state_reservation(tmp_path, separate_stages):
+def test_readonly_map_dependencies_need_no_state_reservation(tmp_path, separate_stages):
     def readonly(row,module=json,path=tmp_path):
         assert module.loads('null') is None and path.name
         return row
@@ -348,12 +348,12 @@ def test_readonly_task_dependencies_need_no_state_reservation(tmp_path, separate
         from demiflow.execution.seal.sealed_plans import load_sealed_plan
         bundle=load_sealed_plan(run.ref.directory,'action-1')
         node=next(n for n in bundle['graph'].nodes if n.kernel.kind=='MapOp')
-        assert node.kernel.state=='none' and node.kernel.configuration['task_batch_rows']==3
-        stage = next(stage for stage in bundle['physical'].stages if node.occurrence_id in stage.occurrences)
-        assert stage.occurrences == (node.occurrence_id,)
-        assert stage.state_bytes == 0
-        assert stage.profile.requests['memory_bytes'] >= stage.resident_bytes
-        assert stage.resident_bytes >= node.kernel.configuration.get('task_load_bytes', 0)
+        assert node.kernel.state == 'none' and 'task_batch_rows' not in node.kernel.configuration
+        stage = next(stage for stage in bundle['physical']['stages'] if node.occurrence_id in stage['occurrences'])
+        assert tuple(stage['occurrences']) == (node.occurrence_id,)
+        assert stage['state_bytes'] == 0
+        assert stage['profile']['requests']['memory_bytes'] >= stage['resident_bytes']
+        assert stage['resident_bytes'] >= node.kernel.configuration.get('task_load_bytes', 0)
 
 
 def test_nested_external_state_snapshot_cannot_claim_legacy_task_recovery():
