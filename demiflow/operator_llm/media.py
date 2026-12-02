@@ -382,7 +382,11 @@ def reusable_image_bytes(record, options):
             or type(body['sha256']) is not str or not re.fullmatch('[0-9a-f]{64}', body['sha256'])
             or type(body['data']) is not str):
         return None
-    maximum = media_limits(options)['max_image_bytes']
+    limits = media_limits(options)
+    # On lookup the document and decoded content coexist in the original
+    # response workspace. A URL may have yielded more bytes on first delivery;
+    # a record that cannot fit this original workspace is simply not reusable.
+    maximum = min(limits['max_image_bytes'], limits['max_response_bytes'])
     if len(body['data']) > 4 * ((maximum + 2) // 3):
         return None
     try:

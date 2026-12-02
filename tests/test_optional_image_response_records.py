@@ -10,7 +10,7 @@ from image_http_fixture import fixture_http, picture
 from demiflow.operator_llm.media import reusable_image_bytes
 
 
-@pytest.mark.parametrize('fault', ['uri_only', 'checksum', 'encoding', 'too_wide'])
+@pytest.mark.parametrize('fault', ['uri_only', 'checksum', 'encoding', 'too_wide', 'response_room'])
 def test_unreliable_image_response_is_a_miss_before_publication(fault):
     raw = picture()
     record = {'body': {'image_response': 'demiflow.image-response.v1',
@@ -22,8 +22,10 @@ def test_unreliable_image_response_is_a_miss_before_publication(fault):
         record['body']['sha256'] = '0'*64
     elif fault == 'encoding':
         record['body']['data'] = 'not base64!'
-    else:
+    elif fault == 'too_wide':
         options['limits']['max_image_bytes'] = 1
+    else:
+        options['limits']['max_response_bytes'] = 1
     assert reusable_image_bytes(record, options) is None
 
 
