@@ -34,14 +34,15 @@ def test_invalid_merge_never_publishes_and_removes_admitted_index(tmp_path, fail
             path.unlink(missing_ok=True)
 
     limits = dict(memory_bytes=1024**2, max_batch_bytes=262144,
-                  max_row_bytes=65536, max_output_rows=1000, max_scratch_bytes=1024**2)
+                  max_row_bytes=65536, max_output_rows=1000, max_scratch_bytes=1024**2,
+                  batch_rows=512, max_output_bytes=1024**2)
     if failure == 'disk_full':
         limits['max_scratch_bytes'] = 8192
     if failure == 'key_count':
         limits['max_output_rows'] = 10
     patch = original.set_column(1, 'value', pa.array([1] * len(keys)))
     with pytest.raises(InvalidLanceRequest, match='byte|budget'):
-        write_lance(LanceWriteSpec(uri, mode='merge', on='key'), patch.to_batches(),
+        write_lance(LanceWriteSpec(uri, mode='merge', on='key'), patch.to_batches(max_chunksize=8),
                     limits=limits, _merge_key_storage=owned)
     assert admissions and max(admissions) <= limits['max_scratch_bytes']
     assert not path.exists()

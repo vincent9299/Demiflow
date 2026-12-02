@@ -105,3 +105,31 @@ def complete_overwrite(block, schema, limits):
                for field, column in zip(schema, columns)]
     constructor = pa.RecordBatch.from_arrays if isinstance(block, pa.RecordBatch) else pa.Table.from_arrays
     return constructor(columns, schema=schema)
+
+
+def complete_nullable(block, schema, limits):
+    """Pad target-owned missing fields without projecting or recasting values."""
+    extra = set(block.schema.names) - set(schema.names)
+    if extra:
+        raise ValueError('Lance schema has undeclared fields: ' + ', '.join(sorted(extra)))
+    missing = [field for field in schema if block.schema.get_field_index(field.name) < 0]
+    if not missing:
+        return block
+    if any(not field.nullable for field in missing):
+        raise ValueError('Write omits nonnullable fields: ' + ', '.join(
+            field.name for field in missing if not field.nullable))
+    allocation = sum(_null_allocation(field.type, block.num_rows) for field in missing)
+    if block.get_total_buffer_size() + allocation > limits['memory_bytes']:
+        raise DataflowError('BUDGET_EXCEEDED', 'Nullable fields and retained input exceed publication memory')
+    columns, fields = [], []
+    for field in schema:
+        index = block.schema.get_field_index(field.name)
+        column = (pa.nulls(block.num_rows, type=field.type) if index < 0 else block.column(index))
+        columns.append(column)
+        fields.append(field.with_type(column.type))
+    constructor = pa.RecordBatch.from_arrays if isinstance(block, pa.RecordBatch) else pa.Table.from_arrays
+    result = constructor(columns, schema=pa.schema(fields, metadata=block.schema.metadata))
+    logical = limits['max_row_bytes' if result.num_rows == 1 else 'max_batch_bytes']
+    if result.nbytes > logical:
+        raise DataflowError('BUDGET_EXCEEDED', 'Nullable output exceeds logical row/batch budget')
+    return result

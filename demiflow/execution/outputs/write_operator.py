@@ -85,6 +85,7 @@ class GraphWriteService:
         self._started_targets = set()
         self._confirmed_targets = set()
         self._failed_targets = set()
+        self._target_retained = 0
         self.retain_output = None
         self.confirm_output = None
         graph = execution._graph
@@ -129,6 +130,20 @@ class GraphWriteService:
                 target, *_ = self._whole_target(node)
                 self._started_targets.add(occurrence)
                 target.on_write_start(None)
+                self._measure_targets()
+
+    def _measure_targets(self):
+        from .target_residency import retained_targets
+        self._target_retained = retained_targets(self._custom_targets,
+            (self._started_targets, self._confirmed_targets, self._failed_targets),
+            maximum=self.bounds.max_resident_bytes)
+        return self.bounds.max_resident_bytes - self._target_retained
+
+    def _owned_target(self, sink, node):
+        if node.kernel.configuration['target_kind'] != 'datasink':
+            return sink
+        from .target_residency import OwnedTarget
+        return OwnedTarget(sink, self._measure_targets, self.run)
 
     def failed(self, error):
         """Notify unfinished writes once; preserve the actual primary exception."""
@@ -138,6 +153,7 @@ class GraphWriteService:
                 self._failed_targets.add(occurrence)
                 try:
                     self._custom_targets[occurrence][0].on_write_failed(error)
+                    self._measure_targets()
                 except BaseException as notification:
                     error.add_note('Write failure notification also failed: ' + str(notification))
 
@@ -148,6 +164,7 @@ class GraphWriteService:
             return
         if fact['status'] != 'acked':
             raise DataflowError('UNKNOWN_EFFECT', 'Completion notification requires the original ACK')
+        self._confirmed_targets.add(occurrence)
         from demiflow.data.datasink import WriteResult, validate_write_result
         from demiflow.execution.pipeline.run_context import run_scope
         data = fact['receipts'][sink_id]['data']
@@ -159,10 +176,10 @@ class GraphWriteService:
             target=data.get('target', ''),
             metadata={**data.get('metadata', {}), **{key: value for key, value in data.items() if key not in fields}})
         validate_write_result(result)
-        self._confirmed_targets.add(occurrence)
         try:
             with run_scope(self.run):
                 self._custom_targets[occurrence][0].on_write_complete(result)
+                self._measure_targets()
         except BaseException as notification:
             notification.add_note('Completion notification failed after confirmed publication; original ACK is retained')
             raise
@@ -175,6 +192,7 @@ class GraphWriteService:
         self._started_targets.clear()
         self._confirmed_targets.clear()
         self._failed_targets.clear()
+        self._target_retained = 0
 
     def _exact_merge_source(self, node):
         """Use only the validated direct source edge and its fixed native query."""
@@ -199,7 +217,10 @@ class GraphWriteService:
             with_publication_workspace, workspace_bytes,
         )
         kernel = with_publication_workspace(node.kernel, self.bounds.max_resident_bytes)
-        return replace(self.bounds, max_resident_bytes=workspace_bytes(kernel.configuration))
+        available = workspace_bytes(kernel.configuration) - self._target_retained
+        if available <= 0:
+            raise DataflowError('BUDGET_EXCEEDED', 'Custom target leaves no publication conversion workspace')
+        return replace(self.bounds, max_resident_bytes=available)
 
     def require_original_target_binding(self, occurrence, key):
         """An admitted write scope cannot reconstruct a missing target baseline."""
@@ -482,6 +503,7 @@ class GraphWriteService:
         sink = (NoEffectSink(scope, sink_id) if empty else
                 resolve_native_target(scope, target, write_options=options, schema_merge_disk_bytes=disk_bytes,
                                       exact_merge_source=self._exact_merge_source(node)))
+        sink = self._owned_target(sink, node)
         sink = object_rows_for_write_scope(self.action, scope, sink,
                                           prepared=prepared, status=fact['status'])
         try:
@@ -499,7 +521,8 @@ class GraphWriteService:
         from demiflow.execution.outputs.lance_sink import spec_from_identity
 
         if node.occurrence_id in self._custom_targets:
-            return self._custom_targets[node.occurrence_id]
+            target, sink_id, options, _, disk_bytes = self._custom_targets[node.occurrence_id]
+            return target, sink_id, options, self.bounds_for(node), disk_bytes
         config = thaw_json(node.kernel.configuration)
         disk_bytes = None
         bounds = self.bounds_for(node)
@@ -543,6 +566,7 @@ class GraphWriteService:
         result = target, sink_id, options, bounds, disk_bytes
         if config['target_kind'] == 'datasink':
             self._custom_targets[node.occurrence_id] = result
+            self._measure_targets()
         return result
 
     def _commit(self, command, body, node, spec, ref, *, selection=None):
@@ -570,6 +594,7 @@ class GraphWriteService:
                     else resolve_native_target(scope, target, write_options=options, schema_merge_disk_bytes=disk_bytes,
                                       exact_merge_source=self._exact_merge_source(node)))
             coordinator = CommitCoordinator(scope)
+            sink = self._owned_target(sink, node)
             existing = self.run.journal.latest_execution_commit(scope_id)
             try:
                 if existing is not None and existing['status'] != 'pending':

@@ -100,6 +100,9 @@ class _CallbackSink(Datasink):
 
 def publication_has_no_lookup(sink, prepared):
     """Trusted adapter fact used by 13, never a user-provided capability flag."""
+    from .target_residency import OwnedTarget
+    if type(sink) is OwnedTarget:
+        return publication_has_no_lookup(sink.native, prepared)
     from .object_sink import ObjectRowsSink, is_object_write_preparation
     if type(sink) is ObjectRowsSink and is_object_write_preparation(prepared):
         body = sink.write_preparation(prepared)
@@ -116,6 +119,9 @@ def publication_absence_is_verified(sink, prepared):
     A custom four-method implementation may prove a positive receipt, but its
     declaration alone cannot prove that a missing receipt means no effect.
     """
+    from .target_residency import OwnedTarget
+    if type(sink) is OwnedTarget:
+        return publication_absence_is_verified(sink.native, prepared)
     from .object_sink import ObjectRowsSink, is_object_write_preparation, ObjectSink
     if type(sink) is ObjectRowsSink and is_object_write_preparation(prepared):
         body = sink.write_preparation(prepared)
@@ -131,6 +137,11 @@ def publication_absence_is_verified(sink, prepared):
 
 def inspect_recorded_publication(sink, prepared, context, receipt):
     """Keep independently verifiable local material beside a recorded callback receipt."""
+    from .target_residency import OwnedTarget
+    if type(sink) is OwnedTarget:
+        result = inspect_recorded_publication(sink.native, prepared, context, receipt)
+        sink.check()
+        return result
     from .object_sink import ObjectRowsSink, is_object_write_preparation
     if type(sink) is ObjectRowsSink and is_object_write_preparation(prepared):
         return sink.inspect_recorded(prepared, context, receipt)
