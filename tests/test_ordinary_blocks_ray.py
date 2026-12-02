@@ -1,0 +1,46 @@
+"""Optional real Ray Core reuses ordinary blocks and the same recovery proof."""
+from contextlib import nullcontext
+import tempfile
+
+import pytest
+
+
+@pytest.mark.parametrize('ack_index', [1, 2])
+def test_actual_ray_ordinary_block_cold_resume_retains_original_prefix(tmp_path, monkeypatch, ack_index):
+    ray = pytest.importorskip('ray')
+    from pathlib import Path
+    from demiflow.data.api import _use_executor
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
+    from demiflow.execution.executors.ray import RayDatasetExecutor
+    from runtime_v3_support import _RayDataBlocker
+    import test_checkpoint_window_sdk as proof
+
+    assert Path(ray.__file__).is_file() and not ray.is_initialized()
+    observed, blocks = [], []
+    original = DataflowExecution._handle_event
+    def event(execution, value):
+        result = original(execution, value)
+        observed.append(execution._policy.provider)
+        if value.kind == 'data':
+            blocks.append(value.payload['block']['row_count'])
+        return result
+    monkeypatch.setattr(DataflowExecution, '_handle_event', event)
+    # Only the physical provider differs. Preserve every original 16-row,
+    # timeout/window, interruption and committed-prefix assertion verbatim.
+    monkeypatch.setattr(proof, '_local_execution', lambda **options: nullcontext())
+    executor = RayDatasetExecutor(workers=4)
+    with tempfile.TemporaryDirectory(prefix='demiflow-block-ray-', dir='/tmp') as directory:
+        try:
+            with _RayDataBlocker() as blocker:
+                ray.init(address='local', num_cpus=4, num_gpus=0, include_dashboard=False,
+                    object_store_memory=100 * 1024**2, _temp_dir=directory)
+                with _use_executor(executor):
+                    proof.test_separate_real_workers_cold_resume_original_boundary_without_duplicate_rows(
+                        tmp_path, monkeypatch, 'ephemeral', 'thread', ack_index)
+                assert observed and set(observed) == {'ray_core'}
+                assert any(rows > 1 for rows in blocks)
+                assert not blocker.attempts
+        finally:
+            executor.close()
+            ray.shutdown()
+    assert not ray.is_initialized()
