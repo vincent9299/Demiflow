@@ -460,6 +460,7 @@ async def test_lookup_and_offer_share_one_original_instance_buffer():
     from demiflow.operator_llm.response_records import OptionalResponseRecords, response_record_policy
     from demiflow.execution.operator_bindings.dataflow_model_journal import RemotePromptJournal
     entered, release = threading.Event(), threading.Event()
+    calls = []
     owner = OptionalResponseRecords(response_record_policy({'response_records': {'reuse': True}}),
                                    create_task=asyncio.create_task, io_workers=2)
     class LookupPort:
@@ -468,15 +469,18 @@ async def test_lookup_and_offer_share_one_original_instance_buffer():
         def _check_open(self):
             pass
         def _optional_command(self, *args, **kwargs):
-            assert owner.bytes == owner.policy['buffer_bytes']
-            entered.set()
+            assert 0 < owner.bytes <= owner.policy['buffer_bytes']
+            calls.append(args)
+            if len(calls) == 2:
+                entered.set()
             assert release.wait(5)
             return None
         def _rpc(self, command):
             return None
     async def forbidden_io(*args):
         pytest.fail('Lookup and offer cannot allocate two optional copy windows')
-    lookup = asyncio.create_task(asyncio.to_thread(RemotePromptJournal._lookup, LookupPort(), {'input': 1}))
+    lookups = [asyncio.create_task(asyncio.to_thread(
+        RemotePromptJournal._lookup, LookupPort(), {'input': index})) for index in range(2)]
     try:
         while not entered.is_set():
             await asyncio.sleep(.01)
@@ -485,5 +489,5 @@ async def test_lookup_and_offer_share_one_original_instance_buffer():
         assert owner.bytes == owner.policy['buffer_bytes']
     finally:
         release.set()
-    await lookup
-    assert owner.bytes == 0
+    await asyncio.gather(*lookups)
+    assert len(calls) == 2 and owner.bytes == 0

@@ -188,6 +188,14 @@ class DriverModelRecords:
                 if decode(stored_request) != dict(request):
                     raise DataflowError('CORRUPT_ARTIFACT', 'Stored response request identity differs')
                 response = decode(stored_value)
+                # Controller decoding is already inside its original control
+                # grant. Before transferring a reply, prove that the worker's
+                # one sealed lookup slot covers request and response copies.
+                from demiflow.operator_llm.response_records import _record_shape, lookup_buffer_bytes
+                try:
+                    _record_shape((request, response), lookup_buffer_bytes(policy))
+                except OverflowError:
+                    response = None
             if response is not None and arguments['with_references']:
                 response = {'response': response, 'references': None}
             return NativeJournalReply(command.operation_id, response, None)

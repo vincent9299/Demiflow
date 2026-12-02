@@ -202,7 +202,8 @@ class RemotePromptJournal(PromptJournalPort):
         return value['response'], value['references']
 
     def _lookup(self, request, *, references=False):
-        from demiflow.operator_llm.response_records import _record_shape, ordinary_record_failure
+        from demiflow.operator_llm.response_records import (
+            _record_shape, ordinary_record_failure, lookup_buffer_bytes)
         owner = self.optional_records
         if owner is not None:
             self._check_open()
@@ -211,7 +212,7 @@ class RemotePromptJournal(PromptJournalPort):
         try:
             if owner is not None:
                 try:
-                    size, _ = _record_shape(request, owner.policy['buffer_bytes'])
+                    size, _ = _record_shape(request, lookup_buffer_bytes(owner.policy))
                     if size > min(owner.policy['max_record_bytes'], self._optional_wire_bytes):
                         return None
                 except OverflowError:

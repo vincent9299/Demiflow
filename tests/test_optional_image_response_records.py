@@ -52,8 +52,10 @@ async def test_image_encoding_is_after_optional_admission_and_drains_original_ho
     record = {'status_code': 200, 'body': {'image': {
         'uri': 'file:///unconfirmed-output', 'sha256': hashlib.sha256(raw).hexdigest()}}}
     assert owner.reserve_lookup()
+    assert owner.reserve_lookup()
     await record_response(Journal(), {'request': 'original'}, record, _journal_io, image_bytes=raw)
     assert owner.dropped == 1 and not saved and not owner.pending
+    owner.release_lookup()
     owner.release_lookup()
     await record_response(Journal(), {'request': 'original'}, record, _journal_io, image_bytes=raw)
     assert await owner.drain() is None

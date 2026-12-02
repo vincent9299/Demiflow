@@ -51,6 +51,11 @@ def optional_records(journal):
     return journal is not None and getattr(journal, 'optional_records', None) is not None
 
 
+def lookup_buffer_bytes(policy):
+    """One bounded read slot inside the original shared record buffer."""
+    return max(1, policy['buffer_bytes'] // policy['max_pending'])
+
+
 def _record_shape(value, maximum):
     """Before copying, bound JSON encoding plus all retained encoding copies.
 
@@ -172,16 +177,16 @@ class OptionalResponseRecords:
             self.bytes -= amount
 
     def reserve_lookup(self):
-        """Borrow the same complete buffer before request/reply conversion.
+        """Borrow one fixed slot before request/reply conversion.
 
-        Lookup runs in the original I/O thread. A busy optional buffer is a
-        miss, so it never competes with an already retained offer or creates
-        a second unaccounted copy window.
+        Reads and offers use the same original byte account. Each reply must
+        fit the same sealed slot on the driver; a full buffer is a miss.
+        Original I/O workers bound simultaneous reads without another queue.
         """
-        return self._reserve_bytes(self.policy['buffer_bytes'])
+        return self._reserve_bytes(lookup_buffer_bytes(self.policy))
 
     def release_lookup(self):
-        self._release_bytes(self.policy['buffer_bytes'])
+        self._release_bytes(lookup_buffer_bytes(self.policy))
 
     def offer(self, journal, operation, request, record, io):
         self.check()
