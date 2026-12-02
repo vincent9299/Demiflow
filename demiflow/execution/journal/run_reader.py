@@ -890,7 +890,7 @@ class RunReader:
                 rows = self.db.execute(f'SELECT * FROM "{table}" LIMIT 2').fetchall()
                 if rows and [tuple(row) for row in rows] != [initial]:
                     raise RunReadError('Preparation contains retained usage')
-        summary = self.document('runtime_summary', _STATE_BYTES)
+        summary = self.runtime_summary()
         if summary is not None and (manifest is None or summary != {key: manifest.get(key) for key in (
                 'run_id', 'root', 'entry', 'digest', 'report_digest', 'parameter_path',
                 'outputs', 'limits', 'created_at')}):
