@@ -121,3 +121,47 @@ def test_never_spawned_positive_cleanup_supersedes_requested_phase():
         pending_and_shortfall=[dict(allocation_id='never-spawned', phase='REQUESTED')])
     scheduler.close(deadline_ms=100)
     assert scheduler.physical_exit_confirmed
+
+
+def test_scope_exit_streams_confirmed_history_without_retaining_all_allocation_ids():
+    import time
+    import weakref
+
+    class ObservedId(str):
+        pass
+
+    scheduler = new_scheduler()
+    observed = []
+
+    def get(scope, token=None):
+        # The caller may still hold its previous page while fetching the next.
+        # Older confirmed pages must no longer own any allocation identity.
+        assert all(ref() is None for ref in observed[:-1])
+        index = 0 if token is None else int(token)
+        allocation_id = ObservedId('old-allocation-' + str(index))
+        observed.append(weakref.ref(allocation_id))
+        return dict(snapshot_id='same-snapshot',
+                    allocations=[dict(allocation_id=allocation_id, cleanup='CONFIRMED')],
+                    pending_and_shortfall=[], next_page_token=str(index + 1) if index < 7 else None)
+
+    scheduler._resources.get = get
+    assert scheduler._scope_exit_confirmed(deadline=time.monotonic() + 1)
+    assert len(observed) == 8 and all(ref() is None for ref in observed)
+
+
+def test_pending_owner_is_cleared_only_by_its_later_page_exit_proof():
+    import time
+
+    scheduler = new_scheduler()
+    exited = False
+
+    def get(scope, token=None):
+        return dict(snapshot_id='same-snapshot', pending_and_shortfall=[dict(allocation_id='original')],
+                    allocations=([dict(allocation_id='original', cleanup='CONFIRMED' if exited else 'PENDING')]
+                                 if token else [dict(allocation_id='unrelated', cleanup='CONFIRMED')]),
+                    next_page_token=None if token else 'second')
+
+    scheduler._resources.get = get
+    assert not scheduler._scope_exit_confirmed(deadline=time.monotonic() + 1)
+    exited = True
+    assert scheduler._scope_exit_confirmed(deadline=time.monotonic() + 1)

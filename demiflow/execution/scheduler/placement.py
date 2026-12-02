@@ -938,7 +938,8 @@ class DataflowScheduler:
         missing = self._known_allocations()
         pending_id = self._pending_apply[1].allocation_id if self._pending_apply else None
         token, snapshot_id = None, None
-        pending, confirmed = set(), set()
+        pending = None
+        declared_pending = None
         while True:
             if time.monotonic() >= deadline:
                 return False
@@ -950,11 +951,16 @@ class DataflowScheduler:
                 return False
             if page.get('cleanup_obligations'):
                 return False
-            pending.update(row['allocation_id'] for row in page.get('pending_and_shortfall', ()))
+            current_pending = {row['allocation_id'] for row in page.get('pending_and_shortfall', ())}
+            if declared_pending is None:
+                declared_pending = current_pending
+                pending = set(current_pending)
+            elif current_pending != declared_pending:
+                return False  # One snapshot must retain the same original desired set.
             for row in page['allocations']:
                 if row.get('cleanup') != 'CONFIRMED':
                     return False
-                confirmed.add(row['allocation_id'])
+                pending.discard(row['allocation_id'])
                 missing.discard(row['allocation_id'])
             following = page.get('next_page_token')
             if following is None:
@@ -971,7 +977,9 @@ class DataflowScheduler:
         # An accepted launch retired before spawning may retain its original
         # REQUESTED phase. The original positive cleanup proof supersedes that
         # historical phase; an unobserved pending owner still blocks closure.
-        return not missing and not (pending - confirmed)
+        # Only current desired/known allocations remain in memory. Historical
+        # confirmed rows are consumed page by page, not accumulated for the run.
+        return not missing and not pending
 
     def _wait_for_scope_exit(self, *, deadline, cleanup_progress):
         _, _, fence = self._owner_binding()
@@ -1195,8 +1203,6 @@ class DataflowScheduler:
         del self._lease_stage[allocation]
         self._released_works.pop(allocation, None)
         self._released_work_specs.pop(allocation, None)
-        self.grants.pop(allocation, None)
-        self.grant_refs.pop(allocation, None)
         self.grants.pop(allocation, None)
         self.grant_refs.pop(allocation, None)
         self._release_inactive_execution_progress()
