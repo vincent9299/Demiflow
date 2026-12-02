@@ -270,12 +270,14 @@ def test_lifecycle_response_and_events_share_one_reader_and_keep_fencing():
         driver.close(); worker.close(); thread.join(timeout=1)
 
 
-def test_real_ray_terminal_acks_use_bounded_batch_rpcs(tmp_path, monkeypatch, private_ray_provider):
+@pytest.mark.parametrize('queue_depth', [None, 64], ids=['implicit-single-credit', 'declared-batch-credit'])
+def test_real_ray_terminal_acks_use_bounded_batch_rpcs(tmp_path, monkeypatch, private_ray_provider, queue_depth):
     from collections import defaultdict
     from demiflow import data
     from demiflow.execution.hosts.ray_endpoints import RayHostEndpoint
     from demiflow.execution.pipeline.run_context import RunContext
     from demiflow.execution.exchange.deliveries import DeliveryExchange
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
     original_send = RayHostEndpoint._send_business_frames
     original_terminal = DeliveryExchange.terminal
     terminal_keys, rpc_batches = set(), []
@@ -296,14 +298,19 @@ def test_real_ray_terminal_acks_use_bounded_batch_rpcs(tmp_path, monkeypatch, pr
     monkeypatch.setenv('DEMIFLOW_RESOURCE_ROOT', str(tmp_path/'capacity'))
     with RunContext.start(tmp_path/'run', limits={'timeout_s':120,
             'memory_bytes':256*1024**2, 'checkpoint_rows':512}) as run:
-        # The current implicit input credit is one. Declare a real bounded
-        # multi-delivery opportunity without changing business concurrency,
-        # input, run bytes or timeout; no transport sleeps manufacture a batch.
+        # Keep the public implicit single-credit path and separately declare a
+        # real multi-delivery opportunity. Business concurrency, input, run
+        # bytes and timeout stay unchanged; no transport delay creates a batch.
+        options = {} if queue_depth is None else {'concurrency': 1, 'queue_depth': queue_depth}
         assert list(data.range(512).map(lambda row: {'id': row['id'] * 2},
-                concurrency=1, queue_depth=64).iter_rows()) == [
-            {'id':i*2} for i in range(512)]
+                **options).iter_rows()) == [{'id':i*2} for i in range(512)]
         facts = run.journal.execution_commits('action-1')
         assert facts and facts[-1]['status'] == 'acked'
+        sealed = load_execution_plan(run.directory, 'action-1')
+        maps = {node.occurrence_id for node in sealed['graph'].nodes if node.kernel.kind == 'MapOp'}
+        incoming = {edge.edge_id for edge in sealed['graph'].edges if edge.consumer in maps}
+        channels = [edge for edge in sealed['physical'].exchanges if edge.edge_id in incoming]
+        assert channels and all(edge.credit_rows == (queue_depth or 1) for edge in channels)
     assert len(terminal_keys) == 512
     phases = defaultdict(list)
     for batched, commands, count in rpc_batches:
@@ -312,7 +319,8 @@ def test_real_ray_terminal_acks_use_bounded_batch_rpcs(tmp_path, monkeypatch, pr
             phases[delivery].append(phase)
     assert set(phases) == terminal_keys
     assert all(value == ['input_admitted', 'release_body'] for value in phases.values())
-    assert len(rpc_batches) < len(terminal_keys), 'actual terminal ACKs still make one RPC per row'
+    if queue_depth is not None:
+        assert len(rpc_batches) < len(terminal_keys), 'actual terminal ACKs still make one RPC per row'
 
 
 
