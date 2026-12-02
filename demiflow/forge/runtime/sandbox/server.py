@@ -136,11 +136,11 @@ class BridgeServer:
                     reject('Invalid forge/layout parameters', 'invalid_request')
                 action = params.get('action')
                 guard = nullcontext()
-                if action in ('register_workflow', 'register_flow', 'bind_params', 'slim_manifest'):
+                if action in ('register_workflow', 'register_flow', 'bind_params', 'unregister_flow', 'slim_manifest'):
                     guard = guarded_control_writes(self.project_root, self.protected_snapshot, active.require_active)
                 with guard:
-                    if action == 'register_flow':
-                        answer = self._register_flow(params)
+                    if action in ('register_flow', 'bind_params'):
+                        answer = self._register_flow(params, rebind=action == 'bind_params')
                     else:
                         answer = run_project_layout(
                             self.project_root,
@@ -166,8 +166,10 @@ class BridgeServer:
             return active.invoke(params)
         reject('Unsupported development control operation')
 
-    def _register_flow(self, params):
-        """Run checked flow registration through the host callback; caller holds `self.lock`."""
+    def _register_flow(self, params, *, rebind=False):
+        """Run checked flow registration (or a checked rebind) through the host callback; caller holds `self.lock`."""
+        from demiflow.forge.project_workspace import single_binding
+
         if self.register_flow is None:
             reject('Flow registration is not available on this turn', 'operation_rejected')
         entry = params.get('entry')
@@ -176,8 +178,13 @@ class BridgeServer:
             reject('register_flow requires entry (e.g. flows/demo.py:run)', 'invalid_request')
         if parameters is not None and not isinstance(parameters, str):
             reject('params must be a relative JSON path', 'invalid_request')
-        return self.register_flow(self.project_root, entry, params=parameters,
-                                  allowed_roots=self.allowed_read_roots, denied_paths=self.denied_paths)
+        options = dict(params=parameters, allowed_roots=self.allowed_read_roots, denied_paths=self.denied_paths)
+        if rebind:
+            replaces = params.get('old_params')
+            if not isinstance(parameters, str) or not parameters or (replaces is not None and not isinstance(replaces, str)):
+                reject('bind_params requires entry, params and an optional old_params path', 'invalid_request')
+            options['replaces'] = replaces if replaces is not None else single_binding(self.project_root, entry)
+        return self.register_flow(self.project_root, entry, **options)
 
     def _run(self):
         while not self.stopping.is_set():

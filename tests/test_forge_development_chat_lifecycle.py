@@ -24,6 +24,14 @@ from demiflow.forge.schema import ForgeError
 from test_forge_development_chat import configuration, wait_turn
 
 
+@pytest.fixture(autouse=True)
+def private_writer_domain(tmp_path_factory, monkeypatch):
+    """Turns left unresolved on purpose keep their writer rows in a private ledger, not the UID's own."""
+    from demiflow.forge.development import state
+    directory = tmp_path_factory.mktemp('forge-writers')
+    monkeypatch.setattr(state, 'writer_domain', lambda: state._private(directory))
+
+
 def wait_running(service, tid):
     until = time.monotonic() + 10
     while time.monotonic() < until:

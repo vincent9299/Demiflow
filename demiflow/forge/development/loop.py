@@ -108,8 +108,9 @@ def _protected_guidance(rel: str) -> str:
     if clean == 'workspace.json':
         return (
             '登记 Flow 或参数请运行 `demiflow forge add flow --root . --register --entry FILE:FUNCTION [--params FILE]` '
-            '或 `demiflow forge register --root . --entry FILE:FUNCTION`；登记工作流请运行 '
-            '`demiflow forge add workflow --root . --register --path workflows/<name>.json`；'
+            '或 `demiflow forge register --root . --entry FILE:FUNCTION [--params FILE]`（已登记的入口再给一个参数文件即追加，'
+            '每对都会检查）；去掉参数文件或入口请运行 `demiflow forge unregister --root . --entry FILE:FUNCTION [--params FILE]`；'
+            '登记工作流请运行 `demiflow forge add workflow --root . --register --path workflows/<name>.json`；'
             '参数改绑与清单整理请使用 `demiflow forge layout bind-params / slim-manifest --root .`。'
         )
     if clean == 'packages' or clean.startswith('packages/'):

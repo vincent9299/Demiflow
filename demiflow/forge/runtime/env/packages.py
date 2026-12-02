@@ -250,14 +250,16 @@ def declaration(root) -> dict | None:
                 or name in _RESERVED or name in sys.stdlib_module_names):
             raise ForgeError('Invalid or reserved dependency package: ' + str(name)[:64])
         if type(item) is not dict or set(item) != {'source', 'path'} or type(item['path']) is not str:
-            raise ForgeError('A dependency package requires source and path: ' + name)
+            raise ForgeError(f'A dependency package requires source and path: {name} = {{ source = "vendored", '
+                             f'path = "packages/{name}" }} or {name} = {{ source = "local_ref", path = '
+                             '"/absolute/outside/dir" }')
         raw_path = item['path']
         path = Path(raw_path)
         if len(raw_path) > 4096 or '\0' in raw_path or str(path) != raw_path or '..' in path.parts:
             raise ForgeError('Invalid dependency package path: ' + name)
         if item['source'] == 'vendored':
             if path != Path('packages') / name:
-                raise ForgeError('Vendored packages must use packages/' + name)
+                raise ForgeError(f'Vendored packages must use path = "packages/{name}"')
         elif item['source'] == 'local_ref':
             if not path.is_absolute() or path == root or root.is_relative_to(path):
                 raise ForgeError('A local_ref must name a specific outside package directory: ' + name)
@@ -841,13 +843,18 @@ def vendor(root, name: str, source, *, allowed_roots=None, denied_paths=(), exem
     """
     root = no_symlinks(Path(root).absolute())
     config = declaration(root)
+    line = f'{name} = {{ source = "vendored", path = "packages/{name}" }}'
     if config is None:
-        raise ForgeError('Declare [project].dependencies or [tool.demiflow.packages] in pyproject.toml first')
+        raise ForgeError('Declare the package in pyproject.toml first, then run the vendor command again: '
+                         f'add `{line}` under [tool.demiflow.packages]')
     if name not in config['packages']:
-        raise ForgeError(f'Package {name!r} is not declared in [tool.demiflow.packages]', code='not_found')
+        raise ForgeError(f'Package {name!r} is not declared in [tool.demiflow.packages]; add `{line}` under '
+                         '[tool.demiflow.packages] in pyproject.toml, then run the vendor command again',
+                         code='not_found')
     item = config['packages'][name]
     if item['source'] != 'vendored':
-        raise ForgeError(f'Package {name!r} is declared as {item["source"]!r}; vendor requires source = "vendored"')
+        raise ForgeError(f'Package {name!r} is declared as {item["source"]!r}; vendor requires `{line}` (a '
+                         'local_ref package is read from its outside directory and is not vendored)')
 
     source_path = authorize_external_path(
         root,
@@ -1525,7 +1532,9 @@ def install(root, python) -> dict:
     root = no_symlinks(Path(root).absolute())
     config = declaration(root)
     if config is None:
-        raise ForgeError('Declare [project].dependencies or [tool.demiflow.packages] in pyproject.toml first')
+        raise ForgeError('Declare [project].dependencies or [tool.demiflow.packages] in pyproject.toml first: '
+                         'installed packages are PEP 508 strings in [project].dependencies, source packages are '
+                         'entries of [tool.demiflow.packages]')
     with control_lock(root):
         identity = probe_environment(python, config, identity_only=True)
         prefix = Path(identity['prefix']).resolve()

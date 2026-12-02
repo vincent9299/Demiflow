@@ -37,7 +37,9 @@ def build_schema(declaration):
     import pyarrow as pa
     _bounded(declaration)
     if type(declaration) is not dict or set(declaration) - {'fields', 'metadata'} or 'fields' not in declaration:
-        raise ValueError('Schema declaration requires fields and optional metadata')
+        raise ValueError('Schema declaration requires fields and optional metadata: {"fields": [...], "metadata": '
+                         '{...}}, for example {"fields": [{"name": "id", "type": "int64"}, {"name": "tags", "type": '
+                         '{"list": {"name": "item", "type": "string"}}}]}')
     count = 0
 
     def fields(values, depth):
@@ -54,7 +56,8 @@ def build_schema(declaration):
         if depth > 16 or count > 2048:
             raise ValueError('Schema depth or field count exceeds budget')
         if type(value) is not dict or set(value) - {'name', 'type', 'nullable', 'metadata'} or not {'name', 'type'} <= set(value):
-            raise ValueError('Invalid schema field declaration')
+            raise ValueError('Invalid schema field declaration: each field is {"name": str, "type": ..., '
+                             '"nullable": bool (optional), "metadata": {str: str} (optional)}')
         name = value['name']
         if type(name) is not str or not name or len(name.encode('utf-8')) > 1024 or type(value.get('nullable', True)) is not bool:
             raise ValueError('Invalid schema field name or nullability')
@@ -72,7 +75,8 @@ def build_schema(declaration):
         if type(value) is dict and set(value) in ({'list'}, {'large_list'}):
             kind = next(iter(value))
             return (pa.list_ if kind == 'list' else pa.large_list)(field(value[kind], depth))
-        raise ValueError('Unsupported physical schema type')
+        raise ValueError(f'Unsupported physical schema type {str(value)[:80]!r}: use one of '
+                         + ', '.join(primitives) + ', {"struct": [fields]}, {"list": field} or {"large_list": field}')
 
     return pa.schema(fields(declaration['fields'], 0), metadata=_metadata(declaration.get('metadata')))
 

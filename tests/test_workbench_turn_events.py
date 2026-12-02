@@ -79,6 +79,22 @@ def test_tool_items_and_completed_messages_still_end_a_merge():
     ]
 
 
+def test_a_message_completed_again_with_the_same_text_is_stored_once():
+    events, clock, store = writer()
+    events.emit('message.delta', thinking('Plan the change'))
+    events.emit('message.completed', dict(thinking('Plan the change.'), status='streaming', interrupted=False))
+    events.emit('message.completed', dict(thinking('Plan the change.'), status='complete', interrupted=False))
+    events.emit('message.completed', dict(thinking('Plan the change.', item='block-2'), status='complete'))
+    events.emit('message.completed', dict(thinking('Plan the change, then test.'), status='complete'))
+    events.emit('message.completed', dict(thinking('Plan the change, then test.'), status='incomplete', interrupted=True))
+    events.flush()
+    completed = [(data['item_id'], data['text'], data.get('status')) for entry in store.log if entry[0] == 'batch'
+                 for kind, data in entry[1] if kind == 'message.completed']
+    assert completed == [('block-1', 'Plan the change.', 'streaming'), ('block-2', 'Plan the change.', 'complete'),
+                         ('block-1', 'Plan the change, then test.', 'complete'),
+                         ('block-1', 'Plan the change, then test.', 'incomplete')]
+
+
 def test_identical_review_progress_is_stored_once_after_the_streamed_text():
     events, clock, store = writer()
     events.emit('message.delta', thinking('last words'))

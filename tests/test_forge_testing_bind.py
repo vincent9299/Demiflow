@@ -80,11 +80,26 @@ def test_bind_finds_the_project_and_refuses_unregistered_entries(tmp_path, monke
     root = _project(tmp_path)
     monkeypatch.chdir(root / 'flows')
     assert bind(ENTRY)['output_table']['uri'] == str(root / 'data' / 'gen.lance')
-    with pytest.raises(ValueError, match='入口未在 workspace.json 登记'):
+    with pytest.raises(ValueError, match='未在 workspace.json 登记'):
         bind('flows/other.py:run')
     monkeypatch.chdir(tmp_path)
     with pytest.raises(ValueError, match='workspace.json'):
         bind(ENTRY)
+
+
+def test_explicit_params_bind_an_entry_before_its_registration(tmp_path):
+    root = _project(tmp_path)
+    (root / 'flows' / 'draft.py').write_text((root / 'flows' / 'generate.py').read_text(encoding='utf-8'),
+                                             encoding='utf-8')
+    document = {'output_table': {'kind': 'output', 'uri': 'data/draft.lance'}, 'multiplier': 3}
+    assert bind('flows/draft.py:run', document, root=root) == {
+        'output_table': {'uri': str(root / 'data' / 'draft.lance'), 'mode': 'create', 'expected_version': None},
+        'multiplier': 3}
+    assert bind('flows/draft.py:run', PARAMS, root=root) == bind(ENTRY, PARAMS, root=root)
+    with pytest.raises(ValueError, match='未在 workspace.json 登记'):
+        bind('flows/draft.py:run', root=root)  # no registered parameter file to default to
+    with pytest.raises(ValueError, match='does not exist'):
+        bind('flows/missing.py:run', PARAMS, root=root)
 
 
 def test_a_test_through_bind_runs_the_flow_as_the_platform_does(tmp_path):

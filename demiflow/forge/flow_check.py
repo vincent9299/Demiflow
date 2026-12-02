@@ -35,6 +35,33 @@ from .source import (
 )
 
 
+
+_WIRING_HINTS = {
+    "Set": "Use a list or tuple: a set has no stable order, so the plan would differ between runs. ",
+    "JoinedStr": "Build the string with + and str(), or pass it in the parameter file. ",
+    "Lambda": "Pass a named function defined in the project. ",
+    "NamedExpr": "Assign the value in its own statement. ",
+    "Starred": "Pass the items explicitly. ",
+}
+
+
+def _type_text(value):
+    return str(value.get('kind')) + (' (nullable)' if value.get('nullable') else '')
+
+
+def _wiring_call_detail(target, pure):
+    name = target.name.removeprefix('builtins.') if isinstance(target, Symbol) else None
+    if pure:
+        return (f"Wiring calls must resolve to native APIs or checked flow helpers: {name} runs while the plan is "
+                "built and cannot take values the pipeline computes at run time; use native value expressions, or "
+                "move the computation into an operator")
+    return ("Wiring calls must resolve to native APIs or checked flow helpers" + (f": {name}" if name else "")
+            + ". A Flow and the helpers it calls run while its plan is built, so they may call only demiflow APIs, "
+            "functions defined in the project and pure helpers on static values (builtins such as len, sorted and "
+            "range, json, yaml.safe_load, pathlib.Path, copy.deepcopy, hashlib.sha256). Call other libraries inside "
+            "a function passed to a Dataset method such as map or filter, which runs on the data, or pass the value "
+            "in the parameter file")
+
 class _LoopContinue(Exception):
     pass
 
@@ -144,7 +171,11 @@ class FlowChecker:
                     None,
                     module,
                 )
-            self._helper(definition, [], arguments)
+            try:
+                self._helper(definition, [], arguments)
+            except InspectionError as exc:
+                self._explain_entry_binding(exc.diagnostic, definition)
+                raise
             if not self.actions:
                 self.fail(
                     "FL-04",
@@ -295,7 +326,9 @@ class FlowChecker:
             p["kind"] in {"VAR_POSITIONAL", "VAR_KEYWORD", "POSITIONAL_ONLY"}
             for p in ps
         ):
-            self.fail("FL-01", "Flow parameters must be keyword-bindable", node, module)
+            self.fail("FL-01", "Flow parameters must be keyword-bindable: declare named parameters such as "
+                      "`def run(*, input_table, output_table, limit=10)`; *args, **kwargs and positional-only "
+                      "parameters cannot be bound from a parameter file", node, module)
         try:
             env = bind_parameters(
                 ps, args, kwargs, defaults=defaults(node, self.tree, module)
@@ -542,7 +575,9 @@ class FlowChecker:
                     self.fail('FL-07', 'Unsupported native value arithmetic', node, module)
                 types = [self._value_type(value) for value in (left, right)]
                 if any(value['kind'] not in {'int', 'float'} or value.get('nullable') for value in types) or types[0]['kind'] != types[1]['kind']:
-                    self.fail('FL-06', 'Native value arithmetic requires matching non-null numeric types', node, module)
+                    self.fail('FL-06', 'Native value arithmetic requires matching non-null numeric types (got '
+                              + ' and '.join(_type_text(t) for t in types) + '): use the same numeric kind on both '
+                              'sides, for example an int value with an int literal, and handle nulls first', node, module)
                 return RuntimeValue({'value_expression': 'add' if isinstance(node.op, ast.Add) else 'sub',
                                      'arguments': self._json_value([left, right])}, types[0])
             if isinstance(node.op, ast.Div) and isinstance(left, Path) and isinstance(right, (str, Path)):
@@ -644,7 +679,9 @@ class FlowChecker:
                     self.fail('FL-07', 'Native value comparisons require one supported comparison', node, module)
                 types = [v.type if isinstance(v, RuntimeValue) else literal_type(v) for v in values]
                 if any(t['kind'] not in {'bool', 'int', 'float', 'str'} or t.get('nullable') for t in types) or types[0]['kind'] != types[1]['kind']:
-                    self.fail('FL-06', 'Native comparison requires matching non-null scalar types', node, module)
+                    self.fail('FL-06', 'Native comparison requires matching non-null scalar types (got '
+                              + ' and '.join(_type_text(t) for t in types) + '): compare values of the same kind, '
+                              'for example an int value with an int literal, and handle nulls first', node, module)
                 return RuntimeValue({'value_expression': operators[type(node.ops[0])], 'arguments': self._json_value(values)}, scalar('bool'))
             if any(isinstance(v, (RuntimeValue, DatasetPort, Action)) for v in values):
                 self.fail("FL-07", "Runtime value used in topology", node, module)
@@ -794,7 +831,7 @@ class FlowChecker:
                 ))
             self.fail(
                 "FL-02",
-                "Wiring calls must resolve to native APIs or checked flow helpers",
+                _wiring_call_detail(target, isinstance(target, Symbol) and target.name in pure_builtins),
                 node,
                 module,
                 incomplete=True,
@@ -806,9 +843,13 @@ class FlowChecker:
             if isinstance(cond, (RuntimeValue, DatasetPort, Action)):
                 self.fail("FL-07", "Runtime value used in topology", node.test, module)
             return visit(node.body) if bool(cond) else visit(node.orelse)
+        kind = type(node).__name__
         self.fail(
             "FL-07",
-            f"Unsupported wiring expression: {type(node).__name__}",
+            f"Unsupported wiring expression: {kind}. " + _WIRING_HINTS.get(kind, "Compute it inside an operator. ")
+            + "Flow wiring accepts constants, names, attributes, subscripts, + - * / // % **, comparisons, "
+            "and/or/not, list/tuple/dict literals, comprehensions, if-expressions and calls of native APIs or "
+            "project helpers",
             node,
             module,
             incomplete=True,
@@ -930,6 +971,16 @@ class FlowChecker:
         record = api.record
         sem = record["native_semantics"]
         kind = sem.get("kind")
+        if "role" not in sem:
+            self.fail(
+                "FL-02",
+                f"{record['id']} cannot be used inside a Flow: it has no native flow semantics (for example it "
+                "executes immediately or returns Python values). Use it in tests or notebooks; inside the Flow use "
+                "APIs whose `demiflow forge context --root . --api <name>` entry shows native semantics",
+                node,
+                module,
+                incomplete=True,
+            )
         try:
             handlers = native_handlers(record)
         except (ForgeError, AttributeError, KeyError, ValueError) as exc:
@@ -971,7 +1022,7 @@ class FlowChecker:
         primary = next((p['name'] for p in callable_ports.values() if p['role'] == 'transform'), None)
         for name, value in values.items():
             if name not in callable_ports and name != 'catch' and self._has_callback(value):
-                self.fail('OP-02', 'Callback is not a declared native callable port: ' + name, node, module)
+                self.fail('OP-02', self._callback_detail(record['id'], name, value, callable_ports), node, module)
         inputs = []
         if kind == 'embeddings' and not (isinstance(values.get('model'), DeclaredValue)
                 and values['model'].type == scalar('embedding_model')):
@@ -1744,6 +1795,37 @@ class FlowChecker:
                 result = check_call(self.node_index[identity]['capability_fact'], driver=driver)
             self.capability_cache[(identity, driver)] = result
         return result
+
+    @staticmethod
+    def _explain_entry_binding(found, definition):
+        """The entry's own arguments come from its parameter file: say how to make the two match."""
+        detail = str(found.get('detail', ''))
+        if found.get('rule') != 'FL-03' or found.get('line') != getattr(definition.node, 'lineno', None):
+            return
+        if 'required argument' in detail:
+            found['detail'] = (detail + ": the entry's parameter file does not provide it. Add it to the parameter "
+                               "file or give the parameter a literal default; an entry without a registered "
+                               "parameter file is checked with `demiflow forge check --entry FILE:FUNCTION --params "
+                               "FILE` and registered with `demiflow forge register --entry FILE:FUNCTION --params FILE`")
+        elif 'unexpected keyword argument' in detail:
+            found['detail'] = (detail + ": the entry's parameter file passes an argument run() does not declare. "
+                               "Remove it from the parameter file, or declare the parameter in run()")
+
+    def _callback_detail(self, api, name, value, ports):
+        def opaque(item):
+            if isinstance(item, Symbol):
+                return [item.name] if item.opaque else []
+            children = item.values() if isinstance(item, dict) else item if isinstance(item, (list, tuple)) else ()
+            return [found for child in children for found in opaque(child)]
+
+        built = opaque(value)
+        if built:
+            return (f"Callback is not a declared native callable port: {name} receives {', '.join(built)}, a value "
+                    "built by module code that the check cannot read as data; pass literal configuration or a "
+                    "native declaration instead (a table schema is declared with data.schema({'fields': [...]}))")
+        accepted = ', '.join(sorted(ports)) or 'no parameter'
+        return (f"Callback is not a declared native callable port: {name}; in {api} only {accepted} accept a "
+                f"function or callable class. Pass plain data to {name}, or call the function inside the transform")
 
     def _has_callback(self, value):
         if isinstance(value, (Definition, Construction, API, Symbol)):

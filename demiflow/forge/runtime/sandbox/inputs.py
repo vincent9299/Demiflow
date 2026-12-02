@@ -136,7 +136,7 @@ class InputAccess:
                 path = self.root / path
             path = Path(os.path.normpath(path))
         if len(path.parts) > 64 or not self._allowed(path):
-            reject('This path belongs to a protected host control area', 'operation_rejected')
+            reject(f'This path belongs to a protected host control area: {path}', 'operation_rejected')
         return path
 
     def invoke(self, arguments):
@@ -148,15 +148,19 @@ class InputAccess:
             'find': {'action', 'path', 'pattern', 'depth', 'limit'},
             'read': {'action', 'path', 'offset', 'bytes'},
             'inspect': {'action', 'path', 'columns', 'limit'}}
-        if type(action) is not str or action not in fields or set(arguments) - fields[action]:
+        if type(action) is not str or action not in fields:
             reject('Use input action list, find, read or inspect with its fixed arguments', 'invalid_request')
+        if set(arguments) - fields[action]:
+            reject(f'Input action {action} takes only ' + ', '.join(sorted(fields[action] - {'action'}))
+                   + '; got ' + ', '.join(sorted(map(str, set(arguments) - fields[action]))), 'invalid_request')
         path = self._path(arguments.get('path'))
         try:
             with _open_physical(path) as (fd, info):
                 source = dict(path=str(path), **_facts(info))
                 if action in {'list', 'find'}:
                     if not stat.S_ISDIR(info.st_mode):
-                        reject('Directory discovery requires a directory', 'invalid_request')
+                        reject(f'Directory discovery requires a directory; {path} is a file: use read for text or '
+                               'inspect for Lance/Parquet tables', 'invalid_request')
                     result = self._discover(path, fd, arguments, recursive=action == 'find')
                 elif action == 'read':
                     result = self._read(fd, info, arguments)
@@ -169,7 +173,8 @@ class InputAccess:
                 wire(result, _RESULT_BYTES)
                 return result
         except FileNotFoundError as exc:
-            raise ForgeError('Input path does not exist', code='not_found') from exc
+            raise ForgeError(f'Input path does not exist: {path} (a relative path starts at the project root '
+                             f'{self.root})', code='not_found') from exc
         except UnicodeError as exc:
             raise ForgeError('Text input is not valid UTF-8 at this byte offset; '
                              'use inspect for Lance/Parquet tables', code='operation_rejected') from exc

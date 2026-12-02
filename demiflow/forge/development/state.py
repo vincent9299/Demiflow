@@ -2,6 +2,8 @@
 
 This is an author-interval fence, not a Pipeline resource or run registry. The
 owner supplies its existing unit identity and retires only after durable cleanup.
+A row fences the physical directory it recorded, so rows of other projects never
+block a claim.
 """
 from __future__ import annotations
 
@@ -73,8 +75,35 @@ def writer_key(owner):
     return hashlib.sha256(owner.encode()).hexdigest()
 
 
+def _released(row):
+    """Only the writer's own unit lock can prove that no process of it remains."""
+    from ...resources.process_observation import unit_stopped
+    try:
+        return unit_stopped(row['unit'], row['unit_identity'])
+    except (OSError, KeyError, TypeError):
+        return False  # missing ownership evidence is unknown, never proof of stopped execution
+
+
+def _enclosing(identity):
+    """Physical identities of a root and of every directory above it."""
+    found = {(identity['device'], identity['inode'])}
+    for parent in Path(identity['path']).parents:
+        try:
+            info = parent.stat()
+        except OSError:
+            continue
+        found.add((info.st_dev, info.st_ino))
+    return found
+
+
 def claim_writer(root, owner, unit_path, unit_identity):
-    """Reserve a physical root before spawn or a warm-connection handoff."""
+    """Reserve a physical root before spawn or a warm-connection handoff.
+
+    While a recorded directory keeps its identity, its row blocks that directory and
+    every nested or enclosing path. A directory that moved or vanished can no longer be
+    found by its path: its row blocks only a root that is that directory or lies inside
+    it, and the row is dropped once its writer unit proves released.
+    """
     identity = physical_root(root)
     key = writer_key(owner)
     unit = no_symlinks(Path(unit_path).absolute())
@@ -82,26 +111,46 @@ def claim_writer(root, owner, unit_path, unit_identity):
     if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
             or unit_identity != dict(device=info.st_dev, inode=info.st_ino)):
         raise ForgeError('Writer unit identity changed', code='conflict')
+    path = Path(identity['path'])
+    enclosing = None
+    refusal = None
     with _writers() as rows:
-        for saved_key, row in rows.items():
+        for saved_key, row in list(rows.items()):
+            recorded = row['root']
             try:
-                unchanged = physical_root(row['root']['path']) == row['root']
+                current = physical_root(recorded['path']) == recorded
             except (OSError, ValueError):
-                unchanged = False
-            if not unchanged:
-                raise ForgeError('An active project identity changed; its owner must finish recovery', code='busy')
+                current = False
+            if not current and _released(row):
+                del rows[saved_key]
+                continue
             if saved_key == key:
-                if (row['root'], row['unit'], row['unit_identity']) != (identity, str(unit), unit_identity):
-                    raise ForgeError('Writer owner was rebound', code='conflict')
+                if (recorded, row['unit'], row['unit_identity']) != (identity, str(unit), unit_identity):
+                    refusal = ForgeError('Writer owner was rebound', code='conflict')
+                    break
                 return key
-            other = Path(row['root']['path'])
-            path = Path(identity['path'])
-            if ((row['root']['device'], row['root']['inode']) == (identity['device'], identity['inode'])
-                    or path == other or path in other.parents or other in path.parents):
-                raise ForgeError('This physical project has an active or unresolved author', code='busy')
-        if len(rows) >= 512:
-            raise ForgeError('Writer admission records require cleanup', code='resource_limit')
-        rows[key] = dict(root=identity, unit=str(unit), unit_identity=unit_identity, phase='admitted')
+            if current:
+                other = Path(recorded['path'])
+                if ((recorded['device'], recorded['inode']) == (identity['device'], identity['inode'])
+                        or path == other or path in other.parents or other in path.parents):
+                    refusal = ForgeError('This physical project has an active or unresolved author; its owner '
+                                         f'must finish or recover it (writer unit {row["unit"]})', code='busy')
+                    break
+                continue
+            if enclosing is None:
+                enclosing = _enclosing(identity)
+            if (recorded['device'], recorded['inode']) in enclosing:
+                refusal = ForgeError(f'This project is, or lies inside, a directory moved from {recorded["path"]} '
+                                     'while its author was active or unresolved; its owner must finish recovery '
+                                     f'(writer unit {row["unit"]})', code='busy')
+                break
+        else:
+            if len(rows) >= 512:
+                refusal = ForgeError('Writer admission records require cleanup', code='resource_limit')
+            else:
+                rows[key] = dict(root=identity, unit=str(unit), unit_identity=unit_identity, phase='admitted')
+    if refusal is not None:
+        raise refusal  # raised after the ledger saved the rows dropped above
     return key
 
 
@@ -109,7 +158,11 @@ def start_writer(key):
     with _writers() as rows:
         if key not in rows:
             raise ForgeError('Writer admission is missing', code='conflict')
-        if physical_root(rows[key]['root']['path']) != rows[key]['root']:
+        try:
+            current = physical_root(rows[key]['root']['path']) == rows[key]['root']
+        except (OSError, ValueError):
+            current = False
+        if not current:
             raise ForgeError('Project identity changed before author dispatch', code='conflict')
         rows[key]['phase'] = 'spawning'
 

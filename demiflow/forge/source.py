@@ -243,7 +243,8 @@ class SourceTree:
                     ):
                         self.fail(
                             "FL-01",
-                            "Module assignment must define a new constant",
+                            "Module assignment must define a new constant: assign each module-level name once, "
+                            "and build values that change inside a function",
                             statement,
                             module,
                         )
@@ -277,7 +278,9 @@ class SourceTree:
                 else:
                     self.fail(
                         "FL-01",
-                        "Executable module initialization is forbidden",
+                        "Executable module initialization is forbidden: a module's top level may hold only a "
+                        "docstring, imports, function and class definitions and new constants; move calls, loops "
+                        "and if/try/with blocks into a function (a helper the Flow calls, or an operator)",
                         statement,
                         module,
                     )
@@ -457,7 +460,9 @@ class SourceTree:
         except (ValueError, TypeError, RecursionError):
             self.fail(
                 "FL-01",
-                "Only bounded literal defaults/constants are allowed",
+                "Only bounded literal defaults/constants are allowed: use a number, string, bool, None, or a "
+                "list/tuple/dict of them (or a module constant assigned from such a literal), and compute other "
+                "values inside the function body",
                 node,
                 module,
             )

@@ -11,11 +11,32 @@ from .runtime.sandbox import read_runtime_config
 from .schema import ForgeError
 
 
+# A trusted local session runs Forge commands on the host itself. It still sends project layout and registration
+# changes through its host turn, whose guard then keeps them; outside a session turn they run locally.
+_TRUSTED_SESSION_METHODS = frozenset({'forge/layout'})
+
+
 def _sandbox_control_call(root: Path, method: str, params: dict):
-    """Forward a controlled Forge CLI subcommand to the host when running inside a restricted sandbox."""
+    """Forward a controlled Forge CLI subcommand to the host session turn that runs it."""
     cfg = read_runtime_config(root)
-    if cfg.get('execution_mode') != 'restricted':
+    mode = cfg.get('execution_mode')
+    trusted = mode == 'trusted_local' and method in _TRUSTED_SESSION_METHODS
+    if mode != 'restricted' and not trusted:
         return None
+    try:
+        token, tid, epoch = _control_binding()
+    except ForgeError:
+        if trusted:
+            return None
+        raise
+    from .runtime.sandbox import call
+    try:
+        return call('', token, tid, epoch, method, params)
+    except ValueError as exc:
+        raise ForgeError(str(exc), code='operation_rejected') from exc
+
+
+def _control_binding():
     binding_raw = os.environ.get('DEMIFLOW_FORGE_CONTROL_BINDING')
     if not binding_raw:
         raise ForgeError('Active host control channel is unavailable in restricted sandbox', code='operation_rejected')
@@ -28,11 +49,7 @@ def _sandbox_control_call(root: Path, method: str, params: dict):
         raise ForgeError('Invalid host control channel binding', code='operation_rejected') from exc
     if not token or not tid or not epoch:
         raise ForgeError('Active host control channel is inactive', code='operation_rejected')
-    from .runtime.sandbox import call
-    try:
-        return call('', token, tid, epoch, method, params)
-    except ValueError as exc:
-        raise ForgeError(str(exc), code='operation_rejected') from exc
+    return token, tid, epoch
 
 
 class _ForgeCommands(click.Group):
@@ -253,7 +270,8 @@ def register(main: click.Group) -> None:
     @forge.command('register')
     @root_option
     @click.option('--entry', default=None, help='Register a Flow entry FILE:FUNCTION.')
-    @click.option('--params', default=None, help='Optional parameter file bound to --entry.')
+    @click.option('--params', default=None,
+                  help='Parameter file bound to --entry; for a registered entry it is checked and added as another one.')
     @click.option('--workflow', 'workflow_path', default=None, help='Register a declarative workflows/<name>.json.')
     @json_option
     def register_entry_cmd(root, entry, params, workflow_path, as_json):
@@ -272,6 +290,23 @@ def register(main: click.Group) -> None:
                 return forwarded if forwarded is not None else register_flow(root, entry, params=params)
             forwarded = _sandbox_control_call(root, 'forge/layout', {'action': 'register_workflow', 'path': workflow_path})
             return forwarded if forwarded is not None else register_workflow(root, workflow_path)
+        _output(root, as_json, perform)
+
+    @forge.command('unregister')
+    @root_option
+    @click.option('--entry', required=True, help='Registered Flow entry FILE:FUNCTION.')
+    @click.option('--params', default=None,
+                  help='Remove only this parameter file; removing the last one removes the entry.')
+    @json_option
+    def unregister_entry_cmd(root, entry, params, as_json):
+        """Remove a parameter file from a registered Flow entry, or the entry itself (files stay in place)."""
+        from .project_workspace import unregister_flow
+        def perform():
+            payload = {'action': 'unregister_flow', 'entry': entry}
+            if params is not None:
+                payload['params'] = params
+            forwarded = _sandbox_control_call(root, 'forge/layout', payload)
+            return forwarded if forwarded is not None else unregister_flow(root, entry, params=params)
         _output(root, as_json, perform)
 
     @forge.group()
@@ -428,17 +463,22 @@ def register(main: click.Group) -> None:
     @layout.command('bind-params')
     @root_option
     @click.option('--entry', required=True)
-    @click.option('--params', required=True)
-    @click.option('--old-params', default=None)
+    @click.option('--params', required=True, help='The new parameter file; the pair is checked like a registration.')
+    @click.option('--old-params', default=None, help='The parameter file it replaces (default: the only one).')
     @json_option
     def layout_bind_params(root, entry, params, old_params, as_json):
-        from .project_workspace import run_project_layout
+        """Replace a registered entry's parameter file with a checked new one."""
+        from .development.check import register_flow
+        from .project_workspace import single_binding
         def perform():
             payload = {'action': 'bind_params', 'entry': entry, 'params': params}
             if old_params is not None:
                 payload['old_params'] = old_params
             forwarded = _sandbox_control_call(root, 'forge/layout', payload)
-            return forwarded if forwarded is not None else run_project_layout(root, payload)
+            if forwarded is not None:
+                return forwarded
+            return register_flow(root, entry, params=params,
+                                 replaces=old_params if old_params is not None else single_binding(root, entry))
         _output(root, as_json, perform)
 
     @layout.command('move-path')

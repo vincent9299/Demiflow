@@ -292,6 +292,38 @@ def _validate_params_syntax(params: str) -> bool:
     return True
 
 
+def declared_output_names(root: Path | str, params: str) -> list[str]:
+    """Names a run gives the output tables a parameter file declares: each ``{"kind": "output"}`` by key path.
+
+    An empty list means the file declares none, so the Flow's own write targets name its outputs (only its plan
+    knows them); ``None`` means the file cannot be read.
+    """
+    try:
+        document = json.loads(read_bounded(no_symlinks(validate_parameter_path(root, params)), 65536))
+    except (OSError, ValueError):
+        return None
+    if type(document) is not dict:
+        return None
+    if type(document.get('arguments')) is dict and (set(document) <= {'arguments', 'run_directory'} or 'format' in document):
+        document = document['arguments']
+    names: list[str] = []
+
+    def visit(value, path, depth):
+        if depth > MAX_OVERRIDE_DEPTH or len(names) > 32:
+            return
+        if type(value) is dict and value.get('kind') == 'output':
+            names.append('_'.join(path))
+        elif type(value) is dict:
+            for key, child in value.items():
+                visit(child, (*path, str(key)), depth + 1)
+        elif type(value) is list:
+            for index, child in enumerate(value):
+                visit(child, (*path, str(index)), depth + 1)
+
+    visit(document, (), 0)
+    return names
+
+
 def local_workflow_bindings(document, entries):
     """Identify local node sources and their explicit or uniquely bound parameter file."""
     if not isinstance(document, dict) or not isinstance(document.get('nodes'), list):
@@ -653,6 +685,15 @@ def validate_workflow(root: Path | str, path: str, *, control: dict | None = Non
                 continue
             if dep not in deps:
                 deps.append(dep)
+            upstream = node_by_id[dep]
+            if fref['kind'] == 'output' and upstream['project'] == 'self' and isinstance(upstream['params'], str):
+                names = declared_output_names(root_path, upstream['params'])
+                accepted = set(names or ()) | ({'default'} if names and len(names) == 1 else set())
+                if names and fref['name'] not in accepted:
+                    diagnostics.append(diagnostic('WF-03', rel_path, (
+                        f'节点 {nid} 的 $from 引用了上游节点 {dep} 不会产出的输出表 {fref["name"]!r}；'
+                        f'{upstream["params"]} 声明的输出：{"、".join(names)}'
+                        + ('（只有一个输出时也可写 default）' if len(names) == 1 else '') + '。')))
             kind = 'data' if fref['kind'] == 'output' else 'model'
             if fref['kind'] == 'output':
                 artifact = fref['name'] + (f'.{fref["field"]}' if fref.get('field') else '')

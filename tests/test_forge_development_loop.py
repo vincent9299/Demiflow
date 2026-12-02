@@ -598,18 +598,65 @@ def test_renamed_active_root_cannot_admit_a_nested_author(tmp_path, monkeypatch)
     root = tmp_path / 'parent'
     (root / 'child').mkdir(parents=True)
     unit = tmp_path / 'unit'
-    unit.touch(mode=0o600)
-    info = unit.stat()
+    fd = os.open(unit, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_SH)  # a running owner holds its unit, as hosts and the CLI do
+    info = os.fstat(fd)
     identity = dict(device=info.st_dev, inode=info.st_ino)
     key = state.claim_writer(root, 'first', unit, identity)
     state.start_writer(key)
     moved = tmp_path / 'moved'
     root.rename(moved)
     try:
-        with pytest.raises(ForgeError, match='identity changed'):
-            state.claim_writer(moved / 'child', 'second', unit, identity)
+        for target in (moved, moved / 'child'):
+            with pytest.raises(ForgeError, match='moved from .* active or unresolved'):
+                state.claim_writer(target, 'second', unit, identity)
     finally:
         state.retire_writer(key, terminal=True, cleanup='complete')
+        os.close(fd)
+
+
+def test_rows_of_moved_or_vanished_projects_do_not_block_other_authors(tmp_path, monkeypatch):
+    import shutil
+    from demiflow.forge.development import state
+    domain = tmp_path / 'domain'
+    domain.mkdir(mode=0o700)
+    monkeypatch.setattr(state, 'writer_domain', lambda: domain)
+    units = {}
+    for name in ('vanished', 'running', 'stopped', 'other'):
+        (tmp_path / name / 'child').mkdir(parents=True)
+        unit = tmp_path / (name + '.unit')
+        fd = os.open(unit, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_SH)  # a running owner holds its unit, as hosts and the CLI do
+        info = os.fstat(fd)
+        units[name] = (unit, fd, dict(device=info.st_dev, inode=info.st_ino))
+    for name in ('vanished', 'running', 'stopped'):
+        state.start_writer(state.claim_writer(tmp_path / name, name, units[name][0], units[name][2]))
+
+    def ledger():
+        return set(json.loads((domain / 'writers.json').read_text()))
+
+    shutil.rmtree(tmp_path / 'vanished')
+    units['vanished'][0].unlink()  # its owner evidence is gone too: unknown, so the row stays
+    (tmp_path / 'running').rename(tmp_path / 'running-moved')
+    (tmp_path / 'stopped').rename(tmp_path / 'stopped-moved')
+    os.close(units['stopped'][1])  # every process of that author has exited
+    unit, fd, identity = units['other']
+    try:
+        key = state.claim_writer(tmp_path / 'other', 'other', unit, identity)
+        assert ledger() == {state.writer_key(name) for name in ('vanished', 'running', 'other')}
+        state.retire_writer(key, terminal=True, cleanup='complete')
+        for target in (tmp_path / 'running-moved', tmp_path / 'running-moved' / 'child'):
+            with pytest.raises(ForgeError, match='moved from .* active or unresolved'):
+                state.claim_writer(target, 'next', unit, identity)
+        state.retire_writer(state.claim_writer(tmp_path / 'stopped-moved', 'next', unit, identity),
+                            terminal=True, cleanup='complete')
+        os.close(units['running'][1])
+        key = state.claim_writer(tmp_path / 'running-moved' / 'child', 'later', unit, identity)
+        assert ledger() == {state.writer_key('vanished'), key}
+        state.retire_writer(key, terminal=True, cleanup='complete')
+    finally:
+        os.close(fd)
+        os.close(units['vanished'][1])
 
 
 def test_writer_domain_is_shared_per_uid_whatever_the_process_environment(tmp_path):

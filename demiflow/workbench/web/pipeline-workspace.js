@@ -263,6 +263,8 @@
       main: assistantHost,
       api,
       workspaceId,
+      projectName: projectSettings?.get?.()?.project?.name || currentContext?.name || '',
+      projectRoot: projectSettings?.get?.()?.project?.root || '',
       view: devView,
       mountText,
       disposeReaders,

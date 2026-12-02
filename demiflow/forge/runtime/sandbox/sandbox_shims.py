@@ -252,7 +252,10 @@ def _install():
                 shared_sources=shared_raw,
             )
         except BaseException as exc:
-            os.write(2, ('Unable to load project Python dependencies: ' + str(exc) + '\\n').encode('utf-8', errors='replace'))
+            os.write(2, ('Unable to load project Python dependencies: ' + str(exc) + '. Fix the declaration in '
+                         'pyproject.toml ([project].dependencies, [tool.demiflow.packages]) or ask for its external '
+                         'path to be authorized, then run the command again; `demiflow forge dep verify --root .` '
+                         'shows the details.\\n').encode('utf-8', errors='replace'))
             os._exit(78)
 
     # 4. Declared read-only shared Python sources (from shared-sources.json).
@@ -423,6 +426,26 @@ class SandboxShims:
             encoding='utf-8',
         )
         os.chmod(demiflow_bin, 0o700)
+
+        # Git finds a repository above the project, but the sandbox can read only the project: say so. Review and
+        # readonly sandboxes keep exposing only the restricted `demiflow` command.
+        development = not self.readonly and project.get('kind') != 'review'
+        real_git = shutil.which('git', path=os.pathsep.join(
+            p for p in os.environ.get('PATH', os.defpath).split(os.pathsep) if p and Path(p) != self.bin)) if development else None
+        if real_git:
+            git_bin = self.bin / 'git'
+            git_bin.write_text(
+                '#!/bin/sh\n'
+                f'top=$({shlex.quote(real_git)} rev-parse --show-toplevel 2>/dev/null)\n'
+                f'case {shlex.quote(str(self.root))}/ in\n'
+                '  "$top"/?*) [ -n "$top" ] && echo "git: this project lies inside the repository $top; the session '
+                'sandbox can read only the project, so output for paths outside it is incomplete. Limit git to the '
+                'project with a pathspec, e.g. git status --short -- . or git diff -- ." >&2 ;;\n'
+                'esac\n'
+                f'exec {shlex.quote(real_git)} "$@"\n',
+                encoding='utf-8',
+            )
+            os.chmod(git_bin, 0o700)
 
         # 2. Only expose business python / pytest shims when explicitly configured in developer mode.
         if self.project_python and not self.readonly:

@@ -157,9 +157,13 @@ def bind_arguments(root, *, entry, parameters, table_resolver):
     """
     from demiflow.forge import project_workspace as ws
 
+    from demiflow.forge.project import validate_entry
+
     root, control, _ = ws.load_workspace(root)
     if entry not in (control.get('entries') or {}):
-        raise ForgeError('Entry is not declared by this project', code='not_found')
+        source, _ = validate_entry(root, entry)  # an entry being written binds before its registration
+        if not source.is_file():
+            raise ForgeError(f'Entry module does not exist: {entry}', code='not_found')
     targets = {}
     arguments = bind_document(root, control, parameters, table_resolver, targets=targets)
     return dict(arguments=arguments, outputs=sorted(targets))
@@ -181,11 +185,24 @@ def capture_plan(root, *, entry, parameters, table_resolver, source_modules=None
     return dict(status='passed', entry=entry, kind=result.kind, dag_id=result.compiled.graph.dag_id)
 
 
-def check_plan(root, entry, params, *, python=None, read_roots=None):
-    """Resolve the plan of one registered entry with one of its parameter files, as a run would."""
+PLAN_WORKERS = 3
+_UNRESOLVED = object()
+
+
+def _plan_dependencies(root, python, read_roots):
+    from demiflow.forge.runs.authority import LocalAuthority
+    authority = LocalAuthority(str(root), python=str(python) if python else None,
+                               read_roots=tuple(str(p) for p in read_roots) if read_roots else None)
+    return authority.resolve_dependencies(root, verify_files=True, require_environment=True)
+
+
+def check_plan(root, entry, params, *, python=None, read_roots=None, dependencies=_UNRESOLVED, source_modules=None):
+    """Resolve the plan of one registered entry with one of its parameter files, as a run would.
+
+    ``dependencies`` and ``source_modules``, when a caller already resolved them for this project, are reused.
+    """
     from demiflow.forge import project_workspace as ws
     from demiflow.forge.runs.admission import inputs as admit_inputs
-    from demiflow.forge.runs.authority import LocalAuthority
     from demiflow.forge.runs.inspector import operation
     from demiflow.forge.runtime.env import deployment_modules
 
@@ -193,9 +210,8 @@ def check_plan(root, entry, params, *, python=None, read_roots=None):
     where = params or entry
     outcome = dict(entry=entry, params=params)
     try:
-        authority = LocalAuthority(str(root), python=str(python) if python else None,
-                                   read_roots=tuple(str(p) for p in read_roots) if read_roots else None)
-        dependencies = authority.resolve_dependencies(root, verify_files=True, require_environment=True)
+        if dependencies is _UNRESOLVED:
+            dependencies = _plan_dependencies(root, python, read_roots)
     except (ValueError, OSError) as exc:
         return dict(outcome, status='incomplete',
                     diagnostics=[diagnostic('DF-08', where, f'未能解析执行计划（{entry}）：{exc}', status='incomplete')])
@@ -204,7 +220,8 @@ def check_plan(root, entry, params, *, python=None, read_roots=None):
         _, parameter_path = admit_inputs(root, workspace, entry, params, None)
         parameters = ws.read_control(parameter_path) if parameter_path else None
         operation('plan_check', root, entry=entry, parameters=parameters,
-                  _source_modules=deployment_modules(root), _dependencies=dependencies)
+                  _source_modules=deployment_modules(root) if source_modules is None else source_modules,
+                  _dependencies=dependencies)
     except (ValueError, OSError, RuntimeError) as exc:
         return dict(outcome, status='failed',
                     diagnostics=[diagnostic('DF-08', where, f'解析执行计划失败（{entry}）：{exc}')])
@@ -226,10 +243,35 @@ def registered_pairs(root, *, entries=None):
 
 
 def check_plans(root, pairs, *, python=None, read_roots=None):
-    """Plan check over several pairs, bounded by MAX_PLAN_PAIRS; the summary says how many were covered."""
+    """Plan check over several pairs, bounded by MAX_PLAN_PAIRS; the summary says how many were covered.
+
+    The project's dependencies and modules are resolved once for all pairs. Each pair resolves its plan in its own
+    inspection process, so up to PLAN_WORKERS of them run at the same time; results keep the pairs' order.
+    """
+    import contextvars
+    from concurrent.futures import ThreadPoolExecutor
+    from demiflow.forge.runs import inspector
+    from demiflow.forge.runtime.env import deployment_modules
+
     pairs = list(pairs)
-    results = [check_plan(root, entry, params, python=python, read_roots=read_roots)
-               for entry, params in pairs[:MAX_PLAN_PAIRS]]
+    selected = pairs[:MAX_PLAN_PAIRS]
+    shared = {}
+    if len(selected) > 1:
+        try:
+            shared = dict(dependencies=_plan_dependencies(Path(root).absolute(), python, read_roots),
+                          source_modules=deployment_modules(Path(root).absolute()))
+        except (ValueError, OSError):
+            shared = {}  # each pair reports the failure with its own entry
+
+    def one(pair):
+        return check_plan(root, *pair, python=python, read_roots=read_roots, **shared)
+
+    if len(selected) > 1 and inspector._HOST_OPERATION is None:
+        contexts = [contextvars.copy_context() for _ in selected]
+        with ThreadPoolExecutor(max_workers=min(PLAN_WORKERS, len(selected))) as pool:
+            results = list(pool.map(lambda item: item[0].run(one, item[1]), zip(contexts, selected)))
+    else:
+        results = [one(pair) for pair in selected]
     statuses = {item['status'] for item in results}
     status = ('failed' if 'failed' in statuses else 'incomplete' if 'incomplete' in statuses
               else 'passed' if results else 'skipped')
@@ -245,6 +287,6 @@ def check_plans(root, pairs, *, python=None, read_roots=None):
 
 
 __all__ = [
-    'GuardedPlan', 'MAX_PLAN_PAIRS', 'READONLY_REJECTION', 'bind_arguments', 'bind_document', 'capture_plan', 'check_plan',
+    'GuardedPlan', 'MAX_PLAN_PAIRS', 'PLAN_WORKERS', 'READONLY_REJECTION', 'bind_arguments', 'bind_document', 'capture_plan', 'check_plan',
     'check_plans', 'guarded_plan', 'registered_pairs',
 ]

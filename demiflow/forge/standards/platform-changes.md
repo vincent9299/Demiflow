@@ -34,3 +34,11 @@
 - 开发会话里用 `forge register` 或 `forge add flow|workflow --register` 做的登记，轮末保留。此前平台把这次登记当成对受保护文件 `workspace.json` 的改动还原，随后的检查因入口没有参数文件报"缺少参数"（FL-03）：这是平台缺陷，不是登记写错。
 - 在开发会话里直接运行 Flow（带业务函数的 `map`、写文件、写表、写对象）不再报 `Invalid cross-device link`（EXDEV）或 `Permission denied: '/'`：这是平台缺陷，已修复，不是 Flow 代码的问题，也不必改到工作台受管运行里去跑。
 - 轮末独立评审不再因 "Provider input backpressure timeout" 或评审输出里夹带说明文字而判为未完成。
+
+## PC-010 · 2026-12-03 · main-20261203-1
+- 一个已登记的入口可以有多份参数文件：`demiflow forge register --root . --entry REL.py:SYMBOL --params REL.json` 追加，`demiflow forge unregister` 去掉；`demiflow forge layout bind-params` 也先检查新的组合再换。"一个入口只能登记一份参数文件"的结论不再成立。`trusted_local` 模式的开发会话里做的登记同样在轮末保留。
+- `bind()` 给出参数文件或参数文档时，入口不必先登记。
+- `forge check` 与编排校验核对 `$from` 的输出名：输出名取自上游参数文件声明输出的键，只有一个输出时也可写 `default`；写错时报 WF-03 并列出可用的名称，不必等到运行才失败。
+- 诊断附上正确写法或下一步：模块顶层的可执行语句、非字面量的默认值、Flow 里调用的非平台函数、不能在 Flow 里使用的接口（如 `take`、`take_all`）、`schema` 声明的格式、`dep vendor` 需要的声明行、项目 Python 以退出码 78 拒绝启动。
+- 开发会话里 `demiflow forge run prepare/start` 不可用（受管运行是宿主操作）。会话里直接运行 Flow 适合小样本：引擎暂存与 pytest 的 `tmp_path` 都在 `$TMPDIR`，它属于容量有限的私有目录，超出会结束本轮；完整数据量的运行交给工作台的受管运行（PC-009 所说"不必改到受管运行"只适用于小样本试跑）。项目位于更大的 Git 仓库中时，`git` 会提示会话只读得到本项目，用 `-- .` 限定路径。
+- 登记了多个入口的项目上，`forge check` 明显更快（输入表描述合并、执行计划同时解析多个）。
