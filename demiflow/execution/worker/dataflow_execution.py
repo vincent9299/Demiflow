@@ -434,7 +434,7 @@ class DataflowWorkerExecutor:
 
     def _prepare_factories(self, assignment, graph, physical):
         from dataclasses import replace
-        from demiflow.execution.contracts.dataflow import thaw_record_value
+        from demiflow.execution.contracts.dataflow import thaw_json
 
         if bool(graph.jobs) != (assignment.model_bindings is not None):
             raise _dataflow_error("INVALID_CONTRACT", "worker assignment version differs from sealed graph")
@@ -456,7 +456,7 @@ class DataflowWorkerExecutor:
                     if spec.kind not in ('SelectColumnsOp', 'DropColumnsOp', 'RenameColumnsOp'):
                         raise _dataflow_error('INCOMPATIBLE_HISTORY', 'sealed column binding on an incompatible node')
                     field = 'names' if spec.kind == 'RenameColumnsOp' else 'columns'
-                    config = thaw_record_value(spec.configuration)
+                    config = thaw_json(spec.configuration)
                     config[field] = list(binding['column_binding'])
                     node = replace(node, kernel=replace(spec, configuration=config))
                 node_specs[node.occurrence_id] = node

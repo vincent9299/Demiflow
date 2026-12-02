@@ -27,17 +27,12 @@ def read(api, path, values):
 
 def sealed_plan(dataset, *, action_id='action-1'):
     """Read the real engine seal through its authenticated, read-only store."""
-    from demiflow.execution.storage.objects import RunArtifactStore
-    from demiflow.execution.seal.plan import load_dataflow
-    from demiflow.planning.dataflow_policy import resolve_runtime_policy
-    metadata = dataset.execution_metadata()
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
+    metadata = dataset._executor.execution_metadata(dataset._source, dataset._plan)
     directory = Path(metadata.run_ref.directory)
     journal = RunJournal(directory)
-    facts = journal.source_binding(action_id + '-dataflow-sealed')
-    _, bounds = resolve_runtime_policy({}, {}, provider='local')
-    store = RunArtifactStore(root=directory / '.dataflow-store',
-        store_id=facts['logical_ref']['store_id'], journal=None, bounds=bounds, readonly=True)
-    graph, physical, _ = load_dataflow(directory, action_id, store=store, bounds=bounds)
+    sealed = load_execution_plan(directory, action_id)
+    graph, physical = sealed['graph'], sealed['physical']
     assert graph.dag_id == metadata.diagnostics['dag_id']
     assert physical.plan_id == metadata.diagnostics['plan_id']
     assert journal.execution_commits(action_id)[-1]['status'] == 'acked'
