@@ -19,58 +19,111 @@ from .model import LanceWriteReceipt, LanceWriteSpec
 from .storage import require_lance, schema_hash, lance_commit_conflict_error
 
 _LOG = logging.getLogger(__name__)
-_KEY_MEMORY_ROWS = 100_000
+# Independent native callers use explicit finite defaults. Engine callers pass
+# the current publication grant and its original temporary-file reservation.
+_KEY_DEFAULTS = dict(max_cache_bytes=8 * 1024**2, max_disk_bytes=256 * 1024**2,
+                     max_key_bytes=1024**2, max_keys=200000)
+
+
+@contextmanager
+def _local_key_storage(maximum):
+    """Standalone Lance tools own a finite local scratch file, without a Run."""
+    with tempfile.TemporaryDirectory(prefix='demiflow-merge-keys-') as directory:
+        path = Path(directory) / 'keys.sqlite'
+        def reserve(size):
+            if size > maximum:
+                raise InvalidLanceRequest('Merge keys exceed their disk byte budget')
+        yield path, reserve
 
 
 class _UniqueMergeKeys:
-    """Exact duplicate detection with a bounded in-memory prefix and disk B-tree.
+    """Typed exact keys in a byte-bounded SQLite B-tree; no unbounded row set.
 
-    Store full typed keys, not hashes. This database is disposable validation
-    state: journaling/durability are unnecessary before the Lance commit.
+    Each scalar is checked in Arrow before boxing. Page growth is reserved
+    before SQLite can allocate it, including B-tree split space. The original
+    owner deletes the physical file before releasing its grant.
     """
-    def __init__(self):
-        self.seen = set()
-        self.directory = None
+    def __init__(self, *, max_cache_bytes=_KEY_DEFAULTS['max_cache_bytes'],
+                 max_disk_bytes=_KEY_DEFAULTS['max_disk_bytes'],
+                 max_key_bytes=_KEY_DEFAULTS['max_key_bytes'],
+                 max_keys=_KEY_DEFAULTS['max_keys'], storage=None):
+        values = (max_cache_bytes, max_disk_bytes, max_key_bytes, max_keys)
+        if any(type(n) is not int or n <= 0 for n in values):
+            raise InvalidLanceRequest('Merge key budgets must be positive integers')
+        if max_cache_bytes < 8192 or max_disk_bytes < 8192:
+            raise InvalidLanceRequest('Merge key cache/disk cannot hold SQLite minimum pages')
+        self.cache, self.maximum, self.key_limit, self.key_count = values
+        self.count = 0
         self.connection = None
-
-    def check(self, table, columns):
-        for batch in table.select(columns).to_batches(max_chunksize=8192):
-            self._check_batch(batch, columns)
-
-    def _check_batch(self, batch, columns):
-        keys = [tuple(row[k] for k in columns) for row in batch.to_pylist()]
-        if any(any(value is None for value in key) for key in keys):
-            raise InvalidLanceRequest('Patch merge keys must be unique and non-null')
-        if self.connection is None and len(self.seen) + len(keys) > _KEY_MEMORY_ROWS:
-            self.directory = tempfile.TemporaryDirectory(prefix='demiflow-merge-keys-')
-            # Arrow may pull batches on a native reader thread; access is serial.
-            self.connection = sqlite3.connect(str(Path(self.directory.name) / 'keys.sqlite'), check_same_thread=False)
+        self.directory = None
+        self._storage = (storage or _local_key_storage)(max_disk_bytes)
+        self.path, self.reserve = self._storage.__enter__()
+        try:
+            self.reserve(8192)
+            self.connection = sqlite3.connect(str(self.path), check_same_thread=False)
             self.connection.execute('PRAGMA journal_mode=OFF')
             self.connection.execute('PRAGMA synchronous=OFF')
-            self.connection.execute('PRAGMA cache_size=-8192')
+            self.connection.execute('PRAGMA temp_store=MEMORY')
             self.connection.execute('PRAGMA mmap_size=0')
+            self.connection.execute('PRAGMA page_size=4096')
+            self.connection.execute('PRAGMA cache_size=-' + str(max_cache_bytes // 1024))
+            self.connection.execute('PRAGMA max_page_count=2')
             self.connection.execute('CREATE TABLE keys (value BLOB PRIMARY KEY) WITHOUT ROWID')
-            self.connection.executemany('INSERT INTO keys VALUES (?)',
-                ((pickle.dumps(key, protocol=5),) for key in self.seen))
-            self.seen.clear()
-        if self.connection is not None:
+        except BaseException:
+            self.close()
+            raise
+
+    def check(self, table, columns):
+        keys = table.select(columns)
+        for index in range(table.num_rows):
+            if self.count >= self.key_count:
+                raise InvalidLanceRequest('Merge keys exceed their key count budget')
+            # slice owns no copied payload. Primitive key buffers/box headers,
+            # pickle bytes and SQLite bind copy coexist within this byte cap.
+            row = keys.slice(index, 1)
+            peak = 8 * row.nbytes + 512 * len(columns) + 1024
+            if peak > self.key_limit or peak > self.cache:
+                raise InvalidLanceRequest('Merge key exceeds its admitted byte window')
+            key = tuple(row[name][0].as_py() for name in columns)
+            if any(value is None for value in key):
+                raise InvalidLanceRequest('Patch merge keys must be unique and non-null')
+            raw = pickle.dumps(key, protocol=5)
+            if peak + 2 * len(raw) > min(self.key_limit, self.cache):
+                raise InvalidLanceRequest('Encoded merge key exceeds its admitted byte window')
+            pages, = self.connection.execute('PRAGMA page_count').fetchone()
+            # B-tree depth is bounded by the finite disk page ceiling. Allow
+            # splits along that path plus the overflow pages of this one key.
+            growth = (32 + (4 * len(raw) + 4095) // 4096) * 4096
+            admitted = min(self.maximum // 4096 * 4096, pages * 4096 + growth)
+            self.reserve(admitted)
+            self.connection.execute('PRAGMA max_page_count=' + str(admitted // 4096))
             try:
-                self.connection.executemany('INSERT INTO keys VALUES (?)',
-                    ((pickle.dumps(key, protocol=5),) for key in keys))
+                self.connection.execute('INSERT INTO keys VALUES (?)', (raw,))
             except sqlite3.IntegrityError as error:
                 raise InvalidLanceRequest('Patch merge keys must be unique and non-null') from error
-        else:
-            for key in keys:
-                if key in self.seen:
-                    raise InvalidLanceRequest('Patch merge keys must be unique and non-null')
-                self.seen.add(key)
+            except sqlite3.OperationalError as error:
+                if getattr(error, 'sqlite_errorcode', None) == sqlite3.SQLITE_FULL:
+                    raise InvalidLanceRequest('Merge keys exceed their disk byte budget') from error
+                raise
+            self.count += 1
 
     def close(self):
         if self.connection is not None:
             self.connection.close()
-        if self.directory is not None:
-            self.directory.cleanup()
-        self.seen.clear()
+            self.connection = None
+        storage, self._storage = self._storage, None
+        if storage is not None:
+            storage.__exit__(None, None, None)
+
+
+def _key_options(limits):
+    if limits is None:
+        return _KEY_DEFAULTS
+    memory = min(limits['memory_bytes'], limits['max_batch_bytes'])
+    return dict(max_cache_bytes=min(_KEY_DEFAULTS['max_cache_bytes'], memory // 4),
+                max_disk_bytes=min(_KEY_DEFAULTS['max_disk_bytes'], limits['max_scratch_bytes']),
+                max_key_bytes=min(limits['max_row_bytes'], memory // 4),
+                max_keys=limits['max_output_rows'])
 
 
 def _has_special_storage(field):
@@ -175,8 +228,9 @@ def _cast_patch(table, schema):
     return pa.Table.from_arrays(columns, schema=schema)
 
 
-def merge_lance(spec, batches, *, _source_row_count=None):
-    return _commit_merge(spec, _prepare_merge(spec, batches, _source_row_count=_source_row_count))
+def merge_lance(spec, batches, *, _source_row_count=None, limits=None, key_storage=None):
+    return _commit_merge(spec, _prepare_merge(spec, batches, _source_row_count=_source_row_count,
+                                              limits=limits, key_storage=key_storage))
 
 
 @dataclass(frozen=True)
@@ -190,7 +244,7 @@ class _PreparedMerge:
     ignored_rows: int
 
 
-def _prepare_merge(spec, batches, *, _source_row_count=None):
+def _prepare_merge(spec, batches, *, _source_row_count=None, limits=None, key_storage=None):
     """Stream and validate one patch into an uncommitted native transaction.
 
     Source key validation spills after a bounded prefix; payload batches stay streamed.
@@ -216,7 +270,7 @@ def _prepare_merge(spec, batches, *, _source_row_count=None):
     for field in patch_schema:
         if field.type != ds.schema.field(field.name).type:
             raise InvalidLanceRequest(f'Patch column type differs from target: {field.name}')
-    seen, validation = _UniqueMergeKeys(), []
+    seen, validation = _UniqueMergeKeys(**_key_options(limits), storage=key_storage), []
     count = 0
 
     def checked():

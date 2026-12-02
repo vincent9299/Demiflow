@@ -61,24 +61,16 @@ class _CallbackSink(Datasink):
             raise UnresolvedCommit('Callback has no borrowed original input for first dispatch')
         blocks, self._blocks = self._blocks, None
         try:
-            self.target.on_write_start(None)
             result = self.target.write(blocks, context)
             if not isinstance(result, WriteResult):
                 raise RecoveryContractError('Datasink.write must return WriteResult')
             validate_write_result(result)
             if result.failed_rows:
                 raise UnresolvedCommit('Datasink.write reported unsuccessful rows')
-            self.target.on_write_complete(result)
             receipt = dict(commit_id=context.commit_id, sink_id=self.sink_id,
                            status='committed', data=asdict(result))
             document(receipt, self.action.context.limits['max_state_bytes'])
             return receipt
-        except BaseException as error:
-            try:
-                self.target.on_write_failed(error)
-            except BaseException:
-                pass  # A notification cannot replace the publication failure.
-            raise
         finally:
             import sys
             failing = sys.exc_info()[0] is not None
@@ -116,6 +108,25 @@ def publication_has_no_lookup(sink, prepared):
     from .material_batches import MaterialBatchSink
     return (type(sink) in (_CallbackSink, DocumentPublicationSink)
             or type(sink) is MaterialBatchSink and sink.native is not None)
+
+
+def publication_absence_is_verified(sink, prepared):
+    """Only platform adapters can turn an absent lookup into a repeat grant.
+
+    A custom four-method implementation may prove a positive receipt, but its
+    declaration alone cannot prove that a missing receipt means no effect.
+    """
+    from .object_sink import ObjectRowsSink, is_object_write_preparation, ObjectSink
+    if type(sink) is ObjectRowsSink and is_object_write_preparation(prepared):
+        body = sink.write_preparation(prepared)
+        return publication_absence_is_verified(sink.rows, body['rows'])
+    from .block_sink import BlockSink
+    from .file_sink import FileSink
+    from .lance_sink import LanceSink, _BatchSink
+    from .write_projection import NoEffectSink
+    from .training_publication import ModelManifestSink
+    return type(sink) in (BlockSink, FileSink, LanceSink, _BatchSink, ObjectSink,
+                          NoEffectSink, ModelManifestSink, _DataflowArtifactSink)
 
 
 def inspect_recorded_publication(sink, prepared, context, receipt):

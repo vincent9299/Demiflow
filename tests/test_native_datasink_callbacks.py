@@ -1,4 +1,5 @@
 """Public Datasink hooks on actual generic native sinks, not KV-specific hooks."""
+from _publication_consumer_fixtures import consume_target, write_facts
 from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 
@@ -25,8 +26,9 @@ def test_callbacks_surround_real_input_and_confirmed_aggregate(tmp_path):
     events = tmp_path/'events'
     sink = CallbackSink(events)
     with RunContext.start(tmp_path/'run'), _local_execution(workers=1):
-        _source(events).write_datasink(sink)
-    assert sink.receipt.written_rows == 2
+        result = consume_target(_source(events), sink, mode='write')
+    receipt, = result.write_receipts.values()
+    assert receipt['data']['written_rows'] == 2
     calls = _events(events)
     assert calls[0] == ['start'] and calls[-1] == ['complete', 2]
     assert calls.count(['start']) == calls.count(['prepare']) == calls.count(['commit']) == 1
@@ -38,7 +40,7 @@ def test_failure_hook_runs_once_and_cannot_replace_original_error(tmp_path):
     events = tmp_path/'events'
     with pytest.raises(ValueError, match='original native preparation failure') as caught:
         with RunContext.start(tmp_path/'run'), _local_execution(workers=1):
-            _source(events).write_datasink(CallbackSink(events, 'prepare_failure'))
+            consume_target(_source(events), CallbackSink(events, 'prepare_failure'), mode='write')
     calls = _events(events)
     assert calls[0] == ['start']
     assert len([c for c in calls if c[0]=='failed']) == 1
@@ -51,18 +53,19 @@ def test_completion_callback_failure_keeps_ack_and_resume_does_not_rewrite(tmp_p
     with pytest.raises(RuntimeError, match='completion callback failure') as caught:
         with RunContext.start(tmp_path/'run') as run, _local_execution(workers=1):
             reference = run.ref
-            _source(events).write_datasink(CallbackSink(events, 'complete_failure'))
+            consume_target(_source(events), CallbackSink(events, 'complete_failure'), mode='write')
     assert any('after confirmed publication' in note for note in caught.value.__notes__)
     journal = RunJournal(tmp_path/'run')
-    before = journal.execution_commits('action-1')
+    before = write_facts(journal)
     assert before and all(c['status']=='acked' for c in before)
     sink = CallbackSink(events, 'complete_failure')
     with RunContext.resume(reference), _local_execution(workers=1):
-        _source(events).write_datasink(sink)
-    assert journal.execution_commits('action-1') == before
+        result = consume_target(_source(events), sink, mode='write')
+    assert write_facts(journal) == before
     calls = _events(events)
     assert calls.count(['start']) == calls.count(['complete', 2]) == 2
     assert calls.count(['prepare']) == calls.count(['commit']) == 1
     assert calls.count(['source']) == 2
     assert not any(c[0]=='failed' for c in calls)
-    assert sink.receipt.written_rows == 2
+    receipt, = result.write_receipts.values()
+    assert receipt['data']['written_rows'] == 2

@@ -913,6 +913,11 @@ class DataflowExecution:
         from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
         publication_reservation = PublicationReservation(graph, physical.stages, physical.bounds,
             declared=physical.residency.control_reserved_bytes)
+        if any(node.kernel.configuration.get('target_kind') == 'datasink'
+               and 'completion_barrier' in node.kernel.configuration for node in graph.nodes):
+            # The original target instance spans start, publication and ACK.
+            # Its publication grant therefore coexists with every worker phase.
+            publication_reservation.scoped = False
         from demiflow.execution.outputs.sinks import make_sink_adapter
         for node in graph.nodes:
             if node.kind == "terminal":
@@ -1001,6 +1006,7 @@ class DataflowExecution:
             from demiflow.execution.outputs.write_operator import GraphWriteService
             self._graph_write = GraphWriteService(self, barriers, publication_bytes=publication_reservation.bytes)
             self._services.journal_service.bind_graph_write(self._graph_write)
+            self._graph_write.start()
         if graph.jobs:
             from .fit import FitDependencies
             self._fit = FitDependencies(action=self._action, services=self._services, graph=graph,
@@ -3488,6 +3494,14 @@ class DataflowExecution:
                 time.sleep(.01)
         stopped = physically_stopped()
         if physical_closed and stopped:
+            if self._graph_write is not None:
+                try:
+                    self._graph_write.close()
+                except BaseException as notification:
+                    if self._failure is not None:
+                        self._failure.add_note('Write lifecycle cleanup also failed: ' + str(notification))
+                    else:
+                        cleanup_error = cleanup_error or notification
             controls = self._services.journal_service
             for endpoint in self._endpoints.values():
                 try:

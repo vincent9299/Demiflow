@@ -1,4 +1,5 @@
 """验证通用写入模式、空表及并发提交；全部数据位于 pytest 临时目录。"""
+from _publication_consumer_fixtures import consume_lance, consume_rows, write_facts
 import pytest
 
 pa = pytest.importorskip('pyarrow')
@@ -13,15 +14,15 @@ def test_overwrite_is_one_new_snapshot_across_batches(tmp_path):
     """多批输入只提交一次覆盖，并保留可读取的历史版本。"""
     uri = str(tmp_path / 'data.lance')
     data = DataAPI(block_size=1)
-    data.from_items([{'old': 1}]).write_lance(uri)
+    consume_lance(data.from_items([{'old': 1}]), LanceWriteSpec(uri))
     old_version = lance.dataset(uri).version
     replacement = [{'new': str(i)} for i in range(5)]
-    assert data.from_items(replacement).write_lance(uri, mode='overwrite') is None
+    assert consume_lance(data.from_items(replacement), LanceWriteSpec(uri, mode='overwrite')).status == 'committed'
     current = lance.dataset(uri)
     assert current.version == old_version + 1
-    assert current.to_table().to_pylist() == replacement
-    assert data.read_lance(uri, version=old_version).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'old': 1}]
-    data.from_items([{'new': 'appended'}]).write_lance(uri)
+    assert current.to_table().to_pylist() == [dict(old=None, **row) for row in replacement]
+    assert consume_rows(data.read_lance(uri, version=old_version), max_rows=1_000_000, max_bytes=1024**3) == [{'old': 1}]
+    consume_lance(data.from_items([{'old': None, 'new': 'appended'}]), LanceWriteSpec(uri, schema=current.schema))
     assert lance.dataset(uri).count_rows() == 6
 
 
@@ -33,8 +34,8 @@ def test_empty_write_requires_explicit_schema(tmp_path, mode, exists):
     schema = pa.schema([('value', pa.string())])
     data = DataAPI()
     if exists:
-        data.from_items([{'value': 'old'}]).write_lance(uri)
-    data.from_items([]).write_lance(uri, mode=mode, schema=schema)
+        consume_lance(data.from_items([{'value': 'old'}]), LanceWriteSpec(uri))
+    consume_lance(data.from_items([]), LanceWriteSpec(uri, mode=mode, schema=schema))
     current = lance.dataset(uri)
     assert current.schema == schema
     assert current.count_rows() == int(exists and mode == 'append')
@@ -45,7 +46,7 @@ def test_explicit_schema_preserves_nullable_nested_fields(tmp_path):
     uri = str(tmp_path / 'typed.lance')
     schema = pa.schema([('values', pa.list_(pa.string())), ('note', pa.large_string())])
     rows = [{'values': [], 'note': None}, {'values': ['a'], 'note': 'text'}]
-    DataAPI(block_size=1).from_items(rows).write_lance(uri, mode='overwrite', schema=schema)
+    consume_lance(DataAPI(block_size=1).from_items(rows), LanceWriteSpec(uri, mode='overwrite', schema=schema))
     assert lance.dataset(uri).schema == schema
     assert lance.dataset(uri).to_table().to_pylist() == rows
 
@@ -55,7 +56,7 @@ def test_overwrite_failure_preserves_current_version(tmp_path, expected):
     """输入中途失败时，不能先清空旧表或提交部分新数据。"""
     uri = str(tmp_path / 'failed.lance')
     data = DataAPI(block_size=1)
-    data.from_items([{'value': 1}]).write_lance(uri)
+    consume_lance(data.from_items([{'value': 1}]), LanceWriteSpec(uri))
     version = lance.dataset(uri).version
 
     def broken():
@@ -68,16 +69,14 @@ def test_overwrite_failure_preserves_current_version(tmp_path, expected):
     from demiflow.execution.journal.run_journal import RunJournal
     with pytest.raises(RuntimeError) as raised:
         with RunContext.start(tmp_path / 'failed-run'):
-            data.from_iter(broken).write_lance(
-                uri, mode='overwrite', expected_version=version if expected else None)
+            consume_lance(data.from_iter(broken), LanceWriteSpec(uri, mode='overwrite', expected_version=version if expected else None))
     assert type(raised.value) is RuntimeError
     assert str(raised.value) == 'injected input failure'
     facts = RunJournal(tmp_path / 'failed-run').execution_commits('action-1')
     for fact in facts:
         assert fact['status'] == 'acked'
-        prepared = fact['prepared']['sinks']['write_lance']
-        assert not prepared['manifest']['final']
-        assert fact['receipts']['write_lance']['data'].get('native_receipt') is None
+        assert not fact['prepared']['sinks']['run']['manifest']['final']
+    assert not write_facts(RunJournal(tmp_path / 'failed-run'))
     assert lance.dataset(uri).version == version
     assert lance.dataset(uri).to_table().to_pylist() == [{'value': 1}]
 
@@ -87,41 +86,43 @@ def test_overwrite_expected_version_supports_new_schema_and_empty(tmp_path, empt
     """带版本约束的覆盖可以替换 schema，也可以提交空表。"""
     uri = str(tmp_path / 'cas.lance')
     data = DataAPI()
-    data.from_items([{'old': 1}]).write_lance(uri)
+    consume_lance(data.from_items([{'old': 1}]), LanceWriteSpec(uri))
     version = lance.dataset(uri).version
     schema = pa.schema([('new', pa.string())])
     rows = [] if empty else [{'new': 'replacement'}]
-    data.from_items(rows).write_lance(uri, mode='overwrite', schema=schema, expected_version=version)
+    consume_lance(data.from_items(rows), LanceWriteSpec(uri, mode='overwrite', schema=schema, expected_version=version))
     assert lance.dataset(uri).version == version + 1
-    assert lance.dataset(uri).to_table().to_pylist() == rows
-    assert lance.dataset(uri).schema == schema
+    assert lance.dataset(uri).to_table().to_pylist() == [dict(old=None, **row) for row in rows]
+    assert lance.dataset(uri).schema == pa.schema([('old', pa.int64()), ('new', pa.string())])
 
 
 def test_stale_version_and_invalid_mode_do_not_consume_input(tmp_path):
     uri = str(tmp_path / 'stale.lance')
     data = DataAPI()
-    data.from_items([{'value': 1}]).write_lance(uri)
+    consume_lance(data.from_items([{'value': 1}]), LanceWriteSpec(uri))
     stale = lance.dataset(uri).version
-    data.from_items([{'value': 2}]).write_lance(uri)
+    consume_lance(data.from_items([{'value': 2}]), LanceWriteSpec(uri))
 
     def unused():
         pytest.fail('write validation must precede input execution')
         yield
 
     with pytest.raises(LanceWriteConflict):
-        data.from_iter(unused).write_lance(uri, mode='overwrite', expected_version=stale)
+        consume_lance(data.from_iter(unused), LanceWriteSpec(uri, mode='overwrite', expected_version=stale))
     with pytest.raises(InvalidLanceRequest, match='mode'):
-        data.from_iter(unused).write_lance(uri, mode='upsert')
-    with pytest.raises(InvalidLanceRequest, match='schema'):
-        data.from_items([]).write_lance(uri, mode='overwrite')
+        consume_lance(data.from_iter(unused), LanceWriteSpec(uri, mode='upsert'))
+    # Existing overwrite retains its target-owned schema, including an empty
+    # input. A brand-new destination still needs explicit types for empty data.
     assert lance.dataset(uri).count_rows() == 2
+    with pytest.raises(InvalidLanceRequest, match='schema'):
+        consume_lance(data.from_items([]), LanceWriteSpec(str(tmp_path / 'empty-new.lance'), mode='overwrite'))
 
 
 def test_concurrent_commit_is_not_lost_during_overwrite(tmp_path, monkeypatch):
     """在版本预检之后插入一次竞争提交，覆盖仍必须原子拒绝。"""
     uri = str(tmp_path / 'race.lance')
     data = DataAPI()
-    data.from_items([{'value': 1}]).write_lance(uri)
+    consume_lance(data.from_items([{'value': 1}]), LanceWriteSpec(uri))
     expected = lance.dataset(uri).version
     original = lance.fragment.write_fragments
 
@@ -132,7 +133,7 @@ def test_concurrent_commit_is_not_lost_during_overwrite(tmp_path, monkeypatch):
 
     monkeypatch.setattr(lance.fragment, 'write_fragments', write_then_append)
     with pytest.raises(LanceWriteConflict):
-        data.from_items([{'value': 3}]).write_lance(uri, mode='overwrite', expected_version=expected)
+        consume_lance(data.from_items([{'value': 3}]), LanceWriteSpec(uri, mode='overwrite', expected_version=expected))
     assert lance.dataset(uri).version == expected + 1
     assert lance.dataset(uri).to_table().to_pylist() == [{'value': 1}, {'value': 2}]
 
@@ -179,19 +180,12 @@ def test_ray_direct_sink_submits_one_overwrite(tmp_path, native_ray_executor, em
     version = lance.dataset(uri).version
     replacement = [] if empty else [{'value': 1}, {'value': 2}]
     with RunContext.start(tmp_path / 'run', limits={'batch_rows': 1}) as run:
-        receipt = DataAPI(executor=native_ray_executor).from_items(replacement).write_lance(
-            uri, mode=mode, schema=pa.schema([('value', pa.int64())]),
-            expected_version=version if expected else None, return_receipt=True,
-            **({'on': 'value', 'when_not_matched': 'insert'} if mode == 'merge' else {}))
+        receipt = consume_lance(DataAPI(executor=native_ray_executor).from_items(replacement), LanceWriteSpec(uri, mode=mode, schema=pa.schema([('value', pa.int64())]), expected_version=version if expected else None, **{'on': 'value', 'when_not_matched': 'insert'} if mode == 'merge' else {}))
         facts = run.journal.execution_commits('action-1')
         assert facts and all(fact['status'] == 'acked' for fact in facts)
-        final = [fact for fact in facts if fact['prepared']['sinks']['write_lance']['manifest']['final']]
-        assert len(final) == 1
-        for fact in facts:
-            if fact is not final[0]:
-                assert fact['prepared']['sinks']['write_lance']['native'] is None
-                assert fact['receipts']['write_lance']['data'].get('native_receipt') is None
-        native = final[0]['receipts']['write_lance']['data']['native_receipt']
+        native_facts = write_facts(run.journal)
+        assert len(native_facts) == 1 and native_facts[0]['status'] == 'acked'
+        native = native_facts[0]['receipts']['lance']
         assert native['data'] == receipt.to_dict()
         assert run.position == 1 and run.journal.execution_action('action-2') is None
     assert receipt.status == 'committed'
@@ -215,7 +209,7 @@ def test_create_mode_never_overwrites_an_existing_or_racing_table(tmp_path,monke
             original(pa.table({'id':[99]}),uri)
         return original(reader,path,**kwargs)
     monkeypatch.setattr(lance,'write_dataset',race)
-    with pytest.raises(LanceWriteError): data.from_items([{'id':1}]).write_lance(uri,mode='create')
+    with pytest.raises(LanceWriteError): consume_lance(data.from_items([{'id':1}]), LanceWriteSpec(uri, mode='create'))
     assert lance.dataset(uri).version==1
     assert lance.dataset(uri).to_table()['id'].to_pylist()==[99]
-    with pytest.raises(InvalidLanceRequest): data.from_items([{'id':1}]).write_lance(uri,mode='create',expected_version=1)
+    with pytest.raises(InvalidLanceRequest): consume_lance(data.from_items([{'id':1}]), LanceWriteSpec(uri, mode='create', expected_version=1))

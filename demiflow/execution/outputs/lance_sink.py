@@ -18,6 +18,33 @@ from demiflow.execution.storage.state_artifacts import atomic_bytes
 from demiflow.execution.contracts.errors import ExecutionBudgetExceeded
 
 
+from contextlib import contextmanager
+from functools import partial
+
+
+@contextmanager
+def _merge_key_storage(run, maximum):
+    """One original run-owned temporary: reserve before native page growth."""
+    root = run.directory / 'scratch'
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / ('lance-keys-' + uuid.uuid4().hex + '.sqlite')
+    with run.temporary_artifacts() as allocate:
+        allocate(path)
+        reserved = 0
+        def reserve(size):
+            nonlocal reserved
+            run.check_stop()
+            if size > maximum:
+                raise ExecutionBudgetExceeded('max_scratch_bytes', 'Merge keys exceed their original disk bound')
+            if size > reserved:
+                run.reserve_artifact_bytes(path, size)
+                reserved = size
+        try:
+            yield path, reserve
+        finally:
+            path.unlink(missing_ok=True)
+
+
 def bind_lance_target(run, scope_id, spec):
     """Bind one original publication scope to the observed version or absence."""
     key = scope_id + '-lance-target'
@@ -130,11 +157,16 @@ class LanceSink(Datasink):
                         from demiflow.execution.contracts.record_codec import cast_allocation as _cast_allocation
                         allocation = _cast_allocation(
                             pa.Table.from_batches([block]) if isinstance(block, pa.RecordBatch) else block, block_schema)
-                        if retained + allocation > self.run.limits['max_batch_bytes']:
-                            raise RecoveryContractError('Lance cast coexistence exceeds batch budget before allocation')
-                        block = block.cast(block_schema)
-                        if retained + block.get_total_buffer_size() > self.run.limits['max_batch_bytes']:
-                            raise RecoveryContractError('Lance cast coexistence exceeds batch budget')
+                        if retained + allocation > self.run.limits['memory_bytes']:
+                            raise RecoveryContractError('Lance cast coexistence exceeds publication resident budget before allocation')
+                        # A permutation or metadata-only change borrows the same
+                        # payload. The allocation proof already includes every
+                        # new buffer alongside the retained original parent.
+                        if block.schema != block_schema:
+                            block = block.cast(block_schema)
+                        logical = self.run.limits['max_row_bytes' if block.num_rows == 1 else 'max_batch_bytes']
+                        if block.nbytes > logical:
+                            raise RecoveryContractError('Lance cast output exceeds logical row/batch budget')
                     if append_schema is not None:
                         from demiflow.lance.storage import require_compatible_schema
                         require_compatible_schema(block.schema, append_schema)
@@ -333,7 +365,8 @@ class LanceSink(Datasink):
                         yield from reader
                 receipt = write_lance(effective, original_batches(), limits=self.run.limits, check_stop=self.run.check_stop,
                     operation_id=context.commit_id if effective.mode != "merge" else None,
-                    _source_row_count=(prepared['rows'] if effective.mode == 'merge' and self.exact_merge_source else None))
+                    _source_row_count=(prepared['rows'] if effective.mode == 'merge' and self.exact_merge_source else None),
+                    _merge_key_storage=partial(_merge_key_storage, self.run))
         if receipt.status != "committed":
             raise LanceWriteError(receipt)
         result = self._receipt(receipt, context)

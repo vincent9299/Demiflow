@@ -1,10 +1,13 @@
 """Lance I/O behavior: managed writes, pinned reads, checkpoints, reconciliation."""
+from _publication_consumer_fixtures import consume_lance, consume_rows, write_facts
+from demiflow.lance.model import LanceWriteSpec
 from demiflow.lance.control import control_directory, table_lock_path
 import asyncio
 import fcntl
 import json
 from pathlib import Path
 
+from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.journal.run_journal import RunJournal
 from demiflow.lance.registry import write_registered_table
@@ -35,15 +38,15 @@ def write_direct(uri, rows, schema=None):
 
 def test_write_lance_create_append_roundtrip(tmp_path):
     uri = str(tmp_path / "t.lance")
-    ds([{"k": "a"}, {"k": "b"}]).write_lance(uri)
-    ds([{"k": "c"}]).write_lance(uri)
+    consume_lance(ds([{"k": "a"}, {"k": "b"}]), LanceWriteSpec(uri))
+    consume_lance(ds([{"k": "c"}]), LanceWriteSpec(uri))
     import lance
     assert lance.dataset(uri).count_rows() == 3
 
 
 def test_write_lance_rejects_zero_rows(tmp_path):
     with pytest.raises(InvalidLanceRequest):
-        ds([]).write_lance(str(tmp_path / "empty.lance"))
+        consume_lance(ds([]), LanceWriteSpec(str(tmp_path / "empty.lance")))
 
 
 def test_write_lance_append_schema_mismatch_is_indeterminate(tmp_path):
@@ -53,11 +56,11 @@ def test_write_lance_append_schema_mismatch_is_indeterminate(tmp_path):
     from demiflow.execution import RunContext
     from demiflow.execution.journal.run_journal import RunJournal
     uri = str(tmp_path / "t.lance")
-    ds([{"k": "a"}]).write_lance(uri)
+    consume_lance(ds([{"k": "a"}]), LanceWriteSpec(uri))
     version = lance.dataset(uri).version
     with pytest.raises(InvalidLanceRequest, match="Lance append schema differs at field 'k'"):
         with RunContext.start(tmp_path / 'mismatch-run'):
-            ds([{"other": 1}]).write_lance(uri)
+            consume_lance(ds([{"other": 1}]), LanceWriteSpec(uri))
     assert lance.dataset(uri).version == version
     assert lance.dataset(uri).to_table().to_pylist() == [{"k": "a"}]
     journal = RunJournal(tmp_path / 'mismatch-run')
@@ -66,37 +69,37 @@ def test_write_lance_append_schema_mismatch_is_indeterminate(tmp_path):
             assert fact['prepared'] is None and fact['receipts'] == {}
             continue
         assert fact['status'] == 'acked'
-        assert not fact['prepared']['sinks']['write_lance']['manifest']['final']
-        assert fact['receipts']['write_lance']['data'].get('native_receipt') is None
+        assert not fact['prepared']['sinks']['run']['manifest']['final']
+    assert not write_facts(run.journal)
 
 
 def test_read_lance_pinned_version_ignores_later_appends(tmp_path):
     uri = str(tmp_path / "t.lance")
-    ds([{"k": "a"}]).write_lance(uri)
+    consume_lance(ds([{"k": "a"}]), LanceWriteSpec(uri))
     api = DataAPI()
     import lance
     pinned_version = lance.dataset(uri).version
     pinned = api.read_lance(uri, version=pinned_version)
-    ds([{"k": "b"}]).write_lance(uri)
-    assert sorted(r["k"] for r in pinned.take_all(max_rows=1_000_000, max_bytes=1024**3)) == ["a"]
+    consume_lance(ds([{"k": "b"}]), LanceWriteSpec(uri))
+    assert sorted(r["k"] for r in consume_rows(pinned, max_rows=1_000_000, max_bytes=1024**3)) == ["a"]
     assert lance.dataset(uri).count_rows() == 2
 
 
 def test_write_lance_cas_conflict(tmp_path):
     uri = str(tmp_path / "t.lance")
-    ds([{"k": "a"}]).write_lance(uri)
+    consume_lance(ds([{"k": "a"}]), LanceWriteSpec(uri))
     import lance
     stale = lance.dataset(uri).version
-    ds([{"k": "b"}]).write_lance(uri)
+    consume_lance(ds([{"k": "b"}]), LanceWriteSpec(uri))
     with pytest.raises(LanceWriteConflict):
-        ds([{"k": "c"}]).write_lance(uri, expected_version=stale)
+        consume_lance(ds([{"k": "c"}]), LanceWriteSpec(uri, expected_version=stale))
     assert lance.dataset(uri).count_rows() == 2
 
 
 def test_receipt_roundtrip(tmp_path):
     from demiflow.lance.model import LanceWriteReceipt
     uri = str(tmp_path / "t.lance")
-    ds([{"k": "a"}]).write_lance(uri)
+    consume_lance(ds([{"k": "a"}]), LanceWriteSpec(uri))
     import lance
     version = lance.dataset(uri).version
     receipt = LanceWriteReceipt(
@@ -123,7 +126,7 @@ class _Interrupted(Exception):
 
 def _write_pinned(dataset, uri, *, schema=SCHEMA):
     """Test-only composition of the public terminal and its fixed-version read."""
-    receipt = dataset.write_lance(uri, mode='create', schema=schema, return_receipt=True)
+    receipt = consume_lance(dataset, LanceWriteSpec(uri, mode='create', schema=schema))
     return DataAPI().read_lance(uri, version=receipt.committed_version)
 
 
@@ -142,12 +145,12 @@ def _registration_journal(root):
 def test_checkpoint_writes_pinned_replayable_snapshot(tmp_path):
     uri = checkpoint_uri(tmp_path)
     saved = _write_pinned(ds([{'k':'a','n':1},{'k':'b','n':2}]), uri)
-    assert sorted(r['k'] for r in saved.take_all(max_rows=1_000_000, max_bytes=1024**3)) == ['a','b']
+    assert sorted(r['k'] for r in consume_rows(saved, max_rows=1_000_000, max_bytes=1024**3)) == ['a','b']
     import lance
     version = lance.dataset(uri).version
     write_direct(uri, [{'k':'z','n':9}], schema=SCHEMA)
-    assert sorted(r['k'] for r in saved.take_all(max_rows=1_000_000, max_bytes=1024**3)) == ['a','b']
-    assert DataAPI().read_lance(uri, version=version).take_all(max_rows=1_000_000, max_bytes=1024**3)[0]['k'] == 'a'
+    assert sorted(r['k'] for r in consume_rows(saved, max_rows=1_000_000, max_bytes=1024**3)) == ['a','b']
+    assert consume_rows(DataAPI().read_lance(uri, version=version), max_rows=1_000_000, max_bytes=1024**3)[0]['k'] == 'a'
 
 
 def test_checkpoint_replay_skips_execution(tmp_path):
@@ -168,7 +171,7 @@ def test_checkpoint_replay_skips_execution(tmp_path):
         replayed = execute()
     assert calls.read_text().splitlines() == ['a']
     assert RunJournal(reference.directory).execution_commits('action-1') == original
-    assert [r['k'] for r in replayed.take_all(max_rows=1_000_000, max_bytes=1024**3)] == ['a']
+    assert [r['k'] for r in consume_rows(replayed, max_rows=1_000_000, max_bytes=1024**3)] == ['a']
 
 
 def test_checkpoint_rejects_changed_fingerprint(tmp_path):
@@ -194,7 +197,7 @@ def test_checkpoint_zero_rows_commits_valid_empty_table(tmp_path):
     version = lance.dataset(uri).version
     with RunContext.resume(reference):
         replayed = execute()
-    assert replayed.take_all(max_rows=1_000_000, max_bytes=1024**3) == []
+    assert consume_rows(replayed, max_rows=1_000_000, max_bytes=1024**3) == []
     assert lance.dataset(uri).count_rows() == 0
     assert lance.dataset(uri).version == version
 
@@ -212,7 +215,7 @@ def test_checkpoint_enforces_explicit_schema(tmp_path):
 def test_checkpoint_nullable_fields_accept_missing(tmp_path):
     schema = pa.schema([('k',pa.string()),('note',pa.string())])
     saved = _write_pinned(ds([{'k':'a'}]), checkpoint_uri(tmp_path), schema=schema)
-    assert saved.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'k':'a','note':None}]
+    assert consume_rows(saved, max_rows=1_000_000, max_bytes=1024**3) == [{'k':'a','note':None}]
 
 
 def test_checkpoint_rejects_concurrent_writer(tmp_path):
@@ -275,22 +278,22 @@ def test_checkpoint_recovers_pending_publish(tmp_path, monkeypatch):
             raise _Interrupted('after native publication before original receipt')
     with monkeypatch.context() as patch:
         patch.setattr(commit, 'fault_point', interrupt)
-        with pytest.raises(_Interrupted, match='after native publication'):
+        with pytest.raises(DataflowError, match='after native publication'):
             _registered(tmp_path, factory)
     journal = _registration_journal(tmp_path)
     original_id = journal.recovery_identity()['run_id']
-    before = journal.execution_commits('action-1')
+    before = write_facts(journal)
     assert len(fired) == 1 and before[-1]['status'] == 'prepared'
     assert not before[-1]['receipts']
     version = lance.dataset(checkpoint_uri(tmp_path)).version
     ref, rows, replayed = _registered(tmp_path, factory)
     assert ref.lance_version == version and rows == 1
     assert journal.recovery_identity()['run_id'] == original_id
-    after = journal.execution_commits('action-1')
+    after = write_facts(journal)
     assert len(after) == len(before) and all(f['status']=='acked' for f in after)
     assert [f['commit_id'] for f in after] == [f['commit_id'] for f in before]
     assert calls.read_text().splitlines() == ['source']
-    assert DataAPI().read_lance(ref.resolve(tmp_path),version=ref.lance_version).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'k':'a','n':1}]
+    assert consume_rows(DataAPI().read_lance(ref.resolve(tmp_path),version=ref.lance_version), max_rows=1_000_000, max_bytes=1024**3) == [{'k':'a','n':1}]
     assert not list(control_directory(checkpoint_uri(tmp_path)).glob('pending-*'))
 
 
@@ -302,7 +305,7 @@ def test_checkpoint_failed_attempt_leaves_target_untouched(tmp_path):
     assert not Path(uri).exists()
     assert not list(run.directory.glob('materializations/*/lance/*.arrow'))
     facts = run.journal.execution_commits('action-1')
-    assert not any(f['receipts'].get('write_lance',{}).get('data',{}).get('native_receipt') for f in facts)
+    assert not any(f['receipts'] for f in write_facts(run.journal))
 
 
 def test_checkpoint_replay_binds_caller_uri_after_move(tmp_path):
@@ -311,7 +314,7 @@ def test_checkpoint_replay_binds_caller_uri_after_move(tmp_path):
     ref, _, _ = _registered(first, lambda: iter([{'k':'a','n':1}]))
     journal = _registration_journal(first)
     original = journal.execution_commits('action-1')
-    native = original[-1]['receipts']['write_lance']['data']['native_receipt']['data']
+    native = write_facts(journal)[-1]['receipts']['lance']['data']
     original_uri = native['uri']
     def forbidden():
         raise AssertionError('confirmed relocated output must never reopen source')
@@ -323,7 +326,7 @@ def test_checkpoint_replay_binds_caller_uri_after_move(tmp_path):
         assert not previous.exists()
         replay, rows, reused = _registered(current, forbidden)
         assert reused and rows == 1 and replay.lance_version == ref.lance_version
-        assert DataAPI().read_lance(replay.resolve(current),version=replay.lance_version).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'k':'a','n':1}]
+        assert consume_rows(DataAPI().read_lance(replay.resolve(current),version=replay.lance_version), max_rows=1_000_000, max_bytes=1024**3) == [{'k':'a','n':1}]
         assert _registration_journal(current).execution_commits('action-1') == original
         assert original_uri == str(first/'out.lance')
         previous = current
@@ -361,13 +364,13 @@ def test_checkpoint_async(tmp_path):
         await asyncio.sleep(0)
         return await asyncio.to_thread(_write_pinned, ds([{'k':'a','n':1}]), uri)
     saved = asyncio.run(main())
-    assert [r['k'] for r in saved.take_all(max_rows=1_000_000, max_bytes=1024**3)] == ['a']
+    assert [r['k'] for r in consume_rows(saved, max_rows=1_000_000, max_bytes=1024**3)] == ['a']
 
 
 def test_checkpoint_chainable_after_save(tmp_path):
     saved = _write_pinned(ds([{'k':'a','n':1},{'k':'b','n':2}]), checkpoint_uri(tmp_path))
     doubled = saved.map(lambda row: {'k':row['k'],'n':row['n']*10})
-    assert sorted(r['n'] for r in doubled.take_all(max_rows=1_000_000, max_bytes=1024**3)) == [10,20]
+    assert sorted(r['n'] for r in consume_rows(doubled, max_rows=1_000_000, max_bytes=1024**3)) == [10,20]
 
 
 # ---------------------------------------------------------------- reconciliation
@@ -462,7 +465,7 @@ def test_checkpoint_supports_async_operator_plan(tmp_path):
             raise _Interrupted('after async plan publication')
     with RunContext.resume(reference):
         replayed = execute()
-    assert sorted(r['n'] for r in replayed.take_all(max_rows=1_000_000, max_bytes=1024**3)) == [2,4]
+    assert sorted(r['n'] for r in consume_rows(replayed, max_rows=1_000_000, max_bytes=1024**3)) == [2,4]
     assert sorted(calls.read_text().splitlines()) == ['a','b']
 
 
@@ -480,5 +483,5 @@ def test_checkpoint_async_from_running_loop(tmp_path):
         assert ticks == ['caller-loop-live']
         return saved
     saved = asyncio.run(main())
-    assert saved.take_all(max_rows=1_000_000, max_bytes=1024**3)[0]['n'] == 7
+    assert consume_rows(saved, max_rows=1_000_000, max_bytes=1024**3)[0]['n'] == 7
     assert lance.dataset(uri).count_rows() == 1
