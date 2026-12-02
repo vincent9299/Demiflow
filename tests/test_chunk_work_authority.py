@@ -170,7 +170,10 @@ def test_scheduler_uses_confirmed_head_not_minimum_ready_position(tmp_path, monk
             (head.chunk.start_cursor,), (tail,), {}, False, (), 0, (0, 0), {})
         with pytest.raises(DataflowError, match='frontier'):
             scheduler.choose(now_ms=0, chunk_frontiers={})
-        choice = scheduler.choose(now_ms=0, chunk_frontiers={cp.domain_id: frontier})
+        for _ in range(100):
+            choice = scheduler.choose(now_ms=0, chunk_frontiers={cp.domain_id: frontier})
+            if choice.reason != 'deficit_wait':
+                break
         assert choice.work is None and choice.reason == 'resident_backpressure'
         assert scheduler._ready_index[tail.work_id].work == tail
         scheduler.enqueue(ReadyWork(work=head, resident_bytes=stage.resident_bytes))

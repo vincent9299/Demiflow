@@ -155,6 +155,8 @@ class DataflowScheduler:
             raise DataflowError("INVALID_CONTRACT", "partition not in stage: " + work.partition_id)
         if type(work.resident_bytes) is not int or work.resident_bytes <= 0:
             raise DataflowError("INVALID_CONTRACT", "resident_bytes must be a positive int")
+        if work.resident_bytes < max(stage.resident_bytes, stage.profile.requests['memory_bytes']):
+            raise DataflowError('INVALID_CONTRACT', 'Work understates its sealed instance requirement')
         if work.resident_bytes > self._bounds.max_resident_bytes:
             raise DataflowError("BUDGET_EXCEEDED", "work exceeds resident budget")
         if work.work is not None and work.work.chunk is not None:
@@ -525,6 +527,10 @@ class DataflowScheduler:
             raise DataflowError('INVALID_CONTRACT', 'Scheduling time must be a nonnegative local timestamp')
         if not self._ready:
             return ScheduleChoice(None, self._policy.control_timeout_ms, "idle")
+        # Invalid/missing domain facts fail before DRR credit or queue changes,
+        # including when this round has not yet earned enough byte credit.
+        for work in self._ready:
+            self._chunk_admissible(work, chunk_frontiers)
         groups = [stage_id for stage_id in self._rotation
                   if any(w.stage_id == stage_id for w in self._ready)]
         if not groups:
@@ -669,6 +675,9 @@ class DataflowScheduler:
         stage = self._stages.get(work.stage_id)
         if stage is None or work.partition_id not in stage.partitions:
             raise DataflowError("INVALID_CONTRACT", "unknown stage/partition")
+        if (type(work.resident_bytes) is not int or work.resident_bytes <
+                max(stage.resident_bytes, stage.profile.requests['memory_bytes'])):
+            raise DataflowError('INVALID_CONTRACT', 'Work understates its sealed instance requirement')
         if host_id is not None and not self._transport_host_allowed(work.stage_id, host_id):
             raise DataflowError('RESOURCE_INFEASIBLE', 'Worker placement violates its sealed transport group')
         if host_id is None and len(self._transport_groups.get(work.stage_id, ())) > 1:
