@@ -46,6 +46,7 @@ def test_reader_credit_is_stable_across_workspaces_without_expanding_resident_gr
     state = ChannelSetState((spec,), bounds=narrow)
     state.bind_routing(RoutingCounters(values={}, route_epoch=spec.route_epoch))
     doc = state.snapshot_document(spec.channel_id)
+    doc.update(buffer_segment=None, seal_ref=None)  # This channel has no buffered body or EOI seal.
     assert doc['readers']['c']['bytes_left'] == spec.credit_bytes == 64
     _validate_completion_state(doc, spec, original.bounds)
     _validate_completion_state(doc, spec, narrow)
