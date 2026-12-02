@@ -27,16 +27,14 @@ def test_actual_ray_ordinary_block_cold_resume_retains_original_prefix(tmp_path,
             blocks.append(value.payload['block']['row_count'])
         return result
     monkeypatch.setattr(DataflowExecution, '_handle_event', event)
-    # Preserve the 16-row, business/checkpoint timeouts, row/byte windows,
-    # interruption and committed-prefix assertions. The Ray carrier uses its
-    # original default control ceiling: the Local test's special 4 MiB control
-    # ceiling cannot admit Ray's indivisible receive/reply workspace.
+    # Preserve 16 rows and the original business/checkpoint/row/byte windows.
+    # Ray's indivisible mailbox-pull plus K3 raw window needs over 4 MiB of
+    # control room. Explicitly request 8 MiB (less than its 64 MiB default),
+    # which also seals the actual finite capture metadata within the original
+    # 64 MiB scratch ceiling; no business or scratch grant is enlarged.
     monkeypatch.setattr(proof, '_local_execution', lambda **options: nullcontext())
-    # The same business body has its own tiny source manifest; test imports
-    # and the Ray harness are not business dependencies shipped to Workers.
     monkeypatch.setattr(proof, 'slow_identity', slow_identity)
-    monkeypatch.setattr(proof, 'LIMITS', {name: value for name, value in proof.LIMITS.items()
-                                       if name != 'max_control_bytes'})
+    monkeypatch.setattr(proof, 'LIMITS', {**proof.LIMITS, 'max_control_bytes': 8 * 1024**2})
     executor = RayDatasetExecutor(workers=4)
     with tempfile.TemporaryDirectory(prefix='demiflow-block-ray-', dir='/tmp') as directory:
         try:
