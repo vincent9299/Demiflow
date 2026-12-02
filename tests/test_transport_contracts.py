@@ -232,7 +232,7 @@ def test_assignment_v5_transports_threshold_explicitly_without_claiming_chunk_su
     assert decode_wire(raw, type_name='WorkerAssignment', bounds=bounds).exchange_shared_min_bytes == 2048
     with pytest.raises(DataflowError, match='explicit assignment v5'):
         make('WorkerAssignment', exchange_shared_min_bytes=2048)
-    with pytest.raises(DataflowError, match='D14'):
+    with pytest.raises(DataflowError, match='explicit assignment v9'):
         replace(assignment, chunk_policies={'domain': {}})
     with pytest.raises(DataflowError, match='integer'):
         replace(assignment, exchange_shared_min_bytes=True)
