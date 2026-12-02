@@ -38,6 +38,27 @@ def test_selected_attempt_records_one_numeric_error_and_preserves_exception(monk
     assert recorded == [('request_timing', 4, 20, 1), ('request_timing', 1, 30, 1)]
 
 
+@pytest.mark.parametrize('kind', ['timeout', 'http_timeout', 'cancel', 'generator_close', 'other'])
+def test_selected_request_error_kind_is_fixed_without_reading_exception_text(kind):
+    import asyncio
+    import httpx
+    class BusinessError(Exception):
+        def __str__(self):
+            raise AssertionError('Diagnostics read business exception text')
+    error = {'timeout': TimeoutError(), 'http_timeout': httpx.ReadTimeout('private detail'),
+             'cancel': asyncio.CancelledError(), 'generator_close': GeneratorExit(),
+             'other': BusinessError()}[kind]
+    recorded = []
+    observations = SimpleNamespace(sample=lambda category, size:
+        lambda duration, code: recorded.append((duration, code)))
+    with pytest.raises(type(error)) as caught:
+        with request_diagnostics.request_sample(observations):
+            raise error
+    assert caught.value is error and len(recorded) == 1
+    assert recorded[0][0] >= 0 and recorded[0][1] == (
+        2 if kind in ('timeout', 'http_timeout') else 3 if kind in ('cancel', 'generator_close') else 1)
+
+
 def _capture(monkeypatch):
     samples = []
     original = DiagnosticBuffer.offer

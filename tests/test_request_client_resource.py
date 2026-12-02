@@ -100,7 +100,7 @@ def server():
 
 
 @asynccontextmanager
-async def resources(tmp_path, origin, *, max_requests=20, accounts=False, monkeypatch=None):
+async def resources(tmp_path, origin, *, max_requests=20, accounts=False, monkeypatch=None, diagnostics=None):
     from demiflow.secrets import Secret
     with RunContext.start(tmp_path / 'run') as run:
         _, bounds = resolve_runtime_policy({}, {}, provider='local')
@@ -132,7 +132,7 @@ async def resources(tmp_path, origin, *, max_requests=20, accounts=False, monkey
                 {name: (value, max_requests) for name, value in amounts.items()}))
         control = SenderRequestControl(journal, run.ref.run_id, state.keys.bindings, bounds)
         journal.sender_request_control = lambda: control
-        services = SimpleNamespace(journal=journal, bounds=bounds, check_stop=check,
+        services = SimpleNamespace(journal=journal, bounds=bounds, check_stop=check, diagnostics=diagnostics,
             work=SimpleNamespace(work_id='work'), assignment_epoch=1,
             assignment=SimpleNamespace(run_id=run.ref.run_id, action_id='action-1', attempt=1,
                 lease=SimpleNamespace(allocation_id='worker', boot_id='boot-worker')))
@@ -289,3 +289,25 @@ async def test_metadata_context_is_data_and_uses_original_sender_binding(tmp_pat
             with pytest.raises(DataflowError, match='original bound sender'):
                 await bounded_metadata_get(model, origin + '/ok', request_context=replace(context, bindings=object()))
             assert len(calls) == 1 and not r.control._permits
+
+
+@pytest.mark.asyncio
+async def test_explicit_client_samples_only_real_sends_on_original_optional_ring(tmp_path):
+    from demiflow.execution.journal.diagnostic_buffer import DiagnosticBuffer, SAMPLE
+    ring = DiagnosticBuffer(probabilities=(('request_timing', 1.),), capacity_bytes=65536,
+                            assignment_epoch=1, occurrence_count=1)
+    try:
+        with server() as (origin, calls):
+            async with resources(tmp_path, origin, diagnostics=SimpleNamespace(
+                    buffer=ring, occurrences={'node': 0})) as r:
+                with pytest.raises(DataflowError):
+                    await r.client.request('GET', origin + '/ok', headers={'Authorization': 'undeclared'})
+                assert ring.drain(max_bytes=65536, assignment_epoch=1) == b''
+                await r.client.request('GET', origin + '/ok')
+                values = list(SAMPLE.iter_unpack(ring.drain(max_bytes=65536, assignment_epoch=1)))
+                assert len(values) == len(calls) == 1
+                node, category, duration, members, error, epoch = values[0]
+                assert (node, category, members, error, epoch) == (0, 2, 0, 0, 1) and duration >= 0
+                assert r.run.journal.budget_consumed('requests') == 1
+    finally:
+        ring.close()

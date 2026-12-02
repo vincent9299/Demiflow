@@ -42,6 +42,10 @@ class RequestClientRuntime:
         self.sender = ModelRequestSender(services, occurrence, reference, concurrency, select_resources=True)
         self.manager = self.gate = self.create_task = None
         self.closed, self.detached, self.sequence = False, False, 0
+        from demiflow.execution.journal.dataflow_operator_observations import CallbackObservations
+        diagnostics = getattr(services, 'diagnostics', None)
+        self.observations = (None if diagnostics is None else CallbackObservations(
+            diagnostics=diagnostics, occurrence=occurrence, assignment_epoch=services.assignment_epoch))
         assignment = services.assignment
         self.operation_scope = identity([assignment.run_id, assignment.action_id, assignment.attempt,
             assignment.lease.allocation_id, assignment.lease.boot_id, services.work.work_id,
@@ -137,7 +141,10 @@ class RequestClientRuntime:
         client.cookies.clear()
         async with self.sender.stream(client, method, url, timeout=timeout, headers=actual_headers,
                 content=content, detached=True, route_proxy=proxy, gate=self.gate,
-                request_context=context, before_send=self._reserve) as response:
+                request_context=context, before_send=self._reserve,
+                # A raw HTTP resource cannot infer business batch membership
+                # from bytes. Zero preserves that unknown, without body reads.
+                observations=self.observations, sample_rows=0) as response:
             maximum = self.services.bounds.max_row_bytes
             if response.headers.get('content-encoding', 'identity').lower() != 'identity':
                 raise DataflowError('UNSUPPORTED_CAPABILITY', 'Encoded HTTP response cannot satisfy the declared byte bound')

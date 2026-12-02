@@ -34,8 +34,13 @@ class _RequestSample:
 
     def __exit__(self, kind, value, traceback):
         try:
+            import asyncio
+            import httpx
+            error = (self.error if kind is None else
+                     3 if isinstance(value, (asyncio.CancelledError, GeneratorExit)) else
+                     2 if isinstance(value, (TimeoutError, httpx.TimeoutException)) else 1)
             self.observe(max(0, time.monotonic_ns() - self.started),
-                         1 if kind is not None else self.error)
+                         error)
         except Exception:
             pass
         return False
