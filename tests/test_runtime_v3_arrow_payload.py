@@ -131,7 +131,7 @@ def test_tiny_legal_row_uses_original_inline_when_reference_frame_does_not_fit(t
 @pytest.mark.parametrize('provider', ['process','thread','ray_core'])
 def test_real_multiline_copy_keeps_schema_batch_and_ack(tmp_path, monkeypatch, provider):
     from demiflow.data.api import DataAPI
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
     path = install_arrow_probe(tmp_path, monkeypatch)
     table = source_table()
     source, target = str(tmp_path/'source.lance'), str(tmp_path/'target.lance')
@@ -157,7 +157,7 @@ def test_real_multiline_copy_keeps_schema_batch_and_ack(tmp_path, monkeypatch, p
             with RunContext.start(tmp_path/'run', limits=LIMITS) as run:
                 result = consume_lance(api.read_lance(source, version=1, filter='id >= 2', limit=17, batch_size=8), LanceWriteSpec(target, mode='create'))
                 assert result.status == 'committed' and result.written_rows == 17
-                sealed = load_sealed_plan(run.directory, 'action-1', version='v3')
+                sealed = load_execution_plan(run.directory, 'action-1')
                 assert sealed['physical'].policy.provider == ('ray_core' if ray else 'local')
                 assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
             assert lance.dataset(target).to_table().equals(table.slice(2,17), check_metadata=True)

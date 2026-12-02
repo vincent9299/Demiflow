@@ -53,7 +53,7 @@ def test_untyped_and_declared_lance_column_order_through_real_provider(tmp_path,
     import pyarrow as pa
     from demiflow.data.api import DataAPI
     from demiflow.execution.pipeline.run_context import RunContext
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
     ray = None
     with tempfile.TemporaryDirectory(prefix='demiflow-order-ray-', dir='/tmp') as ray_temp:
         if provider == 'ray_core':
@@ -78,7 +78,7 @@ def test_untyped_and_declared_lance_column_order_through_real_provider(tmp_path,
                 consume_lance(api.from_items(rows), LanceWriteSpec(str(tmp_path / 'items.lance'), mode='create'))
                 consume_lance(api.from_arrow(typed), LanceWriteSpec(str(tmp_path / 'typed.lance'), mode='create'))
                 for action_id in ('action-1', 'action-2'):
-                    sealed = load_sealed_plan(run.directory, action_id, version='v3')
+                    sealed = load_execution_plan(run.directory, action_id)
                     assert sealed['physical'].policy.provider == provider
                     assert run.journal.execution_commits(action_id)[-1]['status'] == 'acked'
             untyped_result = lance.dataset(str(tmp_path / 'items.lance')).to_table()
