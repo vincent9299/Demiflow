@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import uuid
+import weakref
 
 from demiflow.execution.contracts.recovery_contract import RunRef, RecoveryContractError, identity
 from demiflow.planning.dataflow_policy import execution_limits, declared_limit_keys
@@ -289,6 +290,9 @@ class RunContext:
         self._lease = None
         self._journal_connections = ExitStack()
         self._object_resource_lock = threading.RLock()
+        self._lifecycle_lock = self._object_resource_lock
+        self._closing = False
+        self._bound_iterators = weakref.WeakSet()
         self._control_declarations = {}
         self._execution_shares = None
         self._run_control_bounds = None
@@ -701,11 +705,27 @@ class RunContext:
             raise
 
     def __exit__(self, exc_type, exc, tb):
-        with self._object_resource_lock:
+        with self._lifecycle_lock:
+            self._closing = True
+            iterators = tuple(self._bound_iterators)
             self._execution_control_ready = False
             self._execution_control_retired = True
         failure = exc
-        self._unbind_execution_executor()
+        for iterator in iterators:
+            try:
+                iterator.close()
+            except BaseException as cleanup_error:
+                if failure is None:
+                    failure = cleanup_error
+                elif cleanup_error is not failure:
+                    failure.add_note('Dataset iterator closure also failed: ' + str(cleanup_error))
+        try:
+            self._unbind_execution_executor()
+        except BaseException as cleanup_error:
+            if failure is None:
+                failure = cleanup_error
+            elif cleanup_error is not failure:
+                failure.add_note('Dataset executor unbinding also failed: ' + str(cleanup_error))
         finish_worker_hosts = getattr(self, '_finish_worker_hosts', None)
         workers = [worker for worker in self._quarantined_workers if worker.is_alive()]
         if workers:
@@ -739,7 +759,11 @@ class RunContext:
             self._drain_finalizer = threading.Thread(target=finish_owned_resources,
                 name='demiflow-owned-writer-drain', daemon=True)
             self._drain_finalizer.start()
+            _CURRENT.reset(self._token)
             if exc is None:
+                if failure is not None:
+                    failure.add_note('Native writer is isolated while draining; run lease is retained')
+                    raise failure
                 raise RecoveryContractError('Native writer is isolated while draining; run lease is retained')
             return False
         try:
@@ -814,32 +838,35 @@ class RunContext:
 
     @contextmanager
     def action(self, declaration, *, action_id=None):
-        self.check_stop()
-        if getattr(self, 'stopped_publication', False):
-            raise RecoveryContractError("Stopped publication cannot start a Dataset action")
-        if current_action() is not None:
-            raise RecoveryContractError("Nested Dataset actions need an explicit completed data boundary")
-        from demiflow.execution.contracts.pipeline import NATIVE_CONSUMPTION_KINDS
-        if declaration.get('kind') not in NATIVE_CONSUMPTION_KINDS:
-            raise RecoveryContractError('Retired Dataset action is read-only; start a new native run')
-        self.position += 1
-        action_id = action_id or "action-" + str(self.position)
-        old = self.journal.execution_action(action_id)
-        if old is not None:
-            kind = old['declaration']['kind']
-            arguments = old['declaration'].get('arguments', {})
-            if kind not in NATIVE_CONSUMPTION_KINDS or (
-                    kind == 'take_all' and ('max_rows' not in arguments or 'max_bytes' not in arguments)):
-                raise RecoveryContractError('Retired Dataset consumption is available only as an original confirmed result')
-        restriction = self.journal.source_binding(action_id + '-state-recovery-restriction')
-        if old is not None and old.get('result') is None and restriction is not None:
-            raise RecoveryContractError('Cannot resume attempt-only actor state; '
-                                        'snapshot_state/restore_state is required')
-        if self.journal.source_binding('queue-budget-authority') is not None:
-            raise RecoveryContractError('Retired queue task authority cannot execute a new action')
-        self.journal.bind_execution_action(self.fence, action_id, declaration)
-        action = RunAction(self, action_id, declaration)
-        action.replaying = old is not None
+        with self._lifecycle_lock:
+            if self._closing:
+                raise RecoveryContractError("Execution context is closed to new actions")
+            self.check_stop()
+            if getattr(self, 'stopped_publication', False):
+                raise RecoveryContractError("Stopped publication cannot start a Dataset action")
+            if current_action() is not None:
+                raise RecoveryContractError("Nested Dataset actions need an explicit completed data boundary")
+            from demiflow.execution.contracts.pipeline import NATIVE_CONSUMPTION_KINDS
+            if declaration.get('kind') not in NATIVE_CONSUMPTION_KINDS:
+                raise RecoveryContractError('Retired Dataset action is read-only; start a new native run')
+            self.position += 1
+            action_id = action_id or "action-" + str(self.position)
+            old = self.journal.execution_action(action_id)
+            if old is not None:
+                kind = old['declaration']['kind']
+                arguments = old['declaration'].get('arguments', {})
+                if kind not in NATIVE_CONSUMPTION_KINDS or (
+                        kind == 'take_all' and ('max_rows' not in arguments or 'max_bytes' not in arguments)):
+                    raise RecoveryContractError('Retired Dataset consumption is available only as an original confirmed result')
+            restriction = self.journal.source_binding(action_id + '-state-recovery-restriction')
+            if old is not None and old.get('result') is None and restriction is not None:
+                raise RecoveryContractError('Cannot resume attempt-only actor state; '
+                                            'snapshot_state/restore_state is required')
+            if self.journal.source_binding('queue-budget-authority') is not None:
+                raise RecoveryContractError('Retired queue task authority cannot execute a new action')
+            self.journal.bind_execution_action(self.fence, action_id, declaration)
+            action = RunAction(self, action_id, declaration)
+            action.replaying = old is not None
         token = _ACTION.set(action)
         try:
             yield action
@@ -942,7 +969,24 @@ class _ContextIterator:
         self._lock = threading.RLock()
         self._closed = False
         self._rows = None
-        self._rows = iter(rows)
+        self._run = None
+        try:
+            self._rows = iter(rows)
+            run = current_run()
+            if isinstance(run, RunContext):
+                with run._lifecycle_lock:
+                    if not run.active or run._closing:
+                        raise RecoveryContractError('Execution context is closed to new iterators')
+                    if len(run._bound_iterators) >= 1024:
+                        raise RecoveryContractError('Run iterator registration exceeds its bounded metadata')
+                    self._run = weakref.ref(run)
+                    run._bound_iterators.add(self)
+        except BaseException as failure:
+            try:
+                self.close()
+            except BaseException as cleanup_error:
+                failure.add_note('Iterator initialization cleanup also failed: ' + str(cleanup_error))
+            raise
 
     def __iter__(self):
         return self
@@ -952,9 +996,21 @@ class _ContextIterator:
             if self._closed:
                 raise StopIteration
             try:
+                run = self._run() if self._run is not None else None
+                if run is not None:
+                    with run._lifecycle_lock:
+                        if not run.active or run._closing:
+                            raise RecoveryContractError('Execution context is closed to iteration')
                 return self._context.run(next, self._rows)
-            except BaseException:
+            except StopIteration:
                 self.close()
+                raise
+            except BaseException as failure:
+                try:
+                    self.close()
+                except BaseException as cleanup_error:
+                    if cleanup_error is not failure:
+                        failure.add_note('Iterator closure also failed: ' + str(cleanup_error))
                 raise
 
     def close(self):
@@ -968,9 +1024,17 @@ class _ContextIterator:
                     self._context.run(close)
             finally:
                 self._rows = self._context = None
+                run = self._run() if self._run is not None else None
+                self._run = None
+                if run is not None:
+                    with run._lifecycle_lock:
+                        run._bound_iterators.discard(self)
 
     def __del__(self):
-        self.close()
+        try:
+            self.close()
+        except BaseException:
+            pass  # Explicit close owns errors; GC cannot replace that path.
 
 
 def bind_iteration(rows):

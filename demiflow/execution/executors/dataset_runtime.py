@@ -95,7 +95,8 @@ def _iter_rows(executor: actions.ExecutionPort, spec: actions.IterRows):
                 # actual prefix. Exit the checked action normally after close.
                 pass
 
-    return _scoped()
+    from demiflow.execution.pipeline.run_context import bind_iteration
+    return bind_iteration(_scoped())
 
 
 def _iter_batches(executor: actions.ExecutionPort, spec: actions.IterBatches):
@@ -124,7 +125,8 @@ def _iter_batches(executor: actions.ExecutionPort, spec: actions.IterBatches):
             except GeneratorExit:
                 pass
 
-    return _scoped()
+    from demiflow.execution.pipeline.run_context import bind_iteration
+    return bind_iteration(_scoped())
 
 
 def _checked_delivery(iterator, checked, *, batches):
