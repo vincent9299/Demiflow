@@ -1,4 +1,6 @@
-"""A resumed session's agent is told what changed since its guidance: write scope, rules, skill, platform changes."""
+"""A resumed session's agent is told what changed since its guidance: write scope, rules, skill, platform changes,
+and the latest review it was not yet given."""
+from hashlib import sha256
 import json
 import time
 
@@ -77,7 +79,27 @@ def test_resumed_agent_gets_each_changed_part_with_the_user_message_marked(tmp_p
     assert text.endswith('\n\n' + su.MESSAGE_BOUNDARY)
     assert update['rules'] == dict(rules_id=RULES_ID, changed=['DF-08'], removed=[], complete=False)
     assert update['summary'] == dict(grant=True, skill=[STEP], skill_removed=['已删除的一步'], skill_complete=False,
-                                     changes=later, condensed=[], bytes=len(text.encode()))
+                                     changes=later, review=False, condensed=[], bytes=len(text.encode()))
+
+
+def test_resumed_agent_is_given_the_latest_review_once_after_the_other_parts(tmp_path):
+    scope = _scope(tmp_path)
+    review = dict(turn_id='t-earlier', status='invalid', details=['发现阻断项', dict(field='findings', item=dict(
+        severity='blocking', path='flows/report.py', impact='报告行数校验与分组不符'))])
+    page = su.review_page(review)
+    digest = sha256(page.encode()).hexdigest()
+    told = su.session_update(_held(grant=su.grant_basis(_scope(tmp_path, phase='design'))), scope=scope, review=review)
+    text = told['text']
+    assert told['summary']['review'] and told['basis']['review'] == digest
+    assert text.index('## 本轮写权限') < text.index('## 上次独立评审') < text.index(su.MESSAGE_BOUNDARY)
+    assert page in text and '报告行数校验与分组不符' in text
+    held = su.session_update(_held(grant=su.grant_basis(scope), review=digest), scope=scope, review=review)
+    assert held['text'] == '' and not held['summary']['review'] and held['basis']['review'] == digest
+    first = su.session_update(_held(), scope=scope, resumed=False, review=review)
+    assert first['text'] == '' and not first['summary']['review']  # the instructions carry it (assemble)
+    newer = su.session_update(_held(grant=su.grant_basis(scope), review=digest), scope=scope,
+                              review={**review, 'turn_id': 't-later'})
+    assert newer['summary']['review'] and newer['text'].endswith(su.MESSAGE_BOUNDARY)
 
 
 def test_session_from_before_skill_bases_gets_the_whole_skill_and_changes_since_it_began(tmp_path, monkeypatch):
@@ -158,7 +180,7 @@ def test_first_turn_instructions_carry_the_write_scope_and_later_turns_only_what
         assert manifest['coding_guidance']['changes_cursor'] == su.changes_cursor()
         assert service.store.delivered_guidance(session) == dict(
             rules={'basis': rules_basis()}, skill={'basis': su.skill_basis()},
-            changes={'cursor': su.changes_cursor()}, grant=su.grant_basis(scope))
+            changes={'cursor': su.changes_cursor()}, grant=su.grant_basis(scope), review=None)
 
         def older(manifest):
             manifest['grant_basis'] = 'older'
@@ -203,3 +225,32 @@ def test_session_recorded_before_this_release_is_brought_up_to_date_once(tmp_pat
         assert len(request.encode()) < su.UPDATE_BYTES + 2048
         _, _, request = _turn(service, workspace, root, session, 2, 'Again')
         assert request == 'Again'
+
+
+def _review(service, turn_id, reason):
+    result = json.loads(service.store.turn(turn_id)['result'] or '{}')
+    service.store.update(turn_id, result=json.dumps({**result, 'pipeline_review': 'invalid', 'review_reason': reason}))
+    service.store.event(turn_id, 'review.detail', dict(field='findings', item=dict(
+        severity='blocking', path='flows/report.py', impact=reason)))
+
+
+def test_a_review_reaches_the_resumed_agent_with_the_next_message_once(tmp_path):
+    with app(tmp_path, guided=True) as (server, workspace, root):
+        service = server.development
+        session = service.create_project(workspace, root, 'reviews', 'codex')['id']
+        first, manifest, _ = _turn(service, workspace, root, session, 0, 'Build the report (0)')
+        assert not any(item['source_id'] == 'forge-pipeline-review' for item in manifest['sources'])
+        _review(service, first['id'], '报告行数校验与分组不符')
+        _, manifest, request = _turn(service, workspace, root, session, 1, '请处理评审提出的问题')
+        page = su.review_page(service.store.recent_review(session))
+        assert page in request and request.index(page) < request.index(su.MESSAGE_BOUNDARY)
+        assert request.endswith(su.MESSAGE_BOUNDARY + '\n\n请处理评审提出的问题')
+        source = next(item for item in manifest['sources'] if item['source_id'] == 'forge-pipeline-review')
+        assert source['sha256'] == sha256(page.encode()).hexdigest() and manifest['session_update']['review']
+        assert service.store.delivered_guidance(session)['review'] == source['sha256']
+        second, manifest, request = _turn(service, workspace, root, session, 2, 'Thanks')
+        assert request == 'Thanks' and 'session_update' not in manifest
+        assert not any(item['source_id'] == 'forge-pipeline-review' for item in manifest['sources'])
+        _review(service, second['id'], '答题节点依赖未授权的训练节点')
+        _, _, request = _turn(service, workspace, root, session, 3, 'Again')
+        assert '答题节点依赖未授权的训练节点' in request and '报告行数校验与分组不符' not in request

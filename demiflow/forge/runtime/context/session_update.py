@@ -8,7 +8,8 @@ changed since the guidance it holds:
 - what this turn may change, whenever that differs from what the agent was last told (``grant_notice``);
 - the authoring rules that changed (``rules_meta.rules_update``);
 - the parts of the skill that changed (``skill_sections``);
-- the platform changes that affect development (``standards/platform-changes.md``).
+- the platform changes that affect development (``standards/platform-changes.md``);
+- the session's latest independent review (``review_page``), when it is not the one the agent was last given.
 
 Each turn records what its agent holds once the message arrived (``session_update(...)['basis']``); the next turn
 compares against the latest acknowledged record (``Store.delivered_guidance``). Zero upward dependencies, like
@@ -21,7 +22,7 @@ import re
 
 from demiflow.forge.platform_environment import read_bounded
 from demiflow.forge.schema import ForgeError
-from demiflow.forge.wire import digest
+from demiflow.forge.wire import digest, wire
 from .rules_meta import FORGE_ROOT, SKILL_RESOURCE, read_skill_text, rules_update
 
 CHANGES_RESOURCE = 'standards/platform-changes.md'
@@ -173,19 +174,31 @@ def _changes_part(delivered):
     return []
 
 
+def review_page(review):
+    """The session's latest independent review as an author turn carries it (``Store.recent_review``).
+
+    An agent whose session starts with the turn receives it with its instructions (``assemble``); a resumed agent
+    receives it before the message (``session_update``). Both read the same page, so its digest identifies the review
+    an agent holds.
+    """
+    return '## 上次独立评审\n\n本会话上次独立评审的结论与依据，当时的源码及报告仅供本轮复核：\n' + wire(review).decode()
+
+
 def _first_line(text, limit=120):
     line = next((line.strip() for line in text.splitlines() if line.strip()), '')
     return line if len(line) <= limit else line[:limit - 1] + '…'
 
 
-def session_update(delivered, *, scope=None, resumed=True, coding=True):
+def session_update(delivered, *, scope=None, resumed=True, coding=True, review=None):
     """What this turn's message carries before the user's text, and what its agent then holds.
 
     ``delivered`` is ``Store.delivered_guidance(session)``: what the latest acknowledged turns recorded. ``scope`` is
     the turn's write scope (``runtime.session.session_write_scope`` facts). Only a resumed agent gets an update: an
     agent whose session starts with this turn receives the current skill, rules version and write scope with its
     instructions (``assemble``). ``coding`` is False for a session without Forge coding guidance, which is told only
-    its write scope.
+    its write scope. ``review`` is the session's latest independent review (``Store.recent_review``) or None; a resumed
+    agent is given it, after the other parts, unless it is the review the agent was last given (``delivered['review']``,
+    the digest of that ``review_page``).
 
     The write scope and the mandatory rules always come in full. Past ``UPDATE_BYTES`` the skill parts, then the
     platform changes, are only named, with the ``forge context`` command that shows them: a platform change is written
@@ -193,12 +206,16 @@ def session_update(delivered, *, scope=None, resumed=True, coding=True):
 
     Returns ``text`` (empty when nothing is due), ``rules`` (the ``rules_meta.rules_update`` summary or None),
     ``summary`` for the turn's context record and ``basis``: the skill parts, platform-change cursor and write-scope
-    digest the agent holds once the message arrived.
+    digest the agent holds once the message arrived, and the digest of the review page when a review is given.
     """
     basis = dict(grant=None if scope is None else grant_basis(scope))
     if coding:
         basis.update(skill=skill_basis(), changes=changes_cursor())
-    summary = dict(grant=False, skill=[], skill_removed=[], skill_complete=False, changes=[], condensed=[], bytes=0)
+    page = None if review is None else review_page(review)
+    if page is not None:
+        basis['review'] = sha256(page.encode()).hexdigest()
+    summary = dict(grant=False, skill=[], skill_removed=[], skill_complete=False, changes=[], review=False,
+                   condensed=[], bytes=0)
     parts, rules = [], None  # [name, text, shorter text or None], in the order they are told
     if resumed and delivered is not None:
         if scope is not None and delivered.get('grant') != basis['grant']:
@@ -237,6 +254,9 @@ def session_update(delivered, *, scope=None, resumed=True, coding=True):
                               '请按这些变化复核受影响的旧结论：\n'
                               + '\n'.join(f"- {item['id']}（{item['version']}）：{_first_line(item['text'])}" for item in changes)
                               + '\n全文：`demiflow forge context --root . --topic changes`。'])
+        if page is not None and (delivered or {}).get('review') != basis['review']:
+            parts.append(['review', page, None])
+            summary['review'] = True
     for name in ('skill', 'changes'):
         if len('\n\n'.join(part[1] for part in parts).encode()) <= UPDATE_BYTES:
             break
@@ -258,6 +278,7 @@ __all__ = [
     'grant_basis',
     'grant_notice',
     'platform_changes',
+    'review_page',
     'session_update',
     'skill_basis',
     'skill_sections',

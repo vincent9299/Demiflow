@@ -30,6 +30,7 @@ def private_writer_domain(tmp_path_factory, monkeypatch):
     from demiflow.forge.development import state
     directory = tmp_path_factory.mktemp('forge-writers')
     monkeypatch.setattr(state, 'writer_domain', lambda: state._private(directory))
+    return directory
 
 
 def wait_running(service, tid):
@@ -181,6 +182,8 @@ def test_restart_inventory_cannot_overwrite_a_newer_cleanup_receipt(tmp_path, mo
 HOST_SCRIPT = '''import json,sys,time
 from pathlib import Path
 sys.path.insert(0,sys.argv[3])
+from demiflow.forge.development import state
+state.writer_domain=lambda:state._private(Path(sys.argv[4]))  # the test's private ledger, as in the test process
 from demiflow.workbench.conversations.service import Service
 service=Service(sys.argv[1]);root=Path(service.deployment.projects['wfixture']['root'])
 sid=service.create('wfixture',root,'create','codex')['id']
@@ -193,12 +196,15 @@ time.sleep(60)
 
 
 @pytest.mark.parametrize('running', [False, True])
-def test_lost_popen_return_keeps_reservation_across_restart_until_actual_drain(tmp_path, monkeypatch, running):
+def test_lost_popen_return_keeps_reservation_across_restart_until_actual_drain(tmp_path, monkeypatch, running,
+                                                                              private_writer_domain):
     """A turn whose processes the host cannot see drained keeps its reservation, across restarts.
 
     running=False: the launch started a process and runtime.session could not confirm its
     cleanup. running=True: the host died while the turn ran. Only an observed close proves
-    a drain; without one the turn stays unresolved even once the processes are gone.
+    a drain; without one the turn stays unresolved even once the processes are gone. The host
+    process admits its writer against this test's private ledger, so the reservation it leaves
+    behind on purpose never reaches the UID's own ledger.
     """
     root, path, _ = configuration(tmp_path)
     spawned, host, service = [], None, None
@@ -215,7 +221,8 @@ def test_lost_popen_return_keeps_reservation_across_restart_until_actual_drain(t
             marker = tmp_path / 'started.json'
             script = tmp_path / 'host.py'
             script.write_text(HOST_SCRIPT)
-            host = subprocess.Popen([sys.executable, '-B', str(script), str(path), str(marker), str(Path(__file__).resolve().parents[1])])
+            host = subprocess.Popen([sys.executable, '-B', str(script), str(path), str(marker),
+                                     str(Path(__file__).resolve().parents[1]), str(private_writer_domain)])
             until = time.monotonic() + 15
             while not marker.exists() and time.monotonic() < until:
                 time.sleep(.05)
