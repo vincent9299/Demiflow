@@ -108,6 +108,28 @@ def _encoded_size(row: Any, *, max_bytes: int) -> int:
     return _typed_shape(row, max_bytes, need='encoded')[0]
 
 
+def _close_source_handles(reader, names):
+    """Close this reader's bounded independent handles, keeping the first error."""
+    first, seen = None, set()
+    for name in names:
+        handle = getattr(reader, name, None)
+        setattr(reader, name, None)
+        if handle is None or id(handle) in seen:
+            continue
+        seen.add(id(handle))
+        close = getattr(handle, 'close', None)
+        if callable(close):
+            try:
+                close()
+            except BaseException as error:
+                if first is None:
+                    first = error
+                else:
+                    first.add_note('Additional source close failed: ' + type(error).__name__)
+    if first is not None:
+        raise first
+
+
 class _BaseReader:
     """Shared cursor/sequence/pending bookkeeping; subclasses read one row at a time."""
 
@@ -224,6 +246,8 @@ class _BaseReader:
         validate_source_control(self._snapshot, self._offset, self._next_sequence)
 
     def _open_position(self, split: SourceSplit, cursor: SourceCursor | None) -> None:
+        if self._closed:
+            raise DataflowError('CANCELLED', 'Closed source reader cannot reopen')
         if self._opened:
             raise DataflowError("INVALID_CONTRACT", "reader is already open")
         if split.source_id != self._snapshot.source_id:
@@ -364,7 +388,13 @@ class _BaseReader:
             if not self._chunk_setup_pending:
                 self._teardown()
         finally:
+            self._pending_record = None
+            self._replay_pending.clear()
             self._pending = ()
+            self._schema_ref = None
+            self._material_refs = ()
+            self._chunk_schema = None
+            self._schemas._input = self._schemas._output = (None, None)
 
     # -- hooks -------------------------------------------------------------
     def _setup(self, split: SourceSplit) -> None:
@@ -379,7 +409,7 @@ class _BaseReader:
         return False
 
     def _teardown(self) -> None:
-        return None
+        _close_source_handles(self, ('_rows',))
 
     def _check_open(self) -> None:
         if self._closed:
@@ -510,10 +540,10 @@ class ItemsReader(_BaseReader):
             retained=retained, **kwargs)
 
     def _teardown(self) -> None:
-        self._pending_record = None
-        close = getattr(self._rows, "close", None)
-        if close is not None:
-            close()
+        try:
+            _close_source_handles(self, ('_rows', '_literal_rows'))
+        finally:
+            self._iterator = None
 
     def _at_known_end(self) -> bool:
         return self._literal_items and self._index == self._end
@@ -822,18 +852,7 @@ class FileReader(_BaseReader):
                     image.close()
 
     def _close_stream(self) -> None:
-        try:
-            if self._iter is not None:
-                close = getattr(self._iter, "close", None)
-                if close is not None:
-                    close()
-        finally:
-            self._iter = None
-            if self._stream is not None:
-                try:
-                    self._stream.close()
-                finally:
-                    self._stream = None
+        _close_source_handles(self, ('_iter', '_stream'))
 
     def _advance(self) -> tuple[Any, dict[str, Any]] | None:
         while self._file_index < self._file_stop:
@@ -1130,14 +1149,10 @@ class LanceReader(_BaseReader):
         return row, position
 
     def _teardown(self):
-        if hasattr(self, '_batch_scan'):
-            self._batch_scan.close()
-            self._batch_remainder = None
-        self._native_dataset = None
-        rows, self._rows = self._rows, iter(())
-        close = getattr(rows, 'close', None)
-        if close is not None:
-            close()
+        try:
+            _close_source_handles(self, ('_batch_scan', '_rows'))
+        finally:
+            self._batch_remainder = self._native_dataset = self._arrow_cursor = None
 
 
 class SqlReader(_BaseReader):
@@ -1272,21 +1287,7 @@ class SqlReader(_BaseReader):
         return row, position
 
     def _teardown(self) -> None:
-        if self._spooled is not None:
-            close = getattr(self._spooled, 'close', None)
-            if close is not None:
-                close()
-            self._spooled = None
-        if self._cursor is not None:
-            try:
-                self._cursor.close()
-            finally:
-                self._cursor = None
-        if self._connection is not None:
-            try:
-                self._connection.close()
-            finally:
-                self._connection = None
+        _close_source_handles(self, ('_spooled', '_cursor', '_connection'))
 
 
 class TaskReader(_BaseReader):
@@ -1296,30 +1297,60 @@ class TaskReader(_BaseReader):
         plan = _source_plan(self._snapshot, self._services)
         if not isinstance(plan, DatasourceSource):
             raise DataflowError("INVALID_CONTRACT", "TaskReader requires a datasource source")
+        from .task_plan import checked_task
+        self._index = source_control_integer(self._offset.get('index', 0), 'Task resume index')
+        task = checked_task(plan, self._snapshot, split, self._index, bounds=self._services.bounds)
         self._plan = plan
-        task_index = int(split.locator.get("task_index", 0))
-        tasks = plan.datasource.get_read_tasks(1)
-        if split.locator.get("empty"):
-            self._rows = iter(())
-        else:
-            if task_index >= len(tasks):
-                raise DataflowError("INVALID_CONTRACT", "task index outside datasource plan")
-            self._rows = self._task_rows(tasks[task_index])
-        self._index = int(self._offset.get("index", 0))
-        for _ in range(self._index):
-            if next(self._rows, None) is None:
-                break
+        self._rows = iter(()) if task is None else self._task_rows(task)
+        skip = self._index - split.locator['start_position']
+        for _ in range(skip):
+            try:
+                next(self._rows)
+            except StopIteration as exc:
+                raise DataflowError('SOURCE_CHANGED', 'Task ended before its original resume position') from exc
 
     def _task_rows(self, task: Any) -> Iterator[Any]:
-        for block in task.read_fn():
-            yield from _block_rows(block)
+        if task.per_task_row_limit == 0:
+            return
+        blocks = iter(task.read_fn())
+        emitted = 0
+        try:
+            while task.per_task_row_limit is None or emitted < task.per_task_row_limit:
+                self._services.check_stop()
+                try:
+                    block = next(blocks)
+                except StopIteration:
+                    return
+                rows = _block_rows(block, max_rows=self._services.bounds.max_output_rows,
+                                   max_bytes=self._services.bounds.max_batch_bytes)
+                try:
+                    while True:
+                        next_count = source_control_integer(emitted, 'Task emitted rows', advance=1)
+                        try:
+                            row = next(rows)
+                        except StopIteration:
+                            break
+                        emitted = next_count
+                        yield row
+                        if task.per_task_row_limit is not None and emitted == task.per_task_row_limit:
+                            return
+                finally:
+                    rows.close()
+        finally:
+            close = getattr(blocks, 'close', None)
+            if callable(close):
+                close()
 
     def _advance(self) -> tuple[Any, dict[str, Any]] | None:
-        row = next(self._rows, None)
-        if row is None:
+        following = source_control_integer(self._index, 'Source index', advance=1)
+        try:
+            row = next(self._rows)
+        except StopIteration:
             return None
+        if row is None:
+            raise DataflowError('INVALID_CONTRACT', 'Task source yielded a null row')
         position = {"index": self._index}
-        self._index = source_control_integer(self._index, 'Source index', advance=1)
+        self._index = following
         self._offset = {"index": self._index}
         return row, position
 
@@ -1331,27 +1362,31 @@ class IteratorReader(_BaseReader):
         plan = _source_plan(self._snapshot, self._services)
         if not isinstance(plan, IterableSource):
             raise DataflowError("INVALID_CONTRACT", "IteratorReader requires an iterable source")
+        self._index = source_control_integer(self._offset.get('index', 0), 'Iterator start index')
+        if self._index:
+            raise DataflowError('INVALID_CONTRACT', 'Attempt-only iterator must start at zero')
         _precheck_factory(plan.factory)
-        self._iterator = iter(plan.factory())
-        self._index = int(self._offset.get("index", 0))
         self._generator_closed = False
-        for _ in range(self._index):
-            if next(self._iterator, None) is None:
-                break
+        self._iterator = iter(plan.factory())
 
     def _advance(self) -> tuple[Any, dict[str, Any]] | None:
-        row = next(self._iterator, None)
-        if row is None:
+        following = source_control_integer(self._index, 'Source index', advance=1)
+        try:
+            row = next(self._iterator)
+        except StopIteration:
             return None
+        if row is None:
+            raise DataflowError('INVALID_CONTRACT', 'Iterator source yielded a null row')
         position = {"index": self._index}
-        self._index = source_control_integer(self._index, 'Source index', advance=1)
+        self._index = following
         self._offset = {"index": self._index}
         return row, position
 
     def _teardown(self) -> None:
-        if not self._generator_closed:
+        if not getattr(self, '_generator_closed', False):
             self._generator_closed = True
-            close = getattr(self._iterator, "close", None)
+            iterator, self._iterator = getattr(self, '_iterator', None), None
+            close = getattr(iterator, "close", None)
             if callable(close):
                 close()
 
@@ -1377,33 +1412,74 @@ def _precheck_factory(factory: Any) -> None:
 
 
 
-def _block_rows(block: Any) -> Iterator[Any]:
+def _block_rows(block: Any, *, max_rows: int, max_bytes: int) -> Iterator[Any]:
+    """Convert an already received finite block without materializing all rows."""
+    if type(max_rows) is not int or max_rows <= 0 or type(max_bytes) is not int or max_bytes <= 0:
+        raise DataflowError('INVALID_CONTRACT', 'Source block needs positive finite row/byte bounds')
+    from demiflow.execution.contracts.record_codec import _typed_shape
+    def row_limit(count):
+        source_control_integer(count, 'Source block row count')
+        if count > max_rows:
+            raise DataflowError('BUDGET_EXCEEDED', 'Source block exceeds its row bound')
     if isinstance(block, Mapping):
         names = tuple(block)
         if not names:
             return
+        if any(type(name) is not str for name in names):
+            raise DataflowError('INVALID_CONTRACT', 'Source block column names must be strings')
         columns = [block[name] for name in names]
-        lengths = {len(column) for column in columns}
+        try:
+            lengths = {len(column) for column in columns}
+        except TypeError as exc:
+            raise DataflowError('INVALID_CONTRACT', 'Source block columns must be finite sequences') from exc
         if len(lengths) != 1:
-            raise DataflowError("INVALID_CONTRACT", "block columns must have equal lengths")
-        for index in range(lengths.pop()):
-            yield {name: column[index] for name, column in zip(names, columns)}
-        return
-    if hasattr(block, "to_pylist"):
-        yield from block.to_pylist()
-        return
-    if hasattr(block, "to_dict"):
-        yield from block.to_dict(orient="records")
-        return
-    if isinstance(block, (list, tuple)):
-        yield from block
-        return
-    yield block
+            raise DataflowError('INVALID_CONTRACT', 'block columns must have equal lengths')
+        count = lengths.pop()
+        row_limit(count)
+        rows = ({name: column[index] for name, column in zip(names, columns)} for index in range(count))
+    elif type(block).__module__.split('.')[0] == 'pyarrow':
+        import pyarrow as pa
+        if not isinstance(block, (pa.Table, pa.RecordBatch)):
+            raise DataflowError('INVALID_CONTRACT', 'Source Arrow block must be a table or batch')
+        row_limit(block.num_rows)
+        if block.get_total_buffer_size() > max_bytes:
+            raise DataflowError('BUDGET_EXCEEDED', 'Source Arrow backing exceeds the block byte bound')
+        rows = (block.slice(index, 1).to_pylist()[0] for index in range(block.num_rows))
+    elif type(block).__module__.split('.')[0] == 'pandas':
+        import pandas as pd
+        if not isinstance(block, pd.DataFrame):
+            raise DataflowError('INVALID_CONTRACT', 'Source Pandas block must be a dataframe')
+        row_limit(len(block))
+        if int(block.memory_usage(index=True, deep=True).sum()) > max_bytes:
+            raise DataflowError('BUDGET_EXCEEDED', 'Source Pandas frame exceeds the block byte bound')
+        names = tuple(block.columns)
+        if any(type(name) is not str for name in names) or len(set(names)) != len(names):
+            raise DataflowError('INVALID_CONTRACT', 'Source Pandas columns must be unique strings')
+        rows = (dict(zip(names, values)) for values in block.itertuples(index=False, name=None))
+    elif type(block) in (list, tuple):
+        row_limit(len(block))
+        rows = iter(block)
+    else:
+        row_limit(1)
+        rows = iter((block,))
+    size = 0
+    try:
+        for row in rows:
+            if row is None:
+                raise DataflowError('INVALID_CONTRACT', 'Source block contains a null row')
+            size += _typed_shape(row, max_bytes, need='encoded')[0]
+            if size > max_bytes:
+                raise DataflowError('BUDGET_EXCEEDED', 'Source block exceeds its aggregate byte bound')
+            yield row
+    finally:
+        close = getattr(rows, 'close', None)
+        if callable(close):
+            close()
 
 
 __all__ = [
     "ItemsReader", "RangeReader", "FileReader", "LanceReader", "SqlReader",
-    "TaskReader", "IteratorReader", "QueueReader", "HistoryReader",
+    "TaskReader", "IteratorReader",
 ]
 
 

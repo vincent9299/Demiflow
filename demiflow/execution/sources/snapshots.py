@@ -608,18 +608,19 @@ def plan_source_splits(
                        {"snapshot_id": immutable.get("snapshot_id"), "partition": "0", "last_key": None},
                        estimated_bytes=None, required_domain=domain),)
     if kind == "datasource":
-        if isinstance(source, DatasourceSource):
-            tasks = source.datasource.get_read_tasks(target_partitions)
-        else:
-            tasks = []
+        if not isinstance(source, DatasourceSource):
+            raise DataflowError('INVALID_CONTRACT', 'Datasource split requires its original declaration')
+        from .task_plan import planned_tasks
+        tasks, bindings, digest = planned_tasks(source, target_partitions, bounds=bounds)
+        common = dict(planning_parallelism=target_partitions, task_count=len(tasks), task_plan_digest=digest)
         if not tasks:
-            return (_split(source_id, {"task_index": 0, "empty": True}, {"index": 0},
+            return (_split(source_id, dict(common, task_index=0, empty=True,
+                           task_binding=None, start_position=0), {"index": 0},
                            estimated_bytes=None, required_domain=domain),)
-        return tuple(
-            _split(source_id, {"task_index": index}, {"index": 0},
-                   estimated_bytes=None, required_domain=domain)
-            for index in range(len(tasks))
-        )
+        return tuple(_split(source_id, dict(common, task_index=index, empty=False,
+                     task_binding=bindings[index], start_position=task.start_position),
+                     {"index": task.start_position}, estimated_bytes=None, required_domain=domain)
+                     for index, task in enumerate(tasks))
     if kind == "iterable":
         return (_split(source_id, {"partition": 0}, {"index": 0},
                        estimated_bytes=None, required_domain=domain),)
@@ -812,15 +813,20 @@ def open_source_reader(
                 policy=chunk_policy, services=services, put_peer=put_peer,
                 next_chunk_ordinal=next_chunk_ordinal, consumed_through=consumed_through,
                 building=building, ready_refs=ready_refs)
-        except BaseException:
-            reader.close()
-            if view is not None:
-                view.store.close()
+        except BaseException as error:
+            for close in (reader.close, *((view.store.close,) if view is not None else ())):
+                try:
+                    close()
+                except BaseException as cleanup:
+                    error.add_note('Source open cleanup failed: ' + type(cleanup).__name__)
             raise
     try:
         reader.open(split, cursor)
-    except BaseException:
-        reader.close()
+    except BaseException as error:
+        try:
+            reader.close()
+        except BaseException as cleanup:
+            error.add_note('Source open cleanup failed: ' + type(cleanup).__name__)
         raise
     return reader
 
