@@ -108,11 +108,12 @@ def _recover(fx,name,build,*,eligible=None,workers=8,first_run=None,parked=False
     from demiflow.execution.contracts.dataflow_codec import _thaw_json
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     from demiflow.execution.pipeline.run_context import RunContext
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
     from runtime_v3_residency_scenarios import _provider,_cut_facts
     from runtime_v3_support import _ExecuteActionRecorder,_RayDataBlocker
     root=fx.journal_dir/name
     cuts,events,duplicates,loss=[],[],[],{}
+    active_execution = []
     commit=DataflowCheckpointCoordinator.commit
     handle=DataflowExecution._handle_event
     advance=DataflowExecution._advance_cut
@@ -122,8 +123,13 @@ def _recover(fx,name,build,*,eligible=None,workers=8,first_run=None,parked=False
         facts['channels']=_channel_images(coordinator,image,parked=parked)
         facts['attempt']=coordinator._action.context.attempt
         cuts.append(facts)
+        if active_execution:
+            # This is the original durable ACK, before capture release lets
+            # fast workers consume the remaining suffix.
+            attempt_loss(active_execution[0], image, facts)
         return image
     def observed(execution,event):
+        active_execution[:] = [execution]
         value=_thaw_json(event.payload) if event.payload is not None else {}
         row=None
         observation={}
@@ -174,6 +180,11 @@ def _recover(fx,name,build,*,eligible=None,workers=8,first_run=None,parked=False
         image=execution._restore_image
         if image is None or image.cut.final or loss:return result
         facts=next(c for c in reversed(cuts) if c['commit_id']==image.commit_id)
+        attempt_loss(execution, image, facts)
+        return result
+    def attempt_loss(execution, image, facts):
+        if image.cut.final or loss:
+            return
         # A finite phase can keep an older restore image while a later live
         # phase emits uncommitted data. Kill only after that actual live route
         # owns a positive ordinal IN the current original committed image.
@@ -187,15 +198,14 @@ def _recover(fx,name,build,*,eligible=None,workers=8,first_run=None,parked=False
             payload=actual_row_event(event);spec=specs[payload['edge_id']];producer=payload['producer_partition']
             state=saved.get((compute_participant_id(owners[producer],producer),spec.channel_id))
             if state and state['routing_ordinal']>0:qualified=True;break
-        if not qualified:return result
-        if eligible is not None and not eligible(facts):return result
+        if not qualified:return
+        if eligible is not None and not eligible(facts):return
         if not any(key in execution._current_worker_observations and key not in execution._done
                    for key in execution._endpoints):
-            return result  # A finite phase has exited; wait for an actual live owner.
+            return  # A finite phase has exited; wait for an actual live owner.
         loss.update(boundary=facts,plan_id=execution._physical.plan_id,dag_id=execution._graph.dag_id,
                     attempt=execution._attempt(),fence=execution._fence(),
                     worker=_kill_owned_worker(execution,fx))
-        return result
     limits={'checkpoint_rows':2,'checkpoint_interval_ms':60000,'timeout_s':120,
         'max_row_bytes':65536,'max_batch_bytes':262144,'max_state_bytes':2*1024**2,
         'memory_bytes':512*1024**2,'max_scratch_bytes':1024**3}
@@ -210,7 +220,9 @@ def _recover(fx,name,build,*,eligible=None,workers=8,first_run=None,parked=False
                 with patch.object(DataflowExecution,'_advance_cut',boundary):
                     if first_run is None:build().take_all(max_rows=1_000_000, max_bytes=1024**3)
                     else:first_run(build(),run)
-        except (DataflowError,BrokenPipeError,ConnectionResetError) as failure:
+        except (DataflowError,BrokenPipeError,ConnectionResetError,ConnectionRefusedError) as failure:
+            if isinstance(failure, ConnectionRefusedError):
+                assert loss, 'Connection refusal without an authenticated killed owner'
             error={'type':type(failure).__name__,'code':getattr(failure,'code',None),'message':str(failure)}
         except Exception as failure:
             # With concurrent journal replies, the very next RPC may observe
@@ -228,7 +240,7 @@ def _recover(fx,name,build,*,eligible=None,workers=8,first_run=None,parked=False
         (fx.root/(name+'-first-attempt.json')).write_text(json.dumps(
             {'cuts':cuts,'events':events,'loss':loss,'error':error}, default=str))
         assert loss and error,(loss,error)
-        assert (error['code']=='UNKNOWN_EFFECT' or error['type'] in ('BrokenPipeError','ConnectionResetError')
+        assert (error['code']=='UNKNOWN_EFFECT' or error['type'] in ('BrokenPipeError','ConnectionResetError','ConnectionRefusedError')
                 or error.get('authenticated_ray_death') is True),error
         before=run.journal.execution_commits('action-1')
         assert before[-1]['status']=='acked' and not loss['boundary']['final']
@@ -238,7 +250,7 @@ def _recover(fx,name,build,*,eligible=None,workers=8,first_run=None,parked=False
             after=resumed.journal.execution_commits('action-1')
             assert after[:len(before)]==before and after[-1]['status']=='acked'
             attempts={'old':loss['attempt'],'new':resumed.attempt,'old_fence':loss['fence'],'new_fence':resumed.fence}
-        bundle=load_sealed_plan(ref.directory,'action-1')
+        bundle=load_execution_plan(ref.directory,'action-1')
         assert bundle['physical'].plan_id==loss['plan_id'] and bundle['graph'].dag_id==loss['dag_id']
         physical=bundle['physical'];graph=bundle['graph']
         assert not blocker.attempts

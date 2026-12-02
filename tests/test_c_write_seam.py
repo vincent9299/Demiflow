@@ -9,6 +9,8 @@ that the streamed branch really consumes the sealed checkpoint policy and stage
 limits. Public writes now use the same v3 action; explicit historical v2 helpers
 remain separately tested without restoring their retired execution routes. All scratch output lives under the pytest tmp_path (/tmp/demiflow-*).
 """
+from _publication_consumer_fixtures import consume_lance
+from demiflow.lance.model import LanceWriteSpec
 import hashlib
 import sys
 
@@ -20,20 +22,10 @@ from demiflow import data
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError
 from demiflow.execution.pipeline.run_context import RunAction, RunContext
 from demiflow.execution.seal.sealed_plans import load_execution_bindings, load_sealed_plan
+from demiflow.execution.seal.sealed_plans import load_execution_plan
+from publication_seam_programs import enrich, enrich_drift, keep
 from demiflow.workbench.runs.facts import read_sealed_plan
 from demiflow.execution.contracts.dataflow_errors import DataflowError
-
-
-def enrich(id):
-    return id * 2
-
-
-def enrich_drift(id):
-    return id * 3
-
-
-def keep(row):
-    return row["v"] % 4 == 0
 
 
 def relational_dataset():
@@ -64,7 +56,8 @@ def assert_sealed_readable(run_dir, run, expected_kinds):
     facts = read_sealed_plan(run_dir, action_id)
     assert facts["available"] is True and facts["version"] == "v3", facts
     sealed = load_sealed_plan(run_dir, action_id, version="v3")
-    graph, physical, binding = sealed["graph"], sealed["physical"], sealed["facts"]
+    graph, binding = sealed["graph"], sealed["facts"]
+    physical = load_execution_plan(run_dir, action_id)['physical']
     assert [node.kernel.kind for node in graph.nodes] == expected_kinds
     assert graph.action_id == binding["action_id"] == action_id
     assert binding["run_id"] == run.ref.run_id
@@ -110,9 +103,9 @@ def test_relational_write_seals_executed_plan(tmp_path):
     assert type(ds._source).__name__ == "KeyedSource"
     target = tmp_path / "out.lance"
     with RunContext.start(tmp_path / "run") as run:
-        ds.write_lance(str(target), mode="create", return_receipt=True)
+        consume_lance(ds, LanceWriteSpec(str(target), mode="create"))
         assert_sealed_readable(tmp_path / "run", run,
-                               ["materialized", "materialized", "join", "BoundMapOp", "FilterOp", "write_lance"])
+                               ["materialized", "materialized", "join", "BoundMapOp", "FilterOp", "WriteOp", "run"])
     rows = lance.dataset(str(target)).to_table().to_pylist()
     expected = [{"id": i, "a": i, "b": i * 10, "v": i * 2}
                 for i in range(8) if (i * 2) % 4 == 0]
@@ -126,9 +119,9 @@ def test_fallback_write_seals_executed_plan(tmp_path):
     ds = data.from_items([{"i": i} for i in range(6)]).map(double).filter(keep)
     target = tmp_path / "fallback.lance"
     with RunContext.start(tmp_path / "run") as run:
-        ds.write_lance(str(target), mode="create", return_receipt=True)
+        consume_lance(ds, LanceWriteSpec(str(target), mode="create"))
         assert_sealed_readable(tmp_path / "run", run,
-                               ["materialized", "MapOp", "FilterOp", "write_lance"])
+                               ["materialized", "MapOp", "FilterOp", "WriteOp", "run"])
     rows = lance.dataset(str(target)).to_table().to_pylist()
     assert sorted(r["v"] for r in rows) == [0, 4, 8]
 
@@ -140,9 +133,9 @@ def test_streamed_write_seals_executed_plan(tmp_path):
     ds = data.from_items([{"i": i} for i in range(6)]).map(double)
     target = tmp_path / "stream.lance"
     with RunContext.start(tmp_path / "run") as run:
-        ds.write_lance(str(target), mode="create", return_receipt=True)
+        consume_lance(ds, LanceWriteSpec(str(target), mode="create"))
         assert_sealed_readable(tmp_path / "run", run,
-                               ["materialized", "MapOp", "write_lance"])
+                               ["materialized", "MapOp", "WriteOp", "run"])
     rows = lance.dataset(str(target)).to_table().to_pylist()
     assert sorted(r["v"] for r in rows) == [0, 2, 4, 6, 8, 10]
 
@@ -199,7 +192,7 @@ def test_relational_drift_fail_closed_before_publication(tmp_path, monkeypatch):
     target, run_dir = tmp_path / "out.lance", tmp_path / "run"
     with pytest.raises(DataflowError, match="Loaded program code differs from the sealed pin"):
         with RunContext.start(run_dir):
-            relational_dataset().write_lance(str(target), mode="create", return_receipt=True)
+            consume_lance(relational_dataset(), LanceWriteSpec(str(target), mode="create"))
     assert len(altered) == 1
     assert not target.exists(), "publication happened despite a failed binding gate"
     from demiflow.execution.journal.run_journal import RunJournal
@@ -210,11 +203,8 @@ def test_relational_drift_fail_closed_before_publication(tmp_path, monkeypatch):
     # Such ACKs must not publish rows, a Lance version, or a final result.
     for commit in journal.execution_commits(action_id):
         assert commit['status'] == 'acked'
-        sink = commit['prepared']['sinks']['write_lance']
-        assert sink['rows'] == sink['bytes'] == 0
-        assert sink['native'] is None
-        assert sink['manifest']['final'] is False
-        assert sink['manifest']['partitions'] == []
+    from _publication_consumer_fixtures import write_facts
+    assert not write_facts(journal, action_id), 'Binding failure must precede external publication admission'
 
 
 # --- Streamed layer-3: the sealed layout is really consumed -------------------
@@ -250,11 +240,11 @@ def test_streamed_consumes_sealed_checkpoint_and_stage_limits(tmp_path, monkeypa
               "checkpoint_unconfirmed_rows": 1024,
               "checkpoint_unconfirmed_bytes": 8 * 1024 ** 2}
     with RunContext.start(tmp_path / "run", limits=limits) as run:
-        ds.write_lance(str(target), mode="create", return_receipt=True)
+        consume_lance(ds, LanceWriteSpec(str(target), mode="create"))
         assert len(captured) == 1
         execution = captured[0]
         bundle = load_sealed_plan(run.directory, sealed_action_id(run.journal), version="v3")
-        physical = bundle["physical"]
+        physical = load_execution_plan(run.directory, sealed_action_id(run.journal))['physical']
         assert execution._physical == physical
         assert execution._policy == physical.policy
         assert execution._bounds == physical.bounds
@@ -342,8 +332,8 @@ def test_pure_copy_consumes_sealed_native_plan(tmp_path):
     ds = data.read_lance(str(source))
     target = tmp_path / "copy.lance"
     with RunContext.start(tmp_path / "run") as run:
-        ds.write_lance(str(target), mode="create", return_receipt=True)
-        assert_sealed_readable(run.directory, run, ["lance", "write_lance"])
+        consume_lance(ds, LanceWriteSpec(str(target), mode="create"))
+        assert_sealed_readable(run.directory, run, ["lance", "WriteOp", "run"])
     assert lance.dataset(str(target)).to_table().to_pylist() == [{"id": 1}, {"id": 2}, {"id": 3}]
 
 
@@ -355,7 +345,7 @@ def test_code_pin_source_archive_survives_run_exit(tmp_path, monkeypatch):
     ds = relational_dataset()
     run_dir = tmp_path / "run"
     with RunContext.start(run_dir) as run:
-        ds.write_lance(str(tmp_path / "out.lance"), mode="create", return_receipt=True)
+        consume_lance(ds, LanceWriteSpec(str(tmp_path / "out.lance"), mode="create"))
         action_id = sealed_action_id(run.journal)
         _, store, _, _, manifests = read_program_evidence(run_dir, action_id)
         sources = [(name, artifact_reference_from_fields(ref), m["code_identity"]["imports"][name])
@@ -378,7 +368,7 @@ def test_write_seam_bundle_identity_is_code_pin_carrier_survives(tmp_path, monke
     from demiflow.execution.contracts.recovery_contract import document, identity
     run_dir = tmp_path / "run"
     with RunContext.start(run_dir) as run:
-        relational_dataset().write_lance(str(tmp_path / "out.lance"), mode="create", return_receipt=True)
+        consume_lance(relational_dataset(), LanceWriteSpec(str(tmp_path / "out.lance"), mode="create"))
         action_id = sealed_action_id(run.journal)
         bundle, store, raw, pin, manifests = read_program_evidence(run_dir, action_id)
         ref = bundle["sealed"].code_pin_ref
@@ -413,13 +403,13 @@ def test_write_seam_rejects_drift_on_same_run_before_lance_publication(tmp_path,
         with pytest.raises(InterruptedError, match='after genuine original seal'):
             with RunContext.start(root) as run:
                 original = run.ref
-                relational_dataset().write_lance(str(target), mode='create')
+                consume_lance(relational_dataset(), LanceWriteSpec(str(target), mode='create'))
     assert not target.exists()
     action_id = sealed_action_id(run.journal)
     before = run.journal.source_binding(action_id + '-dataflow-sealed')
     with pytest.raises((RecoveryContractError, DataflowError), match='[Dd]iffer|changed|mismatch'):
         with RunContext.resume(original):
-            drifted_relational_dataset().write_lance(str(target), mode='create')
+            consume_lance(drifted_relational_dataset(), LanceWriteSpec(str(target), mode='create'))
     assert not target.exists()
     assert run.journal.source_binding(action_id + '-dataflow-sealed') == before
 
@@ -444,7 +434,7 @@ def test_streamed_wide_row_rejected_by_sealed_byte_budget(tmp_path):
               "checkpoint_unconfirmed_bytes": 8 * 1024 ** 2}
     with pytest.raises(DataflowError, match="byte budget") as exc_info:
         with RunContext.start(tmp_path / "run", limits=limits):
-            ds.write_lance(str(target), mode="create", return_receipt=True)
+            consume_lance(ds, LanceWriteSpec(str(target), mode="create"))
     assert "byte budget" in str(exc_info.value).lower()
     assert not target.exists(), "wide row was published despite the sealed byte budget"
 
@@ -487,7 +477,7 @@ def test_workbench_bridge_readable_after_run_exit(tmp_path, pidfds, monkeypatch)
                        attempt=observed["attempt"], compact=True)["report"]
     inspection_digest = report["digest"]
 
-    sealed_actions = [aid for aid, s in observed["sealed"].items() if s.get("available")]
+    sealed_actions = [aid for aid, s in observed["sealed"].items() if s.get("facts")]
     assert sealed_actions, "no sealed plan readable after run exit"
     action_id = sealed_actions[0]
 
@@ -535,7 +525,7 @@ def test_catch_canonical_preserves_empty_identity():
     """The shared canonicalizer keeps the exact prior JSON form for empty/None so
     neither catch copy site (stream_options fields nor the async/batch/save names
     loop) can drift a sealed identity."""
-    from demiflow.execution.seal.plan_facts import _catch_facts
+    from demiflow.execution.operator_bindings.passive_facts import _catch_facts
     from demiflow.execution.contracts.recovery_contract import identity
 
     for raw in ((), None, []):
@@ -569,7 +559,7 @@ def test_catch_empty_dag_id_unchanged(monkeypatch):
     def raw_facts(operation, _real=real_facts):
         fact = _real(operation)
         if "catch" in fact.get("arguments", {}):
-            fact["arguments"]["catch"] = operation.catch  # exact pre-fix raw copy
+            fact["arguments"]["catch"] = operation.stream_options.catch  # original raw option
         return fact
 
     monkeypatch.setattr(pf, "operation_facts", raw_facts)

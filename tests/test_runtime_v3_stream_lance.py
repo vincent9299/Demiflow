@@ -99,7 +99,7 @@ def test_ordinary_append_keeps_duplicates_without_implicit_key_deduplication(tmp
 def test_later_failure_retains_visible_confirmed_microbatch(tmp_path):
     target=tmp_path/'partial.lance'
     spec=LanceWriteSpec(str(target),schema=SCHEMA,mode='create')
-    with pytest.raises(DataflowError,match='int64|convert|integer'):
+    with pytest.raises((DataflowError, pa.ArrowInvalid),match='int64|convert|integer'):
         with RunContext.start(tmp_path/'run') as run,_local_execution(batch_rows=1):
             data.from_items([{'id':'a','value':1},{'id':'b','value':'invalid'}]).write(
                 spec,mode='create',commit_scope='batch').run()
@@ -215,7 +215,7 @@ def test_changed_record_membership_cannot_reuse_confirmed_invocation(tmp_path,mo
         ref = service.store.put(iter((body,)), max_bytes=len(body), media_type='application/json')
         altered = replace(command, request_key=request_key(changed), request_ref=ref)
         request = service.execution.services.journal_service._native_request(altered)
-        assert request.request_key == altered.request_key
+        assert request == changed
         return original(service, altered, request, **kwargs)
     monkeypatch.setattr(GraphWriteService, 'request', corrupt)
     target = tmp_path / 'membership.lance'

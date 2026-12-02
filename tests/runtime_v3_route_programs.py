@@ -19,6 +19,9 @@ def _model_result(row):
     return {**row,'branch':'model','consumer_pid':os.getpid()}
 
 async def _identity(row):
+    import asyncio
+    # Keep the original twelve-row suffix active across its real ACK barrier.
+    await asyncio.sleep(.02)
     return row
 
 def _native_consumer(row):

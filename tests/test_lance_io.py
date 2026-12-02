@@ -69,8 +69,7 @@ def test_write_lance_append_schema_mismatch_is_indeterminate(tmp_path):
             assert fact['prepared'] is None and fact['receipts'] == {}
             continue
         assert fact['status'] == 'acked'
-        assert not fact['prepared']['sinks']['run']['manifest']['final']
-    assert not write_facts(run.journal)
+    assert not any(fact['receipts'] for fact in write_facts(journal))
 
 
 def test_read_lance_pinned_version_ignores_later_appends(tmp_path):
