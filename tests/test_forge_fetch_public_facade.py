@@ -37,10 +37,10 @@ def test_public_fetch_materialize_and_write_have_both_original_permissions(tmp_p
     initialize_project(tmp_path)
     source_root, target = tmp_path / 'raw', tmp_path / 'out.lance'
     source_root.mkdir()
-    control = ws.read_control(tmp_path / 'workspace.json')
+    _, control, _ = ws.load_workspace(tmp_path)
     previous = ws.content_digest(control)
     control['locations']['local'] = {'root': 'raw', 'writable': False}
-    ws.write_control(tmp_path / 'workspace.json', control, expected=previous)
+    ws.save_workspace_control(tmp_path, control, expected=previous)
     flows = tmp_path / 'flows'
     flows.mkdir()
     (flows / 'run.py').write_text('''from demiflow import data
