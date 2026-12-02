@@ -1,9 +1,8 @@
-"""Real binary-file source -> LimitOp across an original stage boundary (fusion=False).
+"""D11 graphs across an original stage boundary (fusion=False).
 
-Real facts: 05 snapshot native_output_bound + source_native_output_bound (root
-36e2f539), 16 HostDescriptor.shared_memory, 10 LimitOp preserve_backing (root
-0e84485c), 11 buffer_transport_residency (117fda04; the stand-in below
-is used only if that function is absent).
+compile_limit is fully real: binary-file source with the 05 native bound
+(36e2f539), 16 HostDescriptor.shared_memory, 10 LimitOp preserve_backing
+(0e84485c) and the 11 buffer_transport_residency (117fda04).
 
 A real native file snapshot is always seek-replayable and Bounds keeps at least
 one spill byte, so the original durable parking plan stays a legal any plan:
@@ -11,7 +10,6 @@ the shared candidate must never displace it. compile_range_unparkable is the
 only shared-only case: a non-replayable source makes parking ineligible, and
 since 05 certifies only seek file sources its native bound is a stand-in.
 """
-import sys, types
 from dataclasses import replace
 from types import SimpleNamespace as NS
 from demiflow import data
@@ -27,23 +25,6 @@ def request(dataset, inflight_rows):
     from demiflow.execution.contracts.dataflow import EXECUTION_LIMITS
     value = original(dataset)
     return replace(value, arguments={**value.arguments, EXECUTION_LIMITS: {'inflight_rows': inflight_rows}})
-
-
-def frozen_cost(*, backing_bytes, layout_encoded_bytes, layout_resident_bytes, buffer_count,
-                shared_backing, direct_output, source_backing_bytes=None):
-    """Stand-in for 11 buffer_transport_residency (publication 117fda04), same formula."""
-    metadata = 2 * layout_resident_bytes + 2 * layout_encoded_bytes + 1024 + 256 * buffer_count
-    producer = backing_bytes + metadata
-    source = backing_bytes if source_backing_bytes is None else source_backing_bytes
-    return types.SimpleNamespace(producer_bytes=producer, metadata_bytes=metadata,
-        receiver_bytes=metadata + (0 if shared_backing else backing_bytes),
-        preparation_bytes=producer + (source if shared_backing and not direct_output else 0))
-
-
-def install(monkeypatch):
-    from demiflow.execution.contracts import buffer_layout
-    if not hasattr(buffer_layout, 'buffer_transport_residency'):
-        monkeypatch.setattr(buffer_layout, 'buffer_transport_residency', frozen_cost, raising=False)
 
 
 def compile_limit(tmp_path, memory, *, shared, consumer='limit', size=4096, pending=2,
@@ -75,9 +56,9 @@ def compile_range_unparkable(memory, *, shared, monkeypatch, bound, pending=2, b
                              consumer='limit'):
     from demiflow.execution.contracts.dataflow import SourceSnapshot, SourceSplit
     from demiflow.execution.contracts.recovery_contract import identity
-    module = types.ModuleType('demiflow.execution.sources.native_output')
-    module.source_native_output_bound = lambda snapshot, splits, *, bounds: bound
-    monkeypatch.setitem(sys.modules, 'demiflow.execution.sources.native_output', module)
+    from demiflow.execution.sources import native_output
+    # The only stand-in: 05 certifies seek file sources, never this unparkable source.
+    monkeypatch.setattr(native_output, 'source_native_output_bound', lambda snapshot, splits, *, bounds: bound)
     policy, bounds = resolve_runtime_policy({'max_active_workers': 8, 'max_replicas': 1, 'fusion': False},
         {'memory_bytes': memory, 'max_row_bytes': row, 'max_batch_bytes': batch}, provider='local')
     dataset = data.range(8)
