@@ -2174,7 +2174,7 @@ class WorkerGraphRunner:
                 borrowed = read_peer(block.peer, bounds=self.bounds, receiver=self._peer.endpoint,
                     transport=self._peer, deadline_ms=self.bounds.timeout_ms, on_released=physical_release)
                 self._frame_input_hold_bytes = max(previous_input_hold, borrowed.held_bytes)
-                records = self._transfer_records(borrowed.body, borrowed.format)
+                records = self._transfer_records(borrowed.body, borrowed.format, body_is_retained=True)
             else:
                 raw = self._frame_call(read_document, block.artifact, self.services.store,
                     self.bounds, _maximum=self.bounds.max_batch_bytes)
@@ -2278,7 +2278,7 @@ class WorkerGraphRunner:
                 # Nested direct delivery may alias a native parent. The largest
                 # original live borrow is a safe floor, not another byte charge.
                 self._frame_input_hold_bytes = max(previous_input_hold, borrowed.held_bytes)
-                records = self._transfer_records(borrowed.body, borrowed.format)
+                records = self._transfer_records(borrowed.body, borrowed.format, body_is_retained=True)
             self.e._capture_delivery_gap(payload, borrowed)
             count = logical_bytes = 0
             for record in records:
@@ -2477,7 +2477,7 @@ class WorkerGraphRunner:
             for table in (self._checkpoint_input_blocks, self._checkpoint_output_blocks)
             for blocks in table.values() for item in blocks.values())
 
-    def _transfer_records(self, body, format):
+    def _transfer_records(self, body, format, *, body_is_retained=False):
         if format == 'records':
             yield from body
         elif format == 'buffer_views':
@@ -2485,9 +2485,14 @@ class WorkerGraphRunner:
             yield from restore_buffer_block(body.layout, body.buffers, owner=body.owner, bounds=self.bounds)
         elif format == 'record_frames':
             from demiflow.execution.contracts.record_codec import admit_workspace
+            # A live peer borrow already pays for this exact body through
+            # _peer.retained_bytes. Artifact bytes and conversion copies have
+            # their own owner here; no transport credit is returned early.
+            body_bytes = 0 if body_is_retained else len(body)
             if type(body) is not bytes:
                 self._frame_call(admit_workspace, 2 * len(body), self.bounds)
                 body = bytes(body)
+                body_bytes = len(body)
             offset = 0
             while offset < len(body):
                 end = body.find(b'\n', offset)
@@ -2495,10 +2500,11 @@ class WorkerGraphRunner:
                     raise DataflowError('CORRUPT_ARTIFACT', 'Transfer ends inside a record frame')
                 line = body[offset:end + 1]
                 raw, metadata = self._frame_call(decode_frame, line, self.bounds,
-                                                 _frame_retained=len(body))
+                                                 _frame_retained=body_bytes)
                 yield self._frame_call(decode_document, raw,
                     record_id=metadata['record_id'], sequence=metadata['sequence'],
-                    bounds=self.bounds, _frame_retained=len(body) + len(line))
+                    bounds=self.bounds, _frame_retained=body_bytes + (0 if line is body else len(line)))
+                del raw, metadata, line
                 offset = end + 1
         else:
             raise DataflowError('INVALID_CONTRACT', 'Unknown prepared transfer format')
