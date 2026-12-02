@@ -244,6 +244,10 @@ class GraphWriteService:
         self._target_retained = 0
         self.close_unclosed_sinks()
 
+    @property
+    def close_pending(self):
+        return bool(self._unclosed_sinks)
+
     def close_unclosed_sinks(self):
         """Pure close of staging handles a failed preparation left open.
 

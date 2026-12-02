@@ -546,6 +546,67 @@ def test_write_service_keeps_the_unclosed_sink_and_closes_it_from_its_lifecycle(
     assert not target.exists()
 
 
+def test_failed_staging_close_retains_run_lease_until_actual_descriptor_exit(tmp_path, monkeypatch):
+    import os
+    from demiflow import data
+    from demiflow.execution.pipeline.local_kernel import local_execution
+
+    sinks, preparations = [], []
+    prepare = FileSink.prepare
+
+    def failing_prepare(sink, blocks, context):
+        sinks.append(sink)
+        preparations.append(context.commit_id)
+
+        class Failing:
+            publication_window = getattr(blocks, 'publication_window', None)
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                next(blocks)
+                raise ValueError('original source failed')
+
+        return prepare(sink, Failing(), context)
+
+    monkeypatch.setattr(FileSink, 'prepare', failing_prepare)
+    opened = _staging_files(monkeypatch, lambda fd: _ClosesLater(io.open(fd, 'wb')))
+    run = RunContext.start(tmp_path / 'run')
+    target = tmp_path / 'rows.json'
+    try:
+        with pytest.raises(Exception):
+            with run, local_execution(workers=1, worker_mode='thread', temp_directory=str(tmp_path)):
+                data.range(20).write(data.FileWriteTarget('json', str(target)), mode='overwrite').take_all(
+                    max_rows=20, max_bytes=1 << 20)
+        assert len(preparations) == 1 and len(opened) == 1
+        fd, handle = opened[0]
+        assert run._draining and run.active and run._drain_finalizer.is_alive()
+        lease = run._lease
+        os.fstat(lease)
+        os.fstat(fd)
+        assert not handle.closed and sinks[0].close_pending
+        files = list(sinks[0].root.glob('*.prepared'))
+        assert len(files) == 1 and files[0].exists()
+        assert not target.exists()
+        # Exit does not imply closure. Only the real handle becoming closable
+        # lets the existing run finalizer collect files and release the lease.
+        handle.allowed = True
+        run._drain_finalizer.join(10)
+        assert not run._drain_finalizer.is_alive()
+        assert handle.closed and not run.active and run._lease is None
+        assert not files[0].exists() and not target.exists()
+        assert len(preparations) == 1
+        with pytest.raises(OSError):
+            os.fstat(fd)
+    finally:
+        for _, handle in opened:
+            handle.allowed = True
+        finalizer = getattr(run, '_drain_finalizer', None)
+        if finalizer is not None:
+            finalizer.join(10)
+
+
 def test_close_failure_after_a_complete_write_is_cleaned_by_the_same_prepare(tmp_path, monkeypatch):
     table = rows_table(40)
     class FailsOnce(io.BufferedWriter):

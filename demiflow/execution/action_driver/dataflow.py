@@ -3568,6 +3568,37 @@ class DataflowExecution:
         self._action.context.quarantine_worker(self._deferred_cleanup)
         return True
 
+    def _defer_write_cleanup(self):
+        """Keep failed native staging closes inside the original run drain.
+
+        The workers and publication consumer have exited. Only the original
+        sink's pure close is retried; no prepare, input or business call runs.
+        RunContext's existing quarantine keeps the journal and exclusive lease
+        until these actual descriptors close and the remaining cleanup ends.
+        """
+        from contextvars import copy_context
+        from threading import Thread
+        current = getattr(self, '_deferred_write_cleanup', None)
+        if current is not None and current.is_alive():
+            return
+        context = copy_context()
+
+        def finish():
+            while self._graph_write.close_pending:
+                try:
+                    self._graph_write.close_unclosed_sinks()
+                except Exception as exc:
+                    self._deferred_write_cleanup_error = exc
+                    time.sleep(.05)
+            self._deferred_write_cleanup_error = None
+            self._close_owned_handles(physical_closed=True, deadline_ms=1000,
+                                      wait_for_service=True)
+
+        self._deferred_write_cleanup = Thread(target=context.run, args=(finish,),
+            name='demiflow-write-staging-drain', daemon=True)
+        self._deferred_write_cleanup.start()
+        self._action.context.quarantine_worker(self._deferred_write_cleanup)
+
     def _close_owned_handles(self, *, physical_closed, deadline_ms,
                              cleanup_error=None, wait_for_service=False):
         if physical_closed:
@@ -3609,8 +3640,12 @@ class DataflowExecution:
                 except BaseException as notification:
                     if self._failure is not None:
                         self._failure.add_note('Write lifecycle cleanup also failed: ' + str(notification))
-                    else:
-                        cleanup_error = cleanup_error or notification
+                    cleanup_error = cleanup_error or notification
+                    if self._graph_write.close_pending:
+                        # Do not collect staging, release the run lease or
+                        # retire this owner's controls on a failed close.
+                        self._defer_write_cleanup()
+                        raise cleanup_error
             controls = self._services.journal_service
             for endpoint in self._endpoints.values():
                 try:
