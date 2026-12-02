@@ -202,7 +202,11 @@ def test_partial_cut_restores_input_kernel_and_terminal_prefix(tmp_path, monkeyp
         assert dataset().count().take(1)[0]['count'] == 150
         assert run.attempt == 2
         commits = run.journal.execution_commits('action-1')
-        assert len(commits) == 2 and all(c['status'] == 'acked' for c in commits)
+        assert len(commits) >= 2 and all(c['status'] == 'acked' for c in commits)
+        # A lazy aggregate seals an additional finite-input completion cut.
+        images = [_recovery_image(run, fact) for fact in commits]
+        assert not images[0].cut.final and images[-1].cut.final
+        assert [fact['sequence'] for fact in commits] == list(range(1, len(commits)+1))
     assert sorted(map(int, call_log.read_text().splitlines())) == list(range(150))
 
 
@@ -502,3 +506,12 @@ def test_run_stream_uses_real_workers_and_commit_with_driver_hooks(tmp_path):
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
         assert run.journal.source_binding('action-1-dataflow-sealed')
     assert drained == [stats] and progress
+
+
+def _recovery_image(run, fact):
+    from demiflow.execution.storage.state_artifacts import StateArtifacts
+    from demiflow.execution.contracts.dataflow_codec import decode_wire_document
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
+    bounds = load_execution_plan(run.directory, fact['action_id'])['physical'].bounds
+    carrier = StateArtifacts(run).read(fact['prepared']['state']['dataflow-cut-v3'])
+    return decode_wire_document(carrier['image'], type_name='RecoveryImage', bounds=bounds)

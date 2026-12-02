@@ -35,12 +35,16 @@ class Handler(BaseHTTPRequestHandler):
 ThreadingHTTPServer(('127.0.0.1', ''' + str(port) + '''), Handler).serve_forever()
 ''')
     monkeypatch.setattr(vllm, '_service_command', lambda *_: ([sys.executable, str(script)], os.environ.copy()))
-    real_popen, processes = vllm.subprocess.Popen, []
-    def popen(*args, **kwargs):
-        p = real_popen(*args, **kwargs)
-        processes.append(p)
-        return p
-    monkeypatch.setattr(vllm.subprocess, 'Popen', popen)
+    from _service_process_probe import install, ServiceProcesses
+    marker = str(tmp_path / 'server.py')
+    monkeypatch.setenv('DEMIFLOW_TEST_SERVICE_MARKER', marker)
+    monkeypatch.setenv('DEMIFLOW_TEST_SERVICE_EVENTS', str(tmp_path/'service-pids.jsonl'))
+    observer = tmp_path/'observer'; observer.mkdir()
+    (observer/'sitecustomize.py').write_text('from _service_process_probe import install; install()\n')
+    monkeypatch.setenv('PYTHONPATH', str(observer)+os.pathsep+str(Path(__file__).parent)
+                      +os.pathsep+os.environ.get('PYTHONPATH', ''))
+    install(monkeypatch)
+    processes = ServiceProcesses(tmp_path/'service-pids.jsonl')
     monkeypatch.setenv('FIXTURE_KEY', 'test')
     pack = parse_prompt_pack('''schema_version: demiflow_prompt_pack_v2
 prompts:
@@ -68,9 +72,7 @@ prompts:
         return data.from_items(rows if rows is not None else [{'value': i} for i in range(8)]).map_prompt(
             'test', config=pack, inputs={'value': 'value'}, output='result',
             service=spec, concurrency=4, **kwargs)
-    from demiflow.execution.pipeline.local_kernel import local_execution
-    with local_execution(worker_mode='thread'):
-        yield spec, node, processes, logs, port, pack
+    yield spec, node, processes, logs, port, pack
     # Even assertion failures must not leave test children behind.
     for p in processes:
         if p.poll() is None:
@@ -154,7 +156,7 @@ def test_start_failure_aborts_even_with_error_column(managed, monkeypatch, failu
         listener = socket.socket(); listener.bind(('127.0.0.1', port)); listener.listen()
         pattern = 'occupied'
     else:
-        command = 'raise SystemExit(3)' if failure == 'exit' else 'import time; time.sleep(60)'
+        command = '# '+str(managed[0].root/'server.py')+'\n'+('raise SystemExit(3)' if failure == 'exit' else 'import time; time.sleep(60)')
         monkeypatch.setattr(vllm, '_service_command', lambda *_: ([sys.executable, '-c', command], os.environ.copy()))
         managed[0]._config['startup_timeout_s'] = .15
         pattern = 'exited' if failure == 'exit' else 'timed out'
@@ -179,7 +181,7 @@ def test_downstream_failure_releases_and_logging_cannot_prevent_cleanup(managed)
 def test_cancel_owner_cleans_process_and_releases_gpu_locks(managed, monkeypatch, during_start):
     spec, _, processes, _, _, pack = managed
     if during_start:
-        monkeypatch.setattr(vllm, '_service_command', lambda *_: ([sys.executable, '-c', 'import time; time.sleep(60)'], os.environ.copy()))
+        monkeypatch.setattr(vllm, '_service_command', lambda *_: ([sys.executable, '-c', '# '+str(spec.root/'server.py')+'\nimport time; time.sleep(60)'], os.environ.copy()))
     async def run():
         owner = spec.bind(pack.prompt_definitions['test'].model)
         row = asyncio.create_task(owner.ensure_ready())
@@ -302,7 +304,7 @@ def test_wait_timeout_cancel_release_partial_locks_without_touching_owner(manage
 def test_prompt_actor_cancellation_closes_pending_startup(managed, monkeypatch):
     service, _, processes, _, _, pack = managed
     monkeypatch.setattr(vllm, '_service_command', lambda *_: (
-        [sys.executable, '-c', 'import time; time.sleep(60)'], os.environ.copy()))
+        [sys.executable, '-c', '# '+str(service.root/'server.py')+'\nimport time; time.sleep(60)'], os.environ.copy()))
     # This is the domain owner's component lifecycle, independent of the
     # public SDK's passive ManagedHTTPService declaration/worker handoff.
     from demiflow.operator_llm.declaration import PromptCallSpec

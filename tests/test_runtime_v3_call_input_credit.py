@@ -174,11 +174,11 @@ def test_plans_sealed_before_the_output_reserve_keep_their_original_admission():
         assert kernel._calls.byte_limit is None
     finally:
         kernel.close()
-    # Async map alone already had a one-row credit inside its sealed minimum.
+    # The unified MapOp does not infer a legacy credit from Python async syntax.
     kernel, services = _kernel(_same_async, {'concurrency': 3, 'codec_min_bytes': 1000}, memory=1500,
                                kind='MapOp')
     try:
-        assert kernel._calls.byte_limit == services.bounds.max_row_bytes + 500
+        assert kernel._calls.byte_limit is None
     finally:
         kernel.close()
 
@@ -412,9 +412,9 @@ def test_a_search_call_reserves_its_committed_response_row(tmp_path):
     from demiflow.execution.compiler_support.dataflow_native import OUTPUT_FIELD_BYTES, TYPED_ROW_EXPANSION
     session = WebSession(cache_path=tmp_path / 'web-cache.sqlite', object_directory=tmp_path / 'web-objects',
                          search=SearchConfig(engines=({'name': 'g', 'engine': 'google'},), host_interval_s=0))
-    dataset = data.from_items([{'queries': [{'query': 'oak'}]}]).search_web(requests='queries', output='found',
+    dataset = data.from_items([{'queries': [{'query': 'oak'}]}]).map_search_web(requests='queries', output='found',
                                                                            session=session, concurrency=8)
-    kernel, *_, bounds = _compiled(dataset, 'SearchWebOp')
+    kernel, *_, bounds = _compiled(dataset, 'MapOp')
     # The whole row a search returns is the response committed through the native
     # search sink, checked against response_bytes before it is returned.
     expected = TYPED_ROW_EXPANSION * response_bytes(bounds.max_row_bytes) + OUTPUT_FIELD_BYTES

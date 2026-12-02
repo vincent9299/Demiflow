@@ -41,7 +41,7 @@ def test_plain_text_http_and_journal_replay(tmp_path,monkeypatch,thinking):
         for i in range(2):
             ctx=DataAPI()
             options={'sqlite_journal':{'path':str(tmp_path/'calls.sqlite')},'request_options':{'response_format':{'type':'json_object'},'chat_template_kwargs':{'enable_thinking':thinking}},'require_finish_reason_stop':True}
-            rows=(ctx.from_items([{'input':'写文章'}]).map_prompt('write',config=parse_prompt_pack(PACK),options=options,inputs={'payload':'input'},output='article').materialize().all(max_rows=1_000_000, max_bytes=1024**3))
+            rows=(ctx.from_items([{'input':'写文章'}]).map_prompt('write',config=parse_prompt_pack(PACK),options=options,inputs={'payload':'input'},output='article').materialize().take_all(max_rows=1_000_000, max_bytes=1024**3))
             assert rows[0]['article']==article
         assert len(bodies)==1
         assert 'response_format' not in bodies[0]

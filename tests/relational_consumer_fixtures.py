@@ -13,7 +13,9 @@ def sole_write_receipt(result):
     """Select the original sole WriteOp ACK, without fabricating a legacy receipt."""
     receipt, = result.write_receipts.values()
     assert receipt['status'] == 'committed'
-    return receipt['data']['native']
+    # Whole WriteOp projects the original target receipt directly. Batch
+    # scopes retain their explicit native receipt envelope.
+    return receipt['data']['native'] if 'native' in receipt['data'] else receipt
 
 
 def run_stats(dataset, **options):

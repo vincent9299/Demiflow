@@ -374,15 +374,21 @@ def test_yaml_actor_runs_and_closes_through_real_runtime(APIs, tmp_path, server,
         else {'api_calls': [], 'response': {'result': 'done'}})
     ds = data.from_items([{'q': 'one'}]).map_agent('enrich', config=cfg,
         inputs={'payload': 'q'}, output='answer', error_output='error', call_output='call')
-    from _agent_runtime_fixtures import collect_after_ack, resume_collect
-    with _local_execution(worker_mode='thread'):
-        rows, reference = collect_after_ack(ds, tmp_path/'run', monkeypatch)
-    row = rows[0]
+    from demiflow.execution import RunContext
+    class InterruptedAfterOutput(Exception):
+        pass
+    with pytest.raises(InterruptedAfterOutput):
+        with RunContext.start(tmp_path/'run') as run, _local_execution(worker_mode='thread'):
+            reference = run.ref
+            row = collect(ds)[0]
+            assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
+            raise InterruptedAfterOutput()
     assert row.get('answer') == 'done', row.get('error')
     assert [o['result'] for o in row['call']['environment']['observations']] == [11, 13]
     assert [c[0] for c in fixtures.calls] == ['construct', 'start', 'invoke', 'invoke', 'stop', 'close']
     if runtime == 'codex':
-        cached = resume_collect(ds, reference)[0]
+        with RunContext.resume(reference), _local_execution(worker_mode='thread'):
+            cached = collect(ds)[0]
         assert cached == row
         assert [c[0] for c in fixtures.calls] == ['construct', 'start', 'invoke', 'invoke', 'stop', 'close']
 
