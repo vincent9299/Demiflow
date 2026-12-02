@@ -1,3 +1,4 @@
+from _native_relational_fixtures import observe_native_regions
 """The original full-value reducer counterexample, through the native region."""
 from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import pytest

@@ -1,3 +1,4 @@
+from _native_relational_fixtures import observe_native_regions
 """The same sealed relational region and original ACK on private Ray Core."""
 import tempfile
 from types import SimpleNamespace

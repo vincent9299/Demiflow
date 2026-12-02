@@ -1,21 +1,38 @@
 """Bounded read-only evidence from the original sealed graph and final ACK."""
 import json
+import os
+
+import pytest
 from pathlib import Path
 import sqlite3
 from types import SimpleNamespace
 
-from demiflow.execution.contracts.dataflow import ArtifactRef
-from demiflow.execution.storage.streams import read_kernel_image
-from demiflow.execution.storage.objects import RunArtifactStore
-from demiflow.execution.contracts import state_codec
-from demiflow.execution.seal.sealed_plans import load_sealed_plan
+from demiflow.execution.contracts.dataflow_codec import decode_wire_document
+from demiflow.execution.seal.sealed_plans import load_execution_plan
 from demiflow.execution.storage.state_artifacts import StateArtifacts
+
+
+@pytest.fixture(autouse=True)
+def observe_native_regions(tmp_path, monkeypatch):
+    """Observe natural exhaustion on the same algorithm instance in real workers."""
+    from _native_region_probe import install
+    from demiflow.execution.kernels.relational_region import RelationalRegionRuntime
+    directory = tmp_path / 'region-worker-probe'
+    directory.mkdir()
+    monkeypatch.setenv('DEMIFLOW_TEST_REGION_EVENTS', str(tmp_path / 'region-events.jsonl'))
+    (directory / 'sitecustomize.py').write_text('from _native_region_probe import install\ninstall()\n')
+    test_root = Path(__file__).resolve().parent
+    monkeypatch.setenv('PYTHONPATH', os.pathsep.join((str(directory), str(test_root.parent),
+        str(test_root), os.environ.get('PYTHONPATH', ''))))
+    original = RelationalRegionRuntime.records
+    monkeypatch.setattr(RelationalRegionRuntime, 'records', original)
+    install()
 
 
 def native_region_evidence(local):
     directory = Path(local.run_ref.directory)
     action_id = local.stats['action_id']
-    bundle = load_sealed_plan(directory, action_id, version='v3')
+    bundle = load_execution_plan(directory, action_id)
     graph, physical = bundle['graph'], bundle['physical']
     with sqlite3.connect((directory/'run.sqlite').as_uri()+'?mode=ro', uri=True) as db:
         rows = db.execute('SELECT status,prepared FROM runtime_commits WHERE action_id=? ORDER BY sequence LIMIT 257',
@@ -24,25 +41,22 @@ def native_region_evidence(local):
     carrier = StateArtifacts(SimpleNamespace(directory=directory,
         limits={'max_state_bytes':physical.bounds.max_state_bytes})).read(
             json.loads(rows[-1][1])['state']['dataflow-cut-v3'])
+    image = decode_wire_document(carrier['image'], type_name='RecoveryImage', bounds=physical.bounds)
     counters = []
     for stage in physical.stages:
         if not stage.stage_id.startswith('relational-v1-'):
             continue
-        occurrence = stage.occurrences[-1]
-        images = [entry['operator_states'][occurrence] for entry in carrier['contributions']
-                  if occurrence in entry['operator_states']]
-        assert len(images) == 1
-        ref = ArtifactRef(**images[0])
-        store = RunArtifactStore(root=directory/'.dataflow-store', store_id=ref.store_id,
-                                  journal=None, bounds=physical.bounds, readonly=True)
-        try:
-            raw = read_kernel_image(store, ref, physical.bounds, occurrence=occurrence,
-                                    partition=stage.partitions[0])
-            image = state_codec.loads(raw, max_bytes=physical.bounds.max_state_bytes)
-        finally:
-            store.close()
-        measured = image['relational_region']
-        assert measured['region_id'] == stage.stage_id
+        from _worker_event_fixtures import events
+        observed = [event for event in events(os.environ['DEMIFLOW_TEST_REGION_EVENTS'])
+                    if event['event'] == 'region_complete' and event['action_id'] == action_id
+                    and event['run_id'] == local.run_ref.run_id and event['plan_id'] == physical.plan_id
+                    and event['stage_id'] == stage.stage_id]
+        assert len(observed) == 1, observed
+        measured = observed[0]
+        # Final completion retains actual work proof, not a semantically dead
+        # operator snapshot solely to satisfy a diagnostic assertion.
+        assert measured['work_id'] in image.completed_work
+        assert any(entry.work_id == measured['work_id'] for entry in image.contributions)
         counters.append(measured['counters'])
     return graph, physical, counters
 

@@ -1,3 +1,4 @@
+from _native_relational_fixtures import observe_native_regions
 """Real Dataset values, original seals, and measured relational reuse."""
 from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from pathlib import Path

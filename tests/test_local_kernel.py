@@ -1,3 +1,4 @@
+from demiflow.lance import LanceWriteSpec
 """Single-machine stage execution: semantics, real worker use, bounded cleanup."""
 from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import os
@@ -13,6 +14,32 @@ from tests.test_local_relational import _oracle_join, assert_same_rows
 from _worker_event_fixtures import emit, events
 from runtime_v3_owned_crash import assert_released, run_capacity
 from test_dataset_native import sealed_plan
+
+
+_OBSERVED = {}
+
+
+@pytest.fixture(autouse=True)
+def actual_runtime_facts(monkeypatch):
+    """Observe original worker/peak facts before final observation ownership exits."""
+    from demiflow.execution.journal import run_telemetry as driver
+    original = driver.record_execution_metadata
+    _OBSERVED.clear()
+    def record(request, execution):
+        key = (str(request.action.context.directory), request.action.action_id)
+        _OBSERVED[key] = dict(
+            workers_used=[(value['worker_process_id'], value['runner_thread_id'])
+                          for value in execution._observed_workers.values()],
+            peak_active_workers=execution._peak_active_workers,
+            stages=[{'name': node.kernel.kind} for node in execution._graph.nodes])
+        return original(request, execution)
+    monkeypatch.setattr(driver, 'record_execution_metadata', record)
+    yield
+    _OBSERVED.clear()
+
+
+def execution_facts(local):
+    return _OBSERVED[(str(local.run_ref.directory), local.stats['action_id'])]
 
 
 def _assert_workers_returned(session, mode):
@@ -42,7 +69,7 @@ def test_temp_directory_is_accepted_and_left_untouched(tmp_path):
         assert sorted(row['id'] for row in data.range(8).map(lambda row: row).take_all(max_rows=1_000_000, max_bytes=1024**3)) == list(range(8))
     assert list(scratch.iterdir()) == []
     with _local_execution(workers=2, worker_mode='thread', temp_directory=str(tmp_path / 'absent')):
-        assert data.range(3).count() == 3
+        assert data.range(3).count().take(1) == [{'count': 3}]
     assert not (tmp_path / 'absent').exists()
 
 
@@ -55,7 +82,7 @@ def test_fused_map_shuffle_reduce_uses_workers_and_preserves_fold_order(mode):
                   .reduce_by_key('k', lambda a,r: {'k':r['k'], 'values':(a or {}).get('values',[])+[r['v']],
                                                 'pid':os.getpid()}, chunk_bytes=300).take_all(max_rows=1_000_000, max_bytes=1024**3))
         assert {r['k']:r['values'] for r in result} == {k:[i for i in range(120) if i%13==k and i%2==0] for k in range(13)}
-        workers = local.stats['workers_used']
+        workers = execution_facts(local)['workers_used']
         assert len(workers) > 1
         if mode == 'process':
             assert len({pid for pid,_ in workers}) > 1 and all(pid != os.getpid() for pid,_ in workers)
@@ -63,9 +90,9 @@ def test_fused_map_shuffle_reduce_uses_workers_and_preserves_fold_order(mode):
             assert {pid for pid,_ in workers} == {os.getpid()}
         # Actual admitted worker residency is a different counter from retired
         # task-future prefetch. Assert the true capacity bound, never alias them.
-        assert 0 < local.stats['peak_active_workers'] <= 3
+        assert 0 < execution_facts(local)['peak_active_workers'] <= 3
         assert local.stats['engine'] == 'dataflow_v3'
-        assert {'MapOp', 'FilterOp', 'reduce'} <= {s['name'] for s in local.stats['stages']}
+        assert {'MapOp', 'FilterOp', 'reduce'} <= {s['name'] for s in execution_facts(local)['stages']}
     _assert_workers_returned(local, mode)
 
 
@@ -98,7 +125,7 @@ def test_join_fold_fusion_retains_hidden_key_and_unfuses_after_map():
             kinds = [node.kernel.kind for node in graph.nodes]
             assert kinds.count('join') == kinds.count('reduce') == 1
             assert kinds.count('MapOp') == int(change)
-            assert {'join', 'reduce'} <= {stage['name'] for stage in local.stats['stages']}
+            assert {'join', 'reduce'} <= {stage['name'] for stage in execution_facts(local)['stages']}
             if change:
                 assert kinds.index('join') < kinds.index('MapOp') < kinds.index('reduce')
 
@@ -124,7 +151,7 @@ def test_narrow_chain_batch_boundaries_and_limit_match_serial():
     expected=chain(DataAPI())
     with _local_execution(workers=2,worker_mode='thread',batch_rows=7) as local:
         assert chain(data)==expected
-        assert 0 < local.stats['peak_active_workers'] <= 2
+        assert 0 < execution_facts(local)['peak_active_workers'] <= 2
 
 
 @pytest.mark.parametrize('mode',['thread','process'])
@@ -163,10 +190,10 @@ def test_lance_fixed_version_narrow_columns_and_normal_writer(tmp_path):
         ds=data.read_lance(uri,version=1,columns=['k','value'])
         result=ds.reduce_by_key('k',lambda a,r:{'k':r['k'],'sum':(a or {}).get('sum',0)+r['value'],
                                               'values':(a or {}).get('values',[])+[r['value']]})
-        result.write_lance(out,mode='overwrite',schema=pa.schema([('k',pa.int64()),('sum',pa.int64()),('values',pa.list_(pa.int64()))]))
+        result.write(LanceWriteSpec(out, mode='overwrite', schema=pa.schema([('k',pa.int64()),('sum',pa.int64()),('values',pa.list_(pa.int64()))])), mode='overwrite').run()
         assert local.stats['status']=='complete'
         assert local.stats['engine']=='dataflow_v3'
-        assert any(s['name']=='reduce' for s in local.stats['stages'])
+        assert any(s['name']=='reduce' for s in execution_facts(local)['stages'])
     assert lance.dataset(out).to_table().to_pylist()==[{'k':k,'sum':sum(range(k,80,3)), 'values':list(range(k,80,3))} for k in range(3)]
 
 
@@ -185,7 +212,7 @@ def test_hash_prefilter_cannot_replace_exact_keys_or_move_across_udf(tmp_path,mo
         right=data.from_items([{'k':103},{'k':117}])
         assert_same_rows(left.join(right,on='k').take_all(max_rows=1_000_000, max_bytes=1024**3), [{'k':103,'value':3},{'k':117,'value':17}])
         assert local.stats['engine']=='dataflow_v3'
-        assert any(s['name']=='join' for s in local.stats['stages'])
+        assert any(s['name']=='join' for s in execution_facts(local)['stages'])
     assert len(hashed) == 52  # The real worker used the injected collision path.
 
 
@@ -230,6 +257,6 @@ def test_worker_exception_cannot_publish_partial_lance_output(tmp_path):
         return row
     with pytest.raises(RuntimeError,match='do not commit'):
         with _local_execution(workers=2,worker_mode='process',batch_rows=4):
-            data.range(20).map(fail).write_lance(uri,mode='overwrite',schema=pa.schema([('id',pa.int64())]))
+            data.range(20).map(fail).write(LanceWriteSpec(uri, mode='overwrite', schema=pa.schema([('id',pa.int64())])), mode='overwrite').run()
     assert lance.dataset(uri).version==1
     assert lance.dataset(uri).to_table().to_pylist()==[{'id':999}]

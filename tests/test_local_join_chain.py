@@ -1,3 +1,4 @@
+from _native_relational_fixtures import observe_native_regions
 """Same-key reuse preserves values, duplicates, fold order and real work."""
 from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import pytest
