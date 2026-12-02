@@ -5,12 +5,14 @@ import io
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 
-def bounded_csv_rows(stream, *, record_bytes, workspace_bytes, check_stop, **dialect):
+def bounded_csv_rows(stream, *, record_bytes, workspace_bytes, check_stop, admit=None, **dialect):
     """Feed the CSV parser one bounded logical record at a time.
 
     Count possible fields conservatively, including delimiters inside quotes.
     This bounds parser buffers and field containers before they are allocated.
     Each logical record gets its own allowance, including multifile headers.
+    ``admit`` (optional) receives the record's complete next peak before each
+    physical read, so the caller composes it with its original grant.
     """
     delimiter = dialect.get('delimiter', ',')
     remaining = workspace_bytes
@@ -25,6 +27,9 @@ def bounded_csv_rows(stream, *, record_bytes, workspace_bytes, check_stop, **dia
             # Unicode field workspace. Read one extra character to detect
             # overflow without handing a truncated physical line to the parser.
             limit = min(raw_remaining, max(0, (remaining - 128) // 16))
+            if admit is not None:
+                # Already consumed record workspace plus this read's worst case.
+                admit(workspace_bytes - remaining + 16 * (limit + 1) + 128)
             line = stream.readline(limit + 1)
             if not line:
                 return
@@ -47,15 +52,21 @@ def bounded_csv_rows(stream, *, record_bytes, workspace_bytes, check_stop, **dia
             return
 
 
-def string_csv_rows(stream, *, record_bytes, workspace_bytes, check_stop):
+def string_csv_rows(stream, *, record_bytes, workspace_bytes, check_stop, admit=None):
     """Preserve the default DictReader row and blank-line semantics."""
     # The header and current row can coexist. The encoder accounts for the
     # actual row separately, including the mapping and its tagged values.
+    import sys
+    header = [0]
+    record_admit = None if admit is None else (lambda peak: admit(header[0] + peak))
     rows = bounded_csv_rows(stream, record_bytes=record_bytes,
-                            workspace_bytes=workspace_bytes // 2, check_stop=check_stop)
+                            workspace_bytes=workspace_bytes // 2, check_stop=check_stop,
+                            admit=record_admit)
     names = next(rows, None)
     if names is None:
         return
+    # The parsed header stays alive for every later row of this file.
+    header[0] = sys.getsizeof(names) + sum(sys.getsizeof(name) for name in names)
     for values in rows:
         if not values:
             continue

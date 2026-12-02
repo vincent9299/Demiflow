@@ -15,6 +15,7 @@ import io
 import json
 import pickle
 import itertools
+import sys
 from collections import deque
 from pathlib import Path
 from typing import Any, Iterator, Mapping
@@ -163,16 +164,22 @@ class _BaseReader:
     def _pending_record(self):
         return self._pending_record_value
 
+    # Readers that publish their own pending holding to the Worker frame window.
+    # Items does so for literal rows; FileReader for every row it decoded.
+    _counts_pending = False
+
     @_pending_record.setter
     def _pending_record(self, record):
         # A source owns exactly one pending shell. Its immutable metadata is
         # measured on replacement, not every time the worker asks for holding.
         self._pending_record_value = record
         self._pending_hold_bytes = 0
-        if record is not None and getattr(self, '_literal_rows', None) is not None:
-            from demiflow.execution.contracts.record_codec import retained_record_bytes, _body_facts_bytes
-            self._pending_hold_bytes = (retained_record_bytes(record, self._services.bounds)
-                                        - _body_facts_bytes(record))
+        if record is not None and (self._counts_pending or getattr(self, '_literal_rows', None) is not None):
+            self._pending_hold_bytes = self._pending_shell_bytes(record)
+
+    def _pending_shell_bytes(self, record):
+        from demiflow.execution.contracts.record_codec import retained_record_bytes, _body_facts_bytes
+        return retained_record_bytes(record, self._services.bounds) - _body_facts_bytes(record)
 
     def bind_chunk_services(self, services: RuntimeServices | None) -> None:
         """Bind one durable source scope before any write; detach preserves type.
@@ -577,8 +584,96 @@ class RangeReader(_BaseReader):
         return self._value == self._end
 
 
+def _csv_field_width(pa, types):
+    """Largest decoded bytes per CSV field over ``types`` (inference: <= 8)."""
+    width = 8
+    for kind in types:
+        if pa.types.is_dictionary(kind):
+            kind = kind.index_type
+        if pa.types.is_large_string(kind) or pa.types.is_large_binary(kind):
+            size = 8
+        elif pa.types.is_string(kind) or pa.types.is_binary(kind):
+            size = 4
+        else:
+            try:
+                size = max(1, (kind.bit_width + 7) // 8)
+            except ValueError:
+                size = 32
+        width = max(width, size)
+    return width
+
+
 class FileReader(_BaseReader):
     """Fixed file manifest with a per-format bounded decoder and one open FD."""
+
+    # Bytes the suspended format generator still retains (stream workspace,
+    # decoded Arrow batch, row-group pages, partial text line). It is reset only
+    # when that generator or stream actually exits.
+    _decode_hold = 0
+    _counts_pending = True
+
+    def _pending_shell_bytes(self, record):
+        from demiflow.execution.contracts.dataflow import BufferRowRef
+        from demiflow.execution.contracts.record_codec import retained_record_bytes, _record_native_bytes
+        if type(record.inline) is BufferRowRef:
+            # Native image/binary backing belongs to its 09 output owner and is
+            # already in that holding set; this reader keeps only the shell.
+            bounds = self._services.bounds
+            return retained_record_bytes(record, bounds) - _record_native_bytes(record, bounds)
+        return super()._pending_shell_bytes(record)
+
+    @property
+    def pending_inline_bytes(self):
+        from demiflow.execution.contracts.dataflow import BufferRowRef
+        record = self._pending_record
+        if record is None or record.inline is None or type(record.inline) is BufferRowRef:
+            return 0
+        from demiflow.execution.contracts.record_codec import record_body_facts
+        return record_body_facts(record, self._services.bounds, need='native').native_bytes
+
+    @property
+    def pending_record_bytes(self):
+        record = self._pending_record
+        if record is None:
+            return 0
+        from demiflow.execution.contracts.record_codec import _body_facts_bytes
+        return self._pending_hold_bytes + _body_facts_bytes(record)
+
+    @property
+    def buffered_bytes(self):
+        return self._decode_hold
+
+    @property
+    def retained_bytes(self):
+        return self._decode_hold + self.pending_record_bytes
+
+    def _hold_decode(self, size):
+        self._decode_hold = size
+
+    def _admit_decode(self, peak):
+        """Admit a decoder peak that already includes this reader's holding.
+
+        Within a Worker the original shared frame call composes it with every
+        other admitted owner of the same grant; standalone readers use the
+        assignment's resident grant. Neither path creates another budget.
+        """
+        from demiflow.execution.contracts.record_codec import admit_workspace
+        bounds = self._services.bounds
+        shared = getattr(self, '_shared_frame_call', None)
+        if shared is not None:
+            shared(admit_workspace, peak, bounds, _frame_source_reader_growth=self)
+            return
+        admit_workspace(peak, bounds,
+                        resident_bytes=stage_resident_bytes(getattr(self._services, 'assignment', None)),
+                        retained=self.retained_bytes - self.buffered_bytes)
+
+    def _format_io(self):
+        from demiflow.execution.contracts.record_codec import resident_limit
+        from .file_formats import read_chunk
+        bounds = self._services.bounds
+        resident = resident_limit(bounds, stage_resident_bytes(getattr(self._services, 'assignment', None)))
+        return dict(admit=self._admit_decode, hold=self._hold_decode,
+                    check_stop=self._services.check_stop), read_chunk(bounds, resident)
 
     def _setup(self, split: SourceSplit) -> None:
         plan = _source_plan(self._snapshot, self._services)
@@ -657,59 +752,70 @@ class FileReader(_BaseReader):
         fmt = self._format
         options = self._options
         display_path = self._display_paths[self._file_index]
+        from . import file_formats
+        io_hooks, chunk = self._format_io()
+        maximum = self._services.bounds.max_row_bytes
         if fmt in ("json", "jsonl"):
             opener = gzip.open if path.endswith(".gz") else open
             with opener(path, "rb") as stream:
                 prefix = stream.read(1)
                 while prefix and prefix.isspace():
+                    self._services.check_stop()
                     prefix = stream.read(1)
                 stream.seek(0)
                 if prefix == b"[":
-                    import ijson
-                    rows = ijson.items(stream, options.get("item_prefix") or "item", use_float=True)
+                    # Each selected item stays raw and bounded until the original
+                    # raw_workspace admission; ijson validates only the skeleton.
+                    rows = file_formats.json_items(stream, options.get("item_prefix") or "item",
+                                                   max_bytes=maximum, chunk=chunk, **io_hooks)
                 else:
-                    def lines():
-                        while True:
-                            line = stream.readline(self._services.bounds.max_row_bytes + 1)
-                            if not line:
-                                return
-                            if len(line) > self._services.bounds.max_row_bytes:
-                                raise DataflowError("BUDGET_EXCEEDED", "JSON line exceeds max_row_bytes")
-                            if line.strip():
-                                yield json.loads(line)
-                    rows = lines()
-                for row in rows:
-                    if not isinstance(row, dict):
-                        raise DataflowError("INVALID_CONTRACT", "JSON Dataset requires object rows")
-                    if options.get("include_paths"):
-                        row = {**row, "path": display_path}
-                    yield row
+                    rows = file_formats.json_lines(stream, max_bytes=maximum, **io_hooks)
+                try:
+                    for row in rows:
+                        if not isinstance(row, dict):
+                            raise DataflowError("INVALID_CONTRACT", "JSON Dataset requires object rows")
+                        if options.get("include_paths"):
+                            # A new mapping shell coexists with the parsed row.
+                            self._admit_decode(self._decode_hold + sys.getsizeof(row) + 256)
+                            row = {**row, "path": display_path}
+                        yield row
+                        del row
+                finally:
+                    rows.close()
             return
         if fmt == "records":
-            from demiflow.data.records import iter_file_records
-
-            record_format = "json" if fmt == "json" else ("text" if fmt == "text" else "jsonl")
-            if fmt == "records":
-                record_format = options.get("format", "jsonl")
-            yield from iter_file_records(
-                path, format=record_format, item_prefix=options.get("item_prefix"),
+            rows = file_formats.located_records(
+                path, format=options.get("format", "jsonl"), item_prefix=options.get("item_prefix"),
                 max_records=options.get("max_records"), missing=options.get("missing", "error"),
-            )
+                max_bytes=maximum, chunk=chunk, **io_hooks)
+            try:
+                yield from rows
+            finally:
+                rows.close()
             return
         if fmt == "text":
             encoding = str(options.get("encoding", "utf-8"))
             drop_empty = bool(options.get("drop_empty_lines", True))
             opener = gzip.open if path.endswith(".gz") else open
-            with opener(path, "rt", encoding=encoding) as stream:
-                for line in stream:
-                    text = line.rstrip("\n")
-                    if text or not drop_empty:
-                        yield {"text": text}
+            with opener(path, "rb") as stream:
+                # {"text": line} encodes at least one byte per code point.
+                lines = file_formats.text_lines(stream, encoding=encoding, max_chars=maximum,
+                                                chunk=chunk, **io_hooks)
+                try:
+                    for text in lines:
+                        if text or not drop_empty:
+                            yield {"text": text}
+                        del text
+                finally:
+                    lines.close()
             return
         if fmt == "binary_files":
             include_paths = bool(options.get("include_paths", False))
-            maximum = self._services.bounds.max_row_bytes
             with open(path, 'rb') as stream:
+                import os
+                size = os.fstat(stream.fileno()).st_size
+                # The bytes leaf is allocated by read(); admit it beforehand.
+                self._admit_decode(sys.getsizeof(b'') + min(size, maximum) + 1)
                 data = stream.read(maximum + 1)
             if len(data) > maximum:
                 raise DataflowError('BUDGET_EXCEEDED', 'Binary file exceeds max_row_bytes')
@@ -727,28 +833,35 @@ class FileReader(_BaseReader):
             workspace = min(bounds.max_batch_bytes,
                             resident - bounds.max_row_bytes - self._stream.raw.workspace_bytes)
             self._stream.raw.check_version()
+            stream_bytes = self._stream.raw.workspace_bytes
             payload = self._stream
             if self._csv_read_path.endswith(".gz"):
                 payload = gzip.GzipFile(fileobj=payload, mode="rb")
-            with io.TextIOWrapper(payload, newline="", encoding="utf-8") as stream:
-                for row in string_csv_rows(stream, record_bytes=bounds.max_row_bytes,
-                                           workspace_bytes=workspace, check_stop=self._services.check_stop):
-                    if options.get('include_paths'):
-                        row['path'] = self._display_paths[self._file_index]
-                    yield row
+            # The verified split stream's buffers stay held between rows; each
+            # logical record's parser workspace is admitted before every read.
+            self._admit_decode(stream_bytes)
+            self._hold_decode(stream_bytes)
+            try:
+                with io.TextIOWrapper(payload, newline="", encoding="utf-8") as stream:
+                    for row in string_csv_rows(stream, record_bytes=bounds.max_row_bytes,
+                                               workspace_bytes=workspace, check_stop=self._services.check_stop,
+                                               admit=lambda peak: self._admit_decode(stream_bytes + peak)):
+                        if options.get('include_paths'):
+                            row['path'] = self._display_paths[self._file_index]
+                        yield row
+                        del row
+            finally:
+                self._hold_decode(0)
             return
         if fmt == "parquet":
-            import pyarrow.parquet as pq
-
-            columns = options.get("columns")
-            with pq.ParquetFile(path) as parquet:
-                # One row per decoded batch bounds conversion independently of
-                # row-group size; oversize rows are rejected before publication.
-                for batch in parquet.iter_batches(batch_size=1, columns=columns):
-                    if batch.nbytes > self._services.bounds.max_row_bytes:
-                        raise DataflowError("BUDGET_EXCEEDED", "Parquet row exceeds max_row_bytes")
-                    self._schema_ref = self._schemas.put(batch.schema)
-                    yield from batch.to_pylist()
+            rows = file_formats.parquet_rows(
+                path, columns=options.get("columns"), bounds=self._services.bounds, chunk=chunk,
+                on_schema=lambda schema: setattr(self, '_schema_ref', self._schemas.put(schema)),
+                **io_hooks)
+            try:
+                yield from rows
+            finally:
+                rows.close()
             return
         if fmt == "images":
             yield from self._image_rows(path)
@@ -785,11 +898,41 @@ class FileReader(_BaseReader):
             raise DataflowError('BUDGET_EXCEEDED',
                                 'CSV input blocks leave no decoded batch budget')
         self._stream.raw.check_version()
+        from demiflow.execution.outputs.row_memory import arrow_row_bound
+        # The verified split stream and Arrow's input block plus lookahead are
+        # held for the whole scan; admit them before open_csv reads the first
+        # block (which it does to infer the schema).
+        input_hold = self._stream.raw.workspace_bytes + 2 * block_bytes
+        self._admit_decode(input_hold)
+        self._hold_decode(input_hold)
+        try:
+            yield from self._native_csv_batches(pa, pacsv, read_options, block_bytes, batch_window,
+                                                input_hold, arrow_row_bound)
+        finally:
+            self._hold_decode(0)
+
+    def _native_csv_batches(self, pa, pacsv, read_options, block_bytes, batch_window,
+                            input_hold, arrow_row_bound):
+        from demiflow.execution.sources.csv_source import arrow_csv_input
+        options, bounds = self._options, self._services.bounds
+        # Each input byte ends at most one field. A decoded batch built from
+        # the current block plus its carried partial row therefore holds at
+        # most 2*block fields of the widest fixed/offset column type, its
+        # variable-length bytes and validity bits. Arrow decodes the first
+        # block inside open_csv for inference (types <= 8 bytes unless the
+        # explicit column_types are wider), so admit that before opening.
+        convert = options.get('convert_options')
+        width = _csv_field_width(pa, (convert.column_types.values()
+                                      if convert is not None and convert.column_types else ()))
+        self._admit_decode(input_hold + 2 * block_bytes * (width + 2))
         with (arrow_csv_input(self._stream, self._csv_read_path) as input_stream,
               pacsv.open_csv(input_stream, read_options=read_options,
                              parse_options=options.get('parse_options'),
-                             convert_options=options.get('convert_options')) as reader):
+                             convert_options=convert) as reader):
             schema = reader.schema
+            # Later batches also add the per-column buffer alignment padding.
+            decode_bound = (2 * block_bytes * (max(width, _csv_field_width(pa, schema.types)) + 2)
+                            + 3 * 64 * max(1, len(schema)))
             if options.get('include_paths'):
                 index = schema.get_field_index('path')
                 field = pa.field('path', pa.string())
@@ -798,6 +941,7 @@ class FileReader(_BaseReader):
             ordinal = 0
             while True:
                 self._services.check_stop()
+                self._admit_decode(input_hold + decode_bound)
                 try:
                     batch = reader.read_next_batch()
                 except StopIteration:
@@ -808,6 +952,8 @@ class FileReader(_BaseReader):
                     if batch.get_total_buffer_size() + 2 * block_bytes > batch_window:
                         raise DataflowError('BUDGET_EXCEEDED',
                                             'CSV decoded buffers and input blocks exceed batch budget')
+                    held = input_hold + batch.get_total_buffer_size()
+                    self._hold_decode(held)
                     if self._snapshot.immutable_identity.get('record_carrier_v1') == 'mapped_arrow':
                         from demiflow.execution.sources.arrow_payload import publish_source_rows
                         yield from publish_source_rows(batch, reader=self, retained_bytes=2 * block_bytes,
@@ -820,6 +966,9 @@ class FileReader(_BaseReader):
                         try:
                             if part.nbytes > bounds.max_row_bytes:
                                 raise DataflowError('BUDGET_EXCEEDED', 'CSV row exceeds max_row_bytes')
+                            # The Python row coexists with the held batch; bound
+                            # it from offsets/types before to_pylist allocates.
+                            self._admit_decode(held + arrow_row_bound(part, 0) + 256)
                             row = part.to_pylist()[0]
                         finally:
                             del part
@@ -831,6 +980,7 @@ class FileReader(_BaseReader):
                     # Do not retain a previous batch while asking Arrow to
                     # allocate and decode the next one.
                     del batch
+                    self._hold_decode(input_hold)
 
     def _image_rows(self, path: str) -> Iterator[Any]:
         from .image_rows import read_image_row
