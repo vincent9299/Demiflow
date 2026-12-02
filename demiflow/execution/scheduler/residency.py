@@ -153,11 +153,17 @@ def choose_durable_phase(physical, groups, partition_groups, *, completed, value
                 continue
             if group <= completed:
                 continue
+            # A cohort can contain already completed siblings. They will not
+            # be assigned again; their old finite seal or stopped input cannot
+            # make its remaining consumer ready. Inspect only actual unfinished
+            # work, including inputs from those now-retired siblings.
+            unfinished = group - completed
             inputs = [edge for edge in physical.exchanges
-                      if set(edge.consumer_partitions) & group and not set(edge.producer_partitions) <= group]
+                      if set(edge.consumer_partitions) & unfinished
+                      and not set(edge.producer_partitions) <= unfinished]
             if any(edge.mode == 'finite_sealed' and edge.channel_id not in finite_seals for edge in inputs):
                 continue
-            pending = waiting_for(group)
+            pending = waiting_for(unfinished)
             eof = bool(inputs) and all(edge.mode == 'finite_sealed' or
                     all((edge.edge_id, p) in edge_eoi for p in edge.producer_partitions) for edge in inputs)
             if pending or eof:
