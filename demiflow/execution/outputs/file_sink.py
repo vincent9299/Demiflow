@@ -238,6 +238,43 @@ class FileSink(Datasink):
             self.target_schema = decode(binding['schema'], bounds=schema_bounds(self.run.limits))
         self.root = self.run.object_namespace(self.target.parent) / 'files' / action.action_id
         self.root.mkdir(parents=True, exist_ok=True)
+        # Real staging handles whose close could not be shown complete. The
+        # write service that built this sink keeps it and calls close() from
+        # its own lifecycle cleanup; this is not a ledger and nothing is
+        # settled for a handle listed here.
+        self._unclosed = []
+
+    @property
+    def close_pending(self):
+        """True while a staging descriptor of this sink is not known closed."""
+        return bool(self._unclosed)
+
+    def close(self):
+        """Pure close of handles left open by a failed preparation.
+
+        No block is read, nothing is prepared or published. Each handle is
+        closed again; only one that is then really closed has its private
+        staging removed and its commit-owned registration settled to the
+        actual zero. A handle that still cannot be closed stays owned here and
+        the error is raised, so the caller's cleanup reports it.
+        """
+        while self._unclosed:
+            path, raw = self._unclosed[0]
+            failure = None
+            try:
+                raw.close()
+            except Exception as error:
+                failure = error
+            if not raw.closed:
+                raise failure or OSError('File staging descriptor is still open')
+            self._unclosed.pop(0)
+            self._settle_staging(path)
+
+    def _settle_staging(self, path):
+        path.unlink(missing_ok=True)
+        self._sync(path.parent)
+        if _info(path) is None:
+            self.run.reserve_artifact_bytes(path, 0)
 
     def recovery_identity(self):
         return {'kind': 'file', 'format': self.format, 'path': str(self.target),
@@ -458,10 +495,8 @@ class FileSink(Datasink):
     def _discard_staging(self, path, original, stream, writer, raw):
         """Close this preparation's own handles, then remove its private staging.
 
-        The preparation that opened the file is its only owner (the sink is
-        built per commit and nothing later holds it), so the one real close
-        happens here, in the same call. Preparation never publishes, so this
-        inode cannot be the target.
+        Preparation never publishes, so this inode cannot be the target. The
+        handles are closed here, in the call that opened them.
 
         The descriptor's actual state decides what follows. A buffered file
         closes its descriptor even when the final flush fails, so ``closed``
@@ -469,10 +504,12 @@ class FileSink(Datasink):
         unlinked and, once it is really gone, the commit-owned registration
         settled to the actual zero through the same journal call that
         reserved it. If the descriptor cannot be shown closed, its bytes may
-        still be on disk: nothing is unlinked or settled, and the staging and
-        its reservation stay for the journal's existing orphan cleanup. That
-        unknown is reported on the first failure, never hidden; every cleanup
-        failure is a note on it.
+        still be on disk: nothing is unlinked or settled, and the real handle
+        stays owned by this sink (``_unclosed``) until ``close()`` succeeds.
+        The write service keeps a sink with such a duty and closes it from
+        its lifecycle cleanup; no later preparation is needed for that. The
+        unknown is reported on the first failure; every cleanup failure is a
+        note on it.
         """
         def note(text):
             original.add_note('File staging cleanup also failed: ' + text)
@@ -491,13 +528,11 @@ class FileSink(Datasink):
             except Exception as error:
                 note(type(error).__name__ + ': ' + str(error))
             if not raw.closed:
-                note('staging descriptor is not known closed; its file and reservation are kept')
+                self._unclosed.append((path, raw))
+                note('staging descriptor is not known closed; its handle, file and reservation are kept')
                 return
         try:
-            path.unlink(missing_ok=True)
-            self._sync(path.parent)
-            if _info(path) is None:
-                self.run.reserve_artifact_bytes(path, 0)
+            self._settle_staging(path)
         except Exception as error:
             note(type(error).__name__ + ': ' + str(error))
 

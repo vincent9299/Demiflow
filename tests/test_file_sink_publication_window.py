@@ -445,26 +445,105 @@ def test_failed_final_flush_still_closes_the_real_descriptor_then_removes_and_se
         assert not list(sink.root.glob('*.prepared')) and list(staged(run).values()) == [0]
 
 
-def test_descriptor_not_known_closed_keeps_file_and_reservation_and_says_so(tmp_path, monkeypatch):
+class _ClosesLater:
+    """A real file whose close fails until allowed; ``closed`` is the truth."""
+
+    def __init__(self, raw):
+        self._raw, self.allowed, self.attempts = raw, False, 0
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
+
+    @property
+    def closed(self):
+        return self._raw.closed
+
+    def close(self):
+        self.attempts += 1
+        if not self.allowed:
+            raise OSError('close did not complete')
+        self._raw.close()
+
+
+def test_descriptor_not_known_closed_keeps_its_real_handle_until_a_pure_close(tmp_path, monkeypatch):
+    import os
     table = rows_table(40)
     with write_scope(tmp_path, unfinished=True) as (run, scope):
         sink = FileSink(scope, FileWriteTarget('json', str(tmp_path / 'rows.json')), mode='create')
         with monkeypatch.context() as patch:
-            opened = _staging_files(patch, lambda fd: _NeverClosed(io.open(fd, 'wb')))
+            opened = _staging_files(patch, lambda fd: _ClosesLater(io.open(fd, 'wb')))
             with pytest.raises(ValueError, match='original source failed') as failure:
                 publish(scope, sink, _failing_source(table), 40)
+        fd, handle = opened[0]
         notes = ' '.join(failure.value.__notes__)
         assert 'close did not complete' in notes and 'not known closed' in notes
-        # Unknown: nothing was unlinked and nothing was refunded.
+        # Unknown: nothing unlinked, nothing refunded, and the very handle is
+        # still owned by the sink with the descriptor really open.
         files = list(sink.root.glob('*.prepared'))
         registered, = staged(run).values()
         assert len(files) == 1 and registered > 0
-        # The sink keeps no hidden duty that only another prepare could clear.
-        assert not hasattr(sink, '_unclosed')
-        opened[0][1]._raw.close()
-        staging = files[0]
-    # The journal's existing orphan cleanup owns what was left behind.
-    assert not staging.exists()
+        assert sink.close_pending and sink._unclosed == [(files[0], handle)]
+        os.fstat(fd)
+        # A pure close that still fails keeps the duty and says so.
+        prepare = FileSink.prepare
+        monkeypatch.setattr(FileSink, 'prepare', lambda *args: pytest.fail('cleanup must not prepare again'))
+        with pytest.raises(OSError, match='close did not complete'):
+            sink.close()
+        assert sink.close_pending and files[0].exists() and list(staged(run).values()) == [registered]
+        # Once the descriptor really closes, the same pure close settles.
+        handle.allowed = True
+        sink.close()
+        assert not sink.close_pending and handle.closed
+        with pytest.raises(OSError):
+            os.fstat(fd)
+        assert not files[0].exists() and list(staged(run).values()) == [0]
+        sink.close()
+        monkeypatch.setattr(FileSink, 'prepare', prepare)
+
+
+def test_write_service_keeps_the_unclosed_sink_and_closes_it_from_its_lifecycle(tmp_path, monkeypatch):
+    """SDK whole write: failed prepare -> service holds the sink -> execution close."""
+    from demiflow import data
+    from demiflow.execution.outputs.write_operator import GraphWriteService
+    from demiflow.execution.pipeline.local_kernel import local_execution
+
+    held, closed = [], []
+    prepare = FileSink.prepare
+    def failing_prepare(sink, blocks, context):
+        class Failing:
+            publication_window = getattr(blocks, 'publication_window', None)
+            def __iter__(self):
+                return self
+            def __next__(self):
+                next(blocks)
+                raise ValueError('original source failed')
+        return prepare(sink, Failing(), context)
+    lifecycle = GraphWriteService.close_unclosed_sinks
+    def observe(service):
+        held.extend((sink.close_pending, [handle for _, handle in sink._unclosed])
+                    for sink in service._unclosed_sinks)
+        for sink in service._unclosed_sinks:
+            for _, handle in sink._unclosed:
+                handle.allowed = True
+        result = lifecycle(service)
+        closed.append(list(service._unclosed_sinks))
+        return result
+    monkeypatch.setattr(FileSink, 'prepare', failing_prepare)
+    monkeypatch.setattr(GraphWriteService, 'close_unclosed_sinks', observe)
+    opened = _staging_files(monkeypatch, lambda fd: _ClosesLater(io.open(fd, 'wb')))
+    target = tmp_path / 'rows.json'
+    with pytest.raises(Exception) as failure:
+        with RunContext.start(tmp_path / 'run'), local_execution(
+                workers=1, worker_mode='thread', temp_directory=str(tmp_path)):
+            data.range(20).write(data.FileWriteTarget('json', str(target)), mode='overwrite').take_all(
+                max_rows=20, max_bytes=1 << 20)
+    assert opened, 'the public write reached FileSink.prepare'
+    handle = opened[0][1]
+    # The service held the very sink that still owned the open handle, and
+    # its lifecycle close (not another prepare) closed that handle for real.
+    assert held == [(True, [handle])]
+    assert handle.closed and handle.attempts >= 2 and closed[-1] == []
+    assert not target.exists()
 
 
 def test_close_failure_after_a_complete_write_is_cleaned_by_the_same_prepare(tmp_path, monkeypatch):

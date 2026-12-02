@@ -112,6 +112,9 @@ class GraphWriteService:
         self._confirmed_targets = set()
         self._failed_targets = set()
         self._target_retained = 0
+        # Native sinks that still own an unclosed staging handle. They stay
+        # here, with that real handle, until close() below closes it.
+        self._unclosed_sinks = []
         self.retain_output = None
         self.confirm_output = None
         graph = execution._graph
@@ -239,6 +242,27 @@ class GraphWriteService:
         self._confirmed_targets.clear()
         self._failed_targets.clear()
         self._target_retained = 0
+        self.close_unclosed_sinks()
+
+    def close_unclosed_sinks(self):
+        """Pure close of staging handles a failed preparation left open.
+
+        Nothing is prepared or published. A sink whose handle still cannot be
+        closed remains held and its error is raised into the caller's
+        existing cleanup report; the handle is never dropped unclosed.
+        """
+        errors = []
+        for sink in list(self._unclosed_sinks):
+            try:
+                sink.close()
+            except Exception as error:
+                errors.append(error)
+            else:
+                self._unclosed_sinks.remove(sink)
+        if errors:
+            for error in errors[1:]:
+                errors[0].add_note('Another write staging handle is also still open: ' + str(error))
+            raise errors[0]
 
     def _exact_merge_source(self, node):
         """Use only the validated direct source edge and its fixed native query."""
@@ -634,6 +658,7 @@ class GraphWriteService:
                     else resolve_native_target(scope, target, write_options=options, schema_merge_disk_bytes=disk_bytes,
                                       exact_merge_source=self._exact_merge_source(node)))
             coordinator = CommitCoordinator(scope)
+            native = sink
             sink = self._owned_target(sink, node)
             existing = self.run.journal.latest_execution_commit(scope_id)
             try:
@@ -675,6 +700,12 @@ class GraphWriteService:
             except UnresolvedCommit as exc:
                 raise DataflowError('UNKNOWN_EFFECT',
                     'Original graph write effect cannot be established: ' + str(exc)) from exc
+            finally:
+                # This sink is rebuilt per commit. If its failed preparation
+                # left a real handle unclosed, the service keeps the sink so
+                # its own lifecycle close() finishes that close.
+                if getattr(native, 'close_pending', False):
+                    self._unclosed_sinks.append(native)
         if fact['status'] != 'acked':
             raise DataflowError('UNKNOWN_EFFECT', 'Graph write lacks its original ACK')
         self._completed(node, fact, sink_id)
