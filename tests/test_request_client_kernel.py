@@ -84,11 +84,24 @@ def test_public_constructor_resource_keeps_actual_business_state_owner(tmp_path)
         assert len(calls) == 2 and client._runtime is None
 
 
-def test_shared_actor_resources_use_one_original_lifecycle_and_scope(tmp_path):
+def test_shared_actor_resources_use_one_original_lifecycle_and_scope(tmp_path, monkeypatch):
     client = RequestClient('policy')
     actor = SharedClientActor(tmp_path / 'lifecycle')
+    from demiflow.execution.operator_bindings.request_client_runtime import RequestClientRuntime
+    created = []
+    original_start = RequestClientRuntime.astart
+    async def observe_start(resource):
+        existed = resource.manager is not None
+        await original_start(resource)
+        if not existed:
+            created.append((id(resource), resource.occurrence, id(resource.manager)))
+    monkeypatch.setattr(RequestClientRuntime, 'astart', observe_start)
     with server() as (origin, calls):
-        with RunContext.start(tmp_path / 'run', execution=config(origin, 'thread')) as run:
+        # This scenario sends a short URL and a two-byte response. Declare that
+        # actual bound: two default 16 MiB call windows plus explicit HTTP
+        # resources cannot fit the unchanged 224 MiB usable host grant.
+        with RunContext.start(tmp_path / 'run', execution=config(origin, 'thread'),
+                              limits={'max_row_bytes': 65536}) as run:
             rows = (data.from_items([{'url': origin + '/ok'}])
                 .map(actor, fn_kwargs={'client': client})
                 .map(actor, fn_kwargs={'client': client})
@@ -97,6 +110,29 @@ def test_shared_actor_resources_use_one_original_lifecycle_and_scope(tmp_path):
             assert run.journal.budget_consumed('requests') == 2
         assert len(calls) == 2 and client._runtime is None
     assert Path(actor.log).read_text().splitlines() == ['start', 'close:2']
+    # One actor lifecycle does not make two occurrence-bound HTTP resources one.
+    assert len(created) == 2
+    assert all(len({item[index] for item in created}) == 2 for index in range(3))
+
+
+
+def test_shared_actor_default_windows_reject_before_any_http_or_lifecycle(tmp_path):
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    client = RequestClient('policy')
+    actor = SharedClientActor(tmp_path / 'lifecycle')
+    with server() as (origin, calls):
+        with pytest.raises(DataflowError, match='Shared actor closure does not fit') as failure:
+            with RunContext.start(tmp_path / 'run', execution=config(origin, 'thread')) as run:
+                pipeline = (data.from_items([{'url': origin + '/ok'}])
+                    .map(actor, fn_kwargs={'client': client})
+                    .map(actor, fn_kwargs={'client': client}))
+                try:
+                    pipeline.take_all(max_rows=4, max_bytes=65536)
+                finally:
+                    assert run.journal.budget_consumed('requests') == 0
+        assert failure.value.code == 'BUDGET_EXCEEDED'
+        assert calls == [] and client._runtime is None
+    assert not Path(actor.log).exists()
 
 
 def test_shared_resource_failure_preserves_original_close_retry():
