@@ -6,7 +6,7 @@ from pathlib import Path
 
 from demiflow import data
 from demiflow.execution.pipeline.run_context import RunContext
-from demiflow.execution.seal.sealed_plans import load_sealed_plan
+from demiflow.execution.seal.sealed_plans import load_execution_plan
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 
@@ -24,7 +24,7 @@ def test_real_chain_preserves_values_order_and_explicit_region(tmp_path):
             rows = build_chain().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows == [{'k': 1, 'values': [('a', 10, 7), ('a', 11, 7), ('c', 10, 7), ('c', 11, 7)]},
                         {'k': 2, 'values': [('b', 20, 8)]}]
-        bundle = load_sealed_plan(run.directory, 'action-1', version='v3')
+        bundle = load_execution_plan(run.directory, 'action-1')
         graph, physical = bundle['graph'], bundle['physical']
         regions = [s for s in physical.stages if s.stage_id.startswith('relational-v1-')]
         assert len(regions) == 1
@@ -275,7 +275,6 @@ def test_group_after_left_join_keeps_composite_null_groups_and_typed_keys(tmp_pa
 def test_fixed_three_way_join_selects_native_offsets_under_its_stage_grant(tmp_path, monkeypatch, record_property):
     import lance
     import pyarrow as pa
-    from demiflow.execution.hosts import datafusion as host
     from demiflow.execution.contracts.relational_region import OFFSET_WINDOW, interpret_region
     from _native_relational_fixtures import native_region_evidence
 
@@ -291,7 +290,8 @@ def test_fixed_three_way_join_selects_native_offsets_under_its_stage_grant(tmp_p
     def unexpected_sql(*args, **kwargs):
         pytest.fail('public three-way join launched a SQL process')
 
-    monkeypatch.setattr(host, '_start_sql_worker', unexpected_sql)
+    import sys
+    assert 'demiflow.execution.hosts.datafusion' not in sys.modules
     from demiflow.operators.relational_region import RegionSpool as _RegionSpool
     from collections import Counter
     reads, observed = Counter(), []
@@ -316,7 +316,6 @@ def test_fixed_three_way_join_selects_native_offsets_under_its_stage_grant(tmp_p
             graph, physical, counters = native_region_evidence(local)
         stage = next(s for s in physical.stages if s.stage_id.startswith('relational-v1-'))
         selected = interpret_region(graph, stage)
-        assert not selected.sql_offsets
         assert selected.native_offsets == (grant == 1024)
         if selected.native_offsets:
             assert stage.resident_bytes >= OFFSET_WINDOW
@@ -339,7 +338,6 @@ def test_skewed_bucket_refuses_unbounded_native_sort_before_spawning(tmp_path, m
     import lance
     import pyarrow as pa
     from demiflow.operators.relational import group_key as group_key
-    from demiflow.execution.hosts import datafusion as host
     from _native_relational_fixtures import native_region_evidence
 
     # Distinct keys in one hash bucket. A conservative multiplicity bound
@@ -355,7 +353,8 @@ def test_skewed_bucket_refuses_unbounded_native_sort_before_spawning(tmp_path, m
         lance.write_dataset(pa.table({'k':[k]*34, n:list(range(34))}), str(tmp_path/n))
     def unexpected(*args, **kwargs):
         raise AssertionError('skewed inputs must use the original bounded comparison')
-    monkeypatch.setattr(host, '_start_sql_worker', unexpected)
+    import sys
+    assert 'demiflow.execution.hosts.datafusion' not in sys.modules
     with RunContext.start(tmp_path/'run', limits={'memory_bytes':1<<30,'max_row_bytes':65536,'max_batch_bytes':1<<20}), \
             _local_execution(workers=2, worker_mode='thread', memory_bytes=1<<30) as local:
         a,b,c = [data.read_lance(str(tmp_path/n),version=1) for n in 'abc']
@@ -415,7 +414,7 @@ def test_six_public_self_joins_reuse_exact_input_once(tmp_path, monkeypatch):
         for _ in range(6):
             ds = ds.join(ds, on='k')
         result = ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
-        seal = load_sealed_plan(run.directory, 'action-1', version='v3')
+        seal = load_execution_plan(run.directory, 'action-1')
         graph = seal['graph']
         assert len(seal['physical'].sources) == 1
         assert len(graph.nodes) == 8
