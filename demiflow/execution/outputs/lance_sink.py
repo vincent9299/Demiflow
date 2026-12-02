@@ -149,6 +149,9 @@ class LanceSink(Datasink):
                     schema = schema or block.schema
                     block_schema = schema if overwrite_target is not None else self.spec.schema or block.schema
                     if block.schema != block_schema:
+                        extra = set(block.schema.names) - set(block_schema.names)
+                        if extra:
+                            raise ValueError('Lance schema has undeclared fields: ' + ', '.join(sorted(extra)))
                         if set(block.schema.names) == set(block_schema.names):
                             # Column order is supplied by the declared schema;
                             # row dictionaries may have canonicalized key order.

@@ -6,6 +6,7 @@ to the original engine. An actual worker is killed after a nonfinal native ACK.
 """
 from __future__ import annotations
 from runtime_v3_route_programs import _shared, _echo, _model_result, _identity, _native_consumer
+from _route_publication_probe import observe_publications, actual_row_event
 from collections import Counter
 from contextlib import contextmanager
 from dataclasses import asdict
@@ -64,7 +65,9 @@ def _channel_images(coordinator,image,*,parked=False):
             ref=ArtifactRef(**dict(document))
             raw=b''.join(coordinator._store.read(ref,max_bytes=coordinator._physical.bounds.max_control_bytes))
             state=json.loads(raw)
-            origin = contribution.cut_id if parked else image.cut.cut_id
+            # Completed work keeps its original natural capture when the later
+            # combined checkpoint confirms it alongside live participants.
+            origin = contribution.cut_id
             assert state['cut_id']==origin and state['channel_id']==name
             values.append({'participant':contribution.participant_id,'ref':asdict(ref),'state':state})
     return values
@@ -102,7 +105,7 @@ def _kill_owned_worker(execution,fx):
 def _recover(fx,name,build,*,eligible=None,workers=8,first_run=None,parked=False):
     from demiflow.execution.action_driver.dataflow import DataflowExecution
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
-    from demiflow.execution.contracts.dataflow import thaw_record_value
+    from demiflow.execution.contracts.dataflow_codec import _thaw_json
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     from demiflow.execution.pipeline.run_context import RunContext
     from demiflow.execution.seal.sealed_plans import load_sealed_plan
@@ -121,24 +124,23 @@ def _recover(fx,name,build,*,eligible=None,workers=8,first_run=None,parked=False
         cuts.append(facts)
         return image
     def observed(execution,event):
-        value=thaw_record_value(event.payload) if event.payload is not None else {}
+        value=_thaw_json(event.payload) if event.payload is not None else {}
         row=None
+        observation={}
         if event.kind=='data':
-            from demiflow.execution.contracts.record_codec import _decode_record_document
-            from demiflow.execution.contracts.dataflow import ArtifactRef
-            if 'ref' in value:
-                raw=b''.join(execution._store.read(ArtifactRef(**value['ref']),max_bytes=execution._bounds.max_row_bytes))
-            else:
-                from demiflow.execution.exchange.dataflow_transport import read_peer
-                raw=read_peer(value['peer'],bounds=execution._bounds)
-            record=_decode_record_document(raw,record_id=value['record_id'],sequence=value['sequence'],
-                                           max_bytes=execution._bounds.max_row_bytes)
-            row=thaw_record_value(record.inline)
+            identity=execution._current_worker_observations[event.allocation_id]
+            path=probe/(str(identity['worker_process_id'])+'-'+value['delivery_id']+'.json')
+            assert path.stat().st_size < 4096
+            observation=json.loads(path.read_text())
+            assert observation['payload']==value, 'wire block differs from its actual producer'
+            assert observation['pid']==execution._current_worker_observations[event.allocation_id]['worker_process_id']
+            row=observation['row']
         result=handle(execution,event)
         if event.kind in ('data','ack','ready'):
             assert len(events)<4096,'finite route evidence budget exceeded'
             events.append({'kind':event.kind,'attempt':event.attempt,'allocation_id':event.allocation_id,
-                           'boot_id':event.boot_id,'payload':value,'row':row})
+                           'boot_id':event.boot_id,'payload':value,'row':row,
+                           'record_id':observation.get('record_id'),'sequence':observation.get('sequence')})
         durable = execution._durable_residency if parked else None
         stored = (execution._exchange._parked.get(value['delivery_id'])
                   if event.kind=='data' and durable is not None else None)
@@ -182,11 +184,14 @@ def _recover(fx,name,build,*,eligible=None,workers=8,first_run=None,parked=False
         qualified=False
         for event in events:
             if event['kind']!='data' or event['attempt']!=execution._attempt():continue
-            payload=event['payload'];spec=specs[payload['edge_id']];producer=payload['producer_partition']
+            payload=actual_row_event(event);spec=specs[payload['edge_id']];producer=payload['producer_partition']
             state=saved.get((compute_participant_id(owners[producer],producer),spec.channel_id))
             if state and state['routing_ordinal']>0:qualified=True;break
         if not qualified:return result
         if eligible is not None and not eligible(facts):return result
+        if not any(key in execution._current_worker_observations and key not in execution._done
+                   for key in execution._endpoints):
+            return result  # A finite phase has exited; wait for an actual live owner.
         loss.update(boundary=facts,plan_id=execution._physical.plan_id,dag_id=execution._graph.dag_id,
                     attempt=execution._attempt(),fence=execution._fence(),
                     worker=_kill_owned_worker(execution,fx))
@@ -194,7 +199,8 @@ def _recover(fx,name,build,*,eligible=None,workers=8,first_run=None,parked=False
     limits={'checkpoint_rows':2,'checkpoint_interval_ms':60000,'timeout_s':120,
         'max_row_bytes':65536,'max_batch_bytes':262144,'max_state_bytes':2*1024**2,
         'memory_bytes':512*1024**2,'max_scratch_bytes':1024**3}
-    with _provider(fx,workers=workers,fusion=False),_ExecuteActionRecorder() as recorder,_RayDataBlocker() as blocker, \
+    with observe_publications(fx.root/(name+'-producer-probe')) as probe, \
+            _provider(fx,workers=workers,fusion=False),_ExecuteActionRecorder() as recorder,_RayDataBlocker() as blocker, \
             patch.object(DataflowCheckpointCoordinator,'commit',committed), \
             patch.object(DataflowExecution,'_handle_event',observed):
         error=None
@@ -219,6 +225,8 @@ def _recover(fx,name,build,*,eligible=None,workers=8,first_run=None,parked=False
             assert loss['worker']['death']['state']=='DEAD'
             error={'type':type(failure).__name__,'code':getattr(failure,'code',None),'message':str(failure),
                    'actor_id':failure.actor_id,'authenticated_ray_death':True}
+        (fx.root/(name+'-first-attempt.json')).write_text(json.dumps(
+            {'cuts':cuts,'events':events,'loss':loss,'error':error}, default=str))
         assert loss and error,(loss,error)
         assert (error['code']=='UNKNOWN_EFFECT' or error['type'] in ('BrokenPipeError','ConnectionResetError')
                 or error.get('authenticated_ray_death') is True),error
@@ -268,7 +276,7 @@ def _assert_actual_routes(result):
     suffix=[];ordinals={};unique=set()
     for event in result['events']:
         if event['kind']!='data':continue
-        payload=event['payload'];spec=specs[payload['edge_id']]
+        payload=actual_row_event(event);spec=specs[payload['edge_id']]
         producer=payload['producer_partition'];consumer=payload['target_partition']
         delivery=(event['attempt'],payload['delivery_id'])
         assert delivery not in unique,'duplicate actual delivery'
@@ -276,11 +284,12 @@ def _assert_actual_routes(result):
         if spec['routing']=='target':assert consumer==event['row'][spec['keys'][0]]
         if spec['routing']=='hash':
             from demiflow.execution.exchange.dataflow_channels import _route_targets
-            from demiflow.execution.contracts.dataflow import ExchangeSpec,Record
+            from demiflow.execution.contracts.dataflow import Record
+            from types import SimpleNamespace
             from demiflow.execution.contracts.record_codec import _encode_payload
             row=event['row'];encoded=_encode_payload(row,max_bytes=65536)
             record=Record(payload['record_id'],{},None,row,len(encoded),payload['sequence'])
-            assert (consumer,)==_route_targets(record,spec=ExchangeSpec(**spec),
+            assert (consumer,)==_route_targets(record,spec=SimpleNamespace(**spec),
                 ordinal=payload['route_sequence'],window=65536)
         assert producer in spec['producer_partitions'] and consumer in spec['consumer_partitions']
         if spec['routing']=='rebalance':
@@ -449,7 +458,7 @@ def _assert_broadcast_recovery(result, incoming):
     for event in result['events']:
         if event['kind'] != 'data' or event['payload']['edge_id'] != incoming['edge_id']:
             continue
-        p = event['payload']
+        p = actual_row_event(event)
         assert p['producer_partition'] == producer and p['target_partition'] in readers
         targets = groups[event['attempt']].setdefault(p['route_sequence'], {})
         assert p['target_partition'] not in targets, 'duplicate physical delivery appeared'
@@ -485,14 +494,14 @@ def native_exchange(fx,routing):
     assert route_events
     delivered=Counter()
     for event in route_events:
-        p=event['payload']
+        p=actual_row_event(event)
         delivered[(event['attempt'],p['route_sequence'],p['target_partition'])]+=1
     assert set(delivered.values())=={1},'duplicate physical delivery appeared'
     if routing!='broadcast':
         assert len(result['rows'])==12 and sorted(r['i'] for r in result['rows'])==list(range(12))
         if routing=='target':
             for event in route_events:
-                p=event['payload'];assert p['target_partition']=='r'+str(p['sequence']%2)
+                p=actual_row_event(event);assert p['target_partition']=='r'+str(p['sequence']%2)
     else:
         assert len(result['rows'])==24 and Counter(r['i'] for r in result['rows'])=={i:2 for i in range(12)}
         for i in range(12):assert len({r['consumer_pid'] for r in result['rows'] if r['i']==i})==2

@@ -46,13 +46,16 @@ class _UniqueMergeKeys:
     def __init__(self, *, max_cache_bytes=_KEY_DEFAULTS['max_cache_bytes'],
                  max_disk_bytes=_KEY_DEFAULTS['max_disk_bytes'],
                  max_key_bytes=_KEY_DEFAULTS['max_key_bytes'],
-                 max_keys=_KEY_DEFAULTS['max_keys'], storage=None):
+                 max_keys=_KEY_DEFAULTS['max_keys'], storage=None, max_resident_bytes=None):
         values = (max_cache_bytes, max_disk_bytes, max_key_bytes, max_keys)
         if any(type(n) is not int or n <= 0 for n in values):
             raise InvalidLanceRequest('Merge key budgets must be positive integers')
         if max_cache_bytes < 8192 or max_disk_bytes < 8192:
             raise InvalidLanceRequest('Merge key cache/disk cannot hold SQLite minimum pages')
         self.cache, self.maximum, self.key_limit, self.key_count = values
+        if max_resident_bytes is not None and (type(max_resident_bytes) is not int or max_resident_bytes <= 0):
+            raise InvalidLanceRequest('Merge key resident grant must be positive integer bytes')
+        self.resident = max_resident_bytes
         self.count = 0
         self.connection = None
         self.directory = None
@@ -84,12 +87,17 @@ class _UniqueMergeKeys:
             peak = 8 * row.nbytes + 512 * len(columns) + 1024
             if peak > self.key_limit or peak > self.cache:
                 raise InvalidLanceRequest('Merge key exceeds its admitted byte window')
+            retained = table.get_total_buffer_size() + self.cache
+            if self.resident is not None and retained + peak > self.resident:
+                raise InvalidLanceRequest('Merge keys and retained input exceed publication memory')
             key = tuple(row[name][0].as_py() for name in columns)
             if any(value is None for value in key):
                 raise InvalidLanceRequest('Patch merge keys must be unique and non-null')
             raw = pickle.dumps(key, protocol=5)
             if peak + 2 * len(raw) > min(self.key_limit, self.cache):
                 raise InvalidLanceRequest('Encoded merge key exceeds its admitted byte window')
+            if self.resident is not None and retained + peak + 2 * len(raw) > self.resident:
+                raise InvalidLanceRequest('Encoded merge keys and retained input exceed publication memory')
             pages, = self.connection.execute('PRAGMA page_count').fetchone()
             # B-tree depth is bounded by the finite disk page ceiling. Allow
             # splits along that path plus the overflow pages of this one key.
@@ -123,7 +131,7 @@ def _key_options(limits):
     return dict(max_cache_bytes=min(_KEY_DEFAULTS['max_cache_bytes'], memory // 4),
                 max_disk_bytes=min(_KEY_DEFAULTS['max_disk_bytes'], limits['max_scratch_bytes']),
                 max_key_bytes=min(limits['max_row_bytes'], memory // 4),
-                max_keys=limits['max_output_rows'])
+                max_keys=limits['max_output_rows'], max_resident_bytes=limits['memory_bytes'])
 
 
 def _has_special_storage(field):
@@ -247,7 +255,7 @@ class _PreparedMerge:
 def _prepare_merge(spec, batches, *, _source_row_count=None, limits=None, key_storage=None):
     """Stream and validate one patch into an uncommitted native transaction.
 
-    Source key validation spills after a bounded prefix; payload batches stay streamed.
+    Source keys enter the bounded native index; payload batches stay streamed.
     Missing keys/invalid patches fail before commit. Native staging files may remain
     after a failed validation, but no target version is published by that failure.
     """

@@ -177,6 +177,7 @@ class DataflowExecution:
         self._control_observations_delivered = False
         self._control_physically_closed = False
         self._fit = None
+        self._graph_write = None
         self._waiting_for_fit = False
         self._checkpoint_source_rows_only = False
         self._scheduler: DataflowScheduler | None = None

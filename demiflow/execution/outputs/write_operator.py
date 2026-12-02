@@ -604,7 +604,8 @@ class GraphWriteService:
                     finally:
                         blocks.close()
             except UnresolvedCommit as exc:
-                raise DataflowError('UNKNOWN_EFFECT', 'Original graph write effect cannot be established') from exc
+                raise DataflowError('UNKNOWN_EFFECT',
+                    'Original graph write effect cannot be established: ' + str(exc)) from exc
         if fact['status'] != 'acked':
             raise DataflowError('UNKNOWN_EFFECT', 'Graph write lacks its original ACK')
         self._completed(node, fact, sink_id)
