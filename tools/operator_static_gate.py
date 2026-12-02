@@ -57,6 +57,31 @@ _BUNDLE_SCHEMA = "demiflow.operator-static-policy-bundle.v1"
 _SHARD_PATH = re.compile(r"edges/[a-z0-9_-]{1,64}\.json\Z")
 
 
+def _children(node):
+    """The direct child nodes in ast.iter_child_nodes order, computed once per node.
+
+    Every pass over a tree only attaches attributes; none adds, removes or reorders a node.
+    """
+    try:
+        return node._gate_children
+    except AttributeError:
+        found = node._gate_children = tuple(ast.iter_child_nodes(node))
+        return found
+
+
+def _nodes(tree):
+    """Every node of a tree in ast.walk (breadth-first) order, computed once per tree."""
+    try:
+        return tree._gate_nodes
+    except AttributeError:
+        found, index = [tree], 0
+        while index < len(found):
+            found.extend(_children(found[index]))
+            index += 1
+        tree._gate_nodes = found = tuple(found)
+        return found
+
+
 def _syntax_budget(count, maximum, kind, budget):
     budget.check()
     if count > maximum:
@@ -483,7 +508,7 @@ def _proven_lazy_exports(meta, tree, budget):
     directory_nodes = set()
     if len(directories) == 1 and ast.dump(directories[0], include_attributes=False) == ast.dump(directory_form, include_attributes=False):
         directory_nodes = set(ast.walk(directories[0]))
-    for node in ast.walk(tree):
+    for node in _nodes(tree):
         if isinstance(node, ast.Name) and node.id in protected and isinstance(node.ctx, (ast.Store, ast.Del)):
             return {}, set()
         if (isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in protected and node is not getter):
@@ -676,7 +701,7 @@ def _static_types(tree):
     def mark(node):
         for child in ast.walk(node):
             child._gate_type_only = True
-    for node in ast.walk(tree):
+    for node in _nodes(tree):
         if future:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.returns:
                 mark(node.returns)
@@ -730,7 +755,7 @@ def _definition_forms(tree, budget):
     tree._gate_forms = True
     _static_types(tree)
     candidates = []
-    for holder in ast.walk(tree):
+    for holder in _nodes(tree):
         if isinstance(holder, ast.If):
             left = {n.name: n for n in holder.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
             right = {n.name: n for n in holder.orelse if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
@@ -762,7 +787,7 @@ def _definition_forms(tree, budget):
             holder, guarded = child, False
         elif isinstance(child, (ast.ClassDef, ast.Lambda)):
             holder, guarded = child, False
-        pending.extend((n, holder, guarded or isinstance(child, ast.If)) for n in ast.iter_child_nodes(child))
+        pending.extend((n, holder, guarded or isinstance(child, ast.If)) for n in _children(child))
     for groups in conditional.values():
         for name, entries in groups.items():
             if len(entries) > 1 and all(guarded for _, guarded in entries):
@@ -774,12 +799,12 @@ def _definition_forms(tree, budget):
                  if isinstance(node, ast.ImportFrom) and node.module == "typing" and node.level == 0
                  for alias in node.names if alias.name == "overload"}
     # A local/global rebind can replace the decorator before a class is built.
-    stores = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del))}
-    stores |= {n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.ClassDef))}
+    stores = {n.id for n in _nodes(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del))}
+    stores |= {n.name for n in _nodes(tree) if isinstance(n, (ast.FunctionDef, ast.ClassDef))}
     overloads -= stores
     property_safe = "property" not in stores and not any(
         (a.asname or a.name.split(".")[0]) == "property"
-        for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names)
+        for n in _nodes(tree) if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names)
     for holder, groups in candidates:
         budget.check()
         for name, nodes in groups.items():
@@ -864,9 +889,9 @@ def _scopes(tree, package, modules, budget, *, module):
             body = node.body if isinstance(node.body, list) else [node.body]
             body_nodes = set(body)
             remaining.extend((child, inner) for child in reversed(body))
-            remaining.extend((child, scope) for child in ast.iter_child_nodes(node) if child not in body_nodes)
+            remaining.extend((child, scope) for child in _children(node) if child not in body_nodes)
         else:
-            remaining.extend((child, scope) for child in reversed(list(ast.iter_child_nodes(node))))
+            remaining.extend((child, scope) for child in reversed(list(_children(node))))
     for scope in scopes:
         for name, values in scope.bindings.items():
             if any(not isinstance(value, _TypeOnly) for value in values):
@@ -899,7 +924,7 @@ def _index_definitions(tree, module, budget, ambiguous=None):
             # Defaults/decorators execute in the enclosing scope, not the body.
             body = node.body if isinstance(node.body, list) else [node.body]
             pending.extend((child, qualified) for child in body)
-            pending.extend((child, parent) for child in ast.iter_child_nodes(node) if child not in body)
+            pending.extend((child, parent) for child in _children(node) if child not in body)
             continue
         if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
             targets = node.targets if isinstance(node, ast.Assign) else (node.target,)
@@ -916,7 +941,7 @@ def _index_definitions(tree, module, budget, ambiguous=None):
                                 raise diag.DiagnosticError("static_definition", "Shadowed definition: " + module + ":" + qualified)
                             ambiguous.add(qualified)
                         result[qualified] = {"kind": "value", "line": part.lineno, "reset_none": reset_none}
-        pending.extend((child, parent) for child in ast.iter_child_nodes(node))
+        pending.extend((child, parent) for child in _children(node))
         budget.admit("rows", len(result))
     # Function locals are lexical bindings, not resolvable module attributes.
     # They remain in Scope for alias/escape proof and collision detection above.
@@ -1381,7 +1406,7 @@ def _provenance(expressions, scope, modules, package, field_names, budget, *, na
         elif isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
             pending.extend((value, current) for value in expr.elts)
         elif isinstance(expr, (ast.UnaryOp, ast.BoolOp, ast.BinOp, ast.Compare, ast.IfExp)):
-            pending.extend((value, current) for value in ast.iter_child_nodes(expr))
+            pending.extend((value, current) for value in _children(expr))
         elif isinstance(expr, ast.Starred):
             pending.append((expr.value, current))
         elif isinstance(expr, ast.Call):
@@ -1411,7 +1436,7 @@ def _predicate_inputs(expr):
         for value in expr.values:
             yield from _predicate_inputs(value)
     elif isinstance(expr, (ast.Compare, ast.IfExp, ast.BinOp)):
-        for child in ast.iter_child_nodes(expr):
+        for child in _children(expr):
             yield from _predicate_inputs(child)
 
 
@@ -1580,7 +1605,7 @@ def _index_module(meta, tree, modules, budget, exports, findings, load_literal):
                     found["bases"] = tuple(next(iter(base)) for base in bases)
                     found["dataclass"] = bool(decorators)
     meta["package"] = package
-    meta["type_only_lines"] = {n.lineno for n in ast.walk(tree)
+    meta["type_only_lines"] = {n.lineno for n in _nodes(tree)
                                if getattr(n, "_gate_type_only", False) and isinstance(n, (ast.Import, ast.ImportFrom))}
     if module == "demiflow.forge.platform":
         values = [n.value for n in tree.body if isinstance(n, ast.Assign)
@@ -2300,7 +2325,7 @@ def _scan(repository, fixed, policy, findings, budget):
             if kind != "blob" or len(raw) != meta["bytes"]:
                 raise diag.DiagnosticError("git_protocol", "Source object does not match fixed tree")
             tree = diag.source_ast(meta, raw)
-            nodes = sum(1 for _ in ast.walk(tree))
+            nodes = sum(1 for _ in _nodes(tree))
             source_nodes += nodes
             _syntax_budget(source_nodes, _MAX_SOURCE_NODES, "source_nodes", budget)
             _syntax_budget(retained_nodes + nodes, _MAX_PROOF_NODES, "proof_nodes", budget)
