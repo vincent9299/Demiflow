@@ -59,6 +59,7 @@ def _cpu_media(row, *, root, overlap):
     from pathlib import Path
     import time
     import numpy as np
+    from PIL import Image
     if os.environ.get('CUDA_VISIBLE_DEVICES') != '':
         raise RuntimeError('CPU media worker inherited a CUDA device')
     n = int(Path(row['path']).stem)
@@ -78,7 +79,10 @@ def _cpu_media(row, *, root, overlap):
                 raise RuntimeError('E1 CPU/GPU overlap gate never reached actual GPU work')
             time.sleep(.01)
     started, cpu_start = time.monotonic_ns(), time.process_time_ns()
-    pixels = np.asarray(row['image'])
+    with Image.open(row['path']) as image:
+        if image.size != (64, 64) or image.mode != 'RGB':
+            raise RuntimeError('E1 fixed media shape differs before decoding')
+        pixels = np.asarray(image)
     rgb = pixels.mean(axis=(0, 1)).tolist()
     payload = memoryview(pixels).cast('B')
     deadline = time.monotonic() + (.2 if overlap and not first else .01)
@@ -93,20 +97,26 @@ def _cpu_media(row, *, root, overlap):
     return {'n': n, 'text': json.dumps({'n': n, 'rgb': rgb})}
 
 
+@pytest.fixture(scope='module')
+def fixed_media(tmp_path_factory):
+    from PIL import Image
+    media = tmp_path_factory.mktemp('e1-fixed-media')
+    paths = [media / f'{n:02d}.png' for n in range(16)]
+    for n, path in enumerate(paths):
+        Image.new('RGB', (64, 64), (n+1, n+2, n+3)).save(path)
+    return tuple(str(path) for path in paths)
+
+
 @pytest.mark.parametrize('mode,memory', [('overlap', 8*1024**3), ('serial', 2144*1024**2)])
 def test_sixteen_media_eight_partitions_one_physical_model(
-        tmp_path, monkeypatch, request, physical_gpu, mode, memory):
+        tmp_path, monkeypatch, request, physical_gpu, fixed_media, mode, memory):
+    import hashlib
     import lance
     import numpy as np
     import pyarrow as pa
-    from PIL import Image
 
     selected, _ = physical_gpu
-    media = tmp_path / 'media'
-    media.mkdir()
     (tmp_path / 'cpu').mkdir()
-    for n in range(16):
-        Image.new('RGB', (64, 64), (n+1, n+2, n+3)).save(media / f'{n:02d}.png')
     fixture = managed_fixture(tmp_path / 'service', monkeypatch, mode='cuda_e1', request=request)
     source = _SERVER.replace("        record('request')", "        record('request')\n"+_CUDA_WORK)
     source = source.replace("gpu_vector if mode.startswith('cuda') else [3,4,0]", 'vectors[i]')
@@ -121,7 +131,9 @@ def test_sixteen_media_eight_partitions_one_physical_model(
     monkeypatch.setenv('CUDA_DEVICE_ORDER', 'PCI_BUS_ID')
     evidence = {'mode': mode, 'run_memory': memory, 'service_rss': 2*1024**3,
                 'hardware_uuid': selected['uuid'], 'work_started': [], 'charged_samples': [],
-                'confirmed_phases': []}
+                'confirmed_phases': [], 'media': [{'path': path,
+                    'sha256': hashlib.sha256(Path(path).read_bytes()).hexdigest()}
+                    for path in fixed_media]}
     prepare, handle = DataflowExecution.prepare, DataflowExecution._handle_event
     advance = DataflowExecution._advance_after_publication
 
@@ -223,7 +235,7 @@ def test_sixteen_media_eight_partitions_one_physical_model(
                 local_execution(workers=20, partitions=8, batch_rows=1, block_size=1,
                     worker_mode='process', memory_bytes=memory,
                     native_resources={'max_rss_bytes': 2*1024**3}):
-            dataset = data.read_images([str(media / f'{n:02d}.png') for n in range(16)], include_paths=True).map(
+            dataset = data.from_items([{'path': path} for path in fixed_media]).map(
                 _cpu_media, fn_kwargs={'root': str(tmp_path), 'overlap': mode == 'overlap'},
                 backend_options={'ray': {'worker_resources': {'memory_bytes': 96*1024**2}}})
             dataset = dataset.map_embeddings(model=fixture['model'], inputs={'text': 'text'},
