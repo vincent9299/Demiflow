@@ -5,6 +5,7 @@ import pyarrow as pa
 import pytest
 
 from demiflow import data
+from demiflow.lance.model import LanceWriteSpec
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
@@ -17,7 +18,8 @@ def test_wide_binary_join_reaches_declared_native_sink(tmp_path, copies, limits)
     with RunContext.start(tmp_path / 'run', limits=limits) as run, _local_execution():
         left = data.from_items([{'k': 1, 'payload': payload}, {'k': 2, 'payload': None}])
         right = data.from_items([{'k': 1, 'tag': 'a'}, {'k': 1, 'tag': 'b'}])
-        left.join(right, on='k', how='left').write_lance(target, schema=schema, mode='create')
+        left.join(right, on='k', how='left').write(
+            LanceWriteSpec(target, schema=schema, mode='create'), mode='create').run()
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
     rows = lance.dataset(target).to_table().to_pylist()
     assert sorted((row['k'], row['tag'] or '') for row in rows) == [(1, 'a'), (1, 'b'), (2, '')]
