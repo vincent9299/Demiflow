@@ -446,14 +446,22 @@ class SourceChunkReader:
         if self._closed:
             return
         self._closed = True
-        try:
-            self.reader.close()
-        finally:
+        # Each owner closes independently; the first failure is raised after
+        # all of them ran and local records are dropped either way.
+        first = None
+        for close in (self.reader.close,
+                      getattr(self._blocks, 'close', None) if self._blocks is not None else None,
+                      getattr(self._view, 'close', None) if self._view is not None else None):
+            if close is None:
+                continue
             try:
-                if self._blocks is not None:
-                    self._blocks.close()
-            finally:
-                if self._view is not None:
-                    self._view.close()
-                self._records = []
-                self._ready_records.clear()
+                close()
+            except BaseException as error:
+                if first is None:
+                    first = error
+                else:
+                    first.add_note('Additional source chunk close failed: ' + type(error).__name__)
+        self._records = []
+        self._ready_records.clear()
+        if first is not None:
+            raise first
