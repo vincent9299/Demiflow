@@ -29,7 +29,7 @@ def worker_receipts(monkeypatch):
         return result
     def completed(request, execution):
         final.append(dict(peak=execution._peak_active_workers,
-                          maximum=execution._physical.bounds.max_active_workers,
+                          maximum=execution._policy.max_active_workers,
                           plan_id=execution._physical.plan_id,
                           dag_id=execution._graph.dag_id))
         return metadata(request, execution)

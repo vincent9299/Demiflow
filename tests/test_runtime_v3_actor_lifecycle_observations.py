@@ -18,8 +18,10 @@ def test_real_process_hooks_survive_cleanup_and_preserve_failures(tmp_path, monk
         from demiflow.execution.hosts.endpoints import _EndpointBase
         accept = _EndpointBase._check_event_identity
         def stale(endpoint, event):
-            if event.kind == 'work_finished' and not injected and Path(marker).exists():
-                assert 'closed' in Path(marker).read_text().splitlines()
+            # work_finished precedes close; the original release receipt is
+            # emitted only after the real kernel and actor have left work.
+            if (event.kind == 'work_released' and not injected and Path(marker).exists()
+                    and 'closed' in Path(marker).read_text().splitlines()):
                 injected.append((event.allocation_id, event.boot_id, event.work_id))
                 event = replace(event, boot_id='stale-boot')
             return accept(endpoint, event)
