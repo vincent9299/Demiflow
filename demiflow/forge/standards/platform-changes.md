@@ -29,3 +29,8 @@
 - 每轮消息前说明本轮写权限：写入被拒绝就是超出范围，不是文件系统故障。续接的会话收到本条之类的平台变化、技能说明变化与条款变化。`forge context --topic changes|skill` 查看全文。
 - `Dataset.map` 的 `execution` 只有 `'inline'`（默认）与 `'thread'`；要每个 worker 各持一个可调用类实例，用 `callable_scope='worker'`。`forge check` 静态核对这两个取值，算子类型没写全也会报出。
 - 沙箱里用 PATH 上的 `python` / `pytest`，不要写业务 Python 的绝对路径（会绕过项目依赖与测试设置）。从项目目录运行 `pytest` 时，根目录与 conftest 边界固定为项目目录，不读项目以外的 pytest 配置。`forge init` 新建的项目带 `pyproject.toml`，其中有 `[tool.pytest.ini_options]`（`testpaths = ["tests"]`）。
+
+## PC-009 · 2026-12-02 · main-20261202-1
+- 开发会话里用 `forge register` 或 `forge add flow|workflow --register` 做的登记，轮末保留。此前平台把这次登记当成对受保护文件 `workspace.json` 的改动还原，随后的检查因入口没有参数文件报"缺少参数"（FL-03）：这是平台缺陷，不是登记写错。
+- 在开发会话里直接运行 Flow（带业务函数的 `map`、写文件、写表、写对象）不再报 `Invalid cross-device link`（EXDEV）或 `Permission denied: '/'`：这是平台缺陷，已修复，不是 Flow 代码的问题，也不必改到工作台受管运行里去跑。
+- 轮末独立评审不再因 "Provider input backpressure timeout" 或评审输出里夹带说明文字而判为未完成。

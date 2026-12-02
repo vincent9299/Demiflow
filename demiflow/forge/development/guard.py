@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import threading
 
 from ..io import no_symlinks, publish_bytes
 from ..platform import bounded_json
@@ -77,11 +78,16 @@ _PROTECTED_TREE_MAX_BYTES = 16 * 1024**2
 
 
 class _ProtectedSnapshot(dict):
-    """Pre-turn bytes of guarded files plus the exact file/dir listing of guarded trees."""
+    """Pre-turn bytes of guarded files plus the exact file/dir listing of guarded trees.
+
+    The host's control-channel publications update it from another thread; `lock` keeps a publication and a
+    guard pass from interleaving.
+    """
 
     def __init__(self):
         super().__init__()
         self.trees: dict[str, tuple[frozenset, frozenset, bool]] = {}
+        self.lock = threading.RLock()
 
 
 def _tree_listing(root: Path, top: str):
@@ -222,6 +228,14 @@ def enforce_protected_files(
 
     Paths written by controlled Forge layout/dep actions (``authorized``) are legitimate and kept.
     """
+    lock = getattr(before_snapshot, 'lock', None)
+    if lock is None:
+        return _enforce_protected_files(project_root, before_snapshot, authorized)
+    with lock:
+        return _enforce_protected_files(project_root, before_snapshot, authorized)
+
+
+def _enforce_protected_files(project_root, before_snapshot, authorized):
     if before_snapshot is None:
         return []
     trees = before_snapshot.trees

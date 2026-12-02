@@ -1058,9 +1058,9 @@ class RunJournal:
                 raise RecoveryContractError('GC lacks verified physical quarantine')
             if row[4] == 'done':
                 return 0
-            from demiflow.execution.storage.gc import gc_paths
+            from demiflow.execution.storage.gc import gc_paths, gc_sibling
             target, quarantine = gc_paths(self, dict(gc_id=gc_id, store_id=row[0], digest=row[1]))
-            if target.exists() or quarantine.exists():
+            if target.exists() or quarantine.exists() or gc_sibling(target, gc_id).exists():
                 raise RecoveryContractError('GC physical removal is not confirmed')
             store_id,digest,size,charge_id,_ = row
             obj = db.execute('SELECT bytes,charge_id FROM runtime_dataflow_objects WHERE store_id=? AND digest=?', (store_id,digest)).fetchone()

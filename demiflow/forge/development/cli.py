@@ -274,7 +274,8 @@ def _run_cli_session(
             denied_paths=forbidden_inputs,
         )
 
-        def author_fn(proj_root, prompt, *, binding, session, lease_fd, deadline, notify, control_path=None):
+        def author_fn(proj_root, prompt, *, binding, session, lease_fd, deadline, notify, control_path=None,
+                      control_snapshot=None):
             bound_sid = session
             acknowledged = False
             outcome = dict(
@@ -335,7 +336,7 @@ def _run_cli_session(
                     turn_timeout_seconds=max(0.1, remaining),
                     direct_network=False,
                 )
-                callbacks = build_development_callbacks(proj_root, on_event=_on_event)
+                callbacks = build_development_callbacks(proj_root, on_event=_on_event, control_snapshot=control_snapshot)
             except (OSError, ValueError, KeyboardInterrupt) as exc:
                 outcome.update(reason=str(exc)[:1024] or 'Author interval not started', cleanup='complete')
                 return outcome

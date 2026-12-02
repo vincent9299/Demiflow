@@ -1492,3 +1492,30 @@ def test_session_control_channel_registers_flow_through_development_callback(moc
     assert answer['status'] == 'registered' and answer['params'] == 'configs/demo.json'
     assert load_project(root)[1]['entries'] == {'flows/demo.py:run': ['configs/demo.json']}
     assert 'configs/demo.json' in turn.authorized_paths
+
+
+def test_registration_over_the_control_channel_survives_the_end_of_turn_guard(mock_agent_env: dict[str, Path]) -> None:
+    """A turn that registers through `forge register` keeps workspace.json; the guard does not restore it."""
+    from demiflow.forge.development import run_development_turn
+    from demiflow.forge.project import initialize_project, load_project
+
+    root = mock_agent_env['project']
+    initialize_project(root, existing=True)
+    (root / 'flows').mkdir()
+    (root / 'flows' / 'demo.py').write_text(
+        'from demiflow import data\n\ndef run():\n    return data.range(2).count()\n', encoding='utf-8')
+    options = SessionOptions(
+        project_root=root,
+        role='developer',
+        mode='restricted',
+        agent='mock_agent_cli',
+        bridge_handlers={},
+    )
+    request = json.dumps({'kind': 'call_bridge', 'method': 'forge/layout',
+                          'params': {'action': 'register_flow', 'entry': 'flows/demo.py:run'}})
+    violations: list[str] = []
+    with open_session(options) as session:
+        outcome = run_development_turn(root, request, session=session, inspect=False, on_violation=violations.extend)
+    assert json.loads(outcome['turn_result'].output_text)['result']['status'] == 'registered'
+    assert violations == [] and outcome['protected_violations'] == []
+    assert load_project(root)[1]['entries'] == {'flows/demo.py:run': ['configs/demo.json']}
