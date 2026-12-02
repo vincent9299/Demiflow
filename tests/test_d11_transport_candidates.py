@@ -104,9 +104,8 @@ def test_validation_recomputes_sealed_restricted_edges(facts, monkeypatch):
         candidates.validate_transport_requirements(graph, _physical(_exchange('same_host_shared')))
     monkeypatch.setattr(candidates, 'consumer_materialization_bytes', lambda node, bound, *, bounds: 0)
     candidates.validate_transport_requirements(graph, _physical(_exchange('same_host_shared')))
-    with pytest.raises(DataflowError) as small:
-        candidates.validate_transport_requirements(graph, _physical(_exchange('same_host_shared'), producer_buffer=8 * MiB))
-    assert small.value.code == 'RESOURCE_INFEASIBLE'
+    # Direct native output: the producer already holds the same body under any, no extra peak.
+    candidates.validate_transport_requirements(graph, _physical(_exchange('same_host_shared'), producer_buffer=1))
     facts['bound'] = None
     with pytest.raises(DataflowError, match='lacks its native source'):
         candidates.validate_transport_requirements(graph, _physical(_exchange('same_host_shared')))
@@ -171,3 +170,78 @@ def test_real_compiled_limit_seals_zero_workspace_and_projection_keeps_copy(fact
     bound = facts['bound']
     assert candidates.consumer_materialization_bytes(node(LimitOp(1)), bound, bounds=bounds) == 0
     assert candidates.consumer_materialization_bytes(node(SelectColumnsOp(('id',))), bound, bounds=bounds) == bound.backing_bytes
+
+
+# Real range -> LimitOp graph across an original stage boundary (fusion=False). Only the three
+# owner facts not yet merged into this base are stand-ins (tests/d11_scenario.py): 05 native bound,
+# 11 frozen cost formula and the 16/08 HostDescriptor.shared_memory field. LimitOp's
+# preserve_backing fact and workspace bound are the real root 0e84485c implementation.
+
+NATIVE = None
+
+
+@pytest.fixture
+def scenario(monkeypatch):
+    from demiflow.execution.contracts.buffer_layout import FrozenRowLayoutBound
+    import d11_scenario
+    d11_scenario.install(monkeypatch, FrozenRowLayoutBound(64, 256, 4096))
+    return d11_scenario
+
+
+def _modes(physical):
+    return [(edge.mode, edge.transport_requirement) for edge in physical.exchanges]
+
+
+def test_any_is_kept_when_it_fits_even_on_a_shared_host(scenario):
+    _, physical = scenario.compile_limit(38000, shared=True)
+    assert _modes(physical) == [('memory_incremental', 'any')] * 2
+
+
+def test_shared_only_feasible_seals_the_native_edge_and_window(scenario):
+    from demiflow.planning.dataflow_place import validate_physical_dataflow
+    graph, physical = scenario.compile_limit(37000, shared=True)
+    assert _modes(physical) == [('memory_incremental', 'same_host_shared'), ('memory_incremental', 'any')]
+    limit = next(node for node in graph.nodes if node.kernel.kind == 'LimitOp')
+    stage = next(stage for stage in physical.stages if limit.occurrence_id in stage.occurrences)
+    window = stage.kernel_memory_bytes[limit.occurrence_id]
+    config = limit.kernel.configuration
+    # The universal floor (batch + row) is replaced only by native floor + receiver shells of that batch.
+    assert config['native_input_min_bytes'] <= window < config['codec_min_bytes']
+    validate_physical_dataflow(graph, physical)
+
+
+@pytest.mark.parametrize('case', ['plain_host', 'projection', 'no_native_bound', 'too_small'])
+def test_any_refusal_is_kept_without_every_restricted_fact(scenario, monkeypatch, case):
+    kwargs = dict(memory=37000, shared=True)
+    if case == 'plain_host':
+        kwargs['shared'] = False
+    elif case == 'projection':
+        kwargs['consumer'] = 'project'  # real projection materializes: full copy, no candidate
+    elif case == 'no_native_bound':
+        scenario.install(monkeypatch, None)
+    else:
+        kwargs['memory'] = 30000
+    with pytest.raises(DataflowError) as refused:
+        scenario.compile_limit(kwargs.pop('memory'), **kwargs)
+    assert refused.value.code == 'RESOURCE_INFEASIBLE'
+    note = refused.value.__notes__[-1]
+    assert ('also infeasible' in note) if case == 'too_small' else ('no proved restricted candidate' in note)
+
+
+def test_validation_rejects_a_native_window_on_an_any_edge_and_a_shared_edge_without_relief(scenario):
+    from dataclasses import replace
+    from demiflow.planning.dataflow_place import validate_physical_dataflow
+    graph, physical = scenario.compile_limit(37000, shared=True)
+    stripped = replace(physical, exchanges=tuple(replace(edge, transport_requirement='any') for edge in physical.exchanges))
+    with pytest.raises(DataflowError, match='every input sealed same_host_shared'):
+        validate_physical_dataflow(graph, stripped, progress_bound=False)
+    graph, roomy = scenario.compile_limit(38000, shared=True)
+    source_edges = {edge.edge_id for edge in graph.edges if edge.producer in graph.sources}
+    forged = replace(roomy, exchanges=tuple(replace(edge, transport_requirement='same_host_shared')
+                                            if edge.edge_id in source_edges else edge for edge in roomy.exchanges))
+    with pytest.raises(DataflowError, match='enables no native kernel window'):
+        validate_physical_dataflow(graph, forged, progress_bound=False)
+    downstream = replace(roomy, exchanges=tuple(replace(edge, transport_requirement='same_host_shared')
+                                                if edge.edge_id not in source_edges else edge for edge in roomy.exchanges))
+    with pytest.raises(DataflowError, match='native source or neutral cost proof'):
+        validate_physical_dataflow(graph, downstream, progress_bound=False)

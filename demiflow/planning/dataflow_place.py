@@ -889,6 +889,7 @@ def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow,
             if memory is None or min(stage.resident_bytes, stage.profile.requests['memory_bytes']) < business + memory.additional_bytes:
                 raise _error('INVALID_CONTRACT', 'Sealed asynchronous checkpoint lacks its simultaneous capture/save memory')
 
+    native_windows = {}
     seen_occ: dict[str, str] = {}
     stage_ids: set[str] = set()
     for stage in physical.stages:
@@ -922,6 +923,11 @@ def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow,
             window = (stage.kernel_memory_bytes or {}).get(occ)
             if window is not None:
                 nodes[occ].kernel.with_memory_bytes(window, sealed_bounds=physical.bounds)
+                kernel = nodes[occ].kernel
+                if window < kernel.configuration.get('codec_min_bytes', kernel.profile.requests['memory_bytes']):
+                    native_windows[occ] = window
+    from .dataflow_transport_candidates import validate_native_windows
+    validate_native_windows(graph, physical, native_windows)
     from .dataflow_training import physical_values, reference_only_sources
     refs = reference_only_sources(graph)
     if set(seen_occ) != set(nodes) - refs:
@@ -1441,6 +1447,7 @@ def compile_physical_dataflow(
     """
     if not graph.terminals:
         raise _error('INVALID_CONTRACT', 'A static schema graph has no executable terminal')
+    restricted = False
     try:
         # D11: the universal (any) candidate is always proved first.
         physical = _select_physical_dataflow(graph, snapshots, splits, policy=policy,
@@ -1448,15 +1455,17 @@ def compile_physical_dataflow(
     except DataflowError as error:
         if error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
             raise
-        _restricted_transport_fallback(graph, snapshots, splits, hosts=hosts, bounds=bounds, error=error)
-        raise
-    if source_domains is not None and len(physical.residency.simultaneous_groups) > 1:
+        physical = _restricted_transport_selection(graph, snapshots, splits, policy=policy, hosts=hosts,
+            bounds=bounds, constants_ref=constants_ref, finite_spool_bound=finite_spool_bound,
+            source_domains=source_domains, error=error)
+        restricted = True
+    if not restricted and source_domains is not None and len(physical.residency.simultaneous_groups) > 1:
         # A proved finite window lets originally parked stages hand off before
         # the full source finishes. Co-resident whole execution already has a
         # complete progress proof and retains its original resource layout.
         from .dataflow_chunks import _compile_chunk_candidate
         physical = _compile_chunk_candidate(graph, physical, hosts=hosts, source_domains=source_domains)
-    if source_domains is not None:
+    if source_domains is not None or restricted:
         # Source access is a current deployment proof. Recheck the actual
         # final groups after every optional fusion/parking choice; no fallback
         # may silently place a source on a host lacking its original access.
@@ -1470,20 +1479,42 @@ def compile_physical_dataflow(
     return _bind_execution_progress(graph, physical, node_groups={} if node_groups is None else node_groups)
 
 
-def _restricted_transport_fallback(graph, snapshots, splits, *, hosts, bounds, error):
-    """Explain why no restricted transport candidate can replace a failed any proof.
+def _restricted_transport_selection(graph, snapshots, splits, *, policy, hosts, bounds, constants_ref,
+                                    finite_spool_bound, source_domains, error):
+    """Select the restricted candidate after the universal (any) proof failed.
 
-    Only a candidate whose neutral facts give positive consumer relief could
-    change feasibility. The receiver keeps its full copy until a sealed 10 fact
-    proves in-place consumption, so today the original refusal stands.
+    Only consumers whose every input is a proved native shared edge may use
+    their sealed native_input_min_bytes floor. The original selector runs on a
+    graph view with that floor; the result binds those edges same_host_shared
+    and is revalidated against the original graph, so any edge, missing fact
+    or unproved host keeps the original refusal. No effect has happened yet.
     """
-    from .dataflow_transport_candidates import relieved_source_edges
-    candidates = relieved_source_edges(graph, snapshots=snapshots, splits=splits, bounds=bounds, hosts=hosts)
-    if candidates:
-        raise _error('UNSUPPORTED_CAPABILITY',
-                     'A proved shared transport candidate needs consumer-window relief wiring',
-                     edges=sorted(candidates)) from error
-    error.add_note('transport: no proved restricted candidate; universal any refusal retained')
+    from .dataflow_transport_candidates import SHARED, native_window_graph, relieved_source_edges
+    edges = relieved_source_edges(graph, snapshots=snapshots, splits=splits, bounds=bounds, hosts=hosts)
+    relieved = native_window_graph(graph, edges, snapshots=snapshots, splits=splits, bounds=bounds) if edges else None
+    if relieved is None:
+        error.add_note('transport: no proved restricted candidate; universal any refusal retained')
+        raise error
+    try:
+        physical = _select_physical_dataflow(relieved, snapshots, splits, policy=policy, hosts=hosts,
+            bounds=bounds, constants_ref=constants_ref, finite_spool_bound=finite_spool_bound,
+            source_domains=source_domains)
+    except DataflowError as second:
+        if second.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
+            raise
+        error.add_note('transport: proved shared candidate is also infeasible: ' + str(second))
+        raise error from second
+    exchanges = tuple(replace(edge, transport_requirement=SHARED) if edge.edge_id in edges
+                      and edge.mode == 'memory_incremental' and edge.distribution is not None
+                      and edge.chunk_domain_id is None else edge for edge in physical.exchanges)
+    physical = replace(physical, exchanges=exchanges, plan_id='0' * 64)
+    physical = replace(physical, plan_id=compute_physical_digest(physical))
+    try:
+        validate_physical_dataflow(graph, physical, progress_bound=False)
+    except DataflowError as invalid:
+        error.add_note('transport: restricted selection is not provable: ' + str(invalid))
+        raise error from invalid
+    return physical
 
 
 def _bind_execution_progress(graph, physical, *, node_groups):

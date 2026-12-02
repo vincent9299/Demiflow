@@ -1090,7 +1090,7 @@ def capture_graph(request: ActionRequest | None, *, bounds: Bounds, inputs=None,
     from .dataflow_graph_adapter import decorate_graph_capture
     terminal = captured_terminal if _explain or structure_only else decorate_graph_capture(capture, request, terminal=captured_terminal)
     report_stage('graph')
-    declare_codec_windows(capture.nodes, capture.codec_windows, capture.publication_windows)
+    declare_codec_windows(capture.nodes, capture.codec_windows, capture.publication_windows, bounds=capture.bounds)
     report_stage('budget')
     # DTO constructors validate identities. Keep integer graph indices private;
     # never construct invalid public DTOs merely to replace their IDs later.

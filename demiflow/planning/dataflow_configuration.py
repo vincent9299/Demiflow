@@ -236,6 +236,7 @@ COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
     _key('call_input_min_bytes', 'budget', _count, 'in-flight input the kernel minimum reserves for concurrent per-record calls; bytes'),
     _key('call_output_min_bytes', 'budget', _count, 'output each admitted concurrent per-record call reserves in its byte window; bytes'),
     _key('publication_min_bytes', 'budget', _count, 'smallest supported native publication workspace; bytes'),
+    _key('native_input_min_bytes', 'budget', _count, 'kernel floor admitted only when every input is a sealed same_host_shared native view; bytes'),
     _key('aggregate_names', 'lowering', _sequence, 'output column names of the sealed aggregate declaration'),
     _key('integer_aggregate_blocks', 'budget', _flag, 'allow the sealed builtin reducer to combine exact integer rows'),
     _key('aggregate_batch_rows', 'capture', _count, 'largest integer fold block permitted by the captured input batch ceilings'),
@@ -364,7 +365,8 @@ def _admitted(node) -> frozenset | None:
         return None if keys is None else (keys | {'occurrence_id', SCHEMA_KEY, 'graph_observe', 'codec_min_bytes'}
                                          | ({'fixed_dataset_source'} if node.kind == 'source' else set())
                                          | (contract if node.kind == 'relational' else set()))
-    common = {'occurrence_id', 'program', 'codec_min_bytes', 'call_input_min_bytes', 'call_output_min_bytes'} | GRAPH_MARKS | SHARED_KEYS
+    common = {'occurrence_id', 'program', 'codec_min_bytes', 'call_input_min_bytes', 'call_output_min_bytes',
+              'native_input_min_bytes'} | GRAPH_MARKS | SHARED_KEYS
     common |= contract
     if kind in MODEL_KEYS:
         return MODEL_KEYS[kind] | common | CONTROL_KEYS | {'request_policy_ref', 'request_policy_refs'}

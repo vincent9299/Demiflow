@@ -510,6 +510,15 @@ class KernelSpec:
         """Bind the codec and terminal workspace to this kernel's selected grant."""
         preferred = self.profile.requests['memory_bytes']
         minimum = self.configuration.get('codec_min_bytes', preferred)
+        native = self.configuration.get('native_input_min_bytes')
+        if native is not None:
+            contract = self.configuration.get('execution_contract') or {}
+            if (contract.get('native_input') != 'preserve_backing' or type(native) is not int
+                    or not 1 <= native <= minimum):
+                raise _err('native input window requires its sealed preserve_backing floor')
+            # The 04 physical proof admits this floor only for actual sealed
+            # same_host_shared inputs (validate_native_windows).
+            minimum = native
         _int(memory_bytes, 'kernel memory window', minimum=1)
         if not minimum <= memory_bytes <= preferred:
             raise _err('physical codec window exceeds declared range')

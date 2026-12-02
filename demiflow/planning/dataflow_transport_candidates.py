@@ -41,6 +41,7 @@ class TransportCandidate:
     universal: object
     shared: object
     consumer_materialization_bytes: int
+    backing_bytes: int = 0
 
     @property
     def consumer_relief_bytes(self):
@@ -134,7 +135,8 @@ def edge_candidate(graph, exchange, *, snapshots, splits, bounds):
         return None
     node = next(item for item in graph.nodes if item.occurrence_id == edge.consumer)
     return TransportCandidate(exchange.edge_id, edge.producer, edge.consumer, window_rows(exchange, bound),
-                              costs[0], costs[1], consumer_materialization_bytes(node, bound, bounds=bounds))
+                              costs[0], costs[1], consumer_materialization_bytes(node, bound, bounds=bounds),
+                              bound.backing_bytes)
 
 
 def restricted_candidates(graph, exchanges, *, snapshots, splits, bounds, hosts):
@@ -196,8 +198,109 @@ def validate_transport_requirements(graph, physical):
         consumer = owners.get(exchange.consumer_partitions[0])
         if producer is None or consumer is None or producer.work_buffer_bytes is None or consumer.work_buffer_bytes is None:
             raise _error('INVALID_CONTRACT', 'Restricted transport requires bound endpoint work buffers')
-        rows = candidate.window_rows
-        if (producer.work_buffer_bytes < rows * candidate.shared.preparation_bytes
-                or consumer.work_buffer_bytes < rows * (candidate.shared.receiver_bytes
-                                                         + candidate.consumer_materialization_bytes)):
-            raise _error('RESOURCE_INFEASIBLE', 'Restricted transport window exceeds its endpoint work buffers')
+        # The producer already holds the same body and metadata under any; only a
+        # private->shared copy (not direct output) adds a preparation peak. The
+        # consumer side is the native window, rechecked by validate_native_windows.
+        extra = max(0, candidate.shared.preparation_bytes - candidate.universal.preparation_bytes)
+        if producer.work_buffer_bytes < candidate.window_rows * extra:
+            raise _error('RESOURCE_INFEASIBLE', 'Restricted transport preparation exceeds its producer work buffer')
+
+
+def _default_window(bounds):
+    """The original plan_exchanges credit ceiling; sealed edges can only be smaller."""
+    from types import SimpleNamespace
+    return SimpleNamespace(credit_rows=max(1, min(256, bounds.max_pending_events)),
+                           credit_bytes=max(1, min(bounds.max_resident_bytes, bounds.max_batch_bytes * 4)))
+
+
+def _native_need(candidate, bounds):
+    """Receiver bytes the native window holds in place of its private input batch.
+
+    The universal floor reserves one private input batch (max_batch_bytes). The
+    native floor removed exactly that batch, so it must hold the shared shell,
+    pins and materialization of every row that batch could have contained,
+    bounded by the sealed edge window. The credit window itself is unchanged.
+    """
+    rows = max(1, min(candidate.window_rows, bounds.max_batch_bytes // max(1, candidate.backing_bytes)))
+    return rows * (candidate.shared.receiver_bytes + candidate.consumer_materialization_bytes)
+
+
+def native_window_graph(graph, edges, *, snapshots, splits, bounds):
+    """A selection view whose qualified consumers use their native floor, or None.
+
+    A consumer qualifies only when it seals native_input_min_bytes and every one
+    of its inputs is a proved shared edge. Its floor is that sealed value plus
+    the receiver shell/pin of the largest original credit window.
+    """
+    from dataclasses import replace
+    from demiflow.execution.contracts.dataflow import thaw_json
+    selected = set(edges)
+    window = _default_window(bounds)
+    lowered = {}
+    for node in graph.nodes:
+        config = node.kernel.configuration
+        native = config.get('native_input_min_bytes')
+        inputs = [edge for edge in graph.edges if edge.consumer == node.occurrence_id]
+        if native is None or not inputs or any(edge.edge_id not in selected for edge in inputs):
+            continue
+        need = 0
+        for edge in inputs:
+            probe = _Probe(edge.edge_id, window.credit_rows, window.credit_bytes)
+            candidate = edge_candidate(graph, probe, snapshots=snapshots, splits=splits, bounds=bounds)
+            if candidate is None:
+                need = None
+                break
+            need += _native_need(candidate, bounds)
+        if need is None:
+            continue
+        floor = native + need
+        if floor < config.get('codec_min_bytes', node.kernel.profile.requests['memory_bytes']):
+            lowered[node.occurrence_id] = floor
+    if not lowered:
+        return None
+    nodes = tuple(replace(node, kernel=replace(node.kernel, configuration={
+        **thaw_json(node.kernel.configuration), 'codec_min_bytes': lowered[node.occurrence_id]}))
+        if node.occurrence_id in lowered else node for node in graph.nodes)
+    return replace(graph, nodes=nodes)
+
+
+@dataclass(frozen=True)
+class _Probe:
+    """The original live memory edge shape used before an exchange is sealed."""
+    edge_id: str
+    credit_rows: int
+    credit_bytes: int
+    mode: str = 'memory_incremental'
+    distribution: object = True
+    chunk_domain_id: object = None
+
+
+def validate_native_windows(graph, physical, windows):
+    """Every kernel window below its universal floor must be a proved native window.
+
+    Conversely a sealed restricted edge must enable such a window: when the
+    universal candidate already fits, shared transport is not forced.
+    """
+    exchanges = {edge.edge_id: edge for edge in physical.exchanges}
+    consumers = {edge.edge_id: edge.consumer for edge in graph.edges}
+    for exchange in physical.exchanges:
+        if exchange.transport_requirement != 'any' and consumers.get(exchange.edge_id) not in windows:
+            raise _error('INVALID_CONTRACT', 'Restricted transport enables no native kernel window')
+    nodes = {node.occurrence_id: node for node in graph.nodes}
+    for occ, window in windows.items():
+        native = nodes[occ].kernel.configuration.get('native_input_min_bytes')
+        inputs = [edge for edge in graph.edges if edge.consumer == occ]
+        if native is None or not inputs:
+            raise _error('INVALID_CONTRACT', 'Kernel window is below its universal floor without a native input proof')
+        need = 0
+        for edge in inputs:
+            exchange = exchanges.get(edge.edge_id)
+            if exchange is None or exchange.transport_requirement != SHARED:
+                raise _error('INVALID_CONTRACT', 'A native kernel window requires every input sealed same_host_shared')
+            candidate = edge_candidate(graph, exchange, snapshots=physical.sources,
+                                       splits=physical.splits, bounds=physical.bounds)
+            if candidate is None:
+                raise _error('INVALID_CONTRACT', 'Native kernel window lacks its source or cost proof')
+            need += _native_need(candidate, physical.bounds)
+        if window < native + need:
+            raise _error('RESOURCE_INFEASIBLE', 'Native kernel window cannot hold its receiver shell and pins')

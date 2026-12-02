@@ -339,7 +339,7 @@ def codec_window(kernel, operation, bounds, *, explicit_limits=frozenset()):
     return CodecWindow(minimum, target, call_input, call_output) if target > minimum else None
 
 
-def declare_codec_windows(nodes, codec_windows, publication_windows):
+def declare_codec_windows(nodes, codec_windows, publication_windows, *, bounds=None):
     """Capture proven elastic parts of the compiler's preferred kernel grants.
 
     An explicit or specialized worker grant has no optional codec component.
@@ -357,6 +357,12 @@ def declare_codec_windows(nodes, codec_windows, publication_windows):
                 fields['call_input_min_bytes'] = codec.call_input_bytes
             if codec.call_output_bytes is not None:
                 fields['call_output_min_bytes'] = codec.call_output_bytes
+            contract = node.kernel.configuration.get('execution_contract') or {}
+            if bounds is not None and contract.get('native_input') == 'preserve_backing':
+                # D11 conditional floor: only a sealed same_host_shared native
+                # view replaces the private input batch. Output, state and
+                # control stay; 04 admits it only for actual restricted inputs.
+                fields['native_input_min_bytes'] = max(1, codec.minimum - bounds.max_batch_bytes)
         publication = publication_windows.get(index)
         if publication and FIELD in node.kernel.configuration and workspace_bytes(node.kernel.configuration) == publication[1]:
             fields['publication_min_bytes'] = publication[0]
