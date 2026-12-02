@@ -105,3 +105,57 @@ def test_sealed_finite_input_ready_until_original_consumer_finishes_port():
     recovered.observe_finished_ports('left', {'finished_ports': ['prefix']})
     assert not recovered.parked_work_ready({'left'}, (spec,))
     assert recovered.parked_work_ready({'right'}, (spec,))
+
+
+def source_residency(*, waiting):
+    state = residency()
+    state._physical = SimpleNamespace(
+        stages=tuple(SimpleNamespace(stage_id=p, partitions=(p,), occurrences=(p,))
+                     for p in ('source', 'consumer')),
+        exchanges=(SimpleNamespace(edge_id='edge', channel_id='channel',
+            mode='durable_incremental', producer_partitions=('source',),
+            consumer_partitions=('consumer',)),))
+    state.groups = state.partition_groups = (('source',), ('consumer',))
+    state.all_partitions = {'source', 'consumer'}
+    state.active_index, state.completed, state._sources = 0, set(), {'source'}
+    state._exchange.parked_work_ready = lambda partitions, edges: waiting and 'consumer' in partitions
+    return state
+
+
+@pytest.mark.parametrize('waiting', [False, True])
+def test_ack_without_source_eof_keeps_owner_only_when_original_chooser_selects_it(waiting):
+    """A timer can win before the next source read; it cannot invent EOF."""
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
+    state = source_residency(waiting=waiting)
+    image = SimpleNamespace(cut=SimpleNamespace(sequence=4), completed_work={})
+    assert not state.can_drain_in_place()  # Consumer still needs the real source EOF.
+    execution = DataflowExecution.__new__(DataflowExecution)
+    execution._chunk_domains = {}
+    execution._durable_residency = state
+    execution._current_work_endpoints = lambda: {}
+    execution._phase_drained = lambda workers: False
+    execution._publication_stopping = execution._stopping = False
+    execution._cut = SimpleNamespace(final=False)
+    execution._checkpoint = SimpleNamespace(residency={'deliveries': []}, inputs_complete=lambda: False)
+    continued, retired = [], []
+    execution._continue_after_cut = lambda: continued.append(True)
+    execution._retire_phase = retired.append
+    execution._advance_after_publication(image)
+    assert continued == ([] if waiting else [True])
+    assert retired == ([image] if waiting else [])
+    assert state.completed == set() and not execution._cut.final
+    if not waiting:
+        assert state.epoch == 4 and state.active_index == 0
+    else:
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        with pytest.raises(DataflowError, match='unfinished runnable'):
+            state.committed(image, False, residency={'deliveries': []}, keep_current=True)
+
+
+def test_confirmed_source_completion_never_becomes_permission_to_restart_it():
+    from demiflow.execution.contracts.dataflow_codec import compute_participant_id
+    state = source_residency(waiting=False)
+    ref = object()
+    image = SimpleNamespace(completed_work={'work': ref}, contributions=(SimpleNamespace(
+        participant_id=compute_participant_id('source', 'source'), work_id='work', completion_ref=ref),))
+    assert not state.can_continue_after_cut(image)

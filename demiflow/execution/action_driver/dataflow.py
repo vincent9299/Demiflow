@@ -3025,9 +3025,10 @@ class DataflowExecution:
                 self._pause_active_workers()
             elif self._stopping:
                 self._set_result(image)
-            elif not phase_drained and durable.can_drain_in_place():
-                # The same admitted owners can finish against their sealed
-                # inputs. ACK the real cut and keep their live output iterators.
+            elif not phase_drained and durable.can_continue_after_cut(image):
+                # Keep a drainable cohort or the same unfinished cohort chosen
+                # by the original readiness facts. A cut without new input is
+                # not a reason to rebuild the source before it can discover EOF.
                 durable.committed(image, False, residency=self._checkpoint.residency, keep_current=True)
                 self._continue_after_cut()
             else:

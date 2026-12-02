@@ -116,6 +116,27 @@ class DurableResidency:
         return phase_done and self.all_partitions <= (
             self.completed | set(self.partition_groups[self.active_index]))
 
+    def can_continue_after_cut(self, image):
+        """Keep a live unfinished cohort selected by the original ACKed facts.
+
+        A periodic cut can precede a source's next real read, including the
+        read that discovers EOF. If no other cohort has input, retiring and
+        reconstructing that same source on every cut can consume each entire
+        interval in startup. Receipt/resume of its original work is sufficient;
+        it still obeys the same source and delivery credits. This is permission
+        to continue, not proof that the cohort or its source has finished.
+        """
+        if self.can_drain_in_place():
+            return True
+        completed = self.completed | self._confirmed_partitions(image)
+        if set(self.partition_groups[self.active_index]) <= completed:
+            return False
+        selected = choose_durable_phase(self._physical, self.groups, self.partition_groups,
+            completed=completed, value_inputs=self._value_inputs, sources=self._sources,
+            finite_seals=self._exchange.finite_seals, edge_eoi=self._exchange.edge_eoi,
+            waiting_for=self._parked_work_ready)
+        return selected == self.active_index
+
     def metadata(self, phase_done, satisfied_splits):
         from demiflow.execution.checkpoint.residency import durable_metadata
         return durable_metadata(self._physical, schema=self.schema, epoch=self.epoch,
@@ -128,8 +149,8 @@ class DurableResidency:
 
 
     def committed(self, image, phase_done, *, residency, keep_current=False):
-        if keep_current and (phase_done or not self.can_drain_in_place()):
-            raise DataflowError('INVALID_CONTRACT', 'Only an unfinished drainable cohort may stay resident')
+        if keep_current and (phase_done or not self.can_continue_after_cut(image)):
+            raise DataflowError('INVALID_CONTRACT', 'Only an unfinished runnable cohort may stay resident')
         self.visited.update(self.partition_groups[self.active_index])
         self.completed.update(self._confirmed_partitions(image))
         if phase_done:
