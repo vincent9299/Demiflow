@@ -29,7 +29,6 @@ from pathlib import Path
 from collections.abc import Mapping
 from time import time_ns
 
-from ...data.datasink import Datasink
 from ...data.plan import CallableSpec, LogicalPlan, MapOp
 from .business_sources import EAGER_IMPORTS, LOADED_IMPORTS, MODULE_IMPORTS, PROJECT_IMPORTS, stable_code_identity, plan_code_pin
 from ..contracts.dataflow import (
@@ -168,18 +167,9 @@ def _base_code_identity_from_value(kind: str, value, *, discovery=PROJECT_IMPORT
                     for method in ("aggregate_partial", "aggregate_block", "merge_states", "combine", "finalize_state", "finalize")]}
                 for a in aggregates]}
         if kind == "sink":
-            from ...lance.model import LanceWriteSpec
-            if isinstance(value, LanceWriteSpec):
-                return {"sink": "demiflow.lance.spec", "declaration": value.to_dict()}
-            if not isinstance(value, Datasink):
-                raise DataflowError("INVALID_CONTRACT", "Terminal sink program is not a Datasink")
-            try:
-                declaration = value.recovery_identity()
-            except NotImplementedError as exc:
-                raise DataflowError("INVALID_CONTRACT",
-                                    "Sink program lacks a durable recovery identity") from exc
-            return {"sink": stable_code_identity(describe(type(value))),
-                    "declaration": declaration}
+            from demiflow.execution.outputs.sinks import describe_sink_program
+            return describe_sink_program(value,
+                describe_code=lambda cls: stable_code_identity(describe(cls)))
     except RecoveryContractError as exc:
         raise DataflowError("INVALID_CONTRACT", "Program code-pin refused: " + str(exc)) from exc
     raise DataflowError("INVALID_CONTRACT", "Unknown program kind: " + str(kind))

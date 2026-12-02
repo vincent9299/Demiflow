@@ -225,3 +225,35 @@ def test_passive_program_requirement_verifies_manifest_without_executing_payload
             with pytest.raises(DataflowError):
                 plan.program_load_scratch_bytes(ref, expected_pin=pin, store=store, bounds=store._bounds)
         assert not marker.exists()
+
+
+@pytest.mark.parametrize('native', [False, True])
+def test_sink_program_delegation_preserves_original_sealed_identity(tmp_path, monkeypatch, native):
+    from demiflow.data.datasink import Datasink
+    from demiflow.lance.model import LanceWriteSpec
+    from demiflow.execution.outputs.lance_sink import LanceSink
+    from demiflow.execution.seal.plan import _base_code_identity_from_value
+    from demiflow.execution.seal.program_identity import describe
+    from demiflow.execution.seal.business_sources import stable_code_identity
+    from demiflow.execution.contracts.recovery_contract import document, identity
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('program identity cannot construct or start a target adapter')
+
+    class Target(Datasink):
+        def recovery_identity(self):
+            return {'target': 'original', 'version': 3}
+        on_write_start = prepare = commit = inspect = forbidden
+
+    monkeypatch.setattr(LanceSink, '__init__', forbidden)
+    target = LanceWriteSpec(str(tmp_path / 'absent.lance'), mode='create') if native else Target()
+    # These are the original persisted code-pin fields, before module 12 took
+    # ownership of their description. Do not compute the expected pin through
+    # the new adapter: doing that would conceal a historical format change.
+    expected = ({'sink': 'demiflow.lance.spec', 'declaration': target.to_dict()} if native else
+                {'sink': stable_code_identity(describe(Target)),
+                 'declaration': {'target': 'original', 'version': 3}})
+    actual = _base_code_identity_from_value('sink', target)
+    assert document(actual) == document(expected)
+    assert identity(actual) == identity(expected)
+    assert not (tmp_path / 'absent.lance').exists()
