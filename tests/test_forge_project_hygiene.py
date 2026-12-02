@@ -54,8 +54,9 @@ def _make_clean_project(root):
         'ROOT = Path(__file__).resolve().parent.parent\n'
         'def run(*, output_directory):\n'
         '    cfg = json.loads((ROOT / "configs" / "deployment.json").read_text())\n'
-        '    data.require(bool(cfg["prompt"]), "need prompt")\n'
-        '    return data.from_items([{"id": 1, "out": output_directory}]).map(ops.keep).count()\n'
+        '    if not bool(cfg["prompt"]):\n'
+        '        raise ValueError("need prompt")\n'
+        '    return data.from_items([{"id": 1, "out": output_directory}]).map(ops.keep).count().take(1)\n'
     )
     (root / 'configs' / 'demo.json').write_text(json.dumps({
         'output_directory': str(root / 'data' / 'demo'),
@@ -430,7 +431,7 @@ def test_single_entry_and_path_checks_enforce_df02_import_boundaries(tmp_path):
         'from demiflow import data\n'
         'from operators.bad_op import transform\n'
         'def run():\n'
-        '    return data.from_items([{"v": 1}]).map(transform).count()\n',
+        '    return data.from_items([{"v": 1}]).map(transform).count().take(1)\n',
         encoding='utf-8',
     )
     (root / 'configs' / 'main.json').write_text('{}\n', encoding='utf-8')
@@ -474,14 +475,15 @@ def test_incremental_paths_check_ignores_filtered_benign_diagnostics_on_unrelate
     (root / 'flows' / 'changed.py').write_text(
         'from demiflow import data\n'
         'def run():\n'
-        '    return data.from_items([{"v": 1}]).count()\n',
+        '    return data.from_items([{"v": 1}]).count().take(1)\n',
         encoding='utf-8',
     )
     (root / 'flows' / 'unrelated.py').write_text(
         'from demiflow import data\n'
         'def run(approved: bool = False):\n'
-        '    data.require(approved, "requires approval")\n'
-        '    return data.from_items([{"v": 2}]).count()\n',
+        '    if not approved:\n'
+        '        raise ValueError("requires approval")\n'
+        '    return data.from_items([{"v": 2}]).count().take(1)\n',
         encoding='utf-8',
     )
     (root / 'configs' / 'changed.json').write_text('{}\n', encoding='utf-8')
@@ -586,7 +588,7 @@ def test_forge_input_table_and_register_cli(tmp_path):
     assert 'id' in doc['schema'] and 'text' in doc['schema']
 
     (root / 'flows' / 'extra_flow.py').write_text(
-        'from demiflow import data\ndef entry():\n    return data.from_items([{"id": 1}]).count()\n',
+        'from demiflow import data\ndef entry():\n    return data.from_items([{"id": 1}]).count().take(1)\n',
         encoding='utf-8',
     )
     res_reg = subprocess.run(
