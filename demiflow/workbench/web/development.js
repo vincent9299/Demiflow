@@ -452,7 +452,7 @@ SOFTWARE.
     let composing=false,composingUntil=0,steerGesture=false;
     input.addEventListener('compositionstart',()=>{composing=true;});input.addEventListener('compositionend',()=>{composing=false;composingUntil=Date.now()+10;});
     input.onkeydown=e=>{if(composing||Date.now()<composingUntil||e.isComposing||e.keyCode===229)return;if(e.key==='Enter'&&!e.shiftKey&&!e.altKey){e.preventDefault();if(!e.repeat){
-        steerGesture=(e.metaKey||e.ctrlKey)&&running(state.session)&&capabilities.message_steering===true;
+        steerGesture=(e.metaKey||e.ctrlKey)&&running(state.session)&&ForgeDevelopmentComposer.steering(capabilities,state.session);
         try{
           if(steerGesture&&!input.value.trim()&&state.session.queued_messages?.length&&!input.disabled){
             clearSubmitError();

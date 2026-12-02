@@ -623,8 +623,13 @@ class Service:
     def steer(self, workspace, root, session_id, turn_id, submission_id, text, from_queue=False):
         with self.lock:
             self._require_writable(workspace, root, session_id)
-            if self.closed or not self.capabilities(workspace, root)['start']:
+            caps = self.capabilities(workspace, root)
+            if self.closed or not caps['start']:
                 reject('当前开发服务无法发送消息。', 'busy')
+            provider = self.store.session(session_id)['provider']
+            if any(p['id'] == provider and p.get('steering') == 'unsupported' for p in caps['providers']):
+                # The client cannot take a message into a running turn; queued, it is sent when the turn ends.
+                reject('当前开发助手不支持在本轮中插话，请按 Enter 排队，本轮结束后发送。', 'conflict')
             self.store.steer(workspace, session_id, turn_id, submission_id, text, from_queue=from_queue)
             ctrl = self._controllers.get(turn_id)
         if ctrl is not None:

@@ -464,6 +464,39 @@ def test_command_control_enter_steer_existing_turn_and_promote_queue(tmp_path):
         assert [event['data']['text'] for event in events if event['type']=='message.steer']==['先看输入表','再核对版本','继续汇总']
 
 
+def test_control_enter_queues_when_the_session_client_cannot_steer(tmp_path):
+    from demiflow.forge.schema import ForgeError
+    with conversation_app(tmp_path) as (server, workspace, root):
+        original = server.development.capabilities
+
+        def capabilities(*args):
+            caps = original(*args)
+            for provider in caps['providers']:
+                provider['steering'] = 'unsupported'
+            return caps
+
+        server.development.capabilities = capabilities
+        with browser_page(server) as (page, expect):
+            field = page.get_by_label('开发要求')
+            field.fill('hang without steering')
+            field.press('Enter')
+            expect(page.locator('.development-status')).to_contain_text('正在开发')
+            sid = current_session(page)
+            field.fill('先看输入表')
+            expect(page.locator('.dc-send')).to_have_attribute('title', 'Enter 排队发送')
+            field.press('Control+Enter')
+            expect(page.locator('.dc-queue-row')).to_have_count(1)
+            expect(page.locator('.dc-queue-row')).not_to_contain_text('本轮插话')
+            assert not [e for e in server.development.store.events(workspace, sid)['events'] if e['type'] == 'message.steer']
+            tid = server.development.show(workspace, sid)['turn']['id']
+            with pytest.raises(ForgeError, match='不支持在本轮中插话'):
+                server.development.steer(workspace, root, sid, tid, 'direct-steer', '再核对版本')
+            page.locator('.dc-queue-row').get_by_role('button', name='撤回').click()
+            expect(page.locator('.dc-queue-row')).to_have_count(0)
+            page.locator('.dc-stop').click()
+            expect(page.locator('.development-status')).to_have_attribute('data-turn-state', 'cancelled')
+
+
 def test_explorer_order_empty_collapse_and_json_formatting(tmp_path):
     import subprocess
     with conversation_app(tmp_path, enable_config_write=True) as (server, workspace, root):
