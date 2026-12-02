@@ -26,11 +26,16 @@ def test_controlled_serial_drained_image_has_a_proved_bound_and_additional_worke
         assert stage.resident_bytes + physical.residency.control_reserved_bytes <= physical.bounds.max_resident_bytes
         # Sealing an extra P alone cannot authorize the old insufficient RAM.
         omitted = replace(stage, resident_bytes=original,
+            work_buffer_bytes=original - stage.instance_resident_bytes,
             profile=replace(stage.profile, requests={**stage.profile.requests, 'memory_bytes': original}))
         with pytest.raises(DataflowError, match='capture/save memory'):
             validate_physical_dataflow(graph, replace(physical, stages=(omitted,)))
-        assert capture_memory_bound(graph, replace(stage, partitions=stage.partitions + ('other',)),
-            bounds=physical.bounds, splits=physical.splits) is None
+        partitions = stage.partitions + ('other',)
+        from demiflow.execution.contracts.dataflow import Distribution
+        multiple = replace(stage, partitions=partitions, output_distributions={occ:
+            Distribution('demiflow.distribution.v1', 'unknown', partitions)
+            for occ in stage.occurrences})
+        assert capture_memory_bound(graph, multiple, bounds=physical.bounds, splits=physical.splits) is None
 
 
 def test_fused_checkpoint_counts_frontier_beside_the_full_original_image_limit(tmp_path):

@@ -125,12 +125,12 @@ class ChunkInput:
                 or fields['receiver_assignment_epoch'] != drain._services.assignment_epoch):
             raise DataflowError('FENCED', 'Chunk read lacks its actual original input route')
         from demiflow.execution.exchange.dataflow_transport import read_peer
-        drain._frame_call(admit_workspace, 2 * ref.peer['bytes'] + 256, runner.bounds)
         release = runner.e._transport.consumer(dict(delivery_id=ref.block_id,
             producer_partition=fields['producer_partition']),
             owner=(self.work.work_id, drain._services.assignment_epoch), rows=ref.row_count)
         borrowed = read_peer(ref.peer, bounds=runner.bounds, receiver=runner._peer.endpoint,
-            transport=runner._peer, deadline_ms=runner.bounds.timeout_ms, on_released=release.release)
+            transport=runner._peer, deadline_ms=runner.bounds.timeout_ms, on_released=release.release,
+            requirement=self.spec.transport_requirement, frame_call=drain._frame_call)
         records = None
         try:
             count = size = 0

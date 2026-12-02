@@ -1199,9 +1199,16 @@ class WorkerGraphRunner:
             self._storage_pause_candidate = True
         return WorkerStep(processed=processed, blocked=not bool(processed), end_of_input=False, events=())
 
+    def _peer_read_workspace(self, locator, spec):
+        """Pure grouping quote; actual reads revalidate and admit via 11."""
+        requirement = spec.transport_requirement if spec is not None else 'any'
+        from demiflow.execution.exchange.dataflow_transport import peer_read_resident_bytes
+        return peer_read_resident_bytes(locator, receiver=self._peer.endpoint,
+            transport=self._peer, requirement=requirement)
+
     def _ready_peer_commands(self):
         """Metadata-only selection; never dequeue or read future payloads."""
-        result, owner, size, limit = [], None, 0, MAX_PEER_BATCH
+        result, owner, size, physical, limit = [], None, 0, 0, MAX_PEER_BATCH
         if self._checkpoint_window is not None:
             return result
         with self._condition:
@@ -1222,13 +1229,17 @@ class WorkerGraphRunner:
                 count = peer.get('bytes')
                 if type(count) is not int or count < 0 or count > self.bounds.max_batch_bytes:
                     break
+                cost = (self._peer_read_workspace(peer, spec)
+                    if spec.transport_requirement == 'same_host_shared' else count)
                 if ((owner is not None and current != owner)
                         or len(result) >= min(spec.credit_rows, self.bounds.max_pending_events)
-                        or size + count > min(spec.credit_bytes, self.bounds.max_resident_bytes)):
+                        or size + count > spec.credit_bytes
+                        or physical + cost > self.bounds.max_resident_bytes):
                     break
                 owner = current
                 result.append(command)
                 size += count
+                physical += cost
         return result
 
     def _step_ready(self):
@@ -1240,7 +1251,8 @@ class WorkerGraphRunner:
                         rows=command['block']['row_count']) for command in commands)
         frames = read_peer_many(tuple(command['block']['peer'] for command in commands),
             bounds=self.bounds, receiver=self._peer.endpoint, transport=self._peer,
-            deadline_ms=self.bounds.timeout_ms, release_callbacks=tuple(state.release for state in releases))
+            deadline_ms=self.bounds.timeout_ms, release_callbacks=tuple(state.release for state in releases),
+            requirement=self._exchange[commands[0]['edge_id']].transport_requirement, frame_call=self._frame_call)
         self._read_batch = [commands, frames, 0, releases]
         self._frame_metadata_bytes = None
         processed, deadline = 0, time.monotonic() + .05
@@ -2359,7 +2371,8 @@ class WorkerGraphRunner:
             validate_transport_pair(requirement, producer, receiver, shared_allowed=route is not None and route[2])
         same_process = receiver is not None and (producer.host_id, producer.process_key) == (
             receiver.host_id, receiver.process_key)
-        if same_process and route[2] and 'records' in receiver.formats and not native_arrow:
+        if (same_process and route[2] and 'records' in receiver.formats and not native_arrow
+                and requirement != 'same_host_shared'):
             from demiflow.execution.contracts.record_codec import retained_records_bytes
             self._frame_call(admit_workspace,
                 (64 + 8 * len(records) if buffered else retained_records_bytes(records, self.bounds)) + 4096,
@@ -2381,30 +2394,72 @@ class WorkerGraphRunner:
             block = BufferBlock(block.layout, block.buffers, arrow_owner,
                 max(arrow_owner.get_total_buffer_size(), retained_buffer_bytes(block.buffers)))
         body_bytes = sum(len(view) for view in block.buffers)
-        from demiflow.execution.contracts.buffer_layout import layout_bytes
-        metadata = len(layout_bytes(block.layout))
-        source_bytes = 0 if buffered else block.resident_bytes
-        self._frame_call(admit_workspace, source_bytes + metadata + 4096, self.bounds,
-            _frame_block_rows=len(records))
+        from demiflow.execution.contracts.buffer_layout import buffer_transport_residency, layout_bytes
+        from demiflow.execution.contracts.record_codec import metadata_structure_bound, resident_limit
+        from demiflow.execution.exchange.dataflow_transport import _packing
+        _, packed_bytes = _packing(block.layout, tuple(view.nbytes for view in block.buffers))
+        with self._peer._lock:
+            output = self._peer._native_output(block.buffers, block.layout)
+            direct = output is not None and output.fd is not None
+        common = dict(layout_encoded_bytes=len(layout_bytes(block.layout)),
+            layout_resident_bytes=metadata_structure_bound(block.layout), buffer_count=len(block.buffers))
+        private = buffer_transport_residency(backing_bytes=block.resident_bytes,
+            shared_backing=False, direct_output=False, **common)
+        shared = buffer_transport_residency(backing_bytes=packed_bytes,
+            shared_backing=True, direct_output=direct, source_backing_bytes=block.resident_bytes, **common)
+        # Subtract only a body already held by this same original work. The
+        # publication still needs its new descriptors; private -> shared also
+        # needs the complete source parent beside the packed destination.
+        held_body = block.resident_bytes if buffered else 0
+        if held_body:
+            from demiflow.execution.contracts.buffer_layout import BufferRowRef, buffer_block_resident_charge
+            if any(type(record.inline) is BufferRowRef
+                   and buffer_block_resident_charge(record.inline.block) == 0 for record in records):
+                # A borrowed shared input has only shells in this work's
+                # ledger. Do not subtract its remote producer's body again.
+                held_body = 0
+        if output is not None:
+            held_body = max(held_body, output.size)
+        private_bytes = max(0, private.preparation_bytes - min(held_body, block.resident_bytes))
+        shared_bytes = max(0, shared.preparation_bytes - min(held_body,
+            packed_bytes if direct else block.resident_bytes))
+        def fits(size, *, resident_bytes=None, retained=0):
+            return size + retained <= resident_limit(self.bounds, resident_bytes)
+        private_fits = self._frame_call(fits, private_bytes)
+        shared_fits = self._frame_call(fits, shared_bytes)
         if receiver is None:
+            self._frame_call(admit_workspace, private_bytes, self.bounds, _frame_block_rows=len(records))
             return block, 'buffer_views', ('tcp',)
-        shared_fits = False
-        if route[2] and (body_bytes >= self.e.assignment.exchange_shared_min_bytes or requirement != 'any'):
-            try:
-                self._frame_call(admit_workspace,
-                    source_bytes + body_bytes + metadata + 4096, self.bounds)
-                shared_fits = True
-            except DataflowError as error:
-                if error.code != 'BUDGET_EXCEEDED':
-                    raise
+        available = set(producer.carriers) & set(receiver.carriers)
+        local = same_process and route[2] and 'local_channel' in available
+        shared_candidate = route[2] and 'shm' in available and (
+            body_bytes >= self.e.assignment.exchange_shared_min_bytes or requirement != 'any')
+        eligible_costs = ([private_bytes] if local or requirement == 'any' and 'tcp' in available else [])
+        if shared_candidate:
+            eligible_costs.append(shared_bytes)
+        if eligible_costs and not ((local or requirement == 'any') and private_fits
+                                   or shared_candidate and shared_fits):
+            # Let the original frame owner wait for real prior releases or
+            # request a smaller bounded block. No new grant or forced TCP.
+            self._frame_call(admit_workspace, min(eligible_costs), self.bounds,
+                _frame_block_rows=len(records))
+            private_fits = self._frame_call(fits, private_bytes)
+            shared_fits = self._frame_call(fits, shared_bytes)
+        offers = tuple(carrier for carrier in producer.carriers
+            if (carrier == 'shm' and shared_fits
+                or carrier == 'tcp' and private_fits and requirement == 'any'
+                or carrier in ('local_ref', 'local_channel') and private_fits))
         carrier = select_transport(mode='memory_incremental', producer=producer,
             consumer=receiver, format='buffer_views', size_bytes=body_bytes,
-            offers=producer.carriers, direct_ready=False, independent_progress=True,
-            shared_allowed=route[2], shared_budget_fits=shared_fits, tcp_budget_fits=True,
+            offers=offers, direct_ready=False, independent_progress=True,
+            shared_allowed=route[2], shared_budget_fits=shared_fits, tcp_budget_fits=private_fits,
             shm_min_bytes=self.e.assignment.exchange_shared_min_bytes, requirement=requirement)
         if carrier == 'pending':
             raise DataflowError('CAPACITY_PENDING', 'No admitted transport representation', retryable=True)
-        return block, 'buffer_views', ('shm', 'tcp') if carrier == 'shm' and requirement == 'any' else (carrier,)
+        self._frame_call(admit_workspace, shared_bytes if carrier == 'shm' else private_bytes,
+            self.bounds, _frame_block_rows=len(records))
+        fallbacks = ('shm', 'tcp') if carrier == 'shm' and requirement == 'any' and private_fits else (carrier,)
+        return block, 'buffer_views', fallbacks
 
     def _receive_data(self, command, *, reservations=None):
         # Reading and decoding a delivery is the consuming node's own work.
@@ -2498,10 +2553,9 @@ class WorkerGraphRunner:
         try:
             if block.peer is not None:
                 from demiflow.execution.contracts.record_codec import admit_workspace
-                size = block.peer['bytes']
-                self._frame_call(admit_workspace, 2 * size + min(size, 65536) + 256, self.bounds)
                 borrowed = read_peer(block.peer, bounds=self.bounds, receiver=self._peer.endpoint,
-                    transport=self._peer, deadline_ms=self.bounds.timeout_ms, on_released=physical_release)
+                    transport=self._peer, deadline_ms=self.bounds.timeout_ms, on_released=physical_release,
+                    requirement=spec.transport_requirement, frame_call=self._frame_call)
                 self._frame_input_hold_bytes = max(previous_input_hold, borrowed.held_bytes)
                 records = self._transfer_records(borrowed.body, borrowed.format, body_is_retained=True)
             else:
@@ -2606,11 +2660,8 @@ class WorkerGraphRunner:
                 borrowed.bind_release(release.release)
             elif prefetched is None and peer is not None:
                 from demiflow.execution.contracts.record_codec import admit_workspace
-                # Include the current work's other live owners before 11
-                # admits its concrete carrier. No JSON document-size ceiling
-                # applies to a native multi-row buffer layout.
-                size = peer['bytes']
-                self._frame_call(admit_workspace, 2 * size + min(size, 65536) + 256, self.bounds)
+                # 11 selects the actual carrier, then admits its allocation
+                # against this original work before mapping/copying any body.
                 batch = self._read_batch
                 if batch is not None and batch[2] < len(batch[0]) and batch[0][batch[2]] is command:
                     release = batch[3][batch[2]]
@@ -2620,7 +2671,9 @@ class WorkerGraphRunner:
                 else:
                     borrowed = read_peer(peer, bounds=self.bounds,
                         receiver=self._peer.endpoint, transport=self._peer,
-                        deadline_ms=self.bounds.timeout_ms, on_released=release.release)
+                        deadline_ms=self.bounds.timeout_ms, on_released=release.release,
+                        requirement=spec.transport_requirement if spec is not None else 'any',
+                        frame_call=self._frame_call)
             if borrowed is None:
                 raw = (staged['raw'] if staged is not None else
                     self._frame_call(read_document, artifact, self.services.store,
@@ -3369,27 +3422,6 @@ class WorkerGraphRunner:
 
     def _parkable_credits(self):
         return self._park_mode and set(self._credits) == set(self._credit_payloads)
-
-    def _final_scalar(self, blocks, partitions):
-        from demiflow.execution.outputs.terminal_scalar import aggregate_scalar, terminal_scalar
-        if self._terminal_spec.kind != 'aggregate':
-            return terminal_scalar(blocks.stream(), spec=self._terminal_spec, services=self.services,
-                                   schema_ref=self._terminal_schema_ref)
-        from functools import partial
-        from demiflow.execution.kernels.aggregate import aggregate_records
-        occurrence = next(occ for occ, node in self.e._node_specs.items() if node.kind == 'terminal')
-        program = self.services.programs.get(occurrence)
-        if program is None or program.kind != 'aggregate':
-            raise DataflowError('INVALID_CONTRACT', 'terminal aggregate programs are not sealed')
-        # The index keeps its sealed metadata reservation. Subtract the other
-        # live worker owners even when stages share a larger assignment.
-        memory = self._terminal_spec.configuration.get('terminal_memory', {})
-        workspace = self._frame_call(blocks.scalar_workspace)
-        workspace = min(workspace, memory.get('payload_bytes', workspace))
-        values = aggregate_records(program.value, partial(blocks.records, partitions),
-                                   services=self.services, workspace=workspace,
-            batch_eligible=self._terminal_spec.configuration.get("integer_aggregate_blocks") is True)
-        return aggregate_scalar(values, max_bytes=self.bounds.max_state_bytes)
 
     def _terminal_manifests(self, *, final, retained):
         sinks = {}
