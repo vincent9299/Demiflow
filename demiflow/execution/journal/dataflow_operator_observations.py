@@ -103,10 +103,10 @@ class CallbackObservations:
 
 def validated_node_counters(metrics, *, allow_missing_input=True):
     if (type(metrics) is not dict or set(metrics) != {'rows_input', 'rows_output'}
-            or type(metrics.get('rows_output')) is not int or metrics['rows_output'] < 0
+            or type(metrics.get('rows_output')) is not int or not 0 <= metrics['rows_output'] < 2**63
             or not (allow_missing_input and metrics['rows_input'] is None)
-            and (type(metrics['rows_input']) is not int or metrics['rows_input'] < 0)):
-        raise DataflowError('INVALID_CONTRACT', 'node counters must be nonnegative integers')
+            and (type(metrics['rows_input']) is not int or not 0 <= metrics['rows_input'] < 2**63)):
+        raise DataflowError('INVALID_CONTRACT', 'node counters must be nonnegative int63 values')
     return dict(metrics)
 
 

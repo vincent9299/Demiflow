@@ -442,18 +442,20 @@ class RunJournal:
         return db.execute("SELECT 1 FROM sqlite_master WHERE name='forge_action_reservations'").fetchone() is not None
 
     @classmethod
-    def _reserve_capacity(cls, db, *, nodes=0, actions=0):
+    def _reserve_capacity(cls, db, *, actions=0):
         if not cls._managed(db):
             return
-        node_count = db.execute('SELECT count(*) FROM node_observations').fetchone()[0] + nodes
+        node_count, node_bytes = db.execute(
+            'SELECT count(*),coalesce(sum(length(CAST(document AS BLOB))),0) FROM node_observations').fetchone()
         action_count = db.execute('SELECT count(*) FROM forge_action_reservations').fetchone()[0] + actions
         manifest = db.execute('SELECT length(CAST(document AS BLOB)) FROM manifest').fetchone()[0]
-        # Eight immutable fact slots per action, full node documents, B-tree
-        # overhead, state/attempt/completion and sparse control-event reserve.
+        # Reserve reliable action facts, but charge optional historical node
+        # observations only for bytes already present. New execution does not
+        # promise or reserve future diagnostic reports.
         action_bytes = action_count * 8 * 256*1024
-        if action_bytes > 16*1024**2 or node_count * OBSERVATION_BYTES > 32*1024**2:
+        if action_bytes > 16*1024**2 or node_bytes > 32*1024**2:
             raise ValueError('Cumulative reliable fact reservation exceeds budget')
-        if manifest + node_count*(OBSERVATION_BYTES+1024) + action_bytes + 8*1024**2 > 60*1024**2:
+        if manifest + node_bytes + node_count*1024 + action_bytes + 8*1024**2 > 60*1024**2:
             raise ValueError('Reliable journal reservation exceeds capacity')
 
     @staticmethod
@@ -702,8 +704,9 @@ class RunJournal:
     def execution_status(self):
         """Small read-only control poll; do not reload source identities/events."""
         with self._connection() as db:
-            row = db.execute('SELECT document FROM execution_state').fetchone()
-            if row is None or len(row[0]) > 65536:
+            row = db.execute("SELECT CASE WHEN typeof(document)='text' THEN "
+                             'substr(CAST(document AS BLOB),1,65537) END FROM execution_state').fetchone()
+            if row is None or type(row[0]) is not bytes or len(row[0]) > 65536:
                 raise ValueError('Invalid execution state')
             state = json.loads(row[0])
             if self.attempt is not None and state.get('attempt') != self.attempt:
@@ -736,7 +739,18 @@ class RunJournal:
         return receipt
 
     def inspect(self):
-        with self._connection(write=True) as db:
+        with self._connection() as db:
+            db.execute('BEGIN')
+            total = 0
+            for table, columns in (('manifest', ('document',)),
+                                   ('stages', ('name', 'fingerprint', 'dataset_ref')),
+                                   ('completion', ('document',)),
+                                   ('resets', ('actor', 'reason', 'old_manifest'))):
+                sizes = '+'.join('coalesce(length(CAST(' + column + ' AS BLOB)),0)' for column in columns)
+                count, size = db.execute('SELECT count(*),coalesce(sum(' + sizes + '),0) FROM ' + table).fetchone()
+                total += size
+                if count > 10000 or total > 16*1024**2:
+                    raise ValueError('Journal inspection exceeds budget')
             manifest = db.execute('SELECT document FROM manifest').fetchone()
             scope, parameters = self._scope(db)
             completion = db.execute('SELECT document FROM completion' + scope, parameters).fetchone()
@@ -1108,6 +1122,10 @@ class RunJournal:
         identifier(operation_id)
         with self.execution_guard(fence) as db:
             origin = self._artifact_worker_origin(db, binding, cleanup=True)
+            if db.execute('SELECT 1 FROM runtime_artifact_closure_members '
+                          'WHERE digest=? AND store_id=? AND key=? AND owner=? LIMIT 1',
+                          (digest, store_id, key, owner)).fetchone():
+                raise RecoveryContractError('Closure membership requires release_artifact_closure')
             for row in db.execute('SELECT digest,store_id,key,owner FROM artifact_owner WHERE operation_id=?',
                                   (operation_id,)):
                 if tuple(row) != (digest, store_id, key, owner):
@@ -2123,10 +2141,26 @@ class RunJournal:
     def execution_commits(self, action_id):
         with self._connection() as db:
             db.execute('BEGIN')
+            size = db.execute('SELECT coalesce(sum(length(CAST(intent AS BLOB)) + '
+                              'coalesce(length(CAST(prepared AS BLOB)),0)),0) '
+                              'FROM runtime_commits WHERE action_id=?', (action_id,)).fetchone()[0]
+            size += db.execute('SELECT coalesce(sum(length(CAST(document AS BLOB))),0) '
+                               'FROM runtime_receipts WHERE commit_id IN '
+                               '(SELECT commit_id FROM runtime_commits WHERE action_id=?)', (action_id,)).fetchone()[0]
+            if size > 64*1024**2:
+                raise ValueError('Commit history exceeds byte budget')
             rows = db.execute('SELECT commit_id FROM runtime_commits WHERE action_id=? ORDER BY sequence LIMIT 16385', (action_id,)).fetchall()
             if len(rows) > 16384:
                 raise ValueError('Commit history exceeds budget')
-            return [self._execution_commit(db, row[0]) for row in rows]
+            from .run_reader import _compact
+            total, result = 0, []
+            for commit_id, in rows:
+                item = self._execution_commit(db, commit_id)
+                total += len(_compact(item, 64*1024**2))
+                if total > 64*1024**2:
+                    raise ValueError('Commit history exceeds byte budget')
+                result.append(item)
+            return result
 
     def prepare_commit(self, fence, commit_id, prepared):
         """Validate pages outside write transactions and bind references in batches.
@@ -2864,9 +2898,17 @@ class RunJournal:
                 if owner is not None and owner[0] is not None:
                     raise RecoveryContractError('Cannot release a commit-owned artifact')
             for name in selected:
-                protected = db.execute('SELECT protected FROM runtime_artifacts WHERE path=?', (name,)).fetchone()
+                protected = db.execute('SELECT protected,material_store_id,material_digest FROM runtime_artifacts '
+                                       'WHERE path=?', (name,)).fetchone()
                 if protected is not None and protected[0]:
                     raise RecoveryContractError('Prepared commit still references temporary artifact')
+                if protected is not None and protected[1:] != (None, None):
+                    if None in protected[1:]:
+                        raise RecoveryContractError('Temporary artifact has an incomplete material identity')
+                    for table in ('artifact_owner', 'runtime_artifact_closure_members'):
+                        if db.execute('SELECT 1 FROM ' + table + ' WHERE store_id=? AND digest=? LIMIT 1',
+                                      protected[1:]).fetchone():
+                            raise RecoveryContractError('Retained material still references temporary artifact')
             for name in selected:
                 row = db.execute('SELECT checkpoint_cut_key,bytes FROM runtime_artifacts WHERE path=?', (name,)).fetchone()
                 from demiflow.execution.journal.checkpoint_plans import refund_target
