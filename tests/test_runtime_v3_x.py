@@ -819,13 +819,19 @@ def test_x016():
     doc = state.snapshot_document("ch-a")
     assert doc["schema"] == "demiflow.channel_state.v3"
     document(doc)  # plain Json snapshot, no live carriers
-    # live index stays bounded: dropped entries leave immediately
-    store = FakeStore()
-    ref = store.put(iter((b"x",)), max_bytes=1, media_type=record_codec.SEGMENT_MEDIA_TYPE)
-    state.register_segment("ch-a", ref, seq_end=0)
-    assert len(state.published_segments("ch-a")) == 1
-    state.drop_segment("ch-a", ref.digest)
-    assert state.published_segments("ch-a") == {}
+    # The live state owns original credit descriptors, not a second material
+    # registry. Actual retained roots/GC are exercised by checkpoint_active_gc
+    # and worker_checkpoint_receipt_release against their real owner contracts.
+    before = state.resident_bytes
+    credit = state.reader_credit("ch-a", "r0")
+    lease = state.reserve("ch-a", "r0", rows=1, size_bytes=10,
+                          operation_id=identity("x016-original-credit"))
+    assert state.outstanding_leases() == (lease,)
+    assert state.resident_bytes > before
+    state.release(lease)
+    assert state.outstanding_leases() == ()
+    assert state.reader_credit("ch-a", "r0") == credit
+    assert state.resident_bytes == before
 
 
 # -- X017 close -----------------------------------------------------------------
