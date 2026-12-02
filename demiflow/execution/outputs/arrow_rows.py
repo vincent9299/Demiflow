@@ -100,9 +100,39 @@ class PublishedArrowRows:
         self.index = 0
         self.bytes = self.batch.get_total_buffer_size() + self.positions.get_total_buffer_size() + ref.size_bytes
 
-    def record(self):
+    def row_workspace(self):
+        """Bound the current row's Python value, position and typed encoding.
+
+        The value bound comes from Arrow offsets and type metadata before any
+        scalar is built. A type without that structural bound keeps the prior
+        byte heuristic of this fast path; it is then an estimate over the
+        authenticated one-row slice, not a proof about native allocations.
+        """
+        from sys import getsizeof
+        from .row_memory import arrow_row_bound
+        current = self.batch.slice(self.index, 1)
+        cells = len(current.schema)
+        try:
+            value = arrow_row_bound(self.batch, self.index)
+        except DataflowError as error:
+            if error.code != 'UNSUPPORTED_CAPABILITY':
+                raise
+            value = 8 * current.nbytes + 512 + 128 * cells
+        # Typed JSON: every Arrow byte expands at most sixfold (escapes), every
+        # cell adds a bounded scalar/tag, and the producer already proved the
+        # row inside max_row_bytes (validate_row_sizes).
+        names = sum(8 + 4 * len(name) for name in current.schema.names)
+        encoded = min(self.bounds.max_row_bytes, 6 * current.nbytes + 64 * cells + names + 256)
+        position = 256 + 32 * 4 + 4 * (getsizeof('row_offset') + getsizeof(2**63))
+        return value + encoded + position + 1024
+
+    def record(self, *, admit=None):
         from demiflow.execution.contracts.record_codec import _encode_payload
         i, lineage = self.index, self.lineage
+        if admit is not None:
+            # Before to_pylist: the caller composes this bound with its own
+            # retained window and this batch's authenticated parent buffers.
+            admit(self.row_workspace())
         value = self.batch.slice(i, 1).to_pylist()[0]
         position = self.positions.slice(i, 1).to_pylist()[0]
         position['version'] = lineage['version']
@@ -111,13 +141,15 @@ class PublishedArrowRows:
                       len(_encode_payload(value, max_bytes=self.bounds.max_row_bytes)), lineage['sequence'] + i,
                       self.schema_ref)
 
-    def values(self):
+    def values(self, *, retained=None):
         # The fast path admits primitive Arrow columns only. Charge values, containers,
         # and the authenticated IPC batch before retaining converted Python rows.
+        # ``retained`` reports the caller's other live read holdings at each
+        # chunk, so both share one resident grant instead of two full ones.
         start = self.index
         while start < self.batch.num_rows:
             count = min(256, self.batch.num_rows - start)
-            available = self.bounds.max_resident_bytes - self.bytes
+            available = self.bounds.max_resident_bytes - self.bytes - (retained() if retained is not None else 0)
             while True:
                 batch = self.batch.slice(start, count)
                 workspace = 8 * batch.nbytes + count * (256 + 128 * len(batch.schema))

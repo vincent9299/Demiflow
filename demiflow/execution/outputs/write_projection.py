@@ -158,8 +158,34 @@ def seal_selection(port, *, spec, instance, services):
     return services.store.put(iter((raw,)), max_bytes=len(raw), media_type=MEDIA)
 
 
+class _SelectedBlocks:
+    """The selected view of the original blocks, with their own holding window.
+
+    Only forwards ``publication_window`` of the original generator: the target
+    encoder then admits inside that same grant. No budget is created here.
+    """
+    __slots__ = ('publication_window', '_blocks')
+
+    def __init__(self, source, blocks):
+        self.publication_window = getattr(source, 'publication_window', None)
+        self._blocks = blocks
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self._blocks)
+
+    def close(self):
+        self._blocks.close()
+
+
 def selected_blocks(blocks, *, choices=None, columns=None, bounds):
     """Borrow original bounded Arrow blocks; project only the target's range."""
+    return _SelectedBlocks(blocks, _selected_blocks(blocks, choices=choices, columns=columns, bounds=bounds))
+
+
+def _selected_blocks(blocks, *, choices, columns, bounds):
     import pyarrow as pa
     from demiflow.execution.contracts.record_codec import admit_workspace
     try:

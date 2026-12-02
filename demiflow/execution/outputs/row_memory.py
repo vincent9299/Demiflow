@@ -94,3 +94,50 @@ def arrow_row_bound(batch, index):
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Arrow row conversion has no bound for ' + str(kind))
     return 256 + 32*len(batch.schema) + sum(getsizeof(field.name) + item(column,index)
         for field,column in zip(batch.schema,batch.columns))
+
+
+def arrow_rows_bound(batch, start, count):
+    """Bound ``batch.slice(start, count).to_pylist()`` without visiting rows.
+
+    Only offsets, slice byte extents and type metadata are read, so the cost
+    does not grow with the row count. The per-value ceilings are the ones
+    ``arrow_row_bound`` uses. A type with no vectorised ceiling (dictionary,
+    view, union, run-end) reports UNSUPPORTED_CAPABILITY; the caller then
+    bounds those rows one at a time instead of guessing.
+    """
+    import pyarrow as pa
+    if type(start) is not int or type(count) is not int or start < 0 or count < 0 or start + count > batch.num_rows:
+        raise DataflowError('INVALID_CONTRACT', 'Arrow row range lies outside its batch')
+
+    def column(array, first, rows, depth=0):
+        if depth > 32:
+            raise DataflowError('BUDGET_EXCEEDED', 'Arrow row conversion exceeds structural budget')
+        if not rows:
+            return 0
+        kind = array.type
+        if pa.types.is_null(kind): return 16*rows
+        if pa.types.is_boolean(kind): return getsizeof(True)*rows
+        if pa.types.is_integer(kind): return getsizeof(2**64-1)*rows
+        if pa.types.is_floating(kind): return getsizeof(0.0)*rows
+        if pa.types.is_decimal(kind) or pa.types.is_temporal(kind): return 256*rows
+        if pa.types.is_string(kind) or pa.types.is_large_string(kind):
+            return 80*rows + 4*array.slice(first, rows).nbytes
+        if pa.types.is_binary(kind) or pa.types.is_large_binary(kind) or pa.types.is_fixed_size_binary(kind):
+            return 33*rows + array.slice(first, rows).nbytes
+        if pa.types.is_struct(kind):
+            return rows*(256 + 32*len(kind) + sum(getsizeof(field.name) for field in kind)) + sum(
+                column(array.field(i), first, rows, depth+1) for i in range(len(kind)))
+        if pa.types.is_list(kind) or pa.types.is_large_list(kind) or pa.types.is_map(kind):
+            low, high = array.offsets[first].as_py(), array.offsets[first+rows].as_py()
+            if pa.types.is_map(kind):
+                return (64*rows + (16 + 64)*(high-low) + column(array.keys, low, high-low, depth+1)
+                        + column(array.items, low, high-low, depth+1))
+            return 64*rows + 16*(high-low) + column(array.values, low, high-low, depth+1)
+        if pa.types.is_fixed_size_list(kind):
+            size = kind.list_size
+            return 64*rows + 16*size*rows + column(array.values, (array.offset+first)*size, size*rows, depth+1)
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Arrow row conversion has no bound for ' + str(kind))
+
+    return (getsizeof([]) + 8*count + count*(256 + 32*len(batch.schema)
+            + sum(getsizeof(field.name) for field in batch.schema))
+            + sum(column(item, start, count) for item in batch.columns))

@@ -1,0 +1,341 @@
+"""File preparation converts and encodes inside the publication's one grant.
+
+Real RunContext, journal, CommitCoordinator and FileSink; the public chain test
+runs the SDK write through GraphWriteService and the original generator.
+"""
+from contextlib import contextmanager
+import csv
+import io
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+from demiflow.data.datasink import FileWriteTarget
+from demiflow.execution.checkpoint.commit import CommitCoordinator
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.recovery_contract import SourcePosition, identity
+from demiflow.execution.outputs import file_sink
+from demiflow.execution.outputs.file_sink import FileSink
+from demiflow.execution.outputs.sinks import PublicationWindow
+from demiflow.execution.pipeline.run_context import RunAction, RunContext, payload_scope
+from _publication_consumer_fixtures import protocol_action
+
+
+@contextmanager
+def write_scope(path, *, memory=None, unfinished=False):
+    # A refused preparation leaves its commit pending; the run says so on exit.
+    from contextlib import nullcontext
+    from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+    with (pytest.raises(RecoveryContractError, match='Run has unconfirmed') if unfinished else nullcontext()), \
+            RunContext.start(path / 'run') as run:
+        with protocol_action(run) as parent:
+            declaration = {'schema': 'demiflow.write.v1', 'node_id': 'writer', 'request': {'scope': 'whole'}}
+            scope_id = identity([parent.action_id, 'file-window'])
+            run.journal.bind_commit_scope(run.fence, scope_id, parent.action_id, declaration)
+            limits = {} if memory is None else {'memory_bytes': memory}
+            with payload_scope(run, None, owner_limits=limits):
+                yield run, RunAction(run, scope_id, declaration)
+            parent.complete({'fixture': True})
+
+
+def publish(scope, sink, blocks, rows):
+    return CommitCoordinator(scope).commit(1, outputs={'file': (sink, blocks)},
+                                           position=SourcePosition('input', rows))
+
+
+def staged(run):
+    with run.journal._connection() as db:
+        return {name: size for name, size in db.execute(
+            "SELECT path,bytes FROM runtime_artifacts WHERE path LIKE '%.prepared'")}
+
+
+class Blocks:
+    """Blocks as the original generator hands them over: with its live window."""
+
+    def __init__(self, blocks, *, limit, held=0, schema=None):
+        self.publication_window = PublicationWindow(SimpleNamespace(max_resident_bytes=limit))
+        self.publication_window._held = lambda: held
+        self.publication_window.schema = schema
+        self._blocks = iter(blocks)
+        self.admitted = []
+        admit = self.publication_window.admit
+        def observe(amount, *, block=None):
+            admit(amount, block=block)
+            # Only what was actually granted; a refused chunk is retried smaller.
+            self.admitted.append(amount)
+        self.publication_window = SimpleNamespace(admit=observe, schema=schema)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self._blocks)
+
+
+def reference(table, format):
+    """The existing row encoding, computed independently of the sink."""
+    rows = table.to_pylist()
+    if format == 'json':
+        return b''.join((json.dumps(row, ensure_ascii=False, allow_nan=False) + '\n').encode() for row in rows)
+    text = io.StringIO(newline='')
+    writer = csv.DictWriter(text, fieldnames=list(table.schema.names))
+    writer.writeheader()
+    for row in rows:
+        writer.writerow(row)
+    return text.getvalue().encode()
+
+
+def rows_table(count):
+    return pa.table({
+        'id': pa.array(range(count), pa.int64()),
+        'text': pa.array([None if i % 5 == 0 else ('中文😀,"q"\n' * (i % 4)) + 'row' for i in range(count)]),
+        'value': pa.array([None if i % 3 == 0 else i / 7 for i in range(count)]),
+        'tags': pa.array([[str(i), 'same'] if i % 2 else [] for i in range(count)]),
+        'same': pa.array(['duplicate'] * count),
+    })
+
+
+@pytest.mark.parametrize('format', ['json', 'csv'])
+def test_rows_nulls_duplicates_and_order_are_byte_identical_across_blocks(tmp_path, format):
+    table = rows_table(300)
+    blocks = [table.slice(0, 1), table.slice(1, 128).to_batches()[0], table.slice(129)]
+    target = tmp_path / ('rows.' + format)
+    with write_scope(tmp_path) as (run, scope):
+        sink = FileSink(scope, FileWriteTarget(format, str(target)), mode='create')
+        fact = publish(scope, sink, iter(blocks), table.num_rows)
+        assert fact['receipts']['file']['data']['rows'] == 300
+    assert target.read_bytes() == reference(table, format)
+
+
+def test_parquet_blocks_keep_schema_values_and_options(tmp_path):
+    table = rows_table(50)
+    target = tmp_path / 'rows.parquet'
+    with write_scope(tmp_path) as (run, scope):
+        sink = FileSink(scope, FileWriteTarget('parquet', str(target), (('compression', 'zstd'),)), mode='create')
+        publish(scope, sink, iter([table.slice(0, 20), table.slice(20)]), 50)
+    assert pq.read_table(target).equals(table)
+    assert pq.ParquetFile(target).metadata.row_group(0).column(0).compression == 'ZSTD'
+
+
+@pytest.mark.parametrize('format', ['json', 'csv'])
+def test_small_window_converts_in_chunks_and_never_exceeds_the_grant(tmp_path, format):
+    table = rows_table(2000)
+    held = 200_000
+    limit = held + table.get_total_buffer_size() + 150_000
+    target = tmp_path / ('rows.' + format)
+    with write_scope(tmp_path) as (run, scope):
+        sink = FileSink(scope, FileWriteTarget(format, str(target)), mode='create')
+        blocks = Blocks([table], limit=limit, held=held)
+        publish(scope, sink, blocks, table.num_rows)
+    assert target.read_bytes() == reference(table, format)
+    # Whole-block conversion alone needs more than the room that was left.
+    from demiflow.execution.outputs.row_memory import arrow_rows_bound
+    assert arrow_rows_bound(table.to_batches()[0], 0, 2000) > 150_000
+    assert max(blocks.admitted) + held <= limit
+    assert len(blocks.admitted) > 2000
+
+
+@pytest.mark.parametrize('format', ['json', 'csv'])
+def test_generator_holding_and_encoding_share_one_grant(tmp_path, format):
+    """Either phase fits alone; together they do not, and that is refused."""
+    table = pa.table({'text': pa.array(['wide ' * 20_000])})
+    limit = 2_000_000
+    def attempt(directory, held, *, unfinished=False):
+        directory.mkdir()
+        target = directory / ('row.' + format)
+        with write_scope(directory, unfinished=unfinished) as (run, scope):
+            sink = FileSink(scope, FileWriteTarget(format, str(target)), mode='create')
+            blocks = Blocks([table], limit=limit, held=held)
+            try:
+                publish(scope, sink, blocks, 1)
+            except DataflowError as error:
+                result = error, target, staged(run), list(sink.root.glob('*.prepared'))
+            else:
+                result = None, target, staged(run), list(sink.root.glob('*.prepared'))
+        return result
+    error, target, _, _ = attempt(tmp_path / 'alone', 0)
+    assert error is None and target.read_bytes() == reference(table, format)
+    error, target, registered, files = attempt(tmp_path / 'together', limit - 600_000, unfinished=True)
+    assert error.code == 'BUDGET_EXCEEDED'
+    assert not target.exists() and not files
+    assert list(registered.values()) == [0]
+
+
+def test_single_row_without_room_is_refused_before_python_conversion(tmp_path, monkeypatch):
+    table = pa.table({'text': pa.array(['x' * 400_000, 'y'])})
+    monkeypatch.setattr(file_sink, '_text_workspace',
+                        lambda *args, **kwargs: pytest.fail('a row was built before its admission'))
+    with write_scope(tmp_path, memory=table.get_total_buffer_size() + 100_000, unfinished=True) as (run, scope):
+        sink = FileSink(scope, FileWriteTarget('json', str(tmp_path / 'row.json')), mode='create')
+        with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
+            publish(scope, sink, iter([table]), 2)
+        assert list(staged(run).values()) == [0]
+    assert not (tmp_path / 'row.json').exists()
+
+
+def test_row_text_that_does_not_fit_beside_its_chunk_is_retried_alone(tmp_path):
+    wide = 'w' * 60_000
+    table = pa.table({'text': pa.array(['a', 'b', wide, 'c', 'd'])})
+    held = 50_000
+    limit = held + 620_000
+    target = tmp_path / 'rows.json'
+    with write_scope(tmp_path) as (run, scope):
+        sink = FileSink(scope, FileWriteTarget('json', str(target)), mode='create')
+        blocks = Blocks([table], limit=limit, held=held)
+        publish(scope, sink, blocks, 5)
+    assert target.read_bytes() == reference(table, 'json')
+    assert max(blocks.admitted) + held <= limit
+
+
+@pytest.mark.parametrize('format,expected', [
+    ('parquet', None), ('csv', b'id,name\r\n'), ('json', b'')])
+def test_empty_input_keeps_the_declared_publication_schema(tmp_path, format, expected):
+    schema = pa.schema([('id', pa.int64()), ('name', pa.string())], metadata={b'origin': b'declared'})
+    target = tmp_path / ('empty.' + format)
+    with write_scope(tmp_path) as (run, scope):
+        sink = FileSink(scope, FileWriteTarget(format, str(target)), mode='create')
+        fact = publish(scope, sink, Blocks([], limit=1 << 20, schema=schema), 0)
+        assert fact['receipts']['file']['data']['rows'] == 0
+    if format == 'parquet':
+        actual = pq.read_table(target)
+        assert actual.num_rows == 0 and actual.schema.equals(schema, check_metadata=True)
+    else:
+        assert target.read_bytes() == expected
+
+
+@pytest.mark.parametrize('format,expected', [('csv', b'id,name\r\n'), ('json', b'')])
+def test_zero_row_block_supplies_the_header_it_actually_carries(tmp_path, format, expected):
+    block = pa.table({'id': pa.array([], pa.int64()), 'name': pa.array([], pa.string())})
+    target = tmp_path / ('empty.' + format)
+    with write_scope(tmp_path) as (run, scope):
+        sink = FileSink(scope, FileWriteTarget(format, str(target)), mode='create')
+        publish(scope, sink, iter([block]), 0)
+    assert target.read_bytes() == expected
+
+
+@pytest.mark.parametrize('format', ['parquet', 'csv', 'json'])
+def test_unknown_empty_input_keeps_the_existing_empty_target(tmp_path, format):
+    target = tmp_path / ('empty.' + format)
+    with write_scope(tmp_path) as (run, scope):
+        sink = FileSink(scope, FileWriteTarget(format, str(target)), mode='create')
+        publish(scope, sink, iter(()), 0)
+    if format == 'parquet':
+        assert pq.read_table(target).schema == pa.schema([])
+    else:
+        assert target.read_bytes() == (b'\r\n' if format == 'csv' else b'')
+
+
+@pytest.mark.parametrize('format', ['parquet', 'csv'])
+def test_empty_overwrite_keeps_the_original_target_structure(tmp_path, format):
+    target = tmp_path / ('kept.' + format)
+    original = pa.table({'id': pa.array([1, 2], pa.int64()), 'name': pa.array(['a', None])})
+    if format == 'parquet':
+        pq.write_table(original, target)
+    else:
+        target.write_bytes(b'id,name\r\n1,a\r\n')
+    with write_scope(tmp_path) as (run, scope):
+        sink = FileSink(scope, FileWriteTarget(format, str(target)), mode='overwrite')
+        publish(scope, sink, iter(()), 0)
+    if format == 'parquet':
+        actual = pq.read_table(target)
+        assert actual.num_rows == 0 and actual.schema.equals(original.schema)
+    else:
+        assert target.read_bytes() == b'id,name\r\n'
+
+
+@pytest.mark.parametrize('format', ['json', 'csv', 'parquet'])
+def test_failed_source_keeps_its_error_removes_staging_and_settles_registration(tmp_path, format):
+    table = rows_table(40)
+    def blocks():
+        yield table
+        raise ValueError('original source failed')
+    target = tmp_path / ('rows.' + format)
+    with write_scope(tmp_path) as (run, scope):
+        sink = FileSink(scope, FileWriteTarget(format, str(target)), mode='create')
+        with pytest.raises(ValueError, match='original source failed') as failure:
+            publish(scope, sink, blocks(), 40)
+        assert not getattr(failure.value, '__notes__', [])
+        assert not list(sink.root.glob('*.prepared')) and not target.exists()
+        # The commit still owns its registration; its extent is the real zero.
+        assert list(staged(run).values()) == [0]
+        # The same pending commit prepares again from the start.
+        fact = publish(scope, sink, iter([table]), 40)
+        assert fact['status'] == 'acked'
+    if format == 'parquet':
+        assert pq.read_table(target).equals(table)
+    else:
+        assert target.read_bytes() == reference(table, format)
+
+
+def test_cleanup_failure_is_a_note_and_leaves_the_reservation_untouched(tmp_path, monkeypatch):
+    table = rows_table(40)
+    def blocks():
+        yield table
+        raise ValueError('original source failed')
+    with write_scope(tmp_path, unfinished=True) as (run, scope):
+        sink = FileSink(scope, FileWriteTarget('json', str(tmp_path / 'rows.json')), mode='create')
+        unlink = Path.unlink
+        def refuse(path, *args, **kwargs):
+            if path.name.endswith('.prepared'):
+                raise PermissionError('staging cannot be removed')
+            return unlink(path, *args, **kwargs)
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, 'unlink', refuse)
+            with pytest.raises(ValueError, match='original source failed') as failure:
+                publish(scope, sink, blocks(), 40)
+        assert any('PermissionError' in note for note in failure.value.__notes__)
+        registered, = staged(run).values()
+        files = list(sink.root.glob('*.prepared'))
+        # Removal was not proven: nothing was refunded for bytes still on disk.
+        assert len(files) == 1 and registered >= files[0].stat().st_size > 0
+
+
+def test_cancelled_preparation_cleans_up_and_keeps_the_stop(tmp_path):
+    table = rows_table(40)
+    class Stop(Exception):
+        pass
+    def blocks():
+        yield table
+        raise Stop('run is stopping')
+    with write_scope(tmp_path, unfinished=True) as (run, scope):
+        sink = FileSink(scope, FileWriteTarget('parquet', str(tmp_path / 'rows.parquet')), mode='create')
+        with pytest.raises(Stop):
+            publish(scope, sink, blocks(), 40)
+        assert not list(sink.root.glob('*.prepared'))
+        assert list(staged(run).values()) == [0]
+
+
+def test_public_write_reaches_the_sink_with_the_original_generator_window(tmp_path, monkeypatch):
+    """SDK write -> GraphWriteService -> CommitCoordinator -> FileSink.prepare."""
+    from demiflow import data
+    from demiflow.execution.pipeline.local_kernel import local_execution
+
+    windows, amounts = [], []
+    prepare = FileSink.prepare
+    def observe(sink, blocks, context):
+        windows.append(getattr(blocks, 'publication_window', None))
+        return prepare(sink, blocks, context)
+    admit = PublicationWindow.admit
+    def record(window, amount, *, block=None):
+        amounts.append((window, amount, window.held_bytes(block), window.bounds.max_resident_bytes))
+        return admit(window, amount, block=block)
+    monkeypatch.setattr(FileSink, 'prepare', observe)
+    monkeypatch.setattr(PublicationWindow, 'admit', record)
+    target = tmp_path / 'rows.csv'
+    with RunContext.start(tmp_path / 'run'), local_execution(
+            workers=2, worker_mode='thread', temp_directory=str(tmp_path)):
+        written = data.range(500).map(lambda row: {'id': row['id'], 'text': 'v' * (row['id'] % 7)})
+        result = written.write(data.FileWriteTarget('csv', str(target)), mode='overwrite').take_all(
+            max_rows=500, max_bytes=1 << 20)
+        assert len(result) == 500
+    lines = target.read_text().splitlines()
+    assert lines[0] == 'id,text' and len(lines) == 501
+    assert sorted(int(line.split(',')[0]) for line in lines[1:]) == list(range(500))
+    assert len(windows) == 1 and type(windows[0]) is PublicationWindow
+    assert amounts and all(window is windows[0] for window, _, _, _ in amounts)
+    # Every sink admission was made on top of the generator's live holding.
+    assert all(held > 0 and amount + held <= limit for _, amount, held, limit in amounts)

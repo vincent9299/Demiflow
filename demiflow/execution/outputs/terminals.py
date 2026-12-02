@@ -202,14 +202,16 @@ def iterate_rows(handle: "ActionHandle") -> "Iterator[Row]":
         except GeneratorExit:
             # records.close() commits the bounded delivered prefix. Do not
             # cancel the execution before that native drain can run.
+            records.close()
             raise
-        except BaseException:
-            handle._cleanup()
+        except BaseException as original:
+            # Every owned exit is still tried; a cleanup error is a note on
+            # the failure that caused it, never its replacement.
+            _failed_cleanup(handle, records, original)
             raise
         else:
-            handle.close()
-        finally:
             records.close()
+            handle.close()
 
     return gen()
 
@@ -423,6 +425,7 @@ class TerminalSubscription:
         self._drained_work = None
         self._accepted_outputs = []
         self._prepared_outputs = {}
+        self._working_bytes = 0
         self.closed = False
 
     def bind_transport(self, receiver, transport):
@@ -616,16 +619,26 @@ class TerminalSubscription:
     def read(self, *, max_records, deadline_ms):
         return self.read_admitted(max_records=max_records, deadline_ms=deadline_ms)
 
-    @property
-    def buffered_bytes(self):
+    def _reader_bytes(self):
+        """Backing this reader actually keeps alive, each owner counted once.
+
+        The transport charges a borrowed block until its last view exits, so
+        the open live block's own figure is the same memory, not an addition.
+        """
         replay = self._replay
         retained = replay.buffered_bytes if replay is not None else 0
         if self._live_arrow is not None:
             retained += self._live_arrow.bytes
-        if self._transport is not None:
-            retained += self._transport.retained_bytes
+        block = self._live_block.buffered_bytes if self._live_block is not None else 0
+        transport = self._transport.retained_bytes if self._transport is not None else 0
         from .drained import metadata
-        return max(retained + metadata(self), getattr(self, '_working_bytes', 0))
+        return retained + max(block, transport) + metadata(self)
+
+    @property
+    def buffered_bytes(self):
+        # Retained reader backing and the transient decode/convert workspace
+        # coexist; report their sum, not the larger of two partial windows.
+        return self._reader_bytes() + self._working_bytes
 
     def read_admitted(self, *, max_records, deadline_ms, admit=None, admit_workspace=None, batch_values=False):
         # Admission and physical release are phases of the same deliveries.
@@ -645,32 +658,61 @@ class TerminalSubscription:
             return ()
         deadline = time.monotonic() + (deadline_ms or self._bounds.timeout_ms) / 1000
         self.drain_releases()
-        from demiflow.execution.contracts.record_codec import decode_document, document_limit
-        from demiflow.execution.contracts.record_codec import record_encoded_bytes
+        from demiflow.execution.contracts.record_codec import decode_document, metadata_bytes, retained_record_bytes
+        from demiflow.execution.contracts.buffer_layout import BufferRowRef
         records = []
         byte_window = min(self._bounds.max_batch_bytes, self._bounds.max_resident_bytes)
-        admitted = payload_bytes = 0
+        # Two different facts. ``admitted`` is the logical encoded window that
+        # bounds how much one read may take over. ``held_bytes`` is what the
+        # returned Records really keep alive here: their shells and values,
+        # with one native backing per original block and none for a backing
+        # the controller transport still charges as the same live borrow.
+        admitted = held_bytes = 0
+        shared = set()
 
-        def workspace(size):
-            from .drained import metadata
-            size += metadata(self)
-            self._working_bytes = size
-            if payload_bytes + size > self._bounds.max_resident_bytes:
+        def hold(record, block=None):
+            amount = retained_record_bytes(record, self._bounds)
+            value, key = record.inline, None
+            if type(value) is BufferRowRef:
+                native = value.block
+                key = (id(native), id(native.owner))
+                if key in shared:
+                    amount -= native.resident_bytes + native._layout_resident_bytes
+                else:
+                    borrowed = getattr(block, '_borrowed', None)
+                    if (borrowed is not None and self._transport is not None
+                            and getattr(borrowed.body, 'owner', None) is native.owner):
+                        # These rows are views of that borrow. It stays in
+                        # transport.retained_bytes until its last view exits.
+                        amount -= min(native.resident_bytes, borrowed.held_bytes)
+                if value.field_map is not None:
+                    amount += metadata_bytes(value.field_map)
+            return amount, key
+
+        def workspace(size, base=0):
+            # ``size`` may include ``base``, a backing _reader_bytes already
+            # reports; only the remainder is transient decode/convert space.
+            transient = max(0, size - base)
+            self._working_bytes = transient
+            if held_bytes + self._reader_bytes() + transient > self._bounds.max_resident_bytes:
                 raise DataflowError('BUDGET_EXCEEDED', 'terminal read workspace exceeds resident budget')
             if admit_workspace is not None:
-                admit_workspace(len(records), payload_bytes)
+                admit_workspace(len(records), held_bytes)
 
-        def decode_admission(required, *, record_bytes, reader_bytes=0):
-            workspace(reader_bytes + required)
+        def replay_workspace(size):
+            workspace(size, self._replay.buffered_bytes)
+
+        def decode_admission(required, *, record_bytes):
+            workspace(required)
             if admit is not None:
                 # This must observe the updated codec workspace together with
                 # the next row, not two independent smaller peak estimates.
-                admit(record_bytes, len(records), payload_bytes)
+                admit(record_bytes, len(records), held_bytes)
 
         try:
             while not self.closed and self._replay is not None and len(records) < max_records:
                 try:
-                    unit = self._replay.peek_unit(check_workspace=workspace)
+                    unit = self._replay.peek_unit(check_workspace=replay_workspace)
                     from .arrow_rows import PublishedArrowRows
                     if (batch_values and not records and isinstance(unit, PublishedArrowRows)
                             and unit.batch.num_rows - unit.index <= max_records
@@ -681,9 +723,9 @@ class TerminalSubscription:
                     if admit is not None:
                         # A real pending unit proves there is a next row. For
                         # an Arrow unit this is before any scalar conversion.
-                        admit(0, len(records), payload_bytes)
+                        admit(0, len(records), held_bytes)
                     del unit
-                    raw, record_id, sequence, size = self._replay.peek(check_workspace=workspace)
+                    raw, record_id, sequence, size = self._replay.peek(check_workspace=replay_workspace)
                 except StopIteration:
                     self._record_eof(len(records))
                     self._replay.close()
@@ -696,14 +738,20 @@ class TerminalSubscription:
                     raise DataflowError('BUDGET_EXCEEDED', 'terminal replay row exceeds admitted read window')
                 # Existing raw frame, the typed decode/canonical re-encode
                 # workspace and the original leased chunk remain simultaneous.
-                records.append(decode_document(raw, record_id=record_id,
-                    sequence=sequence, bounds=self._bounds, retained=payload_bytes + self._replay.buffered_bytes,
-                    check_workspace=lambda required: decode_admission(required,
-                        record_bytes=size, reader_bytes=self._replay.buffered_bytes)))
+                record = decode_document(raw, record_id=record_id,
+                    sequence=sequence, bounds=self._bounds, retained=held_bytes + self._replay.buffered_bytes,
+                    check_workspace=lambda required: decode_admission(required, record_bytes=size))
+                amount, key = hold(record)
+                # The decoded Record now coexists with its still pending frame.
+                workspace(amount)
+                records.append(record)
                 admitted += required
-                payload_bytes += size
+                held_bytes += amount
+                if key is not None:
+                    shared.add(key)
                 self._replay.pop()
-                del raw
+                del raw, record
+                workspace(0)
             # A historical prefix stays before all newly produced records.
             while not self.closed and self._replay is None and self._queue and len(records) < max_records:
                 if 'result_batch' in self._queue[0]:
@@ -714,13 +762,13 @@ class TerminalSubscription:
                     from demiflow.execution.contracts.dataflow import ArtifactRef
                     header = self._queue[0]
                     if header['rows'] and admit is not None:
-                        admit(0, len(records), payload_bytes)
+                        admit(0, len(records), held_bytes)
                     if self._live_arrow is None:
-                        if admit_workspace is not None:
-                            workspace(6 * header['result_batch']['size_bytes'] + 65536)
+                        workspace(6 * header['result_batch']['size_bytes'] + 65536)
                         self._live_arrow = PublishedArrowRows(ArtifactRef(**header['result_batch']),
                             rows=header['rows'], first=header['sequence'], schema_ref=ArtifactRef(**header['schema_ref']),
                             schemas=RecordSchemas(store=self._store, bounds=self._bounds))
+                        workspace(0)
                     arrow = self._live_arrow
                     as_batch = batch_values and arrow.batch.num_rows - arrow.index <= max_records
                     if as_batch:
@@ -728,17 +776,18 @@ class TerminalSubscription:
                     else:
                         while arrow.index < arrow.batch.num_rows and len(records) < max_records:
                             if admit is not None:
-                                admit(0, len(records), payload_bytes)
-                            if admit_workspace is not None:
-                                current = arrow.batch.slice(arrow.index, 1)
-                                row_work = 8 * current.nbytes + 512 + 128 * len(current.schema)
-                                workspace(arrow.bytes + row_work)
-                            record = arrow.record()
-                            if records and payload_bytes + record.encoded_bytes > byte_window:
+                                admit(0, len(records), held_bytes)
+                            # The row bound is admitted with the retained
+                            # parent and earlier rows before to_pylist runs.
+                            record = arrow.record(admit=workspace)
+                            if records and admitted + record.encoded_bytes > byte_window:
                                 break
-                            payload_bytes += record.encoded_bytes
-                            workspace(arrow.bytes)
+                            amount, _ = hold(record)
+                            admitted += record.encoded_bytes
+                            held_bytes += amount
                             records.append(record)
+                            del record
+                            workspace(0)
                             arrow.index += 1
                     if as_batch or arrow.index == arrow.batch.num_rows:
                         self._live_arrow = None
@@ -752,7 +801,8 @@ class TerminalSubscription:
                             exchange=self._exchange, receiver=self._receiver,
                             transport=self._transport, store=self._store)
                     block = self._live_block
-                    record = block.peek(deadline=deadline, workspace=workspace)
+                    record = block.peek(deadline=deadline,
+                                        workspace=lambda size: workspace(size, block.buffered_bytes))
                     if record is None:
                         self._live_block = None
                         self._queue.popleft()
@@ -762,17 +812,23 @@ class TerminalSubscription:
                         break
                     if size > byte_window:
                         raise DataflowError('BUDGET_EXCEEDED', 'Terminal row exceeds its admitted window')
-                    workspace(block.buffered_bytes + size)
+                    amount, key = hold(record, block)
+                    workspace(amount)
                     if admit is not None:
-                        admit(size, len(records), payload_bytes)
+                        admit(amount, len(records), held_bytes)
                     records.append(record)
-                    payload_bytes += size
+                    held_bytes += amount
                     admitted += size
+                    if key is not None:
+                        shared.add(key)
                     block.pop()
                     del record
                     if block.admitted:
                         self._queue.popleft()
                         self._live_block = None
+                        # A fully taken block whose views are gone is no
+                        # longer held: settle it now, not after later blocks.
+                        self.drain_releases()
                     continue
                 raise DataflowError('INVALID_CONTRACT', 'Live terminal input requires its declared block format')
             from .arrow_rows import PublishedArrowRows
@@ -787,28 +843,69 @@ class TerminalSubscription:
             self._working_bytes = 0
 
     def close(self):
-        if self.closed:
-            if self._transport is not None and not self._transport_closed:
-                self.drain_releases()
-                self._transport.close()
-                self._transport_closed = True
-            return
+        """Stop reading, then finish every owned exit; unfinished ones stay owed.
+
+        Each stage drops its duty only after its own exit really succeeded, so
+        a repeated call (the handle's cleanup, 03's close and its deferred
+        cleanup all call this same method) retries exactly what is still
+        owed. Nothing here marks rows consumed or releases a recovery pin.
+        """
         self.closed = True
         self._live_arrow = None
-        if self._live_block is not None:
-            self._live_block.close()
-            self._live_block = None
-            self._queue.popleft()
-        replay, self._replay = self._replay, None
+        errors = []
+        block = self._live_block
+        if block is not None:
+            # Legal cancellation discards the unread suffix of the open block.
+            # Its receipt may fail after the block already counted as
+            # admitted; report() re-sends only a receipt that was not sent.
+            try:
+                block.close()
+            except Exception as error:
+                errors.append(error)
+            else:
+                try:
+                    block.report()
+                except Exception as error:
+                    errors.append(error)
+                else:
+                    self._live_block = None
+                    self._queue.popleft()
+        replay = self._replay
         if replay is not None:
-            replay.close()
-        while self._queue:
-            payload = self._queue.popleft()
-            self._acknowledge_discard(payload)
-        self.drain_releases()
-        if self._transport is not None:
-            self._transport.close()
-            self._transport_closed = True
+            try:
+                replay.close()
+            except Exception as error:
+                errors.append(error)
+            else:
+                self._replay = None
+        # The head envelope still belongs to an unfinished live block; its
+        # successors keep their credit until that receipt is settled in order.
+        while self._live_block is None and self._queue:
+            try:
+                self._acknowledge_discard(self._queue[0])
+            except Exception as error:
+                errors.append(error)
+                break
+            self._queue.popleft()
+        if self._transport is not None and not self._transport_closed:
+            try:
+                self.drain_releases()
+                self._transport.close()
+            except Exception as error:
+                # A still live view keeps the borrow and this close duty.
+                errors.append(error)
+            else:
+                self._transport_closed = True
+        if errors:
+            for error in errors[1:]:
+                errors[0].add_note('Terminal close also failed: ' + type(error).__name__ + ': ' + str(error))
+            raise errors[0]
+
+    @property
+    def close_pending(self):
+        """True while a stopped reader still owes one of its physical exits."""
+        return self.closed and (self._live_block is not None or self._replay is not None
+            or bool(self._queue) or (self._transport is not None and not self._transport_closed))
 
 
 def deliver_action_result(request, handle, *, bounds):

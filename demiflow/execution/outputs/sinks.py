@@ -502,10 +502,73 @@ def completion_business_minimum(*, bounds):
     return min(bounds.max_spill_bytes, 65536)
 
 
+class PublicationWindow:
+    """What one publication generator holds right now, inside its one grant.
+
+    The consumer of the yielded blocks (a file encoder) admits its own
+    conversion and encoding workspace here, so reader, converted batch and
+    encoder share the original publication bound instead of each checking a
+    full one. This is a view of the generator's existing accounting: it owns
+    no budget, reserves nothing and releases nothing.
+    """
+    __slots__ = ('bounds', 'schema', 'output', 'output_bytes', '_held')
+
+    def __init__(self, bounds):
+        self.bounds = bounds
+        self.schema = None
+        self.output, self.output_bytes = None, 0
+        self._held = lambda: 0
+
+    def held_bytes(self, block=None):
+        """Generator holding plus a consumer block that is not its yielded one."""
+        held = self._held() + self.output_bytes
+        if block is not None and block is not self.output:
+            # A projected, filtered or padded block is the consumer's own
+            # additional owner; the yielded original is still alive too.
+            held += block.get_total_buffer_size()
+        return held
+
+    def admit(self, amount, *, block=None):
+        from demiflow.execution.contracts.record_codec import admit_workspace
+        admit_workspace(amount, self.bounds, retained=self.held_bytes(block))
+
+
+class PublicationBlocks:
+    """The bounded block iterator together with its live holding window."""
+    __slots__ = ('publication_window', '_blocks')
+
+    def __init__(self, blocks, window):
+        self._blocks, self.publication_window = blocks, window
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self._blocks)
+
+    def close(self):
+        self._blocks.close()
+
+
 def publication_blocks(manifest, *, store, bounds, batch_rows, publication_workspace,
                        publication_metadata, declared_schema=None, fixed_scan_batches=False, finite=False,
                        split_conversion_batches=False):
-    """Read an ACKed or pending row publication inside its admitted memory envelope."""
+    """Read an ACKed or pending row publication inside its admitted memory envelope.
+
+    The returned iterator carries ``publication_window``: the generator's actual
+    retained bytes while a block is out, for a consumer that converts further.
+    """
+    window = PublicationWindow(bounds)
+    return PublicationBlocks(_publication_blocks(window, manifest, store=store, bounds=bounds,
+        batch_rows=batch_rows, publication_workspace=publication_workspace,
+        publication_metadata=publication_metadata, declared_schema=declared_schema,
+        fixed_scan_batches=fixed_scan_batches, finite=finite,
+        split_conversion_batches=split_conversion_batches), window)
+
+
+def _publication_blocks(window, manifest, *, store, bounds, batch_rows, publication_workspace,
+                        publication_metadata, declared_schema, fixed_scan_batches, finite,
+                        split_conversion_batches):
     import contextlib
     import itertools
     import pyarrow as pa
@@ -527,7 +590,14 @@ def publication_blocks(manifest, *, store, bounds, batch_rows, publication_works
     batch_resident = check_size(batch, bounds.max_resident_bytes)
     schema_ref, schema = None, None
     control_bytes = metadata_bytes(manifest) if publication_workspace else 0
-    index_bytes = held_record_bytes = schema_bytes = last_output_bytes = 0
+    index_bytes = held_record_bytes = schema_bytes = last_output_bytes = scan_bytes = 0
+    # A known output structure survives an input with no rows at all.
+    window.schema = output_schema if output_schema is not None else declared_schema
+
+    def offer(output, owned):
+        # ``owned`` is what this block adds beyond held(): a converted table is
+        # a new allocation, a slice of the cached parent or scanned leaf is not.
+        window.output, window.output_bytes = output, owned
 
     def cached_bytes():
         if arrow.batch is None:
@@ -537,6 +607,9 @@ def publication_blocks(manifest, *, store, bounds, batch_rows, publication_works
     def held():
         return (control_bytes + index_bytes + batch_resident + held_record_bytes
                 + cached_bytes() + schema_bytes + last_output_bytes)
+
+    window._held = lambda: (held() + scan_bytes
+                            + (stream.buffered_bytes if stream is not None else 0))
 
     def call(function, *args, _frame_retained=0, **kwargs):
         retained = held() if publication_workspace else size
@@ -639,6 +712,7 @@ def publication_blocks(manifest, *, store, bounds, batch_rows, publication_works
                                     or not 0 < leaf.size_bytes <= bounds.max_batch_bytes):
                                 raise DataflowError('INVALID_CONTRACT', 'invalid native terminal segment')
                             call(admit_workspace, 4 * leaf.size_bytes + 65536, bounds)
+                            scan_bytes = 4 * leaf.size_bytes + 65536
                             raw = b''.join(store.read(leaf, max_bytes=leaf.size_bytes))
                             buffer = pa.py_buffer(raw)
                             _uncompressed_ipc(buffer, bounds)
@@ -656,12 +730,15 @@ def publication_blocks(manifest, *, store, bounds, batch_rows, publication_works
                                 raise DataflowError('INVALID_CONTRACT', 'native segment differs from row count or schema')
                             for start in range(0, count, batch_rows):
                                 output = pa.Table.from_batches([value.slice(start, batch_rows)])
+                                offer(output, 0)
                                 yield output
+                                offer(None, 0)
                                 last_output_bytes = output.get_total_buffer_size()
                                 del output
                             rows += count
                             total += leaf.size_bytes
                             del raw, buffer, value
+                            scan_bytes = 0
                         if rows != partition['rows'] or total != partition['bytes']:
                             raise DataflowError('INVALID_CONTRACT', 'native terminal segment totals changed')
                         continue
@@ -690,7 +767,9 @@ def publication_blocks(manifest, *, store, bounds, batch_rows, publication_works
                     if is_arrow_record(record):
                         if batch:
                             for output in tables():
+                                offer(output, output.get_total_buffer_size())
                                 yield output
+                                offer(None, 0)
                                 last_output_bytes = output.get_total_buffer_size()
                                 del output
                             batch, size = [], 0
@@ -703,7 +782,9 @@ def publication_blocks(manifest, *, store, bounds, batch_rows, publication_works
                                 or pending[3] >= batch_rows
                                 or pending[5] + record.encoded_bytes > bounds.max_batch_bytes // 2):
                             output = arrow_table(pa.Table.from_batches([pending[1].slice(pending[2], pending[3])]))
+                            offer(output, output.get_total_buffer_size() if output_schema is not None else 0)
                             yield output
+                            offer(None, 0)
                             last_output_bytes = output.get_total_buffer_size()
                             del output
                             pending = None
@@ -726,7 +807,9 @@ def publication_blocks(manifest, *, store, bounds, batch_rows, publication_works
                         continue
                     if pending is not None:
                         output = arrow_table(pa.Table.from_batches([pending[1].slice(pending[2], pending[3])]))
+                        offer(output, output.get_total_buffer_size() if output_schema is not None else 0)
                         yield output
+                        offer(None, 0)
                         last_output_bytes = output.get_total_buffer_size()
                         del output
                         pending = None
@@ -737,7 +820,9 @@ def publication_blocks(manifest, *, store, bounds, batch_rows, publication_works
                     if batch and (record.schema_ref != schema_ref or len(batch) >= batch_rows
                             or size + record.encoded_bytes > bounds.max_batch_bytes // 2):
                         for output in tables():
+                            offer(output, output.get_total_buffer_size())
                             yield output
+                            offer(None, 0)
                             last_output_bytes = output.get_total_buffer_size()
                             del output
                         batch, size = [], 0
@@ -782,12 +867,19 @@ def publication_blocks(manifest, *, store, bounds, batch_rows, publication_works
                 stream.close()
         if batch:
             for output in tables():
+                offer(output, output.get_total_buffer_size())
                 yield output
+                offer(None, 0)
                 last_output_bytes = output.get_total_buffer_size()
                 del output
         if pending is not None:
-            yield arrow_table(pa.Table.from_batches([pending[1].slice(pending[2], pending[3])]))
+            output = arrow_table(pa.Table.from_batches([pending[1].slice(pending[2], pending[3])]))
+            offer(output, output.get_total_buffer_size() if output_schema is not None else 0)
+            yield output
+            offer(None, 0)
+            del output
     finally:
+        offer(None, 0)
         arrow.close()
 
 

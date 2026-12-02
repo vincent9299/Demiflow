@@ -94,6 +94,8 @@ class RuntimeActionHandle:
         self._close_called = False
         self._finished = False
         self._subscription_released = False
+        self._subscription_releasing = False
+        self._subscription_error: BaseException | None = None
         self._rows_started = False
         self._result: "TerminalResult | None" = None
         self._failure: BaseException | None = None
@@ -118,14 +120,29 @@ class RuntimeActionHandle:
 
     # -- internal lifecycle -------------------------------------------------
     def _release_subscription(self) -> None:
+        """Close the reader; it counts as released only once that really succeeded.
+
+        A failed close leaves the duty with the subscription's own staged
+        close. This handle's later cleanup and the execution's close (03 calls
+        the same ``TerminalSubscription.close`` again, including from its
+        deferred live-thread cleanup) retry what is still owed. No credit,
+        recovery pin or release position is touched here.
+        """
         with self._lock:
-            if self._subscription_released:
+            if self._subscription_released or self._subscription_releasing:
                 return
-            self._subscription_released = True
+            self._subscription_releasing = True
         try:
             self._subscription.close()
         except Exception as exc:  # cleanup must not hide the business outcome
-            self._cleanup_errors.append(exc)
+            self._subscription_error = exc
+        else:
+            self._subscription_error = None
+            with self._lock:
+                self._subscription_released = True
+        finally:
+            with self._lock:
+                self._subscription_releasing = False
 
     def _cleanup(self) -> None:
         with self._lock:
@@ -152,6 +169,17 @@ class RuntimeActionHandle:
             self._execution.close()
         except Exception as exc:
             self._cleanup_errors.append(exc)
+        else:
+            # The execution's own close retried the same subscription close.
+            # Only its actual state decides whether the earlier error stands.
+            if (self._subscription_error is not None
+                    and getattr(self._subscription, 'close_pending', True) is False):
+                self._subscription_error = None
+                with self._lock:
+                    self._subscription_released = True
+        if self._subscription_error is not None:
+            if not any(error is self._subscription_error for error in self._cleanup_errors):
+                self._cleanup_errors.append(self._subscription_error)
 
     def _check_open(self) -> None:
         if self._closed:
@@ -296,7 +324,7 @@ class RuntimeActionHandle:
             record = records.popleft()
             try:
                 if isinstance(record, PublishedArrowRows):
-                    for row in record.values():
+                    for row in record.values(retained=self.read_buffer_reserve):
                         self._handed_rows += 1
                         self.mark_consumed(1)
                         self._yielded_rows += 1
