@@ -135,13 +135,15 @@ def buffer_block_resident_charge(block):
     return block._transport_resident_charge
 
 
-def _buffer_block_resident_charge(block):
-    owner = block.owner
-    if (type(owner) is _SharedBackingOwner and block.resident_bytes <= owner.backing_bytes
+def _owns_shared_backing(owner, buffers, physical=None):
+    return (type(owner) is _SharedBackingOwner and buffers is not None
+            and (physical is None or physical <= owner.backing_bytes)
             and all(any(start >= low and stop <= high for low, high in owner.spans)
-                    for start, stop in _retained_buffer_spans(block.buffers))):
-        return 0
-    return block.resident_bytes
+                    for start, stop in _retained_buffer_spans(buffers)))
+
+
+def _buffer_block_resident_charge(block):
+    return 0 if _owns_shared_backing(block.owner, block.buffers, block.resident_bytes) else block.resident_bytes
 
 
 @dataclass(frozen=True)
@@ -254,7 +256,7 @@ def _arrow_type(node, bounds):
     return kind
 
 
-def validate_buffer_layout(layout, buffers=None, *, bounds=None, row_count=None, allow_unbound=False):
+def validate_buffer_layout(layout, buffers=None, *, bounds=None, row_count=None, allow_unbound=False, owner=None):
     """Validate the complete closed tree and every byte/index range before use.
 
 With buffers present, offsets/null maps and Arrow children are validated too.
@@ -286,7 +288,8 @@ Unbound source layouts are allowed only inside a process, before publication.
                 import pyarrow as pa
                 if pa.py_buffer(view).address % alignment:
                     _fail('native buffer address violates declared alignment')
-    if bounds is not None and sum(lengths) > bounds.max_resident_bytes:
+    if (bounds is not None and sum(lengths) > bounds.max_resident_bytes
+            and not _owns_shared_backing(owner, buffers)):
         _fail('native buffers exceed the receiver resident bound', budget=True)
     depths = []
     def child(index, before):
@@ -593,7 +596,10 @@ class BufferRowRef(Mapping):
 def restore_buffer_block(layout, buffers, *, owner, bounds):
     """Restore validated rows without copying native bodies or losing owners."""
     from .dataflow import clone_record
-    validate_buffer_layout(layout, buffers, bounds=bounds)
+    # The actual receiver retains a mapped view, not another body. The
+    # private transport owner must prove these exact original addresses;
+    # all layout/metadata/range checks retain the consumer's actual bounds.
+    validate_buffer_layout(layout, buffers, bounds=bounds, owner=owner)
     block = BufferBlock(layout, buffers, owner, retained_buffer_bytes(buffers))
     return tuple(clone_record(_record_metadata(item), inline=BufferRowRef(block, index),
                               _transport_hold=owner)

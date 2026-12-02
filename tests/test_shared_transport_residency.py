@@ -78,7 +78,13 @@ def test_only_sealed_native_shared_read_omits_body_but_keeps_last_slice(bounds):
         assert borrowed.body.resident_bytes >= locator['body_bytes']
         assert buffer_block_resident_charge(borrowed.body) == 0
         rows = restore_buffer_block(borrowed.body.layout, borrowed.body.buffers,
-            owner=borrowed.body.owner, bounds=bounds)
+            owner=borrowed.body.owner, bounds=b._bounds)
+        with pytest.raises(DataflowError, match='receiver resident bound'):
+            restore_buffer_block(borrowed.body.layout, borrowed.body.buffers,
+                owner=object(), bounds=b._bounds)
+        with pytest.raises(DataflowError, match='metadata byte budget'):
+            restore_buffer_block(borrowed.body.layout, borrowed.body.buffers,
+                owner=borrowed.body.owner, bounds=replace(b._bounds, max_control_bytes=64))
         assert retained_record_bytes(rows[0], bounds) < 64 * 1024
         # Borrow charge is not a claim that a copied/thawed row has no body.
         assert _typed_shape(rows[0].inline, bounds.max_row_bytes, need='native')[1] >= locator['body_bytes']
@@ -201,7 +207,7 @@ def _restricted_process_reader(connection, original_bounds, producer):
         borrowed = read_peer(locator, bounds=reader_bounds, receiver=reader.endpoint, transport=reader,
             deadline_ms=2000, on_released=lambda: released.append(True), requirement='same_host_shared')
         rows = restore_buffer_block(borrowed.body.layout, borrowed.body.buffers,
-            owner=borrowed.body.owner, bounds=original_bounds)
+            owner=borrowed.body.owner, bounds=reader_bounds)
         child = rows[0].inline['array'][1:3]
         physical = borrowed.body.resident_bytes
         del rows; borrowed.close(); gc.collect()
