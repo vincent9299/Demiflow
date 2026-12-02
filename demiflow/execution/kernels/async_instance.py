@@ -494,8 +494,9 @@ class AsyncInstance:
     def close(self, *, deadline=None):
         if self._shared is not None:
             if not self._closed:
-                self._closed = True
+                # A failed final resource close retains this view's retry path.
                 self._shared.release(self._shared_occurrence)
+                self._closed = True
             return
         if self._closed:
             return

@@ -7,6 +7,44 @@ from collections.abc import Mapping
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 
+class _SharedResources:
+    """Resource lifecycles on the already authenticated shared actor base.
+
+    Each occurrence retains its own explicit graph and work-bound authorization;
+    no resource is promoted to semantic actor state or shared across work.
+    """
+    def __init__(self):
+        self.members = []
+        self.started = 0
+        self.create_task = None
+
+    def add(self, resources):
+        self.members.append(resources)
+        if self.create_task is not None:
+            resources.bind_tasks(create_task=self.create_task)
+
+    def bind_tasks(self, *, create_task):
+        self.create_task = create_task
+        for resources in self.members:
+            resources.bind_tasks(create_task=create_task)
+
+    async def astart(self):
+        while self.started < len(self.members):
+            resources = self.members[self.started]
+            self.started += 1
+            await resources.astart()
+
+    async def aclose(self):
+        failures = []
+        for resources in reversed(self.members):
+            try:
+                await resources.aclose()
+            except BaseException as error:
+                failures.append(error)
+        if failures:
+            raise BaseExceptionGroup('Shared actor resources have not physically closed', failures)
+
+
 class SharedActor:
     """One real lifecycle/event loop, distinct per-occurrence call adapters."""
     def __init__(self, binding, owner, state_adapter=None):
@@ -15,13 +53,36 @@ class SharedActor:
         self.base = None
         self.active = set()
         self.restored = set()
+        self._resources = None
 
-    def acquire(self, occurrence, target, services, *, timeout, await_calls, lifecycle):
+    def acquire(self, occurrence, target, services, *, timeout, await_calls, lifecycle, resources=None):
         from demiflow.execution.kernels.async_instance import AsyncInstance
-        if occurrence in self.active:
-            raise DataflowError('INVALID_CONTRACT', 'Shared actor occurrence acquired twice')
+        if occurrence not in self.binding['members'] or occurrence in self.active:
+            raise DataflowError('INVALID_CONTRACT', 'Shared actor occurrence is absent or acquired twice')
+        if self.base is not None:
+            original = self.base.services
+            if (original.work != services.work or original.assignment_epoch != services.assignment_epoch
+                    or original.assignment != services.assignment):
+                raise DataflowError('FENCED', 'Shared actor resource binding crossed its original work')
+            self.base.check_lifecycle()
+            if self.base._closed or self.base._stopping.is_set():
+                raise DataflowError('FENCED', 'Shared actor original owner has already exited')
+        if resources is not None:
+            if self._resources is None:
+                self._resources = _SharedResources()
+            self._resources.add(resources)
         if self.base is None:
-            self.base = AsyncInstance(self.owner, services, owner=self.owner, lifecycle=lifecycle)
+            self.base = AsyncInstance(self.owner, services, owner=self.owner, lifecycle=lifecycle,
+                                      resources=self._resources)
+        elif resources is not None:
+            # A later occurrence can first declare resources. Attach them to
+            # the same existing loop and physical cleanup owner, not its view.
+            if self.base.resources is None:
+                self.base.resources = self._resources
+                self.base._resources_closed = False
+                self._resources.bind_tasks(create_task=self.base.create_service_task)
+            if self.base._started:
+                self.base.resolve(self._resources.astart())
         self.active.add(occurrence)
         view = AsyncInstance(target, services, owner=self.owner, timeout=timeout, await_calls=await_calls)
         view._shared = self

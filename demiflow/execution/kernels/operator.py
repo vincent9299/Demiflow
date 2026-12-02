@@ -927,7 +927,7 @@ class OperatorKernel:
                 max_bytes=self._services.bounds.max_state_bytes,
                 call_args=declaration.call_args, call_kwargs=declaration.call_kwargs, occurrence=self._occurrence)
             declaration = replace(declaration, target=target, call_args=args, call_kwargs=kwargs)
-        from demiflow.execution.operator_bindings.work import bind_tasks, bind_work
+        from demiflow.execution.operator_bindings.work import bind_tasks, bind_work, bind_explicit_resources
 
         key = self._resident_key(slot, declaration)
 
@@ -944,6 +944,11 @@ class OperatorKernel:
             borrowed.rebind_work(self._services, lambda target: bind(target, rebind=True), deadline=deadline)
             return
 
+        # Only the original explicit argument graph is rebound. The business
+        # factory sees these values; its target and semantic owner are unchanged.
+        # This is cold, so a factory failure owns no started resource/HTTP task.
+        declaration, resources = bind_explicit_resources(declaration, spec=self._spec,
+            services=self._services, occurrence=self._occurrence)
         instance = bind(_resolve_instance(self._spec, self._services, declaration=declaration))
         import inspect
         owner = self._state_owner(instance)
@@ -963,12 +968,13 @@ class OperatorKernel:
                 raise _err('CORRUPT_ARTIFACT', 'Shared actor call resolved to a different owner')
             instance = self._shared_actor.acquire(self._occurrence, instance, self._services,
                 lifecycle=lifecycle, timeout=self._spec.configuration.get('hard_timeout'),
-                await_calls=await_calls)
+                await_calls=await_calls, resources=resources)
         else:
             instance = AsyncInstance(instance, self._services,
                                      owner=owner, lifecycle=lifecycle,
                                      timeout=self._spec.configuration.get('hard_timeout'),
-                                     await_calls=await_calls, resident=key is not None)
+                                     await_calls=await_calls, resident=key is not None,
+                                     resources=resources)
         self._install_instance(slot, instance)
         if key is not None:
             self._instance_pool.own(key, instance)
