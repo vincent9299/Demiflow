@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import time
 
 
@@ -21,6 +22,23 @@ def install(monkeypatch=None):
                 os.write(descriptor, raw)
             finally:
                 os.close(descriptor)
+            polls = os.environ.get('DEMIFLOW_TEST_SERVICE_POLL_EVENTS')
+            if polls:
+                original_poll = process.poll
+                def poll(*args, **kwargs):
+                    status = original_poll(*args, **kwargs)
+                    event = {'pid': process.pid, 'returncode': status,
+                             'caller': sys._getframe(1).f_code.co_name,
+                             'monotonic': time.monotonic()}
+                    descriptor = os.open(polls, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                    try:
+                        if os.fstat(descriptor).st_size >= 256 * 1024:
+                            raise AssertionError('Service poll observation exceeds its bound')
+                        os.write(descriptor, (json.dumps(event)+'\n').encode())
+                    finally:
+                        os.close(descriptor)
+                    return status
+                process.poll = poll
         return process
     if monkeypatch is None:
         subprocess.Popen = observed

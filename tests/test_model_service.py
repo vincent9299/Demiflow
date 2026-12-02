@@ -1,5 +1,6 @@
 """Native operator resources: real HTTP child processes, no GPU/model dependency."""
 import asyncio
+import json
 import os
 from pathlib import Path
 import socket
@@ -168,6 +169,9 @@ def test_start_failure_aborts_even_with_error_column(managed, monkeypatch, failu
     _, node, processes, _, port, _ = managed
     listener = None
     launched = managed[0].root / 'exit-child-started'
+    polls = managed[0].root / 'exit-owner-polls.jsonl'
+    if failure == 'exit':
+        monkeypatch.setenv('DEMIFLOW_TEST_SERVICE_POLL_EVENTS', str(polls))
     if failure == 'occupied':
         listener = socket.socket(); listener.bind(('127.0.0.1', port)); listener.listen()
         pattern = 'occupied'
@@ -182,12 +186,18 @@ def test_start_failure_aborts_even_with_error_column(managed, monkeypatch, failu
         with pytest.raises(ModelServiceError, match=pattern) as caught:
             node(error_output='error').materialize()
         if failure == 'exit':
-            # Native startup includes the real guardian bootstrap. A deadline
-            # before the command was launched is not a child exit observation.
-            if launched.exists():
+            # The original owner observes its guardian, which also retains
+            # descendant cleanup. A child's launch marker cannot prove that
+            # this owned process has exited before the readiness deadline.
+            readings = [json.loads(line) for line in polls.read_text().splitlines()]
+            readiness = [row for row in readings if row['caller'] == '_start']
+            assert readiness
+            if readiness[-1]['returncode'] is not None:
+                assert readiness[-1]['returncode'] == 3
                 assert launched.read_text() == 'started'
                 assert 'exited (3)' in str(caught.value)
             else:
+                assert all(row['returncode'] is None for row in readiness)
                 assert 'readiness timed out' in str(caught.value)
     finally:
         if listener: listener.close()
