@@ -186,7 +186,7 @@ def test_real_source_split_coverage_with_fewer_active_workers(tmp_path, monkeypa
     from demiflow.execution.executors import dataflow_api
     from demiflow.execution.scheduler import native_limits as action_limits
     original = action_limits.resolve_runtime_policy
-    seen = []
+    seen, executions = [], []
     def policy(*args, **kwargs):
         policy, bounds = original(*args, **kwargs)
         return replace(policy, default_partitions=8, max_replicas=8), bounds
@@ -194,6 +194,7 @@ def test_real_source_split_coverage_with_fewer_active_workers(tmp_path, monkeypa
     def capture(execution):
         result = prepare(execution)
         seen.append(execution._physical)
+        executions.append(execution)
         return result
     monkeypatch.setattr(action_limits, 'resolve_runtime_policy', policy)
     monkeypatch.setattr(DataflowExecution, 'prepare', capture)
@@ -206,6 +207,10 @@ def test_real_source_split_coverage_with_fewer_active_workers(tmp_path, monkeypa
     assert source_stages[0].replica_target <= 2
     assert 1 <= len(source_stages[0].partitions) <= len(seen[0].splits)
     assert seen[0].policy.max_active_workers == 2
+    completed = executions[0]._restore_image
+    assert completed is not None and completed.cut.final
+    assert {cursor.split_id for cursor in completed.source_vector} == {split.split_id for split in seen[0].splits}
+    assert all(cursor.end_of_input for cursor in completed.source_vector)
 
 
 def test_resume_tightens_live_worker_envelope_without_rewriting_sealed_plan(tmp_path, monkeypatch):
