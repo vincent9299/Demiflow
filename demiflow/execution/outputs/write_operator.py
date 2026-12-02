@@ -129,7 +129,9 @@ class GraphWriteService:
                     continue
                 target, *_ = self._whole_target(node)
                 self._started_targets.add(occurrence)
-                target.on_write_start(None)
+                with payload_scope(self.run, None,
+                        owner_limits={'memory_bytes': self._measure_targets()}):
+                    target.on_write_start(None)
                 self._measure_targets()
 
     def _measure_targets(self):

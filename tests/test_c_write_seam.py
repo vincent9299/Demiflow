@@ -374,7 +374,7 @@ def test_write_seam_bundle_identity_is_code_pin_carrier_survives(tmp_path, monke
         ref = bundle["sealed"].code_pin_ref
         assert pin["action_id"] == action_id
         assert pin["platform_revision"] == run.journal.recovery_identity()["platform_revision"]
-        assert raw == document(pin, bundle["physical"].bounds.max_control_bytes)
+        assert raw == document(pin, load_execution_plan(run_dir, action_id)['physical'].bounds.max_control_bytes)
         assert ref.digest == hashlib.sha256(raw).hexdigest() == identity(pin)
         assert ref.size_bytes == len(raw)
         assert bundle["facts"]["code_pin_ref"]["digest"] == ref.digest

@@ -99,12 +99,16 @@ def complete_overwrite(block, schema, limits):
             columns.append(column)
     # All missing fields coexist with the original input; admit the sum before
     # allocating even the first array. Existing columns keep their backing owner.
-    if block.get_total_buffer_size() + allocation > min(limits['max_batch_bytes'], limits['memory_bytes']):
+    if block.get_total_buffer_size() + allocation > limits['memory_bytes']:
         raise DataflowError('BUDGET_EXCEEDED', 'Overwrite nullable padding exceeds batch workspace')
     columns = [pa.nulls(block.num_rows, type=field.type) if column is None else column
                for field, column in zip(schema, columns)]
     constructor = pa.RecordBatch.from_arrays if isinstance(block, pa.RecordBatch) else pa.Table.from_arrays
-    return constructor(columns, schema=schema)
+    result = constructor(columns, schema=schema)
+    logical = limits['max_row_bytes' if result.num_rows == 1 else 'max_batch_bytes']
+    if result.nbytes > logical:
+        raise DataflowError('BUDGET_EXCEEDED', 'Overwrite output exceeds logical row/batch budget')
+    return result
 
 
 def complete_nullable(block, schema, limits):

@@ -142,7 +142,7 @@ def _recover(fx,name,build,*,eligible=None,workers=8,first_run=None,parked=False
             assert observation['pid']==execution._current_worker_observations[event.allocation_id]['worker_process_id']
             row=observation['row']
         result=handle(execution,event)
-        if event.kind in ('data','ack','ready'):
+        if event.kind in ('data','ack','ready','work_started'):
             assert len(events)<4096,'finite route evidence budget exceeded'
             events.append({'kind':event.kind,'attempt':event.attempt,'allocation_id':event.allocation_id,
                            'boot_id':event.boot_id,'payload':value,'row':row,
@@ -198,10 +198,14 @@ def _recover(fx,name,build,*,eligible=None,workers=8,first_run=None,parked=False
             payload=actual_row_event(event);spec=specs[payload['edge_id']];producer=payload['producer_partition']
             state=saved.get((compute_participant_id(owners[producer],producer),spec.channel_id))
             if state and state['routing_ordinal']>0:qualified=True;break
-        if not qualified:return
-        if eligible is not None and not eligible(facts):return
-        if not any(key in execution._current_worker_observations and key not in execution._done
-                   for key in execution._endpoints):
+        eligible_now = eligible is None or eligible(facts)
+        live = [key for key in execution._endpoints
+                if key in execution._current_worker_observations and key not in execution._done]
+        facts['loss_probe'] = dict(route_qualified=qualified, eligible=eligible_now,
+                                 live=live, observed=len(execution._current_worker_observations),
+                                 done=len(execution._done))
+        if not qualified or not eligible_now:return
+        if not live:
             return  # A finite phase has exited; wait for an actual live owner.
         loss.update(boundary=facts,plan_id=execution._physical.plan_id,dag_id=execution._graph.dag_id,
                     attempt=execution._attempt(),fence=execution._fence(),
@@ -301,7 +305,10 @@ def _assert_actual_routes(result):
             from demiflow.execution.contracts.record_codec import _encode_payload
             row=event['row'];encoded=_encode_payload(row,max_bytes=65536)
             record=Record(payload['record_id'],{},None,row,len(encoded),payload['sequence'])
-            assert (consumer,)==_route_targets(record,spec=SimpleNamespace(**spec),
+            from demiflow.execution.contracts.dataflow import Distribution
+            typed_spec = {**spec, 'distribution': (Distribution(**spec['distribution'])
+                          if spec.get('distribution') is not None else None)}
+            assert (consumer,)==_route_targets(record,spec=SimpleNamespace(**typed_spec),
                 ordinal=payload['route_sequence'],window=65536)
         assert producer in spec['producer_partitions'] and consumer in spec['consumer_partitions']
         if spec['routing']=='rebalance':
@@ -344,7 +351,7 @@ def public_shared_models(fx):
             if row['branch']=='model':assert row['answer']=='route-'+row['route']
             assert row['source_pid']!=row['consumer_pid']!=os.getpid()
         seen=[json.loads(line) for path in directory.glob('*.jsonl') for line in path.read_text().splitlines()]
-        owner_attempt={e['payload']['worker_process_id']:e['attempt'] for e in result['events'] if e['kind']=='ready'}
+        owner_attempt={e['payload']['worker_process_id']:e['attempt'] for e in result['events'] if e['kind'] in ('ready','work_started')}
         for row in seen:row['attempt']=owner_attempt[row['pid']]
         per_attempt=Counter((r['attempt'],r['i']) for r in seen)
         assert per_attempt and set(per_attempt.values())=={1},'shared upstream was repeated for a downstream branch'
