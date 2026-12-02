@@ -797,7 +797,10 @@ class RunReader:
         can select particular action IDs when a report is truncated.
         """
         facts = dict(identity=None, availability='unavailable', scope='run_cumulative',
-                     actions=None, budgets=None, truncated=False, next_action_after=None)
+                     actions=None, budgets=None, effects=None, truncated=False,
+                     next_action_after=None, next_effect_after=None,
+                     request_outcomes=dict(availability='unavailable', sent=None, completed=None, unknown=None,
+                         reason='ordinary_request_outcomes_not_recorded'))
         if not self.has_table('runtime_identity'):
             return facts
         row = self.db.execute('SELECT ' + _TEXT_BYTES + ' FROM runtime_identity LIMIT 1',
@@ -860,8 +863,40 @@ class RunReader:
                     facts['truncated'] = True
                     break
                 budgets[name] = dict(consumed=consumed, ceiling=ceiling)
+        effects = None
+        if self.has_table('runtime_effects'):
+            effects, effect_bytes = [], 0
+            where, args = '', ()
+            if action_ids is not None:
+                where = ' WHERE action_id IN (' + ','.join('?' for _ in action_ids) + ')'
+                args = tuple(action_ids)
+            for action, effect, raw in self.db.execute('SELECT action_id,effect_id,' + _TEXT_BYTES +
+                    ' FROM runtime_effects' + where + ' ORDER BY action_id,effect_id LIMIT 65',
+                    (MAX_DOCUMENT_BYTES + 1, *args)):
+                try:
+                    identifier(action)
+                    identifier(effect)
+                except RecoveryContractError as exc:
+                    raise RunReadError('Invalid original effect identity') from exc
+                if type(raw) is not bytes or len(raw) > MAX_DOCUMENT_BYTES:
+                    raise RunReadError('Native effect exceeds report budget', code='resource_limit')
+                if len(effects) == 64 or effect_bytes + len(raw) > MAX_DOCUMENT_BYTES:
+                    facts['truncated'] = True
+                    facts['next_effect_after'] = ((effects[-1]['action_id'], effects[-1]['effect_id'])
+                                                  if effects else None)
+                    break
+                value = _bounded_object(raw)
+                if value.get('state') not in {'reserved', 'sent', 'confirmed', 'unknown', 'unsent'}:
+                    raise RunReadError('Invalid original effect state')
+                # Preserve actual authority facts without interpreting a
+                # training dispatch or a generic effect as an HTTP outcome.
+                # Bodies and optional response records are not report inputs.
+                fields = ('kind', 'state', 'actor_id', 'request_digest', 'result_ref', 'receipt_ref', 'sends')
+                effects.append(dict(action_id=action, effect_id=effect,
+                                    **{key: value[key] for key in fields if key in value}))
+                effect_bytes += len(raw)
         facts.update(availability='partial' if facts['truncated'] else 'available',
-                     actions=actions, budgets=budgets)
+                     actions=actions, budgets=budgets, effects=effects)
         return facts
 
     def preparation_evidence(self):
