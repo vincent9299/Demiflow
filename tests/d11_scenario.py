@@ -2,8 +2,8 @@
 
 Real facts: 05 snapshot native_output_bound + source_native_output_bound (root
 36e2f539), 16 HostDescriptor.shared_memory, 10 LimitOp preserve_backing (root
-0e84485c). Only the 11 buffer_transport_residency (owner branch, not merged
-here) is a stand-in with the identical frozen formula.
+0e84485c), 11 buffer_transport_residency (117fda04; the stand-in below
+is used only if that function is absent).
 
 A real native file snapshot is always seek-replayable and Bounds keeps at least
 one spill byte, so the original durable parking plan stays a legal any plan:

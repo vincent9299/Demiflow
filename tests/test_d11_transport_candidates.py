@@ -28,7 +28,8 @@ def facts(monkeypatch):
     """Install the two neutral owner interfaces; tests choose the native bound."""
     from demiflow.execution.contracts import buffer_layout
     from demiflow.execution.contracts.buffer_layout import FrozenRowLayoutBound
-    monkeypatch.setattr(buffer_layout, 'buffer_transport_residency', _frozen_cost, raising=False)
+    if not hasattr(buffer_layout, 'buffer_transport_residency'):  # real 11 function once merged
+        monkeypatch.setattr(buffer_layout, 'buffer_transport_residency', _frozen_cost, raising=False)
     state = {'bound': FrozenRowLayoutBound(512, 2048, 4 * MiB)}
     module = types.ModuleType('demiflow.execution.sources.native_output')
     module.source_native_output_bound = lambda snapshot, splits, *, bounds: state['bound']
@@ -174,7 +175,7 @@ def test_real_compiled_limit_seals_zero_workspace_and_projection_keeps_copy(fact
 
 # Real graphs across an original stage boundary (fusion=False), see tests/d11_scenario.py.
 # Real facts: 05 file native_output_bound (36e2f539), 16 HostDescriptor.shared_memory, 10 LimitOp
-# preserve_backing (0e84485c). Stand-in: 11 buffer_transport_residency (same frozen formula).
+# preserve_backing (0e84485c), 11 buffer_transport_residency (117fda04).
 
 
 @pytest.fixture
@@ -272,3 +273,14 @@ def test_validation_rejects_a_native_window_on_an_any_edge_and_a_shared_edge_wit
                                                 if edge.edge_id not in source_edges else edge for edge in roomy.exchanges))
     with pytest.raises(DataflowError, match='native source or neutral cost proof'):
         validate_physical_dataflow(graph, downstream, progress_bound=False)
+
+
+def test_real_cost_function_matches_the_frozen_formula():
+    from demiflow.execution.contracts.buffer_layout import buffer_transport_residency
+    for shared in (False, True):
+        for direct in (False, True):
+            args = dict(backing_bytes=4096, layout_encoded_bytes=64, layout_resident_bytes=256,
+                        buffer_count=1, shared_backing=shared, direct_output=direct)
+            real, frozen = buffer_transport_residency(**args), _frozen_cost(**args)
+            assert (real.producer_bytes, real.receiver_bytes, real.preparation_bytes, real.metadata_bytes) == (
+                frozen.producer_bytes, frozen.receiver_bytes, frozen.preparation_bytes, frozen.metadata_bytes)
