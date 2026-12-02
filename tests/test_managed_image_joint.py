@@ -349,6 +349,7 @@ def test_actual_forge_unknown_or_corrupt_images_block_regeneration(image_workspa
     runs.cancel(root,value['run_id']);previous = stop(root,value['run_id'])
     assert previous['status']=='cancelled' and previous['state']['usage_complete'] is True
     before = len(joint_http['requests'])
+    assert before > 0
     if corrupt:
         fact = ready['fact']['prepared']['sinks']['materialize']['objects']['objects'][0]
         path = next((root/'data/.demiflow-objects').rglob(fact['sha256']))
@@ -357,7 +358,11 @@ def test_actual_forge_unknown_or_corrupt_images_block_regeneration(image_workspa
     result = stop(root,value['run_id'])
     assert result['status']=='failed',(result,runs.logs(root,value['run_id']))
     text = runs.logs(root,value['run_id'])['text']
-    assert ('checksum differs' if corrupt else 'automatic regeneration is forbidden') in text,text
+    # Before the first acknowledged cut, native recovery rejects at its
+    # original history boundary, before any paid operator can be recreated.
+    refusal = ('checksum differs' if corrupt else
+               'INCOMPATIBLE_HISTORY: No committed cut with journal proof')
+    assert refusal in text,text
     assert len(joint_http['requests'])==before and not result['outputs'][0]['result']
     assert not Path(result['outputs'][0]['uri']).exists()
     save_facts(root,value,result,joint_http,expected_blocked=True,blocking_window=window)
