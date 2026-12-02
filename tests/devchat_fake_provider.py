@@ -110,6 +110,9 @@ for line in sys.stdin:
                 (project_root / 'prompts' / 'misplaced.py').write_text(
                     "from demiflow.data import from_items\ndef run():\n    return from_items([{'id': 1}]).count()\n")
         if message.startswith('disconnect'): sys.exit(3)
+        if message.startswith('fill home'):
+            (Path.home() / 'fill.bin').write_bytes(b'x' * (3 * 1024**2))
+            time.sleep(5)
         if message.startswith('hang'):
             subprocess.Popen([sys.executable,'-c','import os,time;os.setsid();time.sleep(90)'])
             continue

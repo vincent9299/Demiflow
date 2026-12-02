@@ -56,6 +56,28 @@ print(json.dumps({'object': 'verified', 'weights': weights.decode()}))
 """
 
 
+WALKS = r"""
+import json, os, sys, time
+from pathlib import Path
+from demiflow.execution.native_queue.raw_objects import _directory
+from demiflow.execution.journal.run_reader import read_run
+from demiflow.execution.pipeline.run_context import RunContext
+from demiflow.forge.runs.storage import remove_attempt_work
+work = Path(sys.argv[1])
+fd = _directory(work / 'raw' / 'a' / 'b', create=True)
+os.fsync(fd)
+os.close(fd)
+with RunContext.start(work / 'run'):
+    pass
+with read_run(work / 'run') as reader:
+    observed = type(reader).__name__
+(work / 'attempts' / 'w1' / 'deep').mkdir(parents=True)
+remove_attempt_work(work / 'attempts' / 'w1', deadline=time.monotonic() + 60)
+print(json.dumps({'raw': (work / 'raw' / 'a' / 'b').is_dir(), 'reader': bool(observed),
+                  'removed': not (work / 'attempts' / 'w1').exists()}))
+"""
+
+
 def _like_sandbox(tmp_path, code):
     writable = [str(tmp_path)] + [value for key, value in sorted(os.environ.items())
                                   if key in ('HOME', 'TMPDIR', 'DEMIFLOW_RESOURCE_ROOT', 'DEMIFLOW_RESOURCE_HOME',
@@ -111,6 +133,13 @@ def test_object_verification_and_model_inputs_read_where_slash_is_not_readable(t
     done = _like_sandbox(tmp_path, READS)
     assert done.returncode == 0, done.stderr[-4000:]
     assert json.loads(done.stdout.splitlines()[-1]) == {'object': 'verified', 'weights': 'weights'}
+
+
+@pytest.mark.skipif(landlock_abi1.abi() < 1, reason='Landlock is unavailable')
+def test_storage_walks_from_root_work_where_slash_is_not_readable(tmp_path):
+    done = _like_sandbox(tmp_path, WALKS)
+    assert done.returncode == 0, done.stderr[-4000:]
+    assert json.loads(done.stdout.splitlines()[-1]) == {'raw': True, 'reader': True, 'removed': True}
 
 
 @pytest.mark.skipif(landlock_abi1.abi() < 1, reason='Landlock is unavailable')

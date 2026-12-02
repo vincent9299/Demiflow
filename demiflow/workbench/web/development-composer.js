@@ -86,7 +86,11 @@
     const listen=(target,name,handler,opts)=>{target.addEventListener(name,handler,opts);removers.push(()=>target.removeEventListener(name,handler,opts));};
     const form=el('form','development-composer development-composer-native'),notice=el('div','dc-notice'),card=el('div','dc-card');
     form.setAttribute('aria-label','项目开发输入');notice.hidden=true;
-    const input=el('textarea','dc-input');input.rows=1;input.placeholder='发消息，讨论或修改这个项目…';input.setAttribute('aria-label','开发要求');
+    const input=el('textarea','dc-input');input.rows=1;input.setAttribute('aria-label','开发要求');
+    const projectName=typeof options.project?.name==='string'?options.project.name.trim():'';
+    input.placeholder=projectName?'发消息给项目「'+projectName+'」的开发助手…':'发消息，讨论或修改这个项目…';
+    const target=el('span','dc-project');target.hidden=!projectName;
+    if(projectName){target.append(svg('M2 4.5a1 1 0 0 1 1-1h3l1.2 1.4H11a1 1 0 0 1 1 1v4.6a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V4.5Z'),el('span','dc-project-name',projectName));target.title='消息发给这个项目的开发助手：'+(options.project.root||projectName);target.setAttribute('aria-label','当前项目 '+projectName);}
     const row=el('div','dc-row'),tools=el('div','dc-tools'),trailing=el('div','dc-trailing');
     const button=(label,className)=>{const node=el('button',className);node.type='button';node.setAttribute('aria-label',label);node.title=label;return node;};
     const add=button('添加内容','dc-add');add.append(svg('M7 2v10M2 7h10'));
@@ -146,7 +150,7 @@
         queue.append(line);
       });
     }
-    tools.append(add,access,autoReviewBtn);trailing.append(model,send,stop);row.append(tools,trailing);card.append(input,row,providers,file);form.append(notice,queue,card,dock);
+    tools.append(add,target,access,autoReviewBtn);trailing.append(model,send,stop);row.append(tools,trailing);card.append(input,row,providers,file);form.append(notice,queue,card,dock);
 
     let cachedMinHeight=null,statsFingerprint='';
     function resize(){if(state.disposed)return;if(cachedMinHeight===null)cachedMinHeight=parseFloat(getComputedStyle(input).minHeight)||36;input.style.height='auto';input.style.height=Math.min(Math.max(input.scrollHeight,cachedMinHeight),220)+'px';}

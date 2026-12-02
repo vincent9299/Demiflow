@@ -53,14 +53,15 @@ def bind(entry, params=None, *, root=None, outputs=None):
         def test_answer(tmp_path):
             run(**bind('flows/answer.py:run', 'configs/answer.json', outputs=tmp_path))
 
-    ``entry`` is a ``workspace.json`` entry such as ``'flows/answer.py:run'``. ``params`` is a parameter file path
-    relative to the project root or a parameter document as a ``dict``; when omitted, the entry's only registered
-    parameter file is used. ``root`` defaults to the nearest directory at or above the current directory that
+    ``entry`` is a Flow entry such as ``'flows/answer.py:run'``; with explicit ``params`` it need not be registered
+    yet. ``params`` is a parameter file path relative to the project root or a parameter document as a ``dict``;
+    when omitted, the entry's only registered parameter file is used. ``root`` defaults to the nearest directory at or above the current directory that
     contains ``workspace.json``. Input tables must exist, since their versions are pinned. With ``outputs`` (for
     example pytest's ``tmp_path``) every output table is redirected below that directory at its path relative to the
     project root, as a new table: ``overwrite`` becomes ``create`` and ``expected_version`` becomes ``None``; the shape
     ``run()`` receives does not change. Without ``outputs`` the outputs point into the project's ``data/``.
-    Raises ``ValueError`` when the entry is not registered or the parameters do not bind.
+    Raises ``ValueError`` when the entry is malformed or missing, ``params`` is omitted for an entry without exactly
+    one registered parameter file, or the parameters do not bind.
     """
     from demiflow.forge import project_workspace as ws
     from demiflow.forge.project import validate_parameter_path
@@ -71,9 +72,10 @@ def bind(entry, params=None, *, root=None, outputs=None):
     start = Path(root) if root is not None else _project_root(Path.cwd().absolute())
     root, control, _ = ws.load_workspace(start)
     registered = (control.get('entries') or {}).get(entry)
-    if registered is None:
-        raise ForgeError(f'入口未在 workspace.json 登记：{entry}', code='not_found')
     if params is None:
+        if registered is None:
+            raise ForgeError(f'入口 {entry} 未在 workspace.json 登记，没有可用的默认参数文件；'
+                             '请用 params 传入参数文件路径或参数文档（dict）', code='not_found')
         if len(registered) > 1:
             raise ForgeError(f'入口 {entry} 登记了多个参数文件，请用 params 指定其一：' + '、'.join(sorted(registered)),
                              code='invalid_request')

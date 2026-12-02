@@ -16,7 +16,7 @@ from .definition_exports import EXPORT_FIELDS, exports
 from .operator_check import OperatorChecker
 from .platform import content_digest
 from .platform_environment import read_bounded
-from .platform_worker import describe_fixed_table
+from .platform_worker import MAX_FIXED_TABLES, describe_fixed_table, describe_fixed_tables
 from .project import (
     discover_project_sources,
     inspect_prompt_source,
@@ -293,6 +293,57 @@ def _definition(root, path, deadline, exclude, sources, published):
     return None
 
 
+def _direct_table_refs(document):
+    from .project_bindings import is_direct_table_ref
+    pending, seen = [(document, 0)], 0
+    while pending:
+        item, depth = pending.pop()
+        seen += 1
+        if seen > 4096 or depth > 16:
+            return
+        if isinstance(item, dict):
+            if is_direct_table_ref(item) or (item.get('kind') == 'table' and 'uri' in item
+                                             and set(item) <= {'kind', 'uri', 'version'}):
+                yield item
+                continue
+            pending.extend((child, depth + 1) for child in item.values())
+        elif isinstance(item, list):
+            pending.extend((child, depth + 1) for child in item)
+
+
+def _prefetch_tables(root, entry, params, cache, key):
+    """Describe the input tables the selected parameter files name, in one inspection process.
+
+    Best effort: a table it does not find or cannot describe is described later on its own, with its own error.
+    """
+    from .project_bindings import resolve_table_uri
+    from .project_io import read_control
+    try:
+        _, control = load_project(root)
+        files = [params] if params else [path for name, paths in sorted((control.get('entries') or {}).items())
+                                         if entry in (None, name) for path in paths]
+        wanted = {}
+        for rel in dict.fromkeys(files[:64]):
+            try:
+                document = read_control(validate_parameter_path(root, rel), 65536)
+            except (OSError, ValueError):
+                continue
+            for item in _direct_table_refs(document):
+                try:
+                    target, version = resolve_table_uri(root, item['uri'], item.get('version'))
+                except (OSError, ValueError):
+                    continue
+                wanted.setdefault(key(target, version), (target, version))
+        wanted = [value for name, value in wanted.items() if name not in cache][:MAX_FIXED_TABLES]
+        if len(wanted) < 2:
+            return  # one table costs the same either way
+        for (target, version), found in zip(wanted, describe_fixed_tables(wanted)):
+            if 'metadata' in found:
+                cache[key(target, version)] = found['metadata']
+    except (OSError, ValueError):
+        return
+
+
 def check_project(root, *, paths=(), entry=None, params=None, reference=None, table_resolver=None,
                   table_describer=describe_fixed_table,
                   exclude=(), publish=None, max_variants=MAX_VARIANTS, seconds=CHECK_SECONDS,
@@ -323,14 +374,21 @@ def check_project(root, *, paths=(), entry=None, params=None, reference=None, ta
         describer = table_describer
         if table_describer is not None:
             table_cache = {}
-            def describer(uri, version):
+
+            def table_key(uri, version):
                 raw = str(uri.absolute()) if isinstance(uri, Path) else (
                     str(Path(uri).absolute()) if '://' not in str(uri) else str(uri)
                 )
-                key = (raw, version)
+                return raw, version
+
+            def describer(uri, version):
+                key = table_key(uri, version)
                 if key not in table_cache:
                     table_cache[key] = table_describer(uri, version)
                 return copy.deepcopy(table_cache[key])
+
+            if table_describer is describe_fixed_table:
+                _prefetch_tables(root, entry, params, table_cache, table_key)
         return _check(root, view, paths, entry, params, reference, table_resolver, describer,
                       exclude, deadline, publish, max_variants, max_bytes, include_hygiene=include_hygiene,
                       python=python, allowed_roots=allowed_roots, denied_paths=denied_paths)

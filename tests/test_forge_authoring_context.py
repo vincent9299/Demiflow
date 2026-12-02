@@ -46,6 +46,14 @@ def test_selected_topic_and_real_sdk_without_project(tmp_path, reference):
     assert info['signature'] in text and '正反例' in text and 'retired parent marker' not in text
     with pytest.raises(ForgeError, match='Unknown SDK symbol'):
         build_context(target, api='demiflow.data:absent', reference=reference)
+    partial = build_context(target, api=['demiflow.data:Dataset.filter', 'Dataset.filtr'], reference=reference)
+    assert [item['id'] for item in partial['sdk']['apis']] == ['demiflow.data:Dataset.filter']
+    assert partial['sdk']['unresolved'] == ['Dataset.filtr']
+    assert any('Unknown SDK symbol: Dataset.filtr; similar:' in d['detail'] and 'Dataset.filter' in d['detail']
+               for d in partial['diagnostics'])
+    assert 'Dataset.filtr' in render_context(partial)
+    with pytest.raises(ForgeError, match='similar: .*Dataset.filter'):
+        build_context(target, api='Dataset.filtr', reference=reference)
 
 
 def test_context_and_workbench_read_same_project_and_protect_paths(tmp_path, reference):

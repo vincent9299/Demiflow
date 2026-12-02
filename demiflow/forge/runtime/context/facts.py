@@ -430,11 +430,16 @@ def build_context(
               or sdk_identity(reference['catalog']) != reference['sdk_revision']):
             raise ForgeError('Cached SDK identity differs from loaded sources', code='conflict')
         sdk_max = 28 * 1024 if len(selectors) > 1 else 20 * 1024
+        unresolved = []
         sdk_payload = dict(
             sdk_revision=reference['sdk_revision'],
             catalog_id=reference['catalog_id'],
-            apis=select_apis(reference, apis=selectors if selectors else None, maximum=sdk_max),
+            apis=select_apis(reference, apis=selectors if selectors else None, maximum=sdk_max,
+                             unresolved=unresolved),
         )
+        if unresolved:
+            sdk_payload['unresolved'] = [item['selector'] for item in unresolved]
+            diagnostics.extend(dict(code='not_found', detail=item['detail']) for item in unresolved)
         if topic == 'sdk':
             sdk_payload['symbol_index'] = module_symbol_index(reference)
         result['sdk'] = sdk_payload
