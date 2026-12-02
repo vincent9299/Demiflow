@@ -3,6 +3,7 @@ import ast
 import copy
 import hashlib
 import json
+from pathlib import Path
 
 import pytest
 
@@ -73,6 +74,41 @@ def application_fixture(repos, *, direct=False, reverse=False):
 def test_application_enters_only_named_actual_public_facade(repos):
     fixed, protected = application_fixture(repos)
     assert check(repos, fixed, policy_commit=protected)['status'] == 'passed'
+
+
+@pytest.mark.parametrize('side', ['control', 'inspection'])
+@pytest.mark.parametrize('fault', [None, 'direct', 'neighbor', 'ungranted', 'mutate_table', 'replace_getter'])
+def test_host_application_entry_requires_exact_proven_named_contract(repos, side, fault):
+    candidate, policy, _, _, rules = repos
+    module = 'demiflow.execution.host.' + ('internal' if fault == 'neighbor' else side)
+    facade = module.replace('.', '/') + '.py'
+    table_path = 'demiflow/execution/host/_surface.py'
+    app = 'demiflow/workbench/query.py'
+    source = (Path(__file__).resolve().parents[1] / f'demiflow/execution/host/{side}.py').read_text()
+    table = f"SURFACE = {{'exports': {{'{side}': {{'Narrow': ['demiflow.ports', 'Narrow']}}}}}}\n"
+    if fault == 'mutate_table':
+        table += f"SURFACE['exports']['{side}']['Narrow'] = ['demiflow.feature', 'Nimbus']\n"
+    if fault == 'replace_getter':
+        source = source.replace('value = getattr(import_module(module), member)',
+                                'value = custom_loader(module, member)')
+    imported = 'demiflow.ports' if fault == 'direct' else module
+    fixed = candidate.commit({facade: source, table_path: table,
+                              app: f'from {imported} import Narrow\n'})
+    selected = copy.deepcopy(rules)
+    selected['owners'].update({facade: owner('other'), table_path: owner('other'),
+                              app: {'module_id': 'application', 'role': 'application'}})
+    selected['application_interfaces'] = ([] if fault == 'ungranted' else
+                                          [[module + ':Narrow', 'demiflow.ports:Narrow']])
+    selected['allowed_edges'] += [[caller(facade), 'demiflow.execution.host._surface:SURFACE'],
+                                 [caller(facade), 'demiflow.ports:Narrow'],
+                                 [caller(app), 'demiflow.ports:Narrow']]
+    protected = policy.commit({gate.POLICY_PATH: json.dumps(selected)})
+    result = check(repos, fixed, policy_commit=protected)
+    assert (result['status'] == 'passed') == (fault is None), result
+    if fault in ('direct', 'ungranted'):
+        assert any(v['rule'] == 'application_private_dependency' for v in result['violations']), result
+    if fault == 'neighbor':
+        assert any(v['rule'] == 'invalid_application_interface' for v in result['violations']), result
 
 
 @pytest.mark.parametrize('bad_pin', [False, True])

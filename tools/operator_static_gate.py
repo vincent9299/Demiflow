@@ -1529,7 +1529,11 @@ def _validate_policy_definitions(modules, exports, policy, findings, budget):
         policy[key] = {resolved(reference) for reference in sorted(policy[key])}
     policy["valid_application"] = set()
     public_modules = {"demiflow", "demiflow.data", "demiflow.pipeline", "demiflow.objects",
-                      "demiflow.errors", "demiflow.agent", "demiflow.operator_llm", "demiflow.execution"}
+                      "demiflow.errors", "demiflow.agent", "demiflow.operator_llm", "demiflow.execution",
+                      "demiflow.execution.host.control", "demiflow.execution.host.inspection"}
+    # The two existing host facades serve platform consumers rather than the
+    # business SDK catalog. Each exported object still needs an exact protected
+    # application pair, a proven reexport and its original owner/edge checks.
     catalog = policy.get("application_catalog")
     if catalog is not None:
         meta = modules.get("demiflow.forge.platform", {})
