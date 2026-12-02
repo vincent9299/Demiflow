@@ -202,11 +202,18 @@ def _start(worker):
                 receiver.worker.receive(command)
 
 
+def _send(worker, command):
+    work, epoch = worker._work_binding
+    command.setdefault('work_id', work.work_id)
+    command.setdefault('assignment_epoch', epoch)
+    worker.receive(command)
+
+
 def _start_with_source_credit(worker):
     # This harness is the driver boundary: activation alone cannot spend a
     # per-worker copy of the whole run's unconfirmed source allowance.
     _start(worker)
-    worker.receive({'kind': 'resume', 'source_credit': {
+    _send(worker, {'kind': 'resume', 'source_credit': {
         'rows': 64, 'bytes': worker.assignment.bounds.max_batch_bytes}})
 
 
@@ -391,11 +398,11 @@ def test_b005(tmp_path, monkeypatch):
         with pytest.raises(DataflowError, match='FENCED'):
             consumer.worker._runner._receive_data(dict(payload, producer_partition='foreign'))
         assert not decoded
-        consumer.worker.receive(dict(payload, kind='data'))
+        _send(consumer.worker, dict(payload, kind='data'))
         assert consumer.worker.step(max_records=1, deadline_ms=1000).processed >= 1
         assert decoded
         ack = next(e for e in _events(consumer) if e.kind == 'ack')
-        producer.worker.receive(dict(thaw_record_value(ack.payload), kind='ack'))
+        _send(producer.worker, dict(thaw_record_value(ack.payload), kind='ack'))
         assert not producer.worker._runner._credits
 
 
@@ -722,7 +729,7 @@ def test_source_activation_does_not_pull_before_driver_credit(tmp_path):
         item.worker.step(max_records=1, deadline_ms=100)
         assert reader.snapshot() == before
         assert not [event for event in _events(item) if event.kind == 'data']
-        item.worker.receive({'kind': 'resume', 'source_credit': {
+        _send(item.worker, {'kind': 'resume', 'source_credit': {
             'rows': 1, 'bytes': item.assignment.bounds.max_batch_bytes}})
         item.worker.step(max_records=1, deadline_ms=100)
         assert any(event.kind == 'data' for event in _events(item))

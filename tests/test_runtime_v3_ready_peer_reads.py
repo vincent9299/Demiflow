@@ -13,7 +13,7 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.storage.objects import RunArtifactStore
 from demiflow.execution.exchange.dataflow_transport import PeerBuffers, read_peer
 from demiflow.planning.dataflow_policy import resolve_runtime_policy
-from test_runtime_v3_b import worker_env, _events, _cut, _start
+from test_runtime_v3_b import worker_env, _events, _cut, _start, _send
 
 
 @contextmanager
@@ -89,7 +89,7 @@ def native_batch(tmp_path, monkeypatch):
         # after one small row because the next unknown row needs a full reserve.
         limits = env.execution._action.context.limits
         assert limits['checkpoint_unconfirmed_rows'] >= 4
-        producer.worker.receive({'kind': 'resume', 'source_credit': {
+        _send(producer.worker, {'kind': 'resume', 'source_credit': {
             'rows': 4, 'bytes': limits['checkpoint_unconfirmed_bytes']}})
         for _ in range(4):
             producer.worker.step(max_records=1, deadline_ms=50)
@@ -109,7 +109,7 @@ def native_batch(tmp_path, monkeypatch):
 def test_ready_batch_runs_original_step_order_and_per_record_ack(tmp_path, monkeypatch):
     with native_batch(tmp_path, monkeypatch) as (producer, consumer, commands, sockets):
         for command in commands:
-            consumer.worker.receive(command)
+            _send(consumer.worker, command)
         runner = consumer.worker._runner
         polls, original = [], runner.step
         def step(**kwargs):
@@ -122,7 +122,7 @@ def test_ready_batch_runs_original_step_order_and_per_record_ack(tmp_path, monke
         acks = [thaw_record_value(e.payload) for e in _events(consumer) if e.kind == 'ack']
         assert [a['delivery_id'] for a in acks] == [c['delivery_id'] for c in commands]
         for ack in acks:
-            producer.worker.receive(dict(ack, kind='ack'))
+            _send(producer.worker, dict(ack, kind='ack'))
         assert not producer.worker._runner._credits
         assert producer.worker._runner._peer._bytes == 0
 
@@ -144,7 +144,7 @@ def test_second_frame_failure_keeps_original_success_prefix_only(tmp_path, monke
                 return original(*args)
             monkeypatch.setattr(runner, '_push', push)
         for command in commands:
-            consumer.worker.receive(command)
+            _send(consumer.worker, command)
         with pytest.raises((DataflowError, ValueError)) as caught:
             runner._step_ready()
         assert ('checksum' if failure == 'digest' else 'duplicate' if failure == 'sequence'
@@ -159,10 +159,10 @@ def test_second_frame_failure_keeps_original_success_prefix_only(tmp_path, monke
 def test_ready_read_stops_before_cut_and_closes_slow_step_at_original_deadline(tmp_path, monkeypatch):
     with native_batch(tmp_path, monkeypatch) as (producer, consumer, commands, sockets):
         runner = consumer.worker._runner
-        consumer.worker.receive(commands[0])
-        consumer.worker.receive(commands[1])
+        _send(consumer.worker, commands[0])
+        _send(consumer.worker, commands[1])
         consumer.worker.request_cut(_cut(consumer))
-        consumer.worker.receive(commands[2])
+        _send(consumer.worker, commands[2])
         assert runner._ready_peer_commands() == commands[:2]
         original = runner._push
         def slow(*args):
@@ -187,7 +187,7 @@ def test_absent_or_invalid_hint_cannot_expand_the_consumer_window(tmp_path, monk
                 command['peer'].pop('max_batch_records')
             else:
                 command['peer']['max_batch_records'] = hint
-            consumer.worker.receive(command)
+            _send(consumer.worker, command)
         runner = consumer.worker._runner
         assert len(runner._ready_peer_commands()) <= 1
         runner._step_ready()

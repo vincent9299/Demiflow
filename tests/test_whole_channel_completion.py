@@ -155,7 +155,7 @@ def test_whole_channel_refs_bind_two_cuts_and_restore_the_same_ledgers(tmp_path)
             bound = json.loads(_read(store, projection['outgoing']))
             assert bound['cut_id'] == cut.cut_id and bound['work_id'] == completion.work_id
             assert bound['durable_deliveries'] == {delivery_id: delivery}
-            children = exchange.channel_material_refs(bound, media_type=STATE_MEDIA_TYPE)
+            children = exchange.channel_material_refs(bound, media_type=exchange.CHANNEL_STATE_MEDIA_V4)
             assert children == exchange.channel_material_refs(
                 facts['outgoing'], media_type=exchange.CHANNEL_COMPLETION_MEDIA)
             assert row_ref in children
