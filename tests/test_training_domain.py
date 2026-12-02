@@ -923,8 +923,37 @@ def _score_after_reference_quota_failure(tmp_path):
             schema = pa.schema([('x', pa.int64()), ('step', pa.int64())])
             (data.from_items([{'x':2}])).map_batches(fitted.select(steps=[1])).write(
                 LanceWriteSpec(scores, mode='create', schema=schema), mode='create').run()
-    with pytest.raises(FitConflict,match='reference quota'):
-        score(tmp_path/'limited',original)
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
+    from demiflow.execution.journal.dataflow_authority import DriverJournalService
+    hops = []
+    dispatch = DriverJournalService.dispatch_reply
+    handle = DataflowExecution._handle_event
+    def record(kind, event, payload):
+        assert len(hops) < 32
+        hops.append({'kind': kind, 'work_id': event.work_id,
+                     **{key: payload[key] for key in ('error_type', 'code', 'message')}})
+    def reply(service, event):
+        result = dispatch(service, event)
+        if event.kind == 'native_request' and result.status == 'error':
+            record('native_request', event, result.payload)
+        return result
+    def event(execution, value):
+        if value.kind == 'failure':
+            record('worker', value, value.payload)
+        return handle(execution, value)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(DriverJournalService, 'dispatch_reply', reply)
+        patch.setattr(DataflowExecution, '_handle_event', event)
+        with pytest.raises(FitConflict,match='reference quota') as failed:
+            score(tmp_path/'limited',original)
+    assert type(failed.value) is FitConflict
+    original_hops = [hop for hop in hops if 'reference quota' in hop['message']]
+    assert [hop['kind'] for hop in original_hops] == ['native_request', 'worker']
+    assert len({hop['work_id'] for hop in original_hops}) == 1
+    assert all(hop['error_type'] == 'demiflow.execution.journal.training_index.FitConflict'
+               and hop['code'] == 'INTERNAL_PROTOCOL' for hop in original_hops)
+    import json
+    (tmp_path/'fit-conflict-hops.json').write_text(json.dumps(original_hops, indent=2))
     (request, _), = provider.jobs.values()
     produced = TrainingIndex(original,readonly=True).read(request.instance_id)
     assert produced['state'] == 'published' and not Path(scores).exists()

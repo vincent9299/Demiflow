@@ -11,6 +11,7 @@ from demiflow.execution.contracts.recovery_contract import RecoveryContractError
 from demiflow.execution.contracts.errors import ExecutionBudgetExceeded
 from .operator_errors import OperatorFailureSpec, OperatorFailure, operator_failure_spec, operator_failure_data, is_unknown_operator_failure
 from .control_errors import RuntimeContractError, ServiceStopped, ModelServiceError, ModelServiceConfigurationError
+from .training import FitConflict
 
 _BUILTINS = {name: getattr(builtins, name) for name in (
     'ValueError', 'TypeError', 'KeyError', 'IndexError', 'LookupError', 'TimeoutError',
@@ -40,6 +41,9 @@ _BUDGET_TYPE = 'demiflow.execution.run_journal.ExecutionBudgetExceeded'
 _KNOWN[_BUDGET_TYPE] = ExecutionBudgetExceeded
 _KNOWN['demiflow.execution.recovery_contract.RecoveryContractError'] = RecoveryContractError
 _KNOWN['demiflow.execution.recovery_contract.UnresolvedCommit'] = UnresolvedCommit
+# This exact pure declaration keeps the original training caller/wire contract.
+# Its transaction authority remains in 15; unknown subclasses are not admitted.
+_KNOWN['demiflow.execution.journal.training_index.FitConflict'] = FitConflict
 # Stable public wire names for the original common control classes. Their
 # implementations contain no operator algorithms or service runtime imports.
 _KNOWN['demiflow.data.runtime_contract.RuntimeContractError'] = RuntimeContractError
