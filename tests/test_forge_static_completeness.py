@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from demiflow.data.flow_contract import field, scalar
+from demiflow.data.flow_contract import field, normalize_arguments, scalar, transfer_fields
 from demiflow.forge.development.check import register_flow
 from demiflow.forge.flow_check import FlowChecker
 from demiflow.forge.pipeline_check import check_project
@@ -123,6 +123,15 @@ def test_fully_typed_flow_is_unchanged(tmp_path, catalog):
     ("    return rows.map(keep).select_columns(['anything']).take(1)\n",
      ["read_table", "map", "project", "take"],
      [("map", "operator"), ("project", "schema"), ("take", "schema")]),
+    # Admissible arguments on unknown rows stay undecided, whatever the row turns out to hold.
+    ("    return rows.map(keep).sort('x').drop_columns(['x']).rename_columns({'y': 'z'}).take(1)\n",
+     ["read_table", "map", "sort", "drop", "rename", "take"],
+     [("map", "operator"), ("sort", "schema"), ("drop", "schema"), ("rename", "schema"), ("take", "schema")]),
+    ("    return rows.map(keep).join(rows.map(typed), on='x', how='left').take(1)\n",
+     ["read_table", "map", "map", "join", "take"],
+     [("map", "operator"), ("join", "schema"), ("take", "schema")]),
+    ("    return rows.map(keep, inputs={'x': 'x'}, output='y').take(1)\n",
+     ["read_table", "map", "take"], [("map", "operator"), ("take", "schema")]),
 ])
 def test_untyped_operator_is_recorded_and_the_whole_topology_is_reported(tmp_path, catalog, body, topology, marked):
     report = inspect(tmp_path, catalog, body)
@@ -158,6 +167,20 @@ def test_untyped_operator_is_recorded_and_the_whole_topology_is_reported(tmp_pat
     ("    total = rows.map(keep).count().take_all(max_rows=1, max_bytes=65536)[0]['count']\n"
      "    if total > 0:\n        rows = rows.limit(1)\n    return rows.take(1)\n",
      "FL-07", "Topology condition must be determined by bound configuration"),
+    # Argument rules of the native normalizer do not need the row, so they hold on an unknown one ...
+    ("    return rows.map(keep).map(scalar_op, inputs={'x': 'x'}, output='y', outputs={'a': 'b'}).take(1)\n",
+     "FL-06", "map accepts either output or outputs, not both"),
+    ("    return rows.map(keep).map(typed, output='y').take(1)\n",
+     "FL-06", "Whole-row map cannot bind output(s) without inputs"),
+    ("    return rows.map(keep).join(rows.map(keep), on='x', suffix=3).take(1)\n",
+     "FL-06", "join suffix must be a string"),
+    ("    return rows.map(keep).join(rows.map(keep), on='x', how='outer').take(1)\n",
+     "FL-06", "Invalid join type or key arity"),
+    ("    return rows.map(keep).map(scalar_op, inputs={'x': 'x'}, outputs={}).take(1)\n",
+     "FL-06", "outputs requires a declared record and a nonempty mapping"),
+    # ... and on the untyped operator's own node.
+    ("    return rows.map(keep, inputs={'x': 'x'}, output='y', outputs={'a': 'b'}).take(1)\n",
+     "FL-06", "map accepts either output or outputs, not both"),
 ])
 def test_known_violations_after_an_untyped_operator_are_still_rejected(tmp_path, catalog, body, rule, detail):
     report = inspect(tmp_path, catalog, body)
@@ -165,7 +188,8 @@ def test_known_violations_after_an_untyped_operator_are_still_rejected(tmp_path,
     # The decisive finding comes first; the unknown operator stays on record behind it.
     assert facts(report) == [(rule, "invalid", detail), UNTYPED]
     assert report["coverage"]["wiring"] == "invalid"
-    assert unproven(report)[0] == ("map", "operator")
+    # The untyped operator's node is marked unless the violation is on that node itself.
+    assert unproven(report)[:1] == ([("map", "operator")] if "map" in kinds(report) else [])
 
 
 def test_unconsumed_branch_after_an_untyped_operator_is_rejected(tmp_path, catalog):
@@ -273,6 +297,8 @@ def test_complete_flow_with_an_untyped_operator_still_registers(tmp_path):
      "    if total > 0:\n        rows = rows.limit(1)\n    return rows.take(1)\n",
      "FL-07", "Topology condition must be determined by bound configuration"),
     ("    return data.from_items([{'id': 1}]).map(keep).limit(-1).take(1)\n", "FL-03", "limit must be a nonnegative integer"),
+    ("    return data.from_items([{'id': 1}]).map(keep).map(keep, inputs={'row': 'id'}, output='y', outputs={'a': 'b'}).take(1)\n",
+     "FL-06", "map accepts either output or outputs, not both"),
 ])
 def test_incomplete_or_illegal_wiring_behind_an_untyped_operator_is_not_registered(tmp_path, body, rule, text):
     root = project(tmp_path / "illegal", body)
@@ -291,3 +317,52 @@ def test_unknown_api_behind_an_untyped_operator_keeps_the_entry_incomplete(tmp_p
     assert report["status"] == "incomplete" and report["entries"][0]["status"] == "incomplete", report
     with pytest.raises(ForgeError, match="verified native flow"):
         register_flow(root, "flows/main.py:run", params="configs/main.json")
+
+
+# ---- the argument rules belong to the native normalizer; field transfer applies the same rules ----------------
+
+MAP_DEFAULTS = dict(inputs={"x": "x"}, output=None, outputs=None)
+
+
+@pytest.mark.parametrize("arguments,detail", [
+    (dict(MAP_DEFAULTS, output="y", outputs={"a": "b"}), "map accepts either output or outputs, not both"),
+    (dict(MAP_DEFAULTS, output=""), "output must be a nonempty field"),
+    (dict(MAP_DEFAULTS, output=3), "output must be a nonempty field"),
+    (dict(MAP_DEFAULTS, outputs={}), "outputs requires a declared record and a nonempty mapping"),
+    (dict(MAP_DEFAULTS, outputs=["a"]), "outputs requires a declared record and a nonempty mapping"),
+    (dict(MAP_DEFAULTS, outputs={"a": ""}), "outputs destination must be a nonempty field"),
+    (dict(MAP_DEFAULTS, inputs=None, output="y"), "Whole-row map cannot bind output(s) without inputs"),
+    (dict(MAP_DEFAULTS, inputs=None, outputs={"a": "b"}), "Whole-row map cannot bind output(s) without inputs"),
+])
+def test_map_result_binding_is_refused_by_the_normalizer_and_by_field_transfer_alike(arguments, detail):
+    with pytest.raises(ValueError) as normalized:
+        normalize_arguments("map", "lazy", arguments)
+    assert str(normalized.value) == detail
+    record = {**scalar("record"), "fields": {"a": field(scalar("int"))}}
+    with pytest.raises(ValueError) as transferred:
+        transfer_fields("map", {"x": field(scalar("int"))}, arguments, returns=record)
+    assert str(transferred.value) == detail
+
+
+def test_admissible_map_result_bindings_pass_the_normalizer():
+    for arguments in (dict(MAP_DEFAULTS, output="y"), dict(MAP_DEFAULTS, outputs={"a": "b"}),
+                      dict(MAP_DEFAULTS), dict(MAP_DEFAULTS, inputs=None)):
+        assert normalize_arguments("map", "lazy", arguments)["row_result"] == "mapping"
+
+
+@pytest.mark.parametrize("extra,detail", [
+    (dict(suffix=3), "join suffix must be a string"),
+    (dict(chunk_bytes=0), "join chunk_bytes must be positive; it is not a native RSS budget"),
+    (dict(how="outer"), "Invalid join type or key arity"),
+    (dict(right_on=["a", "b"]), "Invalid join type or key arity"),
+])
+def test_join_options_are_refused_by_the_normalizer_before_any_field_is_read(extra, detail):
+    arguments = {**dict(on="x", right_on=None, how="inner"), **extra}
+    with pytest.raises(ValueError) as normalized:
+        normalize_arguments("join", "lazy", arguments)
+    assert str(normalized.value) == detail
+    # Field transfer gives the same refusal even when neither side has the key.
+    with pytest.raises(ValueError) as transferred:
+        transfer_fields("join", {}, dict(arguments, right_on=arguments["right_on"] or "x"), other={})
+    assert str(transferred.value) == detail
+    assert normalize_arguments("join", "lazy", dict(on="x", right_on=None, how="left"))["on"] == ["x"]

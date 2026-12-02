@@ -186,6 +186,50 @@ def normalize_stream_parameters(arguments, *, batch=False, effective=True):
     return result
 
 
+def map_output_arguments(arguments):
+    """How a map binds its result. These rules never depend on the input row."""
+    output, outputs = arguments.get("output"), arguments.get("outputs")
+    if arguments.get("inputs") is None:
+        if output is not None or outputs is not None:
+            raise ValueError("Whole-row map cannot bind output(s) without inputs")
+        return
+    if output is not None and outputs is not None:
+        raise ValueError("map accepts either output or outputs, not both")
+    if output is not None and (type(output) is not str or not output):
+        raise ValueError("output must be a nonempty field")
+    if outputs is not None:
+        if not isinstance(outputs, dict) or not outputs:
+            raise ValueError("outputs requires a declared record and a nonempty mapping")
+        if any(type(target) is not str or not target for target in outputs.values()):
+            raise ValueError("outputs destination must be a nonempty field")
+
+
+def join_arguments(arguments):
+    """Join options and key arity, before any field of either side is consulted."""
+    if (
+        type(arguments.get("chunk_bytes", 1)) is not int
+        or arguments.get("chunk_bytes", 1) < 1
+    ):
+        raise ValueError(
+            "join chunk_bytes must be positive; it is not a native RSS budget"
+        )
+    if type(arguments.get("suffix", "_right")) is not str:
+        raise ValueError("join suffix must be a string")
+    left = arguments["on"]
+    right = arguments.get("right_on") or left
+    left, right = [left] if isinstance(left, str) else left, (
+        [right] if isinstance(right, str) else right
+    )
+    how = arguments.get("how", "inner")
+    if (
+        how not in {"inner", "left", "semi", "anti"}
+        or len(left) != len(right)
+        or not left
+    ):
+        raise ValueError("Invalid join type or key arity")
+    return left, right, how
+
+
 def normalize_arguments(kind, execution, arguments):
     """Pure native normalization; managed resource admission is separate."""
     result = dict(arguments)
@@ -247,6 +291,9 @@ def normalize_arguments(kind, execution, arguments):
         for name in ("on", "right_on"):
             keys = result.get(name) or result["on"]
             result[name] = [keys] if isinstance(keys, str) else list(keys)
+        join_arguments(result)
+    if kind == "map":
+        map_output_arguments(result)
     if kind == 'reduce':
         result['fn_kwargs'] = dict(result.get('fn_kwargs') or {})
         keys = result['on']
@@ -548,29 +595,16 @@ def transfer_fields(kind, schema, arguments, *, returns=None, other=None):
     """Apply native field semantics to declarations, never to candidate rows."""
     result = copy.deepcopy(schema)
     if kind == "map":
+        map_output_arguments(arguments)
         if arguments.get("inputs") is None:
-            if (
-                arguments.get("output") is not None
-                or arguments.get("outputs") is not None
-            ):
-                raise ValueError("Whole-row map cannot bind output(s) without inputs")
             if returns is None or returns["kind"] != "record":
                 raise ValueError("Whole-row map requires a declared record return")
             return copy.deepcopy(returns["fields"])
         output, outputs = arguments.get("output"), arguments.get("outputs")
-        if output is not None and outputs is not None:
-            raise ValueError("map accepts either output or outputs, not both")
         if output is not None:
-            if type(output) is not str or not output:
-                raise ValueError("output must be a nonempty field")
             result[output] = field(returns)
         elif outputs is not None:
-            if (
-                returns is None
-                or returns["kind"] != "record"
-                or not isinstance(outputs, dict)
-                or not outputs
-            ):
+            if returns is None or returns["kind"] != "record":
                 raise ValueError(
                     "outputs requires a declared record and a nonempty mapping"
                 )
@@ -578,8 +612,6 @@ def transfer_fields(kind, schema, arguments, *, returns=None, other=None):
                 actual = returns["fields"].get(key)
                 if not actual or not actual["required"]:
                     raise ValueError(f"Result key {key!r} must exist")
-                if type(target) is not str or not target:
-                    raise ValueError("outputs destination must be a nonempty field")
                 result[target] = copy.deepcopy(actual)
         else:
             if returns is None or returns['kind'] != 'record':
@@ -589,29 +621,9 @@ def transfer_fields(kind, schema, arguments, *, returns=None, other=None):
         if returns != scalar("bool"):
             raise ValueError("filter must declare a non-null bool return")
     elif kind == "join":
-        if (
-            type(arguments.get("chunk_bytes", 1)) is not int
-            or arguments.get("chunk_bytes", 1) < 1
-        ):
-            raise ValueError(
-                "join chunk_bytes must be positive; it is not a native RSS budget"
-            )
-        if type(arguments.get("suffix", "_right")) is not str:
-            raise ValueError("join suffix must be a string")
-        left = arguments["on"]
-        right = arguments.get("right_on") or left
-        left, right = [left] if isinstance(left, str) else left, (
-            [right] if isinstance(right, str) else right
-        )
+        left, right, how = join_arguments(arguments)
         require_fields(schema, left)
         require_fields(other, right)
-        how = arguments.get("how", "inner")
-        if (
-            how not in {"inner", "left", "semi", "anti"}
-            or len(left) != len(right)
-            or not left
-        ):
-            raise ValueError("Invalid join type or key arity")
         for a, b in zip(left, right):
             ta, tb = dict(schema[a]["type"], nullable=False), dict(
                 other[b]["type"], nullable=False
