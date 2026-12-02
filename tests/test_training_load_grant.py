@@ -1,5 +1,6 @@
 """Original sealed payload requirements are admitted before a managed process starts."""
 from dataclasses import replace
+import hashlib
 import json
 
 import cloudpickle
@@ -30,7 +31,9 @@ def test_passive_payload_extent_uses_original_pin_without_loading_business(tmp_p
     with store_fixture(tmp_path) as (_, store, _):
         payload = store.put(iter((raw,)), max_bytes=len(raw), media_type=PAYLOAD_MEDIA)
         pin = {'original': 'code-pin'}
-        manifest = dict(schema=PROGRAM_SCHEMA, kind='callable', occurrence_id='trainer',
+        # A sealed program manifest names its occurrence by the original sha256 identity.
+        occurrence = hashlib.sha256(b'trainer').hexdigest()
+        manifest = dict(schema=PROGRAM_SCHEMA, kind='callable', occurrence_id=occurrence,
                         code_identity=pin, payload_ref=artifact_reference_fields(payload))
         packed = document(manifest)
         ref = store.put(iter((packed,)), max_bytes=len(packed), media_type=PROGRAM_MEDIA)

@@ -357,9 +357,12 @@ def test_fit_observation_is_attempt_scoped_and_read_only(tmp_path):
     journal_path = tmp_path/'run'/'run.sqlite'
     before=journal_path.read_bytes()
     with read_run(journal_path.parent) as reader:
-        rows = [next(reader.observation_rows(n, action_id='train', limit=1)) for n in (1,2)]
-        assert [r['state'] for r in rows] == ['running','succeeded']
-        assert 'producer_commit' in {e['resource'] for e in rows[1]['evidence']}
+        # 9f01e849 retired node report writers: neither attempt writes diagnostic rows.
+        assert [list(reader.observation_rows(n, action_id='train', limit=1)) for n in (1, 2)] == [[], []]
+        # The read-only attempt facts are the confirmed model manifest of the one submitted job.
+        model, = reader.published_models()
+        assert model['action_id'] == 'train' and model['final_step'] == 3
+    # Reading never writes the journal, and resume reused the single original submission.
     assert journal_path.read_bytes() == before and len(provider.sends) == 1
 
 
@@ -530,7 +533,8 @@ def _concurrent_dataset_driver(root, run_name):
     with RunContext.start(root/run_name, training=TrainingDeployment('project',binding,SharedTransport())):
         prediction = (data.from_items([{'x':1}])).map_batches(data.read_lance(str(root/'inputs.lance'),version=1).fit(
             recipe=recipe()).select(steps=[1,3]))
-        assert prediction.count() == 2
+        # count is an in-graph aggregate; its single row is read by an actual bounded take.
+        assert prediction.count().take_all(max_rows=1, max_bytes=4096) == [{'count': 2}]
 
 
 def test_two_live_dataset_drivers_submit_one_actual_job(tmp_path):
@@ -576,13 +580,18 @@ def test_two_live_dataset_drivers_submit_one_actual_job(tmp_path):
     _,binding = setup_request(tmp_path)
     row = TrainingIndex(binding).read(routes[0]['instance'])
     assert row['state'] == 'published' and row['request_key'] == keys[0]
-    states = []
+    # 9f01e849 retired node report rows. The owner is the run named by the one
+    # index row; the other driver reused it. Both read the same confirmed manifest.
+    from demiflow.execution.journal.run_journal import RunJournal
+    run_ids = [RunJournal(tmp_path/name).recovery_identity()['run_id'] for name in names]
+    assert run_ids.count(row['run_id']) == 1
+    digests = []
     for name in names:
         with read_run(tmp_path/name) as reader:
-            matches = list(reader.observation_rows(1,action_id=row['action'],node_id=row['occurrence'],limit=1))
-            assert len(matches)==1
-            states.append(matches[0]['state'])
-    assert set(states) == {'succeeded','reused'}
+            assert list(reader.observation_rows(1,action_id=row['action'],node_id=row['occurrence'],limit=1)) == []
+            model, = reader.published_models()
+            digests.append(model['manifest_digest'])
+    assert digests == [row['manifest_digest']] * 2
 
 
 def test_stopped_candidate_before_election_does_not_acquire_or_dispatch(tmp_path,monkeypatch):
@@ -909,8 +918,11 @@ def _score_after_reference_quota_failure(tmp_path):
     def score(directory, binding):
         with RunContext.start(directory,training=DeploymentWithHooks('project',binding,provider)):
             fitted = data.read_lance(source,version=1).fit(recipe=recipe())
-            (data.from_items([{'x':2}])).map_batches(fitted.select(steps=[1])).write_lance(
-                scores,mode='create')
+            # The retired write_lance helper is the original native WriteOp: write(...).run().
+            from demiflow.lance.model import LanceWriteSpec
+            schema = pa.schema([('x', pa.int64()), ('step', pa.int64())])
+            (data.from_items([{'x':2}])).map_batches(fitted.select(steps=[1])).write(
+                LanceWriteSpec(scores, mode='create', schema=schema), mode='create').run()
     with pytest.raises(FitConflict,match='reference quota'):
         score(tmp_path/'limited',original)
     (request, _), = provider.jobs.values()

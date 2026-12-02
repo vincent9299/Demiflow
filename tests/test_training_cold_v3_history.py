@@ -119,7 +119,8 @@ with scope as run:
         data.range(48).map(observed()).write_datasink(ObservedSink())
         rows = []
     else:
-        rows = data.range(24).take_all(max_rows=128, max_bytes=65536)
+        # The published SDK's own take_all signature; current limit arguments do not exist there.
+        rows = data.range(24).take_all()
     (root/'result.json').write_text(json.dumps(rows))
 """
 
@@ -144,7 +145,8 @@ def test_published_v3_engine_cut_reads_and_original_version_resumes(old_sdk, tmp
     assert before['schema'] == 'demiflow.dataflow_seal.v3'
     assert journal.execution_commit(interrupted['commit'])['status'] == 'checkpoint_committed'
     loaded = load_sealed_plan(directory, action, version='v3')
-    assert loaded['graph'].dag_id == before['dag_id'] and loaded['physical'].plan_id == before['plan_id']
+    # The native v3 reader returns the original read-only projection, not a current execution DTO.
+    assert loaded['graph'].dag_id == before['dag_id'] and loaded['physical']['plan_id'] == before['plan_id']
     # The current reader still reads original facts. Cross-version program
     # identity substitution is retired; the original runtime owns its resume.
     resumed = invoke(old_sdk, 'resume')
