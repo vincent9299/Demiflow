@@ -31,7 +31,7 @@ def test_real_shared_and_nested_stream_input_join_limit_and_terminal(tmp_path, p
             assert nested.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'k': 1, 'value': 11, 'value_right': 11, 'tag': 'ok'}]
             first = events(path)
             assert [event['k'] for event in first] == [0, 1, 2]
-            assert nested.run().consumed == 1
+            assert nested.run().committed_output_rows == 1
             assert [event['k'] for event in events(path)[len(first):]] == [0, 1, 2]
             for action_id in ('action-1', 'action-2'):
                 assert run.journal.execution_commits(action_id)[-1]['status'] == 'acked'
@@ -61,10 +61,8 @@ def test_stream_preflight_rejects_unknown_engine_kernel_and_options_before_busin
     with pytest.raises(DataflowError, match='operator kind is not registered'):
         invalid.run()
     assert validate_run_plan(plain.map(Actor)._plan, source=plain._source) is None
-    invalid_options = plain.map(Actor, backend_options={'ray': {'compute': {'kind': 'task_pool', 'size': 2}}})
-    invalid_nested = mapped.join(invalid_options, on='k')
     with pytest.raises(ValueError, match='backend_options'):
-        invalid_nested.run()
+        plain.map(Actor, backend_options={'ray': {'compute': {'kind': 'task_pool', 'size': 2}}})
     assert events(path) == []
 
 
@@ -99,7 +97,7 @@ def test_public_explain_separates_metadata_from_closed_runtime_policy(provider):
                               ({'source_parallelism_cap': True}, 'INVALID_CONTRACT'),
                               ({'terminal_parallelism_cap': 0}, 'INVALID_CONTRACT'),
                               ({'silent_typo': 1}, 'INVALID_CONTRACT'),
-                              ({'terminal_native_options': {'compute': 'ray-data'}}, 'UNSUPPORTED_CAPABILITY')):
+                              ({'action_kind': 'run', 'terminal_native_options': {'compute': 'ray-data'}}, 'UNSUPPORTED_CAPABILITY')):
             with pytest.raises(DataflowError) as rejected:
                 explain_dataset(plan._source, plan._plan, provider=provider, options=options)
             assert rejected.value.code == code

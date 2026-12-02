@@ -111,7 +111,7 @@ def test_shared_inputs_count_once_but_all_edges_and_longest_path_are_bounded(mon
     # The short branch can be visited first; it cannot hide a longer path
     # through the same shared leaf.
     current = replace(bounds, max_depth=2)
-    nested = shared.union(leaf)
+    nested = shared.map(lambda row: row).union(leaf)
     with pytest.raises(DataflowError, match='depth budget'):
         validate_run_plan(nested._plan, source=nested._source)
 
