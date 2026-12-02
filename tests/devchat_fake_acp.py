@@ -1,5 +1,13 @@
-"""ACP lifecycle fault fixture; no model or credential access."""
+"""ACP lifecycle fault fixture; no model or credential access.
+
+Like DeepSeek Harness, a resumed session is held by one connection at a time: another connection that resumes it
+while the holder runs is refused with "already owned by an active write handle"; session/close or the holder's exit
+releases it. The holders are recorded under DSH_HOME, where the Harness keeps its sessions; every process of one
+development session shares it.
+"""
+import atexit
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -8,6 +16,36 @@ import time
 root = None
 prompt_id = None
 fail_close = False
+OWNERS = Path(os.environ.get('DSH_HOME') or Path.home()) / 'acp-owners'
+held = set()
+
+
+def holder(session):
+    try:
+        pid = int((OWNERS / session).read_text())
+        os.kill(pid, 0)
+    except (OSError, ValueError):
+        return None
+    return pid
+
+
+def hold(session):
+    OWNERS.mkdir(exist_ok=True)
+    other = holder(session)
+    if other is not None and other != os.getpid():
+        return False
+    (OWNERS / session).write_text(str(os.getpid()))
+    held.add(session)
+    return True
+
+
+def release(session):
+    if session in held and holder(session) == os.getpid():
+        (OWNERS / session).unlink(missing_ok=True)
+    held.discard(session)
+
+
+atexit.register(lambda: [release(session) for session in list(held)])
 
 
 def send(value):
@@ -21,8 +59,12 @@ for line in sys.stdin:
         result = dict(protocolVersion=1, agentInfo=dict(name='demiflow-deepseek-compaction' if 'devchat-compact' in sys.argv else 'deepseek-harness-acp'),
                       agentCapabilities=dict(sessionCapabilities=dict(resume={}, close={})))
     elif method in {'session/new', 'session/resume'}:
+        if method == 'session/resume' and not hold(params['sessionId']):
+            send(dict(id=value['id'], error=dict(code=-32603, message=f'session "{params["sessionId"]}" is already '
+                                                                      'owned by an active write handle')))
+            continue
         root = Path(params['cwd'])
-        servers = params['mcpServers']
+        servers = params.get('mcpServers', [])
         result = dict(sessionId='acp-fixture', configOptions=[dict(id='model', currentValue='["deepseek-official","fixture"]')])
     elif method == 'session/compact':
         if (root/'compact-fail').exists():
@@ -90,6 +132,7 @@ for line in sys.stdin:
         if fail_close:
             send(dict(id=value['id'], error=dict(code=-32603, message='injected close failure')))
             continue
+        release(params.get('sessionId'))
         result = {}
     else:
         continue

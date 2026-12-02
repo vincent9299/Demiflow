@@ -323,6 +323,7 @@ class _ManagedAgentSession(ManagedSession):
         self._timed_out = threading.Event()
         self._terminated_processes = False
         self._closed = False
+        self._author_released = False  # the native session was handed to an out-of-process compaction
         self._cleanup_status: CleanupStatus = 'active'
         self._session_id: str | None = options.resume_session_id
         self._model_name: str = str(launch_spec.model or config.get('model') or '')
@@ -378,7 +379,8 @@ class _ManagedAgentSession(ManagedSession):
 
     @property
     def alive(self) -> bool:
-        return not self._closed and self._supervisor.is_alive() and self._process.poll() is None
+        return (not self._closed and not self._author_released and self._supervisor.is_alive()
+                and self._process.poll() is None)
 
     def update_bridge_handlers(self, handlers: dict[str, Callable[..., Any]] | None) -> None:
         mapping = dict(handlers or {})
@@ -390,7 +392,7 @@ class _ManagedAgentSession(ManagedSession):
             })
 
     def is_compatible(self, options: SessionOptions) -> bool:
-        if self._closed or self._terminated_processes:
+        if self._closed or self._terminated_processes or self._author_released:
             return False
         if not self._supervisor.is_alive():
             return False
@@ -512,6 +514,9 @@ class _ManagedAgentSession(ManagedSession):
     ) -> TurnResult:
         if self._closed or self._terminated_processes:
             raise ForgeError('Managed session is closed or already terminated', code='conflict')
+        if self._author_released:
+            raise ForgeError('Managed session handed its native session to a compaction; open a new session',
+                             code='conflict')
         if not self._turn_lock.acquire(blocking=False):
             raise ForgeError('Managed session already has an active turn', code='busy')
 
@@ -672,7 +677,8 @@ class _ManagedAgentSession(ManagedSession):
         )
 
     def steer(self, text: str) -> bool:
-        if self._closed or self._terminated_processes or not self._adapter.capabilities.supports_steer:
+        if (self._closed or self._terminated_processes or self._author_released
+                or not self._adapter.capabilities.supports_steer):
             return False
         return bool(self._driver.steer(text))
 
@@ -695,6 +701,7 @@ class _ManagedAgentSession(ManagedSession):
         sid = self.session_id
         if not sid:
             raise ForgeError('Cannot compact session before native session_id is bound', code='conflict')
+        self._release_author()
 
         def _launch_compact(command: list[str], env: dict[str, str] | None = None, cwd: Path | str | None = None) -> SupervisedProcess:
             c_env = dict(env or self._launch_spec.env)
@@ -731,6 +738,24 @@ class _ManagedAgentSession(ManagedSession):
         finally:
             if self._model_channel is not None:
                 self._model_channel.park_idle()
+
+    def _release_author(self) -> None:
+        """Hand the native session to an out-of-process operation on the saved session (compaction).
+
+        Native compaction runs in its own process and resumes the saved session, while this handle's author
+        connection resumed it when the handle opened. A provider may let only one connection hold a session (DeepSeek
+        Harness refuses the second with "already owned by an active write handle"), so the author connection closes its
+        session first and its process is given a moment to exit. The handle then sends no further turns; hosts close it
+        after a compaction as before, which reaps what is left.
+        """
+        self._author_released = True
+        try:
+            self._driver.close()
+        except Exception:
+            pass
+        until = time.monotonic() + 5.0
+        while self._process.poll() is None and time.monotonic() < until:
+            time.sleep(0.05)
 
     def approve(self, request_id: str, decision: dict[str, Any]) -> None:
         if self._closed:
