@@ -167,21 +167,62 @@ def test_empty_skipped_and_budget_exhausted_do_not_start(managed):
 def test_start_failure_aborts_even_with_error_column(managed, monkeypatch, failure):
     _, node, processes, _, port, _ = managed
     listener = None
+    launched = managed[0].root / 'exit-child-started'
     if failure == 'occupied':
         listener = socket.socket(); listener.bind(('127.0.0.1', port)); listener.listen()
         pattern = 'occupied'
     else:
-        command = '# '+str(managed[0].root/'server.py')+'\n'+('raise SystemExit(3)' if failure == 'exit' else 'import time; time.sleep(60)')
+        exit_command = ('with open('+repr(str(launched))+", 'w') as marker:\n"
+                        "    marker.write('started')\nraise SystemExit(3)")
+        command = '# '+str(managed[0].root/'server.py')+'\n'+(exit_command if failure == 'exit' else 'import time; time.sleep(60)')
         monkeypatch.setattr(vllm, '_service_command', lambda *_: ([sys.executable, '-S', '-c', command], os.environ.copy()))
         managed[0]._config['startup_timeout_s'] = .15
-        pattern = 'exited' if failure == 'exit' else 'timed out'
+        pattern = None if failure == 'exit' else 'timed out'
     try:
-        with pytest.raises(ModelServiceError, match=pattern):
+        with pytest.raises(ModelServiceError, match=pattern) as caught:
             node(error_output='error').materialize()
+        if failure == 'exit':
+            # Native startup includes the real guardian bootstrap. A deadline
+            # before the command was launched is not a child exit observation.
+            if launched.exists():
+                assert launched.read_text() == 'started'
+                assert 'exited (3)' in str(caught.value)
+            else:
+                assert 'readiness timed out' in str(caught.value)
     finally:
         if listener: listener.close()
     assert len(processes) == (0 if failure == 'occupied' else 1)
     if processes: assert_reaped(processes)
+
+
+def test_direct_service_exit_uses_same_deadline_and_actual_child_status(managed):
+    from demiflow.services.http import ManagedHTTPService
+
+    spec, _, processes, _, port, _ = managed
+    launched = spec.root / 'direct-exit-child-started'
+    command = ('# '+str(spec.root/'server.py')+'\nwith open('
+               +repr(str(launched))+", 'w') as marker:\n"
+               "    marker.write('started')\nraise SystemExit(3)")
+    service = ManagedHTTPService([sys.executable, '-S', '-c', command],
+        base_url=f'http://127.0.0.1:{port}/v1', root=spec.root,
+        log_path=spec.root/'direct-exit.log', startup_timeout_s=.15,
+        shutdown_timeout_s=.1, poll_interval_s=.01)
+
+    async def run():
+        owner = service.bind()
+        try:
+            with pytest.raises(ModelServiceError, match=r'exited \(3\)'):
+                await owner.ensure_ready()
+        finally:
+            await owner.aclose()
+        assert owner._process is None
+
+    asyncio.run(run())
+    assert launched.read_text() == 'started'
+    assert len(processes) == 1
+    assert_reaped(processes)
+    with socket.socket() as probe:
+        probe.bind(('127.0.0.1', port))
 
 
 def test_downstream_failure_releases_and_logging_cannot_prevent_cleanup(managed):
