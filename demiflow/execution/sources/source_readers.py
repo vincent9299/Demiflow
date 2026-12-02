@@ -713,6 +713,8 @@ class FileReader(_BaseReader):
             raise DataflowError('INVALID_CONTRACT', 'Empty file split differs from its sealed range')
         self._file_start, self._file_index, self._record_index = start, offset, ordinal
         self._file_stop = min(count, start + 1)
+        self._binary_fact = ((files[start].get('size'), files[start].get('sha256'))
+                             if self._format == 'binary_files' and start < count else None)
         if (not empty and not start < count or not start <= offset <= self._file_stop
                 or offset == self._file_stop and ordinal
                 or self._eoi and offset != self._file_stop):
@@ -816,18 +818,8 @@ class FileReader(_BaseReader):
                     lines.close()
             return
         if fmt == "binary_files":
-            include_paths = bool(options.get("include_paths", False))
-            with open(path, 'rb') as stream:
-                import os
-                size = os.fstat(stream.fileno()).st_size
-                # The bytes leaf is allocated by read(); admit it beforehand.
-                self._admit_decode(sys.getsizeof(b'') + min(size, maximum) + 1)
-                data = stream.read(maximum + 1)
-            if len(data) > maximum:
-                raise DataflowError('BUDGET_EXCEEDED', 'Binary file exceeds max_row_bytes')
-            box = [{'bytes': data, **({'path': display_path} if include_paths else {})}]
-            del data
-            yield box.pop()
+            from .binary_rows import read_binary_row
+            yield read_binary_row(self, path, display_path=display_path, chunk=chunk)
             return
         if fmt == "csv":
             if any(options.get(key) is not None for key in

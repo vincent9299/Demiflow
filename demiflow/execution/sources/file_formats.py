@@ -240,12 +240,35 @@ def json_items(stream, prefix, *, max_bytes, chunk, admit, hold, check_stop):
     token_size = 0
     in_string = escape = False
     skeleton = bytearray()
-    held = 0
+    data = b''
+
+    def retained():
+        # Include every suspended Python container, all retained paths/keys,
+        # and the validator's outstanding token/container state. Aliases may
+        # be counted twice conservatively; none disappear at a selected yield.
+        structural = (sys.getsizeof(frames) + sys.getsizeof(paths) + sys.getsizeof(top)
+            + sum(sys.getsizeof(frame) + (sys.getsizeof(frame[2]) if type(frame[2]) is str else 0)
+                  for frame in frames)
+            + sum(sys.getsizeof(path) for path in paths if type(path) is str))
+        return (structural + sys.getsizeof(data) + sys.getsizeof(token_bytes)
+            + sys.getsizeof(skeleton) + (sys.getsizeof(capture) if capture is not None else 0)
+            + 256 * (len(frames) + 1) + 5 * token_size + 4 * _STR_HEADER)
+
+    def publish():
+        hold(retained())
+
+    def extend(buffer, piece):
+        # Admit bytearray's old backing, new capacity and transient input before
+        # any growth. The next read also admits a full chunk for slicing.
+        admit(retained() + 2 * (len(buffer) + len(piece)) + 256 + len(piece))
+        buffer.extend(piece)
 
     def push():
         nonlocal skeleton
         if skeleton:
-            admit(held + 2 * len(skeleton) + 5 * token_size + 4 * _STR_HEADER)
+            # Complete tokens can also be decoded during send(), after the
+            # scanner has reset token_size; reserve their text conversion too.
+            admit(retained() + 6 * len(skeleton) + 4 * _STR_HEADER)
             validator.send(bytes(skeleton))
             skeleton = bytearray()
 
@@ -267,6 +290,8 @@ def json_items(stream, prefix, *, max_bytes, chunk, admit, hold, check_stop):
         # ijson yajl2 prefixes: array members append '.item' unless their
         # array's prefix is empty; object members of a nested object always
         # append '.' + key (keeping empty keys), top-level ones are the key.
+        # Prefix concatenation is a real allocation even on unmatched paths.
+        admit(retained() + 2 * _str_bytes(len(paths[-1]) + 1 + (4 if kind == 'a' else len(component))))
         if kind == 'a':
             return 'item' if paths[-1] == '' else paths[-1] + '.item'
         return component if len(frames) == 1 else paths[-1] + '.' + component
@@ -276,37 +301,27 @@ def json_items(stream, prefix, *, max_bytes, chunk, admit, hold, check_stop):
         set_expectation('e')
 
     def emit():
-        nonlocal capture, held
-        raw = capture
-        capture = None
-        # Until the consumer resumes, only the current raw chunk stays held.
-        held = _BYTES_HEADER + chunk
-        hold(held)
-        # Selected UTF-8 span, its decoded text and the parsed tree.
-        text_admit = lambda peak: admit(peak + sys.getsizeof(raw))
+        nonlocal capture
         from demiflow.execution.contracts.record_codec import raw_workspace
-        text_admit(raw_workspace(raw, typed=False))
-        value = _loads_like_ijson(raw)
-        del raw
-        skeleton.extend(b'null')
+        # The selected raw span and complete scanner state coexist with its
+        # decoded value. Parsing does not retire outer frames or the read chunk.
+        extend(skeleton, b'null')
+        admit(retained() + raw_workspace(capture, typed=False))
+        value = _loads_like_ijson(capture)
+        capture = None
+        publish()
         return value
 
-    def grow_capture(data):
-        nonlocal held
-        size = len(capture) + len(data)
-        if size > max_bytes:
+    def grow_capture(piece):
+        if len(capture) + len(piece) > max_bytes:
             _budget('JSON item exceeds max_row_bytes')
-        # bytearray growth may over-allocate once before the copy completes.
-        # The current raw chunk and pending skeleton coexist with it.
-        admit(2 * size + 2 * _BYTES_HEADER + chunk + len(skeleton))
-        capture.extend(data)
-        held = sys.getsizeof(capture)
-        hold(held)
+        extend(capture, piece)
+        publish()
 
     try:
         while True:
             check_stop()
-            admit(held + _BYTES_HEADER + chunk + 2 * len(skeleton) + 5 * token_size)
+            admit(retained() + 2 * (_BYTES_HEADER + chunk))
             data = stream.read(chunk)
             if not data:
                 break
@@ -340,8 +355,8 @@ def json_items(stream, prefix, *, max_bytes, chunk, admit, hold, check_stop):
                         if token_size > max_bytes:
                             _budget('JSON token exceeds max_row_bytes')
                         if token == 'key' and token_size <= key_limit:
-                            token_bytes.extend(piece)
-                        skeleton.extend(piece)
+                            extend(token_bytes, piece)
+                        extend(skeleton, piece)
                     del piece
                     if not in_string:
                         if capture is not None:
@@ -351,11 +366,14 @@ def json_items(stream, prefix, *, max_bytes, chunk, admit, hold, check_stop):
                         else:
                             if token == 'key':
                                 if token_size <= key_limit:
-                                    name = _loads_like_ijson(bytes(token_bytes))
+                                    from demiflow.execution.contracts.record_codec import raw_workspace
+                                    admit(retained() + raw_workspace(token_bytes, typed=False))
+                                    name = _loads_like_ijson(token_bytes)
                                 else:
                                     name = _NOMATCH
                                 frames[-1][2] = name
                                 frames[-1][1] = 'c'
+                                del name
                             else:
                                 finish_value()
                             token, token_size = None, 0
@@ -371,7 +389,8 @@ def json_items(stream, prefix, *, max_bytes, chunk, admit, hold, check_stop):
                     if capture is not None:
                         grow_capture(piece)
                     else:
-                        skeleton.extend(piece)
+                        extend(skeleton, piece)
+                    del piece
                     pos = stop
                     if pos == end:
                         break
@@ -388,7 +407,7 @@ def json_items(stream, prefix, *, max_bytes, chunk, admit, hold, check_stop):
                     if capture is not None:
                         grow_capture(data[pos:stop])
                     else:
-                        skeleton.extend(data[pos:stop])
+                        extend(skeleton, data[pos:stop])
                     pos = stop
                     continue
                 expect = expectation()
@@ -397,27 +416,34 @@ def json_items(stream, prefix, *, max_bytes, chunk, admit, hold, check_stop):
                         and not (byte == 0x22 and frames and frames[-1][1] == 'k')):
                     selected = value_prefix()
                     if selected is not _NOMATCH and selected == prefix:
+                        admit(retained() + sys.getsizeof(bytearray()))
                         capture = bytearray()
                         capture_depth = len(frames)
-                        held = 0
+                    del selected
                 if byte in b'{[':
                     kind = 'o' if byte == 0x7b else 'a'
                     # Inside a selected value the path is irrelevant: the
                     # selected span ends when its own container closes.
                     opened = value_prefix() if capture is None else _NOMATCH
+                    # Match the existing raw JSON codec's finite depth bound,
+                    # including unmatched outer containers, before stack growth.
+                    if len(frames) >= 128:
+                        _budget('JSON structure exceeds codec depth bound')
+                    admit(retained() + 512 + (sys.getsizeof(opened) if type(opened) is str else 0))
                     frames.append([kind, 'k' if kind == 'o' else 'v', None])
                     paths.append(opened)
+                    del opened
                     if capture is not None:
                         grow_capture(data[pos:pos + 1])
                     else:
-                        skeleton.append(byte)
+                        extend(skeleton, bytes((byte,)))
                     pos += 1
                     continue
                 if byte in b']}':
                     if capture is not None:
                         grow_capture(data[pos:pos + 1])
                     else:
-                        skeleton.append(byte)
+                        extend(skeleton, bytes((byte,)))
                     pos += 1
                     if frames:
                         frames.pop()
@@ -434,7 +460,7 @@ def json_items(stream, prefix, *, max_bytes, chunk, admit, hold, check_stop):
                     if capture is not None:
                         grow_capture(data[pos:pos + 1])
                     else:
-                        skeleton.append(byte)
+                        extend(skeleton, bytes((byte,)))
                     pos += 1
                     continue
                 if byte == 0x3a:  # ':'
@@ -443,7 +469,7 @@ def json_items(stream, prefix, *, max_bytes, chunk, admit, hold, check_stop):
                     if capture is not None:
                         grow_capture(data[pos:pos + 1])
                     else:
-                        skeleton.append(byte)
+                        extend(skeleton, bytes((byte,)))
                     pos += 1
                     continue
                 if byte == 0x22:
@@ -454,18 +480,16 @@ def json_items(stream, prefix, *, max_bytes, chunk, admit, hold, check_stop):
                         token_size = 1
                         token_bytes.clear()
                         if token == 'key':
-                            token_bytes.append(byte)
-                        skeleton.append(byte)
+                            extend(token_bytes, bytes((byte,)))
+                        extend(skeleton, bytes((byte,)))
                     else:
                         grow_capture(data[pos:pos + 1])
                     pos += 1
                     continue
                 token, token_size = 'atom', 0
-            del data
+            data = b''
             push()
-            if capture is None:
-                held = 0
-                hold(0)
+            publish()
         if token == 'atom':
             if capture is not None and len(frames) == capture_depth:
                 yield emit()
@@ -475,8 +499,22 @@ def json_items(stream, prefix, *, max_bytes, chunk, admit, hold, check_stop):
         push()
         validator.close()
     finally:
-        hold(0)
-        capture = None
+        # Explicitly terminate validator/sink as well as scanner state when the
+        # consumer closes while suspended at a selected row.
+        error = sys.exception()
+        try:
+            validator.close()
+        except BaseException as cleanup:
+            if error is None:
+                raise
+            if not isinstance(error, GeneratorExit):
+                error.add_note('JSON validator cleanup failed: ' + type(cleanup).__name__)
+        finally:
+            sink.close()
+            capture = None
+            frames.clear(); paths.clear(); token_bytes.clear(); skeleton.clear()
+            data = b''
+            hold(0)
 
 
 # -- located records -------------------------------------------------------
