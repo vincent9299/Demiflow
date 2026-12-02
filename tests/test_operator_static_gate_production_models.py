@@ -100,6 +100,7 @@ def test_host_application_entry_requires_exact_proven_named_contract(repos, side
     selected['application_interfaces'] = ([] if fault == 'ungranted' else
                                           [[module + ':Narrow', 'demiflow.ports:Narrow']])
     selected['allowed_edges'] += [[caller(facade), 'demiflow.execution.host._surface:SURFACE'],
+                                 [caller(table_path), 'demiflow.ports'],
                                  [caller(facade), 'demiflow.ports:Narrow'],
                                  [caller(app), 'demiflow.ports:Narrow']]
     protected = policy.commit({gate.POLICY_PATH: json.dumps(selected)})
