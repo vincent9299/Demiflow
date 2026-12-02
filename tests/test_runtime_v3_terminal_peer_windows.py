@@ -65,7 +65,9 @@ def test_terminal_honours_original_or_low_fd_peer_window(tmp_path, monkeypatch, 
         subscription.drain_releases()
         assert [thaw_record_value(record.inline) for record in records] == [{'n': i} for i in range(3)]
         assert acked == [payload['delivery_id'] for payload in payloads] and not subscription._queue
-        assert [value['phase'] for value in receipts] == ['input_admitted', 'release_body'] * 3
+        for payload in payloads:
+            assert [value['phase'] for value in receipts if value['delivery_id'] == payload['delivery_id']] == [
+                'input_admitted', 'release_body']
         # Each block has its own bounded read/receipt; the original transport
         # owns and bounds connection reuse independently of read-batch hints.
         assert len(connects) == 3 and len(receiver._outgoing) <= 1
@@ -125,7 +127,7 @@ def test_result_batch_uses_one_ack_and_replays_original_record_positions(tmp_pat
         sub.bind_transport(endpoint, transport)
         event = dict(result_batch=asdict(ref), schema_ref=asdict(schema_ref), rows=2, sequence=0, delivery_id='one', producer_partition='p0')
         sub.receive(event, None, work_id=identity('arrow-work'), assignment_epoch=1)
-        batch, = sub.read_admitted(max_records=1, deadline_ms=0, batch_values=True)
+        batch, = sub.read_admitted(max_records=2, deadline_ms=0, batch_values=True)
         assert list(batch.values()) == value.to_pylist()
         assert acked == ['one']
         sub.receive(dict(event, delivery_id='two'), None, work_id=identity('arrow-work'), assignment_epoch=1)

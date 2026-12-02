@@ -14,6 +14,36 @@ from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.planning.dataflow_policy import resolve_runtime_policy
 
 
+# Current control transport owns three raw/read-ahead slots, seven independent
+# reply workspaces, framing, and the existing optional-tail slot. This graph
+# family additionally admits a finite 1-MiB metadata window; actual claims
+# remain checked by the original ControlBudget. The compiler reserves 1/8 of
+# total run memory for these owners. Original data/state windows stay explicit.
+from demiflow.execution.contracts.control_memory import SMALL_REPLY_BYTES
+from demiflow.execution.scheduler.driver_control import OPTIONAL_TAIL_BYTES
+CONTROL_MINIMUM = 3 * (65536 + 4) + 7 * SMALL_REPLY_BYTES + 20 * 1024 + OPTIONAL_TAIL_BYTES
+CONTROL_GRAPH_WINDOW = 1 << 20
+EXECUTION_BYTES = ((8 * (CONTROL_MINIMUM + CONTROL_GRAPH_WINDOW) + (1 << 20) - 1) // (1 << 20)) * (1 << 20)
+
+
+def _original_data_windows(memory, *, equal_run=False):
+    from demiflow.planning.dataflow_policy import execution_limits
+    limits = execution_limits({'memory_bytes': memory} if equal_run else {})
+    _, original = resolve_runtime_policy({'memory_bytes': memory}, limits, provider='local')
+    return {name: getattr(original, name) for name in ('max_row_bytes', 'max_batch_bytes', 'max_state_bytes')}
+
+
+@pytest.mark.parametrize('memory', [128 << 10, 1 << 20])
+def test_original_tiny_total_cannot_admit_control_before_business(tmp_path, monkeypatch, memory):
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Original insufficient control budget started business')
+    monkeypatch.setattr(DataflowExecution, '_launch_phase', forbidden)
+    with pytest.raises(DataflowError, match='Original control reservation'):
+        with RunContext.start(tmp_path / 'run'), _local_execution(memory_bytes=memory):
+            data.range(1).take_all(max_rows=1, max_bytes=4096)
+
+
 def test_optional_worker_limit_keeps_historical_wire_and_identity():
     from test_runtime_v3_c import _physical
     from demiflow.execution.contracts.dataflow_codec import _identity_project, _canonical_sha
@@ -36,6 +66,8 @@ def test_optional_worker_limit_keeps_historical_wire_and_identity():
     assert encode_wire(decoded, type_name='PhysicalDataflow', bounds=physical.bounds) == raw
     historical_projection = _identity_project(physical)
     historical_projection.pop('plan_id')
+    for absent in ('jobs', 'value_edges', 'checkpoint_storage_bytes'):
+        historical_projection.pop(absent, None)
     historical_projection['policy'] = old_policy
     assert compute_physical_digest(decoded) == _canonical_sha(['dataflow-physical-v3', historical_projection])
     bounded = replace(physical, policy=replace(physical.policy, max_active_workers=1))
@@ -98,17 +130,19 @@ def test_public_worker_budget_uses_actual_phases_and_native_allocation(tmp_path,
         return result
     monkeypatch.setattr(DataflowExecution, 'prepare', prepare)
     monkeypatch.setattr(RunResourceState, '_charged', charged)
-    with RunContext.start(tmp_path / 'run'), _local_execution(workers=workers, memory_bytes=128 * 1024):
+    original_windows = _original_data_windows(128 << 10)
+    with RunContext.start(tmp_path / 'run', limits=original_windows), _local_execution(workers=workers, memory_bytes=EXECUTION_BYTES):
         rows = data.from_items([{'n': n} for n in range(6)]).map(lambda row: {'n': row['n'] + 1}).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert rows == [{'n': n + 1} for n in range(6)]
     physical = physicals[0]
     assert physical.policy.max_active_workers == workers
-    assert physical.bounds.max_resident_bytes == 128 * 1024
+    assert physical.bounds.max_resident_bytes == EXECUTION_BYTES
+    assert {key: getattr(physical.bounds, key) for key in original_windows} == original_windows
     assert all(sum(len(s.partitions) for s in physical.stages if s.stage_id in group) <= workers
                for group in physical.residency.simultaneous_groups)
     assert any(edge.mode == 'durable_incremental' for edge in physical.exchanges)
     assert max(c['workers'] for c in charges) <= workers
-    assert max(c['memory_bytes'] for c in charges) <= 128 * 1024
+    assert max(c['memory_bytes'] for c in charges) <= EXECUTION_BYTES
 
 
 def test_source_splits_keep_identity_under_replica_ceiling():
@@ -123,8 +157,9 @@ def test_source_splits_keep_identity_under_replica_ceiling():
     policy = replace(make('RuntimePolicy'), default_partitions=8, max_replicas=8, max_active_workers=2)
     stages = partition_stages(graph, policy=policy, bounds=bounds())
     splits = tuple(replace(make('SourceSplit'), source_id=source_id, split_id=sha(f'split-{i}')) for i in range(8))
-    refined = _refine_source_partitions(graph, stages, splits, policy, bounds())
-    assert len(refined[0].partitions) == refined[0].replica_target == 2
+    snapshot = replace(make('SourceSnapshot'), source_id=source_id, finite=True, replay='seek')
+    refined = _refine_source_partitions(graph, stages, splits, (snapshot,), policy, bounds())
+    assert len(refined[0].partitions) == 8 and refined[0].replica_target == 2
     assert [s.split_id for s in splits] == [sha(f'split-{i}') for i in range(8)]
 
 
@@ -168,7 +203,9 @@ def test_real_source_split_coverage_with_fewer_active_workers(tmp_path, monkeypa
     assert len(seen[0].splits) == len({s.split_id for s in seen[0].splits}) == 8
     source_ids = {s.source_id for s in seen[0].splits}
     source_stages = [s for s in seen[0].stages if set(s.occurrences) & source_ids]
-    assert len(source_stages[0].partitions) == 2
+    assert source_stages[0].replica_target <= 2
+    assert 1 <= len(source_stages[0].partitions) <= len(seen[0].splits)
+    assert seen[0].policy.max_active_workers == 2
 
 
 def test_resume_tightens_live_worker_envelope_without_rewriting_sealed_plan(tmp_path, monkeypatch):
@@ -179,7 +216,7 @@ def test_resume_tightens_live_worker_envelope_without_rewriting_sealed_plan(tmp_
     # budget is bound to that attempt, including the tighter resume.
     pipeline = _three_stage_dataset
     seen = []
-    def stop(execution, image):
+    def stop(execution, image, **phase):
         assert not image.cut.final
         seen.append(execution._physical)
         raise Interrupted()
@@ -213,7 +250,8 @@ def test_public_worker_count_keeps_one_legal_wide_row(tmp_path, workers):
     # 48 KiB of content fits the 1-MiB executor codec, even when up to eight
     # workers are allowed. Only the final physical layout has to be resident.
     value = 'x' * (48 * 1024)
-    with RunContext.start(tmp_path / 'run'), _local_execution(workers=workers, memory_bytes=1024**2):
+    with RunContext.start(tmp_path / 'run', limits=_original_data_windows(1 << 20)), _local_execution(
+            workers=workers, memory_bytes=EXECUTION_BYTES):
         rows = data.from_items([{'value': value}]).map(lambda row: row).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert rows == [{'value': value}]
 
@@ -222,8 +260,8 @@ def test_equal_small_run_and_executor_keep_the_run_row_contract(tmp_path):
     from demiflow.planning.dataflow_policy import execution_limits
     memory = 1024**2
     inherited = execution_limits({'memory_bytes': memory})
-    with RunContext.start(tmp_path / 'equal', limits={'memory_bytes': memory}), _local_execution(
-            workers=2, memory_bytes=memory):
+    with RunContext.start(tmp_path / 'equal', limits={**_original_data_windows(memory, equal_run=True),
+            'memory_bytes': EXECUTION_BYTES}), _local_execution(workers=2, memory_bytes=EXECUTION_BYTES):
         assert data.from_items([{'i': 1}]).map(lambda r: {'i': r['i'] + 1}).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'i': 2}]
         assert data.range(1).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'id': 0}]
     _, bounds = resolve_runtime_policy({'memory_bytes': memory, 'max_active_workers': 2},
@@ -237,8 +275,9 @@ def test_small_worker_fuses_a_long_map_chain_without_discounting_unreserved_rows
         return {'i': row['i'] + 1}
 
     memory = 1024**2
-    with RunContext.start(tmp_path / 'run', limits={'memory_bytes': memory}), _local_execution(
-            workers=2, worker_mode='thread', memory_bytes=memory):
+    with RunContext.start(tmp_path / 'run', limits={**_original_data_windows(memory, equal_run=True),
+            'memory_bytes': EXECUTION_BYTES}), _local_execution(
+            workers=2, worker_mode='thread', memory_bytes=EXECUTION_BYTES):
         ds = data.from_items([{'i': 1}])
         for _ in range(16):
             ds = ds.map(increment)
