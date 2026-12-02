@@ -1,4 +1,6 @@
 """Business row field order survives transport without rewriting old carriers."""
+from _publication_consumer_fixtures import consume_lance
+from demiflow.lance.model import LanceWriteSpec
 from demiflow.execution.contracts import record_codec
 import json
 import math
@@ -73,8 +75,8 @@ def test_untyped_and_declared_lance_column_order_through_real_provider(tmp_path,
                 metadata={b'source': b'original'})
             typed = pa.Table.from_pylist([{'z': 1, 'a': b''}, {'z': 2, 'a': None}], schema=typed_schema)
             with RunContext.start(tmp_path / 'run') as run:
-                api.from_items(rows).write_lance(str(tmp_path / 'items.lance'), mode='create')
-                api.from_arrow(typed).write_lance(str(tmp_path / 'typed.lance'), mode='create')
+                consume_lance(api.from_items(rows), LanceWriteSpec(str(tmp_path / 'items.lance'), mode='create'))
+                consume_lance(api.from_arrow(typed), LanceWriteSpec(str(tmp_path / 'typed.lance'), mode='create'))
                 for action_id in ('action-1', 'action-2'):
                     sealed = load_sealed_plan(run.directory, action_id, version='v3')
                     assert sealed['physical'].policy.provider == provider

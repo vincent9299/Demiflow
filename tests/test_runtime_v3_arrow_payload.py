@@ -1,4 +1,6 @@
 """Arrow batches remain in the original source/graph/commit/recovery path."""
+from _publication_consumer_fixtures import consume_lance
+from demiflow.lance.model import LanceWriteSpec
 from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import replace
 import tempfile
@@ -153,8 +155,7 @@ def test_real_multiline_copy_keeps_schema_batch_and_ack(tmp_path, monkeypatch, p
         try:
             api = DataAPI(executor)
             with RunContext.start(tmp_path/'run', limits=LIMITS) as run:
-                result = api.read_lance(source, version=1, filter='id >= 2', limit=17, batch_size=8).write_lance(
-                    target, mode='create', return_receipt=True)
+                result = consume_lance(api.read_lance(source, version=1, filter='id >= 2', limit=17, batch_size=8), LanceWriteSpec(target, mode='create'))
                 assert result.status == 'committed' and result.written_rows == 17
                 sealed = load_sealed_plan(run.directory, 'action-1', version='v3')
                 assert sealed['physical'].policy.provider == ('ray_core' if ray else 'local')
@@ -200,7 +201,7 @@ def test_medium_binary_payload_keeps_one_artifact_per_real_batch(tmp_path, monke
     table = pa.table({'id':list(range(16)), 'value':[b'x'*2000]*16})
     lance.write_dataset(table, source)
     with RunContext.start(tmp_path/'run', limits=LIMITS), _local_execution(workers=2, batch_rows=8):
-        data.read_lance(source, version=1, batch_size=8).write_lance(target, mode='create')
+        consume_lance(data.read_lance(source, version=1, batch_size=8), LanceWriteSpec(target, mode='create'))
     assert lance.dataset(target).to_table().equals(table)
     observed = events(proof)
     pubs = [e for e in observed if e['event']=='publish']
@@ -216,7 +217,7 @@ def test_native_copy_through_limit_preserves_batch_reference(tmp_path, monkeypat
     table = source_table(24)
     lance.write_dataset(table, source)
     with RunContext.start(tmp_path/'run', limits=LIMITS), _local_execution(workers=2, batch_rows=8):
-        data.read_lance(source, version=1, batch_size=8).limit(11).write_lance(target, mode='create')
+        consume_lance(data.read_lance(source, version=1, batch_size=8).limit(11), LanceWriteSpec(target, mode='create'))
     assert lance.dataset(target).to_table().equals(table.slice(0,11), check_metadata=True)
     observed = events(proof)
     assert any(e['event']=='publish' and e['rows']>1 and e['carried'] for e in observed)
@@ -322,7 +323,7 @@ def test_wide_parent_buffers_use_original_rows_within_narrow_window(tmp_path, mo
     monkeypatch.setattr(batch_conversion, 'admit_batch_conversion', checked)
     larger = str(tmp_path/'batch8.lance')
     with RunContext.start(tmp_path/'batch8-run', limits=limits), _local_execution(batch_rows=8):
-        data.read_lance(uri, version=1, batch_size=8).write_lance(larger, mode='create')
+        consume_lance(data.read_lance(uri, version=1, batch_size=8), LanceWriteSpec(larger, mode='create'))
     assert lance.dataset(larger).to_table().to_pylist() == rows
     assert sum(n for n, _, _ in conversions) == len(rows)
     assert all(0 < n < 8 and used <= maximum for n, (used, maximum), _ in conversions)
@@ -330,7 +331,7 @@ def test_wide_parent_buffers_use_original_rows_within_narrow_window(tmp_path, mo
     target = str(tmp_path/'output.lance')
     with RunContext.start(tmp_path/'run', limits=limits), _local_execution(
             batch_rows=1, native_resources={'batch_rows':1}):
-        data.read_lance(uri, version=1, batch_size=8).write_lance(target, mode='create')
+        consume_lance(data.read_lance(uri, version=1, batch_size=8), LanceWriteSpec(target, mode='create'))
     assert lance.dataset(target).to_table().to_pylist() == rows
     proof = events(path)
     assert any(e['event']=='publish' and not e['carried'] for e in proof)
@@ -351,7 +352,7 @@ def test_conservative_estimate_and_unsupported_type_fallback_do_not_reject_valid
     assert upper is None if kind=='unsupported' else upper > limits['max_row_bytes']
     target = str(tmp_path/'output.lance')
     with RunContext.start(tmp_path/'run', limits=limits), _local_execution(batch_rows=8):
-        data.read_lance(uri, version=1).write_lance(target, mode='create')
+        consume_lance(data.read_lance(uri, version=1), LanceWriteSpec(target, mode='create'))
     assert lance.dataset(target).to_table().to_pylist() == rows
     assert any(e['event']=='publish' and not e['carried'] for e in events(path))
     assert any(e['event']=='python_fallback' for e in events(path))
@@ -418,13 +419,13 @@ def test_real_committed_cut_inside_arrow_batch_resumes_once(tmp_path, monkeypatc
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowCheckpointCoordinator, 'commit', stop)
-                data.read_lance(uri, version=1, batch_size=8).write_lance(target, mode='create', return_receipt=True)
+                consume_lance(data.read_lance(uri, version=1, batch_size=8), LanceWriteSpec(target, mode='create'))
     assert boundary and not (tmp_path/'output.lance'/'_versions').exists()
     before=run.journal.execution_commits('action-1')
     assert before[-1]['commit_id']==boundary['commit'] and before[-1]['status']=='acked'
     lance.write_dataset(table, uri, mode='append')  # history must stay on v1
     with RunContext.resume(ref) as resumed, _local_execution(batch_rows=8, workers=2):
-        receipt=data.read_lance(uri, version=1, batch_size=8).write_lance(target, mode='create', return_receipt=True)
+        receipt=consume_lance(data.read_lance(uri, version=1, batch_size=8), LanceWriteSpec(target, mode='create'))
         assert receipt.committed_version==1 and receipt.written_rows==64
         after=resumed.journal.execution_commits('action-1')
         assert after[:len(before)]==before and after[-1]['status']=='acked'
@@ -465,6 +466,6 @@ def test_real_store_sha_failure_precedes_native_publication(tmp_path, monkeypatc
     monkeypatch.setattr(dataflow_sinks, 'publication_blocks', corrupt)
     with pytest.raises(DataflowError, match='artifact bytes do not match'):
         with RunContext.start(tmp_path/'run', limits=LIMITS) as run, _local_execution(batch_rows=8, workers=2):
-            data.read_lance(uri, version=1, batch_size=8).write_lance(target, mode='create')
+            consume_lance(data.read_lance(uri, version=1, batch_size=8), LanceWriteSpec(target, mode='create'))
     assert len(tampered)==1 and not (tmp_path/'output.lance'/'_versions').exists()
     assert run.journal.execution_action('action-1')['result'] is None
