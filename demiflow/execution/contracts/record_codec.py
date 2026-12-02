@@ -1382,11 +1382,25 @@ def _decode_native_outer(line, bounds, *, resident_bytes, retained, finite):
     base = retained + len(line) + 10 * quoted_size + 4096
     if base + 4 * tail_size > maximum:
         return None
+    try:
+        _admit(base + 4 * tail_size, maximum, retained=retained)
+    except DataflowError as error:
+        if error.code != 'BUDGET_EXCEEDED':
+            raise
+        return None  # Even the bounded tail is allocated only after admission.
     tail = b'{' + line[end + 2:]
     workspace = raw_workspace(tail, typed=False)
     if base + workspace > maximum:
         return None
-    _admit(base + workspace, maximum, retained=retained)
+    try:
+        _admit(base + workspace, maximum, retained=retained)
+    except DataflowError as error:
+        if error.code != 'BUDGET_EXCEEDED':
+            raise
+        # The original caller's live owners may leave less room than this
+        # codec's own grant. No quoted string/body has been allocated yet;
+        # the canonical decoder will admit its smaller actual peak afresh.
+        return None
     quoted = line[len(prefix) - 1:end + 1]
     try:
         decoded = json.loads(quoted)

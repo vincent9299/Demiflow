@@ -288,7 +288,11 @@ def iterate_batches(
                 # coexist. The per-batch byte check below keeps its schema/tail
                 # semantics; this credit only bounds their simultaneous input.
                 from sys import getsizeof
-                if (getsizeof(batch) + batch_resident + pending_bytes + record_bytes + handle.read_buffer_reserve()
+                # The real subscription's transient workspace already owns
+                # some/all of the next row. Keep logical batch bytes in the
+                # separate next_bytes check; charge physical coexistence once.
+                covered = min(record_bytes, getattr(handle, 'read_workspace_reserve', lambda: 0)())
+                if (getsizeof(batch) + batch_resident + pending_bytes + record_bytes - covered + handle.read_buffer_reserve()
                         > handle.bounds.max_resident_bytes):
                     raise _error('BUDGET_EXCEEDED', 'batch and prefetched input exceed driver resident budget')
             handle.set_read_admission(admit_read, read_count=lambda: size - len(batch))
@@ -705,14 +709,24 @@ class TerminalSubscription:
         def decode_admission(required, *, record_bytes):
             workspace(required)
             if admit is not None:
-                # This must observe the updated codec workspace together with
-                # the next row, not two independent smaller peak estimates.
+                # The consumer still receives the next logical row size and
+                # row slot. Its actual codec workspace is visible separately
+                # for consumers that compose a physical batch window.
                 admit(record_bytes, len(records), held_bytes)
 
         try:
             while not self.closed and self._replay is not None and len(records) < max_records:
+                if records and self._replay.remaining_rows == 0:
+                    # EOF probing still authenticates the reader, but only
+                    # after this actual completed window is handed off. It
+                    # must not reserve a speculative next chunk beside every
+                    # already decoded row at the declared end of publication.
+                    break
                 try:
                     unit = self._replay.peek_unit(check_workspace=replay_workspace)
+                    # Frame parsing has returned. Its pending unit is now in
+                    # _reader_bytes; only the actual retained owner survives.
+                    workspace(0)
                     from .arrow_rows import PublishedArrowRows
                     if (batch_values and not records and isinstance(unit, PublishedArrowRows)
                             and unit.batch.num_rows - unit.index <= max_records
@@ -726,6 +740,7 @@ class TerminalSubscription:
                         admit(0, len(records), held_bytes)
                     del unit
                     raw, record_id, sequence, size = self._replay.peek(check_workspace=replay_workspace)
+                    workspace(0)
                 except StopIteration:
                     self._record_eof(len(records))
                     self._replay.close()
@@ -750,8 +765,15 @@ class TerminalSubscription:
                 if key is not None:
                     shared.add(key)
                 self._replay.pop()
+                # The next schema already belongs to another public batch.
+                # Keep its first real Record as bounded lookahead, then let
+                # the caller convert the previous batch before prefetching
+                # the rest of this new schema into the same read window.
+                schema_boundary = len(records) > 1 and record.schema_ref != records[0].schema_ref
                 del raw, record
                 workspace(0)
+                if schema_boundary:
+                    break
             # A historical prefix stays before all newly produced records.
             while not self.closed and self._replay is None and self._queue and len(records) < max_records:
                 if 'result_batch' in self._queue[0]:

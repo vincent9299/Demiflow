@@ -155,3 +155,22 @@ def test_inner_canonical_and_provenance_checks_are_still_authoritative():
     decoded, fields = frames.decode_frame(line, b, finite=True)
     with pytest.raises(DataflowError, match='size mismatch'):
         frames.decode_document(decoded, record_id=fields['record_id'], sequence=fields['sequence'], bounds=b)
+
+
+def test_actual_caller_window_selects_smaller_outer_decoder_before_allocation(monkeypatch):
+    _, raw, metadata, line = fixture('x' * 7600, finite=True)
+    b = bounds(max_row_bytes=8192, max_control_bytes=2048, max_resident_bytes=1024 * 1024)
+    accepted, refused = [], []
+    def admit(peak, retained, maximum):
+        if peak > 40 * 1024:
+            refused.append(peak)
+            raise DataflowError('BUDGET_EXCEEDED', 'original reader has other live rows')
+        accepted.append(peak)
+    original = frames.json.loads
+    def loads(value, *args, **kwargs):
+        assert len(value) < 2048, 'large optional JSON string allocated before original owner admission'
+        return original(value, *args, **kwargs)
+    monkeypatch.setattr(frames.json, 'loads', loads)
+    with frames.codec_workspace_scope(admit):
+        assert frames.decode_frame(line, b, finite=True) == (raw, metadata)
+    assert refused and accepted and max(accepted) <= 40 * 1024

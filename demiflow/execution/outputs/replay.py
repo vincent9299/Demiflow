@@ -43,6 +43,9 @@ class PublishedRecordReader:
         self._store, self._bounds = store, bounds
         self._chunk_bytes = min(4096, bounds.max_row_bytes, max(1, bounds.max_resident_bytes // 32))
         self._frames = self._read_frames(publication)
+        # A read-window boundary only: actual EOF and artifact authentication
+        # still run after these rows leave the caller's prefetched window.
+        self.remaining_rows = sum(part['rows'] for part in publication['manifest']['partitions'])
         self._arrow_record = None
         self._pending = None
         self._stream = None
@@ -172,6 +175,9 @@ class PublishedRecordReader:
         unit = self._pending
         if not isinstance(unit, PublishedArrowRows):
             return None
+        self.remaining_rows -= unit.batch.num_rows - unit.index
+        if self.remaining_rows < 0:
+            raise DataflowError('CORRUPT_ARTIFACT', 'terminal replay exceeds declared rows')
         self._pending = self._arrow_record = None
         self._raw_bytes = 0
         return unit
@@ -179,6 +185,9 @@ class PublishedRecordReader:
     def pop(self):
         from demiflow.execution.outputs.arrow_rows import PublishedArrowRows
         frame = self.peek()
+        self.remaining_rows -= 1
+        if self.remaining_rows < 0:
+            raise DataflowError('CORRUPT_ARTIFACT', 'terminal replay exceeds declared rows')
         if isinstance(self._pending, PublishedArrowRows):
             self._pending.index += 1
             self._arrow_record = None

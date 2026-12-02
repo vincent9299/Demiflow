@@ -221,6 +221,10 @@ class RuntimeActionHandle:
     def read_buffer_reserve(self):
         return getattr(self._subscription, 'buffered_bytes', 0)
 
+    def read_workspace_reserve(self):
+        """Current transient part already included in read_buffer_reserve."""
+        return getattr(self._subscription, '_working_bytes', 0)
+
     def conversion_reserve(self):
         """Live read buffers plus the bounded read window not yet consumed.
 
