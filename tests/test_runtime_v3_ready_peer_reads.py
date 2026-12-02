@@ -13,7 +13,7 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.storage.objects import RunArtifactStore
 from demiflow.execution.exchange.dataflow_transport import PeerBuffers, read_peer
 from demiflow.planning.dataflow_policy import resolve_runtime_policy
-from test_runtime_v3_b import worker_env, _events, _cut
+from test_runtime_v3_b import worker_env, _events, _cut, _start
 
 
 @contextmanager
@@ -82,8 +82,8 @@ def test_slow_peer_does_not_block_another_reader_and_ack_cannot_free_sender(tmp_
 def native_batch(tmp_path, monkeypatch):
     with worker_env(tmp_path, rows=[{'x': n} for n in range(4)]) as env:
         producer, consumer = env.make(), env.make('transform')
-        producer.worker.start()
-        consumer.worker.start()
+        _start(producer.worker)
+        _start(consumer.worker)
         # This fixture is the original driver boundary, with one source owner.
         # Grant its original run allowance: a one-max-row helper window pauses
         # after one small row because the next unknown row needs a full reserve.

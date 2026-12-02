@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 
 from demiflow.execution.contracts.recovery_contract import identity
-from test_runtime_v3_b import worker_env, _cut, _events
+from test_runtime_v3_b import worker_env, _cut, _events, _start
 
 
 @pytest.mark.parametrize('arrival', ['after_snapshot', 'during_snapshot'])
@@ -13,7 +13,7 @@ def test_late_eoi_waits_for_resume_but_receipt_and_recut_stay_live(tmp_path, mon
     with worker_env(tmp_path, rows=[]) as env:
         item = env.make('transform')
         worker = item.worker
-        worker.start()
+        _start(worker)
         runner = worker._runner
         # Fill the entire original business allowance. Control must not depend
         # on a spare business slot or consume the late EOI to make room.

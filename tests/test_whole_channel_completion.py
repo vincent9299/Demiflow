@@ -8,13 +8,14 @@ import pytest
 
 from demiflow.execution.contracts.dataflow import (
     CutRequest, ExchangeSpec, FiniteScope, PartitionWork, PhysicalDataflow,
-    ProducerCompletion, ResidencyPlan, StageSpec, WorkCompletion,
+    ProducerCompletion, ResidencyPlan, StageSpec, WorkCompletion, TransferBlock,
 )
 from demiflow.execution.contracts.dataflow_codec import (
     compute_participant_id, compute_physical_digest, compute_whole_work_id,
 )
 from demiflow.execution.contracts.dataflow_errors import DataflowError
-from demiflow.execution.contracts.record_codec import STATE_MEDIA_TYPE
+from demiflow.execution.contracts.record_codec import STATE_MEDIA_TYPE, RECORD_FRAMES_MEDIA_TYPE, encode_frame
+from demiflow.execution.contracts.transport import transfer_document
 from demiflow.execution.contracts.recovery_contract import document, identity
 from demiflow.execution.exchange import dataflow_channels as exchange
 from demiflow.planning.dataflow_policy import resolve_runtime_policy
@@ -72,8 +73,16 @@ def _completion(physical, refs, *, partition='p1', reason='source_exhausted'):
 
 
 def _frontier(*, closed=(), emitted=(), durable=None, consumed=None):
-    return {'closed_inputs': closed, 'emitted_eoi': emitted,
-            'durable_deliveries': durable or {}, 'consumed_deliveries': consumed or {}}
+    deliveries = dict(durable or {})
+    tails = {}
+    for value in deliveries.values():
+        last = value['last_route_sequence']
+        if last is not None:
+            targets = tails.setdefault(value['edge_id'], {})
+            targets[value['target_partition']] = max(last, targets.get(value['target_partition'], -1))
+    return {'closed_inputs': list(closed), 'emitted_eoi': list(emitted),
+            'durable_deliveries': deliveries, 'consumed_deliveries': dict(consumed or {}),
+            'transport_tails': tails}
 
 
 def _cut(value, ident='one', *, allocation=None, epoch=None, route_epoch=2):
@@ -106,10 +115,12 @@ def test_whole_channel_refs_bind_two_cuts_and_restore_the_same_ledgers(tmp_path)
         delivery_id = identity(['producer-delivery-v3', 'p1', routed.delivery_id])
         exchange.reserve_credit(outbound.channel_id, 'p2', rows=1, size_bytes=record.encoded_bytes,
                                 operation_id=delivery_id, state=state)
-        row_ref = store.put(iter((wire,)), max_bytes=len(wire), media_type='application/x-demiflow-record-v3')
+        frame = encode_frame(record, physical.bounds)
+        row_ref = store.put(iter((frame,)), max_bytes=len(frame), media_type=RECORD_FRAMES_MEDIA_TYPE)
+        block = TransferBlock('demiflow.transfer_block.v1', delivery_id, 1, record.encoded_bytes, row_ref, None)
         delivery = {'delivery_id': delivery_id, 'producer_partition': 'p1', 'target_partition': 'p2',
-            'edge_id': outbound.edge_id, 'record_id': record.record_id, 'sequence': seq,
-            'route_epoch': outbound.route_epoch, 'route_sequence': 0, 'ref': asdict(row_ref)}
+            'edge_id': outbound.edge_id, 'block': transfer_document(block),
+            'route_epoch': outbound.route_epoch, 'first_route_sequence': 0, 'last_route_sequence': 0}
         consumed = identity(['known consumed'])
         completion, refs = _snapshot(state, physical, store, _frontier(emitted=(outbound.edge_id,),
             durable={delivery_id: delivery}, consumed={consumed: inbound.channel_id}))
@@ -236,7 +247,7 @@ def test_completion_preserves_a_real_finite_seal_but_rejects_foreign_members(tmp
         bound = exchange.bind_completion_channels(completion, cut=_cut(completion), physical=physical,
                                                    store=store, bounds=physical.bounds)
         assert exchange.channel_material_refs(json.loads(_read(store, bound['finite'])),
-                                              media_type=STATE_MEDIA_TYPE) == (seal,)
+                                              media_type=exchange.CHANNEL_STATE_MEDIA_V4) == (seal,)
         assert exchange.channel_material_refs(json.loads(_read(store, refs['finite'])),
                                               media_type=exchange.CHANNEL_COMPLETION_MEDIA) == (seal,)
         bad = exchange.seal_scope(finite.scope_id, (replace(producer, partition_id='wrong-member'),), store=store)
@@ -264,7 +275,7 @@ def test_original_finite_producer_fact_survives_whole_completion_and_cut(tmp_pat
         wrapped = exchange.bind_completion_channels(value, cut=_cut(value), physical=physical,
                                                      store=store, bounds=physical.bounds)
         assert exchange.channel_material_refs(json.loads(_read(store, wrapped['finite'])),
-                                               media_type=STATE_MEDIA_TYPE) == (manifest,)
+                                               media_type=exchange.CHANNEL_STATE_MEDIA_V4) == (manifest,)
         corrupted = json.loads(_read(store, refs['finite']))
         corrupted['channel_state']['completions'][0]['last_sequence'] = 100
         bad = _put(store, corrupted, exchange.CHANNEL_COMPLETION_MEDIA)

@@ -14,15 +14,17 @@ import threading
 import time
 from types import SimpleNamespace
 import uuid
+from unittest.mock import patch
+from weakref import WeakKeyDictionary
 
 import pytest
 
 from demiflow import data
 from demiflow.execution.contracts.dataflow import (
-    CutRequest, RecoveryImage, WorkerLease, thaw_record_value,
+    CutRequest, RecoveryImage, WorkerLease, PartitionWork, TransportEndpoint, thaw_record_value,
 )
 from demiflow.execution.contracts.dataflow_errors import DataflowError
-from demiflow.execution.contracts.dataflow_codec import runtime_scope_id, encode_wire
+from demiflow.execution.contracts.dataflow_codec import runtime_scope_id, encode_wire, compute_whole_work_id
 from demiflow.execution.worker.mailbox import ControlMailbox
 from demiflow.execution.worker.runtime import make_runtime_services
 from demiflow.execution.contracts.recovery_contract import document, identity
@@ -31,6 +33,7 @@ from demiflow.execution.worker.runtime import WorkerRuntime
 from test_runtime_v3_real_seams import prepared
 
 TREE = Path(__file__).resolve().parents[1]
+_MANUAL_WORKERS = WeakKeyDictionary()
 
 
 def _assert_tree_binding():
@@ -61,11 +64,25 @@ def worker_env(tmp_path, *, rows=None):
     _assert_tree_binding()
     ds = data.from_items([{'x': 1}, {'x': 2}] if rows is None else rows).map(_increment)
     workers = []
-    with prepared(tmp_path, ds) as (execution, driver):
-        def make(kind='source', *, load=True):
+    from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
+    original_step_ready = WorkerGraphRunner._step_ready
+    def scheduled_step(runner):
+        # Only the test scheduler controls timing. The original work service,
+        # binding, startup, business thread and every step remain production.
+        if runner.e in _MANUAL_WORKERS and threading.current_thread() is runner._thread:
+            runner.e._cancel_event.wait()
+            return 0
+        return original_step_ready(runner)
+    with patch.object(WorkerGraphRunner, '_step_ready', scheduled_step), prepared(tmp_path, ds) as (execution, driver):
+        def make(kind='source', *, load=True, _automatic=False):
             nodes = {n.occurrence_id: n for n in execution._graph.nodes}
             stage = next(s for s in execution._physical.stages
                          if any(nodes[o].kind == kind for o in s.occurrences))
+            if not _automatic:
+                pending = next((item for item in workers if item.stage == stage and item.automatic), None)
+                if pending is not None:
+                    pending.automatic = False
+                    return pending
             serial = len(workers)
             grant = {'grant_id': 'b-grant-' + str(serial),
                 'run_id': execution._action.context.ref.run_id,
@@ -80,14 +97,20 @@ def worker_env(tmp_path, *, rows=None):
             lease = WorkerLease(grant['allocation_id'], grant['boot_id'], stage.stage_id,
                 stage.partitions, 'local', 'in-process-test-boundary', grant_ref, grant['expires_at_ms'])
             assignment = execution._assignment(lease, stage)
-            driver.journal_service.register_worker(lease, stage.occurrences)
+            driver.journal_service.register_worker(lease, stage.occurrences, business_enabled=False, program_loading=True)
             transport = DirectTransport(driver)
-            services = make_runtime_services(assignment, transport=transport, cache=tmp_path / 'services-cache')
+            try:
+                services = make_runtime_services(assignment, transport=transport, cache=tmp_path / 'services-cache')
+            finally:
+                driver.journal_service.register_worker(lease, stage.occurrences, business_enabled=False)
             mailbox = ControlMailbox(bounds=services.bounds, check_stop=services.check_stop)
             worker = DataflowWorkerExecutor(services=services, mailbox=mailbox)
             item = SimpleNamespace(worker=worker, services=services, mailbox=mailbox,
-                                   assignment=assignment, transport=transport, grant=grant)
+                                   assignment=assignment, transport=transport, grant=grant, stage=stage,
+                                   execution=execution, driver=driver, siblings=workers, make=make,
+                                   automatic=_automatic, work=None, epoch=1)
             workers.append(item)
+            _MANUAL_WORKERS[worker] = item
             if load:
                 worker.load(assignment)
             return item
@@ -96,19 +119,104 @@ def worker_env(tmp_path, *, rows=None):
         finally:
             for item in workers:
                 item.worker.close()
+                _MANUAL_WORKERS.pop(item.worker, None)
+
+
+@contextmanager
+def _program_loading(item):
+    journal, lease = item.driver.journal_service, item.assignment.lease
+    journal.register_worker(lease, item.stage.occurrences, business_enabled=False, program_loading=True)
+    try:
+        yield
+    finally:
+        journal.register_worker(lease, item.stage.occurrences, business_enabled=False)
+
+
+def _runtime_for(item, launch, **options):
+    runtime = WorkerRuntime(launch, **options)
+    ensure = runtime._v3_ensure_executor
+    def qualified():
+        if runtime._v3_executor is None:
+            # This fixture is the driver boundary: the exact original lease
+            # owns the same bounded load window as DataflowExecution._activate.
+            with _program_loading(item):
+                executor = ensure()
+            _MANUAL_WORKERS[executor] = item
+            return executor
+        return ensure()
+    runtime._v3_ensure_executor = qualified
+    return runtime
+
+
+def _start(worker):
+    from demiflow.execution.contracts.transport import endpoint_document
+    item = _MANUAL_WORKERS[worker]
+    item.worker = worker
+    if worker._work_binding is not None:
+        return
+    execution = item.execution
+    nodes = {node.occurrence_id: node for node in execution._graph.nodes}
+    for stage in execution._physical.stages:
+        if not any(other.stage == stage for other in item.siblings):
+            item.make(nodes[stage.occurrences[0]].kind, _automatic=True)
+    # Each passive peer is a real loaded Worker. No input is admitted until
+    # the test explicitly issues source credit or a business command.
+    for other in item.siblings:
+        current = other.worker
+        if current._work_binding is not None:
+            continue
+        assignment = other.assignment
+        partition = assignment.lease.partition_ids[0]
+        work = execution._initial_work(other.stage, partition).work
+        other.work = work
+        other.driver.journal_service.register_worker(assignment.lease, other.stage.occurrences,
+            work=work, assignment_epoch=other.epoch)
+        current.start_work_service()
+        current.receive({'kind': 'assign_work', **current._identity(),
+            'work': encode_wire(work, type_name='PartitionWork', bounds=assignment.bounds).decode(),
+            'assignment_epoch': other.epoch, 'restore_ref': None})
+        deadline = time.monotonic() + 3
+        while current._work_started_event is None and current._state != 'failed' and time.monotonic() < deadline:
+            time.sleep(.001)
+        assert current._work_started_event is not None, [thaw_record_value(e.payload) for e in _events(other)]
+        endpoint = TransportEndpoint(assignment.lease.allocation_id, None, assignment.lease.boot_id,
+            'test-host', 'test-process', assignment.run_id, ('tcp',), ('record_frames',))
+        other.endpoint = endpoint
+        current.receive({'kind': 'bind_transport', 'operation_id': identity(['test-endpoint', endpoint.identity]),
+            'producer': endpoint_document(endpoint), 'receiver': None, 'shared_allowed': False, 'routes': []})
+    for producer in item.siblings:
+        for receiver in item.siblings:
+            routes = []
+            for spec in producer.assignment.outputs:
+                if (producer.work.partition_id in spec.producer_partitions
+                        and receiver.work.partition_id in spec.consumer_partitions):
+                    routes.append({'edge_id': spec.edge_id, 'target_partition': receiver.work.partition_id,
+                        'producer_partition': producer.work.partition_id, 'route_epoch': spec.route_epoch,
+                        'producer_work_id': producer.work.work_id, 'producer_assignment_epoch': producer.epoch,
+                        'receiver_work_id': receiver.work.work_id, 'receiver_assignment_epoch': receiver.epoch})
+            if routes:
+                body = {'schema': 'demiflow.transport_binding.v2', 'producer': endpoint_document(producer.endpoint),
+                    'receiver': endpoint_document(receiver.endpoint), 'shared_allowed': False, 'routes': routes}
+                command = {'kind': 'bind_transport', 'operation_id': identity(['test-route', body]), **body}
+                producer.worker.receive(command)
+                receiver.worker.receive(command)
 
 
 def _start_with_source_credit(worker):
     # This harness is the driver boundary: activation alone cannot spend a
     # per-worker copy of the whole run's unconfirmed source allowance.
-    worker.start()
+    _start(worker)
     worker.receive({'kind': 'resume', 'source_credit': {
         'rows': 64, 'bytes': worker.assignment.bounds.max_batch_bytes}})
 
 
 def _cut(item, *, final=False, sequence=0):
+    work, epoch = item.worker._work_binding
+    lease = item.assignment.lease
     return CutRequest(identity(['B-cut', sequence]), sequence, item.assignment.plan_revision,
-                      0, item.worker._participant_ids(), final)
+        0, item.worker._participant_ids(), final, schema='demiflow.dataflow_cut_request.v4',
+        work_assignments={work.work_id: (lease.allocation_id, lease.boot_id, epoch)},
+        work_specs={work.work_id: work}, chunk_frontiers={}, handoff_completions={})
 
 
 def _events(item):
@@ -199,7 +307,7 @@ def test_b003(tmp_path):
         assert set(resumed.worker._restored_cursors) == {s.split_id for s in contribution.sources}
         assert resumed.worker._restored_states == dict(contribution.operator_states)
         _start_with_source_credit(resumed.worker)
-        resumed.worker.run()
+        assert resumed.worker._runner._thread.is_alive()
         resumed.worker.cancel('restored', deadline_ms=100)
         with pytest.raises(DataflowError, match='INVALID_CONTRACT'):
             replace(contribution, buffers=(None,))
@@ -392,18 +500,18 @@ def test_b011(tmp_path):
     with worker_env(tmp_path) as env:
         item = env.make(load=False)
         launch = _launch(item, tmp_path)
-        runtime = WorkerRuntime(launch)
+        runtime = _runtime_for(item, launch)
         assert runtime.state == 'REGISTERED' and not hasattr(runtime, 'authority')
         assert runtime._v3_executor is None and runtime._limits
         no_limits = dict(launch, dataflow_v3=dict(launch['dataflow_v3']))
         del no_limits['dataflow_v3']['limits']
         with pytest.raises(DataflowError, match='INVALID_CONTRACT'):
-            WorkerRuntime(no_limits)
+            _runtime_for(item, no_limits)
         no_pin = dict(launch, dataflow_v3=dict(launch['dataflow_v3']))
         del no_pin['artifact_digest_observed']
         del no_pin['dataflow_v3']['code_pin']
         with pytest.raises(DataflowError, match='CODE_MISMATCH'):
-            WorkerRuntime(no_pin)
+            _runtime_for(item, no_pin)
         runtime.close()
 
 
@@ -411,7 +519,7 @@ def test_b012(tmp_path, monkeypatch):
     from demiflow.execution.contracts.errors import ProtocolError
     with worker_env(tmp_path) as env:
         item = env.make(load=False)
-        runtime = WorkerRuntime(_launch(item, tmp_path))
+        runtime = _runtime_for(item, _launch(item, tmp_path))
         pin = item.assignment.sealed.code_pin_ref.digest
         try:
             with pytest.raises(DataflowError, match='CODE_MISMATCH'):
@@ -426,7 +534,7 @@ def test_b012(tmp_path, monkeypatch):
             legacy = dict(_launch(item, tmp_path))
             del legacy['dataflow_v3']
             with pytest.raises(ProtocolError) as exc:
-                WorkerRuntime(legacy)
+                _runtime_for(item, legacy)
             assert exc.value.code == 'UNSUPPORTED_CAPABILITY'
         finally:
             runtime.close()
@@ -435,7 +543,7 @@ def test_b012(tmp_path, monkeypatch):
 def test_b013(tmp_path):
     with worker_env(tmp_path) as env:
         item = env.make(load=False)
-        runtime = WorkerRuntime(_launch(item, tmp_path))
+        runtime = _runtime_for(item, _launch(item, tmp_path))
         try:
             with pytest.raises(DataflowError, match='Physical restore cannot open business recovery'):
                 runtime._restore([{'sha256': 'a' * 64}])
@@ -449,7 +557,7 @@ def test_b014(tmp_path):
     from demiflow.execution.contracts.errors import ProtocolError
     with worker_env(tmp_path) as env:
         item = env.make(load=False)
-        runtime = WorkerRuntime(_launch(item, tmp_path))
+        runtime = _runtime_for(item, _launch(item, tmp_path))
         try:
             with pytest.raises(ProtocolError) as error:
                 runtime._activate({'grant_ref': 'wrong-grant'}, int(time.time() * 1000))
@@ -469,7 +577,7 @@ def test_b015(tmp_path):
         launch = _launch(item, tmp_path)
         launch['dataflow_v3']['assignment'] = {'wire': encode_wire(item.assignment,
             type_name='WorkerAssignment', bounds=item.services.bounds).decode()}
-        runtime = WorkerRuntime(launch)
+        runtime = _runtime_for(item, launch)
         try:
             pin = item.assignment.sealed.code_pin_ref.digest
             receipt = runtime._execute('VerifyArtifactAndCapabilities',
@@ -484,7 +592,7 @@ def test_b015(tmp_path):
 def test_b016(tmp_path):
     with worker_env(tmp_path) as env:
         item = env.make(load=False)
-        runtime = WorkerRuntime(_launch(item, tmp_path))
+        runtime = _runtime_for(item, _launch(item, tmp_path))
         try:
             _activate(runtime, item)
             runtime._drain({'reason': 'done', 'deadline_ms': 100})
@@ -499,13 +607,13 @@ def test_b017(tmp_path):
     from demiflow.execution.contracts.errors import ProtocolError
     with worker_env(tmp_path) as env:
         item = env.make(load=False)
-        fresh = WorkerRuntime(_launch(item, tmp_path))
+        fresh = _runtime_for(item, _launch(item, tmp_path))
         fresh._execute('Cancel', {'reason': 'before-activation', 'deadline_ms': 100}, int(time.time() * 1000))
         assert fresh.state == 'RETIRED' and fresh._v3_executor is None and not fresh._admit_open
         with pytest.raises(ProtocolError):
             fresh._execute('Activate', {'grant_ref': item.grant['grant_id']}, int(time.time() * 1000))
         fresh.close()
-        runtime = WorkerRuntime(_launch(item, tmp_path))
+        runtime = _runtime_for(item, _launch(item, tmp_path))
         try:
             _activate(runtime, item)
             runtime._cancel({'reason': 'stop', 'deadline_ms': 100})
@@ -531,7 +639,7 @@ def test_b018(tmp_path):
                 sibling = configured / 'another-allocation'
                 sibling.mkdir()
                 (sibling / 'protected').write_text('another owner')
-            runtime = WorkerRuntime(launch)
+            runtime = _runtime_for(item, launch)
             try:
                 _activate(runtime, item)
                 owned = runtime._v3_executor._owned_services_cache
@@ -608,7 +716,7 @@ def test_b020(tmp_path):
 def test_source_activation_does_not_pull_before_driver_credit(tmp_path):
     with worker_env(tmp_path) as env:
         item = env.make()
-        item.worker.start()
+        _start(item.worker)
         reader = next(iter(item.worker._readers.values()))
         before = reader.snapshot()
         item.worker.step(max_records=1, deadline_ms=100)
@@ -625,11 +733,11 @@ def test_source_activation_does_not_pull_before_driver_credit(tmp_path):
 def test_worker_binds_peer_listener_to_host_supplied_ipv4_address(tmp_path):
     with worker_env(tmp_path) as env:
         item = env.make(load=False)
-        runtime = WorkerRuntime(_launch(item, tmp_path), peer_bind_host="127.0.0.2")
+        runtime = _runtime_for(item, _launch(item, tmp_path), peer_bind_host="127.0.0.2")
         try:
             worker = runtime._v3_ensure_executor()
             assert worker._services.peer_bind_host == "127.0.0.2"
-            worker.start()
+            _start(worker)
             assert worker._runner._peer._address[0] == "127.0.0.2"
             for invalid in ("0.0.0.0", "224.0.0.1", "localhost"):
                 with pytest.raises(DataflowError, match="RuntimeServices.peer_bind_host"):

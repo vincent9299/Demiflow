@@ -19,7 +19,7 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.pipeline.run_context import RunContext, current_run
 from demiflow.execution.hosts.worker_bootstrap import spawn_local_worker
 from demiflow.execution.worker.runtime import WorkerRuntime
-from test_runtime_v3_b import worker_env, _launch
+from test_runtime_v3_b import worker_env, _launch, _runtime_for
 
 
 @pytest.fixture
@@ -43,7 +43,7 @@ def env(tmp_path):
 
 
 def _runtime(env):
-    runtime = WorkerRuntime(env.launch_spec)
+    runtime = _runtime_for(env.item, env.launch_spec)
     env.runtimes.append(runtime)
     return runtime
 
