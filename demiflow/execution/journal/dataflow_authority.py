@@ -920,6 +920,21 @@ class DriverJournalService:
             except queue.Full:
                 self._release_control_locked(event.operation_id)
                 return False
+            except DataflowError as error:
+                # Admission refusal is still an RPC result for the original
+                # waiting worker. Keep its existing slot/hold until delivery;
+                # no command was queued or authorized. The driver pump must
+                # not wait for failure-formatting capacity while draining K3.
+                from demiflow.execution.contracts.dataflow_failures import failure_code
+                reply = ControlReply(operation_id=event.operation_id, status='error',
+                    payload=None, payload_ref=None, error_code=failure_code(error))
+                self._pending_payloads[event.operation_id] = event
+                was_empty = not self._completed
+                self._completed.append(CompletedControl(allocation_id=event.allocation_id,
+                    boot_id=event.boot_id, reply=reply))
+                if was_empty:
+                    self._notify_reply_locked()
+                return True
             except BaseException:
                 self._release_control_locked(event.operation_id)
                 raise

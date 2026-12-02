@@ -166,8 +166,11 @@ def test_pending_rpc_and_unread_reply_prevent_release_and_late_rpc_cannot_reopen
         service.acknowledge_reply(reply)
         _release(service, lease, work, ref)
         _release(service, lease, work, ref)
-        with pytest.raises(DataflowError, match='cannot|differs|logical work'):
-            service.submit(event)
+        assert service.submit(event)
+        refused, = service.poll_replies(max_replies=1)
+        assert refused.reply.status == 'error' and refused.reply.error_code == 'FENCED'
+        assert service._worker_binding(lease.allocation_id)['work_id'] is None
+        service.acknowledge_reply(refused)
 
         next_work = replace(work, work_id=identity(['next authorized work']))
         with pytest.raises(DataflowError, match='advance'):
@@ -325,8 +328,11 @@ def test_submit_cannot_admit_old_rpc_concurrently_with_revoking_work(tmp_path, m
             finally:
                 allow_release.set()
             release.result(timeout=3)
-            with pytest.raises(DataflowError, match='FENCED'):
-                late.result(timeout=3)
+            assert late.result(timeout=3)
+        refused, = service.poll_replies(max_replies=1)
+        assert refused.reply.status == 'error' and refused.reply.error_code == 'FENCED'
+        assert service._worker_binding(lease.allocation_id)['work_id'] is None
+        service.acknowledge_reply(refused)
         assert not service._pending_payloads
 
 

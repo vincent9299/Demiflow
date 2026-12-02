@@ -43,6 +43,36 @@ def test_original_request_and_unread_reply_share_one_hold_until_real_ack(tmp_pat
         assert env.run.journal.budget_consumed('requests') == 2
 
 
+def test_rejected_program_rpc_replies_without_dispatch_and_keeps_original_hold(tmp_path, monkeypatch):
+    from dataclasses import asdict
+    from demiflow.execution.contracts.dataflow import ArtifactCommand
+    with service_env(tmp_path) as env:
+        service = env.service
+        lease = service._leases['allocation']
+        service.register_worker(lease, (), business_enabled=False, program_loading=False)
+        first = event(env, 1)
+        request = replace(first, kind='artifact', payload=asdict(ArtifactCommand(
+            first.operation_id, 'begin_staging', None, 'original-store', 32)))
+        budget, demand = budget_for(request)
+        service.bind_control_budget(budget)
+        monkeypatch.setattr(service, 'dispatch', lambda request: pytest.fail('denied RPC executed'))
+        monkeypatch.setattr(service, '_failure_reply', lambda *args: pytest.fail('driver waited for failure formatting'))
+        assert service.submit(request)
+        assert service.submit(request)  # Exact redelivery keeps one refusal.
+        assert not service._inflight and service._queue.empty()
+        assert budget.usage()['control'] == demand.peak_bytes
+        reply, = service.poll_worker_replies(max_replies=8,
+            allocation_id=lease.allocation_id, boot_id=lease.boot_id)
+        assert reply.reply.operation_id == request.operation_id
+        assert reply.reply.status == 'error' and reply.reply.error_code == 'FENCED'
+        assert reply.reply.payload is None
+        assert service._pending_payloads == {request.operation_id: request}
+        assert not service._worker_binding(lease.allocation_id)['program_loading']
+        assert env.run.journal.budget_consumed('requests') == 0
+        service.acknowledge_reply(reply)
+        assert not service._pending_payloads and budget.usage()['control'] == 0
+
+
 def test_full_ordinary_lane_does_not_take_completion_or_optional_room(tmp_path):
     with service_env(tmp_path) as env:
         request = event(env, 1)
