@@ -698,26 +698,31 @@ def _program_manifest(store, ref, bounds):
 
 # --- D012 -------------------------------------------------------------------
 def test_d012(env):
-    compiled = compile_programs(env.action)
+    # This is the current seal identity test. Its complete graph includes the
+    # execution contract's input_distribution/main/keys (wire depth 10), so use
+    # the actual policy just like the driver; the old depth-8 refusal is tested
+    # independently below, not relaxed in make_bounds or the production codec.
+    bounds = current_program_bounds(env.action)
+    compiled = compile_programs(env.action, bounds=bounds)
     graph = compiled.graph
-    physical = make_physical(ACTION, graph, env.store)
-    staged = _stage_graph(env.action, compiled, env.store)
+    physical = make_physical(ACTION, graph, env.store, bounds=bounds)
+    staged = _stage_graph(env.action, compiled, env.store, bounds=bounds)
     sealed = seal.seal_dataflow(env.action, staged, physical, store=env.store)
     assert isinstance(sealed, seal.SealedExecution)
     binding = env.run.journal.source_binding(ACTION + "-dataflow-sealed")
     assert binding is not None and binding["schema"] == seal.SEAL_SCHEMA
     assert binding["graph_digest"] == compute_graph_digest(staged)
     # same action, different plan is refused (write-once fact)
-    other_physical = make_physical(ACTION, graph, env.store, plan_revision=2)
+    other_physical = make_physical(ACTION, graph, env.store, plan_revision=2, bounds=bounds)
     _code_error(lambda: seal.seal_dataflow(env.action, staged, other_physical, store=env.store),
                 "INVALID_CONTRACT")
     # a failed seal (missing program artifact) never writes the plan fact
     env.run.journal.bind_execution_action(env.run.fence, "action-fail", {"kind": "dataflow"})
     action2 = RunAction(env.run, "action-fail", {"kind": "dataflow"})
-    compiled2 = compile_programs(action2)
+    compiled2 = compile_programs(action2, bounds=bounds)
     graph2 = compiled2.graph
-    physical2 = make_physical("action-fail", graph2, env.store)
-    staged2 = _stage_graph(action2, compiled2, env.store)
+    physical2 = make_physical("action-fail", graph2, env.store, bounds=bounds)
+    staged2 = _stage_graph(action2, compiled2, env.store, bounds=bounds)
     missing_ref = ArtifactRef(digest="0" * 64, size_bytes=1, store_id="test", key="0" * 64,
                               media_type=seal.PROGRAM_MEDIA)
     bad_graph = replace(staged2, nodes=(replace(staged2.nodes[0], program_ref=missing_ref),)
@@ -725,6 +730,21 @@ def test_d012(env):
     _code_error(lambda: seal.seal_dataflow(action2, bad_graph, physical2, store=env.store),
                 "CORRUPT_ARTIFACT")
     assert env.run.journal.source_binding("action-fail-dataflow-sealed") is None
+
+
+def test_current_execution_contract_still_rejects_original_shallow_wire_bound(env):
+    from demiflow.execution.contracts.dataflow_codec import encode_wire
+    bounds = make_bounds()
+    assert bounds.max_depth == 8
+    compiled = compile_programs(env.action, bounds=bounds)
+    graph = _stage_graph(env.action, compiled, env.store, bounds=bounds)
+    node = next(node for node in graph.nodes if node.kernel.kind == 'MapOp')
+    distribution = node.kernel.configuration['execution_contract']['input_distribution']['main']
+    assert set(distribution) == {'kind', 'keys', 'key_encoding_version', 'partition_function'}
+    with pytest.raises(DataflowError, match='depth budget') as error:
+        encode_wire(graph, type_name='DataflowGraph', bounds=bounds)
+    assert error.value.code == 'BUDGET_EXCEEDED'
+    assert env.run.journal.source_binding(ACTION + '-dataflow-sealed') is None
 
 
 # --- D013 -------------------------------------------------------------------

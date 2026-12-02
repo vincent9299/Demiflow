@@ -724,6 +724,11 @@ class OperatorKernel:
             raise _err('INVALID_CONTRACT', 'invalid logical callback task policy')
         self._task_frontier = 0
         self._task_ordinal = None
+        # A private task can retire its semantic owner while the invocation
+        # cursor still belongs to this occurrence. The live instance remains
+        # authoritative when present; this field carries its cursor across the
+        # owner-free boundary and repeated checkpoints there.
+        self._task_call_ordinal = 0
         self._task_group = spec.configuration.get('task_group', self._occurrence)
         self._task_origin = spec.configuration.get('task_origin', True)
         if type(self._task_origin) is not bool:
@@ -891,6 +896,8 @@ class OperatorKernel:
 
     def _install_instance(self, slot, instance):
         instance.native_scope = (self._occurrence, self._partition_id) + ((slot,) if self._worker_scope else ())
+        if self._task_rows and self._shared_actor is None and not self._worker_scope:
+            instance.native_call_ordinal = self._task_call_ordinal
         self._instances[slot] = instance
         if slot == 0:
             self._instance = instance
@@ -1288,6 +1295,8 @@ class OperatorKernel:
         if self._task_ordinal is not None and ordinal < self._task_ordinal:
             raise _err('INVALID_CONTRACT', 'logical callback tasks arrived out of order')
         if self._task_ordinal is not None and ordinal != self._task_ordinal and self._shared_actor is None:
+            if isinstance(self._instance, AsyncInstance):
+                self._task_call_ordinal = self._instance.native_call_ordinal
             _close_instance(self._instance)
             self._instances[0] = self._instance = None
         self._task_ordinal = ordinal
@@ -1751,7 +1760,7 @@ class OperatorKernel:
                 'occurrence_id': self._occurrence, 'partition_id': self._partition_id,
                 'config_digest': _hash_id([_canonical(self._spec.configuration)]),
                 'output_cursor': self._emitted, 'batch_ordinal': self._batch_ordinal,
-                'call_ordinal': self._instance.native_call_ordinal if isinstance(self._instance, AsyncInstance) else 0}
+                'call_ordinal': self._instance.native_call_ordinal if isinstance(self._instance, AsyncInstance) else self._task_call_ordinal}
             counts = [image['output_cursor'], image['batch_ordinal'], image['call_ordinal']]
             if self._task_rows:
                 image['task'] = {'batch_rows': self._task_rows, 'input_frontier': self._task_frontier,
@@ -1798,7 +1807,7 @@ class OperatorKernel:
             "group_base": {key: dict(value) for key, value in self._group_base.items()},
             "timer_deadline": self._timer_deadline,
             "output_cursor": self._emitted,
-            "call_ordinal": self._instance.native_call_ordinal if isinstance(self._instance, AsyncInstance) else 0,
+            "call_ordinal": self._instance.native_call_ordinal if isinstance(self._instance, AsyncInstance) else self._task_call_ordinal,
             "worker_states": worker_states,
             "worker_calls": [instance.native_call_ordinal if instance is not None else 0 for instance in self._instances] if self._worker_scope else None,
             "call_slots": list(self._calls.slots) if self._calls is not None else None,
@@ -1943,6 +1952,9 @@ class OperatorKernel:
         pending = image.get('inflight_calls', ())
         if any(isinstance(item, Mapping) and 'ordinal' not in item for item in pending):
             raise _err('INCOMPATIBLE_HISTORY', 'Pending calls lack their original invocation ordinal')
+        call_ordinal = image.get('call_ordinal', 0)
+        if type(call_ordinal) is not int or not 0 <= call_ordinal < 2**63:
+            raise _err('CORRUPT_ARTIFACT', 'Invalid native invocation cursor')
         if image.get("aggregate_state") is not None:
             raise _err("INCOMPATIBLE_HISTORY", "Retired partial aggregate state cannot resume computation")
         if 'recovery_rows' in image:
@@ -1963,6 +1975,8 @@ class OperatorKernel:
                 raise _err('CORRUPT_ARTIFACT', 'invalid logical task frontier')
             self._task_frontier = frontier
             self._task_ordinal = ordinal
+            if self._shared_actor is None and not self._worker_scope:
+                self._task_call_ordinal = call_ordinal
         if self._spec.kind == 'union':
             if (set(image['ports']) != set(self._ports) or any(
                     set(value) != {'refs', 'pending', 'eoi', 'count', 'bytes'}
@@ -2022,13 +2036,13 @@ class OperatorKernel:
                     or len(self._groups)>int(_cfg(self._spec,'max_groups'))):
                 raise _err('CORRUPT_ARTIFACT','Recovered stream groups exceed original buffer grants')
         self._emitted = int(image["output_cursor"])
-        if not self._worker_scope and (image["state"] is not None or image.get('call_ordinal', 0)):
+        completed_task = (self._task_rows and self._task_origin and self._shared_actor is None
+                          and self._task_frontier > 0 and self._task_frontier % self._task_rows == 0
+                          and image['state'] is None and not pending and not self._batch and not self._groups)
+        if not self._worker_scope and not completed_task and (image["state"] is not None or call_ordinal):
             self._slot_instance(0)
         if isinstance(self._instance, AsyncInstance):
-            ordinal = image.get('call_ordinal', 0)
-            if type(ordinal) is not int or ordinal < 0:
-                raise _err('CORRUPT_ARTIFACT', 'Invalid native invocation cursor')
-            self._instance.native_call_ordinal = ordinal
+            self._instance.native_call_ordinal = call_ordinal
         self._skip = 0  # incremental inputs resume after the committed prefix
         self._finish_cursor = None
         cursor = image.get('finish_cursor')
