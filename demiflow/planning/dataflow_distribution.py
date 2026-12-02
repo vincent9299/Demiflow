@@ -118,22 +118,33 @@ def infer_layouts(graph, stages, exchanges, *, optimize=False):
     return outputs, routed, tuple(channels[edge.edge_id] for edge in exchanges)
 
 
-def instance_residency(graph, stage):
-    """Count proven fixed instance owners once; unknown heap has no extra grant."""
+def instance_bytes(config, occurrence):
+    """(total, shared part, shared owner or None) of one occurrence's fixed instance bytes.
+
+    ``shared_instance_resident_bytes`` is the part held once by a genuinely
+    shared actor instance; per-occurrence resources (e.g. explicit request
+    clients) stay in the remainder. Without a shared binding all is private.
+    """
     from demiflow.execution.contracts.dataflow import shared_binding
+    total = config.get('instance_resident_bytes', 0)
+    shared = config.get('shared_instance_resident_bytes', 0)
+    if type(total) is not int or total < 0 or type(shared) is not int or not 0 <= shared <= total:
+        raise DataflowError('INVALID_CONTRACT', 'Instance residency must be nonnegative bytes with shared <= total')
+    binding = shared_binding(config, occurrence)
+    return (total, 0, None) if binding is None else (total, shared, binding['owner'])
+
+
+def instance_residency(graph, stage):
+    """Each occurrence's private instance bytes plus each proved shared owner's part once."""
     nodes = {node.occurrence_id: node for node in graph.nodes}
-    owners = {}
+    private, owners = 0, {}
     for occurrence in stage.occurrences:
-        config = nodes[occurrence].kernel.configuration
-        amount = config.get('instance_resident_bytes', 0)
-        if type(amount) is not int or amount < 0:
-            raise DataflowError('INVALID_CONTRACT', 'Instance residency must be nonnegative bytes')
-        shared = shared_binding(config, occurrence)
-        owner = shared['owner'] if shared is not None else occurrence
-        if owner in owners and owners[owner] != amount:
-            raise DataflowError('INVALID_CONTRACT', 'Shared instance residency facts disagree')
-        owners[owner] = amount
-    return sum(owners.values())
+        total, shared, owner = instance_bytes(nodes[occurrence].kernel.configuration, occurrence)
+        private += total - shared
+        if owner is not None:
+            if owners.setdefault(owner, shared) != shared:
+                raise DataflowError('INVALID_CONTRACT', 'Shared instance residency facts disagree')
+    return private + sum(owners.values())
 
 
 def bind_layouts(graph, stages, exchanges, *, optimize=False, seal_windows=True):
