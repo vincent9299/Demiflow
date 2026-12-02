@@ -226,6 +226,19 @@ def transfer_from_document(value):
     return _construct_payload(document, 'TransferBlock')
 
 
+def validate_control_limits(value):
+    """Validate actual driver capacity facts; no lane or work is granted here."""
+    if not isinstance(value, Mapping) or set(value) != {
+            'control_bytes', 'ingress_bytes', 'raw_window_bytes', 'carrier'}:
+        _fail('transport control limits have unexpected fields')
+    for field in ('control_bytes', 'ingress_bytes', 'raw_window_bytes'):
+        _integer(value[field], 'transport control.' + field)
+    if type(value['carrier']) is not str or value['carrier'] not in {'thread', 'socket', 'wire'}:
+        _fail('transport control carrier is not registered')
+    if value['carrier'] == 'thread' and value['raw_window_bytes'] != 0:
+        _fail('thread control has no encoded raw window')
+
+
 def decode_transport_binding(command):
     """Validate an authenticated bind command; it does not grant that binding."""
     from .dataflow import _ident, _sha256, _json_map, thaw_json
@@ -233,8 +246,11 @@ def decode_transport_binding(command):
     versioned = isinstance(command, Mapping) and 'schema' in command
     if versioned:
         fields.add('schema')
-        if command['schema'] != 'demiflow.transport_binding.v2':
+        if command['schema'] not in ('demiflow.transport_binding.v2', 'demiflow.transport_binding.v3'):
             _fail('unsupported transport binding schema')
+        if command['schema'] == 'demiflow.transport_binding.v3':
+            fields.add('control_limits')
+            validate_control_limits(command.get('control_limits'))
     if not isinstance(command, Mapping) or set(command) != fields or command['kind'] != 'bind_transport':
         _fail('bind_transport command has unexpected fields')
     _sha256(command['operation_id'], 'transport binding operation')
@@ -249,10 +265,12 @@ def decode_transport_binding(command):
     routes, seen = [], set()
     route_fields = {'edge_id', 'route_epoch', 'target_partition', 'producer_work_id',
         'producer_assignment_epoch', 'receiver_work_id', 'receiver_assignment_epoch'}
-    if versioned:
+    partitioned = versioned and command['schema'] == 'demiflow.transport_binding.v2'
+    if partitioned:
         route_fields.add('producer_partition')
     for route in command['routes']:
-        if not isinstance(route, Mapping) or set(route) != route_fields:
+        allowed = (route_fields, route_fields | {'producer_partition'}) if versioned and command['schema'] == 'demiflow.transport_binding.v3' else (route_fields,)
+        if not isinstance(route, Mapping) or set(route) not in allowed:
             _fail('transport route has unexpected fields')
         for field in ('edge_id', 'producer_work_id', 'receiver_work_id'):
             _sha256(route[field], 'transport route.' + field)
@@ -260,7 +278,7 @@ def decode_transport_binding(command):
             _integer(route[field], 'transport route.' + field, minimum=1)
         _integer(route['route_epoch'], 'transport route epoch')
         _ident(route['target_partition'], 'transport target partition')
-        if versioned:
+        if 'producer_partition' in route:
             _ident(route['producer_partition'], 'transport producer partition')
         key = tuple(route[field] for field in ('producer_work_id', 'producer_assignment_epoch',
                     'edge_id', 'target_partition', 'route_epoch'))

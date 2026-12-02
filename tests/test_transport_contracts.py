@@ -452,3 +452,38 @@ def test_assignment_v7_cohort_is_bounded_canonical_and_absent_from_old_wire(boun
     old_raw = encode_wire(old, type_name='WorkerAssignment', bounds=bounds)
     assert b'capture_cohort' not in old_raw
     assert decode_wire(old_raw, type_name='WorkerAssignment', bounds=bounds).capture_cohort == ()
+
+
+def test_transport_binding_v3_carries_closed_actual_capacity_facts():
+    from demiflow.execution.contracts.transport import decode_transport_binding
+    command = dict(kind='bind_transport', schema='demiflow.transport_binding.v3',
+        operation_id='a' * 64, producer=endpoint_document(endpoint()),
+        receiver=None, shared_allowed=False, routes=[], control_limits={
+            'control_bytes': 694267, 'ingress_bytes': 468490,
+            'raw_window_bytes': 65540, 'carrier': 'socket'})
+    assert decode_transport_binding(command)[2:] == (None, False, ())
+    for changed in ({'ingress_bytes': True}, {'raw_window_bytes': -1},
+                    {'carrier': 'fake'}, {'carrier': 'thread'}, {'grant': 1}):
+        with pytest.raises(DataflowError):
+            decode_transport_binding(dict(command, control_limits={**command['control_limits'], **changed}))
+    # This is a factual ceiling, never a producer/reader grant.
+    with pytest.raises(DataflowError, match='initialization'):
+        decode_transport_binding(dict(command, shared_allowed=True))
+
+
+def test_transfer_fit_uses_current_bound_capacity_without_granting_room(bounds):
+    from demiflow.execution.worker.control_delivery import transfer_event_fits
+    from demiflow.execution.contracts.transport import transfer_document
+    from test_runtime_v3_c import make
+    ref = ArtifactRef('b' * 64, 32, 'run', 'b' * 64, 'application/octet-stream')
+    block = TransferBlock('demiflow.transfer_block.v1', 'c' * 64, 1, 32, ref, None)
+    payload = dict(delivery_id='d' * 64, producer_partition='p', target_partition='q',
+        edge_id='e' * 64, route_epoch=0, first_route_sequence=0, last_route_sequence=0,
+        block=transfer_document(block))
+    event = make('WorkerEvent', schema='demiflow.dataflow_event.v4', kind='data',
+        work_id='f' * 64, assignment_epoch=1, payload=payload)
+    limits = dict(control_bytes=694267, ingress_bytes=468490, raw_window_bytes=65540, carrier='socket')
+    assert transfer_event_fits(event, bounds=bounds, limits=limits)
+    assert not transfer_event_fits(event, bounds=bounds, limits=dict(limits, ingress_bytes=1))
+    assert not transfer_event_fits(event, bounds=bounds, limits=dict(limits, control_bytes=1))
+    assert limits == dict(control_bytes=694267, ingress_bytes=468490, raw_window_bytes=65540, carrier='socket')

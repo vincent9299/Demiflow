@@ -2028,43 +2028,60 @@ class WorkerGraphRunner:
         from demiflow.execution.contracts.dataflow import TransferBlock
         from demiflow.execution.contracts.dataflow_codec import encode_wire
         key = None
+        release_started = False
         try:
             if spec is None or spec.mode == 'memory_incremental':
-                body, format, carriers = self._prepare_transfer_records(records, edge=edge, spec=spec,
-                    target=target, validated_raw=validated_raw)
-                while self._advance_local_delivery():
-                    pass
+                force_frames = False
                 while True:
-                    self.services.check_stop()
-                    if self.e._cancel_event.is_set():
-                        raise DataflowError('CANCELLED', 'business execution cancelled')
-                    with self._condition:
-                        generation = self._wake_generation
-                    try:
-                        locator = self._peer.put(body, format=format, row_count=row_count,
-                            encoded_bytes=encoded_bytes, carriers=carriers,
-                            deadline_ms=max(1, int((deadline - time.monotonic()) * 1000)))
-                        break
-                    except DataflowError as exc:
-                        # This exact prepared body and channel lease remain on
-                        # the original business stack. No key/physical owner
-                        # has been installed and no source/kernel is rerun.
-                        if (exc.code != 'CAPACITY_PENDING' or not exc.retryable
-                                or not exc.context.get('transport_publication_pending')):
-                            raise
-                        if self._park_mode and not (spec is not None and spec.mode == 'memory_incremental'):
-                            raise DataflowError('RESOURCE_INFEASIBLE',
-                                'one operator invocation exceeds the parked physical output window; co-resident execution required') from exc
-                        if time.monotonic() >= deadline:
-                            raise DataflowError('DEADLINE_EXCEEDED', 'physical output release deadline') from exc
-                        if self._advance_local_delivery():
-                            continue
+                    body, format, carriers = self._prepare_transfer_records(records, edge=edge, spec=spec,
+                        target=target, validated_raw=validated_raw, force_frames=force_frames)
+                    while self._advance_local_delivery():
+                        pass
+                    while True:
+                        self.services.check_stop()
+                        if self.e._cancel_event.is_set():
+                            raise DataflowError('CANCELLED', 'business execution cancelled')
                         with self._condition:
-                            if generation == self._wake_generation and not self.e._cancel_event.is_set():
-                                self._condition.wait(.01)
-                key = locator['key']
-                block = TransferBlock('demiflow.transfer_block.v1', delivery, row_count,
-                                      encoded_bytes, None, locator)
+                            generation = self._wake_generation
+                        try:
+                            locator = self._peer.put(body, format=format, row_count=row_count,
+                                encoded_bytes=encoded_bytes, carriers=carriers,
+                                deadline_ms=max(1, int((deadline - time.monotonic()) * 1000)))
+                            break
+                        except DataflowError as exc:
+                            # This exact prepared body and channel lease remain on
+                            # the original business stack. No key/physical owner
+                            # has been installed and no source/kernel is rerun.
+                            if (exc.code != 'CAPACITY_PENDING' or not exc.retryable
+                                    or not exc.context.get('transport_publication_pending')):
+                                raise
+                            if self._park_mode and not (spec is not None and spec.mode == 'memory_incremental'):
+                                raise DataflowError('RESOURCE_INFEASIBLE',
+                                    'one operator invocation exceeds the parked physical output window; co-resident execution required') from exc
+                            if time.monotonic() >= deadline:
+                                raise DataflowError('DEADLINE_EXCEEDED', 'physical output release deadline') from exc
+                            if self._advance_local_delivery():
+                                continue
+                            with self._condition:
+                                if generation == self._wake_generation and not self.e._cancel_event.is_set():
+                                    self._condition.wait(.01)
+                    key = locator['key']
+                    block = TransferBlock('demiflow.transfer_block.v1', delivery, row_count,
+                                          encoded_bytes, None, locator)
+                    payload['block'] = json.loads(encode_wire(block, type_name='TransferBlock', bounds=self.bounds))['payload']
+                    if self._transfer_descriptor_fits(payload, terminal=edge is None):
+                        break
+                    release_started = True
+                    self._peer.release(key)
+                    release_started = False
+                    key = None
+                    if row_count > 1:
+                        raise DataflowError('CAPACITY_PENDING', 'Original control descriptor needs a smaller transfer prefix',
+                            context={'delivery_split_at': row_count // 2}, retryable=True)
+                    if format == 'buffer_views' and (spec is None or spec.transport_requirement == 'any'):
+                        force_frames = True
+                        continue
+                    raise DataflowError('RESOURCE_INFEASIBLE', 'Transfer descriptor exceeds its bound driver control receiver')
             else:
                 frame = self._encode_transfer_frames(records, validated_raw)
                 ref = self.services.store.put(iter([frame]), max_bytes=len(frame),
@@ -2072,6 +2089,8 @@ class WorkerGraphRunner:
                 block = TransferBlock('demiflow.transfer_block.v1', delivery, row_count,
                                       encoded_bytes, ref, None)
             payload['block'] = json.loads(encode_wire(block, type_name='TransferBlock', bounds=self.bounds))['payload']
+            if key is None and not self._transfer_descriptor_fits(payload, terminal=edge is None):
+                raise DataflowError('RESOURCE_INFEASIBLE', 'Durable descriptor exceeds its bound driver control receiver')
             if key is not None or output_release is not None:
                 work, epoch = self._work_binding
                 self.e._transport.publish(delivery, owner=(work.work_id, epoch),
@@ -2082,6 +2101,8 @@ class WorkerGraphRunner:
                 if pending is not None:
                     pending.handed_off(callbacks)
         except BaseException:
+            if release_started:
+                raise  # The original physical owner and credit remain live for cleanup.
             if key is not None:
                 self._peer.release(key)
             if lease is not None:
@@ -2098,6 +2119,15 @@ class WorkerGraphRunner:
             self._terminal_delivery_sequence += 1
         else:
             self._transport_tails[(edge.edge_id, target)] = last_sequence
+
+    def _transfer_descriptor_fits(self, payload, *, terminal):
+        from .control_delivery import transfer_event_fits
+        limits = self.e._driver_control_limits
+        if limits is None:
+            raise DataflowError('FENCED', 'Output precedes its actual driver control binding')
+        event = self.e._event('terminal' if terminal else 'data', payload=payload,
+            operation_id=payload['delivery_id'], work_binding=self._work_binding)
+        return transfer_event_fits(event, bounds=self.bounds, limits=limits)
 
     def _delivery_receiver(self, edge, spec, target):
         if spec is None:
@@ -2167,7 +2197,7 @@ class WorkerGraphRunner:
             _frame_block_rows=len(records))
         return b''.join(frames)
 
-    def _prepare_transfer_records(self, records, *, edge, spec, target, validated_raw):
+    def _prepare_transfer_records(self, records, *, edge, spec, target, validated_raw, force_frames=False):
         from demiflow.execution.contracts.dataflow import describe_buffer_block
         from demiflow.execution.contracts.record_codec import admit_workspace
         from demiflow.execution.exchange.dataflow_transport import select_transport
@@ -2187,6 +2217,10 @@ class WorkerGraphRunner:
             route = (None, endpoint, shared_allowed)
         receiver = route[1] if route is not None else None
         requirement = spec.transport_requirement if spec is not None else 'any'
+        if force_frames:
+            if requirement != 'any':
+                raise DataflowError('RESOURCE_INFEASIBLE', 'Required native representation has no frame fallback')
+            return self._encode_transfer_frames(records, validated_raw), 'record_frames', ('tcp',)
         if requirement != 'any':
             from demiflow.execution.contracts.transport_requirements import validate_transport_pair
             validate_transport_pair(requirement, producer, receiver, shared_allowed=route is not None and route[2])

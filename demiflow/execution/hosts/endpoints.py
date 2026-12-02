@@ -245,8 +245,8 @@ class _EndpointBase:
                        binding_schema=None):
         """Install one observed pair and wait for actual acceptance.
 
-        binding_schema explicitly selects v2 producer-partition routes; its
-        omission preserves the original closed binding document.
+        The actual current driver lanes travel in the existing v3 bind.
+        Route fields retain their original partitioned/unpartitioned meaning.
         """
         from demiflow.execution.contracts.transport import endpoint_document
         from demiflow.execution.contracts.recovery_contract import identity
@@ -257,8 +257,17 @@ class _EndpointBase:
         body = {'producer': endpoint_document(producer),
                 'receiver': endpoint_document(receiver) if receiver is not None else None,
                 'shared_allowed': shared_allowed, 'routes': [thaw_json(route) for route in routes]}
-        if binding_schema is not None:
-            body['schema'] = binding_schema
+        residency = self._control_residency
+        if residency is None:
+            raise DataflowError('FENCED', 'Transport binding requires the actual driver control owner')
+        from .configuration import driver_control_raw_window
+        policy = self._services.policy
+        carrier = ('thread' if policy.provider == 'local' and policy.worker_mode == 'thread'
+                   else 'wire' if policy.provider == 'ray_core' else 'socket')
+        body.update(schema='demiflow.transport_binding.v3', control_limits={
+            'control_bytes': residency.budget.capacities['control'],
+            'ingress_bytes': residency.budget.capacities['ingress'],
+            'raw_window_bytes': driver_control_raw_window(policy), 'carrier': carrier})
         operation = identity(['transport-bind-v1', self._assignment.attempt,
                               self._allocation_id, self._boot_id, body])
         self._transport_command({'kind': 'bind_transport', 'operation_id': operation, **body},

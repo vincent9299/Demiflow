@@ -114,6 +114,7 @@ class DataflowWorkerExecutor:
         self._transport_routes = {}
         self._transport_inputs = {}
         self._terminal_transport = None
+        self._driver_control_limits = None
         self._pool_close_failure = None
         self._mailbox = mailbox
         self.assignment: "WorkerAssignment | None" = None
@@ -1708,10 +1709,18 @@ class DataflowWorkerExecutor:
             local = (lease.allocation_id, lease.boot_id)
             is_producer = (producer.allocation_id, producer.boot_id) == local
             is_receiver = receiver is not None and (receiver.allocation_id, receiver.boot_id) == local
+            limits = command.get('control_limits')
+            if limits is not None:
+                from demiflow.execution.contracts.dataflow import _json_map, thaw_json
+                limits = _json_map(thaw_json(limits), 'transport driver control')
+                if self._driver_control_limits is not None and self._driver_control_limits != limits:
+                    raise _dataflow_error('FENCED', 'Transport binding changed the original driver control capacity')
             if receiver is None:
                 if not is_producer:
                     raise _dataflow_error('FENCED', 'Transport endpoint belongs to another physical Worker')
                 self._peer.bind_endpoint(producer)
+                if limits is not None:
+                    self._driver_control_limits = limits
                 return
             if not (is_producer or is_receiver):
                 raise _dataflow_error('FENCED', 'Transport pair does not contain this physical Worker')
@@ -1765,6 +1774,8 @@ class DataflowWorkerExecutor:
             self._peer.bind_peer(receiver if is_producer else producer, shared_allowed=shared_allowed)
             if terminal_reader:
                 self._terminal_transport = (receiver, shared_allowed)
+            if limits is not None:
+                self._driver_control_limits = limits
             self._transport_routes.update(additions)
             self._transport_inputs.update(inputs)
 
