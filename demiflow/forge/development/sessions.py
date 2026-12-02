@@ -145,6 +145,7 @@ def provider_capabilities(
             compaction='native' if caps is not None and caps.supports_compact else 'unsupported',
             input_requests='supported' if caps is not None and caps.supports_pre_tool_approval else 'unsupported',
             history_replay='supported' if caps is not None and caps.supports_resume else 'unsupported',
+            steering='supported' if caps is not None and caps.supports_steer else 'unsupported',
         ))
     return described
 

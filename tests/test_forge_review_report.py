@@ -128,6 +128,7 @@ def test_removed_target_reaches_the_reviewer_marked_deleted_and_is_cited_on_its_
     assert 'after' not in files[name] and files[name]['before_lines'] == 2
     assert 'deleted' not in files[added] and 'before' not in files[added]
     assert '"deleted": true' in seen[0]
+    assert '`demiflow forge check` does not\n  run in this read-only workspace' in seen[0]
     assert result['status'] == 'passed' and result['checks'][1]['side'] == 'before'
 
 

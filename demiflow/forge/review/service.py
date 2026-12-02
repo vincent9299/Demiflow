@@ -65,6 +65,9 @@ You run inside a read-only workspace rooted at the candidate project:
   lines of its `after_lines` in `after`.
 - Query public SDK signatures and contracts on demand via:
   `demiflow forge context --root . --api <MODULE:SYMBOL>` or `demiflow forge context --root . --topic <TOPIC>`.
+- `host_observations` carries what the host observed, including its static checks of this candidate
+  (`native_flow`, `project_layout`) when it ran them. Rely on those results: `demiflow forge check` does not
+  run in this read-only workspace.
 
 Citation rules:
 - Use exact 1-based line numbers from the indicated `before` or `after` side of that project-relative

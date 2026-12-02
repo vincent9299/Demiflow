@@ -308,6 +308,7 @@ class Deployment:
                 compaction=described['compaction'],
                 input_requests=described['input_requests'],
                 history_replay=described['history_replay'],
+                steering=described['steering'],
                 reason=described['reason'],
             ))
         available = any(p['available'] for p in providers)
