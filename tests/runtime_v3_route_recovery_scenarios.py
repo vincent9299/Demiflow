@@ -473,7 +473,7 @@ def _first_native_action(fx,dataset,run,routing,evidence):
                                  bounds=bounds,source_id=declaration.occurrence_id)
             snapshots.append(snap)
             splits.extend(plan_source_splits(snap,declaration.source_spec,target_partitions=1,bounds=bounds))
-        constants=resolve_execution_constants(graph,action=request.action,store=services.store,policy=policy)
+        constants=resolve_execution_constants(graph,action=request.action,store=services.store,bounds=bounds,policy=policy)
         physical=compile_physical_dataflow(graph,tuple(snapshots),tuple(splits),policy=policy,
             hosts=services.hosts,bounds=bounds,constants_ref=constants)
         consumer=next(n.occurrence_id for n in graph.nodes if n.kind=='transform')
