@@ -107,7 +107,9 @@ def test_whole_channel_refs_bind_two_cuts_and_restore_the_same_ledgers(tmp_path)
         services = _services(store)
         state = exchange.open_channels(physical.exchanges, services=services)
         state.mark_eoi(inbound.channel_id, 'p0')
-        seq = state.issue_sequence(outbound.channel_id)
+        state.restore_channel(outbound.channel_id, {**state.snapshot_document(outbound.channel_id),
+            'sequence_next': 1})  # Original historical frontier for this retained row.
+        seq = 0  # Original producer route ordinal; the channel never issues it.
         record = make_record({'result': 1}, sequence=seq)
         state.enqueue(outbound.channel_id, seq, exchange.encode_record(record, bounds=physical.bounds))
         (routed,), wire = exchange._route_record_document(

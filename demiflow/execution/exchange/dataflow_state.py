@@ -313,11 +313,6 @@ class ChannelSetState:
         return channel
 
     # -- sequence / buffer ------------------------------------------------
-    def issue_sequence(self, channel_id):
-        with self._lock:
-            channel = self._open_channel(channel_id)
-            return channel["sequence"].issue()
-
     def next_sequence(self, channel_id):
         with self._lock:
             return self._channel(channel_id)["sequence"]._next

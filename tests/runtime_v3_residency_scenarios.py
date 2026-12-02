@@ -427,10 +427,13 @@ def _channel_recovery(fx):
             expected_state=channels.open_channels((spec,),services=services)
             expected=[routed(expected_state,r) for r in records]
             state=channels.open_channels((spec,),services=services)
+            # This original history already recorded four fixed producer rows.
+            state.restore_channel(spec.channel_id, {**state.snapshot_document(spec.channel_id),
+                'sequence_next': 4})
             prefix=[]
             for record in records[:4]:
                 prefix.append(routed(state,record))
-                state.enqueue(spec.channel_id,state.issue_sequence(spec.channel_id),
+                state.enqueue(spec.channel_id,record.sequence,
                               channels.encode_record(record,bounds=port._bounds))
             lease=state.reserve(spec.channel_id,'a',rows=1,size_bytes=17,operation_id=identity('credit'))
             slow=state.reserve(spec.channel_id,'a',rows=15,size_bytes=17,operation_id=identity('slow-reader'))

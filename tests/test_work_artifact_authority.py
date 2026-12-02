@@ -108,7 +108,9 @@ def test_handoff_and_cut_channel_wrappers_hold_the_same_actual_buffer(tmp_path):
         spec = _channel('outgoing', 'p1', 'p2')
         physical = _physical(store, (), spec)
         state = exchange.open_channels((spec,), services=_services(store))
-        seq = state.issue_sequence(spec.channel_id)
+        state.restore_channel(spec.channel_id, {**state.snapshot_document(spec.channel_id),
+            'sequence_next': 1})  # Original historical frontier for this retained row.
+        seq = 0  # Original producer route ordinal; the channel never issues it.
         record = make_record({'body': 7}, sequence=seq)
         state.enqueue(spec.channel_id, seq, exchange.encode_record(record, bounds=physical.bounds))
         completed, original = _snapshot(state, physical, store, _frontier(emitted=(spec.edge_id,)))

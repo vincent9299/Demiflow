@@ -122,7 +122,8 @@ def test_worker_restricted_local_native_never_downgrades_to_records(bounds):
 
 def test_worker_restores_real_restricted_body_under_its_smaller_original_window(bounds):
     a, b = pair(bounds, same_process=False, shared=True)
-    source = record({'body': b'a' * (256 * 1024)})
+    import numpy as np
+    source = record({'array': np.arange(256 * 1024, dtype=np.uint8)})
     native = describe_buffer_block((source,), bounds=bounds)
     locator = a.put(native, format='buffer_views', row_count=1, encoded_bytes=source.encoded_bytes,
                     carriers=('shm',), deadline_ms=1000)
@@ -142,11 +143,11 @@ def test_worker_restores_real_restricted_body_under_its_smaller_original_window(
             error.__traceback__ = None
             raise
         assert len(rows) == 1 and rows[0].record_id == source.record_id
-        child = rows[0].inline['body']
+        child = rows[0].inline['array'][1:3]
         rows = None
         borrowed.close(); gc.collect()
         assert b.drain_releases() == 0 and not released
-        assert bytes(child[:4]) == b'aaaa' and b.retained_bytes < limits.max_resident_bytes
+        assert child.tolist() == [1, 2] and b.retained_bytes < limits.max_resident_bytes
         child = None
         gc.collect(); assert b.drain_releases() == 1 and released == [True]
     finally:

@@ -586,9 +586,12 @@ def test_x008():
     services = make_services(store=store, bounds=bounds)
     spec = make_spec("ch-a")
     state = channels.open_channels((spec,), services=services)
+    # An original historical image supplied this frontier. New publishing
+    # uses the caller's fixed route ordinals, never a channel allocator.
+    state.restore_channel('ch-a', {**state.snapshot_document('ch-a'), 'sequence_next': 3})
     for i in range(3):
         encoded = channels.encode_record(make_record({"i": i}, sequence=i), bounds=bounds)
-        state.enqueue("ch-a", state.issue_sequence("ch-a"), encoded)
+        state.enqueue("ch-a", i, encoded)
     lease = state.reserve("ch-a", "r0", rows=1, size_bytes=10, operation_id=identity("lease-1"))
     cut = make_cut(sequence=10)
     refs = channels.snapshot_channels(state, cut=cut, store=store)
@@ -605,7 +608,7 @@ def test_x008():
     sspec = make_spec("ch-s", mode="finite_sealed", storage_bytes=1 << 20, scope_id="scope-1")
     sstate = channels.open_channels((sspec,), services=services)
     encoded = channels.encode_record(make_record({"i": 0}), bounds=bounds)
-    sstate.enqueue("ch-s", sstate.issue_sequence("ch-s"), encoded)
+    sstate.enqueue("ch-s", 0, encoded)
     manifest = channels.publish_segment((encoded,), spec=sspec, store=store, operation_id=identity("m-s"))
     sstate.register_completion("ch-s", ProducerCompletion(partition_id="p0", generation=1,
                                                           status="succeeded", last_sequence=0,
@@ -631,11 +634,12 @@ def test_x009():
     services = make_services(store=store, bounds=bounds)
     spec = make_spec("ch-r", routing="rebalance", consumers=("r0", "r1"))
     state = channels.open_channels((spec,), services=services)
+    state.restore_channel('ch-r', {**state.snapshot_document('ch-r'), 'sequence_next': 10})
     first = []
     for i in range(10):
         record = make_record({"i": i}, sequence=i)
         first.append(channels.route_record(record, spec=spec, state=state.routing)[0].reader_id)
-        state.enqueue("ch-r", state.issue_sequence("ch-r"),
+        state.enqueue("ch-r", i,
                       channels.encode_record(record, bounds=bounds))
     lease = state.reserve("ch-r", "r0", rows=1, size_bytes=10, operation_id=identity("lease-r"))
     refs = channels.snapshot_channels(state, cut=make_cut(sequence=20), store=store)
@@ -673,7 +677,7 @@ def test_x011(monkeypatch):
     state = channels.open_channels(specs, services=services)
     bounds = make_bounds()
     for spec in specs:
-        state.enqueue(spec.channel_id, state.issue_sequence(spec.channel_id),
+        state.enqueue(spec.channel_id, 0,
                       channels.encode_record(make_record({"x": 1}), bounds=bounds))
         state.reserve(spec.channel_id, "r0", rows=1, size_bytes=10,
                       operation_id=identity("op-" + spec.channel_id))
@@ -687,7 +691,8 @@ def test_x011(monkeypatch):
     channels.close_channels(state, reason="terminate", deadline_ms=1)
     assert state.closed
     assert state.reader_tombstone("ch-000", "r0") == "terminate"
-    expect_error("FENCED", state.issue_sequence, "ch-007")  # late data cannot revive
+    expect_error("FENCED", state.enqueue, "ch-007", 1,
+        channels.encode_record(make_record({"x": 2}), bounds=bounds))  # late data cannot revive
     assert state.outstanding_leases()  # undrained channels keep unknown ownership
     channels.close_channels(state, reason="again", deadline_ms=1)  # idempotent
     expect_error("INVALID_CONTRACT", channels.close_channels, state, reason="x", deadline_ms=0)
@@ -757,10 +762,9 @@ def test_x014():
     assert envelope["records"][0]["size_bytes"] == record.encoded_bytes
     payload = envelope["records"][0]["payload"]
     assert base64.b64decode(payload["data"]) == record_codec._encode_payload(record.inline, max_bytes=1 << 20)
-    # data and control share one sequence space: the next issue is the barrier slot
-    state = channels.open_channels((make_spec("ch-a"),), services=make_services())
-    seq_data = state.issue_sequence("ch-a")
-    seq_barrier = state.issue_sequence("ch-a")
+    # The envelope consumes ordinals already fixed by its actual caller.
+    # Keep the historical adjacent-data/barrier fixture without a new issuer.
+    seq_data, seq_barrier = 0, 1
     assert seq_barrier == seq_data + 1
     bridge.record_to_envelope(record, channel_id="ch-a", route_epoch=0, sequence=seq_data)
     barrier = bridge.cut_to_barrier(make_cut(sequence=seq_barrier), channel_id="ch-a",
@@ -858,7 +862,8 @@ def test_x017():
     assert closed == ["a", "b", "c"]  # one failure never skips the others
     state.close()  # idempotent
     assert closed == ["a", "b", "c"]
-    expect_error("FENCED", state.issue_sequence, "ch-a")
+    expect_error("FENCED", state.enqueue, "ch-a", 0,
+        channels.encode_record(make_record({"x": 1}), bounds=make_bounds()))
     # drained leases are returned; undrained data keeps unknown ownership
     drained = ChannelSetState((make_spec("ch-a"),), bounds=make_bounds())
     lease = drained.reserve("ch-a", "r0", rows=1, size_bytes=10, operation_id=identity("op-d"))
@@ -867,7 +872,7 @@ def test_x017():
     assert drained.reader_credit("ch-a", "r0")["bytes_left"] == drained.reader_credit("ch-a", "r0")["bytes_total"]
     held = ChannelSetState((make_spec("ch-a"),), bounds=make_bounds())
     held.reserve("ch-a", "r0", rows=1, size_bytes=10, operation_id=identity("op-h"))
-    held.enqueue("ch-a", held.issue_sequence("ch-a"),
+    held.enqueue("ch-a", 0,
                  channels.encode_record(make_record({"x": 1}), bounds=make_bounds()))
     held.close()
     assert len(held.outstanding_leases()) == 1  # not fake-released
