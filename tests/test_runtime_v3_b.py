@@ -209,8 +209,16 @@ def _start(worker):
             logical_worker_identity=((assignment.lease.allocation_id, assignment.lease.boot_id),
                                      (work.work_id, other.epoch)),
             _transport_endpoint=endpoint, send_business=current.receive)
-        current.receive({'kind': 'bind_transport', 'operation_id': identity(['test-endpoint', endpoint.identity]),
-            'producer': endpoint_document(endpoint), 'receiver': None, 'shared_allowed': False, 'routes': []})
+        from demiflow.execution.hosts.configuration import driver_control_raw_window
+        control = execution._control_residency.budget.capacities
+        policy = execution._policy
+        control_limits = {'control_bytes': control['control'], 'ingress_bytes': control['ingress'],
+            'raw_window_bytes': driver_control_raw_window(policy),
+            'carrier': 'thread' if policy.worker_mode == 'thread' else 'socket'}
+        current.receive({'kind': 'bind_transport', 'schema': 'demiflow.transport_binding.v3',
+            'operation_id': identity(['test-endpoint', endpoint.identity, control_limits]),
+            'control_limits': control_limits, 'producer': endpoint_document(endpoint),
+            'receiver': None, 'shared_allowed': False, 'routes': []})
     for producer in (other for other in item.siblings if not other.worker._closed):
         for receiver in (other for other in item.siblings if not other.worker._closed):
             routes = []
