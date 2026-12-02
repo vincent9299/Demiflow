@@ -655,57 +655,11 @@ def test_x009():
     expect_error("INVALID_CONTRACT", channels.restore_channels, (spec,), {}, services=services)
 
 
-# -- X010 reclaim_segments ------------------------------------------------------
-
-def test_x010():
-    store = FakeStore()
-    bounds = make_bounds()
-    services = make_services(store=store, bounds=bounds)
-    spec = make_spec("ch-a", consumers=("r0", "r1"), routing="broadcast")
-    state = channels.open_channels((spec,), services=services)
-    refs = []
-    for batch in range(3):
-        records = tuple(channels.encode_record(make_record({"i": batch * 2 + j},
-                                                           sequence=batch * 2 + j), bounds=bounds)
-                        for j in range(2))
-        ref = channels.publish_segment(records, spec=spec, store=store,
-                                       operation_id=identity("seg-%d" % batch))
-        state.register_segment("ch-a", ref, seq_end=batch * 2 + 1)
-        refs.append(ref)
-    cut = make_cut(sequence=50)
-    def image(cursors, confirmed=()):
-        contribution = CutContribution(cut_id=cut.cut_id, participant_id="w0", boot_id="b0",
-                                       sources=(), operator_states={},
-                                       channels={"ch-a": {r: {"cursor": c} for r, c in cursors.items()}},
-                                       buffers=(), effects=(), sinks={}, final=False)
-        return RecoveryImage(commit_id=identity("c1"), cut=cut, contributions=(contribution,),
-                             confirmed_sinks={str(i): r for i, r in enumerate(confirmed)},
-                             source_vector=())
-    # unconfirmed cancel: r1 tombstoned live but absent from the committed image
-    state.cancel_reader("ch-a", "r1", "user-cancel")
-    released = channels.reclaim_segments(state, committed=image({"r0": 5}), store=store)
-    assert released == ()  # r1 holds the frontier at its last cursor (-1)
-    assert store.inspect(refs[0])
-    # once r1's final cursor is committed the frontier advances
-    released = channels.reclaim_segments(state, committed=image({"r0": 5, "r1": 3}), store=store)
-    assert [r.digest for r in released] == [refs[0].digest, refs[1].digest]
-    assert not store.inspect(refs[0]) and store.inspect(refs[2])
-    assert channels.reclaim_segments(state, committed=image({"r0": 5, "r1": 3}), store=store) == ()
-    # pinned effect/sink refs are retained below the frontier
-    state.register_segment("ch-a", refs[2], seq_end=5)
-    pinned = channels.reclaim_segments(state, committed=image({"r0": 9, "r1": 9},
-                                                              confirmed=(refs[2],)), store=store)
-    assert pinned == () and store.inspect(refs[2])
-    # repeated crash cycles never accumulate orphans
-    for cycle in range(3):
-        records = (channels.encode_record(make_record({"c": cycle}, sequence=20 + cycle),
-                                          bounds=bounds),)
-        ref = channels.publish_segment(records, spec=spec, store=store,
-                                       operation_id=identity("orphan-%d" % cycle))
-        state.register_segment("ch-a", ref, seq_end=20 + cycle)
-        channels.reclaim_segments(state, committed=image({"r0": 30, "r1": 30},
-                                                         confirmed=(refs[2],)), store=store)
-    assert len(state.published_segments("ch-a")) == 1  # only the pinned segment remains
+# X010's fabricated channel_id owner/commit-sequence algorithm is retired.
+# Its actual obligations (confirmed generations, live pins, uncertain exits,
+# physical deletion and original accounting) are exercised by
+# test_checkpoint_active_gc.py and test_worker_checkpoint_receipt_release.py.
+# A FakeStore release on a never-acquired owner is not reclamation evidence.
 
 
 # -- X011 close_channels --------------------------------------------------------

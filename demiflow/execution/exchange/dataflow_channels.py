@@ -23,7 +23,7 @@ from collections.abc import Mapping
 
 from demiflow.execution.contracts.dataflow import (
     ArtifactRef, Bounds, CutRequest, EncodedRecord, ExchangeSpec,
-    ProducerCompletion, Record, RecoveryImage, RoutedRecord,
+    ProducerCompletion, Record, RoutedRecord,
 )
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES, RecoveryContractError, document, identifier, identity
@@ -554,7 +554,6 @@ def _snapshot_channel(state, spec, *, store, operation_id):
     if items:
         segment_ref = publish_segment(tuple(encoded for _, encoded in items), spec=spec,
                                       store=store, operation_id=operation_id)
-        state.register_segment(channel_id, segment_ref, seq_end=items[-1][0])
     doc = state.snapshot_document(channel_id)
     seal_ref = state.seal_ref(channel_id)
     doc["buffer_segment"] = _ref_document(segment_ref) if segment_ref is not None else None
@@ -1290,60 +1289,13 @@ def restore_channels(specs, refs, *, services):
                 encoded = _segment_record(entry)
                 resolve_record(encoded, store=store, bounds=bounds)
                 state.enqueue(channel_id, entry["sequence"], encoded)
-            state.register_segment(channel_id, segment_ref, seq_end=manifest["sequence_end"])
     return state
 
 
-# -- X010 ---------------------------------------------------------------------
-
-def reclaim_segments(channels, *, committed, store):
-    """Reclaim segments below the safe frontier, retaining every pinned ref.
-
-    The frontier per channel is the minimum of the committed cut sequence and
-    every reader's committed cursor offset (next-to-consume). A reader with no
-    committed cursor - including a cancel that is not yet confirmed - holds the
-    frontier at its last known cursor, so unconfirmed cancels never delete
-    early. Prepared/unknown effect and sink refs pin their segments. Reclaim is
-    idempotent: dropped entries leave the live index, so repeated crashes never
-    accumulate orphans or exhaust the budget.
-    """
-    state = _require_state(channels)
-    if not isinstance(committed, RecoveryImage):
-        _fail("INVALID_CONTRACT", "committed must be a RecoveryImage")
-    pins = {ref.digest for ref in committed.confirmed_sinks.values()}
-    for contribution in committed.contributions:
-        pins.update(ref.digest for ref in contribution.buffers)
-        pins.update(ref.digest for ref in contribution.effects)
-        pins.update(ref.digest for ref in contribution.sinks.values())
-    released = []
-    for channel_id in state.channel_ids():
-        published = state.published_segments(channel_id)
-        if not published:
-            continue
-        spec = state.spec(channel_id)
-        committed_cursors = {}
-        for contribution in committed.contributions:
-            channel_doc = contribution.channels.get(channel_id)
-            if channel_doc is None:
-                continue
-            for reader_id, value in channel_doc.items():
-                if not isinstance(value, Mapping) or type(value.get("cursor")) is not int:
-                    _fail("INVALID_CONTRACT", "committed channel cursor is malformed")
-                committed_cursors[reader_id] = value["cursor"]
-        frontier = committed.cut.sequence
-        for reader_id in spec.consumer_partitions:
-            if reader_id in committed_cursors:
-                cursor = committed_cursors[reader_id]
-            else:
-                cursor = state.reader_cursor(channel_id, reader_id)
-            frontier = min(frontier, cursor + 1)
-        for digest, entry in published.items():
-            if entry["pinned"] or digest in pins or entry["seq_end"] >= frontier:
-                continue
-            store.release(entry["ref"], owner=channel_id)
-            state.drop_segment(channel_id, digest)
-            released.append(entry["ref"])
-    return tuple(released)
+# X010's synthetic channel-owner release has been retired. Actual snapshot
+# holds leave through SnapshotHandle/GapCapture, and original checkpoint
+# material retires through 14/15 generation GC. A cut ordinal is not a row
+# frontier and publish_segment never acquired a channel_id owner.
 
 
 # -- X011 ---------------------------------------------------------------------
