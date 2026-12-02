@@ -585,6 +585,10 @@ class _EndpointBase:
         """Transfer only already received events; never read a pending K3 reply."""
         return tuple(self._events.popleft() for _ in range(min(max_events, len(self._events))))
 
+    def poll_received(self, *, max_events, deadline_ms):
+        """Continue only original received events, without another host read."""
+        return self.take_received_events(max_events=max_events)
+
     def _early_event(self, event):
         self._check_event_identity(event)
         from demiflow.execution.contracts.dataflow_kinds import EXECUTION_SHARE_EVENTS

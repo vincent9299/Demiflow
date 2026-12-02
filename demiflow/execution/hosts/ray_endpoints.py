@@ -149,6 +149,8 @@ class RayHostEndpoint(_EndpointBase):
             raise DataflowError('UNKNOWN_EFFECT', 'Ray transport response is not confirmed') from error
         if type(raw) is not bytes or len(raw) > MAX_DOCUMENT_BYTES:
             raise DataflowError('INVALID_CONTRACT', 'Ray transport response exceeded its original raw window')
+        del pending
+        admission.drained(len(raw))
         response = admission.decode_frame(raw, json.loads)
         if document(response) != raw or type(response) is not dict or set(response) not in (
                 {'result'}, {'error'}):
@@ -307,17 +309,29 @@ class RayHostEndpoint(_EndpointBase):
     def _send_k3(self, kind: str, payload: dict, *, timeout_ms=None, progress=None) -> dict:
         self.flush_business()
         actor = self._connector._actor(self._allocation_id)
+        deadline = time.monotonic() + min(self._services.policy.control_timeout_ms,
+            timeout_ms if timeout_ms is not None else payload.get("deadline_ms", self._services.policy.control_timeout_ms)) / 1000
         reply_admission = (None if getattr(self, '_control_residency', None) is None else
                            self._control_residency.frame_admission(object()))
         if reply_admission is not None:
             from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES
-            if not reply_admission.reserve_pull(MAX_DOCUMENT_BYTES):
-                raise DataflowError('BUDGET_EXCEEDED', 'Ray K3 response lacks original receive room')
+            while not reply_admission.reserve_pull(MAX_DOCUMENT_BYTES):
+                # The command has not been sent. Settle existing irreversible
+                # pulls before reserving its response; never rearm another
+                # empty mailbox pull while waiting for this original room.
+                self.deliver_pending_journal_replies()
+                for event in self._pull_ready(limit=self._services.bounds.max_pending_events,
+                        wait_s=min(.01, max(0.0, deadline - time.monotonic())), start=False):
+                    self._early_event(event)
+                if progress is not None:
+                    progress(self, deadline, received_only=True)
+                if time.monotonic() >= deadline:
+                    raise DataflowError('DEADLINE_EXCEEDED', 'Original Ray K3 receive room did not settle')
+                if progress is None and self._pending_pull is None and self._pending_control_bytes is None:
+                    raise DataflowError('BUDGET_EXCEEDED', 'Ray K3 response lacks original receive room')
         command = actor.handle.remote(self._k3_envelope(kind, payload),
             resource_envelope=getattr(self, '_allocation_envelope', None),
             encoded=reply_admission is not None)
-        deadline = time.monotonic() + min(self._services.policy.control_timeout_ms,
-            timeout_ms if timeout_ms is not None else payload.get("deadline_ms", self._services.policy.control_timeout_ms)) / 1000
         while True:
             self.deliver_pending_journal_replies()
             if progress is not None:
@@ -331,6 +345,7 @@ class RayHostEndpoint(_EndpointBase):
                     if type(result) is not bytes or len(result) > MAX_DOCUMENT_BYTES:
                         raise DataflowError('INVALID_CONTRACT', 'Ray K3 response exceeded its original raw window')
                     raw = result
+                    reply_admission.drained(len(raw))
                     result = reply_admission.decode_frame(raw, json.loads)
                     if document(result) != raw:
                         raise DataflowError('INVALID_CONTRACT', 'Ray K3 response is not canonical original control data')
@@ -371,6 +386,12 @@ class RayHostEndpoint(_EndpointBase):
         return receipt
 
     def poll(self, *, max_events: int, deadline_ms: int):
+        return self._poll_received(max_events=max_events, start=not self._cleanup_completed)
+
+    def poll_received(self, *, max_events, deadline_ms):
+        return self._poll_received(max_events=max_events, start=False)
+
+    def _poll_received(self, *, max_events, start):
         if self._pending_work_send is not None:
             pending, started = self._pending_work_send
             try:
@@ -387,7 +408,7 @@ class RayHostEndpoint(_EndpointBase):
             events.append(self._events.popleft())
         if len(events) < max_events:
             room = max_events - len(events)
-            batch = self._pull_ready(limit=room)
+            batch = self._pull_ready(limit=room, start=start)
             events.extend(batch[:room])
             # The caller can shrink its window while a read is in flight.
             # Retain the bounded remainder in this same endpoint, in order.

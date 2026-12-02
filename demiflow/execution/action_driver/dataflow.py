@@ -1685,6 +1685,7 @@ class DataflowExecution:
             first = True
             progress = True
             while first or (progress and time.monotonic() < deadline):
+                receive = first
                 first, progress = False, False
                 for allocation_id, endpoint in self._endpoints.items():
                     room = max_events - received.get(allocation_id, 0)
@@ -1693,7 +1694,10 @@ class DataflowExecution:
                     remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
                     try:
                         spoofed = False
-                        batch = endpoint.poll(max_events=room, deadline_ms=remaining_ms)
+                        poll = endpoint.poll if receive else getattr(endpoint, 'poll_received', None)
+                        if poll is None:
+                            continue
+                        batch = poll(max_events=room, deadline_ms=remaining_ms)
                         for event in batch:
                             if event.kind in REQUEST_SHARE_EVENTS | EXECUTION_SHARE_EVENTS and event.allocation_id != allocation_id:
                                 spoofed = True
@@ -3248,7 +3252,7 @@ class DataflowExecution:
         # Unknown model requests are never replayed and committed results are
         # never deleted; physical owners are released only on confirmed exit.
 
-    def _progress_cleanup_controls(self, current, deadline):
+    def _progress_cleanup_controls(self, current, deadline, *, received_only=False):
         """Keep original sibling RPCs live while one K3 call owns its response.
 
         A direct delivery can still be completing in another physical runner.
@@ -3276,7 +3280,8 @@ class DataflowExecution:
             if room <= 0:
                 return
             try:
-                events = endpoint.poll(max_events=room,
+                poll = endpoint.poll_received if received_only else endpoint.poll
+                events = poll(max_events=room,
                     deadline_ms=max(1, min(10, int((deadline-time.monotonic()) * 1000))))
             except (DataflowError, OSError):
                 # Its own drain/provider will confirm exit or retain charges.
