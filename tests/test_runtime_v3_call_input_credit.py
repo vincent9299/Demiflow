@@ -426,7 +426,7 @@ def test_a_search_call_reserves_its_committed_response_row(tmp_path):
                          search=SearchConfig(engines=({'name': 'g', 'engine': 'google'},), host_interval_s=0))
     dataset = data.from_items([{'queries': [{'query': 'oak'}]}]).map_search_web(requests='queries', output='found',
                                                                            session=session, concurrency=8)
-    kernel, *_, bounds = _compiled(dataset, 'resource_effect')
+    kernel, *_, bounds = _compiled(dataset, 'SearchWebOp')
     # The whole row a search returns is the response committed through the native
     # search sink, checked against response_bytes before it is returned.
     expected = TYPED_ROW_EXPANSION * response_bytes(bounds.max_row_bytes) + OUTPUT_FIELD_BYTES

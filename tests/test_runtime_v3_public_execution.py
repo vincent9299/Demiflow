@@ -215,17 +215,22 @@ def test_public_lance_write_recovery_after_prepared(tmp_path, monkeypatch):
     from demiflow.execution.checkpoint import commit
     class Interrupted(Exception):
         pass
+    interrupted = []
     def fault(name, commit_id):
         if name == 'after_prepared' and run.journal.execution_commit(commit_id)['intent']['sinks'] == ['lance']:
-            raise Interrupted()
+            interrupted.append(run.journal.execution_commit(commit_id))
+            raise Interrupted('controlled prepared-write interruption')
     target = tmp_path / 'output.lance'
-    with pytest.raises(Interrupted):
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    with pytest.raises(DataflowError, match='Interrupted') as failure:
         with RunContext.start(tmp_path / 'run') as run, _local_execution():
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(commit, 'fault_point', fault)
                 run_lance_write(_resume_dataset(), LanceWriteSpec(str(target), mode='create'))
             raise AssertionError('fault was not reached')
+    assert failure.value.code == 'INTERNAL_PROTOCOL'
+    assert len(interrupted) == 1 and interrupted[0]['status'] == 'prepared'
     assert not target.exists()
     with RunContext.resume(ref) as run, _local_execution():
         receipt = run_lance_write(_resume_dataset(), LanceWriteSpec(str(target), mode='create'))

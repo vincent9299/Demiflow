@@ -82,3 +82,12 @@ def whole_write_facts(run, action_id='action-1'):
               for node in bundle['graph'].nodes if node.kernel.kind == 'WriteOp'}
     assert scopes and set(scopes.values()) == {'whole'}
     return list(iter_graph_write_facts(run.journal, action_id, scopes, bounds=bundle['physical'].bounds))
+
+
+def read_recovery_image(run, fact):
+    from demiflow.execution.storage.state_artifacts import StateArtifacts
+    from demiflow.execution.contracts.dataflow_codec import decode_wire_document
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
+    bounds = load_execution_plan(run.directory, fact['action_id'])['physical'].bounds
+    carrier = StateArtifacts(run).read(fact['prepared']['state']['dataflow-cut-v3'])
+    return decode_wire_document(carrier['image'], type_name='RecoveryImage', bounds=bounds)

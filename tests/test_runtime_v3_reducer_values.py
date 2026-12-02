@@ -207,8 +207,8 @@ def test_materialized_reducer_values_resume_original_nonfinal_ack(provider, tmp_
     call_log = calls.read_bytes()
     commit = DataflowCheckpointCoordinator.commit
     prefixes = []
-    def interrupted(coordinator, cut_id, *, sinks, native_queue_state=None):
-        image = commit(coordinator, cut_id, sinks=sinks, native_queue_state=native_queue_state)
+    def interrupted(coordinator, cut_id, *, sinks, **options):
+        image = commit(coordinator, cut_id, sinks=sinks, **options)
         for contribution in image.contributions:
             for ref in contribution.sinks.values():
                 manifest = json.loads(b''.join(coordinator._store.read(ref,
@@ -233,14 +233,15 @@ def test_materialized_reducer_values_resume_original_nonfinal_ack(provider, tmp_
         with RunContext.resume(reference) as run:
             before = run.journal.execution_commits('action-1')
             assert before and all(fact['status'] == 'acked' for fact in before)
-            original = StateArtifacts(run).read(before[-1]['prepared']['state']['dataflow-cut-v3'])
-            assert not original['cut']['final']
+            from relational_consumer_fixtures import read_recovery_image
+            original = read_recovery_image(run, before[-1])
+            assert not original.cut.final
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowCheckpointCoordinator, 'commit', interrupted)
                 _assert_rows(saved.filter(_slow_keep).take_all(max_rows=1_000_000, max_bytes=1024**3), expected)
             after = run.journal.execution_commits('action-1')
             assert after[:len(before)] == before
-            assert StateArtifacts(run).read(after[-1]['prepared']['state']['dataflow-cut-v3'])['cut']['final']
+            assert read_recovery_image(run, after[-1]).cut.final
         assert calls.read_bytes() == call_log
     finally:
         saved.release()
