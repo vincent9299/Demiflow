@@ -89,13 +89,8 @@ def test_bad_metadata_payload_counts_and_route_contracts_are_not_bypassed(fault)
     with pytest.raises(type(old.value)) as new:
         channels._route_record_document(record,spec=spec,state=new_state,bounds=bounds())
     if isinstance(old.value,DataflowError):assert old.value.code==new.value.code
-    # The joint admission rejects malformed encoded_bytes before allocating a
-    # routing ordinal. The old split helper advanced before checking payload.
-    if fault in ('low_size','high_size'):
-        assert new_state.values()=={'route':0}
-        assert old_state.values()=={'route':1}
-    else:
-        assert new_state.values()==old_state.values()
+    # Both original entry points now validate before consuming their one ordinal.
+    assert new_state.values() == old_state.values() == {'route': 0}
 
 
 def test_external_payload_keeps_original_reference_channel_window_and_document_bytes():
@@ -138,8 +133,9 @@ def test_real_worker_uses_validated_document_without_changing_results_or_ack(tmp
     def observe(runner,record,**kwargs):
         if kwargs.get('spec') is not None:
             raw=kwargs.get('validated_raw')
-            assert type(raw) is bytes
-            assert raw==record_codec._encode_record_document(record,max_bytes=runner.bounds.max_row_bytes)
+            # Native routing validates immutable shape without an eager whole-row encoding.
+            assert raw is None
+            assert record_codec._typed_shape(record.inline, runner.bounds.max_row_bytes)[0] == record.encoded_bytes
             seen.append(kwargs['spec'].mode)
         return publish(runner,record,**kwargs)
     monkeypatch.setattr(WorkerGraphRunner,'_publish',observe)

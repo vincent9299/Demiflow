@@ -143,8 +143,8 @@ def test_real_nonfinal_ack_resume_and_stored_handle_keep_wide_typed_rows(tmp_pat
     original = DataflowCheckpointCoordinator.commit
     prefixes = []
     class Interrupted(Exception): pass
-    def stop(coordinator, cut_id, *, sinks, model_bindings=None):
-        image = original(coordinator, cut_id, sinks=sinks, model_bindings=model_bindings)
+    def stop(coordinator, cut_id, *, sinks, model_bindings=None, **options):
+        image = original(coordinator, cut_id, sinks=sinks, model_bindings=model_bindings, **options)
         counts = [json.loads(b''.join(coordinator._store.read(ref, max_bytes=ref.size_bytes)))['manifest']['total_rows']
                   for ref in image.confirmed_sinks.values()]
         count = sum(counts)
@@ -344,7 +344,7 @@ def test_kernel_retained_credit_cannot_be_waited_away(tmp_path):
         limit = kernel_bytes + 99
         runner = SimpleNamespace(bounds=replace(runtime.bounds, timeout_ms=1, max_resident_bytes=limit),
             services=SimpleNamespace(check_stop=lambda:None, assignment=None),
-            _condition=threading.Condition(), _wake_generation=0, _peer=peer,
+            _condition=threading.Condition(), _wake_generation=0, _peer=peer, _queue=(),
             _checkpoint_window=None, _checkpoint_metadata_bytes=0,
             e=SimpleNamespace(_kernels={'one':kernel}, _frame_workspace=FrameWorkspace(limit, lambda reason:None)))
         observed=[]
