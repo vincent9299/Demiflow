@@ -38,6 +38,16 @@ def _str_bytes(chars):
     return 4 * chars + _STR_HEADER + 4
 
 
+def _handoff(box):
+    """Give the only reference away: a suspended generator keeps an empty box.
+
+    ``yield value`` would leave ``value`` bound in the generator frame until
+    it resumes, so the original mutable row would stay alive next to the
+    consumer's frozen Record. Every helper yields through this instead.
+    """
+    return box.pop()
+
+
 def read_chunk(bounds, resident):
     """One bounded physical read; never larger than a row plus one byte."""
     return max(1, min(65536, bounds.max_row_bytes + 1, max(1, resident // 64)))
@@ -81,8 +91,9 @@ def text_lines(stream, *, encoding, max_chars, chunk, admit, hold, check_stop):
                 parts, size, held = [], 0, 0
                 start = end + 1
                 hold(sys.getsizeof(text))
-                yield line
+                box = [line]
                 del line
+                yield _handoff(box)
             if start < len(text):
                 piece = text[start:]
                 size += len(piece)
@@ -97,7 +108,9 @@ def text_lines(stream, *, encoding, max_chars, chunk, admit, hold, check_stop):
             line = ''.join(parts)
             parts, size, held = [], 0, 0
             hold(0)
-            yield line
+            box = [line]
+            del line
+            yield _handoff(box)
     finally:
         hold(0)
 
@@ -123,10 +136,9 @@ def json_lines(stream, *, max_bytes, admit, hold, check_stop):
             if len(line) > max_bytes:
                 _budget('JSON line exceeds max_row_bytes')
             if line.strip():
-                value = loads_admitted(line, admit=admit, retained=sys.getsizeof(line))
+                box = [loads_admitted(line, admit=admit, retained=sys.getsizeof(line))]
                 del line
-                yield value
-                del value
+                yield _handoff(box)
     finally:
         hold(0)
 
@@ -508,7 +520,9 @@ def located_records(path, *, format, item_prefix, max_records, missing,
                         return
                     if len(line) > max_bytes:
                         _budget('Record line exceeds max_row_bytes')
-                    yield line
+                    box = [line]
+                    del line
+                    yield _handoff(box)
             values = lines()
         try:
             for index, value in enumerate(values, 1):
@@ -529,8 +543,12 @@ def located_records(path, *, format, item_prefix, max_records, missing,
                     raw = value.decode('utf-8', errors='replace') if isinstance(value, bytes) else raw
                     value = None
                     error = {'type': type(exc).__name__, 'detail': str(exc)}
-                yield {'value': value, 'path': path, 'row': index, 'error': error,
-                       'raw': raw if error else None, 'snapshot': origin}
+                box = [{'value': value, 'path': path, 'row': index, 'error': error,
+                        'raw': raw if error else None, 'snapshot': origin}]
+                # Neither the raw line, its text nor the parsed value stays
+                # bound here while the consumer holds the row.
+                del value, raw, error
+                yield _handoff(box)
         finally:
             values.close()
     if file_snapshot(path) != origin:
@@ -539,33 +557,99 @@ def located_records(path, *, format, item_prefix, max_records, missing,
 
 # -- Parquet ---------------------------------------------------------------
 
-def _selected_leaves(row_group, columns):
+_PARQUET_FIXED = {'BOOLEAN': 1, 'INT32': 4, 'FLOAT': 4, 'INT64': 8, 'DOUBLE': 8, 'INT96': 12}
+
+
+def _parquet_footer(path, bounds):
+    """Finite footer read check before pyarrow decodes the file metadata.
+
+    Returns the footer byte length; a footer above the control ceiling is
+    rejected before any metadata is read or decoded.
+    """
+    import os
+    with open(path, 'rb') as stream:
+        size = os.fstat(stream.fileno()).st_size
+        if size < 12:
+            return 0  # pyarrow reports the original invalid-file error.
+        stream.seek(size - 8)
+        tail = stream.read(8)
+    length = int.from_bytes(tail[:4], 'little')
+    if tail[4:] in (b'PAR1', b'PARE') and length > bounds.max_control_bytes:
+        _budget('Parquet footer exceeds max_control_bytes')
+    return min(length, size)
+
+
+def _selected_leaves(metadata, group, columns):
+    row_group = metadata.row_group(group)
     for index in range(row_group.num_columns):
         column = row_group.column(index)
         name = column.path_in_schema
         if columns is None or any(name == wanted or name.startswith(wanted + '.') for wanted in columns):
-            yield column
+            yield column, metadata.schema.column(index)
+
+
+def parquet_group_bound(metadata, group, columns):
+    """(page/dictionary state, one decoded row) bound from footer facts only.
+
+    Pages: each selected column chunk's compressed bytes plus its decompressed
+    pages and a dictionary decoded with offsets (<= 3x uncompressed, since a
+    PLAIN byte-array entry carries a 4-byte length). One row: a column whose
+    max_repetition_level is 0 has exactly one value per row; a repeated column
+    has at most the chunk's num_values in that row. Fixed values occupy <=16
+    decoded bytes (decimal128), every value adds <=8 offset/validity bytes,
+    and byte-array data per value is within the chunk's uncompressed bytes
+    (dictionary entries are repeated, so repeated dictionary columns pay per
+    value). RLE/dictionary expansion is thus bounded by these row/type facts,
+    not by compressed size.
+    """
+    pages = row = 0
+    for chunk, leaf in _selected_leaves(metadata, group, columns):
+        uncompressed = chunk.total_uncompressed_size
+        pages += chunk.total_compressed_size + 3 * uncompressed
+        values = 1 if leaf.max_repetition_level == 0 else max(1, chunk.num_values)
+        physical = leaf.physical_type
+        if physical == 'BYTE_ARRAY':
+            dictionary = any('DICTIONARY' in str(encoding) for encoding in chunk.encodings)
+            data = values * uncompressed if dictionary or values == 1 else uncompressed
+            row += values * 8 + data
+        else:
+            width = leaf.length if physical == 'FIXED_LEN_BYTE_ARRAY' else _PARQUET_FIXED.get(physical, 16)
+            row += values * (max(width or 0, 16) + 8)
+        row += 3 * 64
+    return pages, row
 
 
 def parquet_rows(path, *, columns, bounds, chunk, admit, hold, check_stop, on_schema):
-    """One-row Parquet batches, each row group admitted from its metadata first.
+    """See _parquet_rows; the published holding is cleared on any real exit."""
+    try:
+        yield from _parquet_rows(path, columns=columns, bounds=bounds, chunk=chunk, admit=admit,
+                                 hold=hold, check_stop=check_stop, on_schema=on_schema)
+    finally:
+        hold(0)
 
-    pre_buffer is disabled and column chunks stream through a bounded buffer,
-    so decoding one row group holds at most its selected compressed and
-    uncompressed column chunk sizes (metadata facts, before any page read).
-    The Python row is admitted from its Arrow offsets/type before to_pylist.
+
+def _parquet_rows(path, *, columns, bounds, chunk, admit, hold, check_stop, on_schema):
+    """One-row Parquet batches, each row group admitted from footer facts first.
+
+    The footer length is read and checked before pyarrow decodes metadata.
+    pre_buffer is disabled and column chunks stream through a bounded buffer.
+    Before each row group, its page/dictionary state and one decoded row are
+    admitted from parquet_group_bound; each Python row is admitted from its
+    actual Arrow offsets/types (arrow_row_bound) before to_pylist. These are
+    format bounds: Arrow allocator and thrift object overhead stay with 08.
     """
     import pyarrow.parquet as pq
     from demiflow.execution.outputs.row_memory import arrow_row_bound
+    footer = _parquet_footer(path, bounds)
+    admit(chunk + 2 * footer)
     with pq.ParquetFile(path, buffer_size=max(4096, chunk), pre_buffer=False) as parquet:
         metadata = parquet.metadata
         for group in range(metadata.num_row_groups):
             check_stop()
-            row_group = metadata.row_group(group)
-            decode = chunk + sum(c.total_compressed_size + c.total_uncompressed_size
-                                 for c in _selected_leaves(row_group, columns))
-            admit(decode)
-            hold(decode)
+            pages, row_bound = parquet_group_bound(metadata, group, columns)
+            state = chunk + footer + pages
+            admit(state + row_bound)
+            hold(state)
             batches = parquet.iter_batches(batch_size=1, row_groups=[group], columns=columns)
             try:
                 for batch in batches:
@@ -578,16 +662,18 @@ def parquet_rows(path, *, columns, bounds, chunk, admit, hold, check_stop, on_sc
                         rows = []
                         if batch.num_rows:
                             conversion = sum(arrow_row_bound(batch, i) for i in range(batch.num_rows))
-                            admit(decode + buffers + conversion + 64 + 8 * batch.num_rows)
+                            admit(state + max(buffers, row_bound) + conversion + 64 + 8 * batch.num_rows)
                             rows = batch.to_pylist()
+                            rows.reverse()
                     finally:
                         del batch
-                    hold(decode)
-                    for row in rows:
-                        yield row
+                    hold(state)
+                    while rows:
+                        yield rows.pop()
                     del rows
             finally:
                 close = getattr(batches, 'close', None)
                 if close is not None:
                     close()
-                hold(0)
+                hold(footer)
+        hold(0)

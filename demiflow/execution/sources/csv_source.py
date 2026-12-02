@@ -40,8 +40,9 @@ def bounded_csv_rows(stream, *, record_bytes, workspace_bytes, check_stop, admit
             raw_remaining -= size
             if remaining < 128 or raw_remaining < 0:
                 raise DataflowError('BUDGET_EXCEEDED', 'CSV record exceeds its input workspace')
-            yield line
+            box = [line]
             del line
+            yield box.pop()
 
     reader = csv.reader(lines(), **dialect)
     while True:
@@ -52,7 +53,7 @@ def bounded_csv_rows(stream, *, record_bytes, workspace_bytes, check_stop, admit
             return
 
 
-def string_csv_rows(stream, *, record_bytes, workspace_bytes, check_stop, admit=None):
+def string_csv_rows(stream, *, record_bytes, workspace_bytes, check_stop, admit=None, hold=None):
     """Preserve the default DictReader row and blank-line semantics."""
     # The header and current row can coexist. The encoder accounts for the
     # actual row separately, including the mapping and its tagged values.
@@ -67,16 +68,19 @@ def string_csv_rows(stream, *, record_bytes, workspace_bytes, check_stop, admit=
         return
     # The parsed header stays alive for every later row of this file.
     header[0] = sys.getsizeof(names) + sum(sys.getsizeof(name) for name in names)
+    if hold is not None:
+        hold(header[0])
     for values in rows:
         if not values:
             continue
-        row = dict(zip(names, values))
+        box = [dict(zip(names, values))]
         if len(values) > len(names):
-            row[None] = values[len(names):]
+            box[0][None] = values[len(names):]
         elif len(values) < len(names):
-            row.update(dict.fromkeys(names[len(values):]))
-        yield row
-        del row
+            box[0].update(dict.fromkeys(names[len(values):]))
+        # Only the header stays bound while the consumer holds this row.
+        del values
+        yield box.pop()
 
 
 def arrow_csv_input(stream, path):

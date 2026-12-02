@@ -584,6 +584,10 @@ class RangeReader(_BaseReader):
         return self._value == self._end
 
 
+# TextIOWrapper reads and decodes 8 KiB per refill (its default _CHUNK_SIZE).
+_TEXT_CHUNK = 8192
+
+
 def _csv_field_width(pa, types):
     """Largest decoded bytes per CSV field over ``types`` (inference: <= 8)."""
     width = 8
@@ -778,8 +782,9 @@ class FileReader(_BaseReader):
                             # A new mapping shell coexists with the parsed row.
                             self._admit_decode(self._decode_hold + sys.getsizeof(row) + 256)
                             row = {**row, "path": display_path}
-                        yield row
+                        box = [row]
                         del row
+                        yield box.pop()
                 finally:
                     rows.close()
             return
@@ -803,9 +808,10 @@ class FileReader(_BaseReader):
                                                 chunk=chunk, **io_hooks)
                 try:
                     for text in lines:
-                        if text or not drop_empty:
-                            yield {"text": text}
+                        box = [{"text": text}] if text or not drop_empty else []
                         del text
+                        if box:
+                            yield box.pop()
                 finally:
                     lines.close()
             return
@@ -819,7 +825,9 @@ class FileReader(_BaseReader):
                 data = stream.read(maximum + 1)
             if len(data) > maximum:
                 raise DataflowError('BUDGET_EXCEEDED', 'Binary file exceeds max_row_bytes')
-            yield {'bytes': data, **({'path': display_path} if include_paths else {})}
+            box = [{'bytes': data, **({'path': display_path} if include_paths else {})}]
+            del data
+            yield box.pop()
             return
         if fmt == "csv":
             if any(options.get(key) is not None for key in
@@ -833,7 +841,10 @@ class FileReader(_BaseReader):
             workspace = min(bounds.max_batch_bytes,
                             resident - bounds.max_row_bytes - self._stream.raw.workspace_bytes)
             self._stream.raw.check_version()
-            stream_bytes = self._stream.raw.workspace_bytes
+            # Verified split stream plus our TextIOWrapper's decoded chunk
+            # (8 KiB of bytes decode to at most 8 Ki code points).
+            stream_bytes = (self._stream.raw.workspace_bytes + _TEXT_CHUNK
+                            + 4 * _TEXT_CHUNK + sys.getsizeof(''))
             payload = self._stream
             if self._csv_read_path.endswith(".gz"):
                 payload = gzip.GzipFile(fileobj=payload, mode="rb")
@@ -845,11 +856,13 @@ class FileReader(_BaseReader):
                 with io.TextIOWrapper(payload, newline="", encoding="utf-8") as stream:
                     for row in string_csv_rows(stream, record_bytes=bounds.max_row_bytes,
                                                workspace_bytes=workspace, check_stop=self._services.check_stop,
-                                               admit=lambda peak: self._admit_decode(stream_bytes + peak)):
+                                               admit=lambda peak: self._admit_decode(stream_bytes + peak),
+                                               hold=lambda header: self._hold_decode(stream_bytes + header)):
                         if options.get('include_paths'):
                             row['path'] = self._display_paths[self._file_index]
-                        yield row
+                        box = [row]
                         del row
+                        yield box.pop()
             finally:
                 self._hold_decode(0)
             return
@@ -974,8 +987,9 @@ class FileReader(_BaseReader):
                             del part
                         if options.get('include_paths'):
                             row['path'] = self._display_paths[self._file_index]
-                        yield row
+                        box = [row]
                         del row
+                        yield box.pop()
                 finally:
                     # Do not retain a previous batch while asking Arrow to
                     # allocate and decode the next one.

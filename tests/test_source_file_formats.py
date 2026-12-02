@@ -336,3 +336,167 @@ def test_public_sdk_reads_through_current_file_reader(tmp_path):
         assert data.read_text(str(text)).take_all(max_rows=10, max_bytes=65536) == [{'text': 'x'}, {'text': 'y'}]
         assert data.read_json(str(array)).take_all(max_rows=10, max_bytes=65536) == [{'k': 1}, {'k': 2}]
         assert data.read_parquet(str(parquet)).take_all(max_rows=10, max_bytes=65536) == table.to_pylist()
+
+
+# -- suspended generators keep only their decoder state ---------------------
+
+def _suspended_locals(generator, seen=None):
+    """Every value bound in a suspended generator chain (including helpers)."""
+    import types
+    seen = set() if seen is None else seen
+    values = []
+    pending = [generator]
+    while pending:
+        item = pending.pop()
+        if id(item) in seen or item is None:
+            continue
+        seen.add(id(item))
+        frame = getattr(item, 'gi_frame', None)
+        if frame is not None:
+            for value in frame.f_locals.values():
+                values.append(value)
+                if isinstance(value, types.GeneratorType):
+                    pending.append(value)
+        pending.append(getattr(item, 'gi_yieldfrom', None))
+    return values
+
+
+def _holds_row(values, marker):
+    def visit(value, depth=0):
+        if depth > 3:
+            return False
+        if isinstance(value, (str, bytes, bytearray)):
+            # The raw/decoded read chunk spans later rows too; it is decoder
+            # state already published as buffered_bytes, not the row itself.
+            text = value if isinstance(value, str) else value.decode('latin-1')
+            return marker in text and marker[:-1] + 'b' not in text
+        if isinstance(value, dict):
+            return any(visit(v, depth + 1) for v in value.values())
+        if isinstance(value, (list, tuple)):
+            return any(visit(v, depth + 1) for v in value)
+        return False
+    return [type(v).__name__ for v in values if visit(v)]
+
+
+@pytest.mark.parametrize('fmt,name,body,options', [
+    ('jsonl', 'r.jsonl', b'{"x":"MARKER-a"}\n{"x":"MARKER-b"}\n', {}),
+    ('json', 'r.json', b'[{"x":"MARKER-a"},{"x":"MARKER-b"}]', {'include_paths': True}),
+    ('text', 'r.txt', b'MARKER-a\nMARKER-b\n', {}),
+    ('records', 'r.jsonl', b'{"x":"MARKER-a"}\nMARKER-bad\n', {'format': 'jsonl'}),
+    ('csv', 'r.csv', b'x,y\nMARKER-a,1\nMARKER-b,2\n', {}),
+    ('csv', 'n.csv', b'x,y\nMARKER-a,1\nMARKER-b,2\n', {'read_options': pacsv.ReadOptions(block_size=1 << 16)}),
+    ('binary_files', 'b.bin', b'MARKER-a', {}),
+])
+def test_suspended_reader_does_not_retain_the_original_mutable_row(tmp_path, fmt, name, body, options):
+    path = tmp_path / name
+    path.write_bytes(body)
+    reader = _reader(tmp_path, fmt, [path], options)
+    record = reader.next_record().record
+    assert 'MARKER-a' in json.dumps(__import__('demiflow.execution.contracts.dataflow',
+        fromlist=['thaw_record_value']).thaw_record_value(record.inline), default=repr)
+    # Only the frozen pending Record (counted by pending_record_bytes) holds it.
+    assert _holds_row(_suspended_locals(reader._iter), 'MARKER-a') == []
+    if fmt in ('json', 'text'):
+        assert reader.buffered_bytes >= len(body)  # The live read chunk is published.
+    reader.close()
+
+
+def test_parquet_suspended_generator_keeps_no_converted_rows(tmp_path):
+    path = tmp_path / 'p.parquet'
+    pq.write_table(pa.table({'s': ['MARKER-%d' % i for i in range(4)]}), path, row_group_size=2)
+    reader = _reader(tmp_path, 'parquet', [path])
+    reader.next_record()
+    assert _holds_row(_suspended_locals(reader._iter), 'MARKER-0') == []
+    assert reader.buffered_bytes > 0
+    reader.close()
+
+
+def test_default_csv_holding_includes_live_header(tmp_path):
+    path = tmp_path / 'c.csv'
+    path.write_text('h' * 300 + ',b\n1,2\n')
+    reader = _reader(tmp_path, 'csv', [path])
+    reader.next_record()
+    assert reader.buffered_bytes >= reader._stream.raw.workspace_bytes + 300
+    reader.close()
+    assert reader.buffered_bytes == 0
+
+
+# -- Parquet footer and row/type bounds -------------------------------------
+
+def test_parquet_dictionary_rle_expansion_is_within_row_type_bound(tmp_path):
+    path = tmp_path / 'x.parquet'
+    pq.write_table(pa.table({'l': [['v' * 1000] * 5000]}), path, use_dictionary=True, compression='snappy')
+    parquet = pq.ParquetFile(path)
+    metadata = parquet.metadata
+    chunk = metadata.row_group(0).column(0)
+    batch = next(parquet.iter_batches(batch_size=1))
+    actual = batch.get_total_buffer_size()
+    # Compressed+uncompressed chunk sizes understate the decoded row ...
+    assert chunk.total_compressed_size + chunk.total_uncompressed_size < actual
+    # ... the footer row/type bound does not.
+    pages, row = file_formats.parquet_group_bound(metadata, 0, None)
+    assert row >= actual
+
+
+def test_parquet_oversized_footer_rejected_before_metadata_decode(tmp_path, monkeypatch):
+    path = tmp_path / 'f.parquet'
+    path.write_bytes(b'PAR1' + b'\0' * 64 + (1 << 30).to_bytes(4, 'little') + b'PAR1')
+    opened = []
+    monkeypatch.setattr(pq, 'ParquetFile', lambda *a, **k: opened.append(1))
+    with pytest.raises(DataflowError, match='footer exceeds') as caught:
+        list(file_formats.parquet_rows(str(path), columns=None, bounds=make_bounds(), chunk=4096,
+                                       on_schema=lambda schema: None, **_hooks()))
+    assert caught.value.code == 'BUDGET_EXCEEDED' and opened == []
+
+
+# -- public SDK under a small grant -----------------------------------------
+
+def test_public_read_parquet_small_grant_rejects_row_group_before_decode(tmp_path, monkeypatch):
+    from demiflow.execution.pipeline.local_kernel import local_execution
+    from demiflow.execution.pipeline.run_context import RunContext
+    path = tmp_path / 'big.parquet'
+    pq.write_table(pa.table({'s': ['%06d' % i + 'v' * 2000 for i in range(2000)]}), path,
+                   row_group_size=2000, use_dictionary=False, compression='NONE')
+    decoded = []
+    original = pq.ParquetFile.iter_batches
+    monkeypatch.setattr(pq.ParquetFile, 'iter_batches',
+                        lambda self, *a, **k: decoded.append(1) or original(self, *a, **k))
+    with pytest.raises(DataflowError) as caught:
+        with RunContext.start(tmp_path / 'run'), local_execution(workers=1, worker_mode='thread',
+                                                                 memory_bytes=16 << 20):
+            data.read_parquet(str(path)).map(lambda row: row).take_all(max_rows=10 ** 6, max_bytes=1 << 30)
+    assert caught.value.code == 'BUDGET_EXCEEDED' and decoded == []
+
+
+def test_public_downstream_admissions_include_reader_holding(tmp_path, monkeypatch):
+    import threading
+    from demiflow.execution.contracts import record_codec
+    from demiflow.execution.pipeline.local_kernel import local_execution
+    from demiflow.execution.pipeline.run_context import RunContext
+    from demiflow.execution.sources.source_readers import FileReader
+    path = tmp_path / 'p.parquet'
+    table = pa.table({'s': ['%06d' % i + 'v' * 2000 for i in range(64)]})
+    pq.write_table(table, path, row_group_size=32)
+    readers, flag, seen = [], threading.local(), []
+    original_decode = FileReader._admit_decode
+    def decode(self, peak):
+        readers.append(self) if self not in readers else None
+        flag.on = True
+        try:
+            return original_decode(self, peak)
+        finally:
+            flag.on = False
+    original_admit = record_codec._admit
+    def admit(peak, maximum, *, retained=0):
+        if readers and not getattr(flag, 'on', False):
+            seen.append((retained, readers[0].retained_bytes))
+        return original_admit(peak, maximum, retained=retained)
+    monkeypatch.setattr(FileReader, '_admit_decode', decode)
+    monkeypatch.setattr(record_codec, '_admit', admit)
+    with RunContext.start(tmp_path / 'run'), local_execution(workers=1, worker_mode='thread',
+                                                             memory_bytes=64 << 20):
+        rows = data.read_parquet(str(path)).map(lambda row: row).take_all(max_rows=100, max_bytes=1 << 30)
+    assert rows == table.to_pylist()
+    # Other owners' admissions on the same grant include the reader's live
+    # decoder/pending holding while it is suspended between rows.
+    assert any(held > 0 and retained >= held for retained, held in seen)
