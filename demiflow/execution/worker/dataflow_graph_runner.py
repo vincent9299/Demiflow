@@ -1305,6 +1305,17 @@ class WorkerGraphRunner:
 
     def _accept_arrow_result(self, terminal_occurrence, batch, *, positions, producer,
                              source_split, version):
+        previous = (getattr(self, '_arrow_output_metadata_bytes', 0),
+                    getattr(self, '_arrow_output_records', ()), getattr(self, '_arrow_output_owner', None))
+        try:
+            return self._accept_arrow_result_owned(terminal_occurrence, batch, positions=positions,
+                producer=producer, source_split=source_split, version=version)
+        finally:
+            (self._arrow_output_metadata_bytes, self._arrow_output_records,
+             self._arrow_output_owner) = previous
+
+    def _accept_arrow_result_owned(self, terminal_occurrence, batch, *, positions, producer,
+                                   source_split, version):
         """Seal each ordered output batch once and advertise that same leaf under ACK credit."""
         import pyarrow as pa
         from demiflow.execution.contracts.dataflow import sealed_execution_ceilings
@@ -1333,6 +1344,10 @@ class WorkerGraphRunner:
                     try:
                         native = native_arrow_records(packed, schema_ref=self._terminal_schema_ref,
                             bounds=self.bounds, admit=lambda size: self._frame_call(admit_workspace, size, self.bounds))
+                        if native is not None:
+                            from demiflow.execution.contracts.record_codec import retained_records_bytes
+                            self._arrow_output_metadata_bytes = (retained_records_bytes(native, self.bounds)
+                                                                 - packed.get_total_buffer_size())
                         break
                     except DataflowError as error:
                         if error.code != 'BUDGET_EXCEEDED' or count == 1:
@@ -1366,6 +1381,8 @@ class WorkerGraphRunner:
             else:
                 # The durable leaf owns the checkpoint/result root; live
                 # consumption borrows these same calculated Arrow buffers.
+                self._arrow_output_metadata_bytes = 0
+                self._arrow_output_records, self._arrow_output_owner = native, packed
                 offset, prefix = 0, len(native)
                 while offset < len(native):
                     try:
@@ -1383,6 +1400,10 @@ class WorkerGraphRunner:
             self._note_input(terminal_occurrence, count)
             self._metrics[terminal_occurrence]['rows_output'] += count
             self._dirty_metrics.add(terminal_occurrence)
+            native = packed = None
+            self._arrow_output_records = ()
+            self._arrow_output_owner = None
+            self._arrow_output_metadata_bytes = 0
             start += count
 
     def step(self, *, max_records, deadline_ms):
@@ -1876,6 +1897,10 @@ class WorkerGraphRunner:
                               if self._checkpoint_window is not None else 0)
             retained = (restored_bytes + peer_bytes + kernel_bytes + reader_bytes + source_bytes + _frame_retained
                         + self._checkpoint_metadata_bytes + replay_bytes)
+            retained += getattr(self, '_arrow_output_metadata_bytes', 0)
+            arrow_records = getattr(self, '_arrow_output_records', ())
+            if arrow_records:
+                retained += self._peer.pending_record_bytes(arrow_records)
             # Logical channel byte credit may describe a large durable
             # reference. Only this ledger's actual descriptions/buffer add
             # to the work's physical owners; the peer owns its real body.
@@ -2229,7 +2254,10 @@ class WorkerGraphRunner:
         from demiflow.execution.exchange.dataflow_transport import select_transport
 
         pending = getattr(self, '_delivery_blocks', None)
-        buffered = pending is not None and pending.owns_records(records)
+        arrow_owner = getattr(self, '_arrow_output_owner', None)
+        native_arrow = arrow_owner is not None and all(
+            getattr(getattr(record.inline, 'block', None), 'owner', None) is arrow_owner for record in records)
+        buffered = native_arrow or pending is not None and pending.owns_records(records)
         producer = self._peer.endpoint
         if producer is None:
             raise DataflowError('FENCED', 'Output precedes physical transport installation')
@@ -2252,7 +2280,7 @@ class WorkerGraphRunner:
             validate_transport_pair(requirement, producer, receiver, shared_allowed=route is not None and route[2])
         same_process = receiver is not None and (producer.host_id, producer.process_key) == (
             receiver.host_id, receiver.process_key)
-        if same_process and route[2] and 'records' in receiver.formats:
+        if same_process and route[2] and 'records' in receiver.formats and not native_arrow:
             from demiflow.execution.contracts.record_codec import retained_records_bytes
             self._frame_call(admit_workspace,
                 (64 + 8 * len(records) if buffered else retained_records_bytes(records, self.bounds)) + 4096,
@@ -2265,6 +2293,12 @@ class WorkerGraphRunner:
             if requirement != 'any':
                 raise DataflowError('RESOURCE_INFEASIBLE', 'Output representation cannot use its required shared carrier')
             return self._encode_transfer_frames(records, validated_raw), 'record_frames', ('tcp',)
+        if native_arrow:
+            from demiflow.execution.contracts.buffer_layout import BufferBlock
+            # The freshly copied complete descriptor is self-contained. This
+            # known Arrow owner needs only its original packed buffers, not
+            # the temporary Record shells and source layout that described it.
+            block = BufferBlock(block.layout, block.buffers, arrow_owner, arrow_owner.get_total_buffer_size())
         body_bytes = sum(len(view) for view in block.buffers)
         from demiflow.execution.contracts.buffer_layout import layout_bytes
         metadata = len(layout_bytes(block.layout))
