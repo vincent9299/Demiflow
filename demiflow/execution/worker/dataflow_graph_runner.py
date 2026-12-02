@@ -52,6 +52,7 @@ class WorkerGraphRunner:
         self._restore_contribution = executor._restore_contribution
         self._queue = deque()
         self._queue_metadata_bytes = 0
+        self._frame_metadata_bytes = None
         from .receiver_admission import ReceiverAdmission
         self._receiver_admission = ReceiverAdmission(self)
         self._frame_input_hold_bytes = 0
@@ -224,6 +225,7 @@ class WorkerGraphRunner:
                                     if windows else physical.policy.checkpoint_rows)
         self._peer = executor._peer
         self._read_batch = None
+        self._frame_metadata_bytes = None
         self._terminal_rows = 0
         self._terminal_bytes = 0
         self._terminal_columns = None
@@ -670,7 +672,8 @@ class WorkerGraphRunner:
             # CutRequest is the same already decoded immutable DTO. Queueing
             # borrows it by reference; copy-admission expansion is not retained RAM.
             from demiflow.execution.contracts.control_memory import owned_control_memory
-            return owned_control_memory(command, maximum=self.bounds.max_resident_bytes, unique=True)
+            return owned_control_memory(command, maximum=self.bounds.max_resident_bytes,
+                                        unique=True, retained_only=True)
         from demiflow.execution.contracts.record_codec import metadata_bytes
         return metadata_bytes(command)
 
@@ -682,6 +685,7 @@ class WorkerGraphRunner:
         charged = self._queued_command_bytes(command)
         self._queue.remove(command)
         self._queue_metadata_bytes -= charged
+        self._frame_metadata_bytes = None
         from .receiver_admission import is_reserved
         if is_reserved(command):
             self.e._frame_workspace.release_queue(command.queue_bytes, to_business=True)
@@ -1009,6 +1013,7 @@ class WorkerGraphRunner:
                 self._checkpoint_wait_signature = None
                 self._idle_sent = False
                 self._cut = None
+                self._frame_metadata_bytes = None
                 self._sealed_cut = None
             elif kind == 'receipt' or kind == 'cut' and (
                     self._sealed_cut is not None or getattr(self, '_inputs_sealed', False)):
@@ -1018,6 +1023,7 @@ class WorkerGraphRunner:
                 # drains first. Only a recut of an already sealed frontier
                 # bypasses next-generation input. Receipts are control only.
                 self._cut_controls.append(command)
+                self._frame_metadata_bytes = None
                 self._idle_sent = False
             else:
                 if len(self._queue) >= self.bounds.max_pending_events:
@@ -1028,6 +1034,7 @@ class WorkerGraphRunner:
                 else:
                     self._queue.append(command)
                 self._queue_metadata_bytes = getattr(self, '_queue_metadata_bytes', 0) + queued_bytes
+                self._frame_metadata_bytes = None
                 self._idle_sent = False
             self._wake_generation += 1
             self._condition.notify_all()
@@ -1235,6 +1242,7 @@ class WorkerGraphRunner:
             bounds=self.bounds, receiver=self._peer.endpoint, transport=self._peer,
             deadline_ms=self.bounds.timeout_ms, release_callbacks=tuple(state.release for state in releases))
         self._read_batch = [commands, frames, 0, releases]
+        self._frame_metadata_bytes = None
         processed, deadline = 0, time.monotonic() + .05
         try:
             for command in commands:
@@ -1249,6 +1257,7 @@ class WorkerGraphRunner:
                     break  # Control arrived between the head check and dequeue.
         finally:
             self._read_batch = None
+            self._frame_metadata_bytes = None
             frames.close()
         return processed
 
@@ -1412,6 +1421,7 @@ class WorkerGraphRunner:
                 result = self._step_owned(max_records=max_records, deadline_ms=deadline_ms)
             finally:
                 self._active_command = None
+                self._frame_metadata_bytes = None
             from demiflow.execution.contracts.record_codec import admit_workspace
             self._frame_call(admit_workspace, 0, self.bounds)
         # The original business stack and its temporary workspace have exited.
@@ -1533,6 +1543,7 @@ class WorkerGraphRunner:
             command = (self._cut_controls.popleft() if self._cut_controls else
                        head if not head_blocked and self._sealed_cut is None else None)
             self._active_command = command
+            self._frame_metadata_bytes = None
             if command is head and command is not None:
                 self._remove_queued(command)
             if command is not None:
@@ -1579,6 +1590,7 @@ class WorkerGraphRunner:
                 self._park_requested = False
                 self._idle_sent = False
                 self._cut = command['request']
+                self._frame_metadata_bytes = None
             elif command['kind'] == 'receipt':
                 if 'capture_id' in command:
                     self.install_checkpoint_prefix(command['next_prefix'])
@@ -1735,6 +1747,7 @@ class WorkerGraphRunner:
         if snapshot_request is not None and self._cut is snapshot_request:
             self._send_cut(snapshot_request)
             self._cut = None
+            self._frame_metadata_bytes = None
         if self.e._checkpoint_command is not None and self.e._checkpoint_handle is None:
             self._flush_delivery_blocks(reason='pause')
         processed += int(self.e._capture_checkpoint_at_boundary(self))
@@ -1798,10 +1811,12 @@ class WorkerGraphRunner:
 
     def _enter_node(self, occ):
         previous = self._busy_owner
+        self._refresh_kernel_held(previous)
         self._busy_owner = occ
         return previous
 
     def _leave_node(self, previous):
+        self._refresh_kernel_held(self._busy_owner)
         self._busy_owner = previous
 
     def _metrics_payload(self, occ):
@@ -1859,6 +1874,112 @@ class WorkerGraphRunner:
                               delivery=identity(["producer-delivery-v3", self.partition, routed.delivery_id]),
                               route_sequence=route_sequence, validated_raw=raw)
 
+    def _retained_kernel_bytes(self):
+        if len(self.e._kernels) <= 1:
+            # A single owner is already a constant-time query. Keep no
+            # secondary index (or its holding) for that common small work.
+            return sum(getattr(kernel, 'retained_resident_bytes', 0)
+                       for kernel in self.e._kernels.values())
+        cached = getattr(self, '_kernel_held_values', None)
+        if cached is None:
+            from demiflow.execution.kernels.operator import OperatorKernel
+            cached, fallback = {}, []
+            for key, kernel in self.e._kernels.items():
+                if (type(kernel) is OperatorKernel and not kernel._measured_task
+                        and key[0] not in getattr(self, '_region_members', ())):
+                    cached[key[0]] = [kernel, kernel.retained_resident_bytes]
+                else:
+                    fallback.append(kernel)
+            if not cached:
+                # Unknown mutable owners keep the immediate original query;
+                # no aggregate index is retained when there is nothing to cache.
+                return sum(getattr(kernel, 'retained_resident_bytes', 0) for kernel in fallback)
+            self._kernel_held_values = cached
+            self._kernel_held_fallback = tuple(fallback)
+            self._kernel_held_total = sum(value[1] for value in cached.values())
+            import sys
+            # Only newly allocated index/list/number shells: keys and kernels
+            # are existing references, never recursively traversed here.
+            self._kernel_held_metadata = (sys.getsizeof(cached)
+                + sum(sys.getsizeof(value) + 36 for value in cached.values())
+                + sys.getsizeof(self._kernel_held_fallback) + 64)
+        WorkerGraphRunner._refresh_kernel_held(self, getattr(self, '_busy_owner', None))
+        return self._kernel_held_metadata + self._kernel_held_total + sum(getattr(kernel, 'retained_resident_bytes', 0)
+            for kernel in self._kernel_held_fallback)
+
+    def _refresh_kernel_held(self, occurrence):
+        cached = getattr(self, '_kernel_held_values', None)
+        if cached is not None and occurrence in cached:
+            item = cached[occurrence]
+            actual = item[0].retained_resident_bytes
+            self._kernel_held_total += actual - item[1]
+            item[1] = actual
+
+    def _retained_frame_control_bytes(self):
+        """Cache the original owned metadata union until a real owner changes.
+
+        This scalar is not a grant. Aliased queued/active/prefetched descriptors
+        retain the same exact union as before; no per-command duplicated sums.
+        """
+        with self._condition:
+            cached = getattr(self, '_frame_metadata_bytes', None)
+            if cached is not None:
+                return cached
+            retained = 0
+            from demiflow.execution.contracts.record_codec import metadata_bytes
+            receipts = getattr(self, '_source_chunk_receipts', None)
+            if receipts:
+                retained += metadata_bytes(receipts)
+            with self._condition:
+                retained += sum(metadata_bytes(item['payload']) + 256
+                    + (len(item['raw']) if item['raw'] is not None else 0)
+                    for item in getattr(self, '_checkpoint_ingress', {}).values())
+            # Popping a command transfers ownership to the business stack;
+            # it does not release its descriptor. Prefetched commands also
+            # remain in the original batch until that batch really exits.
+            with self._condition:
+                command = getattr(self, '_active_command', None)
+                controls = tuple(getattr(self, '_cut_controls', ()))
+                cut_roots = [value for value in (*self._queue, *controls) if value['kind'] == 'cut']
+                if command is not None and command['kind'] == 'cut':
+                    cut_roots.append(command)
+                    command = None
+                pending = getattr(self, '_cut', None)
+                if pending is not None:
+                    cut_roots.append(pending)
+                if cut_roots:
+                    from demiflow.execution.contracts.control_memory import owned_control_memory
+                    # Queue, active command and pending snapshot borrow the
+                    # same immutable DTO. Keep that real union across steps,
+                    # but not the identity walk that has already exited.
+                    retained += owned_control_memory(tuple(cut_roots),
+                        maximum=self.bounds.max_resident_bytes, unique=True, retained_only=True)
+                active = getattr(self, '_active_input_values', ())
+                if command is not None:
+                    active = (command, *active)
+                batch = getattr(self, '_read_batch', None)
+                if batch is not None:
+                    active += tuple(batch[0][:batch[2]])
+                from .receiver_admission import is_reserved
+                queued = tuple(value for value in (*self._queue, *controls)
+                    if value['kind'] != 'cut' and not is_reserved(value))
+                # One actual object graph includes the queue and active
+                # stack. Shared immutable keys/locators do not become new
+                # allocations when ownership moves or a batch references
+                # the same pending command. Distinct decoded copies remain
+                # distinct objects and are still charged by metadata_bytes.
+                descriptions = (*queued, *active)
+                if descriptions:
+                    retained += metadata_bytes(descriptions)
+                # A transferred queued command retains its closed admission
+                # digest/slots until the real business stack exits.
+                from .receiver_admission import QueuedInput
+                retained += sum(metadata_bytes(value.signature) + 64
+                    for value in {id(value): value for value in active
+                                  if type(value) is QueuedInput}.values())
+            self._frame_metadata_bytes = retained
+            return retained
+
     def _frame_call(self, function, *args, _frame_retained=0, _frame_reader_growth=False,
                     _frame_source_reader_growth=None, _frame_check_stop=None, _frame_checkpoint_reader=None,
                     _frame_optional_capture=False, _frame_block_rows=0, **kwargs):
@@ -1869,8 +1990,7 @@ class WorkerGraphRunner:
             with self._condition:
                 generation = self._wake_generation
                 peer_bytes = self._peer.retained_bytes
-            kernel_bytes = sum(getattr(kernel, 'retained_resident_bytes', 0)
-                               for kernel in self.e._kernels.values())
+            kernel_bytes = WorkerGraphRunner._retained_kernel_bytes(self)
             reader = getattr(self, '_finite_input', None)
             reader_bytes = reader.retained_bytes if reader is not None else 0
             if _frame_reader_growth and reader is not None:
@@ -1916,47 +2036,7 @@ class WorkerGraphRunner:
             admission = getattr(self, '_receiver_admission', None)
             if admission is not None:
                 retained += admission.retained_bytes
-            from demiflow.execution.contracts.record_codec import metadata_bytes
-            receipts = getattr(self, '_source_chunk_receipts', None)
-            if receipts:
-                retained += metadata_bytes(receipts)
-            with self._condition:
-                retained += sum(metadata_bytes(item['payload']) + 256
-                    + (len(item['raw']) if item['raw'] is not None else 0)
-                    for item in getattr(self, '_checkpoint_ingress', {}).values())
-            # Popping a command transfers ownership to the business stack;
-            # it does not release its descriptor. Prefetched commands also
-            # remain in the original batch until that batch really exits.
-            with self._condition:
-                command = getattr(self, '_active_command', None)
-                if command is not None and command['kind'] == 'cut':
-                    retained += self._queued_command_bytes(command)
-                    command = None  # The original closed CutRequest has its own DTO measurer.
-                active = getattr(self, '_active_input_values', ())
-                if command is not None:
-                    active = (command, *active)
-                batch = getattr(self, '_read_batch', None)
-                if batch is not None:
-                    active += tuple(batch[0][:batch[2]])
-                from .receiver_admission import is_reserved
-                queued = tuple(value for value in self._queue
-                    if value['kind'] != 'cut' and not is_reserved(value))
-                retained += sum(self._queued_command_bytes(value) for value in self._queue
-                                if value['kind'] == 'cut')
-                # One actual object graph includes the queue and active
-                # stack. Shared immutable keys/locators do not become new
-                # allocations when ownership moves or a batch references
-                # the same pending command. Distinct decoded copies remain
-                # distinct objects and are still charged by metadata_bytes.
-                descriptions = (*queued, *active)
-                if descriptions:
-                    retained += metadata_bytes(descriptions)
-                # A transferred queued command retains its closed admission
-                # digest/slots until the real business stack exits.
-                from .receiver_admission import QueuedInput
-                retained += sum(metadata_bytes(value.signature) + 64
-                    for value in {id(value): value for value in active
-                                  if type(value) is QueuedInput}.values())
+            retained += WorkerGraphRunner._retained_frame_control_bytes(self)
             terminal = getattr(self, '_terminal_blocks', None)
             if terminal is not None and terminal._workspace_limit is not None:
                 retained += terminal.retained_bytes
@@ -1983,7 +2063,6 @@ class WorkerGraphRunner:
                         and peak - queued_bytes <= limit and admission is not None):
                     # No future queue descriptor remains on this measurement
                     # stack when its original holding is actually returned.
-                    descriptions = queued = active = command = None
                     if admission.revoke(peak - limit):
                         continue
                 # This synchronous input cannot exit before this codec/callback
@@ -2298,7 +2377,9 @@ class WorkerGraphRunner:
             # The freshly copied complete descriptor is self-contained. This
             # known Arrow owner needs only its original packed buffers, not
             # the temporary Record shells and source layout that described it.
-            block = BufferBlock(block.layout, block.buffers, arrow_owner, arrow_owner.get_total_buffer_size())
+            from demiflow.execution.contracts.buffer_layout import retained_buffer_bytes
+            block = BufferBlock(block.layout, block.buffers, arrow_owner,
+                max(arrow_owner.get_total_buffer_size(), retained_buffer_bytes(block.buffers)))
         body_bytes = sum(len(view) for view in block.buffers)
         from demiflow.execution.contracts.buffer_layout import layout_bytes
         metadata = len(layout_bytes(block.layout))
@@ -2410,6 +2491,7 @@ class WorkerGraphRunner:
             release.release()
             with self._condition:
                 self._checkpoint_ingress.pop(delivery, None)
+                self._frame_metadata_bytes = None
             self.wake()
         borrowed = raw = records = None
         previous_input_hold = getattr(self, '_frame_input_hold_bytes', 0)
@@ -2443,6 +2525,7 @@ class WorkerGraphRunner:
                 self._checkpoint_ingress[delivery] = dict(payload=payload, borrowed=borrowed,
                     raw=raw, release=release, processing=False, body_bytes=body_bytes,
                     metadata_bytes=metadata, wire_bytes=wire)
+                self._frame_metadata_bytes = None
             borrowed = None  # Same queue item now owns the original physical root.
             release.admit(0)
             return 1
@@ -2458,10 +2541,12 @@ class WorkerGraphRunner:
     def _receive_delivery(self, command, *, prefetched=None, reservations=None):
         previous = getattr(self, '_active_input_values', ())
         self._active_input_values = (command,)
+        self._frame_metadata_bytes = None
         try:
             return self._receive_delivery_owned(command, prefetched=prefetched, reservations=reservations)
         finally:
             self._active_input_values = previous
+            self._frame_metadata_bytes = None
 
     def _receive_delivery_owned(self, command, *, prefetched=None, reservations=None):
         from demiflow.execution.contracts.transport import validate_transfer_payload
@@ -2470,6 +2555,7 @@ class WorkerGraphRunner:
                    if key not in ('kind', 'work_id', 'assignment_epoch', 'activity_generation')}
         block = validate_transfer_payload(payload)
         self._active_input_values = (command, payload, block)
+        self._frame_metadata_bytes = None
         self._frame_call(admit_workspace, 0, self.bounds)
         row_count, encoded_bytes, artifact = block.row_count, block.encoded_bytes, block.artifact
         # Validation temporarily constructs a frozen DTO. Keep the already
@@ -2479,6 +2565,7 @@ class WorkerGraphRunner:
         peer = original.peer if type(original) is TransferBlock else original['peer']
         del block
         self._active_input_values = (command, payload, artifact)
+        self._frame_metadata_bytes = None
         edge_id = command['edge_id']
         edge = next((e for e in self.e._graph.edges if e.edge_id == edge_id), None)
         spec = self._exchange.get(edge_id)
@@ -2529,6 +2616,7 @@ class WorkerGraphRunner:
                     release = batch[3][batch[2]]
                     borrowed = next(batch[1])
                     batch[2] += 1
+                    self._frame_metadata_bytes = None
                 else:
                     borrowed = read_peer(peer, bounds=self.bounds,
                         receiver=self._peer.endpoint, transport=self._peer,
@@ -2557,6 +2645,7 @@ class WorkerGraphRunner:
                 command['block'] = payload['block'] = completed_block
                 peer = original = artifact = None
                 self._active_input_values = (command, payload)
+                self._frame_metadata_bytes = None
             count = logical_bytes = 0
             for record in records:
                 if count >= row_count:
@@ -2593,6 +2682,7 @@ class WorkerGraphRunner:
                     staged['raw'] = None
                     raw = None
                     self._checkpoint_ingress.pop(command['delivery_id'], None)
+                    self._frame_metadata_bytes = None
                     release.release()
             finally:
                 self._frame_input_hold_bytes = previous_input_hold
@@ -2915,6 +3005,8 @@ class WorkerGraphRunner:
             if iterator is not None:
                 iterator.close()
                 del self._active_finishes[key]
+        for owner in getattr(self, '_kernel_held_values', ()):
+            self._refresh_kernel_held(owner)
         for edge in self._incoming.get(occurrence, ()):
             if edge.edge_id in self._closed_inputs:
                 continue
@@ -2967,6 +3059,7 @@ class WorkerGraphRunner:
             # The sole driver's authenticated tail proves that no earlier
             # queue offer remains unknown. Retire its transient retry digest.
             admission.completed.pop(stream, None)
+            admission._retained_bytes = None
         if edge.producer not in self.e._node_specs and spec is not None:
             if (edge.consumer not in self.e._node_specs or self.partition not in spec.consumer_partitions
                     or spec not in self.e._input_specs):
@@ -3523,6 +3616,7 @@ class WorkerGraphRunner:
         with self._condition:
             receipts = tuple(command for command in self._cut_controls if command['kind'] == 'receipt')
             self._cut_controls.clear()
+            self._frame_metadata_bytes = None
             return receipts
 
     def close(self, *, cancel=True, deadline=None):
@@ -3582,14 +3676,17 @@ class WorkerGraphRunner:
                     item['borrowed'].close()
             with self._condition:
                 getattr(self, '_checkpoint_ingress', {}).clear()
+                self._frame_metadata_bytes = None
                 from .receiver_admission import is_reserved
                 queued_bytes = sum(value.queue_bytes for value in self._queue if is_reserved(value))
                 self._queue.clear()
                 self._queue_metadata_bytes = 0
+                self._frame_metadata_bytes = None
                 admission = getattr(self, '_receiver_admission', None)
                 if admission is not None:
                     admission.blocked.clear()
                     admission.completed.clear()
+                    admission._retained_bytes = None
             if queued_bytes:
                 self.e._frame_workspace.release_queue(queued_bytes)
             self._terminal_blocks.close()

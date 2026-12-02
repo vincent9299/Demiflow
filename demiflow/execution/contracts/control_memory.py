@@ -175,7 +175,7 @@ def journal_request_memory(event, *, maximum, shared_failures=False):
     return ControlMemory(retained, 4 * body, reply, completion)
 
 
-def owned_control_memory(value, *, maximum, unique=False):
+def owned_control_memory(value, *, maximum, unique=False, retained_only=False):
     """Pure resident bound for original platform DTOs and internal containers.
 
     This walks existing objects, never encodes/thaws them and never calls a
@@ -184,6 +184,8 @@ def owned_control_memory(value, *, maximum, unique=False):
     independently for copy admission. ``unique`` measures an already retained
     owner graph: aliases are one actual allocation, and the identity walk's
     own bounded dictionary/ID workspace is included in the returned charge.
+    ``retained_only`` projects the actual owner after that walk has exited.
+    The walk's full peak must still fit maximum before this projection.
     """
     from dataclasses import fields
     from .dataflow_codec import _WIRE_TYPES
@@ -193,6 +195,8 @@ def owned_control_memory(value, *, maximum, unique=False):
     nodes = 0
     if type(unique) is not bool:
         raise ValueError('Control residency mode must be explicit')
+    if type(retained_only) is not bool or retained_only and not unique:
+        raise ValueError('Retained-only control measurement requires unique ownership')
     seen = {} if unique else None
 
     def visit(item, depth):
@@ -277,6 +281,10 @@ def owned_control_memory(value, *, maximum, unique=False):
         result = visit(value, 0) + (256 if seen is not None else 0)
         if result > maximum:
             raise DataflowError('BUDGET_EXCEEDED', 'Control metadata exceeds original resident room')
+        if retained_only:
+            # Only this function's bounded identity workspace exits below.
+            # Every DTO/container/backing-dict allocation remains charged.
+            result -= 256 + 128 * len(seen)
         return result
     finally:
         # Recursive closures otherwise retain their identity workspace until

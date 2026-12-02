@@ -34,10 +34,14 @@ class ReceiverAdmission:
         self.wait_bytes = None
         self.blocked = {}
         self.completed = {}
+        self._retained_bytes = None
 
     @property
     def retained_bytes(self):
-        return metadata_bytes((self.blocked, self.completed))
+        with self.runner._condition:
+            if self._retained_bytes is None:
+                self._retained_bytes = metadata_bytes((self.blocked, self.completed))
+            return self._retained_bytes
 
     def _event(self, phase, command=None):
         self.revision += 1
@@ -70,8 +74,10 @@ class ReceiverAdmission:
             return self.defer(command), False
         r._queue.append(command)
         r._queue_metadata_bytes += command.queue_bytes
+        r._frame_metadata_bytes = None
         if blocked is not None and command['delivery_id'] == blocked[1]:
             self.blocked.pop(stream)
+            self._retained_bytes = None
         r._idle_sent = False
         return self._event('queue_accepted', command), True
 
@@ -81,6 +87,7 @@ class ReceiverAdmission:
         frontier = command['first_route_sequence'], command['delivery_id']
         if stream not in self.blocked or frontier[0] < self.blocked[stream][0]:
             self.blocked[stream] = frontier
+            self._retained_bytes = None
         generation, _ = r.e._frame_workspace.queue_capacity()
         self.wait_generation = generation
         self.wait_bytes = (command.queue_bytes if self.wait_bytes is None
@@ -95,6 +102,7 @@ class ReceiverAdmission:
         # that stream. Their old routing frontier still fences stale replay.
         self.completed[(command['edge_id'], command['producer_partition'])] = (
             command['delivery_id'], command.signature)
+        self._retained_bytes = None
 
     def capacity(self):
         if self.wait_generation is None:
@@ -118,6 +126,7 @@ class ReceiverAdmission:
                 batch[1].close()
                 del batch[0][batch[2]:]
                 r._read_batch = None
+                r._frame_metadata_bytes = None
             protected = {id(value) for value in batch[0]} if batch is not None else set()
             for command in reversed(tuple(r._queue)):
                 if (not is_reserved(command) or id(command) in protected
@@ -126,6 +135,7 @@ class ReceiverAdmission:
                 size = command.queue_bytes
                 r._queue.remove(command)
                 r._queue_metadata_bytes -= size
+                r._frame_metadata_bytes = None
                 receipts.append(self.defer(command))
                 command.queue_bytes = 0
                 released += size

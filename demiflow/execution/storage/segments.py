@@ -620,21 +620,38 @@ class RecordBlocks:
                           self.bounds.max_row_bytes + self.bounds.max_control_bytes)
         if chunk_bytes < 1:
             raise DataflowError('BUDGET_EXCEEDED', 'terminal batch window cannot hold consecutive scratch chunks')
-        if self._workspace_limit is not None:
+        def room():
+            if self._workspace_limit is None:
+                return 2 * chunk_bytes
             available = self._workspace_limit - self.retained_bytes - self._pending_resident - 512
-            if available < 2:
-                raise DataflowError('BUDGET_EXCEEDED', 'terminal workspace cannot hold scratch chunks')
-            chunk_bytes = min(chunk_bytes, available // 2)
+            if self._frame_call is not None:
+                from demiflow.execution.contracts.record_codec import resident_limit
+                def remaining(*, resident_bytes, retained):
+                    return resident_limit(self.bounds, resident_bytes) - retained
+                # Pure projection of the same live owners, never a grant.
+                available = min(available, self._index_call(remaining) - 512)
+            return available
+        available = room()
+        if available < 2:
+            raise DataflowError('BUDGET_EXCEEDED', 'terminal workspace cannot hold scratch chunks')
+        chunk_bytes = min(chunk_bytes, available // 2)
         stream = self._tail
         stream.flush()
         stream.seek(0)
         def chunks():
+            previous = 0
             while True:
-                self._check_workspace(2 * chunk_bytes + 512)
-                chunk = stream.read(chunk_bytes)
+                # A bounded control owner can arrive while store.put owns the
+                # preceding chunk. Re-query before the next allocation, keep
+                # that previous actual chunk charged, and size only the new one.
+                current = min(chunk_bytes, max(1, room() - previous))
+                self._check_workspace(previous + current + 512)
+                chunk = stream.read(current)
                 if not chunk:
                     break
+                previous = len(chunk)
                 yield chunk
+                del chunk
         self._check_workspace(metadata=self.retained_bytes + 2048)
         media = MATERIAL_RECORDS_MEDIA if self._tail_materials else RECORDS_MEDIA
         ref = self.store.put(chunks(), max_bytes=max(1, self._tail_bytes), media_type=media)

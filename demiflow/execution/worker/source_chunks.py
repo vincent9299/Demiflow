@@ -84,6 +84,7 @@ def receive_source_chunk(runner, command):
         for ordinal in older:
             if ordinal != keep:
                 del receipts[ordinal]
+                runner._frame_metadata_bytes = None
         return
     decoded = decode_source_chunk_command(command, bounds=runner.bounds,
                                           handoff_mode=reader.policy.handoff_mode)
@@ -118,6 +119,7 @@ def receive_source_chunk(runner, command):
             raise DataflowError('UNKNOWN_EFFECT', 'Source scope retirement has no original complete reply')
     reader.accept_chunk(decoded)
     receipts[ordinal] = (description, accepted)
+    runner._frame_metadata_bytes = None
 
 
 def source_chunk_ready(runner, reader, chunk):

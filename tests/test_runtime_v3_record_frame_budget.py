@@ -339,6 +339,10 @@ def test_kernel_retained_credit_cannot_be_waited_away(tmp_path):
                              deadline_ms=1000, on_released=lambda:released.append(True))
         held = peer.retained_bytes
         assert held > 0
+        # Peer construction can compact Python's shared Record dictionary
+        # keys. Fix the one-byte-short limit after all owners actually exist.
+        kernel_bytes = kernel.retained_resident_bytes
+        assert kernel_bytes > 0
         # Even after every peer byte really exits, the actual kernel batch
         # plus this 100-byte codec cannot fit. Waiting may not erase the batch.
         limit = kernel_bytes + 99
