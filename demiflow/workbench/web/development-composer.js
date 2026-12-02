@@ -31,6 +31,11 @@
     const label=!configured?'尚未配置开发代理':!authorized?'本项目未启用开发':caps.read_only?'开发历史只读':!caps.start?'开发代理暂不可用':'开发代理可用';
     return {configured,authorized,label};
   }
+  // Taking a message into a running turn needs the service and the session's client (providers[].steering).
+  function steering(caps={},session){
+    const provider=(caps.providers||[]).find(value=>value.id===session?.provider);
+    return caps.message_steering===true&&provider?.steering!=='unsupported';
+  }
   let serial=0;
   const encoder=new TextEncoder(), bytes=value=>encoder.encode(value).length;
   const finite=value=>typeof value==='number'&&Number.isFinite(value)&&value>=0;
@@ -127,7 +132,7 @@
     function renderQueue(){
       const messages=state.historyOnly?[]:state.session?.queued_messages||[];
       const turn=state.session?.turn;
-      const canSteer=state.capabilities.message_steering && turn?.operation==='message' && turn.cleanup!=='complete'
+      const canSteer=steering(state.capabilities,state.session) && turn?.operation==='message' && turn.cleanup!=='complete'
         && ['starting','preparing','running','waiting_input','waiting_approval'].includes(turn.state);
       const key=JSON.stringify([state.session?.id,messages,state.readonly,canSteer]);
       if(queueKey===key)return;
@@ -235,9 +240,9 @@
       const hasText=!!input.value.trim();
       const label=queueable?'追加消息':'发送';
       const modifier=navigator.platform?.startsWith('Mac')?'⌘':'Ctrl';
-      send.title=queueable?'Enter 排队发送'+(caps.message_steering&&busy?' · '+modifier+'+Enter 本轮插话':''):label;
+      send.title=queueable?'Enter 排队发送'+(steering(caps,session)&&busy?' · '+modifier+'+Enter 本轮插话':''):label;
       input.title=queueable?send.title:'';
-      input.setAttribute('aria-keyshortcuts',queueable&&busy&&caps.message_steering?'Enter Meta+Enter Control+Enter':'Enter');
+      input.setAttribute('aria-keyshortcuts',queueable&&busy&&steering(caps,session)?'Enter Meta+Enter Control+Enter':'Enter');
       send.setAttribute('aria-label',label);
       send.disabled=input.disabled||!caps.start||!provider?.available||((busy||waiting)&&!queueable)||!hasText||bytes(input.value)>32768;
       stop.disabled=readonly||state.historyOnly||unavailable||!busy;
@@ -288,5 +293,5 @@
     }
     update();return {form,input,send,stop,providers,update,dispose,resize,get autoReview(){return autoReviewEnabled;}};
   }
-  window.ForgeDevelopmentComposer=Object.freeze({create,connectionStatus,formatProvider,renderStatsInto});
+  window.ForgeDevelopmentComposer=Object.freeze({create,connectionStatus,formatProvider,renderStatsInto,steering});
 })();

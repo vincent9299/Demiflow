@@ -468,6 +468,46 @@ time.sleep(60)
         sentinel.wait()
 
 
+def test_steering_is_offered_only_by_clients_that_take_messages_into_a_running_turn(tmp_path):
+    root, path, value = configuration(tmp_path)
+    codex = Service(path)
+    try:
+        assert [(p['id'], p['steering']) for p in codex.capabilities('wfixture', root)['providers']] == [('codex', 'supported')]
+    finally:
+        codex.close()
+    fixture = Path(__file__).with_name('devchat_fake_acp.py')
+    executable = tmp_path / 'fake-acp'
+    executable.write_text('#!' + sys.executable + '\nimport runpy\nrunpy.run_path(' + repr(str(fixture)) + ',run_name="__main__")\n')
+    executable.chmod(0o700)
+    value['providers'] = {'deepseek': dict(executable=str(executable), version='0.2.1-rc.2', model='fixture')}
+    path.write_text(json.dumps(value))
+    service = Service(path)
+    original = service.capabilities
+
+    def fixture_capabilities(*args):
+        caps = original(*args)
+        caps['providers'][0]['available'] = True
+        return caps
+
+    service.capabilities = fixture_capabilities
+    try:
+        assert [(p['id'], p['steering']) for p in service.capabilities('wfixture', root)['providers']] == [
+            ('deepseek', 'unsupported')]
+        sid = service.create('wfixture', root, 'acp', 'deepseek')['id']
+        tid = service.start('wfixture', root, sid, 'hold', 0, 'public process fixture')['id']
+        until = time.monotonic() + 15
+        while service.store.turn(tid)['state'] != 'running' and time.monotonic() < until:
+            time.sleep(.05)
+        with pytest.raises(ForgeError, match='不支持在本轮中插话'):
+            service.steer('wfixture', root, sid, tid, 'steer-1', '先看输入表')
+        assert not service.store.turn(tid)['has_steer']
+        assert not [e for e in service.store.events('wfixture', sid)['events'] if e['type'] == 'message.steer']
+        (root / 'release-process').touch()
+        assert wait_turn(service, tid)['state'] == 'completed'
+    finally:
+        service.close()
+
+
 def test_acp_close_failure_still_drains_detached_descendants(tmp_path):
     root, path, value = configuration(tmp_path)
     fixture = Path(__file__).with_name('devchat_fake_acp.py')
