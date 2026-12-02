@@ -33,8 +33,9 @@ async def test_legacy_slot_context_values_are_not_treated_as_urls():
     class Legacy:
         @asynccontextmanager
         async def request_slot(self): yield self
-    async with service_request_slot(Legacy()) as endpoint:
-        assert endpoint is None
+    with pytest.raises(TypeError, match='ServiceSelection'):
+        async with service_request_slot(Legacy()):
+            pytest.fail('Unknown selection object was discarded')
 
 
 @pytest.mark.asyncio
@@ -86,7 +87,8 @@ def test_replica_configuration_ports_components_and_model_identity(tmp_path,monk
     assert len(manifest['ports'])==2 and prepare.read_prepared('fixture',two)==manifest
     pool=profiles.build_service('fixture',two,manifest)
     assert [service.gpus for service in pool.services]==[(0,),(1,)]
-    assert all(service.request_concurrency==1 for service in pool.services)
+    total=two['request_concurrency']
+    assert [service.request_concurrency for service in pool.services]==[total//2+total%2,total//2]
     assert len(set(component_names('fixture',two)))==2
     with pytest.raises(ValueError,match='batch evidence'):
         deployment_config({**two,'batch_evidence':'/fixture/report.json','batch_max_size':8})

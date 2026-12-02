@@ -324,14 +324,19 @@ class AsyncOperatorLLMRuntime(OperatorLLMRuntime):
                 service = DeploymentService(model.name, model.deployment)
             if service is not None:
                 owner = service.bind(model)
+                from demiflow.services.contracts import bind_service_tasks
+                bind_service_tasks(owner, create_task=self._create_service_task)
                 self._service_owners[model] = owner
                 self._service_owner = owner
         if owner is not None:
             await owner.ensure_ready()
-        from demiflow.services.contracts import service_request_slot
-        base_url = getattr(owner, 'base_url', None)
-        async with service_request_slot(owner) as endpoint:
-            yield endpoint or base_url
+        from demiflow.services.contracts import service_request_slot, ServiceSelection
+        if owner is None:
+            import os
+            yield ServiceSelection(model.base_url or os.environ.get(model.base_url_env, ''))
+        else:
+            async with service_request_slot(owner) as selection:
+                yield selection
 
     async def call(self, prompt_name, values):
         result, _ = await self.call_with_trace(prompt_name,values)
@@ -374,6 +379,7 @@ class AsyncOperatorLLMRuntime(OperatorLLMRuntime):
                     client._create_service_task = self._create_service_task
                     client._diagnostics = self._diagnostics
                     client._request_sender = self._request_sender
+                    client._request_gate = self.request_gate
                     client._batch_binding = self._batch_binding
                 configure = getattr(client, 'configure_capacity', None)
                 if self.artifact_store is not None:client.artifact_store=self.artifact_store
@@ -411,6 +417,8 @@ class AsyncOperatorLLMRuntime(OperatorLLMRuntime):
                     if self._service is not None and not hasattr(client, 'transport_context'):
                         if self._service_owner is None:
                             self._service_owner = self._service.bind(prompt.model)
+                            from demiflow.services.contracts import bind_service_tasks
+                            bind_service_tasks(self._service_owner, create_task=self._create_service_task)
                         await self._service_owner.ensure_ready()
                     if isinstance(request, HTTPRetryCall):
                         import asyncio
@@ -420,7 +428,12 @@ class AsyncOperatorLLMRuntime(OperatorLLMRuntime):
                         response = await execute(request)
                     else:
                         import httpx
-                        async with self.request_gate.enter():
+                        from contextlib import nullcontext
+                        # Controlled HTTP admits the gate alongside the original
+                        # shared permit at its actual send, including every GET.
+                        admission = (nullcontext() if self._request_sender is not None and hasattr(client, '_http_stream')
+                                     else self.request_gate.enter())
+                        async with admission:
                             import time
                             from demiflow.services.adaptive_requests import AdaptiveRequestGate
                             request_started = time.monotonic() if isinstance(self.request_gate, AdaptiveRequestGate) else None
@@ -554,7 +567,8 @@ class PromptActor(BoundOperatorLLMMap):
         sender = self._runtime._request_sender
         if sender is not None:
             await sender.start()
-            self._runtime.request_gate = sender.adaptive_gate()
+            from demiflow.services.request_limits import RequestGate
+            self._runtime.request_gate = sender.adaptive_gate() or self._runtime.request_gate or RequestGate(self._runtime.concurrency)
 
     async def __call__(self, row):
         try:

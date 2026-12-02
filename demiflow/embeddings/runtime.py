@@ -100,6 +100,8 @@ class EmbeddingActor:
                          SQLitePromptJournal(max_requests=self.max_requests,
                           **self.options['sqlite_journal']) if self.options['sqlite_journal'] else None)
         self._owner = self.service.bind(self.model) if self.service is not None else None
+        from demiflow.services.contracts import bind_service_tasks
+        bind_service_tasks(self._owner, create_task=getattr(self, '_create_service_task', None))
         headers = {'Content-Type': 'application/json'}
         self._api_key = os.environ.get(self.model.api_key_env) if self.model.api_key_env else None
         if self._api_key:
@@ -134,8 +136,9 @@ class EmbeddingActor:
             return
         async with self._request_sender.stream(self._client, 'POST', url, content=encoded,
                 timeout=self.options['timeout_s'], observations=self._diagnostics, sample_rows=1,
-                select=lambda: service_request_slot(self._owner),
-                rewrite=lambda endpoint: endpoint.rstrip('/') + '/embeddings' if endpoint else url) as response:
+                gate=self.request_gate,
+                select=(lambda: service_request_slot(self._owner)) if self._owner is not None else None,
+                rewrite=lambda selected: selected.endpoint.rstrip('/') + '/embeddings' if selected else url) as response:
             yield response
 
     async def _read_http(self, encoded):
@@ -165,7 +168,9 @@ class EmbeddingActor:
                 raise ValueError('Missing embedding API key environment variable: ' + self.model.api_key_env)
             if self._owner is not None:
                 await self._owner.ensure_ready()
-            async with self._request_slots, self.request_gate.enter():
+            from contextlib import nullcontext
+            admission = self.request_gate.enter() if self._request_sender is None else nullcontext()
+            async with self._request_slots, admission:
                 if native is not None:
                     # The reservation covers reserve through fresh send/persist;
                     # the run journal applies it in the same savepoint as intent.
@@ -224,7 +229,7 @@ class EmbeddingActor:
         journal = self._journal
         started = time.monotonic()
         try:
-            if self._request_sender is None:
+            if self._request_sender is None and self._owner is not None:
                 async with service_request_slot(self._owner):
                     status, raw = await self._http(encoded)
             else:

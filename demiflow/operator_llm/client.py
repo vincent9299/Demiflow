@@ -284,6 +284,7 @@ class AsyncOperatorLLMClient:
         self._request_sender = None
         self._batch_binding = None
         self._create_service_task = None
+        self._request_gate = None
         self._batch_capabilities = {}
         self._batch_capability_lock = asyncio.Lock()
         if self.options.get('systemone_batch') and model.transport != 'systemone':
@@ -668,6 +669,9 @@ class AsyncOperatorLLMClient:
                 transport_base = None
                 if self.transport_context is not None and not use_batch and self._request_sender is None:
                     transport_base = await transport_stack.enter_async_context(self.transport_context())
+                    from demiflow.services.contracts import ServiceSelection
+                    if isinstance(transport_base, ServiceSelection):
+                        transport_base = transport_base.endpoint
                 if self.model.deployment is not None and transport_base is None and not use_batch and self._request_sender is None:
                     raise ValueError('Managed deployment requires the operator service lifecycle')
                 await transport_stack.enter_async_context(asyncio.timeout(self.options.get('timeout_s',120)))
@@ -949,6 +953,9 @@ class AsyncOperatorLLMClient:
     async def _http_stream(self, method, url, *, service=True, detached=False, before_send=None,
                            prepare_send=None, select_service=False, check_endpoint=None, sample_rows=None, **kwargs):
         def rewrite(endpoint):
+            from demiflow.services.contracts import ServiceSelection
+            if isinstance(endpoint, ServiceSelection):
+                endpoint = endpoint.endpoint
             if self.model.deployment is not None and not endpoint and service:
                 raise ValueError('Managed model requires its actual service endpoint')
             actual = url
@@ -984,6 +991,7 @@ class AsyncOperatorLLMClient:
             return
         async with self._request_sender.stream(self.client, method, url,
                 timeout=self.options.get('timeout_s', 120), detached=detached,
+                gate=self._request_gate,
                 select=self.transport_context if service else None, rewrite=rewrite,
                 before_send=before_send, prepare_send=prepare_send, observations=self._diagnostics,
                 sample_rows=sample_rows, **kwargs) as response:

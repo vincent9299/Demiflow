@@ -44,7 +44,7 @@ class HttpRequestRoute:
         return tuple(sorted({member for name in names for member in (
             self.resources[name].members if self.resources[name].kind == 'pool' else (name,))}))
 
-    def for_request(self, request):
+    def for_request(self, request, *, resource_id=None):
         origin = request_origin(request['origin'])
         path = request['path']
         if type(path) is not str or not path.startswith('/') or len(path) > 8192:
@@ -82,6 +82,10 @@ class HttpRequestRoute:
         elif actual_proxy is not None:
             raise _unsupported('HTTP cannot use an undeclared proxy egress')
         replicas = [name for name in self.replicas if self._endpoint(self.resources[name].endpoint, origin, path)]
+        if resource_id is not None:
+            if resource_id not in replicas:
+                raise _unsupported('Selected service identity differs from its declared endpoint')
+            replicas = [resource_id]
         if self.replicas and len(replicas) != 1:
             relevant = any(request_origin(self.resources[name].endpoint, endpoint=True) == origin for name in self.replicas)
             if self.select_resources or relevant or replicas:

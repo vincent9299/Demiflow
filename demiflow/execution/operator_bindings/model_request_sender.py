@@ -49,7 +49,7 @@ class ModelRequestSender:
         from demiflow.inference import resolve_request_gate
         return resolve_request_gate(policy=dict(policy), gate=None, concurrency=self.concurrency)
 
-    def _identity(self, request):
+    def _identity(self, request, selection=None):
         route = self.route
         headers = {name.lower(): value for name, value in request.headers.items()}
         credential_names = set(route.credential_headers)
@@ -60,11 +60,12 @@ class ModelRequestSender:
             'credentials': {name: headers[name] for name in credential_names if name in headers},
             'other_auth': bool((known_auth - credential_names) & headers.keys() or url.username or url.password),
             'interface': None, 'proxy': None,
-        })[0]
+        }, resource_id=getattr(selection, 'resource_id', None))[0]
 
     @asynccontextmanager
     async def stream(self, client, method, url, *, timeout, select=None, rewrite=None,
-                     detached=False, before_send=None, prepare_send=None, observations=None, sample_rows=None, **kwargs):
+                     detached=False, before_send=None, prepare_send=None, observations=None, sample_rows=None,
+                     gate=None, **kwargs):
         """Wait outside the service slot, admit, send, then release after real close.
 
         select is the original model service context. rewrite receives its actual
@@ -79,8 +80,14 @@ class ModelRequestSender:
                 raise DataflowError('FENCED', 'Model request sender has not attached to its original work')
             route = self.route
             deadline = asyncio.get_running_loop().time() + timeout
+            from demiflow.services.contracts import ServiceRequestContext
+            context = ServiceRequestContext(self.reference, route.control.keys.bindings,
+                gate, deadline, route.access.check_active)
             while True:
-                route.access.check_active()
+                context.check_active()
+                if gate is not None:
+                    await gate.wait_ready(deadline=deadline)
+                    context.check_active()
                 if self.failed_send:
                     raise DataflowError('FENCED', 'An earlier HTTP send has not proved its transport closed')
                 selected = None
@@ -91,12 +98,25 @@ class ModelRequestSender:
                     actual_kwargs = {**kwargs, **(prepare_send() if prepare_send is not None else {})}
                     request = (httpx.Request(method, actual_url, **actual_kwargs) if detached
                                else client.build_request(method, actual_url, **actual_kwargs))
-                    selected = self._identity(request)
+                    selected = self._identity(request, endpoint)
+                    # Selection may have awaited another member's local slot.
+                    # Recheck before spending shared capacity; on failure exit
+                    # this slot before observing local readiness again.
+                    if gate is not None and not gate._ready(deadline=deadline):
+                        continue
                     permit = route.control.try_start(route.access, selected, deadline)
                     if permit is not None:
                         self.pending_close.add(permit)
                         response = None
                         try:
+                            # Both checks and try_start above are synchronous.
+                            # There is no event-loop yield before this no-wait
+                            # local entry, so another call cannot steal capacity.
+                            if gate is not None:
+                                entered = await stack.enter_async_context(gate.try_enter(
+                                    identity=selected[0], deadline=None))
+                                if not entered:
+                                    raise DataflowError('INVALID_CONTRACT', 'Local request admission changed without yielding')
                             if before_send is not None:
                                 before_send()
                             from .request_diagnostics import request_sample

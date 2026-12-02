@@ -29,6 +29,10 @@ class _ReplicaLease(_GroupLease):
     def __init__(self, owners):
         super().__init__(owners)
         self.available=deque(range(len(owners)))
+        self.capacity=tuple(getattr(owner, 'request_capacity', 1) for owner in owners)
+        if any(type(value) is not int or not 1 <= value <= 512 for value in self.capacity):
+            raise ValueError('Replica capacity must be declared in 1..512')
+        self.active=[0]*len(owners)
         self.condition=asyncio.Condition()
         self.accepting=True
 
@@ -48,13 +52,18 @@ class _ReplicaLease(_GroupLease):
             await self.condition.wait_for(lambda:not self.accepting or self.available)
             if not self.accepting: raise ModelServiceError('Replica service is closed')
             index=self.available.popleft()
+            self.active[index]+=1
+            if self.active[index]<self.capacity[index]:
+                self.available.append(index)
         try:
             owner=self.owners[index]
-            async with service_request_slot(owner) as endpoint:
-                yield endpoint or owner.base_url
+            async with service_request_slot(owner) as selection:
+                yield selection
         finally:
             async with self.condition:
-                self.available.append(index)
+                if self.active[index]==self.capacity[index]:
+                    self.available.append(index)
+                self.active[index]-=1
                 self.condition.notify_all()
 
     async def _close(self, rollback=False):

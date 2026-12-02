@@ -88,6 +88,47 @@ class RequestGate:
     def check(self):
         if self.stopped: raise ServiceStopped(self.stopped)
 
+    def _ready(self, *, deadline=None):
+        self.check()
+        now = time.monotonic()
+        if deadline is not None and now >= deadline:
+            raise TimeoutError('Request admission deadline expired')
+        return self.active < getattr(self, 'capacity', self.concurrency) and now >= self.next_start
+
+    async def wait_ready(self, *, identity=None, deadline=None):
+        """Observe local capacity and pacing without reserving either.
+
+        The real sender separately observes its original shared authority. No
+        service slot, rate ticket or local active count is held during this wait.
+        """
+        while not self._ready(deadline=deadline):
+            delay = min(.02, max(.001, self.next_start - time.monotonic()))
+            if deadline is not None:
+                delay = min(delay, max(0, deadline-time.monotonic()))
+            await asyncio.sleep(delay)
+
+    @asynccontextmanager
+    async def try_enter(self, *, identity=None, deadline=None):
+        """Attempt local admission without awaiting; yield whether it succeeded.
+
+        A sender checks readiness and acquires its original shared permit in the
+        same event-loop turn, then enters here immediately before transport.
+        """
+        if not self._ready(deadline=deadline):
+            yield False
+            return
+        self.active += 1
+        self.admitted += 1
+        self.peak = max(self.peak, self.active)
+        self.next_start = time.monotonic() + self.interval_s
+        try:
+            yield True
+        finally:
+            self.active -= 1
+            changed = getattr(self, 'changed', None)
+            if changed is not None:
+                changed.set()
+
     def result(self, *, success=False, transient=False, fatal='', elapsed_s=None, backpressure=False):
         if fatal: self.stopped = fatal
         elif success: self.consecutive = 0
@@ -125,6 +166,11 @@ class RequestGate:
 
     @asynccontextmanager
     async def enter(self):
-        async with self.reserve() as permit:
-            async with permit:
-                yield
+        started = time.monotonic()
+        while True:
+            await self.wait_ready()
+            async with self.try_enter() as admitted:
+                if admitted:
+                    self.wait_s += time.monotonic()-started
+                    yield
+                    return

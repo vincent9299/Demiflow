@@ -37,9 +37,12 @@ class _SharedOwner:
         self._created=False
     @property
     def base_url(self): return self.spec.configuration['base_url'].rstrip('/')
+    @property
+    def request_capacity(self): return self.spec.request_concurrency
     async def ensure_ready(self):
         if self._closed: raise ModelServiceError('Shared service lease is closed')
-        if self.startup is None: self.startup=asyncio.create_task(asyncio.to_thread(self._start))
+        if self.startup is None:
+            self.startup=(getattr(self, '_create_service_task', None) or asyncio.create_task)(asyncio.to_thread(self._start))
         try:
             await asyncio.shield(self.startup)
             state = await asyncio.to_thread(status_service,self.spec.root,self.spec.name)

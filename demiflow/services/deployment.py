@@ -262,10 +262,12 @@ class _DeploymentLease:
                 entry = self.registry.get(self.key)
             if entry is None:
                 entry = [build_service(spec.name, spec.configuration, manifest).bind(), 0, None]
-                self.registry[self.key] = entry
             if self.owner is not None:
                 await self.owner.ensure_ready()
                 return
+            from .contracts import bind_service_tasks
+            bind_service_tasks(entry[0], create_task=getattr(self, '_create_service_task', None))
+            self.registry[self.key] = entry
             entry[1] += 1
             self.owner = entry[0]
         await self.owner.ensure_ready()
