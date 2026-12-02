@@ -140,6 +140,7 @@ def _merge_callbacks(
         on_post_write=override.on_post_write or base.on_post_write,
         check_cancel=override.check_cancel or base.check_cancel,
         register_flow=override.register_flow or base.register_flow,
+        control_snapshot=override.control_snapshot if override.control_snapshot is not None else base.control_snapshot,
     )
 
 
@@ -565,6 +566,7 @@ class _ManagedAgentSession(ManagedSession):
             allowed_read_roots=self._allowed_read_roots,
             denied_paths=self._effective_denied,
             register_flow=effective_callbacks.register_flow,
+            protected_snapshot=effective_callbacks.control_snapshot,
         )
         self._shims.set_control_binding(self._bridge.token, turn_id, epoch)
         if self._model_channel is not None:

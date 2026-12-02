@@ -20,6 +20,7 @@ from uuid import uuid4
 from ..platform import content_digest
 from ..platform_environment import read_bounded
 from ..project import ASSET_DIRS
+from ..project_io import _CONTROL_FILES
 from ..review import MAX_GOAL_BYTES, MAX_REVIEW_CALLS, REVIEW_SECONDS, review_project
 from ..runtime import session as _session_mod
 from ..runtime.session import (
@@ -285,13 +286,19 @@ def build_development_callbacks(
     root: str | Path,
     *,
     protected_snapshot: dict[str, tuple[bytes, int]] | None = None,
+    control_snapshot: dict[str, tuple[bytes, int]] | None = None,
     authorized_paths: Callable[[], Sequence[str]] | Sequence[str] = (),
     on_event: Callable[[AgentEvent], None] | None = None,
     on_violation: Callable[[list[str]], None] | None = None,
     on_quick_check: Callable[[str, list[dict[str, Any]]], None] | None = None,
     check_cancel: Callable[[], None] | None = None,
 ) -> SessionCallbacks:
-    """Build standard Forge `SessionCallbacks` (`on_pre_tool`, `on_post_write`, checked `register_flow`) for developer turns."""
+    """Build standard Forge `SessionCallbacks` (`on_pre_tool`, `on_post_write`, checked `register_flow`) for developer turns.
+
+    `protected_snapshot` turns on the guard after each write. Control files the host publishes over the control
+    channel (`forge register`, `forge add ... --register`) are recorded in `control_snapshot`, by default the
+    same snapshot, so the guard that ends the turn keeps them.
+    """
     root_path = Path(root).absolute()
 
     def _current_authorized() -> Sequence[str]:
@@ -353,6 +360,7 @@ def build_development_callbacks(
         on_post_write=on_post_write,
         check_cancel=check_cancel,
         register_flow=register_flow,
+        control_snapshot=protected_snapshot if control_snapshot is None else control_snapshot,
     )
 
 
@@ -695,24 +703,54 @@ def receipt_summary(receipt):
     return result
 
 
+_FENCE = re.compile(r'```(?:json)?\s*\r?\n(.*?)\r?\n```', flags=re.DOTALL)
+
+
+def _json_object(text):
+    """The text as exactly one JSON object (surrounding whitespace allowed), else None."""
+    target = text.strip()
+    try:
+        obj, end = json.JSONDecoder().raw_decode(target)
+    except ValueError:
+        return None
+    return obj if isinstance(obj, dict) and not target[end:].strip() else None
+
+
+def _line_objects(text):
+    """JSON objects that start a line, outside fences; nested objects are skipped with their parent."""
+    decoder, found, position = json.JSONDecoder(), [], 0
+    text = _FENCE.sub(lambda match: ' ' * len(match.group(0)), text)
+    for match in re.finditer(r'(?m)^[ \t]*\{', text):
+        start = match.end() - 1
+        if start < position:
+            continue
+        try:
+            obj, end = decoder.raw_decode(text, start)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            found.append(obj)
+            position = end
+    return found
+
+
 def extract_json_report(raw_text: str) -> dict[str, Any]:
-    """Parse one unambiguous JSON report object (plain JSON or single ```json fence) from reviewer output."""
+    """Parse the one JSON report object in reviewer output: the whole text, a ```json fence, or a JSON object that
+    starts a line among explanatory prose. Two report objects are ambiguous. A failure quotes the output's tail.
+    """
     if not isinstance(raw_text, str) or not raw_text.strip():
         raise ForgeError('独立评审未返回有效 JSON 报告。', code='inspection_incomplete')
-    stripped = raw_text.strip()
-    fenced = re.findall(r'```(?:json)?\s*\r?\n(.*?)\r?\n```', stripped, flags=re.DOTALL)
-    candidates = fenced if fenced else [stripped]
-    if len(candidates) != 1:
-        raise ForgeError('独立评审返回了多个 JSON 代码块，结果存在歧义。', code='inspection_incomplete')
-    decoder = json.JSONDecoder()
-    target = candidates[0].strip()
-    try:
-        obj, end = decoder.raw_decode(target)
-    except ValueError as exc:
-        raise ForgeError(f'独立评审输出不是合法 JSON：{exc}', code='inspection_incomplete') from exc
-    if target[end:].strip() or not isinstance(obj, dict):
-        raise ForgeError('独立评审输出必须为单一 JSON 对象。', code='inspection_incomplete')
-    return obj
+    whole = _json_object(raw_text)
+    if whole is not None:
+        return whole
+    fenced = [obj for obj in map(_json_object, _FENCE.findall(raw_text)) if obj is not None]
+    found = fenced or _line_objects(raw_text)
+    if len(found) == 1:
+        return found[0]
+    if len(found) > 1:
+        raise ForgeError('独立评审返回了多个 JSON 报告，结果存在歧义。', code='inspection_incomplete')
+    tail = ' '.join(raw_text.strip()[-400:].split())
+    raise ForgeError(f'独立评审输出里没有 JSON 报告对象。输出末尾：{tail}', code='inspection_incomplete')
 
 
 def build_session_reviewer(
@@ -1260,6 +1298,7 @@ def run_development(store, *, goal, binding, author, reviewer, auto_review=True,
                 watched = roots()
                 before = capture(root, watched, source_dir=source_dir)
                 guarded = capture_protected_files(root)
+                originals = {name: guarded.get(name) for name in _CONTROL_FILES}
                 control_path = store.directory / ('controls-' + str(state['round']) + '.json')
                 if author_controls is None:
                     prepare_control_writes(root, control_path, state['id'] + '-' + str(state['round']))
@@ -1287,11 +1326,18 @@ def run_development(store, *, goal, binding, author, reviewer, auto_review=True,
                         deadline=state['deadline'],
                         notify=notify,
                         control_path=None if author_controls else control_path,
+                        control_snapshot=guarded,
                     )
                 if author_controls is None:
+                    recorded = {}
                     authorized_writes = apply_control_writes(
-                        root, control_path, state['id'] + '-' + str(state['round']), guarded
+                        root, control_path, state['id'] + '-' + str(state['round']), recorded
                     )
+                    for name, version in recorded.items():
+                        # A local publication under CONTROL_ENV wins; otherwise keep what the host published
+                        # over the sandbox control channel into `guarded` during the interval.
+                        if version[0] != (originals.get(name) or (None,))[0]:
+                            guarded[name] = version
                 merged_authorized = list(dict.fromkeys([
                     *(authorized_writes or ()),
                     *(result.get('authorized_paths') or ()),

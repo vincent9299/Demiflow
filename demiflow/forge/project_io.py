@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 import fcntl
 import hashlib
@@ -170,8 +170,12 @@ def capture_control_snapshot(root) -> dict[str, tuple[bytes, int]]:
 
 @contextmanager
 def guarded_control_writes(root, snapshot, authorize):
-    """Bind a trusted caller's protected snapshot to exact publications in this operation."""
+    """Bind a trusted caller's protected snapshot to exact publications in this operation.
+
+    A snapshot shared with the caller's guard carries a `lock`; a publication and its record happen under it.
+    """
     root = Path(root)
+    lock = getattr(snapshot, 'lock', None) or nullcontext()
 
     def verify():
         authorize()
@@ -186,11 +190,13 @@ def guarded_control_writes(root, snapshot, authorize):
         name = Path(path).relative_to(root).as_posix()
         if name not in _CONTROL_FILES:
             raise ForgeError('Unexpected control publication', code='conflict')
-        verify()
-        publish_bytes(path, raw, create=create)
-        snapshot[name] = (raw, 0o600)
+        with lock:
+            verify()
+            publish_bytes(path, raw, create=create)
+            snapshot[name] = (raw, 0o600)
 
-    verify()
+    with lock:
+        verify()
     token = _control_publisher.set(publish)
     try:
         yield
