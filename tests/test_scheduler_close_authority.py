@@ -111,3 +111,13 @@ def test_invalid_close_deadline_does_not_start_close(deadline):
     with pytest.raises(DataflowError, match='positive remaining deadline'):
         scheduler.close(deadline_ms=deadline)
     assert not scheduler._closing and scheduler._close_mutation is None
+
+
+def test_never_spawned_positive_cleanup_supersedes_requested_phase():
+    scheduler = new_scheduler()
+    resources, calls = close_boundary(scheduler)
+    resources.get = lambda scope: dict(allocations=[dict(allocation_id='never-spawned',
+        phase='REQUESTED', cleanup='CONFIRMED')],
+        pending_and_shortfall=[dict(allocation_id='never-spawned', phase='REQUESTED')])
+    scheduler.close(deadline_ms=100)
+    assert scheduler.physical_exit_confirmed

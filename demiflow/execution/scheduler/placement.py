@@ -708,6 +708,7 @@ class DataflowScheduler:
         missing = self._known_allocations()
         pending_id = self._pending_apply[1].allocation_id if self._pending_apply else None
         token, snapshot_id = None, None
+        pending, confirmed = set(), set()
         while True:
             if time.monotonic() >= deadline:
                 return False
@@ -717,11 +718,13 @@ class DataflowScheduler:
                 snapshot_id = page.get('snapshot_id')
             elif page.get('snapshot_id') != snapshot_id:
                 return False
-            if page.get('cleanup_obligations') or page.get('pending_and_shortfall'):
+            if page.get('cleanup_obligations'):
                 return False
+            pending.update(row['allocation_id'] for row in page.get('pending_and_shortfall', ()))
             for row in page['allocations']:
                 if row.get('cleanup') != 'CONFIRMED':
                     return False
+                confirmed.add(row['allocation_id'])
                 missing.discard(row['allocation_id'])
             following = page.get('next_page_token')
             if following is None:
@@ -735,7 +738,10 @@ class DataflowScheduler:
             # pending allocation. Complete snapshot absence PLUS that sealed
             # intent proves it never became a physical owner; None alone does not.
             missing.clear()
-        return not missing
+        # An accepted launch retired before spawning may retain its original
+        # REQUESTED phase. The original positive cleanup proof supersedes that
+        # historical phase; an unobserved pending owner still blocks closure.
+        return not missing and not (pending - confirmed)
 
     def _wait_for_scope_exit(self, *, deadline, cleanup_progress):
         _, _, fence = self._owner_binding()
