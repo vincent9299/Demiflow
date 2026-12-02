@@ -64,6 +64,9 @@ def worker_env(tmp_path, *, rows=None):
     _assert_tree_binding()
     ds = data.from_items([{'x': 1}, {'x': 2}] if rows is None else rows).map(_increment)
     workers = []
+    from demiflow.execution.exchange.deliveries import DeliveryExchange
+    deliveries = DeliveryExchange()
+    acknowledgements = {}
     from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
     original_step_ready = WorkerGraphRunner._step_ready
     def scheduled_step(runner):
@@ -88,7 +91,7 @@ def worker_env(tmp_path, *, rows=None):
                 'run_id': execution._action.context.ref.run_id,
                 'attempt': execution._action.context.attempt, 'fence': execution._action.context.fence,
                 'scope_id': runtime_scope_id(execution._physical.plan_id, execution._action.context.attempt),
-                'allocation_id': 'b-alloc-' + str(serial), 'boot_id': 'b-boot-' + str(serial),
+                'allocation_id': 'b-alloc-' + uuid.uuid4().hex, 'boot_id': 'b-boot-' + uuid.uuid4().hex,
                 'controller_epoch': execution._action.context.attempt,
                 'plan_revision': execution._physical.plan_revision,
                 'expires_at_ms': int(time.time() * 1000) + 60000}
@@ -108,7 +111,8 @@ def worker_env(tmp_path, *, rows=None):
             item = SimpleNamespace(worker=worker, services=services, mailbox=mailbox,
                                    assignment=assignment, transport=transport, grant=grant, stage=stage,
                                    execution=execution, driver=driver, siblings=workers, make=make,
-                                   automatic=_automatic, work=None, epoch=1)
+                                   automatic=_automatic, work=None, epoch=1, restore_ref=None,
+                                   deliveries=deliveries, acknowledgements=acknowledgements)
             workers.append(item)
             _MANUAL_WORKERS[worker] = item
             if load:
@@ -163,6 +167,8 @@ def _start(worker):
     # the test explicitly issues source credit or a business command.
     for other in item.siblings:
         current = other.worker
+        if current._closed:
+            continue
         if current._work_binding is not None:
             continue
         assignment = other.assignment
@@ -174,7 +180,7 @@ def _start(worker):
         current.start_work_service()
         current.receive({'kind': 'assign_work', **current._identity(),
             'work': encode_wire(work, type_name='PartitionWork', bounds=assignment.bounds).decode(),
-            'assignment_epoch': other.epoch, 'restore_ref': None})
+            'assignment_epoch': other.epoch, 'restore_ref': asdict(other.restore_ref) if other.restore_ref is not None else None})
         deadline = time.monotonic() + 3
         while current._work_started_event is None and current._state != 'failed' and time.monotonic() < deadline:
             time.sleep(.001)
@@ -182,10 +188,14 @@ def _start(worker):
         endpoint = TransportEndpoint(assignment.lease.allocation_id, None, assignment.lease.boot_id,
             'test-host', 'test-process', assignment.run_id, ('tcp',), ('record_frames',))
         other.endpoint = endpoint
+        other.delivery_endpoint = SimpleNamespace(
+            logical_worker_identity=((assignment.lease.allocation_id, assignment.lease.boot_id),
+                                     (work.work_id, other.epoch)),
+            _transport_endpoint=endpoint, send_business=current.receive)
         current.receive({'kind': 'bind_transport', 'operation_id': identity(['test-endpoint', endpoint.identity]),
             'producer': endpoint_document(endpoint), 'receiver': None, 'shared_allowed': False, 'routes': []})
-    for producer in item.siblings:
-        for receiver in item.siblings:
+    for producer in (other for other in item.siblings if not other.worker._closed):
+        for receiver in (other for other in item.siblings if not other.worker._closed):
             routes = []
             for spec in producer.assignment.outputs:
                 if (producer.work.partition_id in spec.producer_partitions
@@ -203,6 +213,15 @@ def _start(worker):
 
 
 def _send(worker, command):
+    item = _MANUAL_WORKERS[worker]
+    if command.get('kind') == 'ack' and command.get('phase') == 'consumer':
+        owner = item.acknowledgements[command['delivery_id']]
+        work, epoch = owner.worker._work_binding
+        item.deliveries.acknowledge(command['delivery_id'], owner.delivery_endpoint,
+            work_id=work.work_id, assignment_epoch=epoch,
+            **{key: command[key] for key in ('producer_partition', 'consumed_rows', 'admitted', 'released')})
+        worker._drain_transport()
+        return
     work, epoch = worker._work_binding
     command.setdefault('work_id', work.work_id)
     command.setdefault('assignment_epoch', epoch)
@@ -227,7 +246,18 @@ def _cut(item, *, final=False, sequence=0):
 
 
 def _events(item):
-    return item.mailbox.drain(max_events=item.services.bounds.max_pending_events)
+    events = item.mailbox.drain(max_events=item.services.bounds.max_pending_events)
+    for event in events:
+        payload = thaw_record_value(event.payload)
+        if event.kind == 'data':
+            spec = next(spec for spec in item.assignment.outputs if spec.edge_id == payload['edge_id'])
+            receivers = {other.work.partition_id: other.delivery_endpoint for other in item.siblings
+                         if other.work is not None and not other.worker._closed}
+            item.deliveries.route(payload, spec, item.delivery_endpoint, receivers,
+                parking=False, bounds=item.services.bounds, dispatch=False)
+        elif event.kind == 'ack' and payload.get('phase') == 'consumer':
+            item.acknowledgements[payload['delivery_id']] = item
+    return events
 
 
 def _launch(item, tmp_path, *, cache=True):
@@ -307,13 +337,17 @@ def test_b003(tmp_path):
         _start_with_source_credit(old.worker)
         cut = _cut(old)
         contribution = old.worker.snapshot(cut)
-        image = RecoveryImage(identity('B-commit'), cut, (contribution,), {}, contribution.sources)
+        raw = encode_wire(contribution, type_name='CutContribution', bounds=old.services.bounds)
+        ref = env.driver.store.put(iter((raw,)), max_bytes=len(raw),
+                                   media_type='application/x-demiflow-cut-contribution-v4')
+        old.worker.close()
         resumed = env.make()
-        resumed.worker.restore(image)
+        resumed.worker.restore()
         assert resumed.worker._state == 'restored'
+        resumed.restore_ref = ref
+        _start_with_source_credit(resumed.worker)
         assert set(resumed.worker._restored_cursors) == {s.split_id for s in contribution.sources}
         assert resumed.worker._restored_states == dict(contribution.operator_states)
-        _start_with_source_credit(resumed.worker)
         assert resumed.worker._runner._thread.is_alive()
         resumed.worker.cancel('restored', deadline_ms=100)
         with pytest.raises(DataflowError, match='INVALID_CONTRACT'):
