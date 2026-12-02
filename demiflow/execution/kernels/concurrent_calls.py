@@ -13,6 +13,7 @@ from ..contracts.dataflow_errors import DataflowError
 from ..worker.checkpoint_window import GROWTH_RESERVATION, growth_scope
 
 INVOCATION_SCOPE = ContextVar('dataflow_invocation_scope', default=None)
+INVOCATION_ORDINAL = ContextVar('dataflow_invocation_ordinal', default=None)
 _CALL_COMPLETION = ContextVar('dataflow_call_completion', default=None)
 _END = object()
 
@@ -241,15 +242,18 @@ class ConcurrentCalls:
         self._launch(slot, compute, input=input, scope=scope(slot), emitted=0)
         yield from self.poll(max_records=1)
 
-    def _launch(self, slot, compute, *, input, scope, emitted):
+    def _launch(self, slot, compute, *, input, scope, emitted, ordinal=None):
+        if type(scope) is tuple:
+            scope, ordinal = scope
         growth = GROWTH_RESERVATION.get()
         if growth is not None:
             self._growth_jobs[slot] = (growth, growth.hold(snapshot_safe=self.snapshot_pending))
         if self.execution_slots is not None:
-            self._queue_controlled(slot, compute, input=input, scope=scope, emitted=emitted)
+            self._queue_controlled(slot, compute, input=input, scope=scope, emitted=emitted, ordinal=ordinal)
             return
         output = queue.Queue(maxsize=1)
-        metadata = {'input': input, 'scope': scope, 'emitted': emitted}
+        metadata = {'input': input, 'scope': scope, 'emitted': emitted,
+                    **({} if ordinal is None else {'ordinal': ordinal})}
         def send(value):
             while not self.stop.is_set():
                 try:
@@ -261,6 +265,7 @@ class ConcurrentCalls:
                 _discard_error_frames(value[1])
         def run():
             token = INVOCATION_SCOPE.set(scope)
+            ordinal_token = INVOCATION_ORDINAL.set(ordinal)
             growth_token = GROWTH_RESERVATION.set(growth)
             iterator = None
             try:
@@ -282,6 +287,7 @@ class ConcurrentCalls:
                     send(('error', exc))
                 finally:
                     INVOCATION_SCOPE.reset(token)
+                    INVOCATION_ORDINAL.reset(ordinal_token)
                     GROWTH_RESERVATION.reset(growth_token)
                     send(_END)
         future = self.pool.submit(copy_context().run, run)
@@ -293,9 +299,10 @@ class ConcurrentCalls:
             self._charges[slot] = self._charge(input)
             self.bytes_in_flight += self._charges[slot]
 
-    def _queue_controlled(self, slot, compute, *, input, scope, emitted):
+    def _queue_controlled(self, slot, compute, *, input, scope, emitted, ordinal):
         output, future = queue.Queue(maxsize=1), Future()
-        metadata = {'input': input, 'scope': scope, 'emitted': emitted}
+        metadata = {'input': input, 'scope': scope, 'emitted': emitted,
+                    **({} if ordinal is None else {'ordinal': ordinal})}
         with self._call_lock:
             self._call_states[slot] = dict(compute=compute, started=False, scheduled=False,
                                            generation=None, callback_finished=False)
@@ -373,6 +380,7 @@ class ConcurrentCalls:
         growth_finished = None if growth is None else growth.hold(snapshot_safe=self.snapshot_pending)
         completion = _InvocationCompletion(self.execution_slots, permit, on_finished=finished)
         scope_token = INVOCATION_SCOPE.set(metadata['scope'])
+        ordinal_token = INVOCATION_ORDINAL.set(metadata.get('ordinal'))
         growth_token = GROWTH_RESERVATION.set(growth)
         completion_token = _CALL_COMPLETION.set(completion)
         iterator = None
@@ -409,6 +417,7 @@ class ConcurrentCalls:
             finally:
                 _CALL_COMPLETION.reset(completion_token)
                 INVOCATION_SCOPE.reset(scope_token)
+                INVOCATION_ORDINAL.reset(ordinal_token)
                 GROWTH_RESERVATION.reset(growth_token)
                 send(_END)
                 future.set_result(None)
@@ -425,7 +434,8 @@ class ConcurrentCalls:
             raise DataflowError('INCOMPATIBLE_HISTORY', 'Invalid invocation snapshot')
         occupied = []
         for item in images:
-            if type(item) is not dict or set(item) != {'slot', 'input', 'scope', 'emitted'}:
+            if type(item) is not dict or set(item) not in ({'slot', 'input', 'scope', 'emitted'},
+                    {'slot', 'input', 'scope', 'emitted', 'ordinal'}):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Invalid pending invocation')
             slot, scope, emitted, input = (item[k] for k in ('slot', 'scope', 'emitted', 'input'))
             if (type(slot) is not int or type(emitted) is not int or emitted < 0
@@ -434,6 +444,8 @@ class ConcurrentCalls:
                     or not (isinstance(input, Record) or type(input) is tuple
                         and input and all(isinstance(row, Record) for row in input))):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Invalid invocation identity or input')
+            if 'ordinal' in item and (type(item['ordinal']) is not int or not 0 <= item['ordinal'] < 2**63):
+                raise DataflowError('CORRUPT_ARTIFACT', 'Invalid original invocation ordinal')
             occupied.append(slot)
         if (any(type(slot) is not int for slot in slots)
                 or sorted(slots + occupied) != list(range(self.count))):
@@ -449,7 +461,7 @@ class ConcurrentCalls:
         try:
             for item in images:
                 self._launch(item['slot'], lambda slot, input=item['input']: compute(slot, input),
-                             input=item['input'], scope=item['scope'], emitted=item['emitted'])
+                             input=item['input'], scope=item['scope'], emitted=item['emitted'], ordinal=item.get('ordinal'))
         finally:
             self._restoring = False
         self._activate_controlled()
@@ -466,7 +478,7 @@ class ConcurrentCalls:
             try:
                 with growth_scope(growth):
                     self._launch(item['slot'], lambda slot, input=item['input']: compute(slot, input),
-                                 input=item['input'], scope=item['scope'], emitted=item['emitted'])
+                                 input=item['input'], scope=item['scope'], emitted=item['emitted'], ordinal=item.get('ordinal'))
             finally:
                 if growth is not None:
                     growth.release()

@@ -74,7 +74,7 @@ def test_batch_policy_rejects_shapes_and_unsupported_actual_sender_before_execut
                       {'catch': (KeyboardInterrupt,)}, {'request_policy': {'adaptive': True}}):
         with pytest.raises((ValueError, TypeError, DataflowError)):
             source.map_batches(lambda batch: batch, **arguments)
-    with pytest.raises(DataflowError, match='controlled actual-send'):
+    with pytest.raises(DataflowError, match='explicit controlled RequestClient'):
         with RunContext.start(tmp_path / 'run'):
             source.map_batches(lambda batch: batch, request_policy='shared-service').run()
 

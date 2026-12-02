@@ -10,9 +10,12 @@ _CURRENT = ContextVar('demiflow_native_row_scope', default=None)
 class RowScope:
     occurrence: str
     material_refs: tuple = ()
+    record_ids: tuple[str, ...] = ()
+    ordinal: int | None = None
 
     def child(self, index):
-        return RowScope(identity([self.occurrence,index]), material_refs=self.material_refs)
+        return RowScope(identity([self.occurrence,index]), material_refs=self.material_refs,
+                        record_ids=self.record_ids, ordinal=self.ordinal)
 
 
 @dataclass(frozen=True)

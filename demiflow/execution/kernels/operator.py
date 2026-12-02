@@ -97,7 +97,7 @@ def _pending_image_template(spec):
     image = _fixed_batch_image_template()
     count = fact['concurrent_calls']
     image['call_slots'] = list(range(count))
-    image['inflight_calls'] = [dict(slot=slot, scope='f' * 64, emitted=2**63 - 1,
+    image['inflight_calls'] = [dict(slot=slot, scope='f' * 64, ordinal=2**63 - 1, emitted=2**63 - 1,
                                   input=()) for slot in range(count)]
     image['batch_remaining_ms'] = 2**63 - 1
     return image, fact['input_rows'] * (count + 1)
@@ -1024,9 +1024,10 @@ class OperatorKernel:
 
     def _call_scope(self, slot):
         instance = self._slot_instance(slot)
-        result = _hash_id(['dataflow-call-v3', *instance.native_scope, instance.native_call_ordinal])
+        ordinal = instance.native_call_ordinal
+        result = _hash_id(['dataflow-call-v3', *instance.native_scope, ordinal])
         instance.native_call_ordinal += 1
-        return result
+        return result, ordinal
 
     @property
     def pending_calls(self):
@@ -1383,7 +1384,7 @@ class OperatorKernel:
                 observe=self.observations.callback(len(batch))), batch[0].block_partition))
         else:
             yield from self._emit(self._calls.submit(lambda slot: preserve_block(invoke_batch(self._spec, batch,
-                instance=self._slot_instance(slot), services=self._services, schemas=self._schemas,
+                instance=self._slot_instance(slot), services=self._services, schemas=self._schemas, ordinal=ordinal,
                 observe=self.observations.callback(len(batch))), batch[0].block_partition), scope=self._call_scope, input=batch))
 
     def _group_limits(self):
@@ -1676,11 +1677,6 @@ class OperatorKernel:
         elif kind == 'AggregateOp':
             from demiflow.execution.kernels.aggregate import finish_aggregate
             yield from self._emit(iter((finish_aggregate(self._ports['main'], spec=self._spec, services=services),)))
-        elif kind in _AGGREGATE_KINDS:
-            from demiflow.execution.kernels.aggregate import accumulate_partial
-
-            records = self._ports[self._port_order[0]].records()
-            self.aggregate_state = accumulate_partial(records, spec=self._spec, services=services)
         else:
             raise _err("INVALID_CONTRACT", "kind has no finite-complete finish", kind=kind)
 
@@ -1915,6 +1911,13 @@ class OperatorKernel:
         return 0 if self._image is None else metadata_bytes(self._image)
 
     def _apply_image(self, image: Mapping[str, Any]) -> None:
+        # Validate original call positions before constructing/restoring an
+        # owner. A digest cannot reconstruct a missing invocation ordinal.
+        pending = image.get('inflight_calls', ())
+        if any(isinstance(item, Mapping) and 'ordinal' not in item for item in pending):
+            raise _err('INCOMPATIBLE_HISTORY', 'Pending calls lack their original invocation ordinal')
+        if image.get("aggregate_state") is not None:
+            raise _err("INCOMPATIBLE_HISTORY", "Retired partial aggregate state cannot resume computation")
         if 'recovery_rows' in image:
             from demiflow.execution.kernels.recovery_rows import RecoveryRows
             self._recovery_rows = RecoveryRows(self)
@@ -2025,7 +2028,6 @@ class OperatorKernel:
                         self._spool_owner_refs.append(ref)
             self._finish_cursor = dict(cursor)
             self._skip = cursor['emitted']
-        self.aggregate_state = image["aggregate_state"]
         from demiflow.execution.operator_bindings.state import validate_state_image
         validate_state_image(self._state_owner(self._instance), image['state'], spec=self._spec,
             progressed=bool(self._emitted or image.get('call_ordinal') or image.get('inflight_calls')))

@@ -35,7 +35,7 @@ def test_registry_keys_and_their_order_are_unchanged():
 
 def test_rows_are_well_formed():
     records = kind_records()
-    assert len(records) == 38
+    assert len(records) == 37
     for name, record in records.items():
         assert record.name == name and record.roles <= set(ROLES)
         assert (record.entry is None) == (record.operator is None) == (record.traits is None), name
@@ -80,9 +80,10 @@ def test_what_the_table_makes_visible():
     assert len(native_declarations) == 5
     assert without_kernel == ['PredictOp', *native_declarations]
     not_registered = [name for name, record in records.items() if record.operator is None]
-    assert not_registered == ['fetch', 'join', 'exclude_keys', 'reduce', 'groups', 'union', 'aggregate']
+    assert not_registered == ['fetch', 'join', 'exclude_keys', 'reduce', 'groups', 'union']
     assert kinds_with('relational') <= set(source_registry())
-    assert kinds_with('aggregate') == {'AggregateOp', 'aggregate'}
+    assert kinds_with('aggregate') == {'AggregateOp'}
+    assert 'aggregate' not in records  # retired partial/terminal kernel has no frontend
     assert 'AggregateOp' in OPERATORS and 'aggregate' not in terminal_registry()
     assert not {'fetch', 'document'} & (set(OPERATORS) | set(source_registry()) | set(terminal_registry()))
 
@@ -123,7 +124,7 @@ def test_every_older_table_is_a_view_of_the_rows():
     for role, view in views.items():
         assert type(view) is frozenset and view == kinds_with(role), role
     assert dataflow_configuration.TASK_KINDS == kinds_with('task')
-    assert kernels.KERNEL_KINDS == frozenset().union(*(kinds_with(name) for name in FAMILIES)) and len(kernels.KERNEL_KINDS) == 32
+    assert kernels.KERNEL_KINDS == frozenset().union(*(kinds_with(name) for name in FAMILIES)) and len(kernels.KERNEL_KINDS) == 31
     assert dict(compiler._TRAITS) == dict(kinds.traits_of(TYPED)) and dict(compiler._NATIVE_TRAITS) == dict(kinds.traits_of(NATIVE))
     assert not set(compiler._TRAITS) & set(compiler._NATIVE_TRAITS)
 
@@ -145,7 +146,7 @@ def test_the_literal_tables_are_gone():
 
 def test_the_table_loads_without_the_engine():
     script = ("import sys\nimport demiflow.execution.contracts.dataflow_kinds as kinds\n"
-              "assert len(kinds.kind_records()) == 38\n"
+              "assert len(kinds.kind_records()) == 37\n"
               "heavy = [name for name in sys.modules if name.startswith('demiflow.planning') or name in ("
               "'pyarrow', 'lance', 'demiflow.execution.kernels.operator', 'demiflow.data.plan')]\n"
               "assert not heavy, heavy\n")

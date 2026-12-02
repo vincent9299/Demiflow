@@ -152,15 +152,14 @@ _RECORDS = (
     _kind("group_batches", NATIVE, (), (_COMPILE, _BATCH, ("main",)), ("auto_json", "pure", "cpu", False)),
     # -- kernel kinds that are not registered operators --------------------------
     # 'fetch' and 'document' are produced only by direct callers of the model
-    # factory. The relational kinds are registered as sources and 'aggregate' as
-    # a terminal; here they carry their kernel family.
+    # factory. The relational kinds are registered as sources; here they
+    # carry their kernel family. Aggregation only uses the public AggregateOp.
     _kind("fetch", None, ("model", "instance"), None, None),
     _kind("join", None, ("relational",), None, None),
     _kind("exclude_keys", None, ("relational",), None, None),
     _kind("reduce", None, ("relational",), None, None),
     _kind("groups", None, ("relational",), None, None),
     _kind("union", None, ("relational",), None, None),
-    _kind("aggregate", None, ("aggregate",), None, None),
 )
 
 

@@ -171,3 +171,22 @@ def test_shared_occurrences_start_later_resources_on_same_base_loop():
     assert thread.is_alive() and events == [('start', 'one'), ('start', 'two')]
     second.close()
     assert not thread.is_alive() and events[-2:] == [('close', 'two'), ('close', 'one')]
+
+
+async def fetch_batch(rows, *, client):
+    from demiflow.execution.worker.row_scope import current_row_scope
+    scope = current_row_scope()
+    assert len(scope.record_ids) == len(rows) and scope.ordinal >= 0
+    return [{'value': (await client.request('GET', row['url'])).text} for row in rows]
+
+
+def test_public_batch_resource_uses_original_fixed_call_members(tmp_path):
+    client = RequestClient('policy')
+    with server() as (origin, calls):
+        with RunContext.start(tmp_path / 'run', execution=config(origin, 'thread')) as run:
+            rows = data.from_items([{'url': origin + '/ok'}] * 2).map_batches(fetch_batch,
+                batch_size=2, batch_format='rows', fn_kwargs={'client': client}).take_all(
+                    max_rows=4, max_bytes=65536)
+            assert rows == [{'value': 'xx'}, {'value': 'xx'}]
+            assert run.journal.budget_consumed('requests') == 2
+        assert len(calls) == 2 and client._runtime is None

@@ -334,9 +334,9 @@ def stage_dataflow_programs(compiled: CompiledDataflow, *, action: RunAction,
         owned_factory = (worker_mode == 'thread' and thread_stream
                          and (owned_operator_factory(declaration.callable_spec)
                               or owned_factory_declaration(declaration.callable_spec)))
-        force_live = bool(worker_mode == 'thread' and (live_iterator
-                          or thread_stream and not owned_factory or shared_stream
-                          and config.get('streaming_map') and not config.get('task_batch_rows')))
+        force_live = bool(worker_mode == 'thread' and (live_iterator or not owned_factory
+                          and (thread_stream or shared_stream and config.get('streaming_map')
+                               and not config.get('task_batch_rows'))))
         eligible = worker_mode == 'thread' and not config.get('task_batch_rows') and (
             config.get('streaming_map') or force_live)
         from demiflow.execution.seal.thread_programs import owner

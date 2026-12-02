@@ -1,47 +1,8 @@
 """Aggregate implementation."""
 from __future__ import annotations
 
-import pickle
-from collections.abc import Iterator, Mapping
-from typing import Any
-from demiflow.execution.contracts.dataflow import AggregateState
-from demiflow.execution.contracts.dataflow_errors import DataflowError
+from collections.abc import Mapping
 
-AGGREGATE_STATE_VERSION = "demiflow-aggregate-state-v3"
-AGGREGATE_STATE_MEDIA_TYPE = "application/x-demiflow-aggregate-state-v3"
-
-def _aggregate_error(code, message, **context):
-    return DataflowError(code, message, context=context)
-
-
-def _builtin_aggregate(entry: Mapping[str, Any]) -> Any:
-    from demiflow.data import aggregate as agg
-
-    kind = entry.get("builtin")
-    on = entry.get("on")
-    ignore_nulls = entry.get("ignore_nulls", kind != "count")
-    alias_name = entry.get("alias_name")
-    if kind == "count":
-        return agg.Count(on=on, ignore_nulls=ignore_nulls, alias_name=alias_name)
-    if kind == "sum":
-        return agg.Sum(on=on, ignore_nulls=ignore_nulls, alias_name=alias_name)
-    if kind == "min":
-        return agg.Min(on=on, ignore_nulls=ignore_nulls, alias_name=alias_name)
-    if kind == "max":
-        return agg.Max(on=on, ignore_nulls=ignore_nulls, alias_name=alias_name)
-    if kind == "mean":
-        return agg.Mean(on=on, ignore_nulls=ignore_nulls, alias_name=alias_name)
-    if kind == "std":
-        return agg.Std(on=on, ddof=entry.get("ddof", 1), ignore_nulls=ignore_nulls, alias_name=alias_name)
-    if kind == "abs_max":
-        return agg.AbsMax(on=on, ignore_nulls=ignore_nulls, alias_name=alias_name)
-    raise _aggregate_error("INVALID_CONTRACT", "unknown builtin aggregate", builtin=str(kind))
-
-def _state_size(state: Any, max_state: int) -> int:
-    raw = pickle.dumps(state, protocol=pickle.HIGHEST_PROTOCOL)
-    if max_state > 0 and len(raw) > max_state:
-        raise _aggregate_error("BUDGET_EXCEEDED", "aggregate state exceeds max_state_bytes", size=len(raw))
-    return len(raw)
 
 def _merge_block(aggregates, states, rows, *, max_bytes, workspace):
     """Charge each partial together with the current state before user merge code runs."""
@@ -51,8 +12,10 @@ def _merge_block(aggregates, states, rows, *, max_bytes, workspace):
         partial = aggregate.aggregate_partial(rows)
         state_codec.measure([states, partial], max_bytes=max_bytes, workspace_bytes=workspace)
         state_codec.dumps([states, partial], max_bytes=max_bytes)
-        states[index] = aggregate.merge_states(states[index], partial)
-        del partial
+        merged = aggregate.merge_states(states[index], partial)
+        state_codec.measure([states, partial, merged], max_bytes=max_bytes, workspace_bytes=workspace)
+        states[index] = merged
+        del partial, merged
         state_bytes, _ = state_codec.measure(states, max_bytes=max_bytes, workspace_bytes=workspace)
         state_codec.dumps(states, max_bytes=max_bytes)
     return state_bytes
@@ -90,118 +53,6 @@ def _exact_integer_row(row, columns, sums):
         if value is not None and (type(value) not in (int, bool) or value.bit_length() > 64):
             return False
     return True
-
-def resolve_aggregates(configuration, programs) -> tuple[Any, ...]:
-    from demiflow.data.aggregate import AggregateFnV2
-
-    if 'aggregates' not in configuration:
-        raise _aggregate_error('INVALID_CONTRACT', 'kernel configuration missing field', field='aggregates')
-    entries = configuration['aggregates']
-    if not isinstance(entries, (list, tuple)) or not entries:
-        raise _aggregate_error("INVALID_CONTRACT", "aggregates must be a non-empty list")
-    aggregates = []
-    for entry in entries:
-        if not isinstance(entry, Mapping):
-            raise _aggregate_error("INVALID_CONTRACT", "aggregate entry must be a mapping")
-        if "program" in entry:
-            program = programs.get(entry["program"])
-            if program is None or program.kind != "aggregate":
-                raise _aggregate_error("INVALID_CONTRACT", "aggregate program not staged", program=str(entry["program"]))
-            value = program.value
-        else:
-            value = _builtin_aggregate(entry)
-        if not isinstance(value, AggregateFnV2):
-            raise _aggregate_error("INVALID_CONTRACT", "aggregate must be an AggregateFnV2")
-        aggregates.append(value)
-    names = [aggregate.name for aggregate in aggregates]
-    if len(names) != len(set(names)):
-        raise _aggregate_error("INVALID_CONTRACT", "duplicate aggregate names", names=names)
-    return tuple(aggregates)
-
-def _store_states(states: list[Any], count: int, store) -> AggregateState:
-    raw = pickle.dumps(states, protocol=pickle.HIGHEST_PROTOCOL)
-    ref = store.put(
-        iter([raw]), max_bytes=len(raw), media_type=AGGREGATE_STATE_MEDIA_TYPE
-    )
-    return AggregateState(
-        kind="aggregate", schema_version=AGGREGATE_STATE_VERSION, state_ref=ref, count=count
-    )
-
-def load_aggregate_states(state: AggregateState, store, max_state) -> list[Any]:
-    if state.kind != "aggregate" or state.schema_version != AGGREGATE_STATE_VERSION:
-        raise _aggregate_error("INCOMPATIBLE_HISTORY", "aggregate state schema mismatch", version=state.schema_version)
-    ref = state.state_ref
-    limit = max_state
-    data = b"".join(store.read(ref, max_bytes=limit if limit > 0 else ref.size_bytes))
-    return pickle.loads(data)
-
-def accumulate_partial(records, *, aggregates, bounds, store, check_stop, read_row):
-    """Original K013 state fold over bound rows and intermediate artifact store."""
-    max_state = bounds.max_state_bytes
-    states = [aggregate.initial_state() for aggregate in aggregates]
-    sizes = [_state_size(state, max_state) for state in states]
-    count = 0
-    block_rows = min(8192, max(1, bounds.max_batch_bytes // max(1, bounds.max_row_bytes)))
-    block: list[dict[str, Any]] = []
-
-    def consume() -> None:
-        nonlocal count
-        rows = tuple(block)
-        for index, aggregate in enumerate(aggregates):
-            partial = aggregate.aggregate_partial(rows)
-            partial_size = _state_size(partial, max_state)
-            if max_state > 0 and sizes[index] + partial_size > max_state:
-                raise _aggregate_error("BUDGET_EXCEEDED", "aggregate merge coexistence exceeds max_state_bytes")
-            merged = aggregate.merge_states(states[index], partial)
-            sizes[index] = _state_size(merged, max_state)
-            states[index] = merged
-        count += len(rows)
-
-    for record in records:
-        check_stop()
-        block.append(read_row(record))
-        if len(block) >= block_rows:
-            consume()
-            block = []
-    if block:
-        consume()
-    return _store_states(states, count, store)
-
-def merge_partials(partials, *, aggregates, bounds, store, check_stop):
-    """Original deterministic digest-order fold of admitted partial states."""
-    max_state = bounds.max_state_bytes
-    collected = list(partials)
-    collected.sort(key=lambda state: state.state_ref.digest)
-    states = [aggregate.initial_state() for aggregate in aggregates]
-    sizes = [_state_size(state, max_state) for state in states]
-    count = 0
-    for partial in collected:
-        check_stop()
-        incoming = load_aggregate_states(partial, store, bounds.max_state_bytes)
-        if len(incoming) != len(aggregates):
-            raise _aggregate_error("INCOMPATIBLE_HISTORY", "partial aggregate arity mismatch")
-        for index, aggregate in enumerate(aggregates):
-            new = incoming[index]
-            new_size = _state_size(new, max_state)
-            if max_state > 0 and sizes[index] + new_size > max_state:
-                raise _aggregate_error("BUDGET_EXCEEDED", "aggregate merge coexistence exceeds max_state_bytes")
-            merged = aggregate.merge_states(states[index], new)
-            sizes[index] = _state_size(merged, max_state)
-            states[index] = merged
-        count += partial.count
-    return _store_states(states, count, store)
-
-def finalize_aggregate_values(state, aggregates, *, store, max_state):
-    """Original aggregate lifecycle and empty semantics before terminal publication."""
-    states = load_aggregate_states(state, store, max_state)
-    if len(states) != len(aggregates):
-        raise _aggregate_error("INCOMPATIBLE_HISTORY", "aggregate state arity mismatch")
-    if state.count == 0:
-        return None
-    result = {}
-    for aggregate, accumulator in zip(aggregates, states):
-        result[aggregate.name] = aggregate.finalize_state(accumulator)
-    return result
 
 
 def _finalize_node_empty(aggregate, state):
@@ -246,7 +97,7 @@ def aggregate_records(program, read_records, *, bounds, resident_bytes, batch_ro
         worst = -(1 << (65 + bounds.max_output_rows.bit_length()))
         try:
             # Match initial_states' list capacity as well as its length.
-            _, state_room = state_codec.measure([[worst for _ in states], worst],
+            _, state_room = state_codec.measure([[worst for _ in states], worst, worst],
                 max_bytes=bounds.max_state_bytes, workspace_bytes=workspace)
         except DataflowError as error:
             if error.code != 'BUDGET_EXCEEDED':

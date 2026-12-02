@@ -62,6 +62,23 @@ def bind_tasks(target, *, create_task):
         target.bind_tasks(create_task)
 
 
+def bind_invocation(target, *, record_ids: tuple[str, ...], ordinal: int) -> None:
+    """Bind the original immutable call context, never mutable actor attributes.
+
+    Native model/resource adapters read this same RowScope. Ordinary callbacks
+    need no target hook; a user method with this name is not a platform port.
+    """
+    from demiflow.execution.worker.row_scope import current_row_scope
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    if (type(record_ids) is not tuple or not record_ids
+            or any(type(key) is not str or not 0 < len(key) <= 128 for key in record_ids)
+            or type(ordinal) is not int or not 0 <= ordinal < 2**63):
+        raise DataflowError('INVALID_CONTRACT', 'Invocation requires bounded original members and ordinal')
+    scope = current_row_scope()
+    if scope is None or scope.record_ids != record_ids or scope.ordinal != ordinal:
+        raise DataflowError('FENCED', 'Invocation binding differs from the original call scope')
+
+
 async def detach_work(target, *, adapter: OperatorAdapter, deadline: float):
     """Run the declared work cleanup on the original actor loop."""
     await adapter.detach(target, deadline=deadline)

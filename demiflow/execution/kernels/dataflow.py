@@ -205,31 +205,74 @@ class _OutputBudget:
             raise _err("BUDGET_EXCEEDED", "output byte budget exceeded", bytes=admitted)
 
 
-def _invoke_scoped(instance, value, records, spec):
-    from demiflow.execution.worker.row_scope import RowScope, current_row_scope, set_row_scope
-    previous = current_row_scope()
-    from demiflow.execution.kernels.concurrent_calls import INVOCATION_SCOPE
+def _invocation_scope(instance, records, spec, *, ordinal=None, materials=None):
+    from demiflow.execution.worker.row_scope import RowScope
+    from demiflow.execution.kernels.concurrent_calls import INVOCATION_SCOPE, INVOCATION_ORDINAL
+    if not records:
+        raise _err('INVALID_CONTRACT', 'Invocation requires bounded nonempty members')
     explicit = INVOCATION_SCOPE.get()
     scope = getattr(instance, 'native_scope', None)
     if explicit is not None:
         occurrence = explicit
+        call_ordinal = INVOCATION_ORDINAL.get()
+        if call_ordinal is None:
+            raise _err('INCOMPATIBLE_HISTORY', 'Pending invocation lacks its original ordinal')
     elif scope is not None:
-        # Source record identity is deliberately preserved by union. Native
-        # effects need the invocation occurrence, including its multiplicity;
-        # this cursor is checkpointed with the owning kernel, never inferred
-        # from output count (an invocation can emit zero or many rows).
-        occurrence = _hash_id(['dataflow-call-v3', *scope, instance.native_call_ordinal])
+        call_ordinal = instance.native_call_ordinal
+        occurrence = _hash_id(['dataflow-call-v3', *scope, call_ordinal])
         instance.native_call_ordinal += 1
     else:
+        # Direct trusted kernel calls have no managed instance. Their caller
+        # must pass the ordinal to distinguish repeated identical batches.
+        call_ordinal = 0 if ordinal is None else ordinal
         occurrence = _hash_id(['dataflow-call-v3', _occurrence(spec),
-                               [record.record_id for record in records]])
-    materials = tuple(dict.fromkeys(ref for record in records for ref in record.material_refs))
-    set_row_scope(RowScope(occurrence, material_refs=materials))
+                               [record.record_id for record in records], call_ordinal])
+    if materials is None:
+        materials = tuple(dict.fromkeys(ref for record in records for ref in record.material_refs))
+    return RowScope(occurrence, material_refs=materials,
+                    record_ids=tuple(record.record_id for record in records), ordinal=call_ordinal)
+
+
+class _ScopedIterator:
+    """Restore call context only while business next/close actually executes."""
+    def __init__(self, iterator, scope):
+        self.iterator, self.scope = iterator, scope
+
+    def __iter__(self):
+        return self
+
+    def _run(self, function):
+        from demiflow.execution.worker.row_scope import current_row_scope, set_row_scope
+        previous = current_row_scope()
+        set_row_scope(self.scope)
+        try:
+            return function()
+        finally:
+            set_row_scope(previous)
+
+    def __next__(self):
+        return self._run(self.iterator.__next__)
+
+    def close(self):
+        close = getattr(self.iterator, 'close', None)
+        if close is not None:
+            return self._run(close)
+
+
+def _invoke_scoped(instance, value, records, spec, *, scope=None):
+    from demiflow.execution.worker.row_scope import current_row_scope, set_row_scope
+    from demiflow.execution.operator_bindings.work import bind_invocation
+    previous = current_row_scope()
+    scope = scope or _invocation_scope(instance, records, spec)
+    set_row_scope(scope)
     try:
+        bind_invocation(instance, record_ids=scope.record_ids, ordinal=scope.ordinal)
         if spec.configuration.get('material_output'):
             from demiflow.execution.operator_bindings.material_result import invoke_material_result
-            return invoke_material_result(invoke_callback, instance, value)
-        return invoke_callback(instance, value)
+            result = invoke_material_result(invoke_callback, instance, value)
+        else:
+            result = invoke_callback(instance, value)
+        return _ScopedIterator(result, scope) if isinstance(result, Iterator) else result
     finally:
         set_row_scope(previous)
 
@@ -348,12 +391,12 @@ def invoke_unary(
         schemas = RecordSchemas(services)
 
     if kind in ("MapOp", "BoundMapOp") and not cfg.get("streaming_map"):
-        result = _observed_call(invoke_callback, instance, row, observe=observe)
+        result = _observed_call(_invoke_scoped, instance, row, (record,), spec, observe=observe)
         from demiflow.operators.arrow_batches import map_row
         result = map_row(result)
         yield output_record(record.record_id, position, result, sequence, services)
     elif kind == "FilterOp":
-        selected = _observed_call(invoke_callback, instance, row, observe=observe)
+        selected = _observed_call(_invoke_scoped, instance, row, (record,), spec, observe=observe)
         if state_bytes is not None:
             from demiflow.execution.contracts.record_codec import admit_workspace
             admit_workspace(state_bytes(), services.bounds, resident_bytes=stage_resident_bytes(getattr(services, 'assignment', None)), retained=input_bytes)
@@ -361,7 +404,7 @@ def invoke_unary(
             yield record
     elif kind == "FlatMapOp":
         occurrence = _occurrence(spec)
-        values = _observed_call(invoke_callback, instance, row, observe=observe)
+        values = _observed_call(_invoke_scoped, instance, row, (record,), spec, observe=observe)
         from demiflow.operators.arrow_batches import flat_map_iterator, flat_map_row
         iterator = flat_map_iterator(values)
         budget = _OutputBudget(spec, services)
@@ -548,12 +591,12 @@ def _mapped_arrow_output(result, *, binding, schemas, services, budget, retained
             close()
 
 
-def _invoke_batch_value(instance, batch, configuration, *, observe=None):
+def _invoke_batch_value(instance, batch, records, spec, *, scope, observe=None):
     """Apply business-miss policy once at the original callback boundary."""
     try:
-        return _observed_call(invoke_callback, instance, batch, observe=observe)
+        return _observed_call(_invoke_scoped, instance, batch, records, spec, scope=scope, observe=observe)
     except Exception as exc:
-        miss = _business_miss(exc, configuration)
+        miss = _business_miss(exc, spec.configuration)
         if miss is None:
             raise
         return _MISSING
@@ -571,6 +614,8 @@ def invoke_batch(
 ) -> Iterator[Record]:
     """K003: common map_batches formats, cardinality and zero-copy semantics."""
     _check_stop(services)
+    if not records:
+        return
     if spec.configuration.get('completion_barrier') == 'ordered_fixed_write':
         from demiflow.execution.outputs.write_operator import submit_write_batch
         from demiflow.execution.outputs.write_projection import choose_record, output_reference, project_record
@@ -602,14 +647,24 @@ def invoke_batch(
     # New declarations explicitly state arbitrary or one_to_one; a small batch
     # never constitutes a proof that the algorithm preserves input cardinality.
     one_to_one = expected is not None and cfg.get('predict_output_cardinality', 'one_to_one') == 'one_to_one'
+    preserves_members = one_to_one or kind in ("embedding", "EmbeddingMapOp")
     keyed = one_to_one and cfg.get('batch_size', 1) > 1
     occurrence = spec.configuration.get("occurrence_id")
 
+    from demiflow.execution.contracts.record_codec import admit_workspace, metadata_bytes
+    # Record identities are already retained by the original input. Admit the
+    # new fixed-member tuple and conservative references before constructing it.
+    scope_bytes = 256 + 160 * len(records) + metadata_bytes(inherited_materials)
+    admit_workspace(scope_bytes, services.bounds,
+                    resident_bytes=stage_resident_bytes(getattr(services, 'assignment', None)))
+    call_scope = _invocation_scope(instance, records, spec, ordinal=ordinal, materials=inherited_materials)
+
     def binding(index):
-        if index < len(records):
+        if preserves_members:
+            if index >= len(records):
+                raise _err('INVALID_CONTRACT', 'One-to-one batch emitted excess members')
             return records[index].record_id, records[index]
-        source = records[-1]
-        return _hash_id([RECORD_DOMAIN, source.record_id, occurrence, index]), source
+        return _hash_id([RECORD_DOMAIN, 'batch', call_scope.occurrence, index]), records[0]
 
     if (kind == 'MapBatchesOp' and cfg.get('batch_format') == 'pyarrow' and records
             and expected is None and not inherited_materials):
@@ -617,15 +672,15 @@ def invoke_batch(
         if all(is_arrow_record(record) for record in records):
             table = _callback_table(records, services, zero_copy=cfg.get('zero_copy_batch', False))
             if table is not None:
-                result = _invoke_batch_value(instance, table, cfg, observe=observe)
+                result = _invoke_batch_value(instance, table, records, spec, scope=call_scope, observe=observe)
                 if result is None or result is _MISSING:
                     return
                 yield from _mapped_arrow_output(result, binding=binding, schemas=schemas,
-                    services=services, budget=budget, retained_bytes=table.get_total_buffer_size())
+                    services=services, budget=budget, retained_bytes=table.get_total_buffer_size() + scope_bytes)
                 return
     retained = None
     if getattr(services, 'measured_workspace', False):
-        rows, retained = [], 0
+        rows, retained = [], scope_bytes
         for record in records:
             value, retained = _measured_input(record, services, retained)
             rows.append(value)
@@ -666,7 +721,7 @@ def invoke_batch(
                 input_bytes=input_bytes,
                 converted_bytes=extra,
             )
-        result = _invoke_batch_value(instance, batch, cfg, observe=observe)
+        result = _invoke_batch_value(instance, batch, records, spec, scope=call_scope, observe=observe)
         if result is _MISSING:
             return
         out_rows = iter(()) if result is None else _batch_to_rows(result, batch_format, on_schema=output_schema)
@@ -674,7 +729,7 @@ def invoke_batch(
         if input_bytes > services.bounds.max_batch_bytes:
             raise _err("BUDGET_EXCEEDED", "batch exceeds max_batch_bytes", bytes=input_bytes)
         try:
-            result = _observed_call(_invoke_scoped, instance, rows, records, spec, observe=observe)
+            result = _observed_call(_invoke_scoped, instance, rows, records, spec, scope=call_scope, observe=observe)
         except Exception as exc:
             if _business_miss(exc, cfg) is None:
                 raise
@@ -692,7 +747,7 @@ def invoke_batch(
             if one_to_one:
                 validate_prediction_row(out_row, index, len(records),
                     identities=prediction_ids if keyed else None)
-                count += 1
+            count += 1
             record_id, source = binding(index)
             if expected is not None and output_ref[0] is None:
                 validate_prediction_row_schema(out_row, expected)
@@ -702,6 +757,8 @@ def invoke_batch(
             yield out
         if one_to_one:
             validate_prediction_count(count, len(records))
+        elif preserves_members and count != len(records):
+            raise _err("INVALID_CONTRACT", "One-to-one batch changed its original member count")
     finally:
         close = getattr(out_rows, 'close', None)
         if close is not None:
