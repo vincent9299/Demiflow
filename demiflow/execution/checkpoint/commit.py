@@ -171,8 +171,13 @@ class CommitCoordinator:
                     if sink_id in fact["receipts"]:
                         raise RecoveryContractError("Previously committed sink data disappeared")
                     from demiflow.execution.outputs.sinks import publication_absence_is_verified
-                    first_dispatch = self.journal.claim_publication_dispatch(
+                    # A legacy guard holding a DB transaction cannot persist a
+                    # claim before the external effect. It grants no recovered
+                    # first attempt; the current store's publication lease
+                    # deliberately yields None and uses an independent commit.
+                    first_dispatch = (self.journal.claim_publication_dispatch(
                         self.run.fence, context.commit_id, sink_id)
+                        if publication_db is None else False)
                     if (not initial_dispatch and not first_dispatch
                             and not publication_absence_is_verified(sink, prepared['sinks'][sink_id])):
                         from demiflow.execution.contracts.recovery_contract import UnresolvedCommit

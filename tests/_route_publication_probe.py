@@ -31,6 +31,9 @@ def install(directory):
             fact = dict(pid=os.getpid(), payload=payload, record_id=record.record_id,
                         sequence=record.sequence, encoded_bytes=record.encoded_bytes,
                         row=thaw_record_value(record.inline))
+            if record.block_partition is not None:
+                from dataclasses import asdict
+                fact['block_partition'] = asdict(record.block_partition)
             raw = json.dumps(fact).encode()
             assert len(raw) < 4096, 'finite fixture observation exceeds its declared byte bound'
             # This records already-owned input to the real sender. It does not

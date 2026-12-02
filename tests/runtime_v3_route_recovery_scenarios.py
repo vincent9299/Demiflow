@@ -146,7 +146,8 @@ def _recover(fx,name,build,*,eligible=None,workers=8,first_run=None,parked=False
             assert len(events)<4096,'finite route evidence budget exceeded'
             events.append({'kind':event.kind,'attempt':event.attempt,'allocation_id':event.allocation_id,
                            'boot_id':event.boot_id,'payload':value,'row':row,
-                           'record_id':observation.get('record_id'),'sequence':observation.get('sequence')})
+                           'record_id':observation.get('record_id'),'sequence':observation.get('sequence'),
+                           'block_partition':observation.get('block_partition')})
         durable = execution._durable_residency if parked else None
         stored = (execution._exchange._parked.get(value['delivery_id'])
                   if event.kind=='data' and durable is not None else None)
@@ -389,7 +390,14 @@ def public_hash_rebalance(fx):
         return left.join(right,on='k').repartition(2,shuffle=True).map(_identity,concurrency=1)
     result=_recover(fx,'public-hash-rebalance',build)
     assert sorted(result['rows'],key=lambda r:r['i'])==[{'k':i%2,'i':i} for i in range(12)]
-    assert {'hash','rebalance'} <= {s['routing'] for s in result['physical']['exchanges']}
+    assert 'hash' in {s['routing'] for s in result['physical']['exchanges']}
+    blocks = [event['block_partition'] for event in result['events']
+              if event['kind'] == 'data' and event['block_partition'] is not None]
+    assert blocks and all(block['count'] == 2 for block in blocks)
+    assert {block['index'] for block in blocks} == {0, 1}
+    result['logical_repartition_blocks'] = blocks
+    result['semantic_scope'] = ('Public repartition(2) preserves two logical blocks with concurrency=1; '
+        'native_exchange rebalance separately verifies exact physical routing after real loss')
     return result
 
 
