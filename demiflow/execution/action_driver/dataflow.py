@@ -1384,6 +1384,17 @@ class DataflowExecution:
             self._lease_by_operation[demand.operation_id] = lease
         self._await_work_starts(source_ready, deadline=deadline)
         self._bind_live_transport(deadline=deadline)
+        if self._durable_residency is not None and not self._chunk_domains:
+            # 03 chose this finite resident cohort through the original 07/08
+            # admission. A Worker's smaller codec window cannot decide whether
+            # the whole graph fits. Bind the existing parking protocol only
+            # after its exact work starts and before any resume permits input.
+            for lease, stage, demand in ready:
+                endpoint = self._endpoints[lease.allocation_id]
+                binding = endpoint._work_binding
+                if binding is None or binding[0] != demand.work.work_id:
+                    raise DataflowError('FENCED', 'Parking policy lost its original started work')
+                self._exchange.bind_parked_consumer(endpoint, (demand.partition_id,))
         self._resume_workers()
         if self._chunk_domains:
             return  # Chunk inputs have their original work/ref, not parked deliveries.
