@@ -123,6 +123,8 @@ def test_buffer_facts_never_read_large_payload_and_deduplicate_backing(monkeypat
     projected = row.inline.project((('blob', 'payload'),))
     monkeypatch.setattr(buffer_layout.BufferRowRef, '__getitem__', no_encoding)
     monkeypatch.setattr(buffer_layout, 'layout_bytes', no_encoding)
+    with pytest.raises(DataflowError, match='structural bounds'):
+        codec._typed_shape(row.inline, b.max_row_bytes, need='native', depth=33)
     facts = codec.record_body_facts(row, b, need='all')
     assert facts.typed_bytes == source[0].encoded_bytes
     assert facts.native_bytes >= 100000

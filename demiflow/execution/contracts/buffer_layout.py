@@ -555,6 +555,26 @@ def native_row_shape(row, maximum, *, depth=0, count=None, need="all"):
     native = (sys.getsizeof(row) + row.block.resident_bytes + row.block._layout_resident_bytes
               if need in ('native', 'all') else None)
     if need == 'native':
+        # A standalone trusted row already passed the complete layout proof.
+        # When embedded in a caller's walk, retain that walk's depth/node budget
+        # without visiting buffer bytes or computing a tagged representation.
+        if depth > 32 or (count is not None and count[0] > 65536):
+            _fail('native measurement exceeds structural bounds', budget=True)
+        if depth or count is not None:
+            count = [0] if count is None else count
+            pending = [(index, depth + 1) for _, index in row._fields()]
+            while pending:
+                if len(pending) + count[0] > 65536:
+                    _fail('native measurement exceeds structural bounds', budget=True)
+                index, level = pending.pop()
+                count[0] += 1
+                if count[0] > 65536 or level > 32:
+                    _fail('native measurement exceeds structural bounds', budget=True)
+                node = row.block.layout['values'][index]
+                if node['kind'] == 'mapping':
+                    pending.extend((child, level + 1) for _, child in node['fields'])
+                elif node['kind'] in ('list', 'tuple'):
+                    pending.extend((child, level + 1) for child in node['items'])
         return None, native, None
     temporary = need in ('typed', 'all')
     count = [0] if count is None else count
