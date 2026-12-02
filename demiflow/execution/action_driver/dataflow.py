@@ -2167,12 +2167,20 @@ class DataflowExecution:
         elif event.kind == "eoi":
             self._require_eoi_receivers_started(payload)
             if payload["scope"] == "input_satisfied":
+                edge = next((edge for edge in self._graph.edges if edge.edge_id == payload['edge_id']), None)
+                if (edge is not None and edge.consumer in self._graph.terminals
+                        and (self._limit is None or self._terminal_seen < self._limit)):
+                    # Only the driver's actual declared demand authorizes a
+                    # terminal stop. A closed iterator requests a recoverable
+                    # prefix; accepting this event would turn its discarded
+                    # finite suffix into a finished WorkCompletion.
+                    raise DataflowError('INVALID_CONTRACT',
+                        'Terminal input closed without satisfying its declared demand')
                 spec = next((x for x in self._physical.exchanges if x.edge_id == payload["edge_id"]), None)
                 consumer = payload["consumer_partition"]
                 if spec is None:
                     # Internal edges have the same completion fact as transport
                     # edges, with both ends owned by this one sealed assignment.
-                    edge = next((e for e in self._graph.edges if e.edge_id == payload['edge_id']), None)
                     stage = next((s for s in endpoint._assignment.stages if edge is not None
                                   and {edge.producer, edge.consumer} <= set(s.occurrences)), None)
                     if stage is None or consumer not in active_partitions or consumer not in stage.partitions:

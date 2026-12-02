@@ -160,7 +160,7 @@ def test_typed_join_completed_resume_does_not_scan_or_match(tmp_path, monkeypatc
         assert run.journal.execution_commits('action-1') == commits
 
 
-def test_legacy_partial_terminal_closure_is_rejected_before_workers_start(tmp_path, monkeypatch):
+def test_illegal_partial_terminal_closure_is_rejected_before_publication(tmp_path, monkeypatch):
     from demiflow.execution.action_driver.dataflow import DataflowExecution
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     from demiflow.execution.journal.run_journal import RunJournal
@@ -180,28 +180,21 @@ def test_legacy_partial_terminal_closure_is_rejected_before_workers_start(tmp_pa
         right = data.read_csv(str(tmp_path/'right.csv'), read_options=pacsv.ReadOptions(block_size=128),
                               convert_options=pacsv.ConvertOptions(column_types={'k':pa.string(),'r':pa.string()}))
         return left.join(right, on='k')
-    class Interrupted(Exception):
-        pass
     with monkeypatch.context() as patch:
         patch.setattr(DataflowExecution, 'satisfy_terminal', legacy_close)
-        with pytest.raises(Interrupted):
+        with pytest.raises(DataflowError, match='Terminal input closed without satisfying its declared demand'):
             with RunContext.start(tmp_path/'run', limits={'memory_bytes':1<<30}) as run, _local_execution(
                     workers=1, partitions=1, worker_mode='thread', memory_bytes=1<<30):
                 ref = run.ref
                 stream = build().iter_rows()
                 next(stream)
+                # Keep every already confirmed prefix unchanged. The injected
+                # old command must now fail at its original event admission,
+                # before a whole-work completion can erase the stopped-input
+                # evidence and turn this 51-row result into a final prefix.
+                commits = [fact for fact in run.journal.execution_commits('action-1') if fact['status'] == 'acked']
                 stream.close()
-                commits = run.journal.execution_commits('action-1')
-                manifest = commits[-1]['prepared']['sinks']['iter_rows']['manifest']
-                assert not manifest['final'] and 0 < manifest['total_rows'] < 51
-                raise Interrupted()
-    def forbidden(*args, **kwargs):
-        pytest.fail('invalid historical closure must fail before participant startup')
-    monkeypatch.setattr(DataflowExecution, '_launch_phase', forbidden)
-    with pytest.raises(DataflowError, match='incomplete action closed its terminal input'):
-        with RunContext.resume(ref), _local_execution(workers=1, partitions=1, worker_mode='thread', memory_bytes=1<<30):
-            list(build().iter_rows())
-    assert RunJournal(ref.directory).execution_commits('action-1') == commits
+    assert [fact for fact in RunJournal(ref.directory).execution_commits('action-1') if fact['status'] == 'acked'] == commits
 
 
 def test_csv_shared_batch_cursor_and_projection_keep_authenticated_occurrences(tmp_path):
