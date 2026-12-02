@@ -254,7 +254,8 @@ def analyze_prompt(arguments, *, inputs, callables, resources):
                 concurrency_group=a.get('concurrency_group')),
             'reserved_bytes': (reserved_media_bytes(options,a['concurrency']) if image else a['concurrency'] * 8 * (options['max_request_bytes'] + options['max_response_bytes']))
                               + (64 * resources['tokenizer']['size'] + 64 * 1024**2 if 'tokenizer' in resources else 0),
-            'resources': [{'kind': 'network', 'endpoint': model.base_url}, {'kind': 'credential', 'name': model.api_key_env}]
+            'resources': [{'kind': 'network', 'endpoint': model.base_url}]
+                         + ([{'kind': 'credential', 'name': model.api_key_env}] if model.api_key_env else [])
                          +([resources['objects'],{'kind':'network','source':'provider_image_url',
                              'schemes':['http','https'],'max_bytes':media_limits(options)['max_image_bytes'],
                              'credentials':False,'redirects':False}] if image else []),
