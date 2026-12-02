@@ -97,11 +97,10 @@ class DataAPI:
         self, n: int, *, backend_options=None,
     ) -> Dataset:
         """Create a lazy Dataset of ``{"id": value}`` rows in ``[0, n)``."""
-        count = int(n)
-        if count < 0:
-            raise ValueError("range requires a non-negative row count")
+        if type(n) is not int or n < 0:
+            raise ValueError("range requires a non-negative integer row count")
         return Dataset(
-            RangeSource(count, parse_native_options(backend_options, family="source")),
+            RangeSource(n, parse_native_options(backend_options, family="source")),
             LogicalPlan(), self._executor,
         )
 

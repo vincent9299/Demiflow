@@ -35,7 +35,7 @@ def _materialize(executor: actions.ExecutionPort, spec: actions.Materialize):
         handle = run_dataset_action(request)
         checked.materialized(handle)
         known_row_count = getattr(handle, "row_count", None)
-        row_count = int(known_row_count or 0)
+        row_count = None if known_row_count is None else int(known_row_count)
         block_count = len(getattr(handle, "blocks", ()) or ())
         observer.rows = row_count
         observer.batches = block_count
@@ -84,16 +84,16 @@ def _iter_rows(executor: actions.ExecutionPort, spec: actions.IterRows):
         with action("iter_rows", spec.source, spec.plan, arguments={}) as checked:
             request = make_action_request(executor, checked.source, checked.plan,
                                           kind="iter_rows", arguments={})
-            observed = observe_rows(
-                "iter_rows", run_dataset_action(request),
-                checked.source, checked.plan, executor,
-            )
-            try:
-                yield from _checked_delivery(observed, checked, batches=False)
-            except GeneratorExit:
-                # The inner delivery has already closed and confirmed the
-                # actual prefix. Exit the checked action normally after close.
-                pass
+            with _closing_delivery(run_dataset_action(request)) as rows:
+                observed = observe_rows(
+                    "iter_rows", rows, checked.source, checked.plan, executor,
+                )
+                try:
+                    yield from _checked_delivery(observed, checked, batches=False)
+                except GeneratorExit:
+                    # The inner delivery has already closed and confirmed the
+                    # actual prefix. Exit the checked action normally after close.
+                    pass
 
     from demiflow.execution.pipeline.run_context import bind_iteration
     return bind_iteration(_scoped())
@@ -116,17 +116,36 @@ def _iter_batches(executor: actions.ExecutionPort, spec: actions.IterBatches):
                                                      "batch_size": size,
                                                      "batch_format": normalized_format,
                                                      "drop_last": drop_last})
-            batches = run_dataset_action(request)
-            observed = observe_batches(
-                "iter_batches", batches, checked.source, checked.plan, executor,
-            )
-            try:
-                yield from _checked_delivery(observed, checked, batches=True)
-            except GeneratorExit:
-                pass
+            with _closing_delivery(run_dataset_action(request)) as batches:
+                observed = observe_batches(
+                    "iter_batches", batches, checked.source, checked.plan, executor,
+                )
+                try:
+                    yield from _checked_delivery(observed, checked, batches=True)
+                except GeneratorExit:
+                    pass
 
     from demiflow.execution.pipeline.run_context import bind_iteration
     return bind_iteration(_scoped())
+
+
+@contextmanager
+def _closing_delivery(iterator):
+    """Keep ownership even if observation fails before it starts iterating."""
+    failure = None
+    try:
+        yield iterator
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        try:
+            iterator.close()
+        except BaseException as cleanup:
+            if failure is None or isinstance(failure, GeneratorExit):
+                raise
+            if cleanup is not failure:
+                failure.add_note('Dataset delivery cleanup also failed: ' + str(cleanup))
 
 
 def _checked_delivery(iterator, checked, *, batches):

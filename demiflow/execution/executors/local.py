@@ -85,8 +85,11 @@ class LocalDatasetExecutor(DatasetExecutor):
         candidate_execution=None,
         local_kernel=None,
     ) -> None:
+        for name, value in (("workers", workers), ("block_size", block_size)):
+            if type(value) is not int or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
         super().__init__()
-        self._workers = max(1, int(workers))
+        self._workers = workers
         from ...planning.policy import parse_platform_planning_policy
         self._planning_policy = planning_policy or parse_platform_planning_policy(None)
         self._candidate_execution = candidate_execution
@@ -95,7 +98,7 @@ class LocalDatasetExecutor(DatasetExecutor):
         self._local_kernel_stats = {}
         if local_kernel is not None and local_kernel.workers > self._planning_policy.max_parallelism:
             raise ValueError('local kernel workers exceed the platform max_parallelism')
-        self._block_size = max(1, int(block_size))
+        self._block_size = block_size
         self._last_metadata: ExecutionMetadata | None = None
         self._run_ref = None
         self.resource_root = Path(resource_root or '.').resolve()

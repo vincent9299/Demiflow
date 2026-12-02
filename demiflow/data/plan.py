@@ -132,6 +132,8 @@ class MapStreamOptions:
         if self.hard_timeout is not None and (type(self.hard_timeout) not in (int, float)
                 or not math.isfinite(self.hard_timeout) or self.hard_timeout <= 0):
             raise ValueError('map hard_timeout must be finite and positive')
+        if self.hard_timeout is not None and self.execution == 'thread':
+            raise ValueError('map hard_timeout requires an asynchronous inline callable')
 
     def validate_callable(self, spec):
         if self.callable_scope == "worker" and not spec.is_class:
