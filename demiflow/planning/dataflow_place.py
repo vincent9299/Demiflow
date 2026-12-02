@@ -2008,8 +2008,9 @@ def batch_carrier(graph, physical):
 def service_profile(kernel, *, policy, bounds):
     if not kernel.configuration.get(MANAGED_HTTP_DEVICES_FIELD):
         return kernel.profile
-    if policy.provider != 'local' or policy.worker_mode == 'thread':
-        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Legacy managed service GPU slots require a Local process host')
+    # Only the per-instance profile is derived here. Whether a provider/host
+    # really supports these device slots is checked by the sealed device
+    # binding (06 service_constants) and the host's actual inventory (08).
     rss = (policy.native_limits or {}).get('max_rss_bytes')
     if type(rss) is not int or rss <= 0:
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Managed GPU service requires explicit native_resources.max_rss_bytes')

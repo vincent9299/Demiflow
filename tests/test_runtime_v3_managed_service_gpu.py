@@ -163,9 +163,15 @@ def test_gpu_service_profile_does_not_expand_run_or_admit_ray_indices():
     policy = SimpleNamespace(provider='local', worker_mode=None, native_limits={'max_rss_bytes': 512*1024**2})
     with pytest.raises(DataflowError, match='original run envelope'):
         service_profile(kernel, policy=policy, bounds=bounds)
+    # 04 derives only the per-instance profile; the legacy numeric slots stay
+    # Local-process only through the sealed device binding (06).
+    policy.native_limits = {'max_rss_bytes': 128*1024**2}
     policy.provider = 'ray_core'
+    assert service_profile(kernel, policy=policy, bounds=bounds).requests['memory_bytes'] == 128*1024**2
+    from demiflow.execution.seal.plan import service_constants
+    graph = SimpleNamespace(nodes=(SimpleNamespace(occurrence_id='o', kernel=kernel),))
     with pytest.raises(DataflowError, match='Local process host'):
-        service_profile(kernel, policy=policy, bounds=bounds)
+        service_constants(graph, policy=policy)
 
 
 @pytest.mark.parametrize('gpu_service', ['overrss'], indirect=True)

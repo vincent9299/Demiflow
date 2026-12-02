@@ -5,7 +5,6 @@ and use RunJournal for every durable execution decision.
 """
 
 from demiflow.execution.contracts.dataflow import PAYLOAD_FIELDS
-from demiflow.execution.compiler_support.payload_limits import stream_limits
 from contextlib import contextmanager, ExitStack
 from contextvars import ContextVar, copy_context
 from dataclasses import replace
@@ -1067,20 +1066,9 @@ def payload_scope(run, plan, *, owner_limits=None, arguments=None, source=None, 
         for name in PAYLOAD_FIELDS:
             if name in owner_limits:
                 limits[name] = min(limits[name], owner_limits[name])
-    # The unified physical plan admits each worker/edge profile. Applying the
-    # former folded single-stream residency model here both invents a second
-    # topology and rejects valid combinations (e.g. async model -> sort).
-    if plan is not None and not physical_dataflow:
-        from demiflow.data.plan import is_stream_operation
-        if any(is_stream_operation(op) for op in plan.operations):
-            from demiflow.execution.seal.plan_facts import operation_facts
-            from demiflow.execution.contracts.recovery_contract import RecoveryContractError
-            try:
-                limits = stream_limits([operation_facts(op) for op in plan.operations], limits,
-                                       (arguments or {}).get('source_batch_size') or 1,
-                                       retained_rows=(arguments or {}).get('_retained_rows',0))
-            except ValueError as exc:
-                raise RecoveryContractError(str(exc)) from exc
+    # Payload admission of a Dataset plan is the sealed physical plan's worker
+    # and edge grants. The former folded single-stream estimate is retired;
+    # ``plan``/``arguments``/``source``/``physical_dataflow`` select nothing here.
     token = _ACTIVE.set((run, limits))
     try:
         yield limits

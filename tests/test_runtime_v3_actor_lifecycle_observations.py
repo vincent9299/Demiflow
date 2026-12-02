@@ -92,23 +92,6 @@ def test_real_process_hooks_survive_cleanup_and_preserve_failures(tmp_path, monk
     assert facts['close_failed'] == (1 if phase in {'close','call_and_close'} else 0)
 
 
-def test_declared_payload_limits_are_not_silently_shrunk():
-    from demiflow.execution.compiler_support.payload_limits import stream_limits
-    from demiflow.execution.seal.plan_facts import operation_facts
-    from demiflow.forge.pipeline_policy import limits_with
-    async def batch(rows): return rows
-    flow = data.from_items([{'x':1}]).flat_map(lambda row:[row,row]).map_batches(
-        batch, batch_size=2, concurrency=1, queue_depth=1, batch_format='rows')
-    facts = [operation_facts(op) for op in flow._plan.operations]
-    limits = limits_with()
-    with pytest.raises(ValueError, match='fixed residency'):
-        stream_limits(facts, limits, adjustable_fields=())
-    admitted = stream_limits(facts, limits)
-    assert admitted['memory_bytes'] == limits['memory_bytes']
-    assert admitted['max_row_bytes'] < limits['max_row_bytes']
-    assert admitted['max_batch_bytes'] < limits['max_batch_bytes']
-
-
 def test_invalid_run_limits_reach_original_admission_validation(root):
     from demiflow.forge.schema import ForgeError
     from demiflow.forge.runs import manager as runs
@@ -148,25 +131,9 @@ def run(*,source,target):
     result=data.read_lance(source['uri'], version=source['version'], columns=['case_id']).flat_map(transform).map_batches(batch,batch_size=2,batch_format='rows',concurrency=1,queue_depth=1).materialize()
     return result.write(LanceWriteSpec(target['uri'],mode='create'),mode='create').run()
 '''
-    # Retain the original four folded-stream boundary obligations independently.
-    # Unified execution admits the actual sealed physical graph instead of
-    # treating that historical topology estimate as a second admission owner.
-    from demiflow.execution.compiler_support.payload_limits import stream_limits
-    from demiflow.execution.seal.plan_facts import operation_facts
-    async def component_batch(values): return values
-    component = data.from_items([{'case_id': 'probe'}]).flat_map(lambda row: [row, row]).map_batches(
-        component_batch, batch_size=2, batch_format='rows', concurrency=1, queue_depth=1)
-    facts = [operation_facts(op) for op in component._plan.operations]
+    # The retired folded-stream estimate is gone. Both supported and formerly
+    # refused declarations are admitted by the sealed physical plan below.
     declared = limits_with(overrides)
-    adjustable = {'max_row_bytes', 'max_batch_bytes'} - overrides.keys()
-    if supported:
-        legacy = stream_limits(facts, declared, adjustable_fields=adjustable)
-        assert legacy[fixed] == overrides[fixed] and legacy[adjusted] < declared[adjusted]
-    else:
-        with pytest.raises(ValueError, match='fixed residency'):
-            stream_limits(facts, declared, adjustable_fields=adjustable)
-        assert not list((root/'data').glob('runs/*/*.lance'))
-        assert not (root/'data/target.lance').exists()
     prepared = custom(root, flow, operators=operators, limits=overrides)
     _, sealed = runs._load(root, prepared['run_id'])
     caps = sealed['manifest']['limits']
