@@ -71,3 +71,14 @@ def funded_graph_memory(dataset, original, limits):
     business = sum(node.kernel.profile.requests.get('memory_bytes', 0) for node in graph.nodes)
     total = max(base, (8 * business + 6) // 7)
     return ((total + (1 << 20) - 1) // (1 << 20)) * (1 << 20)
+
+
+def whole_write_facts(run, action_id='action-1'):
+    """Read the real child scopes declared by this original sealed graph."""
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
+    from demiflow.execution.journal.dataflow_stage_facts import iter_graph_write_facts
+    bundle = load_execution_plan(run.directory, action_id)
+    scopes = {node.occurrence_id: node.kernel.configuration['commit_scope']
+              for node in bundle['graph'].nodes if node.kernel.kind == 'WriteOp'}
+    assert scopes and set(scopes.values()) == {'whole'}
+    return list(iter_graph_write_facts(run.journal, action_id, scopes, bounds=bundle['physical'].bounds))

@@ -1,4 +1,4 @@
-from relational_consumer_fixtures import run_stats, run_lance_write
+from relational_consumer_fixtures import run_stats, run_lance_write, whole_write_facts
 from demiflow.lance import LanceWriteSpec
 """Public Dataset proofs: genuine managed workers and native commit journal."""
 from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
@@ -216,7 +216,7 @@ def test_public_lance_write_recovery_after_prepared(tmp_path, monkeypatch):
     class Interrupted(Exception):
         pass
     def fault(name, commit_id):
-        if name == 'after_prepared':
+        if name == 'after_prepared' and run.journal.execution_commit(commit_id)['intent']['sinks'] == ['lance']:
             raise Interrupted()
     target = tmp_path / 'output.lance'
     with pytest.raises(Interrupted):
@@ -231,7 +231,9 @@ def test_public_lance_write_recovery_after_prepared(tmp_path, monkeypatch):
         receipt = run_lance_write(_resume_dataset(), LanceWriteSpec(str(target), mode='create'))
         assert receipt.status == 'committed' and receipt.written_rows == 6
         assert receipt.committed_version == 1
-        assert len(run.journal.execution_commits('action-1')) == 1
+        fact, = whole_write_facts(run)
+        assert fact['status'] == 'acked' and fact['receipt']['data']['committed_version'] == 1
+        assert all(c['status'] == 'acked' for c in run.journal.execution_commits('action-1'))
     assert lance.dataset(str(target)).to_table().to_pylist() == [{'n': i + 10} for i in range(6)]
 
 
@@ -307,8 +309,12 @@ def test_public_automatic_cuts_lance_publishes_once(tmp_path):
         # Publication overlaps graph progress (2bd6c34b): a cut in flight absorbs the rows that
         # arrive meanwhile, so six rows need at least one automatic cut and the final one.
         assert len(cuts) >= 2 and all(c['status'] == 'acked' for c in cuts)
-        assert all(c['prepared']['sinks']['write_lance']['native'] is None for c in cuts[:-1])
-        assert cuts[-1]['prepared']['sinks']['write_lance']['native'] is not None
+        fact, = whole_write_facts(run)
+        assert fact['status'] == 'acked' and fact['declaration']['request']['eoi'] is True
+        assert fact['receipt']['data']['committed_version'] == 1
+        assert fact['receipt']['data']['written_rows'] == 6
+        images = [_recovery_image(run, cut) for cut in cuts]
+        assert not images[0].cut.final and images[-1].cut.final
 
 
 def test_public_recovery_preserves_completed_branch_frontier(tmp_path, monkeypatch):

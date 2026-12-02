@@ -107,7 +107,9 @@ def sse_server(monkeypatch):
 
 def test_concurrent_rows_reuse_the_pool_under_the_declared_request_policy(sse_server,tmp_path,pool_connections):
     from model_policy_fixture import execution_policy
-    options={'stream':True,'gateway':'litellm','trust_env':False}
+    # Hold idle connections for this explicit integration workload; request
+    # deadlines and the two-request policy remain unchanged.
+    options={'stream':True,'gateway':'litellm','trust_env':False,'keepalive_expiry_s':30}
     ds=prompt(DataAPI().from_items([{'item':i} for i in range(6)]),concurrency=3,
               request_policy='model', options=options,call_output='call')
     with RunContext.start(tmp_path/'run',execution=execution_policy(os.environ['TEST_PROMPT_URL'],
