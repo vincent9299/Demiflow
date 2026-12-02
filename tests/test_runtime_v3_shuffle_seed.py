@@ -55,7 +55,7 @@ def _services(store, port, *, stop=lambda: None):
                     max_batch_bytes=32768, max_open_files=12, max_spill_bytes=16 << 20)
     return make('RuntimeServices', store=store, journal=port, check_stop=stop,
                 bounds=window, assignment=make('WorkerAssignment', bounds=replace(window,
-                    max_row_bytes=32768, max_batch_bytes=1 << 20)))
+                    max_row_bytes=32768, max_batch_bytes=1 << 20, max_depth=512, max_control_bytes=1 << 20)))
 
 
 def _spec(*, version=True, occurrence='shuffle-a'):

@@ -120,13 +120,13 @@ def test_lazy_concurrent_start_replay_and_repeat_action(managed, tmp_path):
     spec, node, processes, logs, port, pack = managed
     plan = node(options={'journal_dir': str(tmp_path / 'calls')})
     assert not processes and not (tmp_path / '_demiflow').exists()
-    assert plan.materialize().count() == 8
+    assert plan.materialize().count().take(1)[0]['count'] == 8
     assert len(processes) == 1 and sum('Model ready' in msg for msg in logs) == 1
     assert_reaped(processes)
     # Both the same actor and a new node reuse full responses without loading.
-    assert plan.materialize().count() == 8
+    assert plan.materialize().count().take(1)[0]['count'] == 8
     spec._config['gpus'] = [7]  # Placement is excluded from request identity.
-    assert node(options={'journal_dir': str(tmp_path / 'calls')}, max_requests=0).materialize().count() == 8
+    assert node(options={'journal_dir': str(tmp_path / 'calls')}, max_requests=0).materialize().count().take(1)[0]['count'] == 8
     assert len(processes) == 1
     # A new event loop on the original plan gets a fresh execution owner.
     fresh = node([{'value': 'new'}])
@@ -137,8 +137,8 @@ def test_lazy_concurrent_start_replay_and_repeat_action(managed, tmp_path):
 
 def test_empty_skipped_and_budget_exhausted_do_not_start(managed):
     _, node, processes, _, _, _ = managed
-    assert node([]).materialize().count() == 0
-    assert node(when=lambda row: False).materialize().count() == 8
+    assert node([]).materialize().count().take(1)[0]['count'] == 0
+    assert node(when=lambda row: False).materialize().count().take(1)[0]['count'] == 8
     rows = node(max_requests=0, error_output='error').materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert all(row['error']['type'] == 'PromptBudgetExceededError' for row in rows)
     assert not processes

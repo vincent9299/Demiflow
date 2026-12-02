@@ -33,7 +33,7 @@ def actual_runtime_facts(monkeypatch):
             workers_used=[(value['worker_process_id'], value['runner_thread_id'])
                           for value in execution._observed_workers.values()],
             peak_active_workers=execution._peak_active_workers,
-            stages=[{'name': node.kernel.kind} for node in execution._graph.nodes])
+            stages=[{'name': node.kernel.kind} for node in execution._graph.nodes] if execution._graph is not None else [])
         return original(request, execution)
     monkeypatch.setattr(driver, 'record_execution_metadata', record)
     yield

@@ -119,12 +119,13 @@ def test_concurrent_rows_reuse_the_pool_under_the_declared_request_policy(sse_se
     assert all(r['call']['stream_complete'] and not r['call']['reused'] for r in rows)
     assert all(r['call']['usage']['completion_tokens']==7 for r in rows)
     assert all(b['num_retries']==b['max_retries']==0 and b['fallbacks']==[] for b in sse_server['requests'])
-    assert journal_totals(tmp_path/'run'/'run.sqlite')['input_tokens']==66
+    assert sum(row['call']['usage']['prompt_tokens'] for row in rows) == 66
+    assert RunJournal(tmp_path/'run').budget_consumed('requests') == 6
 
 
 def test_truncation_saved_once_never_schema_retried_or_automatically_requeued(sse_server,tmp_path):
     sse_server['done']=False
-    options={'stream':True,'trust_env':False}
+    options={'stream':True,'trust_env':False,'sqlite_journal':{'path':str(tmp_path/'calls.sqlite')}}
     ds=prompt(DataAPI().from_items([{'item':'case'}]),pack=PACK.replace('schema_retries: 0','schema_retries: 1'),
               options=options,error_output='error')
     with RunContext.start(tmp_path/'run'):
@@ -135,7 +136,7 @@ def test_truncation_saved_once_never_schema_retried_or_automatically_requeued(ss
     saved=PromptRecordRef(**ref).read()
     assert json.loads(saved['call']['partial_response']['choices'][0]['message']['content'])['result']
     assert saved['call']['usage']['completion_tokens']==7
-    assert journal_totals(tmp_path/'run'/'run.sqlite')['output_tokens']==7
+    assert journal_totals(tmp_path/'calls.sqlite')['output_tokens']==7
     assert len(sse_server['requests'])==1  # truncation is never schema-retried
     # Refusal to auto-requeue an uncertain call is execution-owned recovery now;
     # see test_prompt_stream_recovery.py:125-132 (UncertainPromptCall, zero new requests).
@@ -252,7 +253,8 @@ def test_service_stop_drains_paid_response_but_does_not_publish_partial_success(
         # the prompt only after its whole input is complete, and no call would be in flight.
         with RunContext.start(tmp_path/'run'), _local_execution(batch_rows=1, block_size=1):
             prompt(data.from_items([{'item':'paid'},{'item':'stop'}]).map(upstream,concurrency=2),
-                   options={'stream':True,'trust_env':False,'timeout_s':request_timeout}).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
+                   options={'stream':True,'trust_env':False,'timeout_s':request_timeout,
+                            'sqlite_journal':{'path':str(tmp_path/'calls.sqlite')}}).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert received.exists() and len(sse_server['requests']) == 1
     # No partial success is published: no action result and no final sink manifest.
     journal = RunJournal(tmp_path/'run')
@@ -260,7 +262,7 @@ def test_service_stop_drains_paid_response_but_does_not_publish_partial_success(
     assert not any((sink or {}).get('manifest', {}).get('final')
                    for commit in journal.execution_commits('action-1')
                    for sink in ((commit.get('prepared') or {}).get('sinks') or {}).values())
-    totals = journal_totals(tmp_path/'run'/'run.sqlite')
+    totals = journal_totals(tmp_path/'calls.sqlite')
     assert totals['responses'] == expected_responses
     assert totals['transport_errors'] == 1 - expected_responses
 
@@ -292,7 +294,7 @@ def test_failure_evidence_and_no_hidden_retries(monkeypatch,tmp_path,status,body
         requests.append(request)
         return httpx.Response(status,stream=Body(),headers={'content-type':content_type})
     monkeypatch.setattr(httpx,'AsyncClient',lambda **kw:original(**{**kw,'transport':httpx.MockTransport(handler)}))
-    options={'stream':True}
+    options={'stream':True,'sqlite_journal':{'path':str(tmp_path/'calls.sqlite')}}
     # Thread workers send through the transport patched in this process.
     with RunContext.start(tmp_path/'run'), _local_execution(worker_mode='thread'):
         row=prompt(data.from_items([{'item':'test'}]),options=options,error_output='error').materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)[0]

@@ -70,7 +70,7 @@ def server(monkeypatch):
 def review(ctx, journal=None):
     options = {'trust_env': False}
     if journal is not None:
-        options['journal_dir'] = str(journal)
+        options['sqlite_journal'] = {'path': str(journal) + '.sqlite'}
     return ctx.from_items([{'item': {'concept_name': '剪刀', 'text': '剪刀是双刃工具。'}}]).map_prompt(
         'match', config=parse_prompt_pack(PACK), options=options,
         inputs={'payload': 'item'}, output='answer',
@@ -79,8 +79,8 @@ def review(ctx, journal=None):
 
 def test_systemone_noul_uses_existing_prompt_node_and_journal(server, tmp_path):
     journal = tmp_path / 'calls'
-    first = review(DataAPI(), journal).checkpoint(tmp_path / 'first.jsonl', version='v1').take_all(max_rows=1_000_000, max_bytes=1024**3)
-    second = review(DataAPI(), journal).checkpoint(tmp_path / 'second.jsonl', version='v1').take_all(max_rows=1_000_000, max_bytes=1024**3)
+    first = review(DataAPI(), journal).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
+    second = review(DataAPI(), journal).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     expected = {'type': 'noul', 'noul': 0.875}
     assert first[0]['answer'] == second[0]['answer'] == expected
     assert len(server['requests']) == 1
@@ -96,7 +96,7 @@ def test_systemone_noul_uses_existing_prompt_node_and_journal(server, tmp_path):
 def review_image(ctx, journal=None):
     options = {'trust_env': False}
     if journal is not None:
-        options['journal_dir'] = str(journal)
+        options['sqlite_journal'] = {'path': str(journal) + '.sqlite'}
     pack = PACK.replace('{{ payload | json }}', '{{ payload | json }}\n      {{ image | image }}')
     row = {'item': {'concept_name': '剪刀'}, 'image': 'data:image/png;base64,aW1hZ2U='}
     return ctx.from_items([row]).map_prompt(
@@ -107,8 +107,8 @@ def review_image(ctx, journal=None):
 
 def test_systemone_noul_sends_images_and_reuses_actual_payload(server, tmp_path):
     journal = tmp_path / 'image-calls'
-    first = review_image(DataAPI(), journal).checkpoint(tmp_path / 'image-first.jsonl', version='v1').take_all(max_rows=1_000_000, max_bytes=1024**3)
-    second = review_image(DataAPI(), journal).checkpoint(tmp_path / 'image-second.jsonl', version='v1').take_all(max_rows=1_000_000, max_bytes=1024**3)
+    first = review_image(DataAPI(), journal).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
+    second = review_image(DataAPI(), journal).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert first[0]['answer'] == second[0]['answer'] == {'type': 'noul', 'noul': 0.875}
     assert len(server['requests']) == 1
     body = server['requests'][0]['body']
@@ -122,13 +122,13 @@ def test_systemone_rejects_non_data_image_uri(server, tmp_path):
     with pytest.raises(ValueError, match='image data URLs'):
         rows.map_prompt('match', config=parse_prompt_pack(pack),
             inputs={'payload': 'item', 'image': 'image'}, output='answer',
-        ).checkpoint(tmp_path / 'invalid-image.jsonl', version='v1').take_all(max_rows=1_000_000, max_bytes=1024**3)
+        ).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
 
 
 def test_systemone_rejects_invalid_probability(server, tmp_path):
     server['probability'] = 1.2
     with pytest.raises(PromptResponseContractError, match='noul'):
-        review(DataAPI()).checkpoint(tmp_path / 'invalid.jsonl', version='v1').take_all(max_rows=1_000_000, max_bytes=1024**3)
+        review(DataAPI()).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
 
 
 def test_systemone_requires_explicit_transport_and_noul_contract():

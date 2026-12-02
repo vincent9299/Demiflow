@@ -88,7 +88,8 @@ def test_none_initial_reserves_replacement_state_without_charging_full_initial(t
             assert declared['initial_bytes']==declared['initial_copy_bytes']==0
             stage=next(s for s in bundle['physical'].stages if node.occurrence_id in s.occurrences)
             known=max(json.loads(x)['known_live'] for x in log.read_text().splitlines())
-            assert 376832<known<=stage.resident_bytes<1024*1024
+            assert 376832 < known < 1024*1024 and known <= stage.resident_bytes
+            assert stage.resident_bytes == reducer_resident_bytes(node.kernel, bundle['physical'].bounds)
             assert all(c['status']=='acked' for c in run.journal.execution_commits('action-1'))
 
 

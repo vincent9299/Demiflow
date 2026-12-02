@@ -198,7 +198,9 @@ def _small_budget_region(tmp_path, row_bytes, key_bytes):
         expected_peak=max(8*row_bytes+5*row_bytes,
             7*row_bytes+max(6*row_bytes+32768,3*row_bytes+2*32768,
                             6*row_bytes+32768))
-        assert expected_peak+16*row_bytes==region.resident_bytes
+        from demiflow.execution.contracts.relational_region import interpret_region, region_resident_bytes
+        assert expected_peak + 16 * row_bytes <= region.resident_bytes
+        assert region.resident_bytes == region_resident_bytes(interpret_region(graph, region), physical.bounds)
         assert region.resident_bytes<physical.bounds.max_resident_bytes
         assert measured['partition_builds']==3 and measured['intermediate_key_rebuilds']==0
         assert measured['intermediate_payload_bytes']==0

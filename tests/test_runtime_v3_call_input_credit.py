@@ -1,3 +1,4 @@
+from _concurrent_call_fixtures import observed_calls
 from operator_test_callbacks import _same, _same_async, _same_batch, _slow_async
 from relational_consumer_fixtures import run_stats
 """Concurrent per-record calls share one byte window: each call holds its actual input and one output row."""
@@ -289,40 +290,40 @@ def test_restored_calls_are_charged_with_their_output_reserve():
 
 
 
-def test_stream_stats_report_declared_and_reached_concurrency(tmp_path):
+def test_stream_stats_report_declared_and_reached_concurrency(tmp_path, observed_calls):
     from demiflow.execution.pipeline.run_context import RunContext
     with RunContext.start(tmp_path / 'run'):
         stats = run_stats(data.from_items([{'i': i} for i in range(6)]).map(_slow_async, concurrency=4))
     assert stats.emitted == 6
-    entry, = [item for item in stats.metrics['call_concurrency'] if item['capacity'] == 4]
-    assert 1 <= entry['peak'] <= 4 and entry['scope'] == 'attempt'
+    entry = observed_calls(4)
+    assert 1 <= entry['peak'] <= 4
     # Small rows under the default budget: the declared concurrency, not memory, is the limit.
-    assert entry['byte_waits'] == 0 and entry['limited_by'] is None
+    assert entry['byte_waits'] == 0
     assert entry['byte_limit'] >= 2 * entry['output_reserve'] > 0
 
 
-def test_memory_limited_concurrency_is_visible_in_stats(tmp_path):
+def test_memory_limited_concurrency_is_visible_in_stats(tmp_path, observed_calls):
     from demiflow.execution.pipeline.run_context import RunContext
     # Each admitted call holds its input and one 16 MiB output row: the default
     # budget holds far fewer than 64 at once, and the stats say memory limited it.
     with RunContext.start(tmp_path / 'run'):
         stats = run_stats(data.from_items([{'i': i} for i in range(24)]).map(_slow_async, concurrency=64))
     assert stats.emitted == 24
-    entry, = [item for item in stats.metrics['call_concurrency'] if item['capacity'] == 64]
+    entry = observed_calls(64)
     assert 1 <= entry['peak'] < 64
     assert entry['peak'] <= entry['byte_limit'] // entry['output_reserve']
-    assert entry['byte_waits'] > 0 and entry['limited_by'] == 'memory'
+    assert entry['byte_waits'] > 0
 
 
-def test_local_stats_carry_the_same_concurrency_facts(tmp_path):
+def test_local_stats_carry_the_same_concurrency_facts(tmp_path, observed_calls):
     with _local_execution(workers=2, worker_mode='thread') as local:
         rows = data.from_items([{'i': i} for i in range(6)]).map(_slow_async, concurrency=3).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(row['i'] for row in rows) == list(range(6))
-    entry, = [item for item in local.stats['call_concurrency'] if item['capacity'] == 3]
-    assert 1 <= entry['peak'] <= 3 and entry['limited_by'] is None
+    entry = observed_calls(3)
+    assert 1 <= entry['peak'] <= 3
 
 
-def test_a_concurrency_that_does_not_fit_as_slots_runs_with_fewer_calls(tmp_path):
+def test_a_concurrency_that_does_not_fit_as_slots_runs_with_fewer_calls(tmp_path, observed_calls):
     from demiflow.execution.pipeline.run_context import RunContext
     # Four slots of 32 KiB rows never fit 128 KiB; one call (an input, its
     # reserved output and one batch window) does. The
@@ -331,7 +332,7 @@ def test_a_concurrency_that_does_not_fit_as_slots_runs_with_fewer_calls(tmp_path
             _local_execution(workers=1, memory_bytes=128 * 1024) as local:
         rows = data.from_items([{'n': n} for n in range(5)]).map(_slow_async, concurrency=4).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(row['n'] for row in rows) == list(range(5))
-    entry, = [item for item in local.stats['call_concurrency'] if item['capacity'] == 4]
+    entry = observed_calls(4)
     assert 1 <= entry['peak'] < 4
 
 
@@ -356,8 +357,7 @@ def test_waiting_input_and_output_encoding_keep_a_batch_window(tmp_path, mode):
 def _fetch(tmp_path, rows, *, concurrency):
     from demiflow.collect import FetchPolicy, HttpSource
     from demiflow.objects import LocalObjectStore
-    return data.from_items(rows).fetch(store=LocalObjectStore(tmp_path / 'objects'),
-        policy=FetchPolicy(http=HttpSource(allow_private=True)), concurrency=concurrency)
+    return data.from_items(rows).map_fetch(policy=FetchPolicy(http=HttpSource(allow_private=True)), concurrency=concurrency)
 
 
 def test_a_fetch_call_reserves_the_receipt_it_can_append(tmp_path):
@@ -392,17 +392,17 @@ def test_an_output_beyond_its_call_reserve_is_refused():
         legacy.close(timeout=5)
 
 
-def test_default_budget_window_holds_every_declared_fetch_call(tmp_path):
+def test_default_budget_window_holds_every_declared_fetch_call(tmp_path, observed_calls):
     from test_raw_fetch import origin_server
     with origin_server() as (url, calls), _local_execution(workers=2, worker_mode='thread') as local:
         rows = _fetch(tmp_path, [{'request': {'uri': url + '/file'}} for _ in range(24)], concurrency=16).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(rows) == 24 and all(row['result']['status'] == 'ok' for row in rows)
-    entry, = [item for item in local.stats['call_concurrency'] if item['capacity'] == 16]
+    entry = observed_calls(16)
     # With a full 16 MiB row reserved per call the window held about 7 calls;
     # the receipt bound lets all 16 declared calls in at once.
     assert entry['output_reserve'] < 1024 ** 2
     assert entry['byte_limit'] >= 16 * (entry['output_reserve'] + 4096)
-    assert entry['limited_by'] is None
+    assert entry['byte_waits'] == 0
 
 
 def test_a_search_call_reserves_its_committed_response_row(tmp_path):

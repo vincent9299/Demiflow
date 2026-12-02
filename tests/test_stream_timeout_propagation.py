@@ -67,7 +67,7 @@ def test_synchronous_callback_timeout_is_fatal_with_unexpired_deadline(kind):
         raise TimeoutError(message)
 
     with pytest.raises(TimeoutError) as failure:
-        run_stats(mapped([{'id': 0}], kind, callback, hard_timeout=30,
+        run_stats(mapped([{'id': 0}], kind, callback,
                catch=(ValueError,)))
     assert str(failure.value) == message
 
@@ -260,8 +260,12 @@ def test_failed_row_materialization_keeps_confirmed_prefix(tmp_path):
     from demiflow.execution.storage.state_artifacts import StateArtifacts
     from _native_receipt_fixtures import committed_rows
     image = StateArtifacts(run).read(facts[0]['prepared']['state']['dataflow-cut-v3'])
-    assert image['cut']['final'] is False
-    assert [cursor['next_sequence'] for cursor in image['dataflow.sources.v3']] == [512]
+    from demiflow.execution.contracts.dataflow_codec import decode_wire_document
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
+    bounds = load_execution_plan(run.directory, 'action-1')['physical'].bounds
+    recovered = decode_wire_document(image['image'], type_name='RecoveryImage', bounds=bounds)
+    assert recovered.cut.final is False
+    assert [cursor.next_sequence for cursor in recovered.source_vector] == [512]
     receipt = facts[0]['receipts']['materialize']['data']
     assert receipt['rows'] == 512
     assert committed_rows(run, 'action-1', facts[0]) == [{'id': i} for i in range(512)]
@@ -287,7 +291,7 @@ def test_native_intentional_results_remain_successful(tmp_path, kind, action, ou
         if kind == 'row' and outcome == 'empty':
             ds = ds.filter(lambda row: row['keep'])
         if action == 'materialize':
-            count = ds.materialize().count()
+            count = ds.materialize().count().take(1)[0]['count']
         else:
             target = str(tmp_path / 'out.lance')
             receipt = run_lance_write(ds, LanceWriteSpec(target, mode='create', schema=pa.schema([('id', pa.int64())])))
@@ -297,3 +301,14 @@ def test_native_intentional_results_remain_successful(tmp_path, kind, action, ou
     journal = RunJournal(tmp_path / 'run')
     assert journal.execution_status()['status'] == 'succeeded'
     assert journal.execution_action('action-1')['result'] is not None
+
+
+@pytest.mark.parametrize('kind', ['row', 'batch'])
+def test_synchronous_deadline_is_rejected_without_starting_callback(kind):
+    calls = []
+    def callback(value):
+        calls.append(value)
+        return value
+    with pytest.raises(ValueError, match='hard_timeout requires an asynchronous'):
+        mapped([{'id': 0}], kind, callback, hard_timeout=30)
+    assert not calls
