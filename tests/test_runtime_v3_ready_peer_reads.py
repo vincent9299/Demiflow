@@ -152,6 +152,12 @@ def native_batch(tmp_path, monkeypatch):
         yield producer, consumer, commands, sockets
 
 
+def _assert_receipts(acks, commands):
+    assert [(ack['delivery_id'], ack['consumed_rows'], ack['admitted'], ack['released'])
+            for ack in acks] == [(command['delivery_id'], 1, True, released)
+                                for command in commands for released in (False, True)]
+
+
 def test_ready_batch_runs_original_step_order_and_per_record_ack(tmp_path, monkeypatch):
     with native_batch(tmp_path, monkeypatch) as (producer, consumer, commands, sockets):
         for command in commands:
@@ -166,7 +172,7 @@ def test_ready_batch_runs_original_step_order_and_per_record_ack(tmp_path, monke
         assert polls == [{'max_records': 1, 'deadline_ms': 50}] * 4
         assert len(sockets) == 4 and len(consumer.worker._peer._outgoing) <= 1
         acks = [thaw_record_value(e.payload) for e in _events(consumer) if e.kind == 'ack']
-        assert [a['delivery_id'] for a in acks] == [c['delivery_id'] for c in commands]
+        _assert_receipts(acks, commands)
         for ack in acks:
             _send(producer.worker, dict(ack, kind='ack'))
         assert not producer.worker._runner._credits
@@ -196,7 +202,7 @@ def test_second_frame_failure_keeps_original_success_prefix_only(tmp_path, monke
         assert ('checksum' if failure == 'digest' else 'duplicate' if failure == 'sequence'
                 else 'original business failure') in str(caught.value)
         acks = [thaw_record_value(e.payload) for e in _events(consumer) if e.kind == 'ack']
-        assert [a['delivery_id'] for a in acks] == [commands[0]['delivery_id']]
+        _assert_receipts(acks, commands[:1])
         assert len(runner._queue) == 2
         assert len(consumer.worker._peer._outgoing) <= 1 and runner._read_batch is None
         assert len(producer.worker._runner._credits) == 4
@@ -222,20 +228,32 @@ def test_ready_read_stops_before_cut_and_closes_slow_step_at_original_deadline(t
         runner._step_ready()
         assert runner._queue[0]['kind'] == 'cut' and runner._queue[1] is commands[2]
         acks = [thaw_record_value(e.payload) for e in _events(consumer) if e.kind == 'ack']
-        assert [a['delivery_id'] for a in acks] == [c['delivery_id'] for c in commands[:2]]
+        _assert_receipts(acks, commands[:2])
 
 
 @pytest.mark.parametrize('hint', [None, True, 0, 33, '32'])
 def test_absent_or_invalid_hint_cannot_expand_the_consumer_window(tmp_path, monkeypatch, hint):
-    with native_batch(tmp_path, monkeypatch) as (_, consumer, commands, sockets):
+    import copy
+    from demiflow.execution.exchange.dataflow_transport import peer_batch_limit
+    with native_batch(tmp_path, monkeypatch) as (producer, consumer, commands, sockets):
         for command in commands:
+            malformed = copy.deepcopy(command)
             if hint is None:
-                command['block']['peer'].pop('max_batch_records')
+                malformed['block']['peer'].pop('max_batch_records')
             else:
-                command['block']['peer']['max_batch_records'] = hint
+                malformed['block']['peer']['max_batch_records'] = hint
+            assert peer_batch_limit(malformed['block']['peer']) == 1
+            with pytest.raises(DataflowError, match='INVALID_CONTRACT'):
+                _send(consumer.worker, malformed)
+        assert not consumer.worker._runner._queue and not sockets
+        assert len(producer.worker._runner._credits) == 4
+        # The positive fallback still executes one input at a time, using the
+        # explicit bounded field required by the current closed peer protocol.
+        for command in commands:
+            command['block']['peer']['max_batch_records'] = 1
             _send(consumer.worker, command)
         runner = consumer.worker._runner
-        assert len(runner._ready_peer_commands()) <= 1
+        assert len(runner._ready_peer_commands()) == 1
         runner._step_ready()
         assert len(runner._queue) == 3 and len(sockets) == 1
         assert len(consumer.worker._peer._outgoing) <= 1

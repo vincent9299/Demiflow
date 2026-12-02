@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 
 import pytest
+from runtime_v3_graph_programs import _observe, _Counter, _slow, _expand_pair
 
 from demiflow.data.plan import CallableSpec, LogicalPlan, MapOp, MapStreamOptions
 from demiflow.data.sources import ItemsSource
@@ -10,13 +11,6 @@ from demiflow.execution.executors.local import LocalDatasetExecutor
 from demiflow.execution.pipeline.run_context import RunContext
 
 
-def _observe(row, *, directory, name, increment):
-    import os
-    from pathlib import Path
-    value = {**row, 'x': row['x'] + increment}
-    with (Path(directory) / (name + '.jsonl')).open('a') as output:
-        output.write(__import__('json').dumps({**value, 'pid': os.getpid()}) + '\n')
-    return value
 
 
 def _plan(directory, name, increment):
@@ -66,29 +60,10 @@ def test_graph_legacy_location_cannot_override_executor_domain(graph_environment
         executor.materialize_graph({}, resource_root=graph_environment)
 
 
-class _Counter:
-    def __init__(self):
-        self.count = 0
-
-    def __call__(self, row):
-        self.count += 1
-        return {**row, 'count': self.count, 'typed': (b'\x00', -0.0)}
-
-    def snapshot_state(self):
-        return {'count': self.count}
-
-    def restore_state(self, state):
-        self.count = state['count']
 
 
-def _slow(row):
-    import time
-    time.sleep(.1)
-    return row
 
 
-def _expand_pair(row):
-    return [row, dict(row)]
 
 
 @pytest.fixture
@@ -174,7 +149,7 @@ def test_real_graph_preserves_caller_and_run_bounds(graph_environment, monkeypat
 def test_actual_graph_routes_reach_distinct_programs(graph_environment, monkeypatch, routing):
     from demiflow.execution.action_driver.dataflow import DataflowExecution
     from demiflow.execution.outputs.terminals import materialized_handle
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
     directory = graph_environment
     spec = _spec(directory)
     spec['source'] = ItemsSource(tuple({'x': i, 'group': 'a' if i % 2 == 0 else 'b'} for i in range(6)))
@@ -200,7 +175,7 @@ def test_actual_graph_routes_reach_distinct_programs(graph_environment, monkeypa
             result = LocalDatasetExecutor(workers=3).materialize_graph(spec)
             assert result['egress_rows'] == 6
             action.complete({'kind': 'graph-materialized'})
-        sealed = load_sealed_plan(run.directory, action.action_id, version='v3')
+        sealed = load_execution_plan(run.directory, action.action_id)
         router = next(node.occurrence_id for node in sealed['graph'].nodes if 'graph_route' in node.kernel.configuration)
         incoming = next(edge for edge in sealed['graph'].edges if edge.consumer == router)
         exchange = next(edge for edge in sealed['physical'].exchanges if edge.edge_id == incoming.edge_id)
@@ -248,7 +223,8 @@ def test_actual_graph_recovers_native_routes_and_target_identities(runtime_v3_fi
         return terminal
     monkeypatch.setattr(DataflowExecution, 'finish', observe)
     class GraphAction:
-        def take_all(self):
+        def take_all(self, *, max_rows, max_bytes):
+            assert max_rows >= 16 and max_bytes > 0
             spec = _spec(directory)
             spec['source'] = ItemsSource(tuple({'x': i, 'group': 'a' if i % 2 == 0 else 'b'} for i in range(8)))
             spec.update(routing=routing, key_fields=['group'], target_field='group',
@@ -371,7 +347,7 @@ def test_reused_target_actor_is_independent_and_final_replay_starts_no_worker(gr
 def test_mixed_residency_waits_for_memory_peer_but_rejects_durable_expansion(graph_environment, monkeypatch, expand):
     from demiflow.data.plan import FlatMapOp
     from demiflow.execution.contracts.dataflow_errors import DataflowError
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     commits = []
     commit = DataflowCheckpointCoordinator.commit
@@ -399,7 +375,7 @@ def test_mixed_residency_waits_for_memory_peer_but_rejects_durable_expansion(gra
             with run.action({'kind':'materialize','source':{'fixture':'mixed-graph-residency'}}) as action:
                 result=LocalDatasetExecutor(workers=3).materialize_graph(spec)
                 action.complete({'kind':'graph-materialized'})
-            return result, load_sealed_plan(run.directory,action.action_id,version='v3')
+            return result, load_execution_plan(run.directory,action.action_id)
     if expand:
         with pytest.raises(DataflowError, match='one operator invocation exceeds the parked durable credit window'):
             execute()
@@ -414,7 +390,7 @@ def test_mixed_residency_waits_for_memory_peer_but_rejects_durable_expansion(gra
 
 def test_source_credit_pause_drains_pending_memory_before_original_cut(graph_environment, monkeypatch):
     from demiflow.execution.action_driver.dataflow import DataflowExecution
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
     directory = graph_environment
     spec = _spec(directory)
     spec['prefetch_slots'] = 1
@@ -441,7 +417,7 @@ def test_source_credit_pause_drains_pending_memory_before_original_cut(graph_env
         with run.action({'kind':'materialize','source':{'fixture':'source-idle-pending-memory'}}) as action:
             result=LocalDatasetExecutor(workers=3).materialize_graph(spec)
             action.complete({'kind':'graph-materialized'})
-        bundle=load_sealed_plan(run.directory,action.action_id,version='v3')
+        bundle=load_execution_plan(run.directory,action.action_id)
         commits=run.journal.execution_commits(action.action_id)
     assert observations, 'must exercise real in-flight memory when the source admission window stops'
     assert result['egress_rows']==3 and result['target_rows']=={'left':3,'right':3}
