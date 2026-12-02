@@ -111,11 +111,15 @@ def budgets(root, run_id):
         return dict(db.execute('SELECT name,consumed FROM runtime_budgets'))
 
 
-def make_run(root, server, *, count=2, chain=False, materialize=False, limits=None, max_requests=None):
+def make_run(root, server, *, count=2, chain=False, materialize=False, limits=None, max_requests=None,
+             response_reuse=False):
     pack = definition(server['base'],template='{{ instruction }}')
     pack['prompts']['generate']['model']['timeout_s'] = 5
     options = dict(object_store=str(root/'data'),image_encoding='preserve',io_workers=2,prepare_workers=2,response_workers=2,
         limits=dict(max_images=2,max_image_bytes=4096,max_text_bytes=1024,max_pixels=64,max_total_pixels=128,max_request_bytes=8192,max_response_bytes=8192))
+    if response_reuse:
+        options['response_records'] = dict(reuse=True, max_record_bytes=16384,
+            buffer_bytes=65536, max_pending=2, max_records=count, storage_bytes=1024**2)
     items = [dict(instruction='paint-'+str(i)) for i in range(count)]
     concurrency = 1 if max_requests is not None else 2
     fixed_input = count>128
@@ -260,7 +264,9 @@ def test_actual_forge_generate_read_score_edit_direct_sink(image_workspace_base,
 def test_actual_forge_multibatch_cancel_resume_prefix(image_workspace_base,tmp_path,joint_http,monkeypatch,window):
     root = tmp_path/'workspace';shutil.copytree(image_workspace_base,root)
     logical = root/'data';(logical/'foreign.bin').write_bytes(b'foreign-history')
-    value = make_run(root,joint_http,count=130,materialize=True)
+    # Exact paid-tail reuse is an explicit bounded policy. Default recording
+    # remains absent in the unknown-effect and budget rejection cases below.
+    value = make_run(root,joint_http,count=130,materialize=True,response_reuse=True)
     ready = start_fault(root,value,window,monkeypatch)
     assert ready['fact']['status']==('prepared' if window=='after_prepared' else 'acked')
     assert 128 <= len(joint_http['requests']) <= 130
