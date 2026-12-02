@@ -148,20 +148,41 @@ def run(*,source,target):
     result=data.read_lance(source['uri'], version=source['version'], columns=['case_id']).flat_map(transform).map_batches(batch,batch_size=2,batch_format='rows',concurrency=1,queue_depth=1).materialize()
     return result.write(LanceWriteSpec(target['uri'],mode='create'),mode='create').run()
 '''
-    if not supported:
-        with pytest.raises(ForgeError, match='fixed residency'):
-            custom(root, flow, operators=operators, limits=overrides)
+    # Retain the original four folded-stream boundary obligations independently.
+    # Unified execution admits the actual sealed physical graph instead of
+    # treating that historical topology estimate as a second admission owner.
+    from demiflow.execution.compiler_support.payload_limits import stream_limits
+    from demiflow.execution.seal.plan_facts import operation_facts
+    async def component_batch(values): return values
+    component = data.from_items([{'case_id': 'probe'}]).flat_map(lambda row: [row, row]).map_batches(
+        component_batch, batch_size=2, batch_format='rows', concurrency=1, queue_depth=1)
+    facts = [operation_facts(op) for op in component._plan.operations]
+    declared = limits_with(overrides)
+    adjustable = {'max_row_bytes', 'max_batch_bytes'} - overrides.keys()
+    if supported:
+        legacy = stream_limits(facts, declared, adjustable_fields=adjustable)
+        assert legacy[fixed] == overrides[fixed] and legacy[adjusted] < declared[adjusted]
+    else:
+        with pytest.raises(ValueError, match='fixed residency'):
+            stream_limits(facts, declared, adjustable_fields=adjustable)
         assert not list((root/'data').glob('runs/*/*.lance'))
-        return
+        assert not (root/'data/target.lance').exists()
     prepared = custom(root, flow, operators=operators, limits=overrides)
     _, sealed = runs._load(root, prepared['run_id'])
     caps = sealed['manifest']['limits']
     assert caps[fixed] == overrides[fixed]
-    assert caps[adjusted] < limits_with(overrides)[adjusted]
+    assert caps[adjusted] == declared[adjusted]
     assert caps['max_row_bytes'] <= caps['max_batch_bytes']
     assert caps['memory_bytes'] == limits_with(overrides)['memory_bytes']
     result = execute(root, prepared)
     assert result['status'] == 'succeeded', result
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
+    for action_id in ('action-1', 'action-2'):
+        physical = load_execution_plan(runs.directory(root, prepared['run_id']), action_id)['physical']
+        assert physical.bounds.max_row_bytes == caps['max_row_bytes']
+        assert physical.bounds.max_batch_bytes == caps['max_batch_bytes']
+        assert physical.bounds.max_resident_bytes == caps['memory_bytes']
+        assert physical.residency.simultaneous_groups
     import lance
     source = lance.dataset(str(root/'data/candidates.lance'), version=3).to_table(columns=['case_id']).to_pylist()
     expected = sorted(str(row['case_id'])+suffix for row in source for suffix in ('-a','-b'))
