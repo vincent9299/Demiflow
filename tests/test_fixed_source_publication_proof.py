@@ -44,6 +44,6 @@ def test_unproven_snapshot_fields_never_authorize_exact_publication(tmp_path):
         fixed = thaw_json(snapshot.immutable_identity)
         fixed['query'].update(update)
         assert not exact_scan_rows(replace(snapshot, immutable_identity=fixed))
-    assert not exact_scan_rows(replace(snapshot, finite=False))
-    assert not exact_scan_rows(replace(snapshot, replay='attempt_only'))
+    assert not exact_scan_rows(replace(snapshot, immutable_identity=thaw_json(snapshot.immutable_identity), finite=False))
+    assert not exact_scan_rows(replace(snapshot, immutable_identity=thaw_json(snapshot.immutable_identity), replay='attempt_only'))
     assert not exact_scan_rows(object())
