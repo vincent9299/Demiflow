@@ -14,18 +14,26 @@ from demiflow.execution.pipeline.run_context import RunContext, bind_iteration, 
 @pytest.mark.parametrize('batches,expected', [(False, 1), (True, 2)])
 def test_run_exit_closes_real_partial_consumer_before_unbinding(tmp_path, monkeypatch, batches, expected):
     notifications = []
+    unbound = []
     original = checked._Consumption.consumed
+    original_unbind = RunContext._unbind_execution_executor
+
+    def unbind(context):
+        assert not context._bound_iterators
+        unbound.append(context)
+        return original_unbind(context)
 
     def consumed(action, *, rows=None):
         assert current_run() is run
-        assert run._sdk_executor_scope is not None
+        assert run not in unbound
         notifications.append(rows)
         return original(action, rows=rows)
 
     monkeypatch.setattr(checked._Consumption, 'consumed', consumed)
+    monkeypatch.setattr(RunContext, '_unbind_execution_executor', unbind)
     with RunContext.start(tmp_path / 'run') as run, local_execution(worker_mode='thread'):
         dataset = data.range(7)
-        iterator = (dataset.iter_batches(batch_size=2, batch_format='rows')
+        iterator = (dataset.iter_batches(batch_size=2, batch_format='pyarrow')
                     if batches else dataset.iter_rows())
         assert len(run._bound_iterators) == 1 and run.position == 0
         next(iterator)
