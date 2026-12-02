@@ -22,10 +22,7 @@ if (Path(demiflow.__file__).parent / 'execution/storage/arrow_payload.py').is_fi
     from demiflow.execution.storage.arrow_payload import ArrowBatchCache
 else:
     from demiflow.execution.arrow_payload import ArrowBatchCache
-if (Path(demiflow.__file__).parent / 'execution/seal/sealed_plans.py').is_file():
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
-else:
-    from demiflow.execution.sealed_plans import load_sealed_plan
+from demiflow.execution.seal.sealed_plans import load_execution_plan
 
 
 def committed_rows(run, action_id, fact, sink_id='materialize'):
@@ -33,7 +30,7 @@ def committed_rows(run, action_id, fact, sink_id='materialize'):
     assert fact['action_id'] == action_id and fact['status'] == 'acked'
     receipt = fact['receipts'][sink_id]['data']
     assert 0 <= receipt['rows'] <= 1024
-    bundle = load_sealed_plan(run.directory, action_id, version='v3')
+    bundle = load_execution_plan(run.directory, action_id)
     bounds = bundle['physical'].bounds
     root_ref = ArtifactRef(**receipt['ref'])
     store = RunArtifactStore(root=Path(run.directory) / '.dataflow-store', store_id=root_ref.store_id,
