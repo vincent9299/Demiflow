@@ -15,6 +15,7 @@ def test_real_process_hooks_survive_cleanup_and_preserve_failures(tmp_path, monk
     injected = []
     if phase == 'stale_boot':
         from dataclasses import replace
+        from demiflow.execution.contracts.dataflow_codec import _thaw_json
         from demiflow.execution.hosts.endpoints import _EndpointBase
         accept = _EndpointBase._check_event_identity
         def stale(endpoint, event):
@@ -23,7 +24,7 @@ def test_real_process_hooks_survive_cleanup_and_preserve_failures(tmp_path, monk
             if (event.kind == 'work_released' and not injected and Path(marker).exists()
                     and 'closed' in Path(marker).read_text().splitlines()):
                 injected.append((event.allocation_id, event.boot_id, event.work_id))
-                event = replace(event, boot_id='stale-boot')
+                event = replace(event, boot_id='stale-boot', payload=_thaw_json(event.payload))
             return accept(endpoint, event)
         monkeypatch.setattr(_EndpointBase, '_check_event_identity', stale)
     class Actor:
