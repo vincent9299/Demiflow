@@ -104,15 +104,26 @@ def _validate_seal_marker(marker):
 
 
 def _builtin_node(node):
-    """Only registered platform implementations may omit a user program."""
+    """Only a registered implementation with no declared program is builtin."""
     from ...planning.dataflow_registry import operator_registry, source_registry, terminal_registry
+    from ..contracts.dataflow_kinds import FAMILIES, kind_records
+    config = node.kernel.configuration
+    if node.kind == 'source' or any(key in config for key in ('program', 'reducer_program', 'predict_step')):
+        return False
+    record = kind_records().get(node.kernel.kind)
+    if record is not None:
+        if node.kind == 'transform' and not record.roles.intersection(FAMILIES):
+            return False  # Declaration-only names are not executable builtins.
+        if record.roles & {'instance', 'aggregate'}:
+            return False
+        if 'write' in record.roles and (config.get('target_kind') == 'datasink'
+                                        or config.get('write_selection') is True):
+            return False
     if node.kind == "terminal" and node.kernel.kind == "fixed_dataset":
         return True
-    if node.kernel.kind == "PredictOp" or node.kernel.configuration.get("predict_step") is not None:
-        return False
     table = terminal_registry() if node.kind == "terminal" else (
         source_registry() if node.kind == "relational" else operator_registry())
-    return node.kind != "source" and node.kernel.kind in table
+    return node.kernel.kind in table
 
 
 def _read_bytes(store, ref: ArtifactRef, *, max_bytes: int, media_type: str) -> bytes:
@@ -149,12 +160,8 @@ def _program_value(declaration: ProgramDeclaration):
     raise DataflowError("INVALID_CONTRACT", "ProgramDeclaration has no program body")
 
 
-def _verify_node_program_manifest(node, manifest, *, expected_pin=None):
-    """Check one graph occurrence's program metadata without loading its code."""
-    if type(manifest) is not dict or manifest.get('schema') != PROGRAM_SCHEMA:
-        raise DataflowError('CORRUPT_ARTIFACT', 'Unsupported node program manifest')
-    if manifest.get('occurrence_id') != node.occurrence_id:
-        raise DataflowError('CORRUPT_ARTIFACT', 'Program manifest belongs to another occurrence')
+def _node_program_kind(node):
+    """The same occurrence kind governs cold declarations and sealed metadata."""
     kernel = getattr(node, 'kernel', None)
     if kernel is None:
         kind = 'callable'  # Training declarations carry the same CallableSpec.
@@ -168,8 +175,21 @@ def _verify_node_program_manifest(node, manifest, *, expected_pin=None):
         kind = 'sink'
     else:
         kind = 'callable'
+    return kind
+
+
+def _verify_node_program_manifest(node, manifest, *, expected_pin=None):
+    """Check one graph occurrence's program metadata without loading its code."""
+    if type(manifest) is not dict or manifest.get('schema') != PROGRAM_SCHEMA:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Unsupported node program manifest')
+    if manifest.get('occurrence_id') != node.occurrence_id:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Program manifest belongs to another occurrence')
+    kernel = getattr(node, 'kernel', None)
+    kind = _node_program_kind(node)
     if manifest.get('kind') != kind or type(manifest.get('code_identity')) is not dict:
         raise DataflowError('CORRUPT_ARTIFACT', 'Program kind differs from its sealed occurrence')
+    if getattr(node, 'kind', None) in {'transform', 'relational'} and _builtin_node(node):
+        raise DataflowError('CORRUPT_ARTIFACT', 'Builtin occurrence has an unexpected program artifact')
     if kernel is not None and kernel.kind == 'WriteOp' and kind == 'callable':
         # A selected write seals the original predicate adapter, while its target
         # remains cold constructor data. This does not admit arbitrary callables
@@ -297,11 +317,46 @@ def stage_dataflow_programs(compiled: CompiledDataflow, *, action: RunAction,
         if declaration.occurrence_id in declarations:
             raise DataflowError("INVALID_CONTRACT", "Duplicate program declaration occurrence")
         declarations[declaration.occurrence_id] = declaration
+    members = {node.occurrence_id: node for node in (*graph.nodes, *graph.jobs)}
+    if declarations.keys() - members.keys():
+        raise DataflowError('INVALID_CONTRACT', 'Program declaration names a foreign occurrence')
+    # Close the whole declaration set before serializing any shared or private
+    # payload. Registry membership is never evidence that a user program exists.
+    for node in members.values():
+        declaration = declarations.get(node.occurrence_id)
+        if (declaration is not None and getattr(node, 'kind', None) in {'transform', 'relational'}
+                and _builtin_node(node)):
+            raise DataflowError('INVALID_CONTRACT', 'Builtin occurrence has an unexpected program declaration')
+        if declaration is not None and _program_kind(declaration) != _node_program_kind(node):
+            raise DataflowError('INVALID_CONTRACT', 'Program declaration kind differs from its occurrence')
+        if node.program_ref is not None:
+            if not store.inspect(node.program_ref):
+                raise DataflowError('CORRUPT_ARTIFACT', 'Declared program artifact is absent')
+            manifest = _read_json(store, node.program_ref, max_bytes=bounds.max_control_bytes,
+                                  media_type=PROGRAM_MEDIA)
+            _verify_node_program_manifest(node, manifest)
+            if declaration is not None:
+                value, kind = _program_value(declaration), _program_kind(declaration)
+                if kind == 'source':
+                    from demiflow.execution.sources.literal_source import literal_reference
+                    literal = literal_reference(value, bounds)
+                    value = literal if literal is not None else value
+                if not _matches_original_program(kind, value, manifest['code_identity']):
+                    raise DataflowError('CODE_MISMATCH', 'Program declaration differs from its original artifact')
+        elif declaration is None and (node in graph.jobs or not _builtin_node(node)):
+            raise DataflowError('INVALID_CONTRACT',
+                                'Executable node has no program declaration: ' + node.occurrence_id)
     from demiflow.execution.contracts.dataflow import shared_binding
+    for node in graph.nodes:
+        binding = shared_binding(node.kernel.configuration, node.occurrence_id)
+        if binding is not None and node.program_ref is None:
+            if any(occ not in declarations or members[occ].program_ref is not None
+                   for occ in binding['members']):
+                raise DataflowError('INVALID_CONTRACT', 'Shared program declarations require one complete unstaged group')
     shared_payloads = {}
     for node in graph.nodes:
         binding = shared_binding(node.kernel.configuration, node.occurrence_id)
-        if binding is None or binding['owner'] in shared_payloads:
+        if node.program_ref is not None or binding is None or binding['owner'] in shared_payloads:
             continue
         from demiflow.execution.seal.program_pickle import stage_payload
         from .business_sources import business_sources, source_identity, stage_sources, MAX_SOURCES
@@ -324,11 +379,6 @@ def stage_dataflow_programs(compiled: CompiledDataflow, *, action: RunAction,
         and n.kernel.configuration.get('execution') == 'thread' for n in graph.nodes)
     for node in graph.nodes:
         if node.program_ref is not None:
-            if not store.inspect(node.program_ref):
-                raise DataflowError("CORRUPT_ARTIFACT", "Declared program artifact is absent")
-            manifest = _read_json(store, node.program_ref, max_bytes=bounds.max_control_bytes,
-                                  media_type=PROGRAM_MEDIA)
-            _verify_node_program_manifest(node, manifest)
             nodes.append(node)
             continue
         declaration = declarations.get(node.occurrence_id)
@@ -365,6 +415,7 @@ def stage_dataflow_programs(compiled: CompiledDataflow, *, action: RunAction,
             live_binding=owner(action) if eligible else None, force_live=force_live,
             shared_payload=shared_payloads.get(config.get("shared_actor", {}).get("owner")))
         manifest = _read_json(store, ref, max_bytes=bounds.max_control_bytes, media_type=PROGRAM_MEDIA)
+        _verify_node_program_manifest(node, manifest)
         if 'thread_attempt' in manifest:
             from ...planning.dataflow_compile import _plain
             configuration = {**_plain(config), 'thread_attempt': True}
@@ -382,6 +433,9 @@ def stage_dataflow_programs(compiled: CompiledDataflow, *, action: RunAction,
         nodes.append(replace(node, program_ref=ref))
     jobs = []
     for job in graph.jobs:
+        if job.program_ref is not None:
+            jobs.append(job)
+            continue
         declaration = declarations.get(job.occurrence_id)
         if declaration is None or declaration.callable_spec is None:
             raise DataflowError("INVALID_CONTRACT", "fit requires an original trainer declaration")
@@ -641,10 +695,6 @@ def seal_dataflow(action: RunAction, graph: DataflowGraph, physical: PhysicalDat
     existing = context.journal.source_binding(action.action_id + _SEAL_KEY)
     if existing is not None:
         _validate_seal_marker(existing)
-    graph_raw = encode_wire(graph, type_name="DataflowGraph", bounds=bounds)
-    physical_raw = encode_wire(physical, type_name="PhysicalDataflow", bounds=bounds)
-    logical_ref = store.put(iter([graph_raw]), max_bytes=bounds.max_control_bytes, media_type=GRAPH_MEDIA)
-    physical_ref = store.put(iter([physical_raw]), max_bytes=bounds.max_control_bytes, media_type=PHYSICAL_MEDIA)
     programs, code_pin = [], {}
     for node in (*graph.nodes, *graph.jobs):
         if node.program_ref is None:
@@ -659,6 +709,10 @@ def seal_dataflow(action: RunAction, graph: DataflowGraph, physical: PhysicalDat
         _verify_node_program_manifest(node, manifest)
         programs.append(node.program_ref)
         code_pin[node.occurrence_id] = manifest["code_identity"]
+    graph_raw = encode_wire(graph, type_name="DataflowGraph", bounds=bounds)
+    physical_raw = encode_wire(physical, type_name="PhysicalDataflow", bounds=bounds)
+    logical_ref = store.put(iter([graph_raw]), max_bytes=bounds.max_control_bytes, media_type=GRAPH_MEDIA)
+    physical_ref = store.put(iter([physical_raw]), max_bytes=bounds.max_control_bytes, media_type=PHYSICAL_MEDIA)
     code_pin_raw = document({"schema": CODE_PIN_SCHEMA, "action_id": action.action_id,
                              "platform_revision": context.journal.recovery_identity()["platform_revision"],
                              "programs": code_pin}, bounds.max_control_bytes)
@@ -988,8 +1042,9 @@ def _verify_sealed_membership(sealed, action_id, graph, physical, store, bounds)
         raise DataflowError("CORRUPT_ARTIFACT", "Sealed graph identity differs")
     if physical.dag_id != graph.dag_id or physical.plan_id != compute_physical_digest(physical):
         raise DataflowError("CORRUPT_ARTIFACT", "Sealed physical identity differs")
-    if any(job.program_ref is None for job in graph.jobs):
-        raise DataflowError("CODE_MISMATCH", "training job lacks its sealed trainer")
+    if any(node.program_ref is None and (node in graph.jobs or not _builtin_node(node))
+           for node in (*graph.nodes, *graph.jobs)):
+        raise DataflowError('CODE_MISMATCH', 'Executable occurrence lacks its sealed program')
     programs = tuple(node.program_ref for node in (*graph.nodes, *graph.jobs) if node.program_ref is not None)
     if programs != sealed.programs or physical.constants_ref != sealed.constants_ref:
         raise DataflowError("CORRUPT_ARTIFACT", "Sealed program/constants membership differs")

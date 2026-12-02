@@ -6,6 +6,7 @@ import json
 import pytest
 
 from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.dataflow import thaw_json
 from demiflow.execution.contracts.recovery_contract import document
 from demiflow.execution.seal import plan as seal
 from test_runtime_v3_d import ACTION, env, compile_programs, current_program_bounds, _stage_graph
@@ -18,6 +19,153 @@ def prepared(env):
     physical=make_physical(ACTION,compiled.graph,env.store,bounds=bounds)
     graph=_stage_graph(env.action,compiled,env.store,bounds=bounds)
     return graph,physical,bounds
+
+
+def test_staging_refuses_missing_compiled_user_program(env):
+    bounds = current_program_bounds(env.action)
+    compiled = compile_programs(env.action, bounds=bounds)
+    node = next(n for n in compiled.graph.nodes if n.kind == 'transform')
+    assert node.kernel.configuration['program'] == node.occurrence_id
+    incomplete = replace(compiled, declarations=tuple(
+        d for d in compiled.declarations if d.occurrence_id != node.occurrence_id))
+    with pytest.raises(DataflowError, match='program declaration'):
+        _stage_graph(env.action, incomplete, env.store, bounds=bounds)
+
+
+@pytest.mark.parametrize('damage', ['missing', 'foreign', 'duplicate', 'wrong_kind', 'builtin'])
+def test_declaration_membership_is_closed_before_any_payload_staging(env, monkeypatch, damage):
+    bounds = current_program_bounds(env.action)
+    compiled = compile_programs(env.action, bounds=bounds)
+    source, program = compiled.declarations
+    if damage == 'missing':
+        declarations = (source,)
+    elif damage == 'foreign':
+        declarations = (*compiled.declarations, replace(program, occurrence_id='f' * 64,
+                                                        code_identity=thaw_json(program.code_identity)))
+    elif damage == 'duplicate':
+        declarations = (*compiled.declarations, program)
+    elif damage == 'wrong_kind':
+        declarations = (source, replace(source, occurrence_id=program.occurrence_id))
+    else:
+        from demiflow.data.plan import SelectColumnsOp
+        target = next(n for n in compiled.graph.nodes if n.kind == 'transform')
+        from demiflow.planning.dataflow_compile import compile_kernel_spec
+        kernel = compile_kernel_spec(SelectColumnsOp(('x',)), program_ref=None, bounds=bounds)
+        altered = replace(target, kernel=kernel)
+        compiled = replace(compiled, graph=replace(compiled.graph,
+            nodes=tuple(altered if n is target else n for n in compiled.graph.nodes)))
+        declarations = compiled.declarations
+    monkeypatch.setattr(seal, '_stage_one_program', lambda *a, **k: pytest.fail('staged before membership validation'))
+    from demiflow.execution.seal import program_pickle
+    monkeypatch.setattr(program_pickle, 'stage_payload', lambda *a, **k: pytest.fail('serialized before membership validation'))
+    with pytest.raises(DataflowError) as failure:
+        _stage_graph(env.action, replace(compiled, declarations=declarations), env.store, bounds=bounds)
+    assert failure.value.code == 'INVALID_CONTRACT'
+
+
+def _compile_declaration_case(env, variant):
+    from demiflow import data
+    from demiflow.data.aggregate import Count
+    from demiflow.execution.contracts.dataflow import ActionRequest, ActionExecutionInputs
+    from demiflow.planning.dataflow_compile import lower_action
+    from test_graph_custom_write import Callback
+    from test_training_dataflow_plan import recipe
+    from demiflow.lance.model import LanceWriteSpec
+    import pyarrow as pa
+    ds = data.from_items([{'x': 'sample'}])
+    if variant == 'map_batches':
+        ds = ds.map_batches(_identity_batch, batch_size=1)
+    elif variant == 'aggregate':
+        ds = ds.aggregate(Count())
+    elif variant == 'reduce':
+        ds = ds.reduce_by_key('x', _reduce_row)
+    elif variant == 'datasink':
+        ds = ds.write(Callback(env.run_dir / 'never-written'), mode='write')
+    elif variant in ('native_write', 'selected_write'):
+        ds = ds.write(LanceWriteSpec(str(env.run_dir / 'never-created.lance'),
+            mode='create', schema=pa.schema([('x', pa.string())])), mode='create',
+            when=_select_row if variant == 'selected_write' else None)
+    elif variant == 'training':
+        ds = ds.map_batches(ds.fit(recipe=recipe()).select(steps=[2]))
+    elif variant == 'builtin':
+        ds = ds.select_columns(['x']).limit(1)
+    elif variant == 'shared':
+        from test_dataflow_shared_actor import Counter
+        actor = Counter(env.run_dir / 'never-started')
+        ds = ds.map(actor).map(actor)
+    bounds = current_program_bounds(env.action)
+    request = ActionRequest('take', ds._source, ds._plan, {'limit': 1}, None, (), 'local',
+                            env.action, ActionExecutionInputs())
+    return lower_action(request, bounds=bounds), bounds
+
+
+def _identity_batch(batch):
+    return batch
+
+
+def _reduce_row(state, row):
+    return row
+
+
+def _select_row(row):
+    return True
+
+
+@pytest.mark.parametrize('variant', ['map_batches', 'aggregate', 'reduce', 'datasink',
+                                    'selected_write', 'training', 'native_write', 'builtin', 'source', 'shared'])
+def test_actual_compiled_program_requirements_and_builtin_exceptions(env, monkeypatch, variant):
+    compiled, bounds = _compile_declaration_case(env, variant)
+    # Every emitted declaration is necessary, including sources and trainers;
+    # no user factory, reducer or writer is executed while checking membership.
+    with monkeypatch.context() as guard:
+        guard.setattr(seal, '_stage_one_program', lambda *a, **k: pytest.fail('staged incomplete declaration set'))
+        for removed in compiled.declarations:
+            incomplete = replace(compiled, declarations=tuple(d for d in compiled.declarations if d is not removed))
+            with pytest.raises(DataflowError, match='program declaration'):
+                _stage_graph(env.action, incomplete, env.store, bounds=bounds)
+    staged = _stage_graph(env.action, compiled, env.store, bounds=bounds)
+    assert {n.occurrence_id for n in (*staged.nodes, *staged.jobs) if n.program_ref is not None} == {
+        d.occurrence_id for d in compiled.declarations}
+    # Restaging already authenticated artifacts preserves exact references and
+    # also works with no process-local declarations (including fit jobs).
+    assert _stage_graph(env.action, replace(compiled, graph=staged), env.store, bounds=bounds) == staged
+    assert _stage_graph(env.action, replace(compiled, graph=staged, declarations=()), env.store, bounds=bounds) == staged
+    assert not (env.run_dir / 'never-written').exists()
+    assert not (env.run_dir / 'never-created.lance').exists()
+
+
+def test_staged_program_cannot_silently_discard_a_conflicting_declaration(env):
+    from demiflow.data.plan import CallableSpec
+    bounds = current_program_bounds(env.action)
+    compiled = compile_programs(env.action, bounds=bounds)
+    staged = _stage_graph(env.action, compiled, env.store, bounds=bounds)
+    declarations = tuple(replace(d, callable_spec=CallableSpec.create(_select_row), code_identity=thaw_json(d.code_identity))
+                         if d.callable_spec is not None else d for d in compiled.declarations)
+    with pytest.raises(DataflowError, match='original artifact') as failure:
+        _stage_graph(env.action, replace(compiled, graph=staged, declarations=declarations), env.store, bounds=bounds)
+    assert failure.value.code == 'CODE_MISMATCH'
+
+
+def test_missing_dynamic_program_is_refused_by_seal_and_assignment_load(env, monkeypatch):
+    from demiflow.execution.contracts.dataflow_codec import encode_wire
+    graph, physical, bounds = prepared(env)
+    sealed = seal.seal_dataflow(env.action, graph, physical, store=env.store)
+    removed = next(n for n in graph.nodes if n.kind == 'transform')
+    altered = replace(graph, nodes=tuple(replace(n, program_ref=None) if n is removed else n for n in graph.nodes))
+    with monkeypatch.context() as guard:
+        guard.setattr(env.store, 'put', lambda *a, **k: pytest.fail('wrote incomplete plan'))
+        with pytest.raises(DataflowError, match='program artifact'):
+            seal.seal_dataflow(env.action, altered, physical, store=env.store)
+    logical_ref = env.store.put([encode_wire(altered, type_name='DataflowGraph', bounds=bounds)],
+        max_bytes=bounds.max_control_bytes, media_type=seal.GRAPH_MEDIA)
+    pin_ref = replace_document(env.store, sealed.code_pin_ref, bounds,
+        lambda value: value['programs'].pop(removed.occurrence_id))
+    forged = replace(sealed, logical_ref=logical_ref, code_pin_ref=pin_ref,
+                     programs=tuple(ref for ref in sealed.programs if ref != removed.program_ref))
+    from demiflow.execution.seal import program_pickle
+    monkeypatch.setattr(program_pickle, 'load_payload', lambda *a, **k: pytest.fail('loaded incomplete program set'))
+    with pytest.raises(DataflowError, match='sealed program'):
+        seal.load_sealed_dataflow(forged, action_id=ACTION, store=env.store, bounds=bounds)
 
 
 def replace_document(store,ref,bounds,change):
