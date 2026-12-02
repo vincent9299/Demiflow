@@ -117,6 +117,7 @@ def test_failed_socket_send_keeps_the_sibling_reply_until_its_original_delivery(
         driver = DataflowExecution.__new__(DataflowExecution)
         driver._services = SimpleNamespace(journal_service=service)
         driver._bounds = env.bounds
+        driver._control_residency = None
         driver._polled_events = deque()
         driver._update_checkpoint_wait_clock = lambda: None
         driver._endpoints = {}

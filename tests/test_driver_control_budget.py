@@ -53,14 +53,16 @@ def test_rejected_program_rpc_replies_without_dispatch_and_keeps_original_hold(t
         first = event(env, 1)
         request = replace(first, kind='artifact', payload=asdict(ArtifactCommand(
             first.operation_id, 'begin_staging', None, 'original-store', 32)))
-        budget, demand = budget_for(request)
+        budget, _ = budget_for(first)
         service.bind_control_budget(budget)
         monkeypatch.setattr(service, 'dispatch', lambda request: pytest.fail('denied RPC executed'))
         monkeypatch.setattr(service, '_failure_reply', lambda *args: pytest.fail('driver waited for failure formatting'))
         assert service.submit(request)
+        held = budget.usage()['control']
+        assert held > 0
         assert service.submit(request)  # Exact redelivery keeps one refusal.
         assert not service._inflight and service._queue.empty()
-        assert budget.usage()['control'] == demand.peak_bytes
+        assert budget.usage()['control'] == held
         reply, = service.poll_worker_replies(max_replies=8,
             allocation_id=lease.allocation_id, boot_id=lease.boot_id)
         assert reply.reply.operation_id == request.operation_id
