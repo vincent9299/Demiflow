@@ -2,7 +2,7 @@
 from dataclasses import replace
 from collections.abc import Mapping
 
-from demiflow.execution.contracts.dataflow import Distribution
+from demiflow.execution.contracts.dataflow import Distribution, REF_CARRIER
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.distribution import SCHEMA, HASH_FUNCTION
 
@@ -150,20 +150,26 @@ def bind_layouts(graph, stages, exchanges, *, optimize=False, seal_windows=True)
             output_distributions={occ: outputs[occ] for occ in stage.occurrences}))
     owners = {occ: stage for stage in bound for occ in stage.occurrences}
     edges = {edge.edge_id: edge for edge in graph.edges}
+    nodes = {node.occurrence_id: node for node in graph.nodes}
     if not seal_windows:
         # Placement first solves the minimum working sets, then assigns the
         # remaining original grant. Preserve declared channel ceilings until
         # those endpoint windows are final; a temporary floor is not a limit.
         return tuple(bound), tuple(replace(edge, distribution=routed[edge.edge_id])
                                    for edge in selected)
-    # The channel window is part of each endpoint's same work grant. Seal
-    # this common ceiling, rather than letting each Worker clamp it differently
-    # and later compare its completion against a larger run-wide window.
+    # Inline payloads occupy each endpoint's work grant. A compiler-sealed
+    # reference-only edge carries a bounded document instead: its logical
+    # payload credit must retain the original channel ceiling. Actual document
+    # encoding and PeerBuffers still use the endpoint's unchanged work grant.
     channels = []
     for edge in selected:
         logical = edges[edge.edge_id]
-        window = min(edge.credit_bytes, owners[logical.producer].work_buffer_bytes,
-                     owners[logical.consumer].work_buffer_bytes)
+        references = (edge.routing in {'forward', 'rebalance', 'broadcast'}
+            and nodes[logical.producer].kernel.configuration.get('output_carrier') == REF_CARRIER
+            and nodes[logical.consumer].kernel.configuration.get('input_carrier') == REF_CARRIER)
+        window = edge.credit_bytes if references else min(
+            edge.credit_bytes, owners[logical.producer].work_buffer_bytes,
+            owners[logical.consumer].work_buffer_bytes)
         channels.append(replace(edge, distribution=routed[edge.edge_id], credit_bytes=window))
     return tuple(bound), tuple(channels)
 

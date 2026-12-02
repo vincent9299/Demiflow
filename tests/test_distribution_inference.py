@@ -154,3 +154,53 @@ def test_redundant_hash_exchange_keeps_distribution_and_required_transport():
     assert selected[1].distribution.partitions == selected[1].consumer_partitions
     _, unchanged, _ = infer_layouts(graph, stages, channels, optimize=False)
     assert routed[selected[1].edge_id] == unchanged[selected[1].edge_id]
+
+
+def test_stored_join_write_plan_keeps_logical_credit_and_physical_workspace_separate(tmp_path):
+    from demiflow.execution import RunContext
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
+    from demiflow.execution.action_driver.services import make_driver_services
+    from demiflow.execution.contracts.dataflow import REF_CARRIER
+    from demiflow.execution.executors.dataflow_api import make_action_request
+    from demiflow.lance.model import LanceWriteSpec
+    from demiflow.planning.dataflow_place import plan_exchanges
+    from demiflow.planning.dataflow_policy import resolve_runtime_policy
+    from test_runtime_v3_real_seams import PreparationOnly
+
+    dataset = data.from_items([{'k': 1, 'value': b'payload'}]).join(
+        data.from_items([{'k': 1, 'tag': 'a'}]), on='k', how='left')
+    dataset = dataset.write(LanceWriteSpec(str(tmp_path / 'out.lance'), mode='create'), mode='create')
+    with pytest.raises(PreparationOnly), RunContext.start(tmp_path / 'run', limits={
+            'memory_bytes': 64 * 1024**2, 'max_row_bytes': 16 * 1024**2,
+            'max_batch_bytes': 32 * 1024**2}) as run:
+        request = make_action_request(dataset._executor, dataset._source, dataset._plan,
+                                      kind='run', arguments={})
+        policy, bounds = resolve_runtime_policy({'fusion': False}, run.limits, provider='local')
+        execution = DataflowExecution(request, services=make_driver_services(
+            request.action, policy=policy, bounds=bounds))
+        try:
+            execution.prepare()
+            graph, physical = execution._graph, execution._physical
+            nodes = {node.occurrence_id: node for node in graph.nodes}
+            owners = {occ: stage for stage in physical.stages for occ in stage.occurrences}
+            logical = {edge.edge_id: edge for edge in graph.edges}
+            _, original = plan_exchanges(graph, physical.stages, policy=physical.policy,
+                                         bounds=physical.bounds, seal_windows=False)
+            original = {edge.edge_id: edge for edge in original}
+            reference_edges = []
+            for edge in physical.exchanges:
+                link = logical[edge.edge_id]
+                producer, consumer = nodes[link.producer], nodes[link.consumer]
+                if (producer.kernel.configuration.get('output_carrier') == REF_CARRIER
+                        and consumer.kernel.configuration.get('input_carrier') == REF_CARRIER):
+                    reference_edges.append(edge)
+                    assert edge.credit_bytes == original[edge.edge_id].credit_bytes
+                    assert edge.credit_bytes > owners[link.consumer].work_buffer_bytes
+                else:
+                    assert edge.credit_bytes <= min(owners[link.producer].work_buffer_bytes,
+                                                    owners[link.consumer].work_buffer_bytes)
+            assert len(reference_edges) == 2  # Original join → WriteOp → run.
+            assert physical.bounds.max_resident_bytes == 64 * 1024**2
+        finally:
+            execution.close()
+        raise PreparationOnly()
