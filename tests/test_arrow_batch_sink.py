@@ -1,9 +1,12 @@
+from _publication_consumer_fixtures import consume_lance, write_facts
+from demiflow.lance.model import LanceWriteSpec
 from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import lance
 import pyarrow as pa
 import pytest
 from demiflow import data
 from demiflow.execution.journal.run_journal import RunJournal
+from demiflow.execution import RunContext
 
 
 @pytest.mark.parametrize('mode', ['thread', 'process'])
@@ -21,9 +24,9 @@ def test_arrow_sink_preserves_exact_scan_global_batches_and_nested_values(tmp_pa
         result = batch.append_column('batch_n', values)
         yield result.slice(0, 1).to_batches()[0]
         yield result.slice(1)
-    with _local_execution(workers=2, worker_mode=mode, batch_rows=3, temp_directory=str(tmp_path)) as session:
-        data.read_lance(source, version=1, filter='false' if empty else 'id >= 1', limit=6, batch_size=2).map_batches(
-            callback, batch_format='pyarrow', fn_kwargs={'factor': 2}).write_lance(target, mode='create', schema=output_schema)
+    with RunContext.start(tmp_path/'run') as run, _local_execution(workers=2, worker_mode=mode, batch_rows=3, temp_directory=str(tmp_path)) as session:
+        consume_lance(data.read_lance(source, version=1, filter='false' if empty else 'id >= 1', limit=6, batch_size=2).map_batches(
+            callback, batch_format='pyarrow', fn_kwargs={'factor': 2}), LanceWriteSpec(target, mode='create', schema=output_schema))
         journal = RunJournal(session.run_ref.directory)
         assert journal.execution_commits('action-1')[-1]['status'] == 'acked'
     assert journal.execution_status()['status'] == 'succeeded'
@@ -51,18 +54,15 @@ def test_arrow_callback_failure_does_not_publish_or_retry(tmp_path):
     # Catching the callback locally must not turn its incomplete action into a
     # successful enclosing native run. Preserve both failure boundaries.
     with pytest.raises(RecoveryContractError, match='unconfirmed actions'):
-        with _local_execution(workers=1, worker_mode='thread', temp_directory=str(tmp_path)) as session:
+        with RunContext.start(tmp_path/'run') as run, _local_execution(workers=1, worker_mode='thread', temp_directory=str(tmp_path)) as session:
             with pytest.raises(ValueError, match='deliberate callback failure'):
-                data.read_lance(source, version=1).map_batches(fail, batch_size=2, batch_format='pyarrow').write_lance(
-                    target, mode='overwrite', expected_version=1, schema=table.schema)
+                consume_lance(data.read_lance(source, version=1).map_batches(fail, batch_size=2, batch_format='pyarrow'), LanceWriteSpec(target, mode='overwrite', expected_version=1, schema=table.schema))
             journal = RunJournal(session.run_ref.directory)
             # A confirmed input prefix may be checkpointed without publishing
             # any Lance version. The failed callback cannot seal a final sink.
-            for commit in journal.execution_commits('action-1'):
-                sink = commit['prepared']['sinks']['write_lance']
-                assert sink['manifest']['final'] is False
-                assert sink['native'] is None
-                assert sink['rows'] == 0
+            assert write_facts(journal) == ()
+            assert all('lance' not in fact['receipts']
+                       for fact in journal.execution_commits('action-1'))
             assert journal.execution_action('action-1')['result'] is None
     assert RunJournal(session.run_ref.directory).execution_status()['status'] == 'failed'
     assert calls.read_text().splitlines() == ['1', '3']
@@ -117,9 +117,8 @@ def test_v3_public_arrow_batches_cross_fragments_without_row_conversions(tmp_pat
 
     with _local_execution(workers=2, worker_mode='thread', partitions=2,
                               batch_rows=6, temp_directory=str(tmp_path)):
-        receipt = data.read_lance(source, version=1, columns=['id', 'blob'], batch_size=3).map_batches(
-            expand, batch_size=6, batch_format='pyarrow', zero_copy_batch=zero_copy).write_lance(
-            target, mode='create', schema=projection.schema if declared else None, return_receipt=True)
+        receipt = consume_lance(data.read_lance(source, version=1, columns=['id', 'blob'], batch_size=3).map_batches(
+            expand, batch_size=6, batch_format='pyarrow', zero_copy_batch=zero_copy), LanceWriteSpec(target, mode='create', schema=projection.schema if declared else None))
     assert calls.read_text().splitlines() == ['(0, 6)', '(6, 6)', '(12, 5)']
     assert receipt.committed_version == 1 and receipt.written_rows == 20
     order = [0, 1, 2, 3, 4, 5, 5, 6, 7, 8, 9, 10, 11, 11, 12, 13, 14, 15, 16, 16]
@@ -148,8 +147,8 @@ def test_mapped_arrow_refuses_oversized_output_without_lance_publication(tmp_pat
 
     with pytest.raises(DataflowError) as raised:
         with RunContext.start(tmp_path / 'run', limits={'max_row_bytes': 4096}), _local_execution():
-            data.read_lance(source, version=1).map_batches(
-                too_large, batch_size=2, batch_format='pyarrow').write_lance(target, mode='create', schema=schema)
+            consume_lance(data.read_lance(source, version=1).map_batches(
+                too_large, batch_size=2, batch_format='pyarrow'), LanceWriteSpec(target, mode='create', schema=schema))
     assert raised.value.code == 'BUDGET_EXCEEDED'
     assert not (tmp_path / 'target' / '_versions').exists()
 

@@ -904,6 +904,8 @@ class _Capture:
         if definition is None:
             raise _error("UNSUPPORTED_CAPABILITY", "terminal kind is not registered: " + request.kind)
         semantic = {"kind": request.kind, "arguments": _plain(request.arguments)}
+        from .dataflow_budget import bind_write_carriers
+        bind_write_carriers(request, self.nodes, self.edges, producer, bounds=self.bounds)
         budget = terminal_budget(request, self.nodes, producer, bounds=self.bounds, semantic=semantic)
         configuration = budget.configuration
         kernel = KernelSpec(

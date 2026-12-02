@@ -142,9 +142,71 @@ def relational_profile(kind, source, bounds):
     return profile, reducer_memory
 
 
+def bind_write_carriers(request, nodes, edges, producer, *, bounds):
+    """Carry existing Records through a final, unmodified ordinary write.
+
+    The target's existing phased publication contract owns hydration. These
+    qualifications concern the compiled graph, never a concrete target class.
+    """
+    from ..execution.contracts.dataflow import REF_CARRIER, MIN_TERMINAL_INDEX, thaw_json
+    from ..execution.scheduler.dataflow_publication_budget import FIELD, PHASE_SCHEMA
+
+    write = nodes[producer].kernel
+    if (request.kind != 'run' or write.kind != 'WriteOp' or write.state != 'none'
+            or write.configuration.get('write_selection') or write.configuration.get('output_ref')
+            or write.configuration.get('commit_scope') != 'whole'
+            or write.configuration.get(FIELD, {}).get('schema') != PHASE_SCHEMA):
+        return
+    parents = [a for a, _, b, _ in edges if b == producer]
+    if len(parents) != 1:
+        return
+    parent = parents[0]
+    source = nodes[parent].kernel
+    if sum(a == parent for a, _, _, _ in edges) != 1:
+        return
+    carrier = None
+    if (source.kind == 'MapBatchesOp' and source.configuration.get('batch_format') == 'pyarrow'
+            and all(i in (parent, producer) or n.kind == 'source' for i, n in enumerate(nodes))):
+        carrier = 'mapped_arrow.v1'
+    control = max(1, min(bounds.max_control_bytes, bounds.max_resident_bytes // 8))
+    if (source.kind == 'join' and source.effect == 'pure' and source.inputs
+            and all(port.requirement == 'finite_complete' for port in source.inputs)
+            and sum(n.kind == 'relational' for n in nodes) == 1
+            and source.profile.requests['memory_bytes'] + bounds.max_batch_bytes + bounds.max_row_bytes
+                > bounds.max_resident_bytes - control):
+        carrier = REF_CARRIER
+        memory = min(source.profile.requests['memory_bytes'], bounds.max_resident_bytes - control)
+        nodes[parent] = replace(nodes[parent], kernel=replace(source,
+            configuration={**thaw_json(source.configuration), 'output_carrier': carrier},
+            profile=replace(source.profile, requests={**source.profile.requests, 'memory_bytes': memory})))
+    if carrier is None:
+        return
+    config = {**thaw_json(write.configuration), 'input_carrier': carrier, 'output_carrier': carrier}
+    if carrier == REF_CARRIER:
+        metadata = min(bounds.max_state_bytes, max(MIN_TERMINAL_INDEX, bounds.max_resident_bytes // 128))
+        payload = min(128 * 1024, max(4096, bounds.max_resident_bytes // 64))
+        memory = metadata + payload
+        # This worker spools and forwards references. The unchanged publication
+        # grant accounts actual payload decoding and native writer copies.
+        config['codec_min_bytes'] = memory
+        write = replace(write, profile=replace(write.profile,
+            requests={**write.profile.requests, 'memory_bytes': memory}))
+    nodes[producer] = replace(nodes[producer], kernel=replace(write, configuration=config))
+
+
 def terminal_budget(request, nodes, producer, *, bounds, semantic):
     """Generic consuming-terminal workspace; explicit writes are ordinary kernels."""
     from demiflow.execution.contracts.dataflow import MIN_TERMINAL_INDEX, MIN_TERMINAL_WORKSPACE
+    from demiflow.execution.contracts.dataflow import REF_CARRIER
+    carrier = nodes[producer].kernel.configuration.get('output_carrier')
+    if request.kind == 'run' and carrier == REF_CARRIER:
+        metadata = min(bounds.max_state_bytes, max(MIN_TERMINAL_INDEX, bounds.max_resident_bytes // 128))
+        payload = min(128 * 1024, max(4096, bounds.max_resident_bytes // 64))
+        profile = default_profile(None, bounds=bounds)
+        profile = replace(profile, requests={**profile.requests, 'memory_bytes': metadata + payload})
+        config = {**semantic, 'input_carrier': carrier,
+                  'terminal_memory': {'payload_bytes': payload, 'metadata_bytes': metadata, 'carrier': carrier}}
+        return TerminalBudget(config, profile, False, None, None)
     # The first terminal block and its first forest root occupy 3 KiB
     # while the input/output payload is still resident. Seal both windows
     # into the original profile; do not borrow half of that payload grant.
@@ -167,6 +229,8 @@ def terminal_budget(request, nodes, producer, *, bounds, semantic):
     profile = default_profile(None, bounds=bounds)
     profile = replace(profile, requests={**profile.requests, "memory_bytes": payload + metadata})
     configuration = {**semantic, "terminal_memory": {"payload_bytes": payload, "metadata_bytes": metadata}}
+    if request.kind == 'run' and carrier == 'mapped_arrow.v1':
+        configuration['input_carrier'] = carrier
     bounded_workspace = False
     if payload + metadata > bounds.max_resident_bytes - control:
         # Keep the original row contract. The terminal already measures codec,

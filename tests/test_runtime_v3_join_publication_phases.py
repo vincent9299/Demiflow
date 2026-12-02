@@ -1,4 +1,6 @@
 """Real stored join rows, original finite ACK/exit and native publication."""
+from _publication_consumer_fixtures import consume_lance, write_facts
+from demiflow.lance.model import LanceWriteSpec
 from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import asdict
 import json
@@ -29,8 +31,7 @@ def _execution(memory):
 
 
 def _write(target, rows, right, *, schema=None):
-    return data.from_items(rows).join(data.from_items(right), on='k', how='left').write_lance(
-        str(target), mode='create', schema=schema, return_receipt=True)
+    return consume_lance(data.from_items(rows).join(data.from_items(right), on='k', how='left'), LanceWriteSpec(str(target), mode='create', schema=schema))
 
 
 def _assert_physical_publication(execution, observations):

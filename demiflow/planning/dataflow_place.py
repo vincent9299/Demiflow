@@ -182,8 +182,9 @@ def partition_stages(
         from demiflow.execution.contracts.dataflow import REF_CARRIER
         from demiflow.execution.contracts.dataflow import TERMINAL_WORKSPACE
         memory = kernel.configuration.get('terminal_memory', {})
-        if node.kind == 'terminal' and (kernel.configuration.get('input_carrier') == REF_CARRIER
-                or memory.get('schema') == TERMINAL_WORKSPACE):
+        if ((node.kind == 'terminal' or kernel.kind == 'WriteOp')
+                and kernel.configuration.get('input_carrier') == REF_CARRIER
+                or node.kind == 'terminal' and memory.get('schema') == TERMINAL_WORKSPACE):
             resident = kernel.profile.requests['memory_bytes']
         if kernel.kind == 'AggregateOp':
             resident = kernel.profile.requests['memory_bytes']
