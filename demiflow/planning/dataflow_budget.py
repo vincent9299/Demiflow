@@ -182,6 +182,7 @@ def bind_write_carriers(request, nodes, edges, producer, *, bounds):
     if carrier is None:
         return
     config = {**thaw_json(write.configuration), 'input_carrier': carrier, 'output_carrier': carrier}
+    profile = write.profile
     if carrier == REF_CARRIER:
         metadata = min(bounds.max_state_bytes, max(MIN_TERMINAL_INDEX, bounds.max_resident_bytes // 128))
         payload = min(128 * 1024, max(4096, bounds.max_resident_bytes // 64))
@@ -189,9 +190,8 @@ def bind_write_carriers(request, nodes, edges, producer, *, bounds):
         # This worker spools and forwards references. The unchanged publication
         # grant accounts actual payload decoding and native writer copies.
         config['codec_min_bytes'] = memory
-        write = replace(write, profile=replace(write.profile,
-            requests={**write.profile.requests, 'memory_bytes': memory}))
-    nodes[producer] = replace(nodes[producer], kernel=replace(write, configuration=config))
+        profile = replace(profile, requests={**profile.requests, 'memory_bytes': memory})
+    nodes[producer] = replace(nodes[producer], kernel=replace(write, configuration=config, profile=profile))
 
 
 def terminal_budget(request, nodes, producer, *, bounds, semantic):
