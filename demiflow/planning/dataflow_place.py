@@ -1879,7 +1879,9 @@ def batch_carrier(graph, physical):
     if sum(node.kind == 'terminal' for node in graph.nodes) != 1:
         return None
     terminal = next(node for node in graph.nodes if node.kind == 'terminal')
-    if terminal.kernel.kind not in ('write_lance', 'materialize', 'iter_rows', 'count'):
+    writes = [node for node in graph.nodes if node.kernel.kind == 'WriteOp']
+    graph_write = terminal.kernel.kind == 'run' and bool(writes)
+    if not graph_write and terminal.kernel.kind not in ('write_lance', 'materialize', 'iter_rows', 'count'):
         # size_bytes/summary and bounded collectors retain their original exact
         # row accounting. The carrier estimate is a resource bound, not a new
         # public measurement of a row's serialized size.
@@ -1887,6 +1889,13 @@ def batch_carrier(graph, physical):
     mapped_arrow = terminal.kernel.configuration.get('input_carrier') == 'mapped_arrow.v1'
     if any(node.kind not in ('source', 'terminal') and node.kernel.kind != 'LimitOp'
            and not (mapped_arrow and node.kernel.kind == 'MapBatchesOp')
+           # An ordinary write barrier publishes through 12/13, then forwards
+           # the same Records. Target type is irrelevant to carrier selection.
+           # Selection and output-reference projection retain their original
+           # general path; they may inspect or change the input value.
+           and not (graph_write and node.kernel.kind == 'WriteOp'
+                    and not node.kernel.configuration.get('write_selection')
+                    and not node.kernel.configuration.get('output_ref'))
            for node in graph.nodes):
         return None
     if len(graph.edges) != len(graph.nodes) - 1:
