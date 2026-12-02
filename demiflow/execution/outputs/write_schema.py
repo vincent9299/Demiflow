@@ -122,6 +122,8 @@ def check_declared_row_fields(row, schema):
             if key not in declared.names:
                 raise ValueError('Lance output has undeclared fields: ' + path + key)
         for field in declared:
+            if field.name not in value and not field.nullable:
+                raise ValueError('Write omits nonnullable fields: ' + path + field.name)
             visit(value.get(field.name), field.type, path + field.name + '.')
 
     def visit(value, dtype, path):

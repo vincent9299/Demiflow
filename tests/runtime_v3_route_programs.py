@@ -2,12 +2,16 @@
 def _shared(row, *, directory):
     import json
     import os
+    import time
     from pathlib import Path
     path = Path(directory)/('source-'+str(os.getpid())+'.jsonl')
     with path.open('a') as stream:
         stream.write(json.dumps({'i':row['i'],'pid':os.getpid()})+'\n')
         stream.flush()
         os.fsync(stream.fileno())
+    # Keep the original finite suffix available when the first physical ACK
+    # returns. Otherwise all twelve HTTP calls finish during capture itself.
+    time.sleep(.1)
     return {**row,'source_pid':os.getpid()}
 
 async def _echo(row):
