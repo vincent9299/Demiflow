@@ -93,7 +93,14 @@ OPERATOR_CAPS = {
 }
 LOADER_MEMBERS = {
     PLAN + "verify_dataflow_program": ("06", "restore"),
+    **{PLAN + name: ("06", "restore") for name in (
+        "_verified_program_manifest", "_read_bytes", "_read_json",
+        "_verify_sealed_membership", "_verify_node_program_manifest",
+        "_matches_original_program", "load_sealed_dataflow", "load_worker_programs")},
     "demiflow.execution.storage.reading:read_sealed_chunks": ("14", "restore"),
+    "demiflow.execution.storage.objects:RunArtifactStore.read_into": ("14", "restore"),
+    "demiflow.execution.storage.objects:RunArtifactStore._read": ("14", "restore"),
+    "demiflow.execution.storage.io_pause:store_operation": ("14", "restore"),
     PICKLE + "load_payload": ("06", "restore"),
     PICKLE + "load_private_payload": ("06", "restore"),
     "demiflow.resources.capacity:<module>": ("08", "restore"),
@@ -343,11 +350,22 @@ def _work_semantics(reference, node):
 
 
 def _loader_semantics(reference, node):
-    if reference == PLAN + "verify_dataflow_program":
+    # These are checker-owned semantic shapes, independent of the candidate's
+    # policy pins. Every guard's complete control flow is fixed: finding a
+    # comparison in a dead branch, or adding an earlier unverified return, is
+    # insufficient. The table covers the actual helper/consumer chain below.
+    expected = _LOADER_SHAPES.get(reference)
+    if expected is not None and digest(node) != expected:
+        raise ValueError("original sealed verification control flow changed: " + reference)
+    if reference == PLAN + "_verified_program_manifest":
         guards = [part for part in ast.walk(node) if isinstance(part, ast.If)
                   and ast.unparse(part.test) == "identity(code_identity) != identity(expected_pin)"]
         if len(guards) != 1 or not any(isinstance(x, ast.Raise) for x in guards[0].body):
             raise ValueError("sealed loader lost its original code-pin comparison")
+    if reference == PLAN + "verify_dataflow_program":
+        body = [part for part in node.body if not isinstance(part, ast.Expr)]
+        if ast.unparse(body[0]) != "manifest = _verified_program_manifest(ref, expected_pin=expected_pin, store=store, bounds=bounds)":
+            raise ValueError("sealed loader must authenticate the original manifest before loading")
         if not _contains(node, 'payload_ref = artifact_reference_from_fields(manifest["payload_ref"])'):
             raise ValueError("sealed loader lost its complete authenticated reference")
         calls = [part for part in ast.walk(node) if isinstance(part, ast.Call)]
@@ -365,10 +383,38 @@ def _loader_semantics(reference, node):
         if not all(_contains(node, text) for text in
                    ("buffer = bytearray(ref.size_bytes)", "store.read_into(ref, buffer)")):
             raise ValueError("private loader lost its complete original sealed buffer")
+    if reference == "demiflow.execution.storage.objects:RunArtifactStore._read":
         guards = [part for part in ast.walk(node) if isinstance(part, ast.If)
-                  and ast.unparse(part.test) == "hashlib.sha256(buffer).hexdigest() != ref.digest"]
+                  and ast.unparse(part.test) == "total != ref.size_bytes or digest.hexdigest() != ref.digest"]
         if len(guards) != 1 or not any(isinstance(x, ast.Raise) for x in guards[0].body):
-            raise ValueError("private loader lost its authenticated digest guard")
+            raise ValueError("private loader's original store lost its extent/digest guard")
+
+
+# Audited cdb6565b semantics, not source hashes supplied by a candidate. A
+# deliberate loader change needs this protected model and its negative tests
+# reviewed together. Comments/locations are irrelevant; executable AST is not.
+_LOADER_SHAPES = {
+    # Helper reads bounded, authenticated JSON, verifies pin and payload extent.
+    PLAN + "_verified_program_manifest": "5b228109c9aaa451e91a6f9d6c4244c73156bed197b629988655dbef73f7dba2",
+    PLAN + "_read_bytes": "cd28d5fa6e9586d681a3ef66e3ed0bd347b6da255c856a32b4285244d08fa3cb",
+    PLAN + "_read_json": "212350939c9de3f0ddb5fbace2fa974a021b56297cc5abe2bb2a9e0a1ac78e09",
+    # Complete graph/program membership before worker loading, then the same
+    # per-occurrence pin, shared actor members and post-load code identity.
+    PLAN + "_verify_sealed_membership": "b0b26c4df3520d2156ce011069353c4fa8c5fdf95ece070cec5df6876f1c3921",
+    PLAN + "_verify_node_program_manifest": "dfacca4232215dc8314da8514012bc50fd48422a0a58d5cbd6974e014b76b21f",
+    PLAN + "load_sealed_dataflow": "741ab444c524ec5d06186e951e0cabc29518425f8ae581226b9ef25c62bcac1a",
+    PLAN + "load_worker_programs": "4a6f0f3aaefc1ccc7fd5a06b1adeac087d6e6b164e86925f85fae6a1ba8d35f7",
+    PLAN + "verify_dataflow_program": "e04f0bef8ba16174e8672523bc64d3cd601fa4edd04ca1ce39b1d6629ee58d42",
+    PLAN + "_matches_original_program": "4f51107f009f4226f70d3fd5951b58e9f3abf3c5640429b45e0e717d1156f67b",
+    # Exhaust the authenticated iterator into original charged scratch before
+    # its first pickle opcode; private load exhausts the store in the one buffer.
+    PICKLE + "load_payload": "500a08df6165b557cd871eaebbd3e2ac05f524523cda1d1fcdc3bb70460dba20",
+    PICKLE + "load_private_payload": "93ad58d6b727f3225ce3cd34f101a63a460787658ecff395745fbddb54dd63cc",
+    "demiflow.execution.storage.reading:read_sealed_chunks": "0965b81f8e108c196746a2bd060b7b3707d62d5c71fcec82b40706f69e8cb51a",
+    "demiflow.execution.storage.objects:RunArtifactStore.read_into": "70c232212b48f9e1247cada547cc062994144b1f8574431d6b6b8292fa358780",
+    "demiflow.execution.storage.objects:RunArtifactStore._read": "1fea8029ce5d2adf202f6d9b5f36429d1e066d3240a2dde1fa40e2127b082cfb",
+    "demiflow.execution.storage.io_pause:store_operation": "6a7557700a5308e2294f81c853955883e9b319990d4b92494b811a1c6a283690",
+}
 
 
 def _driver_semantics(reference, node):
@@ -752,6 +798,7 @@ DECLARED_LOWERINGS = frozenset({
 REGISTRY_LOWERINGS = frozenset(x for x in REGISTRY_SYMBOLS if x.startswith('demiflow.planning.'))
 IDENTITY_MEMBERS = {
     ERROR_MODULE + ':<module>': ('16', 'declare'),
+    'demiflow.execution.contracts.scalar_values:<module>': ('16', 'declare'),
     'demiflow.data.runtime_contract:<module>': ('02', 'declare'),
     'demiflow.services.request_limits:<module>': ('10', 'declare'),
     'demiflow.services.contracts:<module>': ('10', 'declare'),
@@ -763,6 +810,7 @@ REGISTRY_MEMBERS = {
     COMPILE_MODULE + ':compile_kernel_spec': ('04', 'declare'),
     COMPILE_MODULE + ':_lowering': ('04', 'declare'),
     NATIVE_MODULE + ':<module>': ('10', 'declare'),
+    NATIVE_MODULE + ':declaration_lowering': ('10', 'declare'),
     'demiflow.execution.contracts.dataflow:OperatorDefinition': ('16', 'declare'),
     'demiflow.execution.contracts.dataflow_codec:<module>': ('16', 'declare'),
     **{target: ('04' if target.startswith('demiflow.planning.') else
@@ -777,10 +825,17 @@ def _metadata_roots(kind):
         return {ERROR_MODULE + ':' + name for name in PUBLIC_ERROR_NAMES}
     return {KINDS_MODULE + ':' + name for name in ('KindRecord', '_RECORDS', '_KINDS', 'kind_records', 'operator_rows')} | {
         REGISTRY_MODULE + ':' + name for name in ('operator_registry', '_OPERATOR_REGISTRY', '_OPERATORS')
-    } | {COMPILE_MODULE + ':_lowering'}
+    } | {COMPILE_MODULE + ':_lowering', NATIVE_MODULE + ':declaration_lowering'}
 
 
 def _metadata_semantics(kind, reference, node, cert):
+    if kind == 'public_identity_v1' and reference == 'demiflow.execution.contracts.scalar_values:<module>':
+        # This is the actual neutral value walker. The old02 symbol is only a
+        # re-export; it must not be invented as a runtime nested definition.
+        walker = next((child for child in node.body if isinstance(child, ast.FunctionDef)
+                       and child.name == 'check_size'), None)
+        if walker is None or digest(walker) != _ORIGINAL_SIZE_WALKER_DIGEST:
+            raise ValueError('neutral value walker lost its original bounded validation')
     if kind == 'public_identity_v1' and reference == ERROR_MODULE + ':<module>':
         classes = {child.name: child for child in node.body if isinstance(child, ast.ClassDef)}
         bases = {'RuntimeContractError': ['TypeError'], 'ServiceStopped': ['RuntimeError'],
@@ -822,6 +877,8 @@ def _metadata_semantics(kind, reference, node, cert):
             if isinstance(part, ast.Constant) and type(part.value) is str and part.value in REGISTRY_SYMBOLS:
                 cert['metadata_symbols'].add((KINDS_MODULE, part.lineno, part.value))
     elif reference == REGISTRY_MODULE + ':<module>':
+        if digest(node) != _ORIGINAL_REGISTRY_DIGEST:
+            raise ValueError('original immutable registry construction changed')
         for source in ('_OPERATORS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = operator_rows()',
                        'for kind, compiler, kernel, inputs in _OPERATORS:\n if kind in table:\n  raise ValueError("duplicate operator kind: " + kind)\n table[kind] = OperatorDefinition(kind=kind, compiler_symbol=compiler, kernel_symbol=kernel, inputs=inputs)',
                        'return MappingProxyType(table)', 'return _OPERATOR_REGISTRY'):
@@ -835,6 +892,8 @@ def _metadata_semantics(kind, reference, node, cert):
                     'importlib.import_module(module_name)', 'getattr(importlib.import_module(module_name), name, None)'):
                 cert['metadata_routes'][(reference, part.lineno, digest(part))] = REGISTRY_LOWERINGS | DECLARED_LOWERINGS
     elif reference == COMPILE_MODULE + ':compile_kernel_spec':
+        if digest(node) != _ORIGINAL_COMPILE_SELECTION_DIGEST:
+            raise ValueError('original finite lowering selection control flow changed')
         expected = {
             '_lowering(declared)(operation, facts[\'declaration\'], program_ref=program_ref, bounds=bounds)': DECLARED_LOWERINGS,
             '_lowering(definition.compiler_symbol)(operation, program_ref=program_ref, bounds=bounds)': REGISTRY_LOWERINGS,
@@ -861,6 +920,9 @@ def _metadata_semantics(kind, reference, node, cert):
     elif reference == NATIVE_MODULE + ':<module>':
         if not _contains(node, "DECLARATION_LOWERINGS: Mapping[str, str] = MappingProxyType({ROUTED_PROMPT: 'demiflow.planning.dataflow_models:compile_routed_prompt', PROMPT: 'demiflow.planning.dataflow_models:lower_prompt_declaration'})") or not _contains(node, 'return DECLARATION_LOWERINGS.get(variant)'):
             raise ValueError('model declaration lowerings are not the original closed targets')
+    elif reference == NATIVE_MODULE + ':declaration_lowering':
+        if digest(node) != _ORIGINAL_DECLARATION_LOWERING_DIGEST:
+            raise ValueError('model declaration acquired an unknown lowering resolver')
 
 
 def metadata_exports(certificates, resolve, fail):
@@ -887,8 +949,15 @@ def metadata_route(certificates, caller, node, *, passive=False):
     return None
 
 # Original finite table/resolver semantics, distinct from policy-supplied source pins.
-_ORIGINAL_RECORDS_DIGEST = '65a41ae4f011223df3d4218162b367981acaf110613b67ef24d0548a7b394543'
+# Current closed declarations preserve the original symbol set. New adapter,
+# native-input-view, and scratch event fields are passive values; they grant
+# neither another resolver nor a callable origin to any field consumer.
+_ORIGINAL_RECORDS_DIGEST = '90c11544f8906130ee41d4e4574fb59d23fb792a3fa175e5c5f9ede5280378b8'
 _ORIGINAL_LOWERING_DIGEST = '7c341e60faabdb2a6b6e8d4636bccc7d6a8068912b5ff8e6b7cb81b4868f9207'
+_ORIGINAL_REGISTRY_DIGEST = '147661eac85e5dc67db74f0169d832c002201d95b171931a3f01d5dac4cd9524'
+_ORIGINAL_COMPILE_SELECTION_DIGEST = '09355853f5b0a501b99b9fab6ad8bdea18ad3089bda2f3c0af70288c04659dc1'
+_ORIGINAL_DECLARATION_LOWERING_DIGEST = '6a200a1890c4be0ae51a84fe97012bd96e55c30077ab9a9578abaf409597d632'
+_ORIGINAL_SIZE_WALKER_DIGEST = 'a739fbb16d2d42695544fee21c884b43dd7b79082bf85ad3d45a9b8482478e45'
 
 
 def metadata_field_consumers(certificates, meta, fail):
@@ -908,7 +977,7 @@ def metadata_field_consumers(certificates, meta, fail):
                     cert['failed'] = True
                     fail(cert['kind'], 'new or mutable symbol-field consumer: ' + scope.definition)
 
-_ORIGINAL_KINDS_DIGEST = '815a092b952257e93b1e33741e9a1de9130d95a3e2192b3e365a0cc2664e0853'
+_ORIGINAL_KINDS_DIGEST = '854316c18b2953b85e8887e761c88104d1abc7b025368536f61306817f39e565'
 
 
 # Reuse the finite root sets for every dependency. Building every lifecycle's
@@ -919,6 +988,7 @@ _CONSUMER_ROOTS = {
     "driver_bind_v1": frozenset({BINDER}),
     "operator_lifecycle_v1": frozenset({"demiflow.execution.kernels.operator:_resolve_instance",
         "demiflow.execution.kernels.operator:OperatorInstancePool", "demiflow.execution.kernels.async_instance:AsyncInstance"}),
-    "sealed_loader_v1": frozenset({PICKLE + "load_payload", PICKLE + "load_private_payload"}),
+    "sealed_loader_v1": frozenset({PICKLE + "load_payload", PICKLE + "load_private_payload",
+                                    PLAN + "verify_dataflow_program"}),
     **{kind: frozenset(_metadata_roots(kind)) for kind in METADATA_KINDS},
 }
