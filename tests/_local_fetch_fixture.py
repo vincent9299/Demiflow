@@ -1,5 +1,6 @@
 """Fixture-owned business projection after ordinary local map_fetch."""
 import inspect
+from typing import NotRequired, TypedDict
 
 
 def fetched_body(row, *, output, error_output=None):
@@ -17,3 +18,29 @@ def fetched_body(row, *, output, error_output=None):
 
 
 PROJECTION_SOURCE = inspect.getsource(fetched_body)
+
+
+class FetchBodyValue(TypedDict):
+    status: str
+    body: NotRequired[bytes]
+    detail: NotRequired[str]
+
+
+def fetched_value(value: FetchBodyValue | None) -> bytes | None:
+    """Project the declared fetch value; the standard map preserves other fields."""
+    if value is None:
+        return None
+    if value['status'] != 'ok':
+        detail = value.get('detail')
+        if detail is None:
+            raise ValueError('Fetch failure is missing its detail')
+        raise ValueError(detail[:2048])
+    body = value.get('body')
+    if body is None:
+        raise ValueError('Successful byte fetch is missing its body')
+    return body
+
+
+VALUE_PROJECTION_SOURCE = ('from typing import NotRequired, TypedDict\n'
+                           + inspect.getsource(FetchBodyValue) + '\n'
+                           + inspect.getsource(fetched_value))
