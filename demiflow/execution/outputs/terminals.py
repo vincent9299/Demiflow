@@ -801,8 +801,11 @@ class TerminalSubscription:
                             exchange=self._exchange, receiver=self._receiver,
                             transport=self._transport, store=self._store)
                     block = self._live_block
+                    # Frame decode inside peek is admitted on top of the rows
+                    # already taken and everything this reader still holds.
                     record = block.peek(deadline=deadline,
-                                        workspace=lambda size: workspace(size, block.buffered_bytes))
+                                        workspace=lambda size: workspace(size, block.buffered_bytes),
+                                        retained=lambda: held_bytes + self._reader_bytes())
                     if record is None:
                         self._live_block = None
                         self._queue.popleft()
@@ -856,20 +859,15 @@ class TerminalSubscription:
         block = self._live_block
         if block is not None:
             # Legal cancellation discards the unread suffix of the open block.
-            # Its receipt may fail after the block already counted as
-            # admitted; report() re-sends only a receipt that was not sent.
+            # Its own close continues from whichever step failed before and
+            # re-sends only a receipt that never went out.
             try:
                 block.close()
             except Exception as error:
                 errors.append(error)
             else:
-                try:
-                    block.report()
-                except Exception as error:
-                    errors.append(error)
-                else:
-                    self._live_block = None
-                    self._queue.popleft()
+                self._live_block = None
+                self._queue.popleft()
         replay = self._replay
         if replay is not None:
             try:

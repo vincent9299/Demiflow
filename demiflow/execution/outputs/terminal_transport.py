@@ -15,6 +15,16 @@ class TerminalLiveBlock:
         self.admitted = self.released = False
         self._borrowed = self._iterator = self._pending = None
         self._last_receipt = None
+        # The reader's other live holdings while a frame is being decoded.
+        self._outside = None
+        # Only a borrow actually taken is released by its transport callback.
+        self._borrow_taken = False
+
+    def _frame_call(self, function, *args, retained=0, **kwargs):
+        # Each frame allocation is admitted on top of what the subscription
+        # already holds, not against a full grant of its own.
+        outside = self._outside() if self._outside is not None else 0
+        return function(*args, retained=retained + outside, **kwargs)
 
     @property
     def buffered_bytes(self):
@@ -48,6 +58,7 @@ class TerminalLiveBlock:
             workspace(block.peer['body_bytes'] + 1024)
             self._borrowed = read_peer(block.peer, bounds=self.bounds, receiver=self.receiver,
                 transport=self.transport, deadline_ms=remaining, on_released=self._release)
+            self._borrow_taken = True
             body = self._borrowed.body
             if self._borrowed.format == 'records':
                 self._iterator = iter(body)
@@ -60,30 +71,39 @@ class TerminalLiveBlock:
                         workspace(self.buffered_bytes + min(65536, len(body) - start))
                         yield bytes(body[start:start + 65536])
                 self._iterator = iter_record_frames(chunks(), self.bounds,
-                    max_bytes=block.peer['body_bytes'], max_rows=block.row_count)
+                    max_bytes=block.peer['body_bytes'], max_rows=block.row_count,
+                    frame_call=self._frame_call)
         else:
             from demiflow.execution.contracts.record_codec import RECORD_FRAMES_MEDIA_TYPE
             if block.artifact.media_type != RECORD_FRAMES_MEDIA_TYPE:
                 raise DataflowError('INVALID_CONTRACT', 'Terminal durable block has an unknown Record format')
             self._iterator = iter_record_frames(self.store.read(block.artifact,
                 max_bytes=max(1, block.artifact.size_bytes)), self.bounds,
-                max_bytes=block.artifact.size_bytes, max_rows=block.row_count)
+                max_bytes=block.artifact.size_bytes, max_rows=block.row_count,
+                frame_call=self._frame_call)
 
-    def peek(self, *, deadline, workspace):
+    def peek(self, *, deadline, workspace, retained=None):
+        """Decode at most the next row; ``retained`` reports the caller's
+        current holding so that decode shares its one resident window."""
         if self.admitted:
             return None
-        self._open(deadline=deadline, workspace=workspace)
-        if self._pending is None:
-            try:
-                self._pending = next(self._iterator)
-            except StopIteration:
-                if self.consumed != self.block.row_count:
-                    raise DataflowError('CORRUPT_ARTIFACT', 'Terminal block ended before its declared rows')
-                self._finish()
-                return None
-            if self.consumed >= self.block.row_count:
-                raise DataflowError('CORRUPT_ARTIFACT', 'Terminal block exceeds its declared rows')
-        return self._pending
+        self._outside = retained
+        try:
+            self._open(deadline=deadline, workspace=workspace)
+            if self._pending is None:
+                try:
+                    self._pending = next(self._iterator)
+                except StopIteration:
+                    if self.consumed != self.block.row_count:
+                        raise DataflowError('CORRUPT_ARTIFACT', 'Terminal block ended before its declared rows')
+                    self._finish()
+                    return None
+                if self.consumed >= self.block.row_count:
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Terminal block exceeds its declared rows')
+            return self._pending
+        finally:
+            # A suspended block must not keep the caller's read window alive.
+            self._outside = None
 
     def pop(self):
         if self._pending is None:
@@ -102,17 +122,26 @@ class TerminalLiveBlock:
                 raise DataflowError('CORRUPT_ARTIFACT', 'Terminal block exceeds its declared rows')
 
     def _finish(self):
-        if self.admitted:
-            return
-        iterator, self._iterator = self._iterator, None
-        close = getattr(iterator, 'close', None)
-        if close is not None:
-            close()
-        self.admitted = True
-        borrowed, self._borrowed = self._borrowed, None
+        """Finish this block; every step that already happened is not redone.
+
+        A repeated call after a failure continues from the step that failed:
+        the reader is closed once, the borrow root is dropped once, and the
+        receipt is sent again only if it never went out. A borrow that was
+        taken is released by its own transport callback, never by this retry.
+        """
+        if not self.admitted:
+            iterator, self._iterator = self._iterator, None
+            close = getattr(iterator, 'close', None)
+            if close is not None:
+                close()
+            self.admitted = True
+        borrowed = self._borrowed
         if borrowed is not None:
             borrowed.close()
-        else:
+            self._borrowed = None
+        elif not self._borrow_taken:
+            # Nothing was ever borrowed (durable artifact, or a peer block
+            # discarded unread): there is no later view exit to wait for.
             self.released = True
         self.report()
 

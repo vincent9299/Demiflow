@@ -104,20 +104,15 @@ class PublishedArrowRows:
         """Bound the current row's Python value, position and typed encoding.
 
         The value bound comes from Arrow offsets and type metadata before any
-        scalar is built. A type without that structural bound keeps the prior
-        byte heuristic of this fast path; it is then an estimate over the
-        authenticated one-row slice, not a proof about native allocations.
+        scalar is built. A type without that structural bound is refused here
+        (UNSUPPORTED_CAPABILITY), before conversion; no byte estimate is
+        admitted in its place.
         """
         from sys import getsizeof
         from .row_memory import arrow_row_bound
         current = self.batch.slice(self.index, 1)
         cells = len(current.schema)
-        try:
-            value = arrow_row_bound(self.batch, self.index)
-        except DataflowError as error:
-            if error.code != 'UNSUPPORTED_CAPABILITY':
-                raise
-            value = 8 * current.nbytes + 512 + 128 * cells
+        value = arrow_row_bound(self.batch, self.index)
         # Typed JSON: every Arrow byte expands at most sixfold (escapes), every
         # cell adds a bounded scalar/tag, and the producer already proved the
         # row inside max_row_bytes (validate_row_sizes).

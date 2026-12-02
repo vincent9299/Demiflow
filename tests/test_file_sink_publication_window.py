@@ -339,3 +339,131 @@ def test_public_write_reaches_the_sink_with_the_original_generator_window(tmp_pa
     assert amounts and all(window is windows[0] for window, _, _, _ in amounts)
     # Every sink admission was made on top of the generator's live holding.
     assert all(held > 0 and amount + held <= limit for _, amount, held, limit in amounts)
+
+
+def test_layout_typed_columns_are_written_from_their_proven_bounds(tmp_path):
+    table = pa.table({
+        'view': pa.array(['中文' * 200, None, 'c'], pa.string_view()),
+        'run': pa.RunEndEncodedArray.from_arrays([2, 3], ['run' * 300, 'tail']),
+        'code': pa.array(['a' * 500, 'b', 'a' * 500]).dictionary_encode(),
+        'items': pa.array([[1, 2], None, []], pa.list_view(pa.int64())),
+        'flag': pa.ExtensionArray.from_storage(pa.bool8(), pa.array([1, 0, None], pa.int8())),
+    })
+    target = tmp_path / 'rows.json'
+    with write_scope(tmp_path) as (run, scope):
+        sink = FileSink(scope, FileWriteTarget('json', str(target)), mode='create')
+        blocks = Blocks([table], limit=4 << 20)
+        publish(scope, sink, blocks, 3)
+    assert target.read_bytes() == reference(table, 'json')
+    assert blocks.admitted
+
+
+def test_column_without_a_layout_bound_is_refused_before_any_row_is_built(tmp_path, monkeypatch):
+    union = pa.UnionArray.from_sparse(pa.array([0, 1], pa.int8()),
+                                      [pa.array([1, 2]), pa.array(['a', 'b'])])
+    table = pa.table({'id': pa.array([1, 2]), 'value': union})
+    monkeypatch.setattr(file_sink, '_text_workspace',
+                        lambda *args, **kwargs: pytest.fail('a row was built without a proven bound'))
+    target = tmp_path / 'rows.csv'
+    with write_scope(tmp_path, unfinished=True) as (run, scope):
+        sink = FileSink(scope, FileWriteTarget('csv', str(target)), mode='create')
+        blocks = Blocks([table], limit=64 << 20)
+        with pytest.raises(DataflowError, match='UNSUPPORTED_CAPABILITY'):
+            publish(scope, sink, blocks, 2)
+        # Ample memory changes nothing: the refusal is about proof, not size.
+        assert not blocks.admitted
+        assert not list(sink.root.glob('*.prepared')) and list(staged(run).values()) == [0]
+    assert not target.exists()
+
+
+class _Unclosable:
+    """A staging file whose close fails; ``closed`` tells whether the fd went."""
+
+    def __init__(self, raw, *, descriptor_closes):
+        self._raw, self._descriptor_closes, self.failures = raw, descriptor_closes, 1
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
+
+    @property
+    def closed(self):
+        return self._raw.closed
+
+    def close(self):
+        if self.failures:
+            self.failures -= 1
+            if self._descriptor_closes:
+                self._raw.close()
+            raise OSError('final flush failed')
+        self._raw.close()
+
+
+def _failing_close(monkeypatch, *, descriptor_closes):
+    opened, fdopen = [], file_sink.os.fdopen
+    def wrap(fd, mode, *args, **kwargs):
+        stream = fdopen(fd, mode, *args, **kwargs)
+        # Only the sink's own staging file; every other descriptor is real.
+        if mode != 'wb' or not file_sink.os.readlink('/proc/self/fd/%d' % fd).endswith('.prepared'):
+            return stream
+        opened.append(_Unclosable(stream, descriptor_closes=descriptor_closes))
+        return opened[-1]
+    monkeypatch.setattr(file_sink.os, 'fdopen', wrap)
+    return opened
+
+
+def test_staging_whose_descriptor_is_still_open_is_neither_removed_nor_settled(tmp_path, monkeypatch):
+    table = rows_table(40)
+    def blocks():
+        yield table
+        raise ValueError('original source failed')
+    target = tmp_path / 'rows.json'
+    with write_scope(tmp_path) as (run, scope):
+        sink = FileSink(scope, FileWriteTarget('json', str(target)), mode='create')
+        with monkeypatch.context() as patch:
+            opened = _failing_close(patch, descriptor_closes=False)
+            with pytest.raises(ValueError, match='original source failed') as failure:
+                publish(scope, sink, blocks(), 40)
+        assert any('final flush failed' in note for note in failure.value.__notes__)
+        # The open descriptor still holds the bytes: file and reservation stay,
+        # and the sink keeps the very handle that must still be closed.
+        files = list(sink.root.glob('*.prepared'))
+        registered, = staged(run).values()
+        assert len(files) == 1 and registered > 0 and not opened[0].closed
+        assert [item[2] for item in sink._unclosed] == [opened[0]]
+        # The next preparation finishes that close, settles, then starts over.
+        fact = publish(scope, sink, iter([table]), 40)
+        assert fact['status'] == 'acked' and opened[0].closed and not sink._unclosed
+    assert target.read_bytes() == reference(table, 'json')
+
+
+def test_failed_final_flush_with_a_closed_descriptor_is_removed_and_settled(tmp_path, monkeypatch):
+    table = rows_table(40)
+    def blocks():
+        yield table
+        raise ValueError('original source failed')
+    with write_scope(tmp_path, unfinished=True) as (run, scope):
+        sink = FileSink(scope, FileWriteTarget('json', str(tmp_path / 'rows.json')), mode='create')
+        with monkeypatch.context() as patch:
+            opened = _failing_close(patch, descriptor_closes=True)
+            with pytest.raises(ValueError, match='original source failed'):
+                publish(scope, sink, blocks(), 40)
+        assert opened[0].closed and not sink._unclosed
+        assert not list(sink.root.glob('*.prepared')) and list(staged(run).values()) == [0]
+
+
+def test_close_failure_after_a_complete_write_keeps_the_handle_for_cleanup(tmp_path, monkeypatch):
+    table = rows_table(40)
+    with write_scope(tmp_path) as (run, scope):
+        sink = FileSink(scope, FileWriteTarget('json', str(tmp_path / 'rows.json')), mode='create')
+        with monkeypatch.context() as patch:
+            opened = _failing_close(patch, descriptor_closes=False)
+            with pytest.raises(OSError, match='final flush failed') as failure:
+                publish(scope, sink, iter([table]), 40)
+        # prepare's own close failed, but the handle was still named: cleanup
+        # closed that same handle for real, and only then removed and settled.
+        assert not getattr(failure.value, '__notes__', [])
+        assert opened[0].closed and not sink._unclosed
+        assert not list(sink.root.glob('*.prepared')) and list(staged(run).values()) == [0]
+        fact = publish(scope, sink, iter([table]), 40)
+        assert fact['status'] == 'acked'
+    assert (tmp_path / 'rows.json').read_bytes() == reference(table, 'json')

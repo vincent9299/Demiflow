@@ -449,3 +449,108 @@ def test_public_early_iterator_close_leaves_no_reader_exit_owed(tmp_path, monkey
         assert len(closes) >= 2 and subscription.closed and not subscription.close_pending
         assert subscription._transport_closed and not subscription._queue
         assert started[0]._terminal_result.completion == 'terminal_satisfied'
+
+
+def test_frame_decode_in_peek_shares_the_window_with_rows_already_held():
+    """The open block decodes its next row on top of the caller's holding."""
+    from demiflow.execution.outputs.terminal_transport import TerminalLiveBlock
+    value = {'array': np.arange(4096, dtype=np.int64)}
+    def block(bounds):
+        terminal = Terminal(bounds, wire=_bounds())
+        terminal.deliver('frames', [_record(0, value)], native=False)
+        subscription = terminal.subscription
+        live = TerminalLiveBlock(subscription._queue[0], bounds=bounds, exchange=terminal.exchange,
+            receiver=subscription._receiver, transport=subscription._transport, store=None)
+        return terminal, live
+    import time
+    bounds = _bounds(max_resident_bytes=1 << 20)
+    terminal, live = block(bounds)
+    record = live.peek(deadline=time.monotonic() + 1, workspace=lambda size: None, retained=lambda: 0)
+    assert record.inline['array'].shape == (4096,)
+    del record
+    live.pop()
+    gc.collect()
+    terminal.reader.drain_releases()
+    terminal.subscription._queue.clear()
+    terminal.subscription.close()
+    terminal.finish()
+    # The same block and grant, but the reader already holds most of it.
+    terminal, live = block(bounds)
+    with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
+        live.peek(deadline=time.monotonic() + 1, workspace=lambda size: None,
+                  retained=lambda: bounds.max_resident_bytes - 16384)
+    assert live._pending is None and live.consumed == 0
+    live.close()
+    gc.collect()
+    terminal.reader.drain_releases()
+    terminal.subscription._queue.clear()
+    terminal.subscription.close()
+    terminal.finish()
+
+
+def test_unread_peer_block_discarded_at_close_returns_its_credit():
+    terminal = Terminal(_bounds())
+    key = terminal.deliver('frames', [_record(index, {'n': index}) for index in range(3)], native=False)
+    subscription = terminal.subscription
+    rows = subscription.read_admitted(max_records=1, deadline_ms=500)
+    del rows
+    gc.collect()
+    subscription.close()
+    entry = terminal.exchange._inflight[key]
+    # One row was taken over; the discarded suffix is not consumption.
+    assert entry.consumed_rows == 1 and entry.admitted
+    gc.collect()
+    subscription.drain_releases() if not subscription._transport_closed else None
+    terminal.finish()
+
+
+@pytest.mark.parametrize('column', [
+    pa.array(['中' * 3000, None, 'short'], pa.string_view()),
+    pa.array([b'x' * 5000, b'', None], pa.binary_view()),
+    pa.array([[1, 2, 3], None, []], pa.list_view(pa.int64())),
+    pa.RunEndEncodedArray.from_arrays([2, 3], ['run' * 1000, None]),
+    pa.array(['a' * 2000, 'b', 'a' * 2000]).dictionary_encode(),
+    pa.ExtensionArray.from_storage(pa.uuid(), pa.array([b'0123456789abcdef'] * 3, pa.binary(16))),
+    pa.ExtensionArray.from_storage(pa.bool8(), pa.array([1, 0, None], pa.int8())),
+    pa.ExtensionArray.from_storage(pa.fixed_shape_tensor(pa.int32(), (2, 2)),
+                                   pa.array([[1, 2, 3, 4]] * 3, pa.list_(pa.int32(), 4))),
+], ids=['string_view', 'binary_view', 'list_view', 'run_end', 'dictionary', 'uuid', 'bool8', 'tensor'])
+def test_layout_types_have_a_proven_row_bound_not_an_estimate(column):
+    from demiflow.execution.outputs.row_memory import arrow_row_bound
+    def deep(value, seen):
+        if id(value) in seen:
+            return 0
+        seen.add(id(value))
+        size = getsizeof(value)
+        if isinstance(value, dict):
+            size += sum(deep(key, seen) + deep(item, seen) for key, item in value.items())
+        elif isinstance(value, (list, tuple)):
+            size += sum(deep(item, seen) for item in value)
+        elif hasattr(value, 'int') and hasattr(value, 'hex'):
+            size += getsizeof(value.int)
+        return size
+    batch = pa.record_batch([column], names=['value'])
+    for source in (batch, batch.slice(1, 2)):
+        for index in range(source.num_rows):
+            row = source.slice(index, 1).to_pylist()[0]
+            assert arrow_row_bound(source, index) >= deep(row, set())
+    rows = _arrow_rows(batch, _bounds())
+    amounts = []
+    try:
+        rows.record(admit=amounts.append)
+    except DataflowError as error:
+        # The Record codec may still reject the built value (a UUID object is
+        # not row data); that happens after, never instead of, admission.
+        assert error.code == 'INVALID_CONTRACT'
+    assert amounts and amounts[0] >= deep(batch.slice(0, 1).to_pylist()[0], set())
+
+
+def test_type_without_a_layout_bound_is_refused_before_conversion():
+    union = pa.UnionArray.from_sparse(pa.array([0, 1], pa.int8()),
+                                      [pa.array([1, 2]), pa.array(['a', 'b'])])
+    rows = _arrow_rows(pa.record_batch([union], names=['value']), _bounds())
+    admitted = []
+    with pytest.raises(DataflowError, match='UNSUPPORTED_CAPABILITY'):
+        rows.record(admit=admitted.append)
+    # Nothing was admitted on an estimate and no row was built.
+    assert not admitted and rows.index == 0

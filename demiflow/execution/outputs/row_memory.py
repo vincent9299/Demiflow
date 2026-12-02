@@ -50,8 +50,31 @@ def thaw_bound(value, bounds):
     return native + extra
 
 
+def _storage_extensions():
+    """Built-in extension types whose Python value is their storage value.
+
+    UUID wraps sixteen storage bytes, bool8 one integer, a fixed-shape tensor
+    and an opaque or JSON value are exactly their storage. A user-registered
+    extension may build any scalar object, so it has no ceiling here.
+    """
+    import pyarrow as pa
+    return tuple(getattr(pa, name) for name in
+                 ('UuidType', 'Bool8Type', 'FixedShapeTensorType', 'OpaqueType', 'JsonType') if hasattr(pa, name))
+
+
+def _view_length(array, position):
+    # The first four bytes of each sixteen-byte view are its value length.
+    start = (array.offset + position) * 16
+    return int.from_bytes(memoryview(array.buffers()[1])[start:start + 4], 'little')
+
+
 def arrow_row_bound(batch, index):
-    """Bound one Arrow row's Python conversion from offsets and type metadata."""
+    """Bound one Arrow row's Python conversion from offsets and type metadata.
+
+    Every supported type has a ceiling read from Arrow layout alone. A type
+    without one reports UNSUPPORTED_CAPABILITY and callers must refuse the row
+    before converting it; no byte-ratio estimate stands in for a bound.
+    """
     import pyarrow as pa
     visited = 0
     def item(array, position, depth=0):
@@ -91,6 +114,22 @@ def arrow_row_bound(batch, index):
                 raise DataflowError('BUDGET_EXCEEDED', 'Arrow row conversion exceeds structural budget')
             return 64 + 16*kind.list_size + sum(item(array.values, i, depth+1)
                 for i in range(first,first+kind.list_size))
+        if pa.types.is_string_view(kind):
+            return 80 + 4*_view_length(array, position)
+        if pa.types.is_binary_view(kind):
+            return 33 + _view_length(array, position)
+        if pa.types.is_list_view(kind) or pa.types.is_large_list_view(kind):
+            first, size = array.offsets[position].as_py(), array.sizes[position].as_py()
+            if size > 65536-visited:
+                raise DataflowError('BUDGET_EXCEEDED', 'Arrow row conversion exceeds structural budget')
+            return 64 + 16*size + sum(item(array.values, i, depth+1) for i in range(first,first+size))
+        if pa.types.is_run_end_encoded(kind):
+            # One logical row is one physical value of the run it lies in.
+            return item(array.values, array.slice(position, 1).find_physical_offset(), depth+1)
+        if type(kind) in _storage_extensions():
+            # The storage value, once more for a tensor's nested lists, plus
+            # the small wrapper object (UUID).
+            return 256 + 2*item(array.storage, position, depth+1)
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Arrow row conversion has no bound for ' + str(kind))
     return 256 + 32*len(batch.schema) + sum(getsizeof(field.name) + item(column,index)
         for field,column in zip(batch.schema,batch.columns))
@@ -102,8 +141,9 @@ def arrow_rows_bound(batch, start, count):
     Only offsets, slice byte extents and type metadata are read, so the cost
     does not grow with the row count. The per-value ceilings are the ones
     ``arrow_row_bound`` uses. A type with no vectorised ceiling (dictionary,
-    view, union, run-end) reports UNSUPPORTED_CAPABILITY; the caller then
-    bounds those rows one at a time instead of guessing.
+    view, run-end) reports UNSUPPORTED_CAPABILITY; the caller then bounds
+    those rows one at a time with ``arrow_row_bound``, which either proves a
+    ceiling or refuses the row. Nothing here estimates.
     """
     import pyarrow as pa
     if type(start) is not int or type(count) is not int or start < 0 or count < 0 or start + count > batch.num_rows:
@@ -136,6 +176,8 @@ def arrow_rows_bound(batch, start, count):
         if pa.types.is_fixed_size_list(kind):
             size = kind.list_size
             return 64*rows + 16*size*rows + column(array.values, (array.offset+first)*size, size*rows, depth+1)
+        if type(kind) in _storage_extensions():
+            return 256*rows + 2*column(array.storage, first, rows, depth+1)
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Arrow row conversion has no bound for ' + str(kind))
 
     return (getsizeof([]) + 8*count + count*(256 + 32*len(batch.schema)

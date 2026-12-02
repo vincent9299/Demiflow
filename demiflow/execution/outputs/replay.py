@@ -155,8 +155,11 @@ class PublishedRecordReader:
                 upper = row_upper(unit.batch, unit.index)
                 if upper is None:
                     raise DataflowError('BUDGET_EXCEEDED', 'Terminal Arrow row lacks a bounded pre-conversion workspace')
-                self._workspace(unit.bytes + 8 * upper + metadata_bytes(unit.lineage) + 4096)
-                record = unit.record()
+                lineage = metadata_bytes(unit.lineage)
+                self._workspace(unit.bytes + 8 * upper + lineage + 4096)
+                # The Python row itself is admitted at its structural bound,
+                # beside the retained parent, before to_pylist builds it.
+                record = unit.record(admit=lambda amount: self._workspace(unit.bytes + amount + lineage))
                 raw = self._codec_call(encode_document, record, self._bounds, retained=unit.bytes)
                 self._raw_bytes = len(raw)
                 self._arrow_record = raw, record.record_id, record.sequence, record.encoded_bytes
