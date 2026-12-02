@@ -7,11 +7,19 @@ from demiflow.execution.contracts.record_codec import raw_workspace
 from test_runtime_v3_shuffle_seed import _record
 
 
-@pytest.mark.parametrize('value', ['x' * 70000, '中🙂' * 17000, b'\x00\xff' * 35000])
-def test_original_sort_reader_keeps_wide_payload_and_key(value):
+@pytest.mark.parametrize(('value', 'fits_original'), [
+    ('x' * 70000, True), ('中🙂' * 17000, False), (b'\x00\xff' * 35000, True),
+], ids=['ascii', 'unicode', 'binary'])
+def test_original_sort_reader_keeps_wide_payload_and_key(value, fits_original):
     row = {'k': 'z' * 17000, 'i': 0, 'wide': value}
     fragment = state_codec.record_fragment(_record(row, 0, max_bytes=210000), max_bytes=1 << 20)
     maximum = 3 * (2 << 20) // 8
+    if not fits_original:
+        # Four-byte Unicode parse space must still be admitted. This additional
+        # codec case does not redefine the original ASCII sort's 2 MiB grant.
+        with pytest.raises(DataflowError, match='reader subwindow'):
+            state_codec.spool_fragment_workspace(fragment, maximum)
+        maximum = 2 << 20
     assert state_codec.spool_fragment_workspace(fragment, maximum) + 4096 <= maximum
     image = b''.join(state_codec.record_list_chunks((fragment,)))
     state_codec.admit_spool_image(image, maximum)
@@ -20,7 +28,7 @@ def test_original_sort_reader_keeps_wide_payload_and_key(value):
 
 
 def test_spool_rejects_outer_peak_before_json_allocation(monkeypatch):
-    fragment = state_codec.record_fragment(_record({'wide': 'x' * 70000}, 0), max_bytes=1 << 20)
+    fragment = state_codec.record_fragment(_record({'wide': 'x' * 70000}, 0, max_bytes=210000), max_bytes=1 << 20)
     def forbidden(*args, **kwargs):
         pytest.fail('outer parse started without its original window')
     monkeypatch.setattr(state_codec.json, 'loads', forbidden)
@@ -29,7 +37,7 @@ def test_spool_rejects_outer_peak_before_json_allocation(monkeypatch):
 
 
 def test_spool_keeps_previous_decoded_record_charged():
-    fragments = tuple(state_codec.record_fragment(_record({'wide': 'x' * 70000}, i),
+    fragments = tuple(state_codec.record_fragment(_record({'wide': 'x' * 70000}, i, max_bytes=210000),
                       max_bytes=1 << 20) for i in range(2))
     maximum = state_codec.spool_fragment_workspace(fragments[0], 1 << 20) + 4096
     state_codec.admit_spool_image(b''.join(state_codec.record_list_chunks(fragments[:1])), maximum)
