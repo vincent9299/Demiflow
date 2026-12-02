@@ -72,7 +72,6 @@ elif mode == 'execute':
     import demiflow.execution.checkpoint.commit as protocol
     from demiflow.execution.outputs.object_sink import ObjectSink
     def cut_observation(run, fact):
-        from dataclasses import asdict
         from demiflow.execution.storage.state_artifacts import StateArtifacts
         from demiflow.execution.contracts.dataflow_codec import decode_wire_document
         from demiflow.execution.seal.sealed_plans import load_execution_plan
@@ -82,7 +81,9 @@ elif mode == 'execute':
         bounds = load_execution_plan(run.directory, fact['action_id'])['physical'].bounds
         image = decode_wire_document(StateArtifacts(run).read(state)['image'],
                                      type_name='RecoveryImage', bounds=bounds)
-        return {'final': image.cut.final, 'source_vector': [asdict(source) for source in image.source_vector]}
+        return {'final': image.cut.final, 'source_vector': [
+            {'split_id': source.split_id, 'next_sequence': source.next_sequence,
+             'end_of_input': source.end_of_input} for source in image.source_vector]}
 
     def pause(commit_id=None, run=None):
         run = run or current_run()
@@ -99,6 +100,8 @@ elif mode == 'execute':
         ObjectSink.stage = lambda self, *a, **kw: pause(run=self.run)
     else:
         def fault(name, commit_id):
+            if window['window'] == 'observe_only':
+                return
             run = current_run()
             fact = run.journal.execution_commit(commit_id)
             final=window['window'].startswith('final_')
