@@ -664,5 +664,6 @@ def test_output_cannot_be_silently_relocated(composition):
     result=inspect()
     assert result['status']=='invalid' and result['diagnostics'][0]['rule']=='FL-09',result
     assert result['diagnostics'][0]['category']=='denied'
-    assert result['diagnostics'][0]['detail']=='Output must be a declared workspace-owned target'
+    assert result['diagnostics'][0]['detail'].startswith('Output resolves away from its declared location')
+    assert 'physical target' in result['diagnostics'][0]['detail']
     assert not (root/'selected.lance').exists() and not (root/'other.lance').exists()

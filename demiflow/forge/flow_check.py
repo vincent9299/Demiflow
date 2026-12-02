@@ -493,6 +493,32 @@ class FlowChecker:
                 return False
         return True
 
+    def _resolves_from_declared_target(self, uri):
+        """Whether a declared output, once resolved, is this other physical table."""
+        from ..lance.storage import normalize_lance_uri
+        for declared in self.targets:
+            if type(declared) is not str or declared == uri:
+                continue
+            try:
+                if normalize_lance_uri(declared) == uri:
+                    return True
+            except ValueError:
+                continue
+        return False
+
+    def _graph_write_contract(self, declaration, values, node, module):
+        """Apply the output module's passive target contract to this write's mode and scope."""
+        from ..lance.model import LanceWriteSpec
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        from demiflow.execution.outputs.sinks import describe_target
+        try:
+            spec = LanceWriteSpec(**{name: value for name, value in declaration.items() if name != 'schema'})
+            describe_target(spec, mode=values['mode'], commit_scope=values['commit_scope'])
+        except DataflowError as exc:
+            self.fail('FL-09', str(exc).partition(': ')[2] or str(exc), node, module)
+        except (ValueError, TypeError) as exc:
+            self.fail('FL-09', str(exc), node, module)
+
     def _single_write_receipt(self, node, env, module):
         """Recognize one actual RunResult ACK selection, not general iteration."""
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
@@ -1571,12 +1597,17 @@ class FlowChecker:
                 uri = declaration['uri']
                 expected = declaration['expected_version']
                 if uri not in self.targets:
+                    if self._resolves_from_declared_target(uri):
+                        self.fail('FL-09', 'Output resolves away from its declared location (a _demiflow/lance_locations.json '
+                                  'mapping or a non-canonical path); declare and write the physical target explicitly',
+                                  node, module)
                     self.fail('FL-09', 'Output must be a declared workspace-owned target', node, module)
                 if isinstance(self.targets, dict) and self.targets[uri] != {
                         'mode': values['mode'], 'expected_version': expected}:
                     self.fail('FL-09', 'Graph write differs from its declared mode/baseline', node, module)
                 if declaration['storage_options']:
                     self.fail('FL-09', 'Managed output requires a local target', node, module)
+                self._graph_write_contract(declaration, values, node, module)
                 overlap = any(t['uri'] == uri for t in self.tables.values())
                 if uri in self.writes or overlap and not (values['mode'] == 'overwrite' and type(expected) is int):
                     self.fail('FL-09', 'Graph write requires one declared target occurrence and baseline', node, module)

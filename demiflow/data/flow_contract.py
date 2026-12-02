@@ -653,6 +653,9 @@ def transfer_fields(kind, schema, arguments, *, returns=None, other=None):
         mapping = arguments["names"]
         if not mapping:
             raise ValueError("Renamed fields must be nonempty")
+        from collections.abc import Mapping
+        if not isinstance(mapping, (Mapping, list, tuple)):
+            raise TypeError("Renamed fields require a mapping or a list of names")
         if isinstance(mapping, (list, tuple)):
             if len(mapping) != len(schema):
                 raise ValueError("Renamed column count differs")
