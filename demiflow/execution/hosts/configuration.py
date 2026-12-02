@@ -233,6 +233,7 @@ def source_access_domains(hosts, snapshots, *, store, bounds, deadline_ms, acces
         if time.monotonic() >= deadline:
             raise DataflowError('DEADLINE_EXCEEDED', 'Source access preparation deadline expired')
         declared = access_bindings.get(snapshot.source_id)
+        probe_failures = []
         allowed = set(host.host_id for host in hosts)
         if declared is not None:
             if not isinstance(declared, Mapping) or set(declared) != {'domain_id', 'host_ids', 'binding_digest'}:
@@ -268,12 +269,21 @@ def source_access_domains(hosts, snapshots, *, store, bounds, deadline_ms, acces
                         and facts.get('source_id') == snapshot.source_id and facts.get('access_scope_digest') == domain
                         and facts.get('snapshot_digest') == identity(thaw_json(snapshot.immutable_identity))):
                     permitted.append(host)
+                else:
+                    probe_failures.append(result.get('code'))
         elif declared is not None:
             domain = declared['domain_id']
             permitted = tuple(host for host in hosts if host.host_id in allowed and host.runtime_revision)
         else:
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Connector has no original deployment access binding')
         if not permitted:
+            # An observed frozen-source mismatch is different from missing
+            # deployment access. Only unanimous actual probes establish this;
+            # one unavailable host must not be relabelled as changed content.
+            if probe_failures and all(code == 'SOURCE_CHANGED' for code in probe_failures):
+                raise DataflowError('SOURCE_CHANGED',
+                    'Original source differs on every probed eligible host',
+                    context={'source_id': snapshot.source_id})
             raise DataflowError('RESOURCE_INFEASIBLE', 'No original host proves this source access')
         if time.monotonic() >= deadline:
             raise DataflowError('DEADLINE_EXCEEDED', 'Source access preparation deadline expired')

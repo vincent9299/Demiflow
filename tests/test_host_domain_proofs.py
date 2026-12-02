@@ -123,6 +123,39 @@ def test_real_fixed_source_access_and_missing_path_refusal(tmp_path, kind):
             moved.rename(path)
 
 
+def test_changed_file_is_reported_from_actual_original_host_probe(tmp_path):
+    path = tmp_path / 'input.csv'
+    path.write_text('id\n1\n')
+    with prepared(tmp_path, data.read_csv(str(path))) as execution:
+        path.write_text('id\nchanged\n')
+        with pytest.raises(DataflowError) as failed:
+            source_access_domains(execution.services.hosts, execution._physical.sources,
+                store=execution.services.store, bounds=execution._bounds, deadline_ms=2000)
+        assert failed.value.code == 'SOURCE_CHANGED'
+        assert failed.value.context['source_id'] == execution._physical.sources[0].source_id
+
+
+@pytest.mark.parametrize('second', ['SOURCE_CHANGED', 'RESOURCE_INFEASIBLE', None])
+def test_changed_source_requires_unanimous_probes_not_missing_access(tmp_path, monkeypatch, second):
+    from demiflow.execution.hosts import domain_probe
+    path = tmp_path / 'input.csv'
+    path.write_text('id\n1\n')
+    with prepared(tmp_path, data.read_csv(str(path))) as execution:
+        host, = execution.services.hosts
+        hosts = (host, replace(host, host_id='second-original-host'))
+        called = []
+        def probe(actual, *args, **kwargs):
+            called.append(actual.host_id)
+            return dict(host_id=actual.host_id, complete=False,
+                        code='SOURCE_CHANGED' if actual.host_id == host.host_id else second)
+        monkeypatch.setattr(domain_probe, 'invoke_probe', probe)
+        with pytest.raises(DataflowError) as failed:
+            source_access_domains(hosts, execution._physical.sources, store=execution.services.store,
+                bounds=execution._bounds, deadline_ms=2000)
+        assert failed.value.code == ('SOURCE_CHANGED' if second == 'SOURCE_CHANGED' else 'RESOURCE_INFEASIBLE')
+        assert called == [host.host_id, 'second-original-host']
+
+
 def test_native_original_process_executes_same_object_lock_protocol(deployed, tmp_path):
     from demiflow.execution.hosts.remote_session import open_host_session
     from demiflow.execution.hosts.native_provider import NativeWorkerProvider
