@@ -98,8 +98,17 @@ def test_coverage_is_stated_not_assumed(result):
                    'graph_route', 'graph_reader', 'graph_observe', 'graph_private_tag', 'graph_result',
                    'graph_literal_prefix', 'managed_http_service_digest'):
         assert branch in keys, branch
-    # Retired terminal-write carriers are not selectable by a new Dataset graph.
-    assert not {'input_carrier', 'output_carrier'} & keys
+    # Existing record carriers survive through the ordinary WriteOp; this does
+    # not restore an old terminal-write execution route.
+    assert {'input_carrier', 'output_carrier'} <= keys
+    assert not kinds('terminal') & {'write_lance', 'write_file', 'write_datasink'}
+    for item in compiled:
+        carried = [node for node in item['nodes'] if 'output_carrier' in node['configuration']]
+        if carried:
+            assert any(node['kernel_kind'] == 'WriteOp' for node in carried)
+            assert {node['kernel_kind'] for node in carried} <= {'join', 'WriteOp'}
+            assert any(node['kernel_kind'] == 'run' and 'input_carrier' in node['configuration']
+                       for node in item['nodes'])
     states = {node['state'] for node in nodes}
     assert states == {'none', 'auto_json', 'adapter', 'nonrecoverable'}, states
     assert any(node['resource_role'] == 'gpu' for node in nodes)
