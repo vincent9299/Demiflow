@@ -1035,11 +1035,11 @@ def read_execution_constants(ref: "ArtifactRef", *, store: RunArtifactStore, bou
             or value["schema"] != CONSTANTS_SCHEMA or type(value["constants"]) is not dict
             or any(type(fields) is not dict for fields in value["constants"].values())):
         raise DataflowError("INVALID_CONTRACT", "Invalid sealed runtime constants")
-    try:
-        for key in (value["action_id"], value["dag_id"], *value["constants"]):
-            identifier(key)
-    except RecoveryContractError as exc:
-        raise DataflowError("INVALID_CONTRACT", "Invalid runtime constants identity") from exc
+    from demiflow.execution.contracts.dataflow import _ident, _sha256
+    _ident(value["action_id"], "constants action")
+    _sha256(value["dag_id"], "constants graph")
+    for occurrence in value["constants"]:
+        _sha256(occurrence, "constants occurrence")
     return value
 
 

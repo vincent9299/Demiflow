@@ -128,7 +128,7 @@ def test_constants_are_bound_once_and_keep_original_seed(tmp_path, monkeypatch):
         assert plan.read_execution_constants(ref, store=store, bounds=store._bounds) == original
 
 
-@pytest.mark.parametrize('wrong', ['action_id', 'dag_id', 'membership', 'schema'])
+@pytest.mark.parametrize('wrong', ['action_id', 'dag_id', 'membership', 'schema', 'dag_shape', 'occurrence_shape'])
 def test_bound_constants_are_verified_before_reuse(tmp_path, wrong, monkeypatch):
     from demiflow.execution.seal import plan
     from demiflow.execution.contracts.recovery_contract import document, identity
@@ -141,6 +141,10 @@ def test_bound_constants_are_verified_before_reuse(tmp_path, wrong, monkeypatch)
             value['constants'] = {identity('foreign occurrence'): {'seed': 7}}
         elif wrong == 'schema':
             value['schema'] = 'unsupported'
+        elif wrong == 'dag_shape':
+            value['dag_id'] = 'not-a-graph-digest'
+        elif wrong == 'occurrence_shape':
+            value['constants'] = {'not-an-occurrence-digest': {'seed': 7}}
         else:
             value[wrong] = identity('foreign identity')
         raw = document(value)
@@ -151,7 +155,7 @@ def test_bound_constants_are_verified_before_reuse(tmp_path, wrong, monkeypatch)
         monkeypatch.setattr(plan.secrets, 'randbelow', never_regenerate)
         with pytest.raises(DataflowError) as caught:
             plan.resolve_execution_constants(graph, action=action, store=store, bounds=store._bounds)
-        assert caught.value.code == ('INVALID_CONTRACT' if wrong == 'schema' else 'CORRUPT_ARTIFACT')
+        assert caught.value.code == ('INVALID_CONTRACT' if wrong in {'schema', 'dag_shape', 'occurrence_shape'} else 'CORRUPT_ARTIFACT')
         assert run.journal.source_binding(action.action_id + plan._CONSTANTS_KEY) == artifact_reference_fields(ref)
 
 
