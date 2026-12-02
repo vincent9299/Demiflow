@@ -743,9 +743,9 @@ class _ManagedAgentSession(ManagedSession):
         """Hand the native session to an out-of-process operation on the saved session (compaction).
 
         Native compaction runs in its own process and resumes the saved session, while this handle's author
-        connection resumed it when the handle opened. A provider may let only one connection hold a session (DeepSeek
-        Harness refuses the second with "already owned by an active write handle"), so the author connection closes its
-        session first and its process is given a moment to exit. The handle then sends no further turns; hosts close it
+        connection resumed it when the handle opened. A client may let only one connection hold a session and refuse
+        a second one while the first holds it, so the author connection closes its session first and its process is
+        given a moment to exit. The handle then sends no further turns; hosts close it
         after a compaction as before, which reaps what is left.
         """
         self._author_released = True
