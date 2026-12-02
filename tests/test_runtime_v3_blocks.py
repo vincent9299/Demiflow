@@ -150,7 +150,7 @@ def test_batch_flushes_at_real_block_boundary_and_scalar_is_global(tmp_path):
             assert [r['batch'] for r in rows] == [3, 3, 3, 2, 2, 2, 2]
         finally:
             saved.release()
-        assert data.range(7).repartition(3).count().take_all()[0]['count'] == 7
+        assert data.range(7).repartition(3).count().take_all(max_rows=1, max_bytes=65536)[0]['count'] == 7
 
 
 def recovery_dataset():

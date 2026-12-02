@@ -429,7 +429,7 @@ def test_real_committed_cut_inside_arrow_batch_resumes_once(tmp_path, monkeypatc
         assert receipt.committed_version==1 and receipt.written_rows==64
         after=resumed.journal.execution_commits('action-1')
         assert after[:len(before)]==before and after[-1]['status']=='acked'
-        final=StateArtifacts(resumed).read(after[-1]['prepared']['state']['dataflow-cut-v3'])
+        final=StateArtifacts(resumed).read(after[-1]['prepared']['state']['dataflow-cut-v3'])['image']['payload']
         assert final['cut']['final']
     assert lance.dataset(target).to_table().equals(table, check_metadata=True)
     assert all(e['event'] not in {'python_fallback','python_decode'} for e in events(proof))
