@@ -272,7 +272,7 @@ def env(tmp_path):
             # Fault injection changes only stored bytes. All allocation,
             # scratch, reading, authentication and release stay production.
             def _path(self, key):
-                return self._root / 'objects' / key
+                return self._objects / key
             def tamper(self, ref, raw):
                 self._object_path(ref).write_bytes(raw)
         bounds = make_bounds()
