@@ -8,33 +8,34 @@ from demiflow.execution.pipeline.run_context import RunContext
 
 @pytest.mark.parametrize('phase', ['success', 'start', 'call_and_close', 'close', 'cancel', 'empty', 'stale_boot'])
 def test_real_process_hooks_survive_cleanup_and_preserve_failures(tmp_path, monkeypatch, phase):
-    from demiflow.execution.action_driver.dataflow import DataflowExecution
-    observed = []
-    original = DataflowExecution.close
-    def close(execution):
-        try:
-            return original(execution)
-        finally:
-            observed.extend(dict(value) for _, value in
-                getattr(execution, '_operator_lifecycles', {}).values())
-    monkeypatch.setattr(DataflowExecution, 'close', close)
-    if phase == 'stale_boot':
-        from demiflow.execution.hosts.endpoints import _EndpointBase
-        accept = _EndpointBase._accept_final_observations
-        def stale(endpoint, response):
-            if response.get('final_progress'):
-                response = {**response, 'final_progress': [dict(item, boot_id='stale-boot')
-                    for item in response['final_progress']]}
-            return accept(endpoint, response)
-        monkeypatch.setattr(_EndpointBase, '_accept_final_observations', stale)
+    import os
+    from _worker_event_fixtures import emit, events
     marker = str(tmp_path/'hooks')
+    trace = str(tmp_path/'hook-events')
+    injected = []
+    if phase == 'stale_boot':
+        from dataclasses import replace
+        from demiflow.execution.hosts.endpoints import _EndpointBase
+        accept = _EndpointBase._check_event_identity
+        def stale(endpoint, event):
+            if event.kind == 'work_finished' and not injected and Path(marker).exists():
+                assert 'closed' in Path(marker).read_text().splitlines()
+                injected.append((event.allocation_id, event.boot_id, event.work_id))
+                event = replace(event, boot_id='stale-boot')
+            return accept(endpoint, event)
+        monkeypatch.setattr(_EndpointBase, '_check_event_identity', stale)
     class Actor:
         def __init__(self):
             with open(marker, 'a') as f: f.write('created\n')
+            emit(trace, 'created')
         async def astart(self):
             with open(marker, 'a') as f: f.write('started\n')
-            if phase == 'start': raise ValueError('actual start failure')
+            if phase == 'start':
+                emit(trace, 'start_failed')
+                raise ValueError('actual start failure')
+            emit(trace, 'started')
         async def __call__(self, row):
+            emit(trace, 'called')
             if phase == 'call_and_close': raise ValueError('actual call failure')
             if phase == 'cancel':
                 import asyncio
@@ -42,7 +43,10 @@ def test_real_process_hooks_survive_cleanup_and_preserve_failures(tmp_path, monk
             return row
         async def aclose(self):
             with open(marker, 'a') as f: f.write('closed\n')
-            if phase in {'close', 'call_and_close'}: raise LookupError('actual close failure')
+            if phase in {'close', 'call_and_close'}:
+                emit(trace, 'close_failed')
+                raise LookupError('actual close failure')
+            emit(trace, 'closed')
     def execute():
         with RunContext.start(tmp_path/'run'), _local_execution(workers=4, worker_mode='process'):
             return data.from_items([] if phase == 'empty' else [{'x':1}]).map(Actor, concurrency=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
@@ -55,6 +59,7 @@ def test_real_process_hooks_survive_cleanup_and_preserve_failures(tmp_path, monk
         from demiflow.execution.contracts.dataflow_errors import DataflowError
         with pytest.raises(DataflowError, match='FENCED'):
             execute()
+        assert len(injected) == 1
     elif phase == 'start':
         with pytest.raises(ValueError, match='actual start failure'):
             execute()
@@ -63,20 +68,24 @@ def test_real_process_hooks_survive_cleanup_and_preserve_failures(tmp_path, monk
         with pytest.raises(asyncio.CancelledError, match='actual callback cancellation'):
             execute()
     else:
-        with pytest.raises(ExceptionGroup, match='worker cleanup failed') as failed:
+        # The common work boundary propagates the sole real close failure;
+        # there is no retired per-actor report/cleanup aggregation owner.
+        with pytest.raises(LookupError, match='actual close failure'):
             execute()
-        assert any(isinstance(error, LookupError) and str(error) == 'actual close failure'
-                   for error in failed.value.exceptions)
+    observed = events(trace)
     if phase == 'empty':
         assert not observed and not Path(marker).exists()
         return
     assert Path(marker).read_text().splitlines() == ['created','started','closed']
-    assert observed
-    facts = observed[-1]
+    assert observed and len({item['pid'] for item in observed}) == 1
+    assert all(item['pid'] != os.getpid() for item in observed)
+    from collections import Counter
+    facts = Counter(item['event'] for item in observed)
     assert facts['created'] == 1
     assert facts['started'] == (0 if phase == 'start' else 1)
     assert facts['start_failed'] == (1 if phase == 'start' else 0)
-    assert facts['closed'] == (0 if phase in {'close','call_and_close','stale_boot'} else 1)
+    assert facts['called'] == (0 if phase == 'start' else 1)
+    assert facts['closed'] == (0 if phase in {'close','call_and_close'} else 1)
     assert facts['close_failed'] == (1 if phase in {'close','call_and_close'} else 0)
 
 
@@ -130,10 +139,11 @@ def transform(row: Input) -> list[Output]:
 async def batch(rows: list[Output]) -> list[Output]:
     return rows
 '''
-    flow = '''from operators.custom import transform,batch
+    flow = '''from demiflow.lance import LanceWriteSpec
+from operators.custom import transform,batch
 def run(*,source,target):
     result=data.read_lance(source['uri'], version=source['version'], columns=['case_id']).flat_map(transform).map_batches(batch,batch_size=2,batch_format='rows',concurrency=1,queue_depth=1).materialize()
-    return result.write_lance(target['uri'],mode='create',return_receipt=True)
+    return result.write(LanceWriteSpec(target['uri'],mode='create'),mode='create').run()
 '''
     if not supported:
         with pytest.raises(ForgeError, match='fixed residency'):
