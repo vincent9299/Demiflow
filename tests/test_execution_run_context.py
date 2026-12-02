@@ -166,8 +166,8 @@ def test_sdk_actions_with_different_graph_budgets_lower_commit_and_place_with_on
         many = data.range(3)
         for _ in range(8):
             many = many.map(never_called, node_concurrency=2, concurrency_group='group-0')
-        with run.action({'purpose': 'compile larger original graph'}) as first:
-            request = replace(_request(many, action_id=first.action_id), action=first)
+        with run.action({'kind': 'run', 'purpose': 'compile larger original graph'}) as first:
+            request = replace(_request(many, kind='run', arguments={}, action_id=first.action_id), action=first)
             compiled = lower_action(request, bounds=large, inputs=compile_inputs(request,
                 control_declarations=run.control_declarations, node_groups=run.execution.node_groups))
             assert len(compiled.control_bindings) == 8
@@ -175,8 +175,8 @@ def test_sdk_actions_with_different_graph_budgets_lower_commit_and_place_with_on
             state = run.get_execution_shares(bounds=large)
             first.complete({'compile_only': True})
         one = data.range(2).map(never_called, node_concurrency=1, concurrency_group='group-1')
-        with run.action({'purpose': 'compile smaller subsequent graph'}) as second:
-            request = replace(_request(one, action_id=second.action_id), action=second)
+        with run.action({'kind': 'run', 'purpose': 'compile smaller subsequent graph'}) as second:
+            request = replace(_request(one, kind='run', arguments={}, action_id=second.action_id), action=second)
             compiled = lower_action(request, bounds=small, inputs=compile_inputs(request,
                 control_declarations=run.control_declarations, node_groups=run.execution.node_groups))
             assert len(compiled.graph.nodes) == 3 and len(compiled.control_bindings) == 1
@@ -188,7 +188,7 @@ def test_sdk_actions_with_different_graph_budgets_lower_commit_and_place_with_on
             physical = compile_physical_dataflow(compiled.graph, snapshots, (), policy=policy,
                 bounds=small, hosts=(_host(),), constants_ref=_constants(), node_groups=run.execution.node_groups)
             assert physical.bounds.max_nodes == 3
-            assert physical.schema == 'demiflow.physical_dataflow.v5'
+            assert physical.schema == 'demiflow.physical_dataflow.v8'
             second.complete({'compile_only': True})
 
 

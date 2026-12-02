@@ -78,7 +78,8 @@ def test_field_declarations_reject_ambiguous_names_and_known_collisions():
             normalize_bound_inputs(values)
     with pytest.raises(ValueError, match='unique'):
         normalize_outputs({'a': 'id', 'b': 'id'})
-    ds = data.from_items([{'a': 1, 'b': 2}])
+    import pyarrow as pa
+    ds = data.from_arrow(pa.table({'a': [1], 'b': [2]}))
     with pytest.raises(ValueError, match='collides'):
         ds.rename_columns({'a': 'b'})
     with pytest.raises(ValueError, match='one name'):
