@@ -87,6 +87,36 @@ def validate_fixed_dataset_snapshot(snapshot: SourceSnapshot, *, declaration) ->
         raise DataflowError('INVALID_CONTRACT', 'Fixed dataset source is not its original complete scan')
 
 
+def exact_scan_rows(snapshot: SourceSnapshot) -> bool:
+    """Whether original fixed source rows can support exact-key publication.
+
+    This is a passive query of an already authenticated source snapshot. An
+    unfiltered scan may have a finite prefix limit; projection, filtering,
+    search and unknown connectors provide no such proof. The caller must
+    separately prove its input is the unchanged direct source edge. This fact
+    neither grants data access nor bypasses the writer's key validation.
+    """
+    if type(snapshot) is not SourceSnapshot:
+        return False
+    fixed = snapshot.immutable_identity
+    if (snapshot.kind not in ('lance', 'LanceSource') or not snapshot.finite
+            or snapshot.replay != 'seek' or fixed.get('kind') != 'LanceSource'
+            or type(fixed.get('version')) is not int or fixed['version'] < 1):
+        return False
+    query = fixed.get('query')
+    required = {'kind', 'uri', 'version', 'columns', 'filter', 'limit', 'storage_options'}
+    if (not isinstance(query, Mapping) or not required <= query.keys()
+            or query.keys() - required - {'projection', 'batch_size', 'batch_readahead', 'fragment_readahead'}
+            or query['kind'] != 'scan' or not isinstance(query['uri'], str) or not query['uri']
+            or not isinstance(query['storage_options'], Mapping)
+            or query['columns'] not in ((), []) or query.get('projection')
+            or query['filter'] is not None):
+        return False
+    return ((query['version'] is None or type(query['version']) is int
+             and query['version'] == fixed['version'])
+            and (query['limit'] is None or type(query['limit']) is int and query['limit'] > 0))
+
+
 def _canonical_kind(kind):
     # Only new snapshots emit semantic kinds. Existing stored snapshots remain
     # byte-for-byte unchanged and are interpreted through the explicit map.
