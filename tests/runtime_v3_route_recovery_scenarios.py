@@ -102,7 +102,7 @@ def _kill_owned_worker(execution,fx):
     return fact
 
 
-def _recover(fx,name,build,*,eligible=None,workers=8,first_run=None,parked=False):
+def _recover(fx,name,build,*,eligible=None,workers=8,first_run=None,parked=False,recovery_error=None):
     from demiflow.execution.action_driver.dataflow import DataflowExecution
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     from demiflow.execution.contracts.dataflow_codec import _thaw_json
@@ -256,19 +256,32 @@ def _recover(fx,name,build,*,eligible=None,workers=8,first_run=None,parked=False
                 or error.get('authenticated_ray_death') is True),error
         before=run.journal.execution_commits('action-1')
         assert before[-1]['status']=='acked' and not loss['boundary']['final']
-        with RunContext.resume(ref) as resumed:
-            assert resumed.attempt==loss['attempt']+1 and resumed.fence!=loss['fence']
-            rows=build().take_all(max_rows=1_000_000, max_bytes=1024**3)
-            after=resumed.journal.execution_commits('action-1')
-            assert after[:len(before)]==before and after[-1]['status']=='acked'
-            attempts={'old':loss['attempt'],'new':resumed.attempt,'old_fence':loss['fence'],'new_fence':resumed.fence}
+        rows, recovery_failure = None, None
+        try:
+            with RunContext.resume(ref) as resumed:
+                assert resumed.attempt==loss['attempt']+1 and resumed.fence!=loss['fence']
+                attempts={'old':loss['attempt'],'new':resumed.attempt,'old_fence':loss['fence'],'new_fence':resumed.fence}
+                rows=build().take_all(max_rows=1_000_000, max_bytes=1024**3)
+        except Exception as failure:
+            if recovery_error is None or not isinstance(failure, recovery_error):
+                raise
+            recovery_failure = {'type': type(failure).__name__, 'message': str(failure)}
+        after=resumed.journal.execution_commits('action-1')
+        assert after[:len(before)]==before
+        assert (recovery_failure is not None) == (recovery_error is not None)
+        if recovery_error is None:
+            assert after[-1]['status']=='acked'
+        with resumed.journal._connection() as db:
+            budgets = {name: {'consumed': count, 'ceiling': ceiling}
+                       for name, count, ceiling in db.execute('SELECT name,consumed,ceiling FROM runtime_budgets')}
         bundle=load_execution_plan(ref.directory,'action-1')
         assert bundle['physical'].plan_id==loss['plan_id'] and bundle['graph'].dag_id==loss['dag_id']
         physical=bundle['physical'];graph=bundle['graph']
         assert not blocker.attempts
-    assert cuts[-1]['final'] and duplicates
+    assert duplicates and (cuts[-1]['final'] or recovery_failure is not None)
     result={'rows':rows,'loss':loss,'error':error,'cuts':cuts,'events':events,'duplicate_delivery':duplicates,
         'attempts':attempts,'commits_before':before,'commits_after':after,
+        'recovery_failure':recovery_failure,'budgets':budgets,
         'physical':{'plan_id':physical.plan_id,'dag_id':graph.dag_id,
             'exchanges':[asdict(e) for e in physical.exchanges],
             'stages':[{'stage_id':s.stage_id,'partitions':list(s.partitions),
@@ -336,7 +349,7 @@ def _assert_actual_routes(result):
     result['verified_suffix']=suffix
 
 
-def public_shared_models(fx):
+def public_shared_models(fx, *, reuse=True):
     from demiflow import data
     from demiflow.operator_llm.parser import parse_prompt_pack
     from test_runtime_v3_native_execution import PACK
@@ -348,19 +361,32 @@ def public_shared_models(fx):
             inputs={'payload':'i'},output='answer',concurrency=1,queue_depth=1,max_requests=12,
             routes={name:{'config':parse_prompt_pack(PACK.replace('local-fixture','route-'+name)),
                           'concurrency':1,'max_requests':6} for name in ('a','b')},route='route',
-            options={'max_response_bytes':65536,'max_event_bytes':65536,'trust_env':False})
+            options={'max_response_bytes':65536,'max_event_bytes':65536,'trust_env':False,
+                     **({'response_records': {'reuse': True}} if reuse else {})})
         return routed.map(_model_result).union(source.map(_echo,concurrency=1,queue_depth=1))
     with _model_server() as calls:
         def eligible(facts):
             counts = facts.setdefault('paid_request_counts', [])
             if len(calls) not in counts:
                 counts.append(len(calls))
-            return 0 < len(calls) < 12
-        result=_recover(fx,'public-shared-model-routes',build,eligible=eligible)
+            prefix = facts['sources'][0]['offset']['index']
+            # Require actual paid work outside the original ACK as well as a
+            # confirmed prefix, to distinguish optional reuse from default cost.
+            return 0 < prefix < len(calls) < 12
+        from demiflow.operator_llm.errors import PromptBudgetExceededError
+        result=_recover(fx,'public-shared-model-routes',build,eligible=eligible,
+            recovery_error=None if reuse else PromptBudgetExceededError)
         assert len(calls)==12
         expected={(i,branch) for i in range(12) for branch in ('echo','model')}
-        assert {(r['i'],r['branch']) for r in result['rows']}==expected and len(result['rows'])==24
-        for row in result['rows']:
+        if reuse:
+            assert {(r['i'],r['branch']) for r in result['rows']}==expected and len(result['rows'])==24
+        else:
+            assert result['recovery_failure']['type'] == 'PromptBudgetExceededError'
+            assert result['budgets']['requests']['consumed'] == 12
+            assert any(budget == {'consumed': 12, 'ceiling': 12}
+                       for name, budget in result['budgets'].items() if name.startswith('requests-'))
+            assert len({json.dumps(c['messages'], sort_keys=True) for c in calls}) < 12
+        for row in result['rows'] or ():
             if row['branch']=='model':assert row['answer']=='route-'+row['route']
             assert row['source_pid']!=row['consumer_pid']!=os.getpid()
         seen=[json.loads(line) for path in directory.glob('*.jsonl') for line in path.read_text().splitlines()]
