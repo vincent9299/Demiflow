@@ -174,6 +174,13 @@ def _recover(fx,name,build,*,eligible=None,workers=8,first_run=None,parked=False
                     'confirmed_rows_unchanged':counters[0],'terminal_seen_unchanged':counters[1],
                     'commit_prefix_unchanged':len(prefix)})
             else:raise AssertionError('duplicate real in-flight delivery admitted')
+        # Paid responses can arrive after the first real ACK. Observe that
+        # original image while the same live workers still own its suffix.
+        image = execution._restore_image
+        if image is not None and not image.cut.final and not loss:
+            facts = next((c for c in reversed(cuts) if c['commit_id'] == image.commit_id), None)
+            if facts is not None:
+                attempt_loss(execution, image, facts)
         return result
     def boundary(execution):
         result=advance(execution)

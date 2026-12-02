@@ -181,7 +181,9 @@ def test_four_methods_recover_original_prepare_and_refuse_corruption(tmp_path, m
             result = execute_four()
             assert len(result.write_receipts) == 1
         assert json.loads(path.read_text()) == [{'id': i} for i in range(3)]
-    assert Path(str(path) + '.events').read_text().splitlines() == (['prepare'] if corrupt else ['prepare', 'commit'])
+    assert Path(str(path) + '.events').read_text().splitlines() == (
+        ['start', 'prepare', 'failed'] if corrupt else
+        ['start', 'prepare', 'failed', 'start', 'commit', 'complete'])
 
 
 def test_callback_invalid_result_remains_unknown_and_failure_hook_runs_once(tmp_path):

@@ -266,14 +266,16 @@ class GraphWriteBatches:
                              rows=batch['rows'], bytes=target['size_bytes'])], total_rows=batch['rows'],
                         total_bytes=0 if target is None else target['size_bytes'], columns=None)
                     def input_blocks(read_bounds):
+                        selection = self.node.kernel.configuration.get('write_selection')
                         original = publication_blocks(manifest, store=self.store, bounds=read_bounds,
                             batch_rows=self.service.batch_rows,
-                            publication_workspace=read_bounds.max_resident_bytes, publication_metadata=True)
+                            publication_workspace=read_bounds.max_resident_bytes, publication_metadata=True,
+                            declared_schema=self.target.schema if not selection else None)
                         from .write_projection import selected_blocks
                         members = None if batch.get('selected') is None else frozenset(batch['selected'])
                         choices = None if members is None else (index in members for index in range(batch['rows']))
                         return selected_blocks(original, choices=choices,
-                            columns=self.target.schema.names if self.material is None and self.target.schema is not None
+                            columns=self.target.schema.names if selection and self.material is None and self.target.schema is not None
                                     else None, bounds=read_bounds)
                     if self.material is not None:
                         from .material_batches import selected_material_rows

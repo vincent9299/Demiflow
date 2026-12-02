@@ -124,15 +124,29 @@ class GraphWriteService:
         from demiflow.execution.pipeline.run_context import run_scope, payload_scope
         with run_scope(self.run), payload_scope(self.run, None,
                 owner_limits={'memory_bytes': self.bounds.max_resident_bytes}):
-            for occurrence, (node, _, _, _) in self._targets.items():
+            for occurrence, (node, stage, _, _) in self._targets.items():
                 if node.kernel.configuration['target_kind'] != 'datasink':
                     continue
-                target, *_ = self._whole_target(node)
-                self._started_targets.add(occurrence)
-                with payload_scope(self.run, None,
-                        owner_limits={'memory_bytes': self._measure_targets()}):
-                    target.on_write_start(None)
-                self._measure_targets()
+                work = whole_work_id(self.execution._physical.plan_id, stage.stage_id, stage.partitions[0])
+                scope = write_scope_id(self.action.action_id, occurrence, work, 0)
+                fact = self.run.journal.latest_execution_commit(scope)
+                # Inspection of original output cannot replay business hooks.
+                # A prepared recovery starts only if 13 actually authorizes a
+                # publication; an unresolved attempt is inspection only.
+                if fact is None or fact['status'] == 'pending':
+                    self._start_target(node)
+
+    def _start_target(self, node):
+        occurrence = node.occurrence_id
+        if occurrence in self._started_targets:
+            return
+        from demiflow.execution.pipeline.run_context import run_scope, payload_scope
+        target, *_ = self._whole_target(node)
+        self._started_targets.add(occurrence)
+        with run_scope(self.run), payload_scope(self.run, None,
+                owner_limits={'memory_bytes': self._measure_targets()}):
+            target.on_write_start(None)
+        self._measure_targets()
 
     def _measure_targets(self):
         from .target_residency import retained_targets
@@ -145,16 +159,19 @@ class GraphWriteService:
         if node.kernel.configuration['target_kind'] != 'datasink':
             return sink
         from .target_residency import OwnedTarget
-        return OwnedTarget(sink, self._measure_targets, self.run)
+        return OwnedTarget(sink, self._measure_targets, self.run,
+                           start=lambda: self._start_target(node))
 
     def failed(self, error):
         """Notify unfinished writes once; preserve the actual primary exception."""
-        from demiflow.execution.pipeline.run_context import run_scope
+        from demiflow.execution.pipeline.run_context import run_scope, payload_scope
         with run_scope(self.run):
             for occurrence in self._started_targets - self._confirmed_targets - self._failed_targets:
                 self._failed_targets.add(occurrence)
                 try:
-                    self._custom_targets[occurrence][0].on_write_failed(error)
+                    with payload_scope(self.run, None,
+                            owner_limits={'memory_bytes': self._measure_targets()}):
+                        self._custom_targets[occurrence][0].on_write_failed(error)
                     self._measure_targets()
                 except BaseException as notification:
                     error.add_note('Write failure notification also failed: ' + str(notification))
@@ -168,7 +185,7 @@ class GraphWriteService:
             raise DataflowError('UNKNOWN_EFFECT', 'Completion notification requires the original ACK')
         self._confirmed_targets.add(occurrence)
         from demiflow.data.datasink import WriteResult, validate_write_result
-        from demiflow.execution.pipeline.run_context import run_scope
+        from demiflow.execution.pipeline.run_context import run_scope, payload_scope
         data = fact['receipts'][sink_id]['data']
         if 'native' in data:
             data = data['native']['data']
@@ -179,7 +196,8 @@ class GraphWriteService:
             metadata={**data.get('metadata', {}), **{key: value for key, value in data.items() if key not in fields}})
         validate_write_result(result)
         try:
-            with run_scope(self.run):
+            with run_scope(self.run), payload_scope(self.run, None,
+                    owner_limits={'memory_bytes': self._measure_targets()}):
                 self._custom_targets[occurrence][0].on_write_complete(result)
                 self._measure_targets()
         except BaseException as notification:

@@ -105,8 +105,9 @@ def retained_targets(targets, lifecycle, *, maximum):
 
 class OwnedTarget(Datasink):
     """One existing adapter with a retained-state check at each SPI boundary."""
-    def __init__(self, native, check, run):
+    def __init__(self, native, check, run, *, start):
         self.native, self.check, self.run = native, check, run
+        self.start = start
 
     def _call(self, name, *args):
         try:
@@ -124,9 +125,11 @@ class OwnedTarget(Datasink):
         return result
 
     def prepare(self, blocks, context):
+        self.start()
         return self._call('prepare', blocks, context)
 
     def commit(self, prepared, context):
+        self.start()
         return self._call('commit', prepared, context)
 
     def inspect(self, prepared, context):

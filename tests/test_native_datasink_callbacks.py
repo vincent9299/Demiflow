@@ -63,7 +63,9 @@ def test_completion_callback_failure_keeps_ack_and_resume_does_not_rewrite(tmp_p
         result = consume_target(_source(events), sink, mode='write')
     assert write_facts(journal) == before
     calls = _events(events)
-    assert calls.count(['start']) == calls.count(['complete', 2]) == 2
+    # Recovery inspects the original ACK; a notification failure cannot replay
+    # arbitrary business hooks or create a second completion transaction.
+    assert calls.count(['start']) == calls.count(['complete', 2]) == 1
     assert calls.count(['prepare']) == calls.count(['commit']) == 1
     assert calls.count(['source']) == 2
     assert not any(c[0]=='failed' for c in calls)
