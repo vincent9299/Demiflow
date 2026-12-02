@@ -238,9 +238,6 @@ class FileSink(Datasink):
             self.target_schema = decode(binding['schema'], bounds=schema_bounds(self.run.limits))
         self.root = self.run.object_namespace(self.target.parent) / 'files' / action.action_id
         self.root.mkdir(parents=True, exist_ok=True)
-        # Staging handles of a failed preparation whose close did not succeed.
-        # They stay owned here until a real close; nothing else tracks them.
-        self._unclosed = []
 
     def recovery_identity(self):
         return {'kind': 'file', 'format': self.format, 'path': str(self.target),
@@ -329,9 +326,6 @@ class FileSink(Datasink):
         with self._lock():
             if _info(self.target) != self.baseline:
                 raise UnresolvedCommit('File output target changed before preparation')
-        # A handle still open from an earlier failed attempt could write into
-        # this staging again; finish that close first or refuse to start.
-        self._close_unclosed()
         # The original publication generator reports what it still holds while
         # a block is out. Conversion and encoding below are admitted on top of
         # that same holding, inside the one publication grant.
@@ -462,70 +456,50 @@ class FileSink(Datasink):
             raise
 
     def _discard_staging(self, path, original, stream, writer, raw):
-        """Remove this preparation's private staging; the first failure stays.
+        """Close this preparation's own handles, then remove its private staging.
 
-        Preparation never publishes, so this inode cannot be the target. The
-        file is unlinked and its registration settled only when every handle
-        on it is known closed: an open descriptor keeps the bytes on disk
-        whatever the directory says. A handle whose close failed stays owned
-        by this sink (``_unclosed``) with its file and reservation untouched,
-        and the next preparation finishes that close first. Once the file is
-        really gone, the commit-owned registration is settled to the actual
-        zero through the same journal call that reserved it; no other ledger
-        or refund exists. Every cleanup failure is a note on the first error.
+        The preparation that opened the file is its only owner (the sink is
+        built per commit and nothing later holds it), so the one real close
+        happens here, in the same call. Preparation never publishes, so this
+        inode cannot be the target.
+
+        The descriptor's actual state decides what follows. A buffered file
+        closes its descriptor even when the final flush fails, so ``closed``
+        is the fact, not the absence of an exception. Only then is the file
+        unlinked and, once it is really gone, the commit-owned registration
+        settled to the actual zero through the same journal call that
+        reserved it. If the descriptor cannot be shown closed, its bytes may
+        still be on disk: nothing is unlinked or settled, and the staging and
+        its reservation stay for the journal's existing orphan cleanup. That
+        unknown is reported on the first failure, never hidden; every cleanup
+        failure is a note on it.
         """
+        def note(text):
+            original.add_note('File staging cleanup also failed: ' + text)
+
         if stream is not None:
             stream.abandoned = True
-        failures = self._close_handles(writer, raw)
-        try:
-            if failures:
-                self._unclosed.append((path, *failures[0]))
-                raise failures[1]
-            self._settle_staging(path)
-        except Exception as error:
-            original.add_note('File staging cleanup also failed: ' + type(error).__name__ + ': ' + str(error))
-
-    @staticmethod
-    def _close_handles(writer, raw):
-        """Close the native writer, then the file; return what is still open.
-
-        A buffered file closes its descriptor even when the final flush
-        fails, so ``closed`` (not the absence of an exception) is the fact.
-        """
-        error = None
         if writer is not None:
             try:
+                # The native writer owns memory only; the file is ``raw``.
                 writer.close()
-            except Exception as failure:
-                error = failure
-            else:
-                writer = None
+            except Exception as error:
+                note(type(error).__name__ + ': ' + str(error))
         if raw is not None:
             try:
                 raw.close()
-            except Exception as failure:
-                error = error or failure
-            if raw.closed:
-                raw = None
-        if writer is None and raw is None:
-            return None
-        return (writer, raw), error or OSError('File staging handle is still open')
-
-    def _settle_staging(self, path):
-        path.unlink(missing_ok=True)
-        self._sync(path.parent)
-        if _info(path) is None:
-            self.run.reserve_artifact_bytes(path, 0)
-
-    def _close_unclosed(self):
-        while self._unclosed:
-            path, writer, raw = self._unclosed[0]
-            failures = self._close_handles(writer, raw)
-            if failures:
-                self._unclosed[0] = (path, *failures[0])
-                raise failures[1]
-            self._unclosed.pop(0)
-            self._settle_staging(path)
+            except Exception as error:
+                note(type(error).__name__ + ': ' + str(error))
+            if not raw.closed:
+                note('staging descriptor is not known closed; its file and reservation are kept')
+                return
+        try:
+            path.unlink(missing_ok=True)
+            self._sync(path.parent)
+            if _info(path) is None:
+                self.run.reserve_artifact_bytes(path, 0)
+        except Exception as error:
+            note(type(error).__name__ + ': ' + str(error))
 
     @staticmethod
     def _sync(directory):

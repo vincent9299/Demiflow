@@ -377,93 +377,115 @@ def test_column_without_a_layout_bound_is_refused_before_any_row_is_built(tmp_pa
     assert not target.exists()
 
 
-class _Unclosable:
-    """A staging file whose close fails; ``closed`` tells whether the fd went."""
+class _FailingFlush(io.FileIO):
+    """A real descriptor whose final write fails, under a real BufferedWriter."""
+    refuse = False
 
-    def __init__(self, raw, *, descriptor_closes):
-        self._raw, self._descriptor_closes, self.failures = raw, descriptor_closes, 1
+    def write(self, data):
+        if self.refuse:
+            raise OSError(28, 'No space left on device')
+        return super().write(data)
+
+
+class _NeverClosed:
+    """A handle that cannot be shown closed: the unknown this sink must report."""
+
+    def __init__(self, raw):
+        self._raw = raw
 
     def __getattr__(self, name):
         return getattr(self._raw, name)
 
-    @property
-    def closed(self):
-        return self._raw.closed
+    closed = False
 
     def close(self):
-        if self.failures:
-            self.failures -= 1
-            if self._descriptor_closes:
-                self._raw.close()
-            raise OSError('final flush failed')
-        self._raw.close()
+        raise OSError('close did not complete')
 
 
-def _failing_close(monkeypatch, *, descriptor_closes):
+def _staging_files(monkeypatch, make):
     opened, fdopen = [], file_sink.os.fdopen
     def wrap(fd, mode, *args, **kwargs):
-        stream = fdopen(fd, mode, *args, **kwargs)
         # Only the sink's own staging file; every other descriptor is real.
         if mode != 'wb' or not file_sink.os.readlink('/proc/self/fd/%d' % fd).endswith('.prepared'):
-            return stream
-        opened.append(_Unclosable(stream, descriptor_closes=descriptor_closes))
-        return opened[-1]
+            return fdopen(fd, mode, *args, **kwargs)
+        opened.append((fd, make(fd)))
+        return opened[-1][1]
     monkeypatch.setattr(file_sink.os, 'fdopen', wrap)
     return opened
 
 
-def test_staging_whose_descriptor_is_still_open_is_neither_removed_nor_settled(tmp_path, monkeypatch):
-    table = rows_table(40)
+def _failing_source(table):
     def blocks():
         yield table
         raise ValueError('original source failed')
-    target = tmp_path / 'rows.json'
-    with write_scope(tmp_path) as (run, scope):
-        sink = FileSink(scope, FileWriteTarget('json', str(target)), mode='create')
-        with monkeypatch.context() as patch:
-            opened = _failing_close(patch, descriptor_closes=False)
-            with pytest.raises(ValueError, match='original source failed') as failure:
-                publish(scope, sink, blocks(), 40)
-        assert any('final flush failed' in note for note in failure.value.__notes__)
-        # The open descriptor still holds the bytes: file and reservation stay,
-        # and the sink keeps the very handle that must still be closed.
-        files = list(sink.root.glob('*.prepared'))
-        registered, = staged(run).values()
-        assert len(files) == 1 and registered > 0 and not opened[0].closed
-        assert [item[2] for item in sink._unclosed] == [opened[0]]
-        # The next preparation finishes that close, settles, then starts over.
-        fact = publish(scope, sink, iter([table]), 40)
-        assert fact['status'] == 'acked' and opened[0].closed and not sink._unclosed
-    assert target.read_bytes() == reference(table, 'json')
+    return blocks()
 
 
-def test_failed_final_flush_with_a_closed_descriptor_is_removed_and_settled(tmp_path, monkeypatch):
-    table = rows_table(40)
-    def blocks():
-        yield table
-        raise ValueError('original source failed')
+def test_failed_final_flush_still_closes_the_real_descriptor_then_removes_and_settles(tmp_path, monkeypatch):
+    """Real BufferedWriter over a real fd: close raises, yet the fd is closed."""
+    import os
+    table = rows_table(4)
     with write_scope(tmp_path, unfinished=True) as (run, scope):
         sink = FileSink(scope, FileWriteTarget('json', str(tmp_path / 'rows.json')), mode='create')
         with monkeypatch.context() as patch:
-            opened = _failing_close(patch, descriptor_closes=True)
-            with pytest.raises(ValueError, match='original source failed'):
-                publish(scope, sink, blocks(), 40)
-        assert opened[0].closed and not sink._unclosed
+            opened = _staging_files(patch, lambda fd: io.BufferedWriter(_FailingFlush(fd, 'wb'), buffer_size=1 << 20))
+            def blocks():
+                yield table
+                # Everything is still in the buffer; its flush at close fails.
+                opened[0][1].raw.refuse = True
+                raise ValueError('original source failed')
+            with pytest.raises(ValueError, match='original source failed') as failure:
+                publish(scope, sink, blocks(), 4)
+        fd, stream = opened[0]
+        assert any('No space left' in note for note in failure.value.__notes__)
+        assert stream.closed
+        with pytest.raises(OSError):
+            os.fstat(fd)
+        # The descriptor is really gone, so removal and settlement are sound.
         assert not list(sink.root.glob('*.prepared')) and list(staged(run).values()) == [0]
 
 
-def test_close_failure_after_a_complete_write_keeps_the_handle_for_cleanup(tmp_path, monkeypatch):
+def test_descriptor_not_known_closed_keeps_file_and_reservation_and_says_so(tmp_path, monkeypatch):
     table = rows_table(40)
+    with write_scope(tmp_path, unfinished=True) as (run, scope):
+        sink = FileSink(scope, FileWriteTarget('json', str(tmp_path / 'rows.json')), mode='create')
+        with monkeypatch.context() as patch:
+            opened = _staging_files(patch, lambda fd: _NeverClosed(io.open(fd, 'wb')))
+            with pytest.raises(ValueError, match='original source failed') as failure:
+                publish(scope, sink, _failing_source(table), 40)
+        notes = ' '.join(failure.value.__notes__)
+        assert 'close did not complete' in notes and 'not known closed' in notes
+        # Unknown: nothing was unlinked and nothing was refunded.
+        files = list(sink.root.glob('*.prepared'))
+        registered, = staged(run).values()
+        assert len(files) == 1 and registered > 0
+        # The sink keeps no hidden duty that only another prepare could clear.
+        assert not hasattr(sink, '_unclosed')
+        opened[0][1]._raw.close()
+        staging = files[0]
+    # The journal's existing orphan cleanup owns what was left behind.
+    assert not staging.exists()
+
+
+def test_close_failure_after_a_complete_write_is_cleaned_by_the_same_prepare(tmp_path, monkeypatch):
+    table = rows_table(40)
+    class FailsOnce(io.BufferedWriter):
+        failed = False
+        def close(self):
+            if not self.failed:
+                self.failed = True
+                raise OSError('final close failed')
+            super().close()
     with write_scope(tmp_path) as (run, scope):
         sink = FileSink(scope, FileWriteTarget('json', str(tmp_path / 'rows.json')), mode='create')
         with monkeypatch.context() as patch:
-            opened = _failing_close(patch, descriptor_closes=False)
-            with pytest.raises(OSError, match='final flush failed') as failure:
+            opened = _staging_files(patch, lambda fd: FailsOnce(io.FileIO(fd, 'wb')))
+            with pytest.raises(OSError, match='final close failed') as failure:
                 publish(scope, sink, iter([table]), 40)
-        # prepare's own close failed, but the handle was still named: cleanup
-        # closed that same handle for real, and only then removed and settled.
+        # prepare's own close failed with the handle still named; the cleanup
+        # of that same call closed it for real, then removed and settled.
         assert not getattr(failure.value, '__notes__', [])
-        assert opened[0].closed and not sink._unclosed
+        assert opened[0][1].closed
         assert not list(sink.root.glob('*.prepared')) and list(staged(run).values()) == [0]
         fact = publish(scope, sink, iter([table]), 40)
         assert fact['status'] == 'acked'

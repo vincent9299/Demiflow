@@ -130,10 +130,12 @@ class TerminalLiveBlock:
         taken is released by its own transport callback, never by this retry.
         """
         if not self.admitted:
-            iterator, self._iterator = self._iterator, None
-            close = getattr(iterator, 'close', None)
+            # The reader reference is dropped only after its close returned;
+            # a failed close is retried on the same reader.
+            close = getattr(self._iterator, 'close', None)
             if close is not None:
                 close()
+            self._iterator = None
             self.admitted = True
         borrowed = self._borrowed
         if borrowed is not None:

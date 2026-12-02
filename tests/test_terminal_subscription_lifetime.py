@@ -554,3 +554,34 @@ def test_type_without_a_layout_bound_is_refused_before_conversion():
         rows.record(admit=admitted.append)
     # Nothing was admitted on an estimate and no row was built.
     assert not admitted and rows.index == 0
+
+
+def test_block_reader_whose_close_fails_is_kept_and_closed_on_retry():
+    from demiflow.execution.outputs.terminal_transport import TerminalLiveBlock
+    terminal = Terminal(_bounds())
+    terminal.deliver('frames', [_record(index, {'n': index}) for index in range(2)], native=False)
+    subscription = terminal.subscription
+    rows = subscription.read_admitted(max_records=1, deadline_ms=500)
+    del rows
+    block = subscription._live_block
+    assert type(block) is TerminalLiveBlock
+    class Reader:
+        def __init__(self, inner):
+            self.inner, self.closes = inner, 0
+        def __next__(self):
+            return next(self.inner)
+        def close(self):
+            self.closes += 1
+            if self.closes == 1:
+                raise OSError('reader close failed')
+            self.inner.close()
+    reader = block._iterator = Reader(block._iterator)
+    with pytest.raises(OSError, match='reader close failed'):
+        subscription.close()
+    # The same reader is still owned; it was not dropped before it closed.
+    assert block._iterator is reader and not block.admitted and subscription.close_pending
+    gc.collect()
+    subscription.close()
+    assert reader.closes == 2 and block._iterator is None and block.admitted
+    assert not subscription.close_pending
+    terminal.finish()
