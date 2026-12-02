@@ -596,7 +596,7 @@ class FileReader(_BaseReader):
                 or len(files) != len(plan.paths)
                 or any(type(entry) is not dict or entry.get('path') != str(Path(path))
                        for entry, path in zip(files, plan.paths))):
-            raise DataflowError('SOURCE_CHANGED', 'File manifest membership differs from its declaration')
+            raise DataflowError('SOURCE_CHANGED', 'Sealed file path differs from its declaration or manifest membership')
         self._plan = plan
         self._display_paths = tuple(str(Path(path)) for path in plan.paths)
         self._paths = tuple(entry.get('read_path', entry['path']) for entry in files)
@@ -833,46 +833,8 @@ class FileReader(_BaseReader):
                     del batch
 
     def _image_rows(self, path: str) -> Iterator[Any]:
-        from PIL import Image
-        import numpy as np
-        options, bounds = self._options, self._services.bounds
-        maximum = int(options.get('max_pixels', 64 * 1024 * 1024))
-        size, mode = options.get('size'), options.get('mode')
-        if size is not None and (not isinstance(size, (tuple, list)) or len(size) != 2
-                or any(type(n) is not int or n <= 0 for n in size)):
-            raise DataflowError('INVALID_CONTRACT', 'Image size requires positive (height, width)')
-        if mode is not None and (not isinstance(mode, str) or mode not in Image.MODES):
-            raise DataflowError('INVALID_CONTRACT', 'Image mode is not supported by Pillow')
-        with Image.open(path) as opened:
-            width, height = opened.size
-            target_height, target_width = size or (height, width)
-            source_bytes = width * height * max(4, len(opened.getbands()))
-            target_bytes = target_width * target_height * 4
-            if max(width * height, target_width * target_height) > maximum:
-                raise DataflowError('BUDGET_EXCEEDED', 'Image exceeds decode pixel budget')
-            if max(source_bytes, target_bytes) > bounds.max_row_bytes:
-                raise DataflowError('BUDGET_EXCEEDED', 'Decoded image exceeds max_row_bytes')
-            # Input decoder, resize/conversion and ndarray/serialization copies
-            # can coexist. Admit their conservative upper bound before load.
-            peak = source_bytes + 4 * target_bytes
-            if peak > min(bounds.max_resident_bytes, bounds.max_batch_bytes):
-                raise DataflowError('BUDGET_EXCEEDED', 'Image decode/conversion copies exceed resident budget')
-            opened.load()
-            image, temporary = opened, []
-            try:
-                if image.size != (target_width, target_height):
-                    image = image.resize((target_width, target_height), resample=Image.Resampling.BILINEAR)
-                    temporary.append(image)
-                if mode is not None and image.mode != mode:
-                    image = image.convert(mode)
-                    temporary.append(image)
-                # Own the ndarray bytes; closing Pillow cannot retain a decoder
-                # buffer or mutate a row already handed to the next stage.
-                array = np.array(image, copy=True)
-                yield {'image': array, **({'path': path} if options.get('include_paths', False) else {})}
-            finally:
-                for image in reversed(temporary):
-                    image.close()
+        from .image_rows import read_image_row
+        yield read_image_row(self, path, display_path=self._display_paths[self._file_index])
 
     def _close_stream(self) -> None:
         _close_source_handles(self, ('_iter', '_stream'))
