@@ -314,7 +314,7 @@ def test_borrowed_metadata_is_admitted_while_first_sort_runs_exist(tmp_path, mon
         seal = seal_scope(exchange.scope_id, tuple(ProducerCompletion(p, 0, 'succeeded', -1, manifest)
             for p in producers), store=store)
         from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
-        stage = make('StagePlan', stage_id='shuffle-stage', partitions=('p0',),
+        stage = make('StageSpec', stage_id='shuffle-stage', partitions=('p0',),
                      resident_bytes=services.bounds.max_resident_bytes)
         assignment = replace(services.assignment, inputs=(exchange,), stages=(stage,),
             lease=replace(services.assignment.lease, stage_id=stage.stage_id, partition_ids=('p0',)))
