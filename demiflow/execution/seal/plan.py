@@ -162,12 +162,33 @@ def _verify_node_program_manifest(node, manifest, *, expected_pin=None):
         kind = 'source'
     elif kernel.kind in {'AggregateOp', 'aggregate'}:
         kind = 'aggregate'
-    elif kernel.kind == 'WriteOp' or node.kind == 'terminal':
+    elif kernel.kind == 'WriteOp':
+        kind = 'callable' if kernel.configuration.get('write_selection') is True else 'sink'
+    elif node.kind == 'terminal':
         kind = 'sink'
     else:
         kind = 'callable'
     if manifest.get('kind') != kind or type(manifest.get('code_identity')) is not dict:
         raise DataflowError('CORRUPT_ARTIFACT', 'Program kind differs from its sealed occurrence')
+    if kernel is not None and kernel.kind == 'WriteOp' and kind == 'callable':
+        # A selected write seals the original predicate adapter, while its target
+        # remains cold constructor data. This does not admit arbitrary callables
+        # as sinks. Module 12 also checks the actually loaded exact target.
+        from demiflow.execution.operator_bindings.write_selection import WriteSelection
+        operations = manifest['code_identity'].get('operations')
+        operation = operations[0] if type(operations) is list and len(operations) == 1 else None
+        fields = operation.get('fields') if type(operation) is dict else None
+        declaration = fields.get('callable') if type(fields) is dict else None
+        arguments = declaration.get('fields') if type(declaration) is dict else None
+        if (type(operation) is not dict or operation.get('type') != 'demiflow.data.plan.MapOp'
+                or type(declaration) is not dict or declaration.get('type') != 'demiflow.data.plan.CallableSpec'
+                or type(arguments) is not dict
+                or arguments.get('target') != stable_code_identity(describe(WriteSelection))
+                or arguments.get('constructor_args') != []
+                or type(arguments.get('constructor_kwargs')) is not dict
+                or set(arguments['constructor_kwargs']) != {'when', 'target'}
+                or arguments.get('call_args') != [] or arguments.get('call_kwargs') != {}):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Write selection program differs from its sealed adapter')
     if expected_pin is not None and identity(manifest['code_identity']) != identity(expected_pin):
         raise DataflowError('CODE_MISMATCH', 'Program manifest differs from its sealed code pin')
 

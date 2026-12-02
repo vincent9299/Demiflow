@@ -693,6 +693,9 @@ class OperatorKernel:
                 port.limit_order_segments(input_bytes)
         self._port_order = tuple(port.name for port in spec.inputs)
         self._batch: list[Record] = []
+        self._batch_retained_bytes = 0
+        self._track_batch_retained = (pure_fixed_batch_image(spec)
+                                      or getattr(services, 'measured_workspace', False))
         self._batch_deadline = None
         self._batch_ordinal = 0
         self._batch_membership = None
@@ -704,6 +707,7 @@ class OperatorKernel:
         self._timer_deadline: int | None = None
         self._group_bytes = {}
         self._group_buffer_bytes = 0
+        self._group_retained_bytes = 0
         self._emitted = 0
         self._skip = 0
         self._finish_cursor = None
@@ -1120,7 +1124,8 @@ class OperatorKernel:
         if self._batch and self._batch_deadline is not None and self._services.clock_ms() >= self._batch_deadline:
             expected = self._batch_membership.expected(self._batch_ordinal) if self._batch_membership else None
             if expected is None:
-                batch, self._batch = tuple(self._batch), []
+                batch = tuple(self._batch)
+                self._replace_batch(())
                 self._batch_deadline = None
                 yield from self._invoke_batch(batch)
         if self._spec.kind in _STREAM_GROUP_KINDS:
@@ -1289,11 +1294,24 @@ class OperatorKernel:
         self._task_frontier += 1
         return record
 
+    def _append_batch(self, record):
+        from demiflow.execution.contracts.record_codec import retained_record_bytes
+        size = retained_record_bytes(record, self._services.bounds) if self._track_batch_retained else 0
+        self._batch.append(record)
+        self._batch_retained_bytes += size
+
+    def _replace_batch(self, records):
+        from demiflow.execution.contracts.record_codec import retained_record_bytes
+        batch = list(records)
+        size = (sum(retained_record_bytes(record, self._services.bounds) for record in batch)
+                if self._track_batch_retained else 0)
+        self._batch, self._batch_retained_bytes = batch, size
+
     def _push_batch(self, record: Record) -> Iterator[Record]:
         bounds = self._services.bounds
         if getattr(self._services, 'measured_workspace', False):
             from demiflow.execution.contracts.record_codec import admit_workspace, retained_record_bytes
-            held = sum(retained_record_bytes(item, bounds) for item in self._batch)
+            held = self._batch_retained_bytes
             admit_workspace(held + retained_record_bytes(record, bounds), bounds, resident_bytes=stage_resident_bytes(getattr(self._services, 'assignment', None)))
         if self._batch_membership is not None and self._batch:
             yield from self._drain_replay_batches()
@@ -1309,14 +1327,15 @@ class OperatorKernel:
             if not self._batch:
                 interval = self._spec.configuration.get('flush_interval')
                 self._batch_deadline = (self._services.clock_ms() + max(1, int(float(interval)*1000))) if interval else None
-            self._batch.append(record)
+            self._append_batch(record)
             yield from self._drain_replay_batches()
             return
         if self._batch and (self._batch[0].schema_ref != record.schema_ref
                             or self._batch[0].block_partition != record.block_partition):
             if expected is not None:
                 raise _err('INCOMPATIBLE_HISTORY', 'Native replay batch schema or block changed')
-            batch, self._batch = tuple(self._batch), []
+            batch = tuple(self._batch)
+            self._replace_batch(())
             self._batch_deadline = None
             yield from self._invoke_batch(batch)
             expected = self._batch_membership.expected(self._batch_ordinal) if self._batch_membership else None
@@ -1330,9 +1349,10 @@ class OperatorKernel:
         if not self._batch:
             interval=self._spec.configuration.get('flush_interval')
             self._batch_deadline=(self._services.clock_ms()+max(1,int(float(interval)*1000))) if interval else None
-        self._batch.append(record)
+        self._append_batch(record)
         if len(self._batch) >= (len(expected) if expected is not None else self._max_batch):
-            batch, self._batch = tuple(self._batch), []
+            batch = tuple(self._batch)
+            self._replace_batch(())
             self._batch_deadline = None
             yield from self._invoke_batch(batch)
 
@@ -1355,13 +1375,15 @@ class OperatorKernel:
                 if count < self._max_batch and count == len(self._batch):
                     self._batch_scan = scan
                     return  # Fresh partial batch keeps its original timer.
-                batch, self._batch = tuple(self._batch[:count]), self._batch[count:]
+                batch = tuple(self._batch[:count])
+                self._replace_batch(self._batch[count:])
             else:
                 selected = select_replay_batch(self._batch, expected, self._services.bounds)
                 if selected is None:
                     self._batch_scan = scan
                     return
-                batch, self._batch = selected
+                batch, remaining = selected
+                self._replace_batch(remaining)
             if not self._batch:
                 self._batch_deadline = None
             # Leave every not-yet-emitted row in the original snapshot field,
@@ -1427,6 +1449,7 @@ class OperatorKernel:
             bases=self._group_base, on=on, max_batch=max_batch)
         self._group_materials.setdefault(key, []).append(record.material_refs)
         self._group_buffer_bytes += added
+        self._group_retained_bytes = None
         self._reset_timer()
         if full:
             yield from self._emit_group(key, last=False)
@@ -1458,6 +1481,7 @@ class OperatorKernel:
         row, released = pop_group(key, groups=self._groups, sizes=self._group_bytes,
             bases=self._group_base, output=self._spec.configuration.get("output", "items"))
         self._group_buffer_bytes -= released
+        self._group_retained_bytes = None
         if not self._groups:
             self._timer_deadline = None
         if row is None:
@@ -1507,7 +1531,7 @@ class OperatorKernel:
                     raise _err('INCOMPATIBLE_HISTORY', 'Native replay ended before original batch membership was complete')
             if self._batch:
                 batch = tuple(self._batch)
-                self._batch = []
+                self._replace_batch(())
                 self._batch_deadline = None
                 yield from self._invoke_batch(batch)
         elif kind in _STREAM_GROUP_KINDS:
@@ -1532,15 +1556,18 @@ class OperatorKernel:
         Reducer initial/current state and live merge/next-group windows are
         measured under the original grant. This is not a budget authority or
         checkpoint field; the frame codec adds it to its own output allocation.
+        Private pending Records are immutable; their sum changes only with the
+        batch. Private groups are measured once per mutation, preserving exact
+        alias accounting. Arbitrary task state remains measured on every read.
         """
-        batch_bytes = 0
-        if self._batch and pure_fixed_batch_image(self._spec):
-            from demiflow.execution.contracts.record_codec import retained_record_bytes
-            batch_bytes = sum(retained_record_bytes(record, self._services.bounds) for record in self._batch)
+        batch_bytes = self._batch_retained_bytes if pure_fixed_batch_image(self._spec) else 0
         group_bytes = 0
         if self._groups:
-            from demiflow.execution.contracts.record_codec import metadata_bytes
-            group_bytes = metadata_bytes((self._groups, self._group_materials, self._group_base, self._group_bytes))
+            if self._group_retained_bytes is None:
+                from demiflow.execution.contracts.record_codec import metadata_bytes
+                self._group_retained_bytes = metadata_bytes((self._groups, self._group_materials,
+                                                            self._group_base, self._group_bytes))
+            group_bytes = self._group_retained_bytes
         return (self._reducer_retained_bytes + self._order_retained_bytes + batch_bytes + group_bytes
                 + (self._task_state_bytes() if self._measured_task else 0))
 
@@ -1945,7 +1972,7 @@ class OperatorKernel:
         for name, snap in image["ports"].items():
             if name in self._ports:
                 self._ports[name].restore(snap)
-        self._batch = list(image["batch"])
+        self._replace_batch(image["batch"])
         self._batch_scan = None
         if (len(self._batch) > self._max_batch + self._services.bounds.max_pending_events
                 or _exceeds_record_batch(self._batch, self._services)):
@@ -1962,6 +1989,7 @@ class OperatorKernel:
             raise _err('CORRUPT_ARTIFACT','Invalid relative batch timer')
         self._batch_deadline=(self._services.clock_ms()+remaining) if remaining is not None else None
         self._groups = {key: list(value) for key, value in image["groups"].items()}
+        self._group_retained_bytes = None
         self._group_base = {key: dict(value) for key, value in image["group_base"].items()}
         self._timer_deadline = image["timer_deadline"]
         if self._spec.kind in _STREAM_GROUP_KINDS:
@@ -2129,7 +2157,9 @@ class OperatorKernel:
         # independent if closing an instance reported an error. Dropping this
         # buffer releases only its actual roots and never executes a callback.
         self._batch.clear()
+        self._batch_retained_bytes = 0
         self._groups.clear()
+        self._group_retained_bytes = 0
         self._group_materials.clear()
         self._group_base.clear()
         self._group_bytes.clear()

@@ -76,3 +76,28 @@ def test_seal_refuses_constants_from_another_action(env):
     with pytest.raises(DataflowError,match='constants|Constants'):
         seal.seal_dataflow(env.action,graph,altered,store=env.store)
     assert env.run.journal.source_binding(ACTION+'-dataflow-sealed') is None
+
+
+@pytest.mark.parametrize('damage', [None, 'sink', 'wrong_adapter', 'missing_when', 'call_args', 'ordinary_write', 'malformed_operation'])
+def test_selected_write_manifest_requires_original_predicate_adapter(damage):
+    from demiflow.data.plan import CallableSpec
+    from demiflow.execution.operator_bindings.write_selection import WriteSelection
+    occurrence = 'a' * 64
+    value = CallableSpec.create(WriteSelection,
+        fn_constructor_kwargs={'when': lambda row: False, 'target': None})
+    pin = seal._code_identity_from_value('callable', value)
+    manifest = dict(schema=seal.PROGRAM_SCHEMA, occurrence_id=occurrence, kind='callable', code_identity=pin)
+    node = SimpleNamespace(occurrence_id=occurrence, kind='transform',
+                           kernel=SimpleNamespace(kind='WriteOp', configuration={'write_selection': True}))
+    arguments = pin['operations'][0]['fields']['callable']['fields']
+    if damage == 'sink': manifest['kind'] = 'sink'
+    if damage == 'wrong_adapter': arguments['target']['name'] = 'OtherSelection'
+    if damage == 'missing_when': del arguments['constructor_kwargs']['when']
+    if damage == 'call_args': arguments['call_args'] = [1]
+    if damage == 'ordinary_write': node.kernel.configuration['write_selection'] = False
+    if damage == 'malformed_operation': pin['operations'] = [1]
+    if damage is None:
+        seal._verify_node_program_manifest(node, manifest, expected_pin=pin)
+    else:
+        with pytest.raises(DataflowError, match='kind|adapter'):
+            seal._verify_node_program_manifest(node, manifest, expected_pin=pin)
