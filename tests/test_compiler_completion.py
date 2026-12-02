@@ -257,3 +257,14 @@ def test_real_memory_chunk_without_spare_worker_keeps_one_instance_per_partition
         assert ex._physical.chunk_policies
         assert all(s.replica_max <= len(s.partitions) for s in ex._physical.stages)
 
+
+@pytest.mark.parametrize('terminal,expected', [('materialize', 'original_scan_batches'), ('iter_rows', 'original_scan_batches'),
+                                               ('write_lance', None), ('count', None)])
+def test_batch_carrier_only_qualifies_current_consumers(terminal, expected):
+    from types import SimpleNamespace
+    from demiflow.planning.dataflow_place import batch_carrier
+    node = lambda occ, kind, kernel: SimpleNamespace(occurrence_id=occ, kind=kind,
+        kernel=SimpleNamespace(kind=kernel, configuration={}))
+    graph = SimpleNamespace(nodes=(node('s', 'source', 'lance'), node('t', 'terminal', terminal)),
+                            edges=(SimpleNamespace(producer='s', consumer='t'),))
+    assert batch_carrier(graph, SimpleNamespace(splits=(object(),), exchanges=())) == expected

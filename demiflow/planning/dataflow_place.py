@@ -1987,7 +1987,9 @@ def batch_carrier(graph, physical):
     terminal = next(node for node in graph.nodes if node.kind == 'terminal')
     writes = [node for node in graph.nodes if node.kernel.kind == 'WriteOp']
     graph_write = terminal.kernel.kind == 'run' and bool(writes)
-    if not graph_write and terminal.kernel.kind not in ('write_lance', 'materialize', 'iter_rows', 'count'):
+    # Retired write_lance/count terminals are not current consumers (their
+    # confirmed history is only inspected, never executed through a carrier).
+    if not graph_write and terminal.kernel.kind not in ('materialize', 'iter_rows'):
         # size_bytes/summary and bounded collectors retain their original exact
         # row accounting. The carrier estimate is a resource bound, not a new
         # public measurement of a row's serialized size.
