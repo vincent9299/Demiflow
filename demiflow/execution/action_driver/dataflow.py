@@ -53,6 +53,18 @@ def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
+def _retain_cleanup_error(primary, failure, label="Execution cleanup also failed: "):
+    """Retain the first failure while independent owners finish cleanup."""
+    if primary is None:
+        return failure
+    if failure is not primary:
+        try:
+            primary.add_note(label + str(failure))
+        except BaseException:
+            pass
+    return primary
+
+
 def _check_request_transport(graph, configuration):
     """Validate sealed references before source access; work authorization repeats it."""
     from ..contracts.request_shares import sealed_request_policy_set
@@ -73,8 +85,9 @@ def execute_action(request: ActionRequest, *, policy: RuntimePolicy, bounds: Bou
     configuration = request.action.context.execution
     services = make_driver_services(request.action, policy=policy, bounds=bounds,
         exchange_shared_min_bytes=configuration.exchange_shared_min_bytes if configuration is not None else 1 << 20)
-    execution = DataflowExecution(request, services=services)
+    execution = None
     try:
+        execution = DataflowExecution(request, services=services)
         execution.prepare()
         if check_declaration is not None:
             check_declaration(execution._graph)
@@ -83,17 +96,28 @@ def execute_action(request: ActionRequest, *, policy: RuntimePolicy, bounds: Bou
         execution.start()
         return open_terminal(request, execution=execution)
     except BaseException as failure:
-        execution._failure = failure
-        execution._state = 'failed'
-        try:
-            execution.close()
-        except Exception as cleanup:
-            failure.add_note("Execution cleanup also failed: " + str(cleanup))
-        try:
-            from demiflow.execution.journal.run_telemetry import record_execution_metadata
-            record_execution_metadata(request, execution)
-        except Exception as observation:
-            failure.add_note('Execution metadata also failed: ' + str(observation))
+        if execution is None:
+            # Construction has not admitted workers or journal operations.
+            # Both owners were already acquired by make_driver_services.
+            for cleanup in (
+                    lambda: services.journal_service.close(deadline_ms=bounds.timeout_ms),
+                    services.store.close):
+                try:
+                    cleanup()
+                except BaseException as additional:
+                    _retain_cleanup_error(failure, additional)
+        else:
+            execution._failure = failure
+            execution._state = 'failed'
+            try:
+                execution.close()
+            except BaseException as cleanup:
+                _retain_cleanup_error(failure, cleanup)
+            try:
+                from demiflow.execution.journal.run_telemetry import record_execution_metadata
+                record_execution_metadata(request, execution)
+            except BaseException as observation:
+                _retain_cleanup_error(failure, observation, 'Execution metadata also failed: ')
         raise
 
 
@@ -206,6 +230,7 @@ class DataflowExecution:
         self._confirmed_rows = 0
         self._pending_events = 0
         self._polled_events = deque()
+        self._control_poll_rotation = 0
         self._terminal_result: TerminalResult | None = None
         self._source_exhausted = False
         self._prepared = False
@@ -214,7 +239,7 @@ class DataflowExecution:
         self._closed = False
         self._scope_open = False
         self._by_partition = {}
-        self._exchange = DeliveryExchange(bounds=self._bounds)
+        self._exchange = None
         self._phases = ()
         self._phase_index = 0
         self._completed_stages = set()
@@ -1602,12 +1627,11 @@ class DataflowExecution:
             raise DataflowError("INVALID_CONTRACT", "pump requires start")
         if type(deadline_ms) is not int or deadline_ms <= 0:
             raise DataflowError("INVALID_CONTRACT", "pump deadline_ms must be a positive int")
+        if self._terminal is not None:
+            self._terminal.drain_releases()
         if self._cancelled:
             return ExecutionStatus(state='cancelled', pending_events=0, confirmed_rows=self._confirmed_rows)
         self._check_stop()
-        if (self._terminal is not None and (self._storage_pause_round is None
-                or not self._storage_pause_round.driver_started)):
-            self._terminal.drain_releases()
         if self._state == "succeeded" and self._physical is None:
             return ExecutionStatus(state=self._state, pending_events=0, confirmed_rows=self._confirmed_rows)
         if self._waiting_for_fit:
@@ -1685,9 +1709,7 @@ class DataflowExecution:
         from demiflow.execution.contracts.dataflow_kinds import REQUEST_SHARE_EVENTS
         from demiflow.execution.hosts.endpoints import batch_business_commands
         from contextlib import nullcontext
-        received = {}
-        for event in events:
-            received[event.allocation_id] = received.get(event.allocation_id, 0) + 1
+        received = len(events)
         processed = 0
         blocked = set()
         ordered = {'data', 'terminal', 'eoi', 'idle', 'chunk_ready', 'work_finished', 'work_released',
@@ -1747,6 +1769,11 @@ class DataflowExecution:
 
         self._update_checkpoint_wait_clock()
         commands = nullcontext() if draining else batch_business_commands(self._endpoints.values())
+        endpoints = tuple(self._endpoints.items())
+        if endpoints:
+            offset = self._control_poll_rotation % len(endpoints)
+            endpoints = endpoints[offset:] + endpoints[:offset]
+            self._control_poll_rotation = (offset + 1) % len(endpoints)
         with commands:
             dispatch_received()
             first = True
@@ -1754,8 +1781,8 @@ class DataflowExecution:
             while first or (progress and time.monotonic() < deadline):
                 receive = first
                 first, progress = False, False
-                for allocation_id, endpoint in self._endpoints.items():
-                    room = max_events - received.get(allocation_id, 0)
+                for allocation_id, endpoint in endpoints:
+                    room = max_events - received
                     if room <= 0:
                         continue
                     remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
@@ -1771,7 +1798,7 @@ class DataflowExecution:
                                 spoofed = True
                             else:
                                 events.append(event)
-                        received[allocation_id] = received.get(allocation_id, 0) + len(batch)
+                        received += len(batch)
                         progress = progress or bool(batch)
                         if spoofed:
                             raise DataflowError('FENCED', 'Worker request shares came from a different allocation connection')
@@ -3252,15 +3279,28 @@ class DataflowExecution:
                 pass
         # A started native publisher cannot be killed safely. Keep the original
         # control ports alive until it returns, then retain its actual receipt.
+        cleanup_error, failed = None, set()
+
+        def progress(name, operation):
+            nonlocal cleanup_error
+            try:
+                operation()
+            except BaseException as exc:
+                # A repeated failing port cannot grow an unbounded note list.
+                if name not in failed:
+                    failed.add(name)
+                    cleanup_error = _retain_cleanup_error(cleanup_error, exc)
+
         while self._publication_future is not None:
-            self._poll_control(time.monotonic() + .01, draining=True)
-            self._poll_publication()
+            if self._terminal is not None:
+                progress('terminal-release', self._terminal.drain_releases)
+            progress('control', lambda: self._poll_control(time.monotonic() + .01, draining=True))
+            progress('publication', self._poll_publication)
             if self._publication_future is not None:
-                try:
-                    self._renew_workers()
-                except Exception:
-                    pass
+                progress('renewal', self._renew_workers)
                 time.sleep(.001)
+        if cleanup_error is not None:
+            raise cleanup_error
 
     def _accept_checkpoint_pressure(self, event, work):
         """An original work can wake the coordinator, never grant itself bytes."""
@@ -3365,20 +3405,38 @@ class DataflowExecution:
                 reason = COOPERATIVE_FAILURE_STOP_REASON
         self._cancelled = True
         self._state = "cancelled"
+        pending_error = None
+        cleanups = []
         if self._services.execution_shares is not None:
-            self._services.execution_shares.stop_action(self._action.action_id)
+            cleanups.append(lambda: self._services.execution_shares.stop_action(self._action.action_id))
         if self._fit:
-            self._fit.cancel()
-        self._services.journal_service.stop_model_admission(reason)
-        pending_error = self._settle_polled_controls()
-        self._drain_publication()
+            cleanups.append(self._fit.cancel)
+        cleanups.append(lambda: self._services.journal_service.stop_model_admission(reason))
+        for cleanup in cleanups:
+            try:
+                cleanup()
+            except BaseException as exc:
+                pending_error = _retain_cleanup_error(pending_error, exc)
+        try:
+            unsettled = self._settle_polled_controls()
+            if unsettled is not None:
+                pending_error = _retain_cleanup_error(pending_error, unsettled)
+        except BaseException as exc:
+            pending_error = _retain_cleanup_error(pending_error, exc)
+        try:
+            self._drain_publication()
+        except BaseException as exc:
+            pending_error = _retain_cleanup_error(pending_error, exc)
         # Close reconciles the unpublished cut after its actual saves have
         # stopped. Cancellation alone gives no permission to drop a hold.
         # K3 Cancel itself closes that endpoint, so it needs the same actual
         # reader-before-writer order as Drain, including partial batch roots.
         for endpoint in self._endpoint_drain_order():
-            endpoint.cancel(reason, deadline_ms=self._cleanup_grace_ms(),
-                progress=self._progress_cleanup_controls)
+            try:
+                endpoint.cancel(reason, deadline_ms=self._cleanup_grace_ms(),
+                    progress=self._progress_cleanup_controls)
+            except BaseException as exc:
+                pending_error = _retain_cleanup_error(pending_error, exc)
         if pending_error is not None:
             raise pending_error
         # Unknown model requests are never replayed and committed results are
@@ -3438,78 +3496,80 @@ class DataflowExecution:
 
     # -- E008 close -------------------------------------------------------
     def close(self) -> None:
-        if self._closed:
+        if self._control_physically_closed:
             return
-        if self._driver_diagnostics is not None:
-            self._driver_diagnostics.close()
-        if self._services.execution_shares is not None:
-            self._services.execution_shares.stop_action(self._action.action_id)
+        # A previous bounded close can retain unconfirmed physical owners.
+        # Only its original quarantine thread may continue while it is alive.
+        for name in ('_deferred_cleanup', '_deferred_write_cleanup'):
+            owner = getattr(self, name, None)
+            if owner is not None and owner.is_alive():
+                return
         cleanup_error = None
-        try:
-            self._drain_publication()
-            self._drain_storage_pause()
-            cleanup_error = self._settle_polled_controls()
-            if self._fit:
-                if self._cancelled:
-                    self._fit.drain_cancel(time.monotonic() + self._cleanup_grace_ms() / 1000)
-                self._fit.release()
-        except Exception as exc:
-            cleanup_error = cleanup_error or exc
+
+        def cleanup(operation):
+            nonlocal cleanup_error
+            try:
+                return operation()
+            except BaseException as exc:
+                cleanup_error = _retain_cleanup_error(cleanup_error, exc)
+
+        if self._driver_diagnostics is not None:
+            try:
+                self._driver_diagnostics.close()
+            except Exception as exc:
+                # Optional diagnostics cannot determine business success.
+                self._diagnostics_cleanup_error = exc
+                if self._failure is not None:
+                    _retain_cleanup_error(self._failure, exc, 'Diagnostics cleanup also failed: ')
+        if self._services.execution_shares is not None:
+            cleanup(lambda: self._services.execution_shares.stop_action(self._action.action_id))
+        cleanup(self._drain_publication)
+        cleanup(self._drain_storage_pause)
+        unsettled = cleanup(self._settle_polled_controls)
+        if unsettled is not None:
+            cleanup_error = _retain_cleanup_error(cleanup_error, unsettled)
+        if self._fit:
+            if self._cancelled:
+                cleanup(lambda: self._fit.drain_cancel(time.monotonic() + self._cleanup_grace_ms() / 1000))
+            cleanup(self._fit.release)
         self._closed = True
         deadline_ms = self._cleanup_grace_ms()
         physical_closed = not self._scope_open
         if self._terminal is not None:
-            try:
-                self._terminal.close()
-            except Exception as exc:
-                cleanup_error = cleanup_error or exc
+            cleanup(self._terminal.close)
         # No further business/capture is admitted. Drop only the driver's live
         # domain custody; original readers and producer physical confirmations
         # still gate release. This never advances the recoverable W frontier.
         for domain, state in self._chunk_domains.items():
             positions = set(state['ready']) | set(state['active']) | set(state['completed']) | set(state['retained'])
             for position in positions:
-                self._exchange.release_chunk_material(domain_id=domain, position=position)
+                cleanup(lambda: self._exchange.release_chunk_material(domain_id=domain, position=position))
         if self._chunk_domains:
             for endpoint in self._endpoints.values():
-                try:
-                    endpoint.flush_business()
-                except Exception as exc:
-                    cleanup_error = cleanup_error or exc
+                cleanup(endpoint.flush_business)
         # Finish actor aclose and reader teardown while the driver journal is
         # still reachable. Physical termination remains the final fallback.
         endpoints = self._endpoint_drain_order()
         for endpoint in endpoints:
-            try:
+            def drain():
                 if not endpoint.closed():
                     endpoint.drain(deadline_ms=deadline_ms, progress=self._progress_cleanup_controls)
-            except Exception as exc:
-                cleanup_error = cleanup_error or exc
-            finally:
-                try:
-                    self._drain_worker_observations(endpoint)
-                except Exception as exc:
-                    cleanup_error = cleanup_error or exc
+            cleanup(drain)
+            cleanup(lambda: self._drain_worker_observations(endpoint))
         for endpoint in endpoints:
-            try:
+            def retire():
                 if not endpoint.retire_transport_readers(deadline_ms=deadline_ms):
                     raise DataflowError('UNKNOWN_EFFECT', 'Original transport pair has not actually drained')
-            except Exception as exc:
-                cleanup_error = cleanup_error or exc
+            cleanup(retire)
         if self._scope_open and self._scheduler is not None:
             try:
                 self._scheduler.close(deadline_ms=deadline_ms,
                     cleanup_progress=self._retire_exited_transport_readers)
-                physical_closed = True
-            except Exception as exc:
-                # Native retirement may confirm all physical exits even if the
-                # scope-close receipt failed. Release local handles only on that
-                # proof; preserve the scope failure and original logical state.
                 physical_closed = self._scheduler.physical_exit_confirmed
-                if cleanup_error is None:
-                    cleanup_error = exc
-                else:
-                    cleanup_error.add_note("Physical cleanup also failed: " + str(exc))
+            except BaseException as exc:
+                # Scope receipt failure does not erase independently proved exit.
+                physical_closed = self._scheduler.physical_exit_confirmed
+                cleanup_error = _retain_cleanup_error(cleanup_error, exc, 'Physical cleanup also failed: ')
         if not physical_closed and self._defer_live_thread_cleanup():
             from demiflow.execution.contracts.recovery_contract import RecoveryContractError
             isolated = RecoveryContractError('Native writer is isolated while draining; run lease is retained')
@@ -3659,86 +3719,78 @@ class DataflowExecution:
 
     def _close_owned_handles(self, *, physical_closed, deadline_ms,
                              cleanup_error=None, wait_for_service=False):
-        if physical_closed:
-            control = self._services.journal_service
-            finish = getattr(control, 'finish_worker_request_scopes', None)
-            if finish is not None:
-                try:
-                    finish()
-                except Exception as exc:
-                    cleanup_error = cleanup_error or exc
-            for endpoint in self._endpoints.values():
-                try:
-                    endpoint.discard_prepared()
-                except Exception as exc:
-                    cleanup_error = cleanup_error or exc
+        def cleanup(operation):
+            nonlocal cleanup_error
+            try:
+                return True, operation()
+            except BaseException as exc:
+                cleanup_error = _retain_cleanup_error(cleanup_error, exc)
+                return False, None
+
         if self._channels is not None:
-            close_channels(self._channels, reason="execution_close", deadline_ms=deadline_ms)
-            self._channels = None
-        try:
-            from ..storage.staging import recover_staging
-            recover_staging(self._request.action, bounds=self._bounds)
-        except Exception as exc:
-            cleanup_error = cleanup_error or exc
-        try:
-            self._services.journal_service.close(deadline_ms=deadline_ms)
-        except DataflowError:
-            pass
-        physically_stopped = getattr(self._services.journal_service, 'physically_stopped', lambda: False)
+            closed, _ = cleanup(lambda: close_channels(self._channels,
+                reason="execution_close", deadline_ms=deadline_ms))
+            if closed:
+                self._channels = None
+        if not physical_closed:
+            # A stop request does not transfer the live worker's storage/RPC
+            # ownership. Keep the same endpoint and service for reconciliation.
+            self._action.context._published_gc_guard_failed = True
+            pending = DataflowError('UNKNOWN_EFFECT', 'Original workers have not confirmed physical exit')
+            raise _retain_cleanup_error(cleanup_error, pending)
+        control = self._services.journal_service
+        finish = getattr(control, 'finish_worker_request_scopes', None)
+        if finish is not None:
+            cleanup(finish)
+        for endpoint in self._endpoints.values():
+            cleanup(endpoint.discard_prepared)
+        from ..storage.staging import recover_staging
+        cleanup(lambda: recover_staging(self._request.action, bounds=self._bounds))
+        cleanup(lambda: control.close(deadline_ms=deadline_ms))
+        physically_stopped = getattr(control, 'physically_stopped', lambda: False)
         if wait_for_service:
             # The run lease remains owned by this quarantine thread until the
             # original driver RPC/native I/O threads also positively exit.
             while not physically_stopped():
                 time.sleep(.01)
         stopped = physically_stopped()
-        if physical_closed and stopped:
-            if self._graph_write is not None:
-                try:
-                    self._graph_write.close()
-                except BaseException as notification:
-                    if self._failure is not None:
-                        self._failure.add_note('Write lifecycle cleanup also failed: ' + str(notification))
-                    cleanup_error = cleanup_error or notification
-                    if self._graph_write.close_pending:
-                        # Do not collect staging, release the run lease or
-                        # retire this owner's controls on a failed close.
-                        self._defer_write_cleanup()
-                        raise cleanup_error
-            controls = self._services.journal_service
-            for endpoint in self._endpoints.values():
-                try:
-                    controls.discard_exited_worker_replies(endpoint._assignment.lease)
-                except Exception as exc:
-                    cleanup_error = cleanup_error or exc
-            unconfirmed_cuts_cleared = False
-            if self._checkpoint is not None and self._publication_future is None:
-                try:
-                    unconfirmed_cuts_cleared = self._checkpoint.close()
-                except Exception as exc:
-                    cleanup_error = cleanup_error or exc
-            for item in self._pending_completions.values():
-                try:
-                    self._release_completed_hold(item)
-                    if unconfirmed_cuts_cleared and not item['hold_released']:
-                        self._release_completion_custody(item)
-                except Exception as exc:
-                    cleanup_error = cleanup_error or exc
-            if unconfirmed_cuts_cleared and self._chunk_domains:
-                try:
-                    from .chunk_domains import release_source_custody
-                    release_source_custody(self)
-                except Exception as exc:
-                    cleanup_error = cleanup_error or exc
-            self._store.close()
+        if not stopped or self._publication_future is not None:
+            self._action.context._published_gc_guard_failed = True
+            pending = DataflowError('UNKNOWN_EFFECT', 'Original driver I/O has not confirmed physical exit')
+            raise _retain_cleanup_error(cleanup_error, pending)
+        if self._graph_write is not None:
+            closed, _ = cleanup(self._graph_write.close)
+            if not closed and self._failure is not None:
+                _retain_cleanup_error(self._failure, cleanup_error, 'Write lifecycle cleanup also failed: ')
+            if self._graph_write.close_pending:
+                # Actual sink close is required before store/GC/owner release.
+                self._defer_write_cleanup()
+                pending = DataflowError('UNKNOWN_EFFECT', 'Original write staging has not physically closed')
+                raise _retain_cleanup_error(cleanup_error, pending)
+        for endpoint in self._endpoints.values():
+            cleanup(lambda: control.discard_exited_worker_replies(endpoint._assignment.lease))
+        unconfirmed_cuts_cleared = False
+        if self._checkpoint is not None:
+            _, unconfirmed_cuts_cleared = cleanup(self._checkpoint.close)
+        for item in self._pending_completions.values():
+            cleanup(lambda: self._release_completed_hold(item))
+            if unconfirmed_cuts_cleared and not item['hold_released']:
+                cleanup(lambda: self._release_completion_custody(item))
+        if unconfirmed_cuts_cleared and self._chunk_domains:
+            from .chunk_domains import release_source_custody
+            cleanup(lambda: release_source_custody(self))
+        store_closed, _ = cleanup(self._store.close)
+        if store_closed:
             from ..storage.gc import collect_published_orphans
             if self._physical is None and self._state == 'succeeded':
-                # A direct metadata read published no artifacts to collect.
-                pass
+                pass  # Direct metadata reads publish no artifacts to collect.
             else:
-                self._published_gc = collect_published_orphans(self._action, bounds=self._bounds)
+                _, self._published_gc = cleanup(lambda: collect_published_orphans(self._action, bounds=self._bounds))
         else:
             self._action.context._published_gc_guard_failed = True
-        if physical_closed and stopped:
+        from demiflow.execution.seal.thread_programs import owner, release
+        cleanup(lambda: release(owner(self._action)))
+        if cleanup_error is None:
             for endpoint in self._endpoints.values():
                 endpoint._events.clear()
                 if hasattr(endpoint, '_pending_control_bytes'):
@@ -3746,19 +3798,13 @@ class DataflowExecution:
                 reader = getattr(endpoint, '_control_reader', None)
                 if reader is not None:
                     reader._buffer.clear()
-        self._endpoints.clear()
-        self._active_worker_allocations.clear()
-        self._current_worker_observations.clear()
-        if physical_closed:
-            from demiflow.execution.seal.thread_programs import owner, release
-            release(owner(self._action))
-        # A physical exit alone cannot discard completion-material owners
-        # whose cleanup failed. Their original facts/refs remain available to
-        # the existing cleanup owner; the next action cannot reuse their room.
-        if physical_closed and stopped and cleanup_error is None:
+            self._endpoints.clear()
+            self._active_worker_allocations.clear()
+            self._current_worker_observations.clear()
             self._control_physically_closed = True
+        # Failed cleanup keeps the exact owners reachable for another close.
         if self._control_observations_delivered:
-            self.retire_control_observations()
+            cleanup(self.retire_control_observations)
         if cleanup_error is not None:
             raise cleanup_error
 

@@ -38,8 +38,11 @@ def make_driver_services(action: "RunAction", *, policy: RuntimePolicy, bounds: 
                                      bounds=bounds, reclamation_binding=binding)
             try:
                 store.close()
-            except BaseException:
-                final.close()
+            except BaseException as failure:
+                try:
+                    final.close()
+                except BaseException as cleanup:
+                    failure.add_note('Replacement store cleanup also failed: ' + str(cleanup))
                 raise
             store = final
             run.journal.bind_source(run.fence, binding_key, plain_binding)
@@ -59,12 +62,14 @@ def make_driver_services(action: "RunAction", *, policy: RuntimePolicy, bounds: 
                               diagnostic_buffer_bytes=getattr(run.execution, 'diagnostic_buffer_bytes', 0),
                               exchange_shared_min_bytes=exchange_shared_min_bytes)
     except BaseException as failure:
-        try:
-            if journal_service is not None:
-                journal_service.close(deadline_ms=bounds.timeout_ms)
-            store.close()
-        except BaseException as cleanup:
-            failure.add_note('Driver store cleanup failed: ' + str(cleanup))
+        cleanups = [store.close]
+        if journal_service is not None:
+            cleanups.insert(0, lambda: journal_service.close(deadline_ms=bounds.timeout_ms))
+        for close in cleanups:
+            try:
+                close()
+            except BaseException as cleanup:
+                failure.add_note('Driver service cleanup also failed: ' + str(cleanup))
         raise
 
 
@@ -94,17 +99,10 @@ def resolve_action_runtime(request):
         options['worker_mode'] = mode
     from demiflow.execution.contracts.dataflow import EXECUTION_LIMITS, execution_ceilings
     ceilings = execution_ceilings(request.arguments.get(EXECUTION_LIMITS))
-    aggregate_sizes = None
-    if request.kind == 'aggregate' and not request.action.replaying:
-        batch_rows = limits['batch_rows']
-        aggregate_sizes = (
-            execution.block_size if execution.block_size is not None else batch_rows,
-            batch_rows, execution.batch_rows if execution.batch_rows is not None else batch_rows,
-        )
     from demiflow.execution.scheduler.native_limits import resolve_action_limits
     return resolve_action_limits(options=options, limits=limits, explicit=explicit, ceilings=ceilings,
         declared=dict(execution.native_resources) if execution.native_resources is not None else None,
-        native_inherited=execution.native_resources_inherited, aggregate_sizes=aggregate_sizes,
+        native_inherited=execution.native_resources_inherited, aggregate_sizes=None,
         provider=request.provider)
 
 

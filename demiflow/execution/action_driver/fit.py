@@ -203,13 +203,37 @@ class FitDependencies:
                                       write_occurrence=occurrence)
 
     def cancel(self):
+        failure = None
         for runtime in self.controls.values():
-            runtime.cancel()
+            try:
+                runtime.cancel()
+            except BaseException as exc:
+                if failure is None:
+                    failure = exc
+                elif exc is not failure:
+                    failure.add_note('Fit cancellation also failed: ' + str(exc))
+        if failure is not None:
+            raise failure
 
     def drain_cancel(self, deadline):
         pending = list(self.controls.values())
         while pending:
-            pending = [runtime for runtime in pending if not runtime.cancel()]
+            remaining_controls, failure = [], None
+            for runtime in pending:
+                try:
+                    if not runtime.cancel():
+                        remaining_controls.append(runtime)
+                except BaseException as exc:
+                    remaining_controls.append(runtime)
+                    if failure is None:
+                        failure = exc
+                    elif exc is not failure:
+                        failure.add_note('Fit cancellation also failed: ' + str(exc))
+            # Provider errors are not permission to replay its request. All
+            # siblings got this round; retain every original runtime for close.
+            if failure is not None:
+                raise failure
+            pending = remaining_controls
             if not pending:
                 return
             remaining = deadline - time.monotonic()
@@ -218,8 +242,17 @@ class FitDependencies:
             time.sleep(min(.05, remaining))
 
     def release(self):
+        failure = None
         for key in self.results:
-            self.controls[key].release_active()
+            try:
+                self.controls[key].release_active()
+            except BaseException as exc:
+                if failure is None:
+                    failure = exc
+                elif exc is not failure:
+                    failure.add_note('Fit release also failed: ' + str(exc))
+        if failure is not None:
+            raise failure
 
 
 def fix_input(occurrence, columns, *, graph, physical, action, image, services, check_stop, media, media_roots):
