@@ -58,9 +58,9 @@ def test_worker_factory_constructs_only_invoked_slot(tmp_path, worker_mode):
     observed = events(path)
     assert [item['event'] for item in observed] == ['construct', 'start', 'call', 'stop', 'close']
     assert all((item['pid'] != os.getpid()) == (worker_mode == 'process') for item in observed)
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
-    sealed = load_sealed_plan(run.ref.directory, 'action-1')
-    assert sealed['physical']['policy']['worker_mode'] == ('thread' if worker_mode == 'thread' else None)
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
+    sealed = load_execution_plan(run.ref.directory, 'action-1')
+    assert sealed['physical'].policy.worker_mode == ('thread' if worker_mode == 'thread' else None)
     assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
 
 

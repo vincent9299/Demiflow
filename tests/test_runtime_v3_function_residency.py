@@ -81,14 +81,14 @@ def test_actual_function_keeps_stage_state_across_worker_parking(tmp_path, worke
             counter(path, form), concurrency=1)
         materialized = flow.materialize()
         assert materialized.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'i':i, 'count':i+1} for i in range(8)]
-        from demiflow.execution.seal.sealed_plans import load_sealed_plan
-        bundle = load_sealed_plan(run.ref.directory, 'action-1')
+        from demiflow.execution.seal.sealed_plans import load_execution_plan
+        bundle = load_execution_plan(run.ref.directory, 'action-1')
         maps = [node for node in bundle['graph'].nodes if node.kernel.kind == 'MapOp']
         assert len(maps) == 2 and maps[0].kernel.state == 'none' and maps[1].kernel.state == 'adapter'
         assert all('task_batch_rows' not in node.kernel.configuration for node in maps)
-        assert len(bundle['physical']['splits']) == 1
+        assert len(bundle['physical'].splits) == 1
         if workers == 1:
-            assert any(edge['mode'] == 'durable_incremental' for edge in bundle['physical']['exchanges'])
+            assert any(edge.mode == 'durable_incremental' for edge in bundle['physical'].exchanges)
         commits = run.journal.execution_commits('action-1')
         assert commits and all(c['status'] == 'acked' for c in commits)
         materialized.release()
@@ -345,15 +345,15 @@ def test_readonly_map_dependencies_need_no_state_reservation(tmp_path, separate_
         return row
     with RunContext.start(tmp_path/'run') as run,_local_execution(workers=1,worker_mode='thread',partitions=1,batch_rows=3):
         assert data.from_items([{'i':0}]).map(readonly).take_all(max_rows=1_000_000, max_bytes=1024**3)==[{'i':0}]
-        from demiflow.execution.seal.sealed_plans import load_sealed_plan
-        bundle=load_sealed_plan(run.ref.directory,'action-1')
+        from demiflow.execution.seal.sealed_plans import load_execution_plan
+        bundle=load_execution_plan(run.ref.directory,'action-1')
         node=next(n for n in bundle['graph'].nodes if n.kernel.kind=='MapOp')
         assert node.kernel.state == 'none' and 'task_batch_rows' not in node.kernel.configuration
-        stage = next(stage for stage in bundle['physical']['stages'] if node.occurrence_id in stage['occurrences'])
-        assert tuple(stage['occurrences']) == (node.occurrence_id,)
-        assert stage['state_bytes'] == 0
-        assert stage['profile']['requests']['memory_bytes'] >= stage['resident_bytes']
-        assert stage['resident_bytes'] >= node.kernel.configuration.get('task_load_bytes', 0)
+        stage = next(stage for stage in bundle['physical'].stages if node.occurrence_id in stage.occurrences)
+        assert stage.occurrences == (node.occurrence_id,)
+        assert stage.state_bytes == 0
+        assert stage.profile.requests['memory_bytes'] >= stage.resident_bytes
+        assert stage.resident_bytes >= node.kernel.configuration.get('task_load_bytes', 0)
 
 
 def test_nested_external_state_snapshot_cannot_claim_legacy_task_recovery():
