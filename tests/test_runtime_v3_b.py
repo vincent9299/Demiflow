@@ -60,9 +60,9 @@ class DirectTransport:
 
 
 @contextmanager
-def worker_env(tmp_path, *, rows=None):
+def worker_env(tmp_path, *, rows=None, queue_depth=None):
     _assert_tree_binding()
-    ds = data.from_items([{'x': 1}, {'x': 2}] if rows is None else rows).map(_increment)
+    ds = data.from_items([{'x': 1}, {'x': 2}] if rows is None else rows).map(_increment, queue_depth=queue_depth)
     workers = []
     from demiflow.execution.exchange.deliveries import DeliveryExchange
     deliveries = DeliveryExchange()
@@ -544,8 +544,13 @@ def test_b010(tmp_path, monkeypatch):
         with pytest.raises(ExceptionGroup, match='cleanup failed') as raised:
             item.worker.close()
         assert raised.value.exceptions == (cleanup_error,)
-        assert len(closed) == len(readers) > 0 and item.mailbox._closed
-        assert not item.worker._readers and not item.worker._kernels
+        assert len(closed) == len(readers) > 0 and not item.mailbox._closed
+        assert not item.worker._readers and kernel in item.worker._kernels.values()
+        # An uncertain close keeps the original control/resources alive; only
+        # a real successful retry can publish physical retirement.
+        monkeypatch.setattr(kernel, 'close', original)
+        item.worker.close()
+        assert item.mailbox._closed and not item.worker._kernels
         item.worker.close()
 
 

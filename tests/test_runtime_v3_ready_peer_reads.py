@@ -126,7 +126,7 @@ def test_slow_peer_does_not_block_another_reader_and_ack_cannot_free_sender(tmp_
 
 @contextmanager
 def native_batch(tmp_path, monkeypatch):
-    with worker_env(tmp_path, rows=[{'x': n} for n in range(4)]) as env:
+    with worker_env(tmp_path, rows=[{'x': n} for n in range(4)], queue_depth=4) as env:
         producer, consumer = env.make(), env.make('transform')
         _start(producer.worker)
         _start(consumer.worker)
