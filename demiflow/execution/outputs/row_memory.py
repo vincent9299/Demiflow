@@ -1,0 +1,96 @@
+"""Public row copy bounds without encoding or constructing another payload."""
+from collections.abc import Mapping
+from sys import getsizeof
+
+from ..contracts.dataflow_errors import DataflowError
+
+
+def thaw_bound(value, bounds):
+    """Input native storage plus mutable-container growth covers the owned copy.
+
+    Mapping proxies and frozen lists are smaller than public dict/list values.
+    Reuse the native measurement and add the same closed container ceilings
+    used by the JSON workspace proof. Native leaf bytes are never copied here.
+    """
+    from ..contracts.record_codec import _typed_shape
+    from ..contracts.dataflow import _FrozenRowList, _FrozenRowSet, BufferRowRef
+    native = _typed_shape(value, bounds.max_row_bytes, need='native')[1]
+    if type(value) is BufferRowRef:
+        # Validated native backing and layout are already included. Traversing
+        # descriptors avoids __getitem__ copying a bytes leaf merely to size it.
+        extra = 0
+        for node in value.block.layout['values']:
+            if node['kind'] == 'mapping':
+                extra += 256 + 32*len(node['fields'])
+            elif node['kind'] in ('list', 'tuple'):
+                extra += 64 + 16*len(node['items'])
+            elif node['kind'] in ('ndarray', 'arrow_array', 'arrow_element'):
+                extra += 256
+        return native + extra
+    pending = [value]
+    extra = 0
+    while pending:
+        item = pending.pop()
+        if isinstance(item, Mapping):
+            extra += max(0, 256 + 32*len(item) - getsizeof(item))
+            pending.extend(item.values())
+        elif type(item) in (list, tuple, _FrozenRowList):
+            extra += max(0, 64 + 16*len(item) - getsizeof(item))
+            pending.extend(item)
+        elif type(item) in (set, frozenset, _FrozenRowSet):
+            extra += max(0, 256 + 128*len(item) - getsizeof(item))
+            pending.extend(item)
+        else:
+            from ..contracts.array_values import numpy_value
+            if numpy_value(item) is not None:
+                # The native retained-value meter includes both an owning
+                # ndarray shell and its byte extent. Match that same meter for
+                # the public owned copy; a frozen borrowed shell is smaller.
+                extra += int(item.nbytes)
+    return native + extra
+
+
+def arrow_row_bound(batch, index):
+    """Bound one Arrow row's Python conversion from offsets and type metadata."""
+    import pyarrow as pa
+    visited = 0
+    def item(array, position, depth=0):
+        nonlocal visited
+        visited += 1
+        if depth > 32 or visited > 65536:
+            raise DataflowError('BUDGET_EXCEEDED', 'Arrow row conversion exceeds structural budget')
+        # is_valid on a one-element slice allocates one bounded bit, never the
+        # complete column's validity array or a business value.
+        if not array.slice(position, 1).is_valid()[0].as_py():
+            return 16
+        kind = array.type
+        if pa.types.is_dictionary(kind):
+            return item(array.dictionary, array.indices[position].as_py(), depth+1)
+        if pa.types.is_boolean(kind): return getsizeof(True)
+        if pa.types.is_integer(kind): return getsizeof(2**64-1)
+        if pa.types.is_floating(kind): return getsizeof(0.0)
+        if pa.types.is_decimal(kind) or pa.types.is_temporal(kind): return 256
+        if pa.types.is_string(kind) or pa.types.is_large_string(kind):
+            return 80 + 4*array.slice(position, 1).nbytes
+        if pa.types.is_binary(kind) or pa.types.is_large_binary(kind) or pa.types.is_fixed_size_binary(kind):
+            return 33 + array.slice(position, 1).nbytes
+        if pa.types.is_struct(kind):
+            return 256 + 32*len(kind) + sum(getsizeof(field.name) + item(array.field(i), position, depth+1)
+                for i, field in enumerate(kind))
+        if pa.types.is_list(kind) or pa.types.is_large_list(kind) or pa.types.is_map(kind):
+            first, last = array.offsets[position].as_py(), array.offsets[position+1].as_py()
+            if last-first > 65536-visited:
+                raise DataflowError('BUDGET_EXCEEDED', 'Arrow row conversion exceeds structural budget')
+            if pa.types.is_map(kind):
+                return 64 + 16*(last-first) + sum(64 + item(array.keys, i, depth+1)
+                    + item(array.items, i, depth+1) for i in range(first,last))
+            return 64 + 16*(last-first) + sum(item(array.values, i, depth+1) for i in range(first,last))
+        if pa.types.is_fixed_size_list(kind):
+            first=(array.offset+position)*kind.list_size
+            if kind.list_size > 65536-visited:
+                raise DataflowError('BUDGET_EXCEEDED', 'Arrow row conversion exceeds structural budget')
+            return 64 + 16*kind.list_size + sum(item(array.values, i, depth+1)
+                for i in range(first,first+kind.list_size))
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Arrow row conversion has no bound for ' + str(kind))
+    return 256 + 32*len(batch.schema) + sum(getsizeof(field.name) + item(column,index)
+        for field,column in zip(batch.schema,batch.columns))

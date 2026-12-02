@@ -256,7 +256,8 @@ class RuntimeActionHandle:
             self._read_rows += sum(record.batch.num_rows - record.index
                 if isinstance(record, PublishedArrowRows) else 1 for record in records)
             self._conversion_read_start = self._handed_rows
-            self._conversion_read_sizes = () if values else tuple(record.encoded_bytes for record in records)
+            from demiflow.execution.contracts.record_codec import retained_record_suffix_sizes
+            self._conversion_read_sizes = () if values else retained_record_suffix_sizes(records, self._bounds)
             return records
         except BaseException as exc:
             # An admission/decode error is as authoritative as a worker failure;

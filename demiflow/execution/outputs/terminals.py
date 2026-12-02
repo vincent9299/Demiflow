@@ -54,20 +54,51 @@ def open_terminal(request: "ActionRequest", *, execution: "DataflowExecution") -
     return RuntimeActionHandle(execution, bounds=execution.services.bounds)
 
 
-def _record_row(record: "Record", handle: "ActionHandle") -> "Row":
+def _record_row(record: "Record", handle: "ActionHandle", *, admit=None) -> "Row":
+    from demiflow.execution.contracts.record_codec import admit_workspace, raw_workspace, metadata_bytes
+    if admit is None:
+        reserve = getattr(handle, 'conversion_reserve', lambda: 0)()
+        admit = lambda amount: admit_workspace(amount, handle.bounds, retained=reserve)
     if record.inline is not None:
         from demiflow.execution.contracts.dataflow import thaw_record_value
+        from .row_memory import thaw_bound
+        admit(thaw_bound(record.inline, handle.bounds))
         return thaw_record_value(record.inline)
     if record.payload_ref is not None:
         from demiflow.execution.contracts.record_codec import is_arrow_record
         from demiflow.execution.storage.arrow_payload import batch_cache
         if is_arrow_record(record):
-            return batch_cache(handle.services.store, handle.bounds).row(record)
+            from .row_memory import arrow_row_bound
+            cache = batch_cache(handle.services.store, handle.bounds)
+            if cache.ref != record.payload_ref:
+                # Same original ArrowBatchCache window: authentication and
+                # native decode together consume at most its 32x read reserve.
+                admit(32 * record.payload_ref.size_bytes)
+            batch, index = cache.locate(record)
+            retained = cache.ref.size_bytes + batch.get_total_buffer_size() + metadata_bytes(cache.header)
+            admit(retained + arrow_row_bound(batch, index))
+            return batch.slice(index, 1).to_pylist()[0]
         ref = record.payload_ref
+        admit(2 * ref.size_bytes)
         chunks = handle.services.store.read(ref, max_bytes=ref.size_bytes)
+        try:
+            raw = b"".join(chunks)
+        finally:
+            chunks.close()
+        admit(raw_workspace(raw))
         from demiflow.execution.contracts.record_codec import _decode_payload
-        return _decode_payload(b"".join(chunks), max_bytes=handle.bounds.max_row_bytes)
+        return _decode_payload(raw, max_bytes=handle.bounds.max_row_bytes)
     raise _error("INVALID_CONTRACT", "record has neither inline nor payload_ref")
+
+
+def _failed_cleanup(handle, records, original):
+    """The first failure stays authoritative while every owned exit is tried."""
+    for close in (handle._cleanup, None if records is None else records.close):
+        if close is not None:
+            try:
+                close()
+            except BaseException as error:
+                original.add_note('Terminal cleanup also failed: ' + type(error).__name__)
 
 
 def collect_rows(handle: "ActionHandle", *, limit: "int | None", bounds: "Bounds",
@@ -111,19 +142,11 @@ def collect_rows(handle: "ActionHandle", *, limit: "int | None", bounds: "Bounds
                         raise ValueError(f"Dataset contains more than the take_all limit of {limit} rows")
                     raise _error("BUDGET_EXCEEDED", "collected rows exceed the output row budget")
                 reserve = conversion_reserve()
-                if record.inline is not None:
-                    # The frozen value and the private public containers can
-                    # coexist. Reuse the typed codec's pre-copy shape proof.
-                    _, native, tree = _typed_shape(record.inline, bounds.max_row_bytes)
-                    admit_bytes(reserve + native + tree + 128)
-                else:
-                    # Legacy references are handled by the original bounded
-                    # payload reader. Charge its frame alongside retained rows.
-                    admit_bytes(reserve + record.payload_ref.size_bytes + record.encoded_bytes)
                 if schema_receiver is not None:
                     schema_receiver(record.schema_ref)
-                row = _record_row(record, handle)
-                _, native, _ = _typed_shape(row, bounds.max_row_bytes)
+                row = _record_row(record, handle, admit=lambda amount: admit_bytes(reserve + amount
+                    + max(0, 64 + 16*(len(rows)+1) - getsizeof(rows))))
+                _, native, _ = _typed_shape(row, bounds.max_row_bytes, need='native')
                 rows.append(row)
                 retained_bytes += native
                 admit_bytes(reserve)
@@ -149,13 +172,9 @@ def collect_rows(handle: "ActionHandle", *, limit: "int | None", bounds: "Bounds
             ref = result_schema_ref(handle.result(), services=handle.services)
             if ref is not None:
                 schema_receiver(ref)
-    except BaseException:
-        handle._cleanup()
-        if records is not None:
-            try:
-                records.close()
-            except Exception:
-                pass  # Retain the collection error.
+    except BaseException as original:
+        _failed_cleanup(handle, records, original)
+        records = None
         raise
     finally:
         if set_admission is not None:
@@ -252,6 +271,7 @@ def iterate_batches(
         rows_iter = handle.rows()
         batch: list = []
         batch_bytes = 0
+        batch_resident = 0
         window_bytes = min(handle.bounds.max_batch_bytes, handle.bounds.max_resident_bytes)
         schema_ref = None
         def deliver_batch():
@@ -265,7 +285,8 @@ def iterate_batches(
                 # Current business batch and the next decoded read window must
                 # coexist. The per-batch byte check below keeps its schema/tail
                 # semantics; this credit only bounds their simultaneous input.
-                if (batch_bytes + pending_bytes + record_bytes + handle.read_buffer_reserve()
+                from sys import getsizeof
+                if (getsizeof(batch) + batch_resident + pending_bytes + record_bytes + handle.read_buffer_reserve()
                         > handle.bounds.max_resident_bytes):
                     raise _error('BUDGET_EXCEEDED', 'batch and prefetched input exceed driver resident budget')
             handle.set_read_admission(admit_read, read_count=lambda: size - len(batch))
@@ -278,12 +299,26 @@ def iterate_batches(
                         yield result
                     del result
                     batch = []
-                    batch_bytes = 0
+                    batch_bytes = batch_resident = 0
                 schema_ref = current_ref
                 next_bytes = batch_bytes + record.encoded_bytes
                 if next_bytes > window_bytes:
                     raise _error("BUDGET_EXCEEDED", "batch accumulation exceeds the batch byte budget")
-                batch.append(_record_row(record, handle))
+                from sys import getsizeof
+                from demiflow.execution.contracts.record_codec import _typed_shape
+                reserve = getattr(handle, 'conversion_reserve', lambda: 0)()
+                def admit_row(amount):
+                    # List growth, owned public rows, original read window and
+                    # the new row copy coexist. Logical bytes remain separate.
+                    if (64 + 16*(len(batch)+1) + batch_resident + reserve + amount
+                            > handle.bounds.max_resident_bytes):
+                        raise _error('BUDGET_EXCEEDED', 'batch accumulation exceeds the resident byte budget')
+                row = _record_row(record, handle, admit=admit_row)
+                native = _typed_shape(row, handle.bounds.max_row_bytes, need='native')[1]
+                admit_row(native)
+                batch.append(row)
+                del row
+                batch_resident += native
                 batch_bytes = next_bytes
                 del record
                 if len(batch) >= size:
@@ -291,20 +326,25 @@ def iterate_batches(
                     yield result
                     del result
                     batch = []
-                    batch_bytes = 0
+                    batch_bytes = batch_resident = 0
             if batch:
                 dropped, result = deliver_batch()
                 if not dropped:
                     yield result
         except GeneratorExit:
             raise
-        except BaseException:
-            handle._cleanup()
+        except BaseException as original:
+            _failed_cleanup(handle, rows_iter, original)
+            rows_iter = None
             raise
         else:
             handle.close()
         finally:
-            rows_iter.close()
+            batch = None
+            if hasattr(handle, 'set_read_admission'):
+                handle.set_read_admission(None)
+            if rows_iter is not None:
+                rows_iter.close()
 
     return gen()
 

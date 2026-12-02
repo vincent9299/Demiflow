@@ -734,7 +734,7 @@ class FileReader(_BaseReader):
                 for row in string_csv_rows(stream, record_bytes=bounds.max_row_bytes,
                                            workspace_bytes=workspace, check_stop=self._services.check_stop):
                     if options.get('include_paths'):
-                        row['path'] = path
+                        row['path'] = self._display_paths[self._file_index]
                     yield row
             return
         if fmt == "parquet":
@@ -824,7 +824,7 @@ class FileReader(_BaseReader):
                         finally:
                             del part
                         if options.get('include_paths'):
-                            row['path'] = path
+                            row['path'] = self._display_paths[self._file_index]
                         yield row
                         del row
                 finally:

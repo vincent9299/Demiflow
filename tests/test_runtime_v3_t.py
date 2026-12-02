@@ -336,14 +336,17 @@ def make_bounds(**over):
 
 
 def make_record(i, row=None, payload_ref=None):
+    # Runtime adapters consume the actual frozen Record contract. Only the
+    # execution/subscription are test-domain doubles, not payload identity.
+    from demiflow.execution.contracts.dataflow import Record as NativeRecord, ArtifactRef as NativeRef
+    from demiflow.execution.contracts.record_codec import _typed_shape
+    key = hashlib.sha256(f'terminal-record-{i}'.encode()).hexdigest()
     if payload_ref is not None:
-        return Record(record_id=f"r{i}", source_position={}, payload_ref=payload_ref,
-                      inline=None, encoded_bytes=payload_ref.size_bytes, sequence=i)
+        ref = payload_ref if type(payload_ref) is NativeRef else NativeRef(**vars(payload_ref))
+        return NativeRecord(key, {}, ref, None, ref.size_bytes, i)
     if row is None:
         row = {"id": i, "value": i * 2}
-    encoded = pickle.dumps(row, protocol=4)
-    return Record(record_id=f"r{i}", source_position={}, payload_ref=None, inline=row,
-                  encoded_bytes=len(encoded), sequence=i)
+    return NativeRecord(key, {}, None, row, _typed_shape(row, 1<<20, need='encoded')[0], i)
 
 
 def make_execution(records=(), terminal_state="succeeded", result=None, failure=None,

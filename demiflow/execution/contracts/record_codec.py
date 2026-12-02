@@ -1025,6 +1025,30 @@ def retained_records_bytes(records, bounds):
                 total += metadata_bytes(value.field_map)
     return total
 
+def retained_record_suffix_sizes(records, bounds):
+    """Per-row holding with shared backing kept until its last pending member.
+
+    Summing a suffix keeps every live Record shell and exactly one original
+    BufferBlock backing. This is local measurement, never a transport release.
+    """
+    from .buffer_layout import BufferRowRef
+    if type(records) not in (list, tuple) or len(records) > bounds.max_pending_events:
+        _frame_budget_error('record collection exceeds its original row bound')
+    sizes, blocks = [], set()
+    for record in reversed(records):
+        amount = retained_record_bytes(record, bounds)
+        value = record.inline
+        if type(value) is BufferRowRef:
+            key = (id(value.block), id(value.block.owner))
+            if key in blocks:
+                amount -= value.block.resident_bytes + value.block._layout_resident_bytes
+            blocks.add(key)
+            if value.field_map is not None:
+                amount += metadata_bytes(value.field_map)
+        sizes.append(amount)
+    return tuple(reversed(sizes))
+
+
 def admit_row_copies(value, bounds, *, resident_bytes, retained=0):
     """Admit input and frozen copy; encoding workspace belongs to actual encoding."""
     _typed_shape(value, bounds.max_row_bytes, need='encoded')
