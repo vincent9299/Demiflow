@@ -40,3 +40,61 @@ def require_environment_names(missing) -> None:
         from demiflow.operator_llm.errors import PromptProviderUnavailableError
         raise PromptProviderUnavailableError(
             'Operator LLM requires environment variables: ' + ', '.join(missing))
+
+
+def declaration_distributions(spec, *, depth=0) -> tuple[str, ...]:
+    """Optional distributions required by an actual cold platform declaration.
+
+    Uses exact factory identities from the compiled program declarations. It
+    never constructs a factory, imports an optional package, or interprets a
+    business class as a provider. Unknown UDF imports remain the original
+    project dependency closure's responsibility. Wrapper traversal is bounded.
+    """
+    from types import FunctionType, MethodType
+    from demiflow.data.plan import CallableSpec
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    if type(spec) is not CallableSpec or type(spec.target) is FunctionType:
+        return ()
+    if depth > 4:
+        raise DataflowError('BUDGET_EXCEEDED', 'Operator dependency declaration exceeds wrapper depth')
+    from .dataflow_model_factory import CacheFactory, PromptFactory, RoutedPromptFactory, EmbeddingFactory
+    args = spec.constructor_args
+    if spec.target is CacheFactory:
+        if len(args) != 5:
+            raise DataflowError('INVALID_CONTRACT', 'Invalid cache dependency declaration')
+        return declaration_distributions(args[0], depth=depth + 1)
+    if spec.target is RoutedPromptFactory:
+        children = args[0] if len(args) == 5 else None
+        if (type(children) is not dict or not 1 <= len(children) <= 32
+                or any(type(child) is not CallableSpec or child.target is not PromptFactory
+                       for child in children.values())):
+            raise DataflowError('INVALID_CONTRACT', 'Invalid routed prompt dependency declaration')
+        return tuple(sorted({name for child in children.values()
+                             for name in declaration_distributions(child, depth=depth + 1)}))
+    if spec.target is PromptFactory:
+        from demiflow.operator_llm.declaration import PromptCallSpec
+        if len(args) != 2 or type(args[0]) is not PromptCallSpec or type(args[1]) is not dict:
+            raise DataflowError('INVALID_CONTRACT', 'Invalid prompt dependency declaration')
+        operation, settings = args
+        prompt = operation.config.prompt_definitions[operation.prompt_name]
+        from demiflow.operator_llm.tokens import budget_declaration
+        budget = budget_declaration(settings.get('token_budget'))
+        # Same native optional dependencies as the owner's authoring facts;
+        # only the consumed prompt and its actual constructor settings count.
+        return tuple(sorted({'httpx', 'requests'}
+            | ({'pillow'} if prompt.response_format == 'image' else set())
+            | ({'tiktoken'} if budget and budget['unit'] == 'tokens' else set())))
+    if spec.target is EmbeddingFactory:
+        if len(args) != 2 or type(args[0]) is not dict:
+            raise DataflowError('INVALID_CONTRACT', 'Invalid embedding dependency declaration')
+        return ('httpx', 'pillow') if 'image' in args[0]['inputs'] else ('httpx',)
+    # These ordinary native functions retain their exact original actor in
+    # the compiled CallableSpec. Read its type only, never its live attributes.
+    from demiflow.collect.image_resize import EncodeImage
+    from demiflow.collect.wiki_syntax import ParseWikitext
+    owner = spec.target.__self__ if type(spec.target) is MethodType else spec.target
+    if owner is EncodeImage or type(owner) is EncodeImage:
+        return ('pillow',)
+    if owner is ParseWikitext or type(owner) is ParseWikitext:
+        return ('mwparserfromhell',)
+    return ()

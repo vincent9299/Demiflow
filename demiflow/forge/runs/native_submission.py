@@ -167,6 +167,11 @@ def inspect_submission(root, *, table_resolver, entry, parameters, limits, expli
     finally:
         tracking[0] = False
     sources.verify()
+    # A partial AST report does not cover the graph actually constructed by
+    # the entry. Query that capture's original passive operator declarations
+    # as well, before sealing a runnable submission or creating any workers.
+    view = native_submission_view(captured)
+    _require_bound_dependencies(view, environment)
     contract = captured.submission
     if sequence:
         from demiflow.execution.host.inspection import NATIVE_SEQUENCE_SUBMISSION_FORMAT
@@ -195,7 +200,6 @@ def inspect_submission(root, *, table_resolver, entry, parameters, limits, expli
         ws.no_symlinks(path)
         raw = read_bounded(path, 16 * 1024**2)
         resources[name] = dict(kind='file', path=name, sha256=hashlib.sha256(raw).hexdigest(), max_bytes=16 * 1024**2)
-    view = native_submission_view(captured)
     for index, path in enumerate(captured.submission['object_roots']):
         resources['objects-' + str(index)] = dict(kind='objects', root=path, access='write')
     # Host credentials are names from the original generic resource facts.

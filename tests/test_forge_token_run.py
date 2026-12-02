@@ -52,3 +52,44 @@ def test_dependency_preflight_uses_consumed_passive_facts_and_bound_snapshot():
     _require_bound_dependencies(report, {'dependencies': [{'name': 'example-package', 'status': 'installed'}]})
     with pytest.raises(ForgeError, match='dependencies.*snapshot'):
         _require_bound_dependencies(report, {'dependencies': [{'name': 'example-package', 'status': 'missing'}]})
+
+
+def test_incomplete_inspection_still_checks_actual_first_graph_dependencies(root, server):
+    """A legal construction loop cannot hide a native optional dependency."""
+    import json
+    from _forge_project_fixtures import declare_existing_flow
+    from demiflow.forge.runs.sequence_permissions import inspect_permissions
+    from demiflow.forge.project_bindings import resolve_arguments
+    from demiflow.forge.table_bindings import make_resolver
+    model_files(root)
+    budget = declaration(root)
+    text = (root / 'flows/model.py').read_text()
+    text = text.replace('    schema =', '    for unused in range(1):\n        pass\n    schema =')
+    text = text.replace('max_requests=2, options=', 'max_requests=2, token_budget=' + repr(budget) + ', options=')
+    text = text.replace('data.read_lance(source, version=1)',
+        "data.read_lance(source['uri'], version=source['version'], columns=['case_id']).rename_columns({'case_id': 'item'})")
+    # One actual graph: no preceding materialize or unproved second action.
+    text = text.replace('.materialize()', '').replace('LanceWriteSpec(target,', "LanceWriteSpec(target['uri'],")
+    (root / 'flows/custom.py').write_text(text)
+    parameters = {'format': 'demiflow_forge_flow_parameters_v1', 'arguments': {
+        'source': {'kind': 'table', 'alias': 'candidates'},
+        'target': {'kind': 'output', 'location_id': 'local', 'relative_uri': 'custom.lance'}}}
+    (root / 'flows/custom.json').write_text(json.dumps(parameters))
+    entry = 'flows/custom.py:run'
+    declare_existing_flow(root, entry, params='flows/custom.json')
+    _, control, _ = ws.load_workspace(root)
+    arguments, tables, targets, _ = resolve_arguments(root, control, parameters,
+        table_resolver=make_resolver(ws.table_binding, runs.result_table))
+    permissions, passive = inspect_permissions(root, entry, arguments, tables, targets, control=control)
+    assert permissions is None and passive['status'] != 'checked'
+    with pytest.raises(ValueError, match='dependencies.*snapshot'):
+        runs.prepare(root, entry, params='flows/custom.json')
+    assert server['requests'] == []
+    _, workspace, _ = ws.load_workspace(root)
+    ws.bind_platform(root, expected=workspace['platform']['digest'], extras=['llm', 'tokens'])
+    prepared = runs.prepare(root, entry, params='flows/custom.json')
+    assert prepared['status'] == 'prepared'
+    assert prepared['report']['coverage']['execution'] == 'not_run'
+    prompt = next(node for node in prepared['report']['nodes'] if node['kind'] == 'prompt')
+    assert 'tiktoken' in prompt['analysis']['required_distributions']
+    assert server['requests'] == []

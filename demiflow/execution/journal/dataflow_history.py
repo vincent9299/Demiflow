@@ -225,6 +225,10 @@ def native_submission_view(captured):
     if not contract or contract['format'] != FORMAT:
         raise ValueError('An admitted native capture is required')
     graph = captured.compiled.graph
+    from demiflow.execution.operator_bindings.deployment import declaration_distributions
+    dependencies = {declaration.occurrence_id: declaration_distributions(declaration.callable_spec)
+                    for declaration in captured.compiled.declarations
+                    if declaration.callable_spec is not None}
     action = contract['action_id']
     keys = {n.occurrence_id: action if n.occurrence_id in graph.terminals else n.occurrence_id for n in (*graph.nodes, *graph.jobs)}
     targets = {o['node_id']: o for o in contract['outputs']}
@@ -243,7 +247,9 @@ def native_submission_view(captured):
         capabilities = {'capability_fact': {'resource_declaration': {'gpu': gpu}}} if gpu else {}
         nodes.append(dict(id=key, kind=kind, role='action' if n.occurrence_id in graph.terminals else 'source' if n.kind == 'source' else 'transform',
             parameters=parameters, normalized_parameters={'schema': {'identity': output['schema_identity']}} if output and output['schema_identity'] else {},
-            analysis={}, contract={}, source=None, operator=None, api=n.kernel.kind, **capabilities))
+            analysis=({'required_distributions': list(dependencies[n.occurrence_id])}
+                      if dependencies.get(n.occurrence_id) else {}),
+            contract={}, source=None, operator=None, api=n.kernel.kind, **capabilities))
     edges = [dict(**{'from': keys[e.producer], 'to': keys[e.consumer]}, port=i) for i, e in enumerate(graph.edges)]
     for job in graph.jobs:
         nodes.append(dict(id=job.occurrence_id, kind="fit", role="value", parameters=thaw_record_value(job.configuration),
