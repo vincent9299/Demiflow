@@ -213,6 +213,21 @@ class DriverControlResidency:
         if not self._retained.grow(size):
             raise DataflowError('BUDGET_EXCEEDED', 'Driver metadata cannot fit its original control owner')
 
+    def defer_event(self, event):
+        """Keep the original received DTO after its handler has fully unwound.
+
+        A retry holds no thawed payload or handler copies. Retaining that old
+        peak can prevent the same socket from reading the ACK which releases
+        the original data. The next prepare_event must reacquire its complete
+        processing peak before any retry; this never acknowledges the input.
+        """
+        hold = self._events.get(id(event))
+        if hold is None:
+            return  # Final receipts still borrow their original shared frame.
+        retained = owned_control_memory(event, maximum=self.budget.capacity_bytes, unique=True)
+        if retained < hold.size:
+            hold.shrink_to(retained)
+
     def retained_port(self):
         from demiflow.execution.journal.control_decode import ControlDecode
         return ControlDecode(self._retained)

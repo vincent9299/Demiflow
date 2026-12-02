@@ -26,6 +26,8 @@ class _Delivery:
     domain_retained: bool = False
     producer_work: tuple | None = None
     receiver_work: tuple | None = None
+    queue_state: str = 'registered'
+    queue_revision: int = 0
     producer_identity: tuple | None = field(init=False)
     receiver_identity: tuple | None = field(init=False)
 
@@ -61,6 +63,7 @@ class DeliveryExchange:
         self._bounds = bounds
         self._inflight = {}
         self._released_peers = {}
+        self._receiver_status = {}
         self._peer_history_limit = bounds.max_pending_events if bounds is not None else 4096
         self._admission_plan = None
         self._admission_lanes = frozenset()
@@ -165,6 +168,9 @@ class DeliveryExchange:
         self._trim_recent()
 
     def _trim_recent(self):
+        live_receivers = {entry.receiver_identity for entry in self._inflight.values()}
+        self._receiver_status = {key: value for key, value in self._receiver_status.items()
+                                 if key in live_receivers}
         # Completed summaries share the same distinct-delivery budget. Evicting
         # an old summary never retires an active body or fabricates an ACK.
         while len(self._inflight.keys() | self._parked.keys() | self._released_peers.keys()) > self._peer_history_limit:
@@ -178,7 +184,8 @@ class DeliveryExchange:
             edge=entry.edge, peer=entry.peer, payload=entry.payload, row_count=entry.row_count,
             consumed_rows=entry.row_count, admitted=False, released=False, pending_release=False,
             physical_output=entry.physical_output, chunk_position=entry.chunk_position,
-            domain_retained=entry.domain_retained)]))
+            domain_retained=entry.domain_retained, queue_state=entry.queue_state,
+            queue_revision=entry.queue_revision)]))
 
     def _admit_delivery(self, payload, *, producer, receiver, edge, rows, peer,
                         producer_work=None, receiver_work=None, chunk_position=None):
@@ -312,8 +319,80 @@ class DeliveryExchange:
         self._inflight[key] = entry
         self._target_last[tail_key] = payload['last_route_sequence']
         if target is not None and dispatch:
-            target.send_business(dict(payload, kind='data'))
+            for actual, command in self._dispatch_receiver(entry.receiver_identity):
+                actual.send_business(command)
         return target
+
+    def _dispatch_receiver(self, receiver_identity):
+        """One unknown queue handoff; accepted queued inputs remain concurrent.
+
+        This is ordering of the original one-way control offer, not a limit
+        on outstanding business inputs, native prefetch or connection credit.
+        """
+        if receiver_identity is None:
+            return ()
+        entries = [entry for entry in self._inflight.values()
+                   if entry.receiver_identity == receiver_identity and entry.payload is not None
+                   and entry.edge not in (None, 'terminal') and not entry.admitted]
+        capacity, blocked = self._receiver_status.get(receiver_identity, (0, 0))
+        if blocked > capacity or any(entry.queue_state == 'sent' for entry in entries):
+            return ()
+        for entry in entries:
+            if entry.queue_state not in ('registered', 'deferred'):
+                continue
+            entry.queue_state = 'sent'
+            work, epoch = receiver_identity[1]
+            return ((entry.receiver, dict(entry.payload, kind='data',
+                       work_id=work, assignment_epoch=epoch)),)
+        return ()
+
+    def prepare_local_delivery(self, key):
+        """The same offer ordering also applies to the original direct path."""
+        entry = self._inflight[key]
+        ready = self._dispatch_receiver(entry.receiver_identity)
+        if not ready:
+            return False
+        target, command = ready[0]
+        if command['delivery_id'] == key:
+            return True
+        target.send_business(command)
+        return False
+
+    def receive_admission(self, payload, receiver, *, work_id, assignment_epoch):
+        from ..contracts.transport import validate_transport_ack
+        validate_transport_ack(payload)
+        owner = (receiver.logical_worker_identity[0], (work_id, assignment_epoch))
+        phase, revision = payload['phase'], payload['revision']
+        capacity, blocked = self._receiver_status.get(owner, (0, 0))
+        if phase == 'receiver_capacity':
+            if not any(entry.receiver_identity == owner for entry in self._inflight.values()):
+                return ()  # Its already retired original work owns no retry.
+            self._receiver_status[owner] = max(capacity, revision), blocked
+        else:
+            key = payload['delivery_id']
+            entry = self._inflight.get(key)
+            if entry is None:
+                previous = self._released_peers.get(key)
+                if (previous is not None and previous[1] == owner
+                        and previous[2] == payload['producer_partition']):
+                    return ()
+                raise DataflowError('FENCED', 'Receiver offer has no original delivery')
+            if (entry.receiver_identity != owner or entry.receiver is not receiver
+                    or entry.payload['producer_partition'] != payload['producer_partition']):
+                raise DataflowError('FENCED', 'Receiver offer differs from its original physical/work binding')
+            if revision <= entry.queue_revision:
+                return ()
+            entry.queue_revision = revision
+            if phase == 'queue_accepted':
+                entry.queue_state = 'accepted'
+            elif phase == 'queue_deferred':
+                if entry.admitted or entry.consumed_rows:
+                    raise DataflowError('INVALID_CONTRACT', 'An adopted input cannot return to queue admission')
+                entry.queue_state = 'deferred'
+                self._receiver_status[owner] = capacity, max(blocked, revision)
+            else:
+                raise DataflowError('INVALID_CONTRACT', 'Unknown receiver admission phase')
+        return self._dispatch_receiver(owner)
 
     def deliver_finite(self, spec, seal, by_partition):
         for partition in spec.consumer_partitions:
@@ -394,7 +473,7 @@ class DeliveryExchange:
             if parked is not None:
                 parked['consumed'] = True
                 if entry.producer is not None: self._credited.add(key)
-        return self._flush_eoi()
+        return self._dispatch_receiver(entry.receiver_identity) + self._flush_eoi()
 
     def release_chunk_material(self, *, domain_id, position):
         """Drop domain custody after the original confirmed consumed boundary.
@@ -523,11 +602,14 @@ class DeliveryExchange:
             target = by_partition.get(payload['target_partition'])
             if target is not None and not entry['consumed']:
                 prior = self._inflight.get(key)
+                if prior is not None and prior.receiver_identity == _logical_identity(target):
+                    continue  # Already dispatched to this exact live work.
                 # Per-edge progress counts only deliveries observed in this
                 # driver generation. Cold replay begins with an empty frontier.
                 self._inflight[key] = _Delivery(None, target, payload['edge_id'], payload=dict(payload),
                     row_count=transfer_from_document(payload['block']).row_count if 'block' in payload else 1)
-                target.send_business(dict(payload, kind='data'))
+                for actual, command in self._dispatch_receiver(self._inflight[key].receiver_identity):
+                    actual.send_business(command)
                 yield target
 
     def prove_parked(self, cut_id, partition, frontier):
@@ -606,12 +688,13 @@ class DeliveryExchange:
         if self.record_output_stopped(spec, producer):
             yield from self._relay_stopped_members(spec, producer, by_partition)
 
-    @staticmethod
-    def _relay_stopped_members(spec, producer, by_partition):
+    def _relay_stopped_members(self, spec, producer, by_partition):
         for partition in spec.consumer_partitions:
             target = by_partition.get(partition)
             if target is not None:
-                yield target, {'kind': 'input_drained', 'edge_id': spec.edge_id, 'producer_partition': producer}
+                self._pending_eoi[spec.edge_id, producer, partition] = target, {
+                    'kind': 'input_drained', 'edge_id': spec.edge_id, 'producer_partition': producer}
+        yield from self._flush_eoi()
 
     def parked_work_ready(self, partitions, exchanges):
         if self.waiting_for(partitions):
@@ -677,7 +760,13 @@ class DeliveryExchange:
                             entry.payload['target_partition']) == key]
             if any(not entry.admitted for entry in matches):
                 continue
-            if any(entry.payload['last_route_sequence'] is not None and
+            if any(not entry['consumed'] and
+                   (entry['payload']['edge_id'], entry['payload']['producer_partition'],
+                    entry['payload']['target_partition']) == key and
+                   (delivery not in self._inflight or not self._inflight[delivery].admitted)
+                   for delivery, entry in self._parked.items()):
+                continue
+            if payload['kind'] == 'edge_eoi' and any(entry.payload['last_route_sequence'] is not None and
                    (payload['last_route_sequence'] is None or
                     entry.payload['last_route_sequence'] > payload['last_route_sequence']) for entry in matches):
                 raise DataflowError('FENCED', 'EOI tail precedes an actual target block')

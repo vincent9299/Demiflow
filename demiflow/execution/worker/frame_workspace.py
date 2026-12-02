@@ -17,9 +17,40 @@ class FrameWorkspace:
         self._business = self._business_peak = self._save_peak = 0
         self._capture = {}
         self._business_depth = 0
+        self._queued = 0
+        self._generation = 0
 
     def _used(self):
-        return max(self._business, self._business_peak) + sum(self._capture.values()) + self._save_peak
+        return (max(self._business, self._business_peak) + sum(self._capture.values())
+                + self._save_peak + self._queued)
+
+    def queue_capacity(self):
+        with self._lock:
+            return self._generation, max(0, self.limit - self._used())
+
+    def hold_queue(self, size):
+        """Admit the original descriptor, without reserving logical payload."""
+        if type(size) is not int or size <= 0:
+            raise DataflowError('INVALID_CONTRACT', 'Queue holding requires actual positive descriptor bytes')
+        with self._lock:
+            if self._used() + size > self.limit:
+                return False
+            self._queued += size
+            return True
+
+    def release_queue(self, size, *, to_business=False):
+        """A real dequeue either transfers its same object or drops its root."""
+        with self._lock:
+            if type(size) is not int or not 0 < size <= self._queued:
+                raise DataflowError('INVALID_CONTRACT', 'Queue returned bytes it does not own')
+            self._queued -= size
+            if to_business:
+                self._business += size
+                self._business_peak += size
+            else:
+                self._generation += 1
+        if not to_business:
+            self._wake('queue')
 
     def query(self):
         with self._lock:
@@ -29,6 +60,8 @@ class FrameWorkspace:
         with self._lock:
             released = retained < self._business
             self._business = max(0, retained)
+            if released:
+                self._generation += 1
         if released:
             self._wake('business')
 
@@ -45,6 +78,7 @@ class FrameWorkspace:
     def release_capture(self, key):
         with self._lock:
             self._capture.pop(key, None)
+            self._generation += 1
         self._wake('capture')
 
     @property
@@ -63,18 +97,19 @@ class FrameWorkspace:
             captured = sum(self._capture.values())
             if owner == 'business':
                 proposed = max(self._business_peak, peak)
-                used = max(self._business, proposed) + captured + self._save_peak
+                used = max(self._business, proposed) + captured + self._save_peak + self._queued
                 if used > self.limit:
                     raise DataflowError('BUDGET_EXCEEDED', 'Physical codec waits for original checkpoint memory',
                         context={'codec_workspace_bytes': used, 'resident_limit_bytes': self.limit,
-                                 'checkpoint_workspace_bytes': captured + self._save_peak})
+                                 'checkpoint_workspace_bytes': captured + self._save_peak,
+                                 'queued_workspace_bytes': self._queued})
                 self._business_peak = proposed
             elif owner == 'save':
                 # Only a codec explicitly supplied this immutable capture in
                 # its retained input may subtract it. A direct codec with no
                 # retained input still owns its entire measured temporary peak.
                 proposed = max(self._save_peak, max(0, peak - min(captured, retained)))
-                used = max(self._business, self._business_peak) + captured + proposed
+                used = max(self._business, self._business_peak) + captured + proposed + self._queued
                 if used > self.limit:
                     raise DataflowError('CAPACITY_PENDING', 'Checkpoint codec awaits original physical workspace',
                         context={'checkpoint_memory_pending': True})
@@ -102,6 +137,8 @@ class FrameWorkspace:
                 released = not failed and not self._business_depth and self._business_peak > self._business
                 if not failed and not self._business_depth:
                     self._business_peak = 0
+                    if released:
+                        self._generation += 1
             if released:
                 self._wake('business')
 
@@ -114,4 +151,5 @@ class FrameWorkspace:
         finally:
             with self._lock:
                 self._save_peak = 0
+                self._generation += 1
             self._wake('save')

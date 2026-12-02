@@ -17,7 +17,7 @@ import json
 from typing import TYPE_CHECKING
 
 from ..contracts.dataflow import (
-    FIXED_SCAN_BATCHES, JOURNAL_EVENT_KINDS,
+    JOURNAL_EVENT_KINDS,
     ActionHandle, ActionRequest, ArtifactRef, Bounds, ControlReply, CutContribution,
     CutRequest, DriverServices, ExecutionStatus, PartitionWork, PhysicalDataflow, ReadyWork,
     RecoveryImage, RuntimePolicy, SealedExecution, TerminalResult, WorkerAssignment,
@@ -809,7 +809,7 @@ class DataflowExecution:
                     continue
                 snapshot = snapshot_source(declaration.source_spec, action=self._action,
                                            store=self._store, bounds=self._bounds,
-                                           source_id=declaration.occurrence_id)
+                                           source_id=declaration.occurrence_id, policy=self._policy)
                 snapshots.append(snapshot)
                 source_declarations.append(declaration)
             self._bind_source_access(tuple(snapshots))
@@ -819,20 +819,6 @@ class DataflowExecution:
                     required_domain=(None if self._source_access_domains is None
                                      else self._source_access_domains[snapshot.source_id]))
                 splits.extend(source_splits)
-            pinned_batch = (len(splits) == 1 and self._policy.fusion and any(
-                node.kind == 'terminal' and node.kernel.configuration.get('input_carrier') == FIXED_SCAN_BATCHES
-                for node in graph.nodes))
-            if pinned_batch:
-                from dataclasses import replace
-                context = self._action.context
-                if ('checkpoint_rows' not in context.explicit_limits
-                        and self._policy.checkpoint_rows == context.limits['checkpoint_rows']):
-                    self._policy = replace(self._policy, checkpoint_rows=context.limits['checkpoint_unconfirmed_rows'])
-                if 'batch_rows' in context.explicit_limits:
-                    native = dict(self._policy.native_limits or {})
-                    native['batch_rows'] = min(context.limits['batch_rows'],
-                                               native.get('batch_rows', context.limits['batch_rows']))
-                    self._policy = replace(self._policy, native_limits=native)
             from ...planning.dataflow_relational_regions import exclusion_read_bindings
             from demiflow.execution.contracts.record_schema import KEY, decode
             scan_columns = (
@@ -1648,8 +1634,9 @@ class DataflowExecution:
                    'cut', 'checkpoint_captured', 'checkpoint_saved', 'checkpoint_gap_saved', 'checkpoint_completed',
                    'checkpoint_storage_quiesced', 'checkpoint_storage_resumed'}
 
-        def dispatch_received():
+        def dispatch_received(new_events=()):
             nonlocal processed
+            unsettled = list(new_events)
             for _ in range(len(events)):
                 event = events.popleft()
                 owner = event.allocation_id, getattr(event, 'work_id', None), getattr(event, 'assignment_epoch', None)
@@ -1657,6 +1644,7 @@ class DataflowExecution:
                     events.append(event)
                     continue
                 try:
+                    unsettled.append(event)
                     self._validate_event(event)
                     if (self._control_residency is not None and event.kind not in JOURNAL_EVENT_KINDS
                             and not self._control_residency.prepare_event(event)):
@@ -1690,6 +1678,12 @@ class DataflowExecution:
                         raise
                     if self._control_residency is not None:
                         self._control_residency.discard_event(event)
+            if self._control_residency is not None:
+                # Every handler/exception frame above has exited. Only the
+                # original immutable DTO remains in this bounded receive deque;
+                # release its ended conversion peak before reading actual ACKs.
+                for pending in unsettled:
+                    self._control_residency.defer_event(pending)
 
         self._update_checkpoint_wait_clock()
         commands = nullcontext() if draining else batch_business_commands(self._endpoints.values())
@@ -1705,6 +1699,7 @@ class DataflowExecution:
                     if room <= 0:
                         continue
                     remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+                    batch = ()
                     try:
                         spoofed = False
                         poll = endpoint.poll if receive else getattr(endpoint, 'poll_received', None)
@@ -1724,7 +1719,7 @@ class DataflowExecution:
                         if not draining:
                             raise
                     self._pending_events = len(events)
-                    dispatch_received()
+                    dispatch_received(batch)
                     if time.monotonic() >= deadline:
                         break
         self._update_checkpoint_wait_clock()
@@ -1829,7 +1824,8 @@ class DataflowExecution:
                         control.acknowledge_inline_reply(event)
                 elif (event.kind in {'progress', 'work_finished', 'work_released',
                                      'checkpoint_storage_quiesced', 'checkpoint_storage_resumed'}
-                      or event.kind == 'ack' and event.payload.get('phase') in ('consumer', 'producer_released')
+                      or event.kind == 'ack' and event.payload.get('phase') in ('consumer', 'producer_released',
+                          'queue_accepted', 'queue_deferred', 'receiver_capacity')
                       or (event.kind == 'eoi' and event.payload.get('scope') == 'worker')):
                     self._handle_event(event)
                 if (self._control_residency is not None
@@ -1995,6 +1991,13 @@ class DataflowExecution:
             raise self._failure
         if event.kind == 'closed':
             return  # Closure is a physical observation, never logical completion.
+        if event.kind == 'ack' and payload.get('phase') in ('queue_accepted', 'queue_deferred', 'receiver_capacity'):
+            ready = self._exchange.receive_admission(payload, endpoint,
+                work_id=event.work_id, assignment_epoch=event.assignment_epoch)
+            for target, command in ready:
+                target.send_business(command)
+                self._idle.discard(target._allocation_id)
+            return
         if event.kind == 'ack' and payload.get('phase') in ('consumer', 'producer_released'):
             from ..contracts.transport import validate_transport_ack
             validate_transport_ack(payload)
@@ -2008,6 +2011,7 @@ class DataflowExecution:
                 for target, command in ready:
                     target.send_business(command)
                     self._idle.discard(target._allocation_id)
+                self._advance_parked_inputs()
             return
         work = self._works.get(event.work_id)
         if work is None or self._phase_work_assignments.get(event.work_id) != (
@@ -2084,7 +2088,7 @@ class DataflowExecution:
                     and endpoint._transport_readers[receiver._transport_endpoint.identity]['shared_allowed'] is True)
                 target = self._exchange.route(payload, spec, endpoint, self._by_partition,
                     parking=self._durable_residency is not None, bounds=self._bounds, dispatch=not direct)
-                if direct:
+                if direct and self._exchange.prepare_local_delivery(payload['delivery_id']):
                     from ..contracts.transport import endpoint_document
                     receiver_work, receiver_epoch = target._work_binding
                     endpoint.send_business({'kind': 'deliver_local', 'delivery_id': payload['delivery_id'],
@@ -3045,6 +3049,11 @@ class DataflowExecution:
                 **self._restored_output_occupancy(endpoint._work_binding[0], self._restore_image),
                 **({'durable_peers_live': True} if getattr(self, '_durable_peers_live', False) else {}),
                 'source_credit': shares.get(key, {'rows': 0, 'bytes': 0})})
+        self._advance_parked_inputs()
+
+    def _advance_parked_inputs(self):
+        for target in self._exchange.redeliver_parked(self._by_partition):
+            self._idle.discard(target._allocation_id)
 
     def _start_publication(self):
         from concurrent.futures import Future

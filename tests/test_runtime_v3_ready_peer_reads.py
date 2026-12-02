@@ -153,6 +153,12 @@ def native_batch(tmp_path, monkeypatch):
 
 
 def _assert_receipts(acks, commands):
+    from demiflow.execution.contracts.transport import validate_transport_ack
+    for ack in acks:
+        validate_transport_ack(ack)
+    # Queue custody is a separate receipt; it never proves row consumption
+    # or the physical release exercised by this original qualification.
+    acks = [ack for ack in acks if ack['phase'] == 'consumer']
     assert [(ack['delivery_id'], ack['consumed_rows'], ack['admitted'], ack['released'])
             for ack in acks] == [(command['delivery_id'], 1, True, released)
                                 for command in commands for released in (False, True)]
@@ -162,6 +168,7 @@ def test_ready_batch_runs_original_step_order_and_per_record_ack(tmp_path, monke
     with native_batch(tmp_path, monkeypatch) as (producer, consumer, commands, sockets):
         for command in commands:
             _send(consumer.worker, command)
+        assert len(producer.worker._runner._credits) == 4
         runner = consumer.worker._runner
         polls, original = [], runner.step
         def step(**kwargs):
@@ -174,7 +181,8 @@ def test_ready_batch_runs_original_step_order_and_per_record_ack(tmp_path, monke
         acks = [thaw_record_value(e.payload) for e in _events(consumer) if e.kind == 'ack']
         _assert_receipts(acks, commands)
         for ack in acks:
-            _send(producer.worker, dict(ack, kind='ack'))
+            if ack['phase'] == 'consumer':
+                _send(producer.worker, dict(ack, kind='ack'))
         assert not producer.worker._runner._credits
         assert producer.worker._runner._peer._bytes == 0
 
@@ -216,17 +224,22 @@ def test_ready_read_stops_before_cut_and_closes_slow_step_at_original_deadline(t
         consumer.worker.request_cut(_cut(consumer))
         _send(consumer.worker, commands[2])
         assert runner._ready_peer_commands() == commands[:2]
+        # receive owns a private descriptor so processing can retire its
+        # locator without mutating the producer's replay/capture evidence.
+        queued_second, queued_after_cut = runner._queue[1], runner._queue[3]
+        assert queued_second == commands[1] and queued_after_cut == commands[2]
         original = runner._push
         def slow(*args):
             time.sleep(.06)
             return original(*args)
         monkeypatch.setattr(runner, '_push', slow)
         runner._step_ready()
-        assert runner._queue[0] is commands[1]
+        assert runner._queue[0] is queued_second
         assert len(consumer.worker._peer._outgoing) <= 1
         monkeypatch.setattr(runner, '_push', original)
         runner._step_ready()
-        assert runner._queue[0]['kind'] == 'cut' and runner._queue[1] is commands[2]
+        assert runner._queue[0]['kind'] == 'cut' and runner._queue[1] is queued_after_cut
+        assert 'peer' in commands[0]['block']  # Original producer metadata survives.
         acks = [thaw_record_value(e.payload) for e in _events(consumer) if e.kind == 'ack']
         _assert_receipts(acks, commands[:2])
 

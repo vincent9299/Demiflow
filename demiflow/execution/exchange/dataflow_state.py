@@ -10,6 +10,7 @@ under that lock; snapshots are plain Json documents, never live objects.
 """
 import threading
 from collections import deque
+from types import MappingProxyType
 
 from demiflow.execution.contracts.dataflow import Bounds, CreditLease, ExchangeSpec
 from demiflow.execution.contracts.dataflow_errors import DataflowError
@@ -18,6 +19,7 @@ from demiflow.execution.contracts.recovery_contract import RecoveryContractError
 
 _MODES = frozenset({"memory_incremental", "durable_incremental", "finite_sealed"})
 _ROUTINGS = frozenset({"forward", "hash", "rebalance", "broadcast", "target"})
+_EMPTY_LEASES = MappingProxyType({})
 
 
 def checkpoint_channel_template(spec, *, leases, finite_seal=None):
@@ -188,7 +190,7 @@ class ChannelSetState:
         self.routing = None
         self._channels = channels
         self._readers = readers
-        self._leases = {}
+        self._leases = _EMPTY_LEASES
         self._lease_bytes = 0
         self._resident_bytes = 0
         self._carriers = []
@@ -238,11 +240,13 @@ class ChannelSetState:
         """
         import sys
         from demiflow.execution.contracts.record_codec import metadata_bytes
+        if self._leases is _EMPTY_LEASES and extra is None:
+            return 0  # No per-work table allocation exists in the empty state.
         values = tuple(self._leases.values()) + (() if extra is None else (extra,))
         # Reserve a bounded dictionary slot before insertion; never allocate
         # a shadow lease table merely to discover its capacity.
         table_bytes = (sys.getsizeof(self._leases) if extra is None else
-                       max(sys.getsizeof(self._leases), 64 + 64 * len(values)))
+                       max(sys.getsizeof(self._leases), 256 + 64 * len(values)))
         fields = tuple(vars(value) for value in values)
         return (table_bytes + sum(sys.getsizeof(value) for value in values)
                 + metadata_bytes(fields) - sys.getsizeof(fields))
@@ -347,6 +351,8 @@ class ChannelSetState:
             reader["rows_left"] -= rows
             reader["bytes_left"] -= size_bytes
             self._lease_bytes += size_bytes
+            if self._leases is _EMPTY_LEASES:
+                self._leases = {}
             self._leases[operation_id] = lease
             return lease
 
@@ -366,7 +372,7 @@ class ChannelSetState:
             self._lease_bytes -= lease.size_bytes
             del self._leases[lease.operation_id]
             if not self._leases:
-                self._leases.clear()  # Drop the retired dictionary allocation, too.
+                self._leases = _EMPTY_LEASES  # Drop the retired allocation itself.
 
     def outstanding_leases(self):
         with self._lock:
@@ -495,6 +501,8 @@ class ChannelSetState:
                 lease = CreditLease(operation_id=lease_doc["operation_id"],
                                     channel_id=channel_id, reader_id=lease_doc["reader_id"],
                                     rows=lease_doc["rows"], size_bytes=lease_doc["size_bytes"])
+                if self._leases is _EMPTY_LEASES:
+                    self._leases = {}
                 self._leases[lease.operation_id] = lease
                 self._lease_bytes += lease.size_bytes
             if self._resident_bytes + self._credit_metadata_bytes() > self.bounds.max_resident_bytes:
@@ -566,7 +574,7 @@ class ChannelSetState:
                     reader["rows_left"] = min(reader["rows_total"], reader["rows_left"] + lease.rows)
                     reader["bytes_left"] = min(reader["bytes_total"],
                                               reader["bytes_left"] + lease.size_bytes)
-                self._leases.clear()
+                self._leases = _EMPTY_LEASES
                 self._resident_bytes = 0
                 self._lease_bytes = 0
         if errors:

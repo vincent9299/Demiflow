@@ -332,6 +332,17 @@ def validate_transport_ack(payload):
     if not isinstance(payload, Mapping):
         _fail('transport acknowledgement must be a mapping')
     phase = payload.get('phase')
+    if phase in ('queue_accepted', 'queue_deferred', 'receiver_capacity'):
+        expected = {'schema', 'phase', 'revision'}
+        if phase != 'receiver_capacity':
+            expected |= {'delivery_id', 'producer_partition'}
+        if set(payload) != expected or payload.get('schema') != 'demiflow.receiver_admission.v1':
+            _fail('receiver admission acknowledgement has unexpected fields')
+        _integer(payload['revision'], 'receiver admission revision', minimum=1)
+        if phase != 'receiver_capacity':
+            _sha256(payload['delivery_id'], 'receiver admission delivery')
+            _ident(payload['producer_partition'], 'receiver admission producer')
+        return
     expected = {'phase', 'delivery_id', 'producer_partition'}
     if phase == 'consumer':
         expected |= {'consumed_rows', 'admitted', 'released'}
@@ -362,7 +373,8 @@ def validate_event_transport(kind, payload, *, work_id, assignment_epoch):
         _sha256(work_id, 'transport event original work')
         _integer(assignment_epoch, 'transport event original assignment', minimum=1)
         validate_transfer_payload(payload, terminal=kind == 'terminal')
-    elif kind == 'ack' and payload.get('phase') in ('consumer', 'producer_released'):
+    elif kind == 'ack' and payload.get('phase') in ('consumer', 'producer_released',
+            'queue_accepted', 'queue_deferred', 'receiver_capacity'):
         _sha256(work_id, 'transport acknowledgement original work')
         _integer(assignment_epoch, 'transport acknowledgement original assignment', minimum=1)
         validate_transport_ack(payload)

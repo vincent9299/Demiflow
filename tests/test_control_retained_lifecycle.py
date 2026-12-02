@@ -121,3 +121,32 @@ assert current < 32000, (current, peak)
 '''
     result = subprocess.run([sys.executable, '-B', '-c', code], capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_deferred_receive_returns_only_exited_handler_peak_and_readmits_before_retry(tmp_path):
+    from dataclasses import replace
+    from demiflow.execution.contracts.control_memory import owned_control_memory
+    with service_env(tmp_path) as env:
+        owner, budget = owner_with_history(env, 0)
+        value = replace(event(env, 1), kind='progress', payload={'rows': list(range(64))})
+        try:
+            assert owner.admit_event(value) and owner.prepare_event(value)
+            original = owner._events[id(value)]
+            peak = original.size
+            owner.execution._polled_events.append(value)
+            owner.defer_event(value)
+            assert owner._events[id(value)] is original and not original.released
+            assert owner._received_values[id(original)] is value
+            assert 0 < original.size < peak
+            assert original.size == owned_control_memory(value, maximum=budget.capacity_bytes, unique=True)
+            blocker = budget.acquire(('held', 'handler'), budget.capacities['control'] - budget.usage()['control'])
+            assert not owner.prepare_event(value)
+            assert not original.released and owner.execution._polled_events[0] is value
+            blocker.release()
+            assert owner.prepare_event(value) and original.size == peak
+            owner.execution._polled_events.popleft()
+            owner.finish_event(value)
+            assert original.released
+        finally:
+            owner.close()
+        assert not any(budget.usage().values())

@@ -17,7 +17,7 @@ from collections.abc import Mapping
 from itertools import islice
 from dataclasses import asdict
 
-from demiflow.execution.contracts.dataflow import FIXED_SCAN_BATCHES, ArtifactRef, CutContribution, WorkerStep
+from demiflow.execution.contracts.dataflow import ArtifactRef, CutContribution, TransferBlock, WorkerStep
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.operator_execution import business_wait_mode
 from demiflow.execution.contracts.record_codec import _encode_record_document, _decode_record_document
@@ -52,6 +52,8 @@ class WorkerGraphRunner:
         self._restore_contribution = executor._restore_contribution
         self._queue = deque()
         self._queue_metadata_bytes = 0
+        from .receiver_admission import ReceiverAdmission
+        self._receiver_admission = ReceiverAdmission(self)
         self._frame_input_hold_bytes = 0
         # At most the sole driver's receipt and sealed-frontier recut can be pending.
         # Keep these bounded control messages reachable even when the next
@@ -239,14 +241,6 @@ class WorkerGraphRunner:
             budget=self._terminal_spec.configuration.get('terminal_memory') if self._terminal_spec else None,
             frame_call=self._frame_call, coalesce_allowed=lambda: not self._finite,
             reconcile_tail=reconcile_terminal)
-        self._batch_source = None
-        if (self._terminal_spec and self._terminal_spec.kind == 'write_lance'
-                and self._terminal_spec.configuration.get('input_carrier') == FIXED_SCAN_BATCHES
-                and len(executor._node_specs) == len(executor._graph.nodes) == 2
-                and len(executor._readers) == len(executor._physical.splits) == 1):
-            reader = next(iter(executor._readers.values()))
-            if reader.supports_native_batches():
-                self._batch_source = reader
         from demiflow.execution.worker.key_exclusion import FixedKeyExclusion
         self._fixed_key_exclusion = FixedKeyExclusion.open(self)
         from demiflow.execution.contracts.relational_region import JOIN_PROBE_SUFFIX, fixed_join_inputs
@@ -660,6 +654,9 @@ class WorkerGraphRunner:
         return command['kind'] != 'data' or self.input_ready(edge.consumer, edge.input_port)
 
     def _queued_command_bytes(self, command):
+        from .receiver_admission import is_reserved
+        if is_reserved(command):
+            return command.queue_bytes
         if command['kind'] == 'cut':
             # CutRequest is the original closed control DTO, not record JSON.
             from demiflow.execution.contracts.control_memory import owned_control_memory
@@ -675,6 +672,10 @@ class WorkerGraphRunner:
         charged = self._queued_command_bytes(command)
         self._queue.remove(command)
         self._queue_metadata_bytes -= charged
+        from .receiver_admission import is_reserved
+        if is_reserved(command):
+            self.e._frame_workspace.release_queue(command.queue_bytes, to_business=True)
+            command.queue_bytes = 0
 
     def _next_input_command(self):
         # Preserve FIFO within every original stream. An unrelated future
@@ -900,6 +901,11 @@ class WorkerGraphRunner:
 
     def receive(self, command):
         kind = command['kind']
+        # The inbound carrier keeps its envelope. This queue owns a shallow
+        # command and can retire consumed locator fields without changing the
+        # producer's block or the caller's command.
+        if kind == 'data':
+            return self._receive_queued_input(command)
         with self._condition:
             if (getattr(self, '_inputs_sealed', False)
                     and kind in ('data', 'finite_input', 'edge_eoi', 'input_drained')):
@@ -1020,6 +1026,25 @@ class WorkerGraphRunner:
         # pause. Conversely, mailbox backpressure must not hold this lock.
         if notice is not None:
             self._send('checkpoint_wait', notice)
+
+    def _receive_queued_input(self, command):
+        from .receiver_admission import QueuedInput
+        command = QueuedInput(command)
+        with self._condition:
+            if self._inputs_sealed:
+                raise DataflowError('FENCED', 'Delivery arrived after the authenticated input drain')
+            generation = command.get('activity_generation')
+            if generation is not None:
+                if (type(generation) is not int or not 0 < generation < 2**63
+                        or generation <= self._activity_generation):
+                    raise DataflowError('FENCED', 'worker activity generation is stale or invalid')
+                # Receipt of a control attempt is observable activity even
+                # when its data has no queue or computation side effects.
+                self._activity_generation = generation
+            receipt, _ = self._receiver_admission.offer(command)
+            self._wake_generation += 1
+            self._condition.notify_all()
+        self._send('ack', receipt)
 
     def _run(self):
         try:
@@ -1208,7 +1233,7 @@ class WorkerGraphRunner:
                         break  # A priority close/satisfy command must run first.
                 before = self._read_batch[2]
                 processed += self.step(max_records=1, deadline_ms=50).processed
-                if self._read_batch[2] == before:
+                if self._read_batch is None or self._read_batch[2] == before:
                     break  # Control arrived between the head check and dequeue.
         finally:
             self._read_batch = None
@@ -1265,42 +1290,6 @@ class WorkerGraphRunner:
             self._paused = True
             self._flush_metrics()
         return True
-
-    def _advance_batch(self, source, split_id, credit):
-        """Transfer a co-located source batch within the same cut and credit window."""
-        rows, size = self.bounds.max_output_rows, self.bounds.max_batch_bytes
-        if credit is not None:
-            rows = min(rows, credit['rows'] - self._unconfirmed_rows)
-            size = min(size, credit['bytes'] - self._unconfirmed_bytes)
-        if not self._source_overlap:
-            rows = min(rows, self._source_quantum - self._source_rows_since_cut)
-        batch = self._batch_source.next_arrow_batch(rows, size)
-        if batch is None:
-            self._finish_source_split(split_id, source)
-            return
-        if self._terminal_schema_ref is None:
-            from demiflow.execution.storage.record_schema import RecordSchemas
-            self._terminal_schema_ref = RecordSchemas(self.services).put(batch.schema)
-            self._set_terminal_columns(batch.schema, schema=True)
-        terminal = self.e._graph.terminals[0]
-        previous = self._enter_node(terminal)
-        try:
-            self._terminal_blocks.append_arrow_batch(batch)
-        finally:
-            self._leave_node(previous)
-        self._terminal_rows, self._terminal_bytes = self._terminal_blocks.rows, self._terminal_blocks.bytes
-        count = batch.num_rows
-        self._metrics[source]['rows_output'] += count
-        self._note_input(terminal, count)
-        self._metrics[terminal]['rows_output'] += count
-        self._dirty_metrics.update((source, terminal))
-        self._source_rows_since_cut += count
-        self._unconfirmed_rows += count
-        self._unconfirmed_bytes += batch.nbytes
-        if not self._source_overlap and self._source_rows_since_cut >= self._source_quantum:
-            self._source_checkpoint_paused = True
-            self._paused = True
-            self._flush_metrics()
 
     def _accept_arrow_result(self, terminal_occurrence, batch, *, positions, producer,
                              source_split, version):
@@ -1361,7 +1350,10 @@ class WorkerGraphRunner:
 
     def step(self, *, max_records, deadline_ms):
         with self._step_lock, self.e._frame_workspace.business_scope():
-            result = self._step_owned(max_records=max_records, deadline_ms=deadline_ms)
+            try:
+                result = self._step_owned(max_records=max_records, deadline_ms=deadline_ms)
+            finally:
+                self._active_command = None
             from demiflow.execution.contracts.record_codec import admit_workspace
             self._frame_call(admit_workspace, 0, self.bounds)
         # The original business stack and its temporary workspace have exited.
@@ -1371,6 +1363,12 @@ class WorkerGraphRunner:
                 self._storage_pause_ready = True
         if self._storage_pause_ready:
             self.e._wake_storage()
+        admission = getattr(self, '_receiver_admission', None)
+        if admission is not None:
+            with self._condition:
+                capacity = admission.capacity()
+            if capacity is not None:
+                self._send('ack', capacity)
         return result
 
     @property
@@ -1473,6 +1471,7 @@ class WorkerGraphRunner:
         with self._condition:
             command = (self._cut_controls.popleft() if self._cut_controls else
                        head if not head_blocked and self._sealed_cut is None else None)
+            self._active_command = command
             if command is head and command is not None:
                 self._remove_queued(command)
             if command is not None:
@@ -1578,10 +1577,6 @@ class WorkerGraphRunner:
                 poll = None
                 try:
                     with source_run_scope(self.e._source_run):
-                        if reader is self._batch_source:
-                            self._advance_batch(source, split_id, credit)
-                            processed += 1
-                            break
                         poll = reader.next_record()
                     if poll.status == 'record':
                         if credit is not None and self._unconfirmed_bytes + poll.record.encoded_bytes > credit['bytes']:
@@ -1834,9 +1829,18 @@ class WorkerGraphRunner:
                               if self._checkpoint_window is not None else 0)
             retained = (restored_bytes + peer_bytes + kernel_bytes + reader_bytes + source_bytes + _frame_retained
                         + self._checkpoint_metadata_bytes + replay_bytes)
+            # Logical channel byte credit may describe a large durable
+            # reference. Only this ledger's actual descriptions/buffer add
+            # to the work's physical owners; the peer owns its real body.
+            channels = getattr(self.e, '_channels', None)
+            if channels is not None:
+                retained += channels.resident_bytes
             output = getattr(self, '_chunk_output', None)
             if output is not None:
                 retained += output.retained_bytes
+            admission = getattr(self, '_receiver_admission', None)
+            if admission is not None:
+                retained += admission.retained_bytes
             from demiflow.execution.contracts.record_codec import metadata_bytes
             receipts = getattr(self, '_source_chunk_receipts', None)
             if receipts:
@@ -1845,11 +1849,42 @@ class WorkerGraphRunner:
                 retained += sum(metadata_bytes(item['payload']) + 256
                     + (len(item['raw']) if item['raw'] is not None else 0)
                     for item in getattr(self, '_checkpoint_ingress', {}).values())
+            # Popping a command transfers ownership to the business stack;
+            # it does not release its descriptor. Prefetched commands also
+            # remain in the original batch until that batch really exits.
+            with self._condition:
+                command = getattr(self, '_active_command', None)
+                if command is not None and command['kind'] == 'cut':
+                    retained += self._queued_command_bytes(command)
+                    command = None  # The original closed CutRequest has its own DTO measurer.
+                active = getattr(self, '_active_input_values', ())
+                if command is not None:
+                    active = (command, *active)
+                batch = getattr(self, '_read_batch', None)
+                if batch is not None:
+                    active += tuple(batch[0][:batch[2]])
+                from .receiver_admission import is_reserved
+                queued = tuple(value for value in self._queue
+                    if value['kind'] != 'cut' and not is_reserved(value))
+                retained += sum(self._queued_command_bytes(value) for value in self._queue
+                                if value['kind'] == 'cut')
+                # One actual object graph includes the queue and active
+                # stack. Shared immutable keys/locators do not become new
+                # allocations when ownership moves or a batch references
+                # the same pending command. Distinct decoded copies remain
+                # distinct objects and are still charged by metadata_bytes.
+                descriptions = (*queued, *active)
+                if descriptions:
+                    retained += metadata_bytes(descriptions)
+                # A transferred queued command retains its closed admission
+                # digest/slots until the real business stack exits.
+                from .receiver_admission import QueuedInput
+                retained += sum(metadata_bytes(value.signature) + 64
+                    for value in {id(value): value for value in active
+                                  if type(value) is QueuedInput}.values())
             terminal = getattr(self, '_terminal_blocks', None)
             if terminal is not None and terminal._workspace_limit is not None:
-                with self._condition:
-                    queued = self._queue_metadata_bytes
-                retained += terminal.retained_bytes + queued
+                retained += terminal.retained_bytes
             workspace = self.e._frame_workspace
             workspace.observe_business(retained)
             try:
@@ -1863,6 +1898,14 @@ class WorkerGraphRunner:
                 peak = exc.context.get('codec_workspace_bytes')
                 limit = exc.context.get('resident_limit_bytes')
                 checkpoint_bytes = exc.context.get('checkpoint_workspace_bytes', 0)
+                queued_bytes = exc.context.get('queued_workspace_bytes', 0)
+                if (exc.code == 'BUDGET_EXCEEDED' and queued_bytes and peak is not None
+                        and peak - queued_bytes <= limit and admission is not None):
+                    # No future queue descriptor remains on this measurement
+                    # stack when its original holding is actually returned.
+                    descriptions = queued = active = command = None
+                    if admission.revoke(peak - limit):
+                        continue
                 # This synchronous input cannot exit before this codec/callback
                 # returns. Only other peers can release credit while we wait.
                 pinned = min(peer_bytes, getattr(self, '_frame_input_hold_bytes', 0))
@@ -2044,7 +2087,9 @@ class WorkerGraphRunner:
         if raw is None:
             return self._frame_call(encode_frame, record, self.bounds)
         size, chunks = self._frame_call(frame_parts, record, self.bounds, raw=raw)
-        self._frame_call(admit_workspace, 3 * size + len(raw) + record.encoded_bytes + 4096, self.bounds)
+        from demiflow.execution.contracts.record_codec import retained_record_bytes
+        self._frame_call(admit_workspace,
+            3 * size + len(raw) + retained_record_bytes(record, self.bounds) + 4096, self.bounds)
         return b''.join(chunks)
 
     def _prepare_transfer(self, record, *, edge, spec, target, validated_raw):
@@ -2071,7 +2116,8 @@ class WorkerGraphRunner:
         same_process = receiver is not None and (producer.host_id, producer.process_key) == (
             receiver.host_id, receiver.process_key)
         if same_process and route[2] and 'records' in receiver.formats:
-            self._frame_call(admit_workspace, record.encoded_bytes + 4096, self.bounds)
+            from demiflow.execution.contracts.record_codec import retained_record_bytes
+            self._frame_call(admit_workspace, retained_record_bytes(record, self.bounds) + 4096, self.bounds)
             candidates = ('local_ref', 'local_channel') if receiver.controller_id is None else ('local_channel',)
             return (record,), 'records', tuple(carrier for carrier in candidates
                 if carrier in producer.carriers and carrier in receiver.carriers)
@@ -2234,10 +2280,29 @@ class WorkerGraphRunner:
                 self._frame_input_hold_bytes = previous_input_hold
 
     def _receive_delivery(self, command, *, prefetched=None):
+        previous = getattr(self, '_active_input_values', ())
+        self._active_input_values = (command,)
+        try:
+            return self._receive_delivery_owned(command, prefetched=prefetched)
+        finally:
+            self._active_input_values = previous
+
+    def _receive_delivery_owned(self, command, *, prefetched=None):
         from demiflow.execution.contracts.transport import validate_transfer_payload
+        from demiflow.execution.contracts.record_codec import admit_workspace
         payload = {key: value for key, value in command.items()
                    if key not in ('kind', 'work_id', 'assignment_epoch', 'activity_generation')}
         block = validate_transfer_payload(payload)
+        self._active_input_values = (command, payload, block)
+        self._frame_call(admit_workspace, 0, self.bounds)
+        row_count, encoded_bytes, artifact = block.row_count, block.encoded_bytes, block.artifact
+        # Validation temporarily constructs a frozen DTO. Keep the already
+        # validated original locator, not a second full locator throughout
+        # decoding and the business callback. The caller still owns command.
+        original = payload['block']
+        peer = original.peer if type(original) is TransferBlock else original['peer']
+        del block
+        self._active_input_values = (command, payload, artifact)
         edge_id = command['edge_id']
         edge = next((e for e in self.e._graph.edges if e.edge_id == edge_id), None)
         spec = self._exchange.get(edge_id)
@@ -2263,7 +2328,7 @@ class WorkerGraphRunner:
         if consumed is not None and (memory or consumed != spec.channel_id):
             raise DataflowError('FENCED', 'Delivery consumption belongs to another channel')
         work, epoch = self._work_binding
-        release = self.e._transport.consumer(command, owner=(work.work_id, epoch), rows=block.row_count)
+        release = self.e._transport.consumer(command, owner=(work.work_id, epoch), rows=row_count)
         staged = getattr(self, '_checkpoint_ingress', {}).get(command['delivery_id'])
         if staged is not None:
             if staged['processing']:
@@ -2276,12 +2341,12 @@ class WorkerGraphRunner:
         try:
             if prefetched is not None and staged is None:
                 borrowed.bind_release(release.release)
-            elif prefetched is None and block.peer is not None:
+            elif prefetched is None and peer is not None:
                 from demiflow.execution.contracts.record_codec import admit_workspace
                 # Include the current work's other live owners before 11
                 # admits its concrete carrier. No JSON document-size ceiling
                 # applies to a native multi-row buffer layout.
-                size = block.peer['bytes']
+                size = peer['bytes']
                 self._frame_call(admit_workspace, 2 * size + min(size, 65536) + 256, self.bounds)
                 batch = self._read_batch
                 if batch is not None and batch[2] < len(batch[0]) and batch[0][batch[2]] is command:
@@ -2289,12 +2354,12 @@ class WorkerGraphRunner:
                     borrowed = next(batch[1])
                     batch[2] += 1
                 else:
-                    borrowed = read_peer(block.peer, bounds=self.bounds,
+                    borrowed = read_peer(peer, bounds=self.bounds,
                         receiver=self._peer.endpoint, transport=self._peer,
                         deadline_ms=self.bounds.timeout_ms, on_released=release.release)
             if borrowed is None:
                 raw = (staged['raw'] if staged is not None else
-                    self._frame_call(read_document, block.artifact, self.services.store,
+                    self._frame_call(read_document, artifact, self.services.store,
                         self.bounds, _maximum=self.bounds.max_batch_bytes))
                 records = self._transfer_records(raw, 'record_frames')
                 if staged is None:
@@ -2305,15 +2370,26 @@ class WorkerGraphRunner:
                 self._frame_input_hold_bytes = max(previous_input_hold, borrowed.held_bytes)
                 records = self._transfer_records(borrowed.body, borrowed.format, body_is_retained=True)
             self.e._capture_delivery_gap(payload, borrowed)
+            if prefetched is None and self._read_batch is None:
+                # The body/capture now owns every physical dependency. This
+                # queued command only needs its completion identity. Replace
+                # the owned field without changing the shared producer block.
+                # Prefetch retains its locator until the batch actually exits.
+                completed_block = {name: original[name] for name in
+                    ('block_id', 'row_count', 'encoded_bytes')} if isinstance(original, Mapping) else {
+                    'block_id': original.block_id, 'row_count': row_count, 'encoded_bytes': encoded_bytes}
+                command['block'] = payload['block'] = completed_block
+                peer = original = artifact = None
+                self._active_input_values = (command, payload)
             count = logical_bytes = 0
             for record in records:
-                if count >= block.row_count:
+                if count >= row_count:
                     raise DataflowError('CORRUPT_ARTIFACT', 'Transfer contains excess records')
                 if memory or consumed is None:
                     self._push(edge.consumer, edge.input_port, record)
                 count += 1
                 logical_bytes += record.encoded_bytes
-            if count != block.row_count or logical_bytes != block.encoded_bytes:
+            if count != row_count or logical_bytes != encoded_bytes:
                 raise DataflowError('CORRUPT_ARTIFACT', 'Transfer record count/bytes differ from declaration')
             if memory:
                 self._memory_frontiers.setdefault(edge_id, {})[command['producer_partition']] = command['last_route_sequence']
@@ -2322,6 +2398,7 @@ class WorkerGraphRunner:
                     raise DataflowError('BUDGET_EXCEEDED', 'consumer delivery frontier exceeds bounded window')
                 self._consumed_deliveries[command['delivery_id']] = spec.channel_id
             self._remember_checkpoint_block(payload, output=False)
+            self._receiver_admission.complete(command)
             release.admit(count)
         finally:
             try:
@@ -2686,6 +2763,14 @@ class WorkerGraphRunner:
         producers = spec.producer_partitions if spec is not None else (self.partition,)
         if producer_partition not in producers:
             raise DataflowError('FENCED', 'EOI from an undeclared edge producer')
+        admission = getattr(self, '_receiver_admission', None)
+        if admission is not None:
+            stream = edge_id, producer_partition
+            if stream in admission.blocked:
+                raise DataflowError('FENCED', 'EOI overtook an original deferred input')
+            # The sole driver's authenticated tail proves that no earlier
+            # queue offer remains unknown. Retire its transient retry digest.
+            admission.completed.pop(stream, None)
         if edge.producer not in self.e._node_specs and spec is not None:
             if (edge.consumer not in self.e._node_specs or self.partition not in spec.consumer_partitions
                     or spec not in self.e._input_specs):
@@ -3110,6 +3195,13 @@ class WorkerGraphRunner:
                     raise DataflowError('CAPACITY_PENDING', 'Whole work is missing original output EOI')
             channels, frontier = self._capture_channel_frontier()
             self._inputs_sealed = True
+            admission = getattr(self, '_receiver_admission', None)
+            if admission is not None:
+                admission.completed.clear()
+                admission.blocked.clear()
+                admission.wait_generation = admission.wait_bytes = None
+                self._receiver_admission = None
+                del admission
         for reader in self.e._readers.values():
             reader.acknowledge_output()
         sources = tuple(reader.snapshot() for reader in self.e._readers.values())
@@ -3288,6 +3380,16 @@ class WorkerGraphRunner:
                     item['borrowed'].close()
             with self._condition:
                 getattr(self, '_checkpoint_ingress', {}).clear()
+                from .receiver_admission import is_reserved
+                queued_bytes = sum(value.queue_bytes for value in self._queue if is_reserved(value))
+                self._queue.clear()
+                self._queue_metadata_bytes = 0
+                admission = getattr(self, '_receiver_admission', None)
+                if admission is not None:
+                    admission.blocked.clear()
+                    admission.completed.clear()
+            if queued_bytes:
+                self.e._frame_workspace.release_queue(queued_bytes)
             self._terminal_blocks.close()
             for stream in self._finite.values():
                 stream.close()
