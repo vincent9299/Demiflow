@@ -5,7 +5,7 @@ description: 用 DemiFlow 公开 SDK 解读、新建或修改 Pipeline 项目中
 
 # DemiForge 项目开发
 
-本技能只说明**每一步用什么工具**。必须遵守的开发规则和平台如何运行项目，以开发指南 `standards/pipeline-authoring.md` 为准：开始写代码前先用 `demiflow forge context --root . --topic rules` 读强制条款，各角色的细节用 `--topic flow|operator|prompt|workflow`。受管会话首轮带有本技能、项目概览和"本轮写权限"；之后条款、本技能或平台有影响开发的变化时，下一轮消息前会附上变化的部分（`--topic changes` 查看平台变化，`--topic skill` 查看本技能全文）。
+本技能只说明**每一步用什么工具**。必须遵守的开发规则和平台如何运行项目，以开发指南 `standards/pipeline-authoring.md` 为准：开始写代码前先用 `demiflow forge context --root . --topic rules` 读强制条款，各角色的细节用 `--topic flow|operator|prompt|workflow`。受管会话首轮带有本技能、项目概览和"本轮写权限"，会话里已有独立评审时也带上最近一次评审的结论；之后条款、本技能或平台有影响开发的变化，或有了新的独立评审结论时，下一轮消息前会附上这些内容（`--topic changes` 查看平台变化，`--topic skill` 查看本技能全文）。
 
 ## 按步骤选工具
 

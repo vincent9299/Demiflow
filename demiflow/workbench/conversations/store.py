@@ -618,7 +618,9 @@ class Store:
           bases existed ``{'sha256': ...}``, the skill the first guided turn carried; ``{}`` when unknown;
         - ``changes``: ``{'cursor': ...}``, the latest platform change a guided turn recorded; else ``{'since': ...}``,
           the local date the session started;
-        - ``grant``: the write-scope digest the latest turn recorded, or None.
+        - ``grant``: the write-scope digest the latest turn recorded, or None;
+        - ``review``: the digest of the latest review page a turn delivered (its ``forge-pipeline-review`` source), or
+          None. A turn lists that source only when its agent received the page.
         """
         with self.connect() as db:
             started = db.execute('SELECT created FROM sessions WHERE id=?', (session,)).fetchone()
@@ -629,25 +631,29 @@ class Store:
                 json_extract(context,'$.coding_guidance.changes_cursor'),
                 json_extract(context,'$.grant_basis'),
                 (SELECT json_extract(value,'$.sha256') FROM json_each(context,'$.sources')
-                 WHERE json_extract(value,'$.source_id')='forge-skill' LIMIT 1)
+                 WHERE json_extract(value,'$.source_id')='forge-skill' LIMIT 1),
+                (SELECT json_extract(value,'$.sha256') FROM json_each(context,'$.sources')
+                 WHERE json_extract(value,'$.source_id')='forge-pipeline-review' LIMIT 1)
                 FROM turns WHERE session=? AND dispatch='acknowledged' AND context IS NOT NULL
                 ORDER BY created,id""",
                 (session,),
             ).fetchall()
-        skill = changes = grant = None
-        for guided, skill_basis, cursor_type, cursor, grant_basis, _ in reversed(rows):
+        skill = changes = grant = review = None
+        for guided, skill_basis, cursor_type, cursor, grant_basis, _, review_page in reversed(rows):
             if guided and skill is None and skill_basis is not None:
                 skill = {'basis': json.loads(skill_basis)}
             if guided and changes is None and cursor_type is not None:
                 changes = {'cursor': cursor}
             if grant is None and grant_basis is not None:
                 grant = grant_basis
+            if review is None and review_page is not None:
+                review = review_page
         if skill is None:
             first = next((row[5] for row in rows if row[0] and row[5]), None)
             skill = {'sha256': first} if first else {}
         if changes is None:
             changes = {'since': time.strftime('%Y-%m-%d', time.localtime(started[0]))} if started else {}
-        return dict(rules=self.delivered_rules(session), skill=skill, changes=changes, grant=grant)
+        return dict(rules=self.delivered_rules(session), skill=skill, changes=changes, grant=grant, review=review)
 
     def submission(self, sid, key):
         with self.connect() as db:
