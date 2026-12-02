@@ -18,8 +18,8 @@ from collections import deque
 from collections.abc import Mapping
 from dataclasses import replace
 
-from ..contracts.dataflow import (ArtifactRef, ChunkFrontier, PartitionWork, PhysicalDataflow,
-                                  ReadyWork, ScheduleChoice, WorkerLease, WorkCompletion)
+from ..contracts.dataflow import (ArtifactRef, Bounds, ChunkFrontier, PartitionWork, PhysicalDataflow,
+                                  ReadyWork, RuntimePolicy, ScheduleChoice, WorkerLease, WorkCompletion)
 from ..contracts.dataflow_errors import DataflowError
 from ...planning.dataflow_policy import gpu_count
 from ...resources.contracts import (
@@ -54,6 +54,23 @@ class DataflowScheduler:
             from ..contracts.dataflow import SealedExecution
             if not isinstance(sealed, SealedExecution):
                 raise DataflowError('INVALID_CONTRACT', 'scheduler requires sealed launch artifacts')
+            if sealed.constants_ref != physical.constants_ref:
+                raise DataflowError('INVALID_CONTRACT', 'Launch constants differ from the sealed physical plan')
+        from .native_limits import intersect_bounds, intersect_native_limits
+        if bounds is not None and (not isinstance(bounds, Bounds)
+                or intersect_bounds(physical.bounds, bounds) != bounds):
+            raise DataflowError('INVALID_CONTRACT', 'Scheduler bounds may only narrow the sealed ceilings')
+        if policy is not None:
+            if not isinstance(policy, RuntimePolicy):
+                raise DataflowError('INVALID_CONTRACT', 'Scheduler requires a validated runtime policy')
+            original = physical.policy
+            ceiling = original.max_active_workers
+            if (replace(policy, native_limits=original.native_limits,
+                        max_active_workers=original.max_active_workers) != original
+                    or ceiling is not None and (policy.max_active_workers is None
+                                                or policy.max_active_workers > ceiling)
+                    or intersect_native_limits(original.native_limits, policy.native_limits) != policy.native_limits):
+                raise DataflowError('INVALID_CONTRACT', 'Scheduler policy may only narrow original runtime limits')
         self._sealed = sealed
         self._physical = physical
         self._action_id = action_id
@@ -600,8 +617,7 @@ class DataflowScheduler:
         # One authenticated root keeps WorkerLaunchSpec's original eight-ref
         # bound even for a large fused stage. Workers still load and verify all
         # assigned programs through load_sealed_dataflow before activation.
-        roots = ((('physical', self._sealed.physical_ref),) if self._sealed is not None
-                 else tuple(('kernel-' + str(i), ref) for i, ref in enumerate(stage.kernel_refs)))
+        roots = (('physical', self._sealed.physical_ref),)
         for name, ref in roots:
             artifact_refs[name] = {
                 "digest": ref.digest, "location": "store://" + ref.store_id + "/" + ref.key}
@@ -721,6 +737,8 @@ class DataflowScheduler:
         """
         if self._closed or self._closing:
             raise DataflowError("CANCELLED", "scheduler is closed")
+        if self._sealed is None:
+            raise DataflowError('INVALID_CONTRACT', 'Physical placement requires the original sealed launch roots')
         from demiflow.execution.scheduler.native_limits import admission_timeout_ms
 
         if deadline_ms is None:

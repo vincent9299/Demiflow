@@ -391,14 +391,15 @@ def test_scheduler_place_reserves_the_whole_cohort_and_exit_retires_only_origina
     from types import SimpleNamespace
     from demiflow.execution.scheduler.placement import DataflowScheduler
     from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
-    from test_runtime_v3_e import ResourceObservations
+    from test_runtime_v3_e import ResourceObservations, make_sealed
 
     authority = state(groups={'group': 2})
     graph, physical = register(authority, declarations=(('a', 2, None, 'group'), ('b', 2, None, 'group')),
                                progress={'a': 1, 'b': 1}, groups={'group': 2})
     resources = ResourceObservations()
     resources.state = SimpleNamespace(resource_owner=lambda: ('run', 1, 'fence'))
-    scheduler = DataflowScheduler(physical, resources=resources, action_id='action', execution_shares=authority)
+    scheduler = DataflowScheduler(physical, resources=resources, action_id='action', execution_shares=authority,
+                                  sealed=make_sealed(physical))
     work = make('PartitionWork', work_id=compute_whole_work_id('action', physical.plan_revision, 'stage', 'p0'),
                 stage_id='stage', partition_id='p0', source_split_ids=(), input_refs=())
     ready = make('ReadyWork', stage_id='stage', partition_id='p0', resident_bytes=physical.stages[0].resident_bytes,

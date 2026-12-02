@@ -115,7 +115,7 @@ def test_scheduler_and_endpoint_keep_physical_owner_after_chunk_logical_release(
     with actual_memory_plan(tmp_path, monkeypatch) as (ex, cp, stage, work):
         p = ex._physical
         resources = ResourceObservations()
-        scheduler = DataflowScheduler(p, resources=resources, action_id=ex._action.action_id,
+        scheduler = DataflowScheduler(p, resources=resources, action_id=ex._action.action_id, sealed=ex._sealed,
                                       hosts=ex.services.hosts)
         ready = ReadyWork(work=work, resident_bytes=stage.resident_bytes)
         scheduler.enqueue(ready)

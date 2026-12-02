@@ -125,8 +125,16 @@ def make_physical(*, duplicate=False):
         (), (), (), policy, bounds, 'checkpoint', (), _ref('constants'))
 
 
+def make_sealed(physical):
+    # These tests simulate only provider observations. Even that boundary must
+    # carry the same launch-root DTO as a production scheduler.
+    return dto.SealedExecution(_ref('logical'), _ref('physical'), (), _ref('pin'),
+                               _ref('bridge'), (), physical.constants_ref)
+
+
 def new_scheduler(**kwargs):
-    return S.DataflowScheduler(make_physical(), resources=ResourceObservations(**kwargs))
+    physical = make_physical()
+    return S.DataflowScheduler(physical, resources=ResourceObservations(**kwargs), sealed=make_sealed(physical))
 
 
 def make_work(*, stage_id='stage-0', partition_id='p0', resident=16, op=None):
@@ -469,7 +477,7 @@ def test_two_live_leases_rotate_through_eight_sealed_work_bindings():
     physical = replace(physical, stages=(stage,), policy=replace(physical.policy, max_active_workers=2))
     host = NS(host_id='machine', logical_resources={'cpu_millis': 2000, 'memory_bytes': 512})
     resources = ResourceObservations()
-    scheduler = S.DataflowScheduler(physical, resources=resources, hosts=(host,))
+    scheduler = S.DataflowScheduler(physical, resources=resources, hosts=(host,), sealed=make_sealed(physical))
     works = tuple(make_logical_work(partition) for partition in partitions)
     previous = {}
 
