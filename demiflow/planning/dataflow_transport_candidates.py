@@ -77,14 +77,30 @@ def native_source_bound(graph, snapshots, splits, occurrence, *, bounds):
     return query(snapshot, owned, bounds=bounds)
 
 
-def consumer_materialization_bytes(node, bound):
-    """Receiver copy retained by the consuming kernel.
+def _input_workspace_function():
+    try:
+        from demiflow.execution.compiler_support.dataflow_native import native_input_workspace_bound
+    except ImportError:
+        return None
+    return native_input_workspace_bound
 
-    No sealed kernel fact proves in-place buffer_views consumption yet (root
-    owns the 10 field). Until then the consumer holds one complete backing.
+
+def consumer_materialization_bytes(node, bound):
+    """Receiver bytes the consuming kernel holds besides the shared backing.
+
+    Only the sealed 10 fact execution_contract.native_input=preserve_backing,
+    with its pure native_input_workspace_bound, proves the kernel keeps the
+    original backing and needs a bounded metadata workspace instead of a body
+    copy. Any missing field, function or bound keeps one full backing copy.
     """
-    del node
-    return bound.backing_bytes
+    contract = node.kernel.configuration.get('execution_contract')
+    query = _input_workspace_function()
+    if not isinstance(contract, dict) or contract.get('native_input') != 'preserve_backing' or query is None:
+        return bound.backing_bytes
+    workspace = query(node.kernel, bound)
+    if type(workspace) is not int or workspace < 0:
+        return bound.backing_bytes
+    return workspace
 
 
 def window_rows(exchange, bound):

@@ -130,3 +130,32 @@ def test_shared_stage_ids_cover_both_endpoints():
     stages = (SimpleNamespace(stage_id='s0', partitions=('p-src',)), SimpleNamespace(stage_id='s1', partitions=('p-mid',)))
     assert candidates.shared_stage_ids(stages, (_exchange(),)) == frozenset()
     assert candidates.shared_stage_ids(stages, (_exchange('same_host_shared'),)) == {'s0', 's1'}
+
+
+def _contract_graph(contract):
+    graph = _graph()
+    graph.nodes[1].kernel.configuration['execution_contract'] = contract
+    return graph
+
+
+def test_consumer_copy_requires_sealed_preserve_backing_and_its_bound(facts, monkeypatch):
+    bound = facts['bound']
+    node = lambda contract: _contract_graph(contract).nodes[1]
+    monkeypatch.setattr(candidates, '_input_workspace_function', lambda: lambda spec, layout: 4096)
+    assert candidates.consumer_materialization_bytes(node({'native_input': 'preserve_backing'}), bound) == 4096
+    assert candidates.consumer_materialization_bytes(node({}), bound) == bound.backing_bytes
+    assert candidates.consumer_materialization_bytes(_graph().nodes[1], bound) == bound.backing_bytes
+    monkeypatch.setattr(candidates, '_input_workspace_function', lambda: lambda spec, layout: None)
+    assert candidates.consumer_materialization_bytes(node({'native_input': 'preserve_backing'}), bound) == bound.backing_bytes
+    monkeypatch.setattr(candidates, '_input_workspace_function', lambda: None)
+    assert candidates.consumer_materialization_bytes(node({'native_input': 'preserve_backing'}), bound) == bound.backing_bytes
+
+
+def test_sealed_preserving_consumer_makes_a_candidate(facts, monkeypatch):
+    monkeypatch.setattr(candidates, '_input_workspace_function', lambda: lambda spec, layout: 4096)
+    graph = _contract_graph({'native_input': 'preserve_backing'})
+    found = candidates.restricted_candidates(graph, (_exchange(),), snapshots=SNAP, splits=SPLITS,
+                                             bounds=None, hosts=(SHARED_HOST,))
+    assert set(found) == {EDGE} and found[EDGE].consumer_materialization_bytes == 4096
+    assert candidates.relieved_source_edges(graph, snapshots=SNAP, splits=SPLITS, bounds=None,
+                                            hosts=(SHARED_HOST,)) == (EDGE,)
