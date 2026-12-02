@@ -364,26 +364,49 @@ def test_mixed_residency_waits_for_memory_peer_but_rejects_durable_expansion(gra
     directory = graph_environment
     spec = _spec(directory)
     if expand:
+        from dataclasses import replace
+        from demiflow.execution.scheduler import native_limits
+        from demiflow.planning.dataflow_graph_adapter import _identity
+        resolve = native_limits.resolve_runtime_policy
+        def unfused(*args, **kwargs):
+            policy, bounds = resolve(*args, **kwargs)
+            return replace(policy, fusion=False), bounds
+        monkeypatch.setattr(native_limits, 'resolve_runtime_policy', unfused)
         spec['prefetch_slots'] = 1
+        # Three slots now legally co-locate FlatMap, its private tag and the
+        # terminal. Keep the original three slots, rows and byte windows;
+        # one explicit identity stage restores this negative case's actual
+        # parked-consumer precondition under the existing unfused policy.
+        spec['targets'][0]['plan'] = LogicalPlan((FlatMapOp(CallableSpec.create(_expand_pair)),
+            MapOp(CallableSpec.create(_identity), stream_options=MapStreamOptions(concurrency=1))))
     else:
         # The source's one-row memory peer genuinely holds credit while this
         # slow ancestor works. The absent graph egress retains its original
         # larger durable grant, so this is legal backpressure, not expansion.
         spec['ancestor']['plan'] = LogicalPlan((MapOp(CallableSpec.create(_slow),
             stream_options=MapStreamOptions(concurrency=1)),))
-    spec['targets'][0]['plan'] = LogicalPlan((FlatMapOp(CallableSpec.create(_expand_pair)),)) if expand else LogicalPlan((
-        MapOp(CallableSpec.create(_slow), stream_options=MapStreamOptions(concurrency=1)),))
+        spec['targets'][0]['plan'] = LogicalPlan((
+            MapOp(CallableSpec.create(_slow), stream_options=MapStreamOptions(concurrency=1)),))
+    prepared = {}
     def execute():
         with RunContext.start(directory/'run', limits={'memory_bytes':128*1024**2,
                 'max_row_bytes':4096,'max_batch_bytes':16384,'max_state_bytes':2*1024**2,
                 'timeout_s':60,'checkpoint_interval_ms':60000}) as run:
             with run.action({'kind':'materialize','source':{'fixture':'mixed-graph-residency'}}) as action:
+                prepared['action_id'] = action.action_id
                 result=LocalDatasetExecutor(workers=3).materialize_graph(spec)
                 action.complete({'kind':'graph-materialized'})
             return result, load_execution_plan(run.directory,action.action_id)
     if expand:
         with pytest.raises(DataflowError, match='one operator invocation exceeds the parked durable credit window'):
             execute()
+        bundle = load_execution_plan(directory/'run', prepared['action_id'])
+        physical, graph = bundle['physical'], bundle['graph']
+        assert not physical.policy.fusion and physical.policy.max_active_workers == 3
+        expanding = {node.occurrence_id for node in graph.nodes if node.kernel.kind == 'FlatMapOp'}
+        outgoing = {edge.edge_id for edge in graph.edges if edge.producer in expanding}
+        assert any(edge.edge_id in outgoing and edge.mode == 'durable_incremental'
+                   and edge.credit_rows == 1 for edge in physical.exchanges)
     else:
         result, bundle = execute()
         assert result['target_rows']=={'left':3,'right':3}
