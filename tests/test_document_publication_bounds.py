@@ -31,6 +31,26 @@ def test_distinct_publication_ranges_share_one_original_reservation():
             PublicationReservation(graph,stages,PREFLIGHT_BOUNDS,declared=original.base+grant)
 
 
+@pytest.mark.parametrize('custom', [False, True])
+def test_target_lifetime_is_sealed_before_worker_placement(tmp_path, custom):
+    from demiflow import data
+    from demiflow.execution.pipeline.managed_native import capture_pipeline
+    from demiflow.lance import LanceWriteSpec
+    from demiflow.planning.dataflow_place import partition_stages
+    from test_graph_custom_write import FourMethod
+    target = FourMethod(tmp_path / 'published.json') if custom else LanceWriteSpec(
+        str(tmp_path / 'published.lance'), mode='create')
+    captured = capture_pipeline(lambda: data.from_items([{'x': 1}]).write(
+        target, mode='write' if custom else 'create').run(), {})
+    graph = captured.compiled.graph
+    stages = partition_stages(graph, policy=captured.policy, bounds=captured.bounds)
+    reservation = PublicationReservation(graph, stages, captured.bounds)
+    assert reservation.scoped is not custom
+    assert reservation.reserved(()) == (reservation.maximum if custom else reservation.base)
+    assert reservation.reserved(reservation.stages) == reservation.maximum
+    assert not list(tmp_path.iterdir())  # planning never constructs a live writer
+
+
 @pytest.mark.parametrize('target',[pa.string(),pa.large_binary(),pa.list_(pa.string()),
     pa.list_(pa.binary(31),3),pa.struct([('label',pa.string()),('items',pa.list_(pa.struct([('x',pa.int32()),('v',pa.large_binary())])))])])
 @pytest.mark.parametrize('rows',[0,17])

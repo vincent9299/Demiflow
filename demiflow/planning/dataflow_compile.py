@@ -267,7 +267,7 @@ def compile_aggregate(operation, *, program_ref, bounds):
 
 def compile_write(operation, *, program_ref, bounds):
     from demiflow.execution.compiler_support.dataflow_native import graph_write_configuration
-    from demiflow.execution.scheduler.dataflow_publication_budget import FIELD, PHASE_SCHEMA
+    from demiflow.execution.scheduler.dataflow_publication_budget import FIELD, PHASE_SCHEMA, SCHEMA
     from .dataflow_budget import payload_workspace
 
     config = graph_write_configuration(operation)
@@ -295,7 +295,10 @@ def compile_write(operation, *, program_ref, bounds):
         if resident + control >= bounds.max_resident_bytes:
             raise _error('RESOURCE_INFEASIBLE', 'Lance schema merge leaves no owned write worker memory',
                          resource='memory_bytes', required=resident + control + 1, available=bounds.max_resident_bytes)
-    config[FIELD] = {'schema': PHASE_SCHEMA,
+    # A custom target's start/prepare/commit/inspect/notification methods share
+    # one instance for the action. Its grant therefore coexists with the first
+    # worker too; runtime cannot reclaim a phased grant after placement used it.
+    config[FIELD] = {'schema': SCHEMA if config['target_kind'] == 'datasink' else PHASE_SCHEMA,
                      'resident_bytes': resident}
     if minimum < resident:
         config['publication_min_bytes'] = minimum
