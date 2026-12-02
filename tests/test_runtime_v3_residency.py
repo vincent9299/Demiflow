@@ -102,7 +102,7 @@ def test_memory_connected_group_rejected_before_launch(tmp_path, monkeypatch):
             stages, exchanges, hosts=hosts, bounds=bounds, source_domains=kwargs.get('source_domains'))
     monkeypatch.setattr(dataflow_place, '_select_budgeted_residency', fixed_memory)
     launched = []
-    monkeypatch.setattr(DataflowExecution, '_prepare_launch', lambda *args: launched.append(args))
+    monkeypatch.setattr(DataflowExecution, '_prepare_launch', lambda *args, **kwargs: launched.append(args))
     with pytest.raises(DataflowError, match='resident budget|resident capacity'):
         with RunContext.start(tmp_path/'run', limits=LIMITS), _local_execution():
             ds = data.from_items([{'n': 1}])

@@ -76,7 +76,7 @@ class ResourceObservations:
         self.allocations, self.applied = {}, []
         self.boots = {}
 
-    def prepare(self, lease, stage):
+    def prepare(self, lease, stage, *, deadline_ms):
         self.boots[lease.allocation_id] = lease.boot_id
         return lease
 
@@ -557,8 +557,8 @@ def test_partial_group_launch_retires_original_workers(tmp_path, monkeypatch, fa
     original_prepare = E.DataflowExecution._prepare_launch
     original_activate = E.DataflowExecution._activate
 
-    def prepare(execution, lease, stage):
-        staged = original_prepare(execution, lease, stage)
+    def prepare(execution, lease, stage, *, deadline_ms):
+        staged = original_prepare(execution, lease, stage, deadline_ms=deadline_ms)
         starts.append((execution, staged))
         return staged
 
@@ -570,11 +570,11 @@ def test_partial_group_launch_retires_original_workers(tmp_path, monkeypatch, fa
             raise KeyboardInterrupt('second worker interrupted')
         return original_apply(resources, context, plan)
 
-    def activate(execution, lease, stage):
+    def activate(execution, lease, stage, *, deadline_ms):
         if failure == 'second_activate' and activated:
             raise KeyboardInterrupt('second worker interrupted')
         activated.append(lease.allocation_id)
-        return original_activate(execution, lease, stage)
+        return original_activate(execution, lease, stage, deadline_ms=deadline_ms)
 
     monkeypatch.setattr(E.DataflowExecution, '_prepare_launch', prepare)
     monkeypatch.setattr(E.DataflowExecution, '_activate', activate)

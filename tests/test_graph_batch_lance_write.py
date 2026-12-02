@@ -398,9 +398,9 @@ def test_cold_resume_keeps_an_acknowledged_finished_write_while_other_work_conti
     assert len(first) == 1
     assert lance.dataset(uri).version == 3
 
-    def verify_launch(execution, lease, stage):
+    def verify_launch(execution, lease, stage, *, deadline_ms):
         assert stage.stage_id != write_stage(execution).stage_id
-        return prepares(execution, lease, stage)
+        return prepares(execution, lease, stage, deadline_ms=deadline_ms)
 
     def no_write(*args, **kwargs):
         pytest.fail('An already confirmed Write must not prepare or publish a second time')

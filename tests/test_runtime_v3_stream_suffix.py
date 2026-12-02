@@ -23,8 +23,8 @@ def _capture(monkeypatch):
         result = prepare(execution)
         plans.append((execution._graph, execution._physical))
         return result
-    def launching(execution, lease, stage):
-        result = launch(execution, lease, stage)
+    def launching(execution, lease, stage, *, deadline_ms):
+        result = launch(execution, lease, stage, deadline_ms=deadline_ms)
         allocations.append(lease.allocation_id)
         return result
     monkeypatch.setattr(DataflowExecution, 'prepare', preparing)

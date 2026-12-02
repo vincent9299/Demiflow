@@ -503,8 +503,8 @@ class Observations:
         self.patch(dataflow.DataflowExecution, 'start', started)
         if self.ray_observer is not None:
             activate = dataflow.DataflowExecution._activate
-            def activated(execution, lease, stage):
-                result = activate(execution, lease, stage)
+            def activated(execution, lease, stage, *, deadline_ms):
+                result = activate(execution, lease, stage, deadline_ms=deadline_ms)
                 self.ray_observer.register(execution, lease)
                 return result
             self.patch(dataflow.DataflowExecution, '_activate', activated)

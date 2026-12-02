@@ -59,9 +59,9 @@ def test_public_pool_rejected_before_business_and_allocation(
     marker = tmp_path / 'business-called'
     activated = []
     original = DataflowExecution._activate
-    def observe(execution, lease, stage):
+    def observe(execution, lease, stage, *, deadline_ms):
         activated.append(lease.allocation_id)
-        return original(execution, lease, stage)
+        return original(execution, lease, stage, deadline_ms=deadline_ms)
     monkeypatch.setattr(DataflowExecution, '_activate', observe)
     with pytest.raises(ValueError, match='Ray Data compute/worker ranges'):
         with RunContext.start(tmp_path / 'run') as run, _local_execution():
@@ -84,8 +84,8 @@ def test_public_resource_only_request_reaches_original_grant(tmp_path, monkeypat
     marker = tmp_path / 'business-called'
     allocations = []
     original = DataflowExecution._activate
-    def observe(execution, lease, stage):
-        result = original(execution, lease, stage)
+    def observe(execution, lease, stage, *, deadline_ms):
+        result = original(execution, lease, stage, deadline_ms=deadline_ms)
         actual = execution._scheduler._observation(lease.allocation_id)
         allocations.append((dict(stage.profile.requests), actual['effective_resources']))
         return result

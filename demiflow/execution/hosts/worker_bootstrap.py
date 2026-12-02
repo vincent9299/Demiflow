@@ -193,11 +193,24 @@ class ControlFrameReader:
         return tuple(messages)
 
 
-def _recv_exactly(sock, count):
+def _recv_exactly(sock, count, *, deadline=None):
     chunks = []
     remaining = count
     while remaining:
-        chunk = sock.recv(remaining)
+        if deadline is None:
+            chunk = sock.recv(remaining)
+        else:
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                raise TimeoutError('Control receive deadline expired')
+            original = sock.gettimeout()
+            sock.settimeout(timeout if original is None else min(original, timeout))
+            try:
+                chunk = sock.recv(remaining)
+            finally:
+                sock.settimeout(original)
+            if time.monotonic() >= deadline:
+                raise TimeoutError('Control receive deadline expired')
         if not chunk:
             if remaining == count:
                 return None
@@ -207,14 +220,19 @@ def _recv_exactly(sock, count):
     return b"".join(chunks)
 
 
-def recv_message(sock):
-    header = _recv_exactly(sock, 4)
+def recv_message(sock, *, deadline=None):
+    """Read one bounded control frame within an optional absolute deadline.
+
+    Both the header and every payload fragment spend the same monotonic
+    deadline; the caller's socket timeout is restored after each read.
+    """
+    header = _recv_exactly(sock, 4, deadline=deadline)
     if header is None:
         return None
     length = int.from_bytes(header, "big")
     if length > _MAX_CONTROL_BYTES:
         raise RecoveryContractError("Control message exceeds byte budget")
-    raw = _recv_exactly(sock, length)
+    raw = _recv_exactly(sock, length, deadline=deadline)
     if raw is None:
         raise RecoveryContractError("Truncated control message")
     return json.loads(raw)

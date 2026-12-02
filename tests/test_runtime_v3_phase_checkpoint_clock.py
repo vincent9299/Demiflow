@@ -32,7 +32,7 @@ def driver(monkeypatch,*,damage=None):
     def demand(stage, partition, operation='operation'):
         work=PartitionWork('demiflow.partition_work.v1', identity(['clock', partition]), stage.stage_id,
                            partition, (partition,), ())
-        return NS(operation_id=operation, work=work)
+        return NS(operation_id=operation, partition_id=partition, work=work)
     ex._make_demand=demand
     ex._initial_work=lambda stage,partition:demand(stage, partition)
     ex._physical=NS(exchanges=(), stages=(stage,), bounds=ex._bounds,
@@ -41,7 +41,7 @@ def driver(monkeypatch,*,damage=None):
     ex._phase_work_assignments={}; ex._works={}
     ex._ensure_checkpoint_capacity=lambda:True
     ex._restored_output_occupancy=lambda work_id,image:{}  # This policy probe has no output image.
-    def dispatched(lease, stage, work):
+    def dispatched(lease, stage, work, *, startup_deadline):
         endpoint=ex._endpoints[lease.allocation_id]
         endpoint._work_binding=(work.work_id, 1)
         ex._works[work.work_id]=work
@@ -51,7 +51,7 @@ def driver(monkeypatch,*,damage=None):
         assert set(work_ids)<=ex._works.keys() and clock[0]<deadline
     ex._await_work_starts=await_started
     ex._bind_live_transport=lambda *,deadline:None  # No physical carrier in this scheduling component.
-    ex._prepare_launch=lambda *args:None
+    ex._prepare_launch=lambda *args, **kwargs:None
     ex.activations=[]
     endpoint=NS(poll=lambda **kwargs:[],send_business=ex.sent.append,
         _assignment=NS(source_splits=('p0',)), _work_binding=None, _boot_id='boot', _allocation_id='new')
@@ -64,8 +64,14 @@ def driver(monkeypatch,*,damage=None):
         if damage=='dirty_during_prepare':ex._node_metrics[('source','p0')]['rows_output']+=1
         if damage=='activated_during_prepare':endpoint._work_binding=('unexpected-work', 2)
         return NS(allocation_id='new')
-    ex._scheduler=NS(place=place,place_hosts=lambda pending:{'operation':'host'})
-    def activate(lease,stage):
+    pending=[]
+    def enqueue(work):
+        if work not in pending: pending.append(work)
+    def choose(**kwargs):
+        return NS(work=pending.pop(0) if pending else None, reason='ready')
+    ex._scheduler=NS(place=place,place_hosts=lambda pending:{'operation':'host'},
+        enqueue=enqueue, choose=choose)
+    def activate(lease,stage,*,deadline_ms):
         ex.activations.append((clock[0],ex._checkpoint_at))
         ex._active_worker_allocations.add(lease.allocation_id)
         ex._by_partition['p0']=endpoint
@@ -89,7 +95,7 @@ def test_acked_retired_handoff_starts_original_interval_before_first_activation(
     ex,clock=driver(monkeypatch)
     ex._launch_phase()
     assert ex.activations==[(102.4,102.4)]
-    assert ex.sent == [{'kind': 'resume', 'publishing': False, 'observation_rows': 0,
+    assert ex.sent == [{'kind': 'park_policy', 'retain_consumed': []}, {'kind': 'resume', 'publishing': False, 'observation_rows': 0,
         'source_credit': {'rows': 4096, 'bytes': 64*1024**2}}]
     ex.sent.clear()
     assert ex._last_checkpoint_rows==23 and ex._exchange.snapshot_acks()[0]==0
@@ -126,10 +132,11 @@ def test_actor_activation_time_is_never_excluded_by_later_ready_workers(monkeypa
     place=ex._scheduler.place
     def preparing(work,**kwargs):
         place(work,**kwargs)
-        ex._endpoints[work.operation_id]=ex._endpoints.pop('new')
+        ex._endpoints[work.operation_id]=NS(**vars(ex._endpoints.pop('new')))
+        ex._endpoints[work.operation_id]._allocation_id=work.operation_id
         return NS(allocation_id=work.operation_id)
     ex._scheduler.place=preparing
-    def activate(lease,stage):
+    def activate(lease,stage,*,deadline_ms):
         ex.activations.append((clock[0],ex._checkpoint_at))
         ex._active_worker_allocations.add(lease.allocation_id)
         clock[0]+=.6

@@ -156,12 +156,12 @@ def test_finite_reader_prefix_original_ack_gc_and_exact_recovery(tmp_path, monke
         assert not first['execution']._store.inspect(first['orphan'])
         assert all(first['execution']._store.inspect(ref) for ref in boundary['protected'])
 
-        def launched(execution, lease, stage):
+        def launched(execution, lease, stage, *, deadline_ms):
             assert execution._policy.provider == provider
             assert execution._physical.plan_id == boundary['plan_id']
             assert stage.stage_id not in boundary['completed'], 'completed source/join must not restart'
             resumed_stages.append(stage.stage_id)
-            return launch(execution, lease, stage)
+            return launch(execution, lease, stage, deadline_ms=deadline_ms)
 
         with monkeypatch.context() as patch:
             patch.setattr(DataflowExecution, '_prepare_launch', launched)

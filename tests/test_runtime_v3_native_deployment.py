@@ -22,7 +22,7 @@ from demiflow.execution.hosts.remote_host import observe_host
 from demiflow.execution.hosts.run_state import RunResourceState
 from demiflow.execution.journal.run_journal import RunJournal
 from demiflow.execution.pipeline.run_context import ExecutionConfig, RunContext
-from demiflow.execution.seal.sealed_plans import load_sealed_plan
+from demiflow.execution.seal.sealed_plans import load_execution_plan
 
 
 _RUN_LIMITS = {'memory_bytes': 256 << 20, 'max_row_bytes': 8192, 'max_batch_bytes': 65536,
@@ -91,11 +91,11 @@ def test_native_host_deployment_drives_two_actions_through_one_managed_host(tmp_
         provider = endpoint._connector
         pull = provider.pull
 
-        def slow_first_pull(allocation, *, deadline):
+        def slow_first_pull(allocation, *, deadline, admission=None):
             if not delayed:
                 delayed.append(allocation)
                 time.sleep(.075)
-            return pull(allocation, deadline=deadline)
+            return pull(allocation, deadline=deadline, admission=admission)
 
         with monkeypatch.context() as patch:
             patch.setattr(provider, 'pull', slow_first_pull)
@@ -116,7 +116,7 @@ def test_native_host_deployment_drives_two_actions_through_one_managed_host(tmp_
         assert sorted(row['id'] for row in shuffled) == list(range(32))
         assert all(row['pid'] != os.getpid() for row in shuffled)
         for action_id in ('action-1', 'action-2'):
-            physical = load_sealed_plan(run.directory, action_id)['physical']
+            physical = load_execution_plan(run.directory, action_id)['physical']
             assert physical.policy.provider == 'native_remote'
             assert all(entry['status'] == 'acked' for entry in run.journal.execution_commits(action_id))
         assert physical.exchanges

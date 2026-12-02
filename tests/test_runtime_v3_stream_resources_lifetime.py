@@ -17,8 +17,8 @@ def test_stream_cpu_claim_reaches_original_allocation_and_nested_terminal(tmp_pa
         pytest.importorskip('ray')
     allocations = []
     original = DataflowExecution._activate
-    def activate(execution, lease, stage):
-        result = original(execution, lease, stage)
+    def activate(execution, lease, stage, *, deadline_ms):
+        result = original(execution, lease, stage, deadline_ms=deadline_ms)
         observation = execution._scheduler._observation(lease.allocation_id)
         allocations.append((dict(stage.profile.requests), observation['effective_resources']))
         return result

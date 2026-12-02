@@ -21,8 +21,8 @@ def test_physical_assignment_opens_no_business_and_work_is_exactly_bound(tmp_pat
     original_assign = _EndpointBase.assign_work
     original_handle = DataflowExecution._handle_event
 
-    def activate(endpoint, assignment):
-        original_activate(endpoint, assignment)
+    def activate(endpoint, assignment, *, deadline_ms):
+        original_activate(endpoint, assignment, deadline_ms=deadline_ms)
         assert not trace.exists()
         host = endpoint._connector._host(endpoint._allocation_id)
         executor = host._runtime._v3_executor
@@ -114,8 +114,8 @@ def test_cancel_during_work_construction_keeps_control_live_and_resources_owned(
         return make_services(action, policy=replace(policy, control_timeout_ms=500), bounds=bounds,
                              exchange_shared_min_bytes=exchange_shared_min_bytes)
 
-    def capture(endpoint, assignment):
-        activate(endpoint, assignment)
+    def capture(endpoint, assignment, *, deadline_ms):
+        activate(endpoint, assignment, deadline_ms=deadline_ms)
         owned.append(endpoint._connector._host(endpoint._allocation_id)._runtime._v3_executor)
 
     def blocked(*args, **kwargs):

@@ -98,7 +98,7 @@ def test_region_original_final_ack_replay_does_not_repeat_reducer(tmp_path, monk
             raise Interrupted('after action ACK before enclosing run completion')
     from demiflow.execution.action_driver.dataflow import DataflowExecution
     monkeypatch.setattr(DataflowExecution, '_prepare_launch',
-                        lambda *args: pytest.fail('completed ACK replay launched a Worker'))
+                        lambda *args, **kwargs: pytest.fail('completed ACK replay launched a Worker'))
     with RunContext.resume(reference) as run, _local_execution(workers=2) as local:
         assert flow().take_all(max_rows=1_000_000, max_bytes=1024**3)==rows
         assert run.journal.execution_commits('action-1')==original

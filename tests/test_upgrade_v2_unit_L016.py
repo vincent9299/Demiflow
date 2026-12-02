@@ -273,15 +273,15 @@ def _ray_failure(tmp_path, ray, *, mode, reference=None):
             result = dict(result, phase='FAILED', conditions=['LAUNCH_FAILED', 'injected placement failure'])
         events.append(('present', allocation_id, result['phase']))
         return result
-    def activate(endpoint, assignment):
-        original_activate(endpoint, assignment)
+    def activate(endpoint, assignment, *, deadline_ms):
+        original_activate(endpoint, assignment, deadline_ms=deadline_ms)
         events.append(('activated', assignment.lease.allocation_id))
         if mode in ('after', 'unconfirmed', 'terminal_failure'):
             raise ConnectionError('injected: ray actor unreachable')
-    def command(endpoint, kind, payload):
+    def command(endpoint, kind, payload, **options):
         if mode == 'timeout' and kind == 'VerifyArtifactAndCapabilities':
             raise DataflowError('DEADLINE_EXCEEDED', 'injected Ray registration deadline')
-        return original_command(endpoint, kind, payload)
+        return original_command(endpoint, kind, payload, **options)
     def absent(provider, identity, deadline_ms):
         events.append(('absent', identity['allocation_id']))
         owned = provider._actors.get(identity['allocation_id'])

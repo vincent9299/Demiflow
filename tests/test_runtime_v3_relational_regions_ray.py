@@ -45,7 +45,7 @@ def test_real_ray_region_values_seal_and_final_ack_replay(tmp_path,monkeypatch):
                         assert original and all(item['status']=='acked' for item in original)
                         raise Interrupted('after actual action ACK')
                 launches=[]
-                monkeypatch.setattr(DataflowExecution,'_prepare_launch',lambda *args:launches.append(args))
+                monkeypatch.setattr(DataflowExecution,'_prepare_launch',lambda *args, **kwargs:launches.append(args))
                 with RunContext.resume(reference) as run:
                     assert build_chain().take_all(max_rows=1_000_000, max_bytes=1024**3)==actual
                     assert run.journal.execution_commits('action-1')==original

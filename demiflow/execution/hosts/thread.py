@@ -11,7 +11,7 @@ import threading
 import time
 
 from demiflow.execution.contracts.dataflow_errors import DataflowError
-from demiflow.execution.hosts.endpoints import _EndpointBase
+from demiflow.execution.hosts.endpoints import _EndpointBase, _startup_deadline, _startup_remaining
 from demiflow.execution.worker.runtime import validate_worker_launch
 
 
@@ -210,32 +210,24 @@ class ThreadHostEndpoint(_EndpointBase):
             raise DataflowError('DEADLINE_EXCEEDED', 'thread transport installation deadline expired')
         return host.receive(command)
 
-    def activate(self, assignment):
-        from demiflow.execution.contracts.worker import make_worker_control_assignment
+    def activate(self, assignment, *, deadline_ms):
+        deadline = _startup_deadline(deadline_ms)
         if self._assignment != assignment:
             raise DataflowError('FENCED', 'thread worker assignment was not staged')
-        _, grant, manifest_ref = self._build_launch(assignment)
-        control = make_worker_control_assignment(assignment, grant=grant, manifest_ref=manifest_ref,
-                                                 ready_deadline_ms=60000)
-        self._send_k3('VerifyArtifactAndCapabilities',
-                      {'artifact_manifest_ref': manifest_ref, 'required_capabilities': ['cpu-map', 'stream']})
-        self._send_k3('Restore', {'assignment_ref': assignment.action_id,
-                                 'restore_point': control['restore_point'], 'state_refs': []})
-        self._send_k3('Activate', {'grant_ref': grant['grant_id'],
-                                  'controller_epoch': assignment.attempt, 'operation_id': control['operation_id']})
-        self._send_k3('Assign', {'assignment': control})
-        self._activated = True
+        _, grant, manifest_ref = self._build_launch(assignment, deadline=deadline)
+        self._activate_assignment(assignment, grant, manifest_ref, deadline=deadline)
 
     def _send_k3(self, kind, payload, *, timeout_ms=None, progress=None):
+        timeout_ms = min(self._services.policy.control_timeout_ms,
+            timeout_ms if timeout_ms is not None else payload.get('deadline_ms', self._services.policy.control_timeout_ms))
+        deadline = time.monotonic() + timeout_ms / 1000
+        _startup_remaining(deadline)
         cleanup = kind in ('Drain', 'Quiesce', 'Cancel')
         future = getattr(self, '_cleanup_future', None) if cleanup else None
         if future is None:
             future = self._connector.units[self._allocation_id].submit('handle', self._k3_envelope(kind, payload))
             if cleanup:
                 self._cleanup_future = future
-        timeout_ms = min(self._services.policy.control_timeout_ms,
-            timeout_ms if timeout_ms is not None else payload.get('deadline_ms', self._services.policy.control_timeout_ms))
-        deadline = time.monotonic() + timeout_ms / 1000
         while not future.done():
             self.deliver_pending_journal_replies()
             if progress is not None:
@@ -270,6 +262,24 @@ class ThreadHostEndpoint(_EndpointBase):
         receipt = result.get('receipt')
         self._finish_control_frame(result)
         return receipt
+
+    def drain(self, *, deadline_ms, progress=None):
+        """Drain startup or active commands within the original cleanup budget.
+
+        ``progress`` keeps existing journal replies live while waiting; only
+        the provider's later physical exit observation can release capacity.
+        """
+        if self._cleanup_completed:
+            return
+        if not self._activated:
+            # A timed-out Verify can still own this real control thread and
+            # wait for an original journal reply. Keep that reply path alive
+            # through Cancel before asking the provider for physical exit.
+            # A Future timeout is not cancellation or an exit observation.
+            if self._allocation_id in self._connector.units:
+                self.cancel('execution_close', deadline_ms=deadline_ms, progress=progress)
+            return
+        super().drain(deadline_ms=deadline_ms, progress=progress)
 
     def cancel(self, reason, *, deadline_ms, progress=None):
         import uuid

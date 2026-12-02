@@ -86,11 +86,11 @@ def test_original_wide_join_native_return_loss_reuses_acked_phases(tmp_path, mon
     assert native_before[-1]['status'] == 'prepared'
     assert sum(f['status']=='acked' for f in before) >= 3
     launch = DataflowExecution._prepare_launch
-    def unfinished_output_only(execution, lease, stage):
+    def unfinished_output_only(execution, lease, stage, *, deadline_ms):
         nodes = {node.occurrence_id: node for node in execution._graph.nodes}
         assert all(nodes[occ].kernel.kind == 'WriteOp' or nodes[occ].kind == 'terminal'
                    for occ in stage.occurrences), 'recovery restarted a completed source/join'
-        return launch(execution, lease, stage)
+        return launch(execution, lease, stage, deadline_ms=deadline_ms)
     def forbidden(*args, **kwargs):
         pytest.fail('recovery prepared or committed the native publication twice')
     with monkeypatch.context() as patch:
@@ -182,11 +182,11 @@ def test_join_phase_ack_keeps_payload_roots_and_resumes_or_rejects_corruption(tm
         if damage == 'missing':path.unlink()
         else:path.write_bytes(b'!' + raw[1:])
     launch, launched = DataflowExecution._prepare_launch, []
-    def launching(execution,lease,stage):
+    def launching(execution,lease,stage, *, deadline_ms):
         assert execution._physical.plan_id == first['plan_id']
         assert stage.stage_id not in first['completed']
         launched.append(stage.stage_id)
-        return launch(execution,lease,stage)
+        return launch(execution, lease, stage, deadline_ms=deadline_ms)
     def resume():
         with RunContext.resume(ref) as resumed, _execution(64*1024**2):
             assert resumed.journal.execution_commits('action-1') == first['facts']

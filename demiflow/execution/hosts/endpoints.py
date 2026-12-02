@@ -25,6 +25,19 @@ if TYPE_CHECKING:
     from demiflow.execution.contracts.dataflow import Bounds, ControlReply, CutRequest, DriverServices, WorkerAssignment, WorkerEvent, WorkerLease
 
 
+def _startup_deadline(deadline_ms):
+    if type(deadline_ms) is not int or deadline_ms <= 0:
+        raise DataflowError('DEADLINE_EXCEEDED', 'Worker startup has no positive remaining deadline')
+    return time.monotonic() + deadline_ms / 1000
+
+
+def _startup_remaining(deadline):
+    remaining = int((deadline - time.monotonic()) * 1000)
+    if remaining <= 0:
+        raise DataflowError('DEADLINE_EXCEEDED', 'Worker startup exceeded its original admission deadline')
+    return remaining
+
+
 class DataflowLocalConnector(LocalControlConnector):
     """Local socketpair connector for the v3 dataflow worker (H055).
 
@@ -286,13 +299,15 @@ class _EndpointBase:
             raise DataflowError('FENCED', 'Worker renewal changed the original physical lease')
         self._lease = lease
 
-    def _build_launch(self, assignment: "WorkerAssignment") -> tuple[dict, dict, dict]:
+    def _build_launch(self, assignment: "WorkerAssignment", *, deadline) -> tuple[dict, dict, dict]:
         run = self._services.action.context
         lease = self._lease
         from demiflow.execution.contracts.dataflow_codec import runtime_scope_id
         scope_id = runtime_scope_id(assignment.plan_id, assignment.attempt)
+        _startup_remaining(deadline)
         raw = b"".join(self._services.store.read(lease.grant_ref,
                         max_bytes=assignment.bounds.max_control_bytes))
+        _startup_remaining(deadline)
         grant = json.loads(raw)
         if (grant["scope_id"] != scope_id or grant["allocation_id"] != lease.allocation_id
                 or grant["boot_id"] != lease.boot_id):
@@ -309,13 +324,17 @@ class _EndpointBase:
         code_pin = assignment.sealed.code_pin_ref.digest
         manifest_ref = {"manifest_id": code_pin, "sha256": code_pin}
         def wire_ref(value, type_name, media_type):
+            _startup_remaining(deadline)
             raw = encode_wire(value, type_name=type_name, bounds=assignment.bounds)
             # The driver's existing writer lease protects these immutable
             # carriers through worker startup. Historical state refs keep
             # their original journal roots; launch carriers can be collected
             # after physical worker cleanup like other unrooted metadata.
-            return asdict(self._services.store.put(iter([raw]),
-                max_bytes=assignment.bounds.max_control_bytes, media_type=media_type))
+            _startup_remaining(deadline)
+            ref = self._services.store.put(iter([raw]),
+                max_bytes=assignment.bounds.max_control_bytes, media_type=media_type)
+            _startup_remaining(deadline)
+            return asdict(ref)
         launch_spec = {
             "directory": str(run.directory), "run_id": run.ref.run_id, "scope_id": scope_id,
             "allocation_id": lease.allocation_id, "boot_id": lease.boot_id,
@@ -334,17 +353,20 @@ class _EndpointBase:
                 "RecoveryImage", "application/x-demiflow-recovery-image-v3")
         return launch_spec, grant, manifest_ref
 
-    def prepare(self, assignment: "WorkerAssignment", *, recovery_image=None) -> None:
+    def prepare(self, assignment: "WorkerAssignment", *, deadline_ms, recovery_image=None) -> None:
+        deadline = _startup_deadline(deadline_ms)
         if self._assignment is not None:
             if self._assignment != assignment:
                 raise DataflowError("FENCED", "allocation assignment changed after staging")
             return
         self._recovery_image = recovery_image
-        launch, grant, _ = self._build_launch(assignment)
+        launch, grant, _ = self._build_launch(assignment, deadline=deadline)
         self._grant = grant
         self._scope_id = grant["scope_id"]
         self._assignment = assignment
+        _startup_remaining(deadline)
         self._connector.stage(self._allocation_id, launch)
+        _startup_remaining(deadline)
 
     def discard_prepared(self) -> None:
         """Release staged launch data before apply or after confirmed scope cleanup."""
@@ -477,18 +499,21 @@ class _EndpointBase:
                 "controller_epoch": run.attempt, "authority_ref": self._grant["grant_id"],
                 "allocation_id": self._allocation_id, "boot_id": self._boot_id, "payload": payload}
 
-    def _activate_assignment(self, assignment, grant, manifest_ref):
+    def _activate_assignment(self, assignment, grant, manifest_ref, *, deadline):
         from demiflow.execution.contracts.worker import make_worker_control_assignment
 
         control = make_worker_control_assignment(assignment, grant=grant, manifest_ref=manifest_ref,
-                                                 ready_deadline_ms=60000)
+                                                 ready_deadline_ms=_startup_remaining(deadline))
         self._send_k3("VerifyArtifactAndCapabilities",
-                      {"artifact_manifest_ref": manifest_ref, "required_capabilities": ["cpu-map", "stream"]})
+            {"artifact_manifest_ref": manifest_ref, "required_capabilities": ["cpu-map", "stream"]},
+            timeout_ms=_startup_remaining(deadline))
         self._send_k3("Restore", {"assignment_ref": assignment.action_id,
-                                  "restore_point": control["restore_point"], "state_refs": []})
+            "restore_point": control["restore_point"], "state_refs": []}, timeout_ms=_startup_remaining(deadline))
         self._send_k3("Activate", {"grant_ref": grant["grant_id"], "controller_epoch": assignment.attempt,
-                                   "operation_id": uuid.uuid4().hex})
-        self._send_k3("Assign", {"assignment": control})
+            "operation_id": uuid.uuid4().hex}, timeout_ms=_startup_remaining(deadline))
+        control['ready_deadline_ms'] = _startup_remaining(deadline)
+        self._send_k3("Assign", {"assignment": control}, timeout_ms=_startup_remaining(deadline))
+        _startup_remaining(deadline)
         self._activated = True
 
     @contextmanager
@@ -886,10 +911,13 @@ class LocalHostEndpoint(_EndpointBase):
             process=self._provider._spawned.get(self._allocation_id))
         return {**found, 'physical_identity': found['identity'], 'worker_boot_id': self._boot_id}
 
-    def _open_process_control(self):
+    def _open_process_control(self, *, deadline):
         from demiflow.execution.hosts.worker_bootstrap import ControlFrameReader
 
         self._sock = self._connector.driver_socks[self._allocation_id]
+        _startup_remaining(deadline)
+        # Startup reads/writes take the remaining deadline themselves. Retain
+        # the original frame timeout for subsequent business and cleanup.
         timeout = self._services.policy.control_timeout_ms / 1000
         self._sock.settimeout(timeout)
         self._control_reader = ControlFrameReader(self._sock, timeout_s=timeout)
@@ -937,26 +965,29 @@ class LocalHostEndpoint(_EndpointBase):
             if not messages:
                 self._wait_for_process_control(remaining)
 
-    def activate(self, assignment: "WorkerAssignment") -> None:
+    def activate(self, assignment: "WorkerAssignment", *, deadline_ms) -> None:
+        deadline = _startup_deadline(deadline_ms)
         if self._assignment != assignment:
             raise DataflowError("FENCED", "worker assignment was not staged before allocation")
-        _, grant, manifest_ref = self._build_launch(assignment)
-        self._open_process_control()
+        _, grant, manifest_ref = self._build_launch(assignment, deadline=deadline)
+        self._open_process_control(deadline=deadline)
         run = self._services.action.context
         self._model = WorkerProtocolModel(
             scope_id=self._scope_id, run_id=run.ref.run_id, allocation_id=self._allocation_id,
             boot_id=self._boot_id, controller_epoch=run.attempt, grant=grant, plan_revision=0,
             capabilities=["cpu-map", "stream"])
-        register = self._receive_registration()
+        register = self._receive_registration(deadline=deadline)
         self._model.handle(register, now_ms=int(time.time() * 1000))
         self._finish_control_frame(register)
-        self._activate_assignment(assignment, grant, manifest_ref)
+        self._activate_assignment(assignment, grant, manifest_ref, deadline=deadline)
+        _startup_remaining(deadline)
         confirm = getattr(self._connector, 'confirm_worker_birth', None)
         if confirm is not None:
             observation = self._services.resources.state.read_allocation(self._scope_id, self._allocation_id)
             confirm(self._provider, self._scope_id, self._allocation_id, self._boot_id, observation or {})
+        _startup_remaining(deadline)
 
-    def _receive_registration(self):
+    def _receive_registration(self, *, deadline):
         from demiflow.execution.hosts.worker_bootstrap import recv_message
         context = {"allocation_id": self._allocation_id, "boot_id": self._boot_id}
 
@@ -971,9 +1002,8 @@ class LocalHostEndpoint(_EndpointBase):
 
         try:
             if self._frame_admission is None:
-                register = recv_message(self._sock)
+                register = recv_message(self._sock, deadline=deadline)
             else:
-                deadline = time.monotonic() + self._services.policy.control_timeout_ms / 1000
                 register = None
                 while time.monotonic() < deadline:
                     frames = self._read_control(max_messages=1, deadline=deadline)
@@ -988,6 +1018,7 @@ class LocalHostEndpoint(_EndpointBase):
         except TimeoutError as exc:
             raise DataflowError("DEADLINE_EXCEEDED", "local worker registration deadline elapsed",
                                 context=context) from exc
+        _startup_remaining(deadline)
         if register is None:
             raise lost_registration()
         if not isinstance(register, dict) or register.get("kind") != "Register":
@@ -1024,10 +1055,10 @@ class LocalHostEndpoint(_EndpointBase):
         select.select([self._sock], [], [], min(.05, remaining))
 
     def _send_k3(self, kind: str, payload: dict, *, timeout_ms=None, progress=None) -> dict:
-        self.flush_business()
-        envelope = self._k3_envelope(kind, payload)
         deadline = time.monotonic() + min(self._services.policy.control_timeout_ms,
             timeout_ms if timeout_ms is not None else payload.get("deadline_ms", self._services.policy.control_timeout_ms)) / 1000
+        self.flush_business()
+        envelope = self._k3_envelope(kind, payload)
         self._write_process_control(envelope, deadline=deadline)
         while True:
             remaining = deadline - time.monotonic()
@@ -1126,11 +1157,13 @@ class NativeHostEndpoint(LocalHostEndpoint):
         return validate_observed_transport_facts(report.get('transport_facts'),
                                                  physical=report['physical_identity'])
 
-    def prepare(self, assignment: "WorkerAssignment", *, recovery_image=None) -> None:
+    def prepare(self, assignment: "WorkerAssignment", *, deadline_ms, recovery_image=None) -> None:
         from demiflow.execution.hosts.native_provider import allocation_binding_name
 
+        deadline = _startup_deadline(deadline_ms)
         self._connector.offer_lease(self._lease)
-        super().prepare(assignment, recovery_image=recovery_image)
+        super().prepare(assignment, deadline_ms=_startup_remaining(deadline), recovery_image=recovery_image)
+        _startup_remaining(deadline)
         run = self._services.action.context
         deployment, host, host_boot = self._connector.original_host(self._lease.host_id)
         run._native_worker_deployment.authorize_host_launch(run, host, store_id=self._services.store.store_id)
@@ -1140,17 +1173,19 @@ class NativeHostEndpoint(LocalHostEndpoint):
             'run_id': run.ref.run_id, 'attempt': run.attempt, 'fence': run.fence,
             'scope': self._scope_id, 'allocation': self._allocation_id, 'worker_boot': self._boot_id,
         })
+        _startup_remaining(deadline)
 
-    def _open_process_control(self):
+    def _open_process_control(self, *, deadline):
         # The remote host owns the already staged socketpair and its reader.
+        _startup_remaining(deadline)
         if self._scope_id is None:
             raise DataflowError('FENCED', 'native worker control has no admitted scope')
 
     def _operation_deadline(self):
         return time.monotonic() + self._services.policy.control_timeout_ms / 1000
 
-    def _receive_registration(self):
-        deadline = self._operation_deadline()
+    def _receive_registration(self, *, deadline):
+        _startup_remaining(deadline)
         while time.monotonic() < deadline:
             frames = self._read_control(max_messages=1, deadline=deadline)
             if frames is None:

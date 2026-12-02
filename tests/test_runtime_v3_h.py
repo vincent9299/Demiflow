@@ -429,7 +429,7 @@ def doubled_endpoint(cls, services, phase='TERMINATED'):
     ep._state = FakeState()
     ep._manager = services.resources
     ep._model = FakeModel()
-    ep._sock = NS(settimeout=lambda t: None)
+    ep._sock = NS(settimeout=lambda t: None, gettimeout=lambda: None)
     ep._argv = ('x',)
     return ep
 
@@ -681,18 +681,18 @@ def test_h016(monkeypatch):
         ep = doubled_endpoint(HOSTS.LocalHostEndpoint, services)
         assignment = mkassignment()
         calls = []
-        ep._build_launch = lambda a: ({'dataflow_v3': {}}, {'grant_id': 'g', 'scope_id': 'action-1'}, {'sha256': oid('pin')})
+        ep._build_launch = lambda a, **kwargs: ({'dataflow_v3': {}}, {'grant_id': 'g', 'scope_id': 'action-1'}, {'sha256': oid('pin')})
         ep._send_k3 = lambda kind, payload, **options: calls.append(kind) or {}
-        monkeypatch.setattr(B, 'recv_message', lambda sock: {'kind': 'Register'})
+        monkeypatch.setattr(B, 'recv_message', lambda sock, **options: {'kind': 'Register'})
         monkeypatch.setattr(W, 'WorkerProtocolModel', FakeModel)
         monkeypatch.setattr(WORKER_CONTRACT, 'make_worker_control_assignment', lambda *a, **k: {'restore_point': None})
         ep._connector.driver_socks = {'alloc-1': ep._sock}
         with pytest.raises(DataflowError, match='staged'):
-            ep.activate(assignment)
-        ep.prepare(assignment)
+            ep.activate(assignment, deadline_ms=POLICY.control_timeout_ms)
+        ep.prepare(assignment, deadline_ms=POLICY.control_timeout_ms)
         assert ep._connector.staged
         assert ep._manager is services.resources  # one allocator, staged before spawn
-        ep.activate(assignment)
+        ep.activate(assignment, deadline_ms=POLICY.control_timeout_ms)
         assert ep._activated and calls == ['VerifyArtifactAndCapabilities', 'Restore', 'Activate', 'Assign']
         ep2 = doubled_endpoint(HOSTS.LocalHostEndpoint, services)
         ep2._build_launch = ep._build_launch
@@ -700,7 +700,7 @@ def test_h016(monkeypatch):
             raise DataflowError('RESOURCE_INFEASIBLE', 'spawn preparation failed')
         ep2._connector.stage = fail_stage
         with pytest.raises(DataflowError):
-            ep2.prepare(assignment)
+            ep2.prepare(assignment, deadline_ms=POLICY.control_timeout_ms)
         assert not ep2._activated and not ep2._provider.absent_calls
 
 
@@ -790,15 +790,15 @@ def test_h021(monkeypatch):
         monkeypatch.setattr(envs, 'allocation_environment',
             lambda assignment, **kwargs: selected.append(assignment) or {})
         ep._connector.stage_environment = lambda allocation_id, environment: None
-        ep._build_launch = lambda a: ({'dataflow_v3': {}}, {'grant_id': 'g', 'scope_id': 'scope-1'}, {'sha256': oid('pin')})
+        ep._build_launch = lambda a, **kwargs: ({'dataflow_v3': {}}, {'grant_id': 'g', 'scope_id': 'scope-1'}, {'sha256': oid('pin')})
         ep._open_scope = lambda *a: None
         ep._apply = lambda *a: None
         monkeypatch.setattr(WORKER_CONTRACT, 'make_worker_control_assignment', lambda *a, **k: {'restore_point': None})
         assignment = mkassignment()
         ep._send_k3 = lambda kind, payload, **options: ep._connector.handled.append(kind) or {}
         with pytest.raises(DataflowError, match='staged'):
-            ep.activate(assignment)
-        ep.prepare(assignment)
+            ep.activate(assignment, deadline_ms=POLICY.control_timeout_ms)
+        ep.prepare(assignment, deadline_ms=POLICY.control_timeout_ms)
         observed = {'phase':'RUNNING', 'boot_id':ep._boot_id, 'allocation_id':ep._allocation_id,
                     'effective_resources':{'cpu_millis':1000, 'memory_bytes':1048576}}
         selected_binding = [None]
@@ -806,10 +806,10 @@ def test_h021(monkeypatch):
         for invalid in (None, {**observed, 'phase':'PENDING'}, {**observed, 'boot_id':'other'}):
             selected_binding[0] = None if invalid is None else {'spec_hash':oid('resource-spec'), 'observation':invalid}
             with pytest.raises(DataflowError, match='running allocation'):
-                ep.activate(assignment)
+                ep.activate(assignment, deadline_ms=POLICY.control_timeout_ms)
             assert not ep._connector.handled
         selected_binding[0] = {'spec_hash':oid('resource-spec'), 'observation':observed}
-        ep.activate(assignment)
+        ep.activate(assignment, deadline_ms=POLICY.control_timeout_ms)
         assert ep._allocation_envelope == {'schema':'demiflow.allocation_envelope.v2',
             'scratch_bytes':0, 'control_reserved':None, 'allocation_id':ep._allocation_id,
             'spec_hash':oid('resource-spec'), 'cpu_millis':1000, 'memory_bytes':1048576,
@@ -943,7 +943,11 @@ def test_h027(monkeypatch):
         s1 = DRIVER_SERVICES.make_driver_services(action, policy=POLICY, bounds=BIG)
         prog_raw = json.dumps({'name': 'mod'}).encode()
         program_ref = s1.store.put(iter([prog_raw]), max_bytes=1 << 20, media_type='application/json')
-        constants_ref = s1.store.put(iter([json.dumps({'k': 1}).encode()]), max_bytes=1 << 20, media_type='application/json')
+        from demiflow.execution.seal.plan import CONSTANTS_SCHEMA, CONSTANTS_MEDIA
+        constants = {'schema': CONSTANTS_SCHEMA, 'action_id': 'action-a', 'dag_id': oid('dag'),
+                     'constants': {oid('occ'): {'k': 1}}}
+        constants_ref = s1.store.put(iter([json.dumps(constants, sort_keys=True, separators=(',', ':')).encode()]),
+                                    max_bytes=1 << 20, media_type=CONSTANTS_MEDIA)
         placeholder = aref('pin')
         grant_doc = {'run_id': ctx.ref.run_id, 'attempt': ctx.attempt, 'fence': ctx.fence,
                      'plan_revision': 2, 'controller_epoch': ctx.attempt, 'scope_id': 'scope-1'}
@@ -987,7 +991,7 @@ def test_h027(monkeypatch):
             return values
         monkeypatch.setattr(WORKER_SERVICES, 'load_worker_programs', load_programs)
         rs = WORKER_SERVICES.make_runtime_services(assignment, transport=transport, cache=cache)
-        assert rs.store.store_id == 'store-1' and rs.constants == {'k': 1}
+        assert rs.store.store_id == 'store-1' and rs.constants == constants
         occ = hashlib.sha256(b'occ').hexdigest()
         assert occ in rs.programs and rs.programs[occ].digest == program_ref.digest
         assert 'check_grant' in transport.requests

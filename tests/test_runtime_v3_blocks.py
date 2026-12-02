@@ -95,7 +95,7 @@ def test_real_target_rows_and_shuffle_partition_setting(tmp_path):
 def test_repartition_count_is_admitted_before_worker_launch(tmp_path, monkeypatch):
     from demiflow.execution.action_driver.dataflow import DataflowExecution
     launched = []
-    monkeypatch.setattr(DataflowExecution, '_prepare_launch', lambda *args: launched.append(args))
+    monkeypatch.setattr(DataflowExecution, '_prepare_launch', lambda *args, **kwargs: launched.append(args))
     with pytest.raises(DataflowError, match='block count'):
         with RunContext.start(tmp_path/'run'):
             data.range(1).repartition(4097).materialize()

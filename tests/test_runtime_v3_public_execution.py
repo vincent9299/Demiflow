@@ -106,7 +106,7 @@ def test_completed_direct_count_reopens_its_receipt_without_sealing(tmp_path, ch
     with RunContext.resume(ref) as run, _local_execution():
         with monkeypatch.context() as patch:
             patch.setattr(DataflowExecution, '_prepare_launch',
-                          lambda *args: pytest.fail('confirmed aggregate replay launched a Worker'))
+                          lambda *args, **kwargs: pytest.fail('confirmed aggregate replay launched a Worker'))
             stored = materialize()
             try:
                 if change == 'mtime':

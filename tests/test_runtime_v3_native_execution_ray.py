@@ -56,7 +56,7 @@ def test_actual_ray_public_arrow_delivery_preserves_budget_schema_and_completed_
                 assert run.position == 1 and run.journal.execution_action('action-2') is None
                 raise Interrupted()
         launches = []
-        monkeypatch.setattr(DataflowExecution, '_prepare_launch', lambda *args: launches.append(args))
+        monkeypatch.setattr(DataflowExecution, '_prepare_launch', lambda *args, **kwargs: launches.append(args))
         with RunContext.resume(ref) as run:
             actual = consume()
             assert run.journal.execution_commits('action-1') == commits

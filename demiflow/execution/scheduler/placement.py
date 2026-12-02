@@ -807,7 +807,10 @@ class DataflowScheduler:
                                 host_id or self._policy.provider, allocation_id, grant_ref,
                                 json.loads(self.grants[allocation_id])['expires_at_ms'])
             try:
-                prepared = prepare(lease, stage)
+                remaining_ms = int((deadline - time.monotonic()) * 1000)
+                if remaining_ms <= 0:
+                    raise DataflowError('CAPACITY_PENDING', 'Worker preparation exhausted its deadline', retryable=True)
+                prepared = prepare(lease, stage, deadline_ms=remaining_ms)
                 if not isinstance(prepared, WorkerLease) or replace(prepared, grant_ref=grant_ref) != lease:
                     raise DataflowError("INVALID_CONTRACT", "launch preparation changed allocation identity")
             except BaseException:

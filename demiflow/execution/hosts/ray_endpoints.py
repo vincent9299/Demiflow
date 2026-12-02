@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import time
 import sys
-from .endpoints import _EndpointBase
+from .endpoints import _EndpointBase, _startup_deadline, _startup_remaining
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 try:
@@ -284,19 +284,22 @@ class RayHostEndpoint(_EndpointBase):
             pending = actor.receive.remote(frames[0][0])
         ray.get(pending, timeout=self._services.policy.control_timeout_ms / 1000)
 
-    def prepare(self, assignment: "WorkerAssignment", *, recovery_image=None) -> None:
+    def prepare(self, assignment: "WorkerAssignment", *, deadline_ms, recovery_image=None) -> None:
+        deadline = _startup_deadline(deadline_ms)
         if self._assignment is None:
             from demiflow.execution.hosts.environment import allocation_environment
             environment = allocation_environment(assignment, store=self._services.store,
                                                  bounds=self._services.bounds)
+            _startup_remaining(deadline)
             self._connector.stage_environment(self._allocation_id, environment)
         try:
-            super().prepare(assignment, recovery_image=recovery_image)
+            super().prepare(assignment, deadline_ms=_startup_remaining(deadline), recovery_image=recovery_image)
         except BaseException:
             self._connector.abort(self._allocation_id)
             raise
 
-    def activate(self, assignment: "WorkerAssignment") -> None:
+    def activate(self, assignment: "WorkerAssignment", *, deadline_ms) -> None:
+        deadline = _startup_deadline(deadline_ms)
         if self._assignment != assignment:
             raise DataflowError("FENCED", "worker assignment was not staged before allocation")
         binding = self._services.resources.state.read_allocation_identity(self._scope_id, self._allocation_id)
@@ -311,14 +314,15 @@ class RayHostEndpoint(_EndpointBase):
             'spec_hash': binding['spec_hash'], 'cpu_millis': effective['cpu_millis'],
             'memory_bytes': effective['memory_bytes'],
             'resource_directory': str(self._services.action.context.directory / 'worker-cache' / self._allocation_id)}
-        _, grant, manifest_ref = self._build_launch(assignment)
-        self._activate_assignment(assignment, grant, manifest_ref)
+        _, grant, manifest_ref = self._build_launch(assignment, deadline=deadline)
+        self._activate_assignment(assignment, grant, manifest_ref, deadline=deadline)
 
     def _send_k3(self, kind: str, payload: dict, *, timeout_ms=None, progress=None) -> dict:
-        self.flush_business()
-        actor = self._connector._actor(self._allocation_id)
         deadline = time.monotonic() + min(self._services.policy.control_timeout_ms,
             timeout_ms if timeout_ms is not None else payload.get("deadline_ms", self._services.policy.control_timeout_ms)) / 1000
+        self.flush_business()
+        actor = self._connector._actor(self._allocation_id)
+        _startup_remaining(deadline)
         reply_admission = (None if getattr(self, '_control_residency', None) is None else
                            self._control_residency.frame_admission(object()))
         if reply_admission is not None:
@@ -337,6 +341,10 @@ class RayHostEndpoint(_EndpointBase):
                     raise DataflowError('DEADLINE_EXCEEDED', 'Original Ray K3 receive room did not settle')
                 if progress is None and self._pending_pull is None and self._pending_control_bytes is None:
                     raise DataflowError('BUDGET_EXCEEDED', 'Ray K3 response lacks original receive room')
+        if time.monotonic() >= deadline:
+            if reply_admission is not None:
+                reply_admission.drained(0)
+            raise DataflowError('DEADLINE_EXCEEDED', 'Original Ray K3 send deadline elapsed')
         command = actor.handle.remote(self._k3_envelope(kind, payload),
             resource_envelope=getattr(self, '_allocation_envelope', None),
             encoded=reply_admission is not None)
@@ -344,7 +352,10 @@ class RayHostEndpoint(_EndpointBase):
             self.deliver_pending_journal_replies()
             if progress is not None:
                 progress(self, deadline)
-            ready, _ = ray.wait([command], timeout=0.01)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise DataflowError("DEADLINE_EXCEEDED", "Ray worker control command timed out")
+            ready, _ = ray.wait([command], timeout=min(.01, remaining))
             if ready:
                 result = ray.get(command)
                 if reply_admission is not None:

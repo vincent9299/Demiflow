@@ -311,8 +311,8 @@ def observe_execution(*, workers, memory_bytes):
         assert execution._physical.bounds.max_resident_bytes == memory_bytes
         assert execution._physical.policy.max_active_workers == workers
         return value
-    def launch(execution, lease, stage):
-        value = originals[1](execution, lease, stage)
+    def launch(execution, lease, stage, *, deadline_ms):
+        value = originals[1](execution, lease, stage, deadline_ms=deadline_ms)
         assert len(report['launches']) < 2048
         report['launches'].append({'at_ns': time.time_ns(), 'stage': stage.stage_id,
             'allocation_id': lease.allocation_id, 'host_id': lease.host_id,

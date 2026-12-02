@@ -68,11 +68,11 @@ def test_real_small_native_publication_keeps_live_terminal_grant_and_original_re
     assert any(f['status']=='acked' for f in producer_facts)
     assert all('lance' not in f['receipts'] for f in producer_facts)
     launch = DataflowExecution._prepare_launch
-    def unfinished_output_only(execution, lease, stage):
+    def unfinished_output_only(execution, lease, stage, *, deadline_ms):
         nodes = {node.occurrence_id: node for node in execution._graph.nodes}
         assert all(nodes[occ].kernel.kind == 'WriteOp' or nodes[occ].kind == 'terminal'
                    for occ in stage.occurrences), 'confirmed input source restarted'
-        return launch(execution, lease, stage)
+        return launch(execution, lease, stage, deadline_ms=deadline_ms)
     def forbidden(*args, **kwargs):
         pytest.fail('confirmed native publication was prepared or committed again')
     with monkeypatch.context() as patch:
@@ -93,10 +93,10 @@ def test_same_40k_envelope_rejects_a_real_unfit_row_before_native_constructor(tm
     import demiflow.execution.outputs.batch_conversion as conversion
     launch = DataflowExecution._prepare_launch
     launched, constructed = [], []
-    def launching(execution,lease,stage):
+    def launching(execution,lease,stage, *, deadline_ms):
         nodes={n.occurrence_id:n for n in execution._graph.nodes}
         launched.extend(nodes[occ].kind for occ in stage.occurrences)
-        return launch(execution,lease,stage)
+        return launch(execution, lease, stage, deadline_ms=deadline_ms)
     def forbidden(*args,**kwargs):
         constructed.append(True)
         raise AssertionError('native constructor ran before worker workspace rejection')

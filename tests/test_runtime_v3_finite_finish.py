@@ -80,9 +80,9 @@ def test_finite_join_output_checkpoint_restores_exact_prefix_and_multiplicity(tm
                 run_ref=run.ref
                 pipeline(100,10).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert 0 < boundary['emitted'] < 1000
-    def launch(execution, lease, stage):
+    def launch(execution, lease, stage, *, deadline_ms):
         resumed_stages.append(stage.stage_id)
-        return original_launch(execution, lease, stage)
+        return original_launch(execution, lease, stage, deadline_ms=deadline_ms)
     with monkeypatch.context() as patch:
         patch.setattr(DataflowExecution, '_prepare_launch', launch)
         with RunContext.resume(run_ref) as run,_local_execution(workers=4):

@@ -34,7 +34,7 @@ from ..seal.plan import (
     seal_dataflow, stage_dataflow_programs, resolve_execution_constants,
 )
 from demiflow.execution.sources.snapshots import snapshot_source, plan_source_splits
-from demiflow.execution.hosts.endpoints import make_host_endpoint
+from demiflow.execution.hosts.endpoints import make_host_endpoint, _startup_deadline, _startup_remaining
 from ..exchange.dataflow_channels import close_channels
 from ..exchange.deliveries import DeliveryExchange
 from ...planning.dataflow_compile import lower_action
@@ -471,17 +471,21 @@ class DataflowExecution:
             return contribution
         raise DataflowError('CORRUPT_ARTIFACT', 'Parked work lacks its original phase and snapshot evidence')
 
-    def _prepare_launch(self, lease: WorkerLease, stage) -> WorkerLease:
+    def _prepare_launch(self, lease: WorkerLease, stage, *, deadline_ms) -> WorkerLease:
+        deadline = _startup_deadline(deadline_ms)
         grant_bytes = self._scheduler.grants.get(lease.allocation_id)
         if grant_bytes is not None:
             staged = self._store.put(iter((grant_bytes,)), max_bytes=self._bounds.max_control_bytes,
                                      media_type="application/json")
             from dataclasses import replace
             lease = replace(lease, grant_ref=staged)
+        _startup_remaining(deadline)
         endpoint = make_host_endpoint(lease, services=self._services)
         self._services.journal_service.register_worker(lease, stage.occurrences, business_enabled=False)
         try:
-            endpoint.prepare(self._assignment(lease, stage))
+            assignment = self._assignment(lease, stage)
+            endpoint.prepare(assignment, deadline_ms=_startup_remaining(deadline))
+            _startup_remaining(deadline)
         except BaseException as error:
             try:
                 endpoint.discard_prepared()
@@ -491,7 +495,8 @@ class DataflowExecution:
         self._endpoints[lease.allocation_id] = endpoint
         return lease
 
-    def _activate(self, lease: WorkerLease, stage) -> None:
+    def _activate(self, lease: WorkerLease, stage, *, deadline_ms) -> None:
+        deadline = _startup_deadline(deadline_ms)
         endpoint = self._endpoints[lease.allocation_id]
         if endpoint._activated:
             return
@@ -499,7 +504,7 @@ class DataflowExecution:
         journal = self._services.journal_service
         journal.register_worker(lease, stage.occurrences, business_enabled=False, program_loading=True)
         try:
-            endpoint.activate(assignment)
+            endpoint.activate(assignment, deadline_ms=_startup_remaining(deadline))
         finally:
             journal.register_worker(lease, stage.occurrences, business_enabled=False)
         # A successful activation receipt means the original leased worker is
@@ -507,7 +512,8 @@ class DataflowExecution:
         self._active_worker_allocations.add(lease.allocation_id)
         self._peak_active_workers = max(self._peak_active_workers,
                                         len(self._active_worker_allocations))
-        endpoint.transport_endpoint(deadline_ms=self._bounds.timeout_ms)
+        endpoint.transport_endpoint(deadline_ms=_startup_remaining(deadline))
+        _startup_remaining(deadline)
 
     def _probe_restricted_transports(self, ready, *, deadline):
         """Validate original physical pairs before any logical work can start.
@@ -606,7 +612,7 @@ class DataflowExecution:
             self._controller_transport.bind_peer(source, shared_allowed=shared)
             producer.bind_transport(source, destination, shared_allowed=shared, deadline_ms=remaining())
 
-    def _dispatch_work(self, lease, stage, work, *, chunk_frontiers=None):
+    def _dispatch_work(self, lease, stage, work, *, chunk_frontiers=None, startup_deadline=None):
         """Freeze the original recovery input, then authorize one logical work."""
         from ..contracts.dataflow_codec import encode_wire
 
@@ -667,6 +673,8 @@ class DataflowExecution:
         if chunk_frontiers is None:
             from .chunk_domains import capture_frontiers
             chunk_frontiers = capture_frontiers(self) if self._chunk_domains else {}
+        if startup_deadline is not None:
+            _startup_remaining(startup_deadline)
         epoch = self._scheduler.assign_work(lease, work, restore_ref=restore_ref,
                                             chunk_frontiers=chunk_frontiers)
         if work.chunk is not None and restore_ref is not None:
@@ -698,6 +706,8 @@ class DataflowExecution:
         self._done.discard(lease.allocation_id)
         self._idle.discard(lease.allocation_id)
         self._source_done.discard(lease.allocation_id)
+        if startup_deadline is not None:
+            _startup_remaining(startup_deadline)
         endpoint.assign_work(work, assignment_epoch=epoch, restore_ref=restore_ref)
         self._by_partition[work.partition_id] = endpoint
 
@@ -1379,7 +1389,7 @@ class DataflowExecution:
                 work = choice.work
                 stage = next(stage for stage, item in pending if item == work)
                 try:
-                    remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+                    remaining_ms = _startup_remaining(deadline)
                     lease = self._scheduler.place(work, prepare=self._prepare_launch,
                         host_id=hosts[work.operation_id], deadline_ms=remaining_ms,
                         excluded_allocations=tuple(item[0].allocation_id for item in ready))
@@ -1412,13 +1422,13 @@ class DataflowExecution:
         # No logical work (including actor construction) may run before all
         # restricted physical pairs in this original cohort are confirmed.
         for lease, stage, demand in ready:
-            self._activate(lease, stage)
+            self._activate(lease, stage, deadline_ms=_startup_remaining(deadline))
         self._probe_restricted_transports(ready, deadline=deadline)
         source_ready = []
         for lease, stage, demand in ready:
             if self._physical.chunk_policies and not demand.work.source_split_ids:
                 continue  # The same actual physical slot awaits a real ready chunk.
-            self._dispatch_work(lease, stage, demand.work)
+            self._dispatch_work(lease, stage, demand.work, startup_deadline=deadline)
             source_ready.append(demand.work.work_id)
             self._lease_by_operation[demand.operation_id] = lease
         self._await_work_starts(source_ready, deadline=deadline)

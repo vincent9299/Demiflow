@@ -38,7 +38,7 @@ def test_parked_work_can_resume_only_in_its_selected_successor_phase(tmp_path, m
             raise Interrupted()
         return original_retire(execution, image)
 
-    def observe_prepare(execution, lease, stage):
+    def observe_prepare(execution, lease, stage, *, deadline_ms):
         image = execution._restore_image
         partition, = lease.partition_ids
         work_id = compute_whole_work_id(execution._action.action_id,
@@ -59,7 +59,7 @@ def test_parked_work_can_resume_only_in_its_selected_successor_phase(tmp_path, m
                         with pytest.raises(DataflowError, match='selected execution phase'):
                             execution._recovery_contribution(other_stage, other_partition)
                         excluded.append((image.commit_id, other))
-        lease = original_prepare(execution, lease, stage)
+        lease = original_prepare(execution, lease, stage, deadline_ms=deadline_ms)
         assignment = execution._endpoints[lease.allocation_id]._assignment
         assert assignment.restore_refs == (() if contribution is None else contribution.buffers)
         return lease

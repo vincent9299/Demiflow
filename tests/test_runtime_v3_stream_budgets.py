@@ -40,7 +40,7 @@ def test_stream_terminal_uses_original_allocator_and_public_envelope(tmp_path, m
 def test_stream_refuses_an_indivisible_stage_before_upstream_start(tmp_path, monkeypatch):
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     started = []
-    monkeypatch.setattr(DataflowExecution, '_prepare_launch', lambda *args: started.append(args))
+    monkeypatch.setattr(DataflowExecution, '_prepare_launch', lambda *args, **kwargs: started.append(args))
     with pytest.raises(DataflowError, match='resident budget'):
         # Explicit row/batch ceilings: whatever the concurrency, one call needs
         # its input, its output and one waiting row (3 x 32 KiB), more than

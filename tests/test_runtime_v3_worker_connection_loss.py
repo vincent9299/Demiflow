@@ -6,6 +6,7 @@ import json
 import socket
 import struct
 import threading
+import time
 from types import SimpleNamespace as NS
 
 import pytest
@@ -98,7 +99,7 @@ def test_actual_broken_protocol_is_not_relabelled_as_worker_loss(raw, expected, 
             if operation == 'registration':
                 endpoint._allocation_id = 'allocation-before-register'
                 endpoint._boot_id = 'original-boot'
-                endpoint._receive_registration()
+                endpoint._receive_registration(deadline=time.monotonic() + 1)
             else:
                 endpoint.poll(max_events=4, deadline_ms=1000)
     finally:
@@ -118,7 +119,7 @@ def test_registration_transport_loss_is_unknown_and_does_not_activate(reset):
             worker.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
         worker.close()
         with pytest.raises(DataflowError) as error:
-            endpoint._receive_registration()
+            endpoint._receive_registration(deadline=time.monotonic() + 1)
         assert error.value.code == 'UNKNOWN_EFFECT'
         assert dict(error.value.context) == {
             'allocation_id': 'allocation-before-register', 'boot_id': 'original-boot'}
@@ -140,7 +141,7 @@ def test_pre_registration_process_death_retains_its_actual_exit_code():
         endpoint._activated = False
         endpoint._provider = NS(_spawned={endpoint._allocation_id: process})
         with pytest.raises(DataflowError) as error:
-            endpoint._receive_registration()
+            endpoint._receive_registration(deadline=time.monotonic() + 1)
         assert error.value.code == 'UNKNOWN_EFFECT'
         assert error.value.context['worker_exit_code'] == 79
         assert not endpoint._activated and not endpoint._events
@@ -161,7 +162,7 @@ def test_registration_rejects_wrong_frames_without_hiding_protocol_failure(messa
         endpoint._boot_id = 'original-boot'
         send_message(worker, message)
         with pytest.raises(DataflowError) as error:
-            endpoint._receive_registration()
+            endpoint._receive_registration(deadline=time.monotonic() + 1)
         assert error.value.code == 'INTERNAL_PROTOCOL'
     finally:
         driver.close()
@@ -207,13 +208,13 @@ def test_owned_worker_loss_before_registration_preserves_recovery_admission(tmp_
             # cannot register before the kill, independent of host scheduling.
             endpoint._argv = (sys.executable, '-I', '-c', paused)
 
-    def die_before_register(endpoint, assignment):
+    def die_before_register(endpoint, assignment, *, deadline_ms):
         if endpoint._argv[-1] == paused:
             process = endpoint._provider._spawned[endpoint._allocation_id]
             process.kill()
             deaths.append(process.wait(timeout=5))
             actions.append(endpoint._services.action.action_id)
-        activate(endpoint, assignment)
+        activate(endpoint, assignment, deadline_ms=deadline_ms)
 
     with pytest.raises(DataflowError) as error:
         with RunContext.start(tmp_path / 'run') as run, _local_execution(workers=1):
@@ -252,12 +253,12 @@ def test_registration_timeout_is_distinct_from_eof(monkeypatch):
     endpoint._allocation_id = 'allocation-before-register'
     endpoint._boot_id = 'original-boot'
 
-    def expired(sock):
+    def expired(sock, *, deadline):
         raise TimeoutError('socket deadline')
 
     monkeypatch.setattr(bootstrap, 'recv_message', expired)
     with pytest.raises(DataflowError) as error:
-        endpoint._receive_registration()
+        endpoint._receive_registration(deadline=time.monotonic() + 1)
     assert error.value.code == 'DEADLINE_EXCEEDED'
     assert isinstance(error.value.__cause__, TimeoutError)
     assert 'worker_exit_code' not in error.value.context

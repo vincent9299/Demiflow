@@ -353,10 +353,12 @@ def advance(ex, domain_id):
         position = work.chunk.split_ordinal, work.chunk.chunk_ordinal
         entry = selected_state['ready'][position]
         stage = next(stage for stage in ex._physical.stages if stage.stage_id == work.stage_id)
+        from demiflow.execution.hosts.endpoints import _startup_deadline, _startup_remaining
+        startup_deadline = _startup_deadline(ex._policy.control_timeout_ms)
         try:
             host = ex._scheduler.place_hosts([(stage, ready)])[ready.operation_id]
             lease = ex._scheduler.place(ready, prepare=ex._prepare_launch, host_id=host,
-                                        deadline_ms=ex._policy.control_timeout_ms)
+                                        deadline_ms=_startup_remaining(startup_deadline))
         except DataflowError as error:
             if not error.retryable and error.code != 'RESOURCE_INFEASIBLE':
                 raise
@@ -364,12 +366,12 @@ def advance(ex, domain_id):
             # The original phase election may retire an idle incompatible stage.
             # An occupied instance is never rebound to another stage here.
             break
-        ex._activate(lease, stage)
+        ex._activate(lease, stage, deadline_ms=_startup_remaining(startup_deadline))
         endpoint = ex._endpoints[lease.allocation_id]
-        ex._dispatch_work(lease, stage, work, chunk_frontiers=frontiers)
+        ex._dispatch_work(lease, stage, work, chunk_frontiers=frontiers, startup_deadline=startup_deadline)
         selected_state['active'][position] = entry
         del selected_state['ready'][position]
-        ex._await_work_starts((work.work_id,), deadline=time.monotonic() + ex._policy.control_timeout_ms / 1000)
+        ex._await_work_starts((work.work_id,), deadline=startup_deadline)
         epoch = ex._phase_work_assignments[work.work_id][2]
         bind_input(ex, work, lease, epoch)
         endpoint.send_business(dict(kind='resume', publishing=False, observation_rows=0,

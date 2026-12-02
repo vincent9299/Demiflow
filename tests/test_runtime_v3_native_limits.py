@@ -106,7 +106,7 @@ def test_public_native_row_cap_rejects_before_lance_publication(tmp_path):
 
 def test_public_native_rss_cap_rejects_before_any_worker_launch(tmp_path, monkeypatch):
     launches = []
-    monkeypatch.setattr(DataflowExecution, '_prepare_launch', lambda *args: launches.append(args))
+    monkeypatch.setattr(DataflowExecution, '_prepare_launch', lambda *args, **kwargs: launches.append(args))
     with pytest.raises(DataflowError, match='RSS'):
         with RunContext.start(tmp_path/'run'), _local_execution(native_resources={'max_rss_bytes': 1}):
             data.from_items([{'n': 1}]).take_all(max_rows=1_000_000, max_bytes=1024**3)
@@ -146,13 +146,13 @@ def test_resume_retains_native_ceilings_and_original_plan_when_option_omitted(tm
                 _mapped().take_all(max_rows=1_000_000, max_bytes=1024**3)
     original = DataflowExecution._prepare_launch
     observed = []
-    def launch(execution, lease, stage):
+    def launch(execution, lease, stage, *, deadline_ms):
         assert execution._physical.plan_id == sealed[0].plan_id
         assert execution._bounds.max_resident_bytes == 4*1024**2
         assert execution._native_limits['batch_rows'] == 1
         assert execution.services.policy.native_limits['memory_bytes'] == 4*1024**2
         observed.append(execution._bounds)
-        return original(execution, lease, stage)
+        return original(execution, lease, stage, deadline_ms=deadline_ms)
     with RunContext.resume(ref), _local_execution(workers=2):
         with monkeypatch.context() as patch:
             patch.setattr(DataflowExecution, '_prepare_launch', launch)

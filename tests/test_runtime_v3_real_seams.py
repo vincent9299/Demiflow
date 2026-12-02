@@ -357,7 +357,7 @@ def test_real_local_host_verifies_loads_and_activates_map_program(tmp_path):
         lease = ex._scheduler.place(ex._initial_work(stage, stage.partitions[0]),
                                    prepare=ex._prepare_launch, host_id="local")
         endpoint = ex._endpoints[lease.allocation_id]
-        ex._activate(lease, stage)
+        ex._activate(lease, stage, deadline_ms=ex._policy.control_timeout_ms)
         assert endpoint._activated
         endpoint.cancel("activation verification complete", deadline_ms=5000)
 

@@ -170,7 +170,7 @@ def _three_stage_dataset():
 def test_concurrent_profile_must_fit_before_any_upstream_launch(tmp_path, monkeypatch):
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     launches = []
-    monkeypatch.setattr(DataflowExecution, '_prepare_launch', lambda *args: launches.append(args))
+    monkeypatch.setattr(DataflowExecution, '_prepare_launch', lambda *args, **kwargs: launches.append(args))
     with pytest.raises(DataflowError, match='resident budget'):
         # Explicit row/batch ceilings: whatever the concurrency, one call needs
         # its input, its output and one waiting row (3 x 32 KiB), more than
