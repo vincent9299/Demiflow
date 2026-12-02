@@ -94,6 +94,39 @@ def test_decoder_separates_document_and_actual_payload_and_admits_before_parse(m
         frames.decode_document(raw, record_id=rec.record_id, sequence=0, bounds=replace(b, max_resident_bytes=len(raw)+1))
 
 
+@pytest.mark.parametrize('sidecar', [False, True])
+def test_external_record_keeps_original_row_limit_above_document_workspace(monkeypatch, sidecar):
+    from demiflow.execution.contracts.dataflow import ArtifactRef
+    payload = ArtifactRef('b'*64, 32768, 'local', 'original-payload', 'application/octet-stream')
+    material = ArtifactRef('c'*64, 128, 'local', 'original-material', 'application/octet-stream')
+    rec = Record('a'*64, {'offset': 4}, payload, None, payload.size_bytes, 0,
+                 material_refs=(material,) if sidecar else ())
+    b = bounds(max_row_bytes=65536, max_control_bytes=4096, max_resident_bytes=16384)
+    raw = frames.encode_document(rec, b)
+    assert len(raw) < 4096 < b.max_resident_bytes < rec.encoded_bytes < b.max_row_bytes
+    monkeypatch.setattr(record_codec, '_decode_value',
+                        lambda *a, **k: pytest.fail('reference envelope decoded external business data'))
+    # The original full-record entry admits only its small envelope. A later
+    # payload reader still owns the external object's original data grant.
+    assert frames.decode_document(raw, record_id=rec.record_id, sequence=0, bounds=b) == rec
+    assert record_codec._decode_record_document(raw, record_id=rec.record_id, sequence=0,
+        max_bytes=4096, payload_max_bytes=b.max_row_bytes, metadata_max_bytes=b.max_control_bytes) == rec
+    # The legacy omitted optional parameter keeps its original reference path.
+    assert record_codec._decode_record_document(raw, record_id=rec.record_id,
+        sequence=0, max_bytes=len(raw)) == rec
+    with pytest.raises(DataflowError, match='max_row_bytes'):
+        frames.decode_document(raw, record_id=rec.record_id, sequence=0,
+                               bounds=replace(b, max_row_bytes=rec.encoded_bytes-1))
+    with pytest.raises(DataflowError, match='document exceeds'):
+        record_codec._decode_record_document(raw, record_id=rec.record_id, sequence=0,
+            max_bytes=len(raw)-1, payload_max_bytes=b.max_row_bytes)
+    monkeypatch.setattr(record_codec, '_codec_loads',
+                        lambda *a, **k: pytest.fail('reference envelope parsed before admission'))
+    with pytest.raises(DataflowError, match='workspace'):
+        frames.decode_document(raw, record_id=rec.record_id, sequence=0,
+                               bounds=replace(b, max_resident_bytes=1024))
+
+
 def test_real_nonfinal_ack_resume_and_stored_handle_keep_wide_typed_rows(tmp_path, monkeypatch):
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     from demiflow.execution.storage.state_artifacts import StateArtifacts

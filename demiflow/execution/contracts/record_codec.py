@@ -473,7 +473,10 @@ def _decode_record_document(raw, *, record_id, sequence, max_bytes,
         _fail("CORRUPT_ARTIFACT", "record document must carry exactly one payload")
     if type(doc["sp"]) is not dict or type(doc["eb"]) is not int or doc["eb"] < 0:
         _fail("CORRUPT_ARTIFACT", "record document provenance is malformed")
-    payload_limit = max_bytes if payload_max_bytes is None else min(max_bytes, payload_max_bytes)
+    # The already-checked raw envelope can be much smaller than its external
+    # payload. Its document workspace cannot replace the original row limit.
+    # Inline bytes still fit max_bytes above and their own canonical size below.
+    payload_limit = max_bytes if payload_max_bytes is None else payload_max_bytes
     if payload_max_bytes is not None and doc['eb'] > payload_limit:
         _fail('BUDGET_EXCEEDED', 'encoded payload exceeds max_row_bytes bound')
     if metadata_max_bytes is not None:
