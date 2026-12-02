@@ -1185,13 +1185,12 @@ def explain_action(request, *, inputs, bounds, policy):
     return infer_recovery(compiled.graph, (), policy=policy)
 
 
-def validate_stream_plan(plan, *, source=None):
+def validate_run_plan(plan, *, source=None):
     """Validate all declared inputs through the same v3 compiler, without I/O.
 
-    A relational Dataset may have no top-level operations while its PlanInputs
-    contain the stream declaration. Traverse the compiler's actual input ports;
-    neither a second capability table nor an obsolete pull/stream split decides
-    which registered kernels can be composed.
+    Traverse the compiler's actual input ports, including shared relational
+    inputs. Ordinary sources, synchronous maps and lazy writes use the same
+    declarations. No source reader or callable instance is constructed here.
     """
     from demiflow.data import plan as ops
     from demiflow.planning.dataflow_compile import compile_kernel_spec, expand_relational_inputs
@@ -1200,34 +1199,40 @@ def validate_stream_plan(plan, *, source=None):
     from demiflow.data.native_options import validate_stream_native_options
 
     _, bounds = resolve_runtime_policy({}, {}, provider='local')
-    pending, seen = [(source, plan, ())], set()
-    count, edges, streaming = 0, 0, False
+    pending, visiting, depths = [(source, plan, (), None)], set(), {}
+    count, edges = 0, 0
     while pending:
-        current_source, current_plan, path = pending.pop()
+        current_source, current_plan, path, children = pending.pop()
         key = (id(current_source), id(current_plan))
-        if key in seen:
+        if children is not None:
+            depth = 1 + len(current_plan.operations) + max(
+                (depths[(id(item.source), id(item.plan))] for item in children), default=0)
+            if depth > bounds.max_depth:
+                raise DataflowError('BUDGET_EXCEEDED', 'run preflight exceeds depth budget')
+            depths[key] = depth
+            visiting.remove(key)
             continue
-        seen.add(key)
+        if key in depths:
+            continue
+        if key in visiting:
+            raise DataflowError('INVALID_CONTRACT', 'run declaration contains a cycle')
         if not isinstance(current_plan, ops.LogicalPlan):
-            raise TypeError('stream input requires a LogicalPlan')
+            raise TypeError('run input requires a LogicalPlan')
         count += 1 + len(current_plan.operations)
         if count > bounds.max_nodes:
-            raise DataflowError('BUDGET_EXCEEDED', 'stream preflight exceeds node budget')
-        children = list(expand_relational_inputs(current_source, path=path, bounds=bounds))
+            raise DataflowError('BUDGET_EXCEEDED', 'run preflight exceeds node budget')
+        children = expand_relational_inputs(current_source, path=path, bounds=bounds)
+        edges += len(current_plan.operations) + len(children)
+        if edges > bounds.max_edges:
+            raise DataflowError('BUDGET_EXCEEDED', 'run preflight exceeds edge budget')
         for operation in current_plan.operations:
-            streaming |= ops.is_stream_operation(operation)
             validate_stream_native_options(getattr(operation, 'native_options', None))
             if isinstance(operation, (ops.MapOp, ops.BoundMapOp)) and operation.stream_options is not None:
                 operation.stream_options.validate_callable(operation.callable)
             compile_kernel_spec(operation, program_ref=None, bounds=bounds)
-            if edges + len(children) > bounds.max_edges:
-                raise DataflowError('BUDGET_EXCEEDED', 'stream preflight exceeds edge budget')
-        edges += len(children)
-        if edges > bounds.max_edges:
-            raise DataflowError('BUDGET_EXCEEDED', 'stream preflight exceeds edge budget')
-        pending.extend((item.source, item.plan, item.path) for item in children)
-    if not streaming:
-        raise ValueError('stream preflight requires a common map or map_batches declaration')
+        visiting.add(key)
+        pending.append((current_source, current_plan, path, children))
+        pending.extend((item.source, item.plan, item.path, None) for item in children)
 
 
 def iter_declared_operations(source, plan, *, bounds):

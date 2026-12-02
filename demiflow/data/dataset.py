@@ -619,6 +619,8 @@ class Dataset:
         optional finite positive number of seconds without observed progress.
         The result identifies this run/action and each write node's last ACK.
         """
+        from demiflow.planning.dataflow_compile import validate_run_plan
+        validate_run_plan(self._plan, source=self._source)
         return self._executor.execute(_actions.Run(
             self._source, self._plan, on_progress, on_drain, log_every,
             cancellation, stall_timeout, stop_file))
