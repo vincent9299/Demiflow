@@ -24,23 +24,33 @@ def latest_checkpoint_image(journal, directory, action_id, *, max_bytes):
     Returns None when the action has no committed native checkpoint (the caller
     then reports an honest incompatible history rather than fabricating state).
     """
-    try:
-        commits = journal.execution_commits(action_id)
-    except (ValueError, RecoveryContractError):
+    from contextlib import closing
+    fact = None
+    with closing(journal.iter_execution_commits(action_id)) as commits:
+        for current in commits:
+            if current['status'] == 'acked' and type(current['prepared']) is dict:
+                fact = current
+    current = None
+    if fact is None:
         return None
-    acked = [c for c in commits if c.get("status") == "acked" and type(c.get("prepared")) is dict]
-    if not acked:
-        return None
-    fact = max(acked, key=lambda c: c["sequence"])
     states = fact["prepared"].get("state")
     if type(states) is not dict:
         return None
     for ref in states.values():
-        if type(ref) is not dict or not {"path", "sha256", "bytes"} <= set(ref):
+        if type(ref) is not dict or set(ref) not in ({'path', 'sha256', 'bytes'},
+                                                    {'state_id', 'path', 'sha256', 'bytes'}):
             continue
+        if 'state_id' in ref:
+            from demiflow.execution.contracts.recovery_contract import identifier
+            identifier(ref['state_id'])
+            if ref['path'] != 'state/' + ref['sha256'] + '.json':
+                raise DataflowError('CORRUPT_ARTIFACT', 'Original checkpoint state reference escapes its owner')
+            ref = {key: ref[key] for key in ('path', 'sha256', 'bytes')}
         try:
             manifest = _read_carrier(directory, ref, max_bytes=max_bytes)
-        except DataflowError:
+        except DataflowError as error:
+            if error.code in ('BUDGET_EXCEEDED', 'DEADLINE_EXCEEDED'):
+                raise
             continue
         if manifest.get("schema_version") == CHECKPOINT_MANIFEST_SCHEMA:
             return _translate_manifest(manifest, fact)

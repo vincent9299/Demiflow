@@ -97,16 +97,36 @@ class CommitCoordinator:
         adapters from its recorded intent; `_finish` still checks exact identity.
         Other callers retain the fixed sink set supplied for their native scope.
         """
-        # The journal owns the 16-item indexed page and original 16384-commit
-        # bound. Preserve the public list result without retaining two histories.
-        result = []
-        for fact in self.journal.iter_execution_commits(self.action.action_id):
-            if fact["status"] == "pending" or (skip_acked and fact["status"] == "acked"):
-                result.append(fact)
-                continue
-            selected = sinks if select_sinks is None else select_sinks(fact, sinks)
-            result.append(self._finish(fact, selected, acknowledge))
-        return result
+        return list(self.iter_recover(sinks, acknowledge=acknowledge, skip_acked=skip_acked,
+                                      select_sinks=select_sinks))
+
+    def iter_recover(self, sinks, *, acknowledge=None, skip_acked=False, select_sinks=None):
+        """Reconcile one original indexed fact at a time for 13's recovery.
+
+        The public list method above retains its contract. The driver needs
+        only the latest ACK and must not collect every prior prepared document.
+        """
+        facts = self.journal.iter_execution_commits(self.action.action_id)
+        primary = None
+        try:
+            for fact in facts:
+                if fact["status"] == "pending" or (skip_acked and fact["status"] == "acked"):
+                    yield fact
+                    continue
+                selected = sinks if select_sinks is None else select_sinks(fact, sinks)
+                yield self._finish(fact, selected, acknowledge)
+        except BaseException as error:
+            primary = error
+            raise
+        finally:
+            close = getattr(facts, 'close', None)
+            if close is not None:
+                try:
+                    close()
+                except BaseException as cleanup:
+                    if primary is None:
+                        raise
+                    primary.add_note('Original commit reader cleanup failed: ' + str(cleanup))
 
     def inspect_completed(self, fact, sinks, *, inspect_state=True):
         """Read-only verification; never reacquires or uses a former owner lease.

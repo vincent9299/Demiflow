@@ -1687,25 +1687,30 @@ class DataflowCheckpointCoordinator:
         with self._lock:
             self._check_open()
             journal = self._action.context.journal
-            facts = journal.execution_commits(self._action.action_id)
+            from contextlib import closing
+            has_facts = has_v3 = False
+            pending_only = True
             # The native v3 cut proof is the committed state carrier, not the
             # program seal: an unsealed v3 cut still reconciles through the journal.
-            v3_facts = [f for f in facts
-                        if _CUT_STATE_KEY in ((f.get("prepared") or {}).get("state") or {})]
+            with closing(journal.iter_execution_commits(self._action.action_id)) as facts:
+                for current in facts:
+                    has_facts = True
+                    has_v3 |= _CUT_STATE_KEY in ((current.get('prepared') or {}).get('state') or {})
+                    pending_only &= current['status'] == 'pending' and _CUT_STATE_KEY in current['intent']['states']
+            current = None
             sealed = journal.source_binding(self._action.action_id + "-dataflow-sealed")
-            if not v3_facts:
+            if not has_v3:
                 if sealed is not None:
-                    pending_only = bool(facts) and all(f['status'] == 'pending'
-                        and _CUT_STATE_KEY in f['intent']['states'] for f in facts)
+                    pending_only &= has_facts
                     native = journal.source_binding(self._action.action_id + '-native-model-journal')
-                    if pending_only or (not facts and native == {
+                    if pending_only or (not has_facts and native == {
                             'schema': 'demiflow.native_model_journal.v1',
                             'action_id': self._action.action_id}):
                         # No row publication was permitted. Recompute the initial
                         # cut from sealed source positions, reusing confirmed
                         # native responses; unknown requests are checked first.
                         return None
-                    if not facts and initial_replay is not None and initial_replay():
+                    if not has_facts and initial_replay is not None and initial_replay():
                         # D14: the original sealed sources/program restart at zero;
                         # 03 composes the domain's original journal proofs after
                         # its write barriers; none manufactures a parent row cut.
@@ -1715,8 +1720,13 @@ class DataflowCheckpointCoordinator:
                                         "No committed cut with journal proof; cannot recover from files alone")
                 return self._recover_historical(sinks)
             try:
-                facts = self._commit.recover(sinks, acknowledge=None, skip_acked=True,
-                                            select_sinks=self._prepared_sinks)
+                fact = None
+                with closing(self._commit.iter_recover(sinks, acknowledge=None, skip_acked=True,
+                        select_sinks=self._prepared_sinks)) as facts:
+                    for current in facts:
+                        if (current['status'] == 'acked'
+                                and _CUT_STATE_KEY in ((current.get('prepared') or {}).get('state') or {})):
+                            fact = current
             except UnresolvedCommit as exc:
                 from demiflow.execution.contracts.dataflow_errors import DataflowUnresolvedCommit
                 if isinstance(exc, DataflowUnresolvedCommit):
@@ -1727,13 +1737,11 @@ class DataflowCheckpointCoordinator:
             except RecoveryContractError as exc:
                 from demiflow.execution.contracts.dataflow_errors import DataflowRecoveryError
                 raise DataflowRecoveryError("UNKNOWN_EFFECT", str(exc)) from exc
-            acked = [f for f in facts if f["status"] == "acked"
-                     and _CUT_STATE_KEY in ((f.get("prepared") or {}).get("state") or {})]
-            if not acked:
+            current = None
+            if fact is None:
                 # Files without a journal proof are never a recovery authority.
                 raise DataflowError("INCOMPATIBLE_HISTORY",
                                     "No committed cut with journal proof; cannot recover from files alone")
-            fact = max(acked, key=lambda f: f["sequence"])
             carrier = self._read_carrier(fact)
             if type(carrier) is not dict:
                 raise DataflowError('CORRUPT_ARTIFACT', 'Committed cut carrier is not an object')
@@ -1769,12 +1777,18 @@ class DataflowCheckpointCoordinator:
                     raise DataflowError("CORRUPT_ARTIFACT", "Recovered cut participant set differs")
             elif residency.get('schema') in ('demiflow.durable_residency.v1', 'demiflow.durable_residency.v2'):
                 from demiflow.execution.checkpoint.residency import validate_durable_residency as validate_recovered
-                validate_recovered(self._physical, cut, contributions, residency,
-                    facts=acked, artifacts=self._artifacts, current_commit=fact["commit_id"], store=self._store)
+                with closing(journal.iter_execution_commits(self._action.action_id,
+                        through_sequence=fact['sequence'])) as originals:
+                    validate_recovered(self._physical, cut, contributions, residency,
+                        facts=(item for item in originals if item['status'] == 'acked'),
+                        artifacts=self._artifacts, current_commit=fact["commit_id"], store=self._store)
             else:
                 from demiflow.execution.checkpoint.residency import validate_recovered_residency
-                validate_recovered_residency(self._physical, cut, contributions, residency,
-                    facts=acked, artifacts=self._artifacts, current_commit=fact["commit_id"])
+                with closing(journal.iter_execution_commits(self._action.action_id,
+                        through_sequence=fact['sequence'])) as originals:
+                    validate_recovered_residency(self._physical, cut, contributions, residency,
+                        facts=(item for item in originals if item['status'] == 'acked'),
+                        artifacts=self._artifacts, current_commit=fact["commit_id"])
             merged = self._merge_source_vector(contributions)
             if merged != vector:
                 raise DataflowError("SOURCE_CHANGED", "Recovered source vector disagrees with contributions")
