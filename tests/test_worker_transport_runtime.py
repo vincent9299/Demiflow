@@ -345,9 +345,6 @@ def test_real_native_alias_releases_original_input_after_old_work_and_runner_are
         peers[left].bind_peer(endpoints[right], shared_allowed=True)
         peers[right].bind_peer(endpoints[left], shared_allowed=True)
 
-    executor = DataflowWorkerExecutor.__new__(DataflowWorkerExecutor)
-    executor._instance_services = SimpleNamespace(bounds=bounds)
-    executor._identity = _Executor()._identity
     events, released_original = [], threading.Event()
 
     def emit(event):
@@ -355,19 +352,10 @@ def test_real_native_alias_releases_original_input_after_old_work_and_runner_are
         if event.kind == 'ack' and event.payload.get('phase') == 'consumer' and event.payload['released']:
             released_original.set()
 
-    executor._mailbox = SimpleNamespace(send=emit, try_send=lambda event: (emit(event), True)[1])
-    executor._control_lock = threading.RLock()
-    executor._work_condition = threading.Condition(executor._control_lock)
-    executor._cancel_event = threading.Event()
-    executor._transport_dirty = threading.Event()
-    executor._execution_dirty = threading.Event()
-    executor._checkpoint_dirty = threading.Event()
-    executor._storage_dirty = threading.Event()
-    executor._storage_pause = None
-    executor._checkpoint_saver = None
-    executor._service_stop = False
-    executor._pending_work_command = None
-    executor._execution_slots = None
+    executor = DataflowWorkerExecutor(
+        services=SimpleNamespace(bounds=bounds, store=None, assignment=None),
+        mailbox=SimpleNamespace(send=emit, try_send=lambda event: (emit(event), True)[1]))
+    executor._identity = _Executor()._identity
     executor._peer = middle
     executor._work_binding = None
     executor._pump_execution_control = lambda: None
@@ -533,8 +521,14 @@ def test_old_or_paused_producer_local_delivery_only_enqueues_on_control_thread(c
     from collections import deque
     from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
     pending_local = deque()
-    executor._runner = SimpleNamespace(_paused=not changed_work, _sealed_cut=None, _inputs_sealed=False,
-        _condition=threading.Condition(), _queue=pending_local, receive=pending_local.append, e=executor)
+    executor._runner = runner = WorkerGraphRunner.__new__(WorkerGraphRunner)
+    runner._paused, runner._sealed_cut, runner._inputs_sealed = not changed_work, None, False
+    runner._condition, runner._queue, runner.e = threading.Condition(), pending_local, executor
+    runner._queue_metadata_bytes = 0
+    def receive(command):
+        pending_local.append(command)
+        runner._queue_metadata_bytes += runner._queued_command_bytes(command)
+    runner.receive = receive
     executor._transport = manager = WorkerTransport(executor, producer)
     original_runner = _Runner()
     value = {'value': 7}
@@ -680,6 +674,7 @@ def test_credit_wait_moves_original_delivery_past_inputs_without_entering_busine
     second = {'kind': 'deliver_local', 'delivery_id': 'published-b'}
     tail = {'kind': 'edge_eoi', 'edge_id': 'original'}
     runner._queue = deque([earlier, first, later, second, tail])
+    runner._queue_metadata_bytes = sum(runner._queued_command_bytes(command) for command in runner._queue)
     delivered = []
     runner.e = SimpleNamespace(_deliver_local=lambda command, *, direct:
                               delivered.append((command, direct)))
