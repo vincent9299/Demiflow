@@ -141,7 +141,7 @@ def test_sixteen_media_eight_partitions_one_physical_model(
                                consumers=list(edge.consumer_partitions)) for edge in physical.exchanges]}
         save()
         source_stages = [stage for stage in physical.stages if set(stage.occurrences) & set(graph.sources)]
-        assert sum(len(stage.partitions) for stage in source_stages) == 8, evidence['plan']
+        evidence['source_partitions'] = sum(len(stage.partitions) for stage in source_stages)
         cpu = next(stage.stage_id for stage in physical.stages
                    if any(kinds[occ] == 'MapOp' for occ in stage.occurrences))
         gpu = next(stage.stage_id for stage in physical.stages
@@ -183,6 +183,14 @@ def test_sixteen_media_eight_partitions_one_physical_model(
                                for line in nvml.splitlines()), nvml
                     evidence['active_cuda_process'] = {'pid': process['pid'], 'nvml': nvml,
                                                        'devices': device_pool('local').snapshot()}
+                    active, = evidence['active_cuda_process']['devices']['active']
+                    assert [item['device_id'] for item in active['devices']] == [selected['uuid']]
+                    allocation = Path(os.environ['DEMIFLOW_RESOURCE_ROOT']) / 'capacity/allocations' / (
+                        active['allocation_id'] + '.json')
+                    original = json.loads(allocation.read_text())
+                    assert original['state'] != 'RELEASED'
+                    assert original['effective']['memory_bytes'] >= evidence['service_rss']
+                    evidence['active_cuda_process']['original_memory_allocation'] = original
                     return
         except BaseException as exc:
             monitor_errors.append(repr(exc))
@@ -243,6 +251,9 @@ def test_sixteen_media_eight_partitions_one_physical_model(
                    for sample in evidence['charged_samples'])
         evidence['released'] = _released(fixture)
         evidence['compute_apps_after'] = _smi('pid,gpu_uuid,used_gpu_memory', 'compute-apps')
+        # Keep the exact layout gate, but collect the independent output,
+        # residency and physical-exit evidence before reporting a layout gap.
+        assert evidence['source_partitions'] == 8, evidence['plan']
     except BaseException as exc:
         failure = repr(exc)
         raise
