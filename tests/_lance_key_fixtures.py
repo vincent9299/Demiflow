@@ -68,5 +68,7 @@ if 'DEMIFLOW_WORKER_CONTROL_FD' in os.environ:
     join_spool.join_pairs = observed_pairs
 '''.replace('LOG_PATH', repr(str(path))).replace('FAIL_RELATION', repr(fail_relation))
     (directory / 'sitecustomize.py').write_text(script)
-    monkeypatch.setenv('PYTHONPATH', str(directory) + os.pathsep + os.environ.get('PYTHONPATH', ''))
+    test_root = Path(__file__).resolve().parent
+    monkeypatch.setenv('PYTHONPATH', os.pathsep.join((str(directory), str(test_root.parent),
+        str(test_root), os.environ.get('PYTHONPATH', ''))))
     return path

@@ -50,5 +50,7 @@ if 'DEMIFLOW_WORKER_CONTROL_FD' in os.environ:
     ordering._write_run = observed_write
 '''.replace('LOG_PATH', repr(str(path)))
     (directory / 'sitecustomize.py').write_text(script)
-    monkeypatch.setenv('PYTHONPATH', str(directory) + os.pathsep + os.environ.get('PYTHONPATH', ''))
+    test_root = Path(__file__).resolve().parent
+    monkeypatch.setenv('PYTHONPATH', os.pathsep.join((str(directory), str(test_root.parent),
+        str(test_root), os.environ.get('PYTHONPATH', ''))))
     return path

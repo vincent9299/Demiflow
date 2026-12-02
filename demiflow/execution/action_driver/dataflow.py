@@ -2881,17 +2881,25 @@ class DataflowExecution:
         durable = self._durable_residency
         if self._publication_stopping:
             return
-        if (phase_drained and any(key not in getattr(image, 'completed_work', {})
-                for key in self._phase_work_assignments)):
+        if self._stopping and self._publication_resumed and not image.cut.final:
+            # A user may have received a newer prefix while this older cut was
+            # publishing. Its ACK cannot complete that later demand. Align the
+            # still-live owners once more and commit the actual delivered cut.
             self._cut = None
             self._contributions.clear()
             self._checkpoint_requested = True
             self._pause_active_workers()
             return
-        if self._stopping and self._publication_resumed and not image.cut.final:
-            # A user may have received a newer prefix while this older cut was
-            # publishing. Its ACK cannot complete that later demand. Align the
-            # still-live owners once more and commit the actual delivered cut.
+        if self._stopping:
+            # A satisfied demand commits its actual consumed prefix. Finite
+            # kernels can have stopped with an unread tail, so they need not
+            # produce natural whole-work completion. Requiring that proof here
+            # would recut the same paused prefix forever. The image remains
+            # non-final; ordinary action cleanup still drains its live owners.
+            self._set_result(image)
+            return
+        if (phase_drained and any(key not in getattr(image, 'completed_work', {})
+                for key in self._phase_work_assignments)):
             self._cut = None
             self._contributions.clear()
             self._checkpoint_requested = True

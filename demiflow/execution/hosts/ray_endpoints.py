@@ -171,7 +171,7 @@ class RayHostEndpoint(_EndpointBase):
             from demiflow.execution.contracts.control_memory import owned_control_memory
             retained = owned_control_memory(response,
                 maximum=residency.budget.capacity_bytes, unique=True)
-            hold.shrink_to(min(hold.size, retained))
+            hold.shrink_to(retained)
             if not residency.budget.transfer(hold, lane='control', size=hold.size):
                 raise DataflowError('UNKNOWN_EFFECT', 'Original transport result has no retained control room')
         return result
