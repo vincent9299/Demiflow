@@ -5,8 +5,6 @@ Cloudpickle's dynamic class state omits the type's qualified name on Python
 whitelist. Only the already serialized exception class state is augmented;
 failure messages remain data-only and never select an import or a constructor.
 """
-from tempfile import TemporaryFile
-
 import cloudpickle
 
 
@@ -28,23 +26,37 @@ class ProgramPickler(cloudpickle.CloudPickler):
 
 
 
-def stage_payload(value, *, store, media_type, allow_live=False,
+def stage_payload(value, *, store, media_type, bounds, allow_live=False,
                   serialization_error="Program carries a live handle (connection/lock/FD); "
                                       "task/process scope requires a serializable declaration"):
-    """Serialize once. Store limits apply to actual bytes written."""
+    """Serialize once into original charged scratch, then publish its stream."""
     from demiflow.execution.contracts.dataflow_errors import DataflowError
-    with TemporaryFile() as stream:
+    from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+    from demiflow.resources.contracts import ResourceError
+    window = min(65536, bounds.max_resident_bytes)
+    with store.scratch(max_bytes=bounds.max_spill_bytes, max_io_bytes=window) as scratch:
+        class Writer:
+            def write(self, raw):
+                # Pickler owns raw already. Bound each extra I/O copy without
+                # retaining another complete serialized program in memory.
+                view = memoryview(raw)
+                for start in range(0, len(view), window):
+                    part = raw if type(raw) is bytes and len(raw) <= window else bytes(view[start:start + window])
+                    scratch.append(part)
+                return len(view)
         try:
-            ProgramPickler(stream).dump(value)
-        except (OSError, MemoryError, DataflowError):
+            ProgramPickler(Writer()).dump(value)
+        except (OSError, MemoryError, DataflowError, ResourceError, RecoveryContractError):
             raise
         except Exception as exc:
             if allow_live:
                 return None
             raise DataflowError("INVALID_CONTRACT", serialization_error + ": " + str(exc)) from exc
-        size = stream.tell()
-        stream.seek(0)
-        return store.put(iter(lambda: stream.read(65536), b""), max_bytes=size, media_type=media_type)
+        chunks = (scratch.read_at(offset, min(window, scratch.size - offset))
+                  for offset in range(0, scratch.size, window))
+        # Both physical copies remain charged until the original scratch
+        # context has actually closed and settled its inode.
+        return store.put(chunks, max_bytes=scratch.size, media_type=media_type)
 
 
 def load_payload(chunks, *, store, payload_ref, bounds):

@@ -218,7 +218,8 @@ def _stage_one_program(declaration: ProgramDeclaration, *, store, bounds: Bounds
         manifest['shared_sources'] = {'refs': shared_sources, 'imports': imports}
     else:
         payload_ref = None if force_live else stage_payload(
-            value, store=store, media_type=PAYLOAD_MEDIA, allow_live=live_binding is not None)
+            value, store=store, media_type=PAYLOAD_MEDIA, bounds=bounds,
+            allow_live=live_binding is not None)
     if payload_ref is None:
         from demiflow.execution.seal.thread_programs import marker
         manifest['thread_attempt'] = marker(declaration.occurrence_id, code_identity)
@@ -267,7 +268,7 @@ def stage_dataflow_programs(compiled: CompiledDataflow, *, action: RunAction,
             if len(sources) > MAX_SOURCES:
                 raise DataflowError('BUDGET_EXCEEDED', 'Shared actor business imports exceed original source budget')
         members = tuple(_program_value(declarations[o]) for o in binding['members'])
-        payload_ref = stage_payload(members, store=store, media_type=PAYLOAD_MEDIA,
+        payload_ref = stage_payload(members, store=store, media_type=PAYLOAD_MEDIA, bounds=bounds,
             serialization_error='Shared actor requires a serializable recoverable declaration')
         shared_payloads[binding['owner']] = (payload_ref, binding,
             stage_sources(sources, store=store), source_identity(sources))
@@ -520,28 +521,41 @@ def _generate_constants(graph: DataflowGraph) -> dict:
     return constants
 
 
-def resolve_execution_constants(graph: DataflowGraph, *, action: RunAction, store, policy=None,
+def resolve_execution_constants(graph: DataflowGraph, *, action: RunAction, store, bounds: Bounds, policy=None,
                                 column_bindings=None) -> ArtifactRef:
     if not isinstance(graph, DataflowGraph):
         raise DataflowError("INVALID_CONTRACT", "resolve_execution_constants requires a DataflowGraph")
     if not isinstance(action, RunAction):
         raise DataflowError("INVALID_CONTRACT", "Run constants require a driver RunAction")
+    if graph.action_id != action.action_id:
+        raise DataflowError("INVALID_CONTRACT", "Constants graph belongs to a different action")
     journal = action.context.journal
     key = action.action_id + _CONSTANTS_KEY
     existing = journal.source_binding(key)
     if existing is not None:
         # Recovery reads the original constants; never re-generate seed=None.
-        return artifact_reference_from_fields(existing)
+        ref = artifact_reference_from_fields(existing)
+        _verify_constants_graph(read_execution_constants(ref, store=store, bounds=bounds), graph)
+        return ref
     constants = _generate_constants(graph)
-    for occurrence, binding in (column_bindings or {}).items():
-        constants.setdefault(occurrence, {}).update(binding)
-
-    for occurrence, value in service_constants(graph, policy=policy).items():
-        constants.setdefault(occurrence, {}).update(value)
+    nodes = {node.occurrence_id: node for node in (*graph.nodes, *graph.jobs)}
+    for bindings in (column_bindings if column_bindings is not None else {},
+                     service_constants(graph, policy=policy)):
+        if not isinstance(bindings, Mapping):
+            raise DataflowError("INVALID_CONTRACT", "Constant bindings must map original graph occurrences")
+        for occurrence, binding in bindings.items():
+            if occurrence not in nodes or not isinstance(binding, Mapping):
+                raise DataflowError("INVALID_CONTRACT", "Constant binding is absent from the original graph")
+            values = constants.setdefault(occurrence, {})
+            for name, value in binding.items():
+                if type(name) is not str or name in _SEED_KEYS or name in values:
+                    raise DataflowError("INVALID_CONTRACT", "Constant binding conflicts with an original field")
+                values[name] = value
+    maximum = min(bounds.max_control_bytes, bounds.max_state_bytes, action.context.limits["max_state_bytes"])
     raw = document({"schema": CONSTANTS_SCHEMA, "action_id": action.action_id,
                     "dag_id": graph.dag_id, "constants": constants},
-                   action.context.limits["max_state_bytes"])
-    ref = store.put(iter([raw]), max_bytes=action.context.limits["max_state_bytes"],
+                   maximum)
+    ref = store.put(iter([raw]), max_bytes=maximum,
                     media_type=CONSTANTS_MEDIA)
     journal.bind_source(action.context.fence, key, artifact_reference_fields(ref))
     return ref
@@ -905,6 +919,7 @@ def _verify_sealed_membership(sealed, action_id, graph, physical, store, bounds)
     programs = tuple(node.program_ref for node in (*graph.nodes, *graph.jobs) if node.program_ref is not None)
     if programs != sealed.programs or physical.constants_ref != sealed.constants_ref:
         raise DataflowError("CORRUPT_ARTIFACT", "Sealed program/constants membership differs")
+    _verify_constants_graph(read_execution_constants(sealed.constants_ref, store=store, bounds=bounds), graph)
     if tuple(s.manifest_ref for s in physical.sources if s.manifest_ref is not None) != sealed.source_refs:
         raise DataflowError("CORRUPT_ARTIFACT", "Sealed source membership differs")
     pin = _read_json(store, sealed.code_pin_ref, max_bytes=bounds.max_control_bytes,
@@ -987,11 +1002,24 @@ def load_native_execution(run, action_id, *, execution_id):
 
 
 def read_execution_constants(ref: "ArtifactRef", *, store: RunArtifactStore, bounds: Bounds) -> dict:
-    raw = b"".join(store.read(ref, max_bytes=bounds.max_control_bytes))
-    value = json.loads(raw)
-    if type(value) is not dict:
-        raise DataflowError("INVALID_CONTRACT", "runtime constants must be a JSON object")
+    value = _read_json(store, ref, max_bytes=min(bounds.max_control_bytes, bounds.max_state_bytes),
+                      media_type=CONSTANTS_MEDIA)
+    if (type(value) is not dict or set(value) != {"schema", "action_id", "dag_id", "constants"}
+            or value["schema"] != CONSTANTS_SCHEMA or type(value["constants"]) is not dict
+            or any(type(fields) is not dict for fields in value["constants"].values())):
+        raise DataflowError("INVALID_CONTRACT", "Invalid sealed runtime constants")
+    try:
+        for key in (value["action_id"], value["dag_id"], *value["constants"]):
+            identifier(key)
+    except RecoveryContractError as exc:
+        raise DataflowError("INVALID_CONTRACT", "Invalid runtime constants identity") from exc
     return value
+
+
+def _verify_constants_graph(value, graph):
+    if (value["action_id"] != graph.action_id or value["dag_id"] != graph.dag_id
+            or not set(value["constants"]) <= {node.occurrence_id for node in (*graph.nodes, *graph.jobs)}):
+        raise DataflowError("CORRUPT_ARTIFACT", "Constants differ from their original graph identity or membership")
 
 class _VerifiedPrograms(dict):
     """Programs and policy returned from the same authenticated sealed plan."""
@@ -1097,9 +1125,9 @@ def sealed_service_placements(graph, physical, *, store):
     occurrences = {n.occurrence_id: n for n in graph.nodes if n.kernel.configuration.get(MANAGED_HTTP_DEVICES_FIELD)}
     if not occurrences:
         return None
-    raw = b''.join(store.read(physical.constants_ref, max_bytes=physical.bounds.max_state_bytes))
-    constants = json.loads(raw)
-    if constants.get('dag_id') != graph.dag_id or physical.dag_id != graph.dag_id:
+    constants = read_execution_constants(physical.constants_ref, store=store, bounds=physical.bounds)
+    _verify_constants_graph(constants, graph)
+    if physical.dag_id != graph.dag_id:
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Managed service placement differs from the sealed graph')
     inventory_digest = identity(deployment_inventory())
     placements = {}
