@@ -363,3 +363,41 @@ def test_actual_process_terminal_partial_read_and_error_release_workers(tmp_path
     else:
         execute()
     assert executions and all(not e._endpoints and not e._active_worker_allocations for e in executions)
+
+
+def test_received_control_frame_stays_owned_until_decode_room_returns(tmp_path):
+    from demiflow.execution.action_driver.control_residency import DriverControlResidency, _RETAINED_FIELDS
+    from demiflow.execution.contracts.dataflow_codec import encode_wire, decode_wire
+    from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES
+    from demiflow.execution.scheduler.driver_control import bind_run_control
+    from test_runtime_v3_journal_wakeup import service_env, event
+    with service_env(tmp_path) as env:
+        budget = bind_run_control(env.run, capacity_bytes=1 << 20, raw_window_bytes=65536)
+        execution = NS(_action=env.action, _polled_events=deque(),
+                       **{field: {} for field in _RETAINED_FIELDS})
+        owner = DriverControlResidency(execution, budget)
+        admission = owner.frame_admission(object())
+        original = event(env, 1)
+        raw = encode_wire(original, type_name='WorkerEvent', bounds=env.bounds)
+        blocker = None
+        try:
+            assert admission.reserve_pull(MAX_DOCUMENT_BYTES)
+            admission.drained(len(raw))
+            raw_hold = next(iter(owner._raw.values()))
+            blocker = owner.acquire(budget.available('ingress'))
+            assert blocker is not None
+            decode = lambda value: decode_wire(value, type_name='WorkerEvent', bounds=env.bounds)
+            assert admission.decode_event(raw, decode, defer=True) is None
+            assert not raw_hold.released and not owner._events and not owner._auxiliary
+            blocker.release()
+            received = admission.decode_event(raw, decode, defer=True)
+            assert received == original and id(received) in owner._events
+            del raw
+            admission.drained(0)
+            assert raw_hold.released
+            owner.discard_event(received)
+        finally:
+            if blocker is not None and not blocker.released:
+                blocker.release()
+            owner.close()
+        assert not any(budget.usage().values())

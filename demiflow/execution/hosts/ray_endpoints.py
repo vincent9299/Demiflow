@@ -223,6 +223,10 @@ class RayHostEndpoint(_EndpointBase):
             if type(events) is not bytes or len(events) > MAX_DOCUMENT_BYTES:
                 raise DataflowError('INVALID_CONTRACT', 'Ray control pull exceeded its aggregate raw reservation')
             self._pending_control_bytes = (events, 0, self._pull_limit)
+            # ray.get has returned its actual bounded bytes. The irreversible
+            # pull's maximum no longer coexists as another receive allocation.
+            del pending
+            self._frame_admission.drained(len(events))
             return self._decode_control_pull(limit)
         if type(events) not in (tuple, list) or len(events) > self._pull_limit:
             raise DataflowError('INVALID_CONTRACT', 'Ray mailbox exceeded its requested event credit')
@@ -240,9 +244,12 @@ class RayHostEndpoint(_EndpointBase):
             if size < 1 or offset + 4 + size > len(events) or remaining < 1:
                 raise DataflowError('INVALID_CONTRACT', 'Ray control frame exceeds its original event credit')
             raw = events[offset + 4:offset + 4 + size]
-            decoded.append(self._frame_admission.decode_event(raw,
-                lambda value: decode_wire(value, type_name='WorkerEvent', bounds=self._services.bounds)))
+            event = self._frame_admission.decode_event(raw,
+                lambda value: decode_wire(value, type_name='WorkerEvent', bounds=self._services.bounds), defer=True)
             del raw
+            if event is None:
+                break  # Temporary occupancy; leave the exact frame and offset.
+            decoded.append(event)
             offset += 4 + size
             remaining -= 1
             self._pending_control_bytes = (events, offset, remaining)

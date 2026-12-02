@@ -416,6 +416,30 @@ def test_mixed_residency_waits_for_memory_peer_but_rejects_durable_expansion(gra
         assert commits[0].source_vector[0].end_of_input
 
 
+def test_co_resident_expansion_uses_the_original_single_row_credit(graph_environment):
+    from demiflow.data.plan import FlatMapOp
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
+    directory = graph_environment
+    spec = _spec(directory)
+    spec['prefetch_slots'] = 1
+    spec['targets'][0]['plan'] = LogicalPlan((FlatMapOp(CallableSpec.create(_expand_pair)),))
+    with RunContext.start(directory/'run', limits={'memory_bytes':128*1024**2,
+            'max_row_bytes':4096,'max_batch_bytes':16384,'max_state_bytes':2*1024**2,
+            'timeout_s':60,'checkpoint_interval_ms':60000}) as run:
+        with run.action({'kind':'materialize','source':{'fixture':'co-resident-graph-expansion'}}) as action:
+            result = LocalDatasetExecutor(workers=3).materialize_graph(spec)
+            action.complete({'kind':'graph-materialized'})
+        bundle = load_execution_plan(run.directory, action.action_id)
+        assert run.journal.execution_commits(action.action_id)[-1]['status'] == 'acked'
+    assert result['egress_rows'] == 3 and result['target_rows'] == {'left':6, 'right':3}
+    physical, graph = bundle['physical'], bundle['graph']
+    expanding = {node.occurrence_id for node in graph.nodes if node.kernel.kind == 'FlatMapOp'}
+    outgoing = {edge.edge_id for edge in graph.edges if edge.producer in expanding}
+    edges = [edge for edge in physical.exchanges if edge.edge_id in outgoing]
+    assert edges and all(edge.mode == 'memory_incremental' and edge.credit_rows == 1 for edge in edges)
+    assert physical.policy.max_active_workers == 3
+
+
 def test_source_credit_pause_drains_pending_memory_before_original_cut(graph_environment, monkeypatch):
     from demiflow.execution.action_driver.dataflow import DataflowExecution
     from demiflow.execution.seal.sealed_plans import load_execution_plan

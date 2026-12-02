@@ -344,9 +344,11 @@ class _FrameAdmission:
         del self.owner._auxiliary[id(hold)]
         return value
 
-    def decode_event(self, raw, decode):
+    def decode_event(self, raw, decode, *, defer=False):
         hold = self.acquire(raw)
         if hold is None:
+            if defer:
+                return None  # The carrier retains its original raw frame.
             raise DataflowError('BUDGET_EXCEEDED', 'Original worker event has no decode room')
         self.owner._auxiliary[id(hold)] = hold
         event = decode(raw)

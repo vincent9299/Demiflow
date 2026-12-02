@@ -1619,46 +1619,24 @@ class DataflowExecution:
         if not draining:
             self._deliver_request_share_notices(max_events)
             self._deliver_execution_share_notices(max_events)
-        # A destructive endpoint poll transfers ownership to the driver. Keep
-        # unread RPCs through backpressure and a sibling failure in this batch.
+        # Destructive reads transfer ownership to this original deque. Process
+        # each admitted receive before asking another endpoint to decode: the
+        # raw, decode and handler peaks must not all accumulate across workers.
         events = self._polled_events
         from demiflow.execution.contracts.dataflow_kinds import REQUEST_SHARE_EVENTS
-        # Retrying a full data lane must not suppress polling the other
-        # original connections that carry its consumer/release receipts.
-        # Keep the same per-endpoint event window as an ordinary poll batch;
-        # deferred data never creates an unbounded driver queue.
-        queued = {}
-        for event in events:
-            queued[event.allocation_id] = queued.get(event.allocation_id, 0) + 1
-        for allocation_id, endpoint in self._endpoints.items():
-            room = max_events - queued.get(allocation_id, 0)
-            if room <= 0:
-                continue
-            remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
-            try:
-                spoofed = False
-                for event in endpoint.poll(max_events=room, deadline_ms=remaining_ms):
-                    if event.kind in REQUEST_SHARE_EVENTS | EXECUTION_SHARE_EVENTS and event.allocation_id != allocation_id:
-                        spoofed = True
-                    else:
-                        events.append(event)
-                if spoofed:
-                    raise DataflowError('FENCED', 'Worker request shares came from a different allocation connection')
-            except Exception:
-                if not draining:
-                    raise
-            if time.monotonic() >= deadline:
-                break
-        self._pending_events = len(events)
         from demiflow.execution.hosts.endpoints import batch_business_commands
         from contextlib import nullcontext
-        commands = nullcontext() if draining else batch_business_commands(self._endpoints.values())
-        self._update_checkpoint_wait_clock()
-        with commands:
-            blocked = set()
-            ordered = {'data', 'terminal', 'eoi', 'idle', 'chunk_ready', 'work_finished', 'work_released',
-                       'cut', 'checkpoint_captured', 'checkpoint_saved', 'checkpoint_gap_saved', 'checkpoint_completed',
-                       'checkpoint_storage_quiesced', 'checkpoint_storage_resumed'}
+        received = {}
+        for event in events:
+            received[event.allocation_id] = received.get(event.allocation_id, 0) + 1
+        processed = 0
+        blocked = set()
+        ordered = {'data', 'terminal', 'eoi', 'idle', 'chunk_ready', 'work_finished', 'work_released',
+                   'cut', 'checkpoint_captured', 'checkpoint_saved', 'checkpoint_gap_saved', 'checkpoint_completed',
+                   'checkpoint_storage_quiesced', 'checkpoint_storage_resumed'}
+
+        def dispatch_received():
+            nonlocal processed
             for _ in range(len(events)):
                 event = events.popleft()
                 owner = event.allocation_id, getattr(event, 'work_id', None), getattr(event, 'assignment_epoch', None)
@@ -1684,10 +1662,11 @@ class DataflowExecution:
                     if (self._control_residency is not None
                         and (event.kind in EXECUTION_SHARE_EVENTS or event.kind not in JOURNAL_EVENT_KINDS)):
                         self._control_residency.finish_event(event)
+                    processed += 1
                 except DataflowError as exc:
-                    if event.kind in {'data', 'terminal', 'chunk_ready', 'work_finished', 'work_released'} and exc.code == 'CAPACITY_PENDING' and exc.retryable:
+                    if event.kind in {'data', 'terminal', 'eoi', 'chunk_ready', 'work_finished', 'work_released'} and exc.code == 'CAPACITY_PENDING' and exc.retryable:
                         events.append(event)
-                        if event.kind in {'data', 'terminal', 'chunk_ready', 'work_finished'}:
+                        if event.kind in {'data', 'terminal', 'eoi', 'chunk_ready', 'work_finished'}:
                             blocked.add(owner)
                     elif not draining:
                         raise
@@ -1698,10 +1677,59 @@ class DataflowExecution:
                         raise
                     if self._control_residency is not None:
                         self._control_residency.discard_event(event)
+
         self._update_checkpoint_wait_clock()
-        processed = self._pending_events - len(events)
+        commands = nullcontext() if draining else batch_business_commands(self._endpoints.values())
+        with commands:
+            dispatch_received()
+            first = True
+            progress = True
+            while first or (progress and time.monotonic() < deadline):
+                first, progress = False, False
+                for allocation_id, endpoint in self._endpoints.items():
+                    room = max_events - received.get(allocation_id, 0)
+                    if room <= 0:
+                        continue
+                    remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+                    try:
+                        spoofed = False
+                        batch = endpoint.poll(max_events=room, deadline_ms=remaining_ms)
+                        for event in batch:
+                            if event.kind in REQUEST_SHARE_EVENTS | EXECUTION_SHARE_EVENTS and event.allocation_id != allocation_id:
+                                spoofed = True
+                            else:
+                                events.append(event)
+                        received[allocation_id] = received.get(allocation_id, 0) + len(batch)
+                        progress = progress or bool(batch)
+                        if spoofed:
+                            raise DataflowError('FENCED', 'Worker request shares came from a different allocation connection')
+                    except Exception:
+                        if not draining:
+                            raise
+                    self._pending_events = len(events)
+                    dispatch_received()
+                    if time.monotonic() >= deadline:
+                        break
+        self._update_checkpoint_wait_clock()
         self._pending_events = len(events)
         return processed, tuple(delivered)
+
+    def _require_eoi_receivers_started(self, payload):
+        """Keep an original tail event before ledger mutation during startup."""
+        scope = payload.get('scope')
+        if scope not in {'edge', 'finite', 'input_satisfied', 'output_stopped'}:
+            return
+        spec = next((edge for edge in self._physical.exchanges
+                     if edge.edge_id == payload.get('edge_id')), None)
+        if spec is None:
+            return  # The original handler validates internal/unknown edges.
+        partitions = ((payload.get('target_partition'),) if scope == 'edge' else
+                      spec.producer_partitions if scope == 'input_satisfied' else spec.consumer_partitions)
+        for partition in partitions:
+            target = self._by_partition.get(partition)
+            if target is not None and target._work_binding is not None and not target._work_started:
+                raise DataflowError('CAPACITY_PENDING',
+                    'Original input tail awaits its assigned receiver startup', retryable=True)
 
     def _handle_execution_control(self, event):
         """Route authenticated control to 07 without a second journal authority."""
@@ -2056,6 +2084,7 @@ class DataflowExecution:
             else:
                 raise DataflowError('INVALID_CONTRACT', 'unknown Worker acknowledgement phase')
         elif event.kind == "eoi":
+            self._require_eoi_receivers_started(payload)
             if payload["scope"] == "input_satisfied":
                 spec = next((x for x in self._physical.exchanges if x.edge_id == payload["edge_id"]), None)
                 consumer = payload["consumer_partition"]
