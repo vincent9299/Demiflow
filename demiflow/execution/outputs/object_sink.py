@@ -556,6 +556,23 @@ def object_rows_for_write_scope(parent, scope, rows_sink, *, blocks_factory=None
     return sink
 
 
+def inspect_write_preparation(action, rows_sink, prepared, context, *, parent_action_id):
+    """Inspect the original write scope, including its run-owned objects.
+
+    The parent comes from the caller's fixed target grant and its original action
+    fact, never from a new binding or the untrusted envelope alone.
+    """
+    if type(prepared) is dict and prepared.get('schema') == _OBJECT_WRITE_SCHEMA:
+        from demiflow.execution.pipeline.run_context import RunAction
+        original = action.context.journal.execution_action(parent_action_id)
+        if original is None:
+            raise RecoveryContractError('Object inspection requires its original parent action')
+        parent = RunAction(action.context, parent_action_id, original['declaration'])
+        rows_sink = object_rows_for_write_scope(parent, action, rows_sink,
+                                                prepared=prepared, status='prepared')
+    return rows_sink.inspect(prepared, context)
+
+
 def _block_object_references(block, bounds):
     """Walk Arrow structure without expanding rows, binary values or whole lists."""
     import pyarrow as pa

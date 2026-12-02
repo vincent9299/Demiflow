@@ -15,6 +15,27 @@ from demiflow.execution.contracts.dataflow_codec import _COMBINED_SCHEMA, _PUBLI
 _DURABLE_METHODS = ("prepare", "commit", "inspect", "abort")
 
 
+def describe_sink_program(target, *, describe_code):
+    """Project the existing seal identity without constructing a target adapter.
+
+    Module 12 owns target declarations; 06 supplies its unchanged class code-pin
+    encoder. A custom target's original recovery_identity is its passive user
+    declaration, not a capability grant or a request to start the target.
+    """
+    from demiflow.lance.model import LanceWriteSpec
+
+    if isinstance(target, LanceWriteSpec):
+        return {"sink": "demiflow.lance.spec", "declaration": target.to_dict()}
+    if not isinstance(target, Datasink):
+        raise DataflowError('INVALID_CONTRACT', 'Terminal sink program is not a Datasink')
+    try:
+        declaration = target.recovery_identity()
+    except NotImplementedError as exc:
+        raise DataflowError('INVALID_CONTRACT',
+                            'Sink program lacks a durable recovery identity') from exc
+    return {"sink": describe_code(type(target)), "declaration": declaration}
+
+
 def _custom_kind(sink):
     """Class methods are passive facts; user booleans cannot grant capabilities."""
     kind = type(sink)

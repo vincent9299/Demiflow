@@ -79,6 +79,15 @@ def inspect_prepared_file(target, prepared, context, *, check_stop=None):
     raise UnresolvedCommit('File output has an unknown or concurrent publication')
 
 
+class PreparedFileInspection:
+    """Read-only file participant; constructing it never binds or creates paths."""
+    def __init__(self, target, *, check_stop=None):
+        self.target, self.check_stop = target, check_stop
+
+    def inspect(self, prepared, context):
+        return inspect_prepared_file(self.target, prepared, context, check_stop=self.check_stop)
+
+
 class _BudgetFile:
     """Reserve the exact next encoded extent before the native writer writes."""
     def __init__(self, stream, run, path):

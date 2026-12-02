@@ -169,22 +169,31 @@ def inspect_write_fact(action, output, entry, fact, *, check_stop=None):
         raise PublicationMismatch('Write scope differs from the target occurrence')
     context = commit_write_context(action, fact['commit_id'])
     prepared = fact['prepared']['sinks']
+    from .object_sink import inspect_write_preparation
     if output['commit_scope'] == 'batch':
         from .lance_sink import _BatchSink
-        return _BatchSink(action, declaration).inspect(prepared[output['occurrence_id']], context)
-    if declaration['target'] != output['target'] or declaration['options']['mode'] != output['mode']:
-        raise PublicationMismatch('Whole write differs from its sealed target')
-    sink_id = 'file' if output['target_kind'] == 'file' else 'lance'
-    if prepared[sink_id].get('schema') == 'demiflow.empty-write-selection.v1':
-        from .write_projection import NoEffectSink
-        if output['mode'] in {'create', 'overwrite'}:
-            raise PublicationMismatch('Required empty target effect has no native preparation')
-        return NoEffectSink(action, sink_id).inspect(prepared[sink_id], context)
-    if output['target_kind'] == 'file':
-        from .file_sink import inspect_prepared_file
-        return inspect_prepared_file(output['target'], prepared['file'], context, check_stop=check_stop)
-    from .lance_sink import LanceSink, spec_from_identity
-    return LanceSink(action, spec_from_identity(declaration['target'])).inspect(prepared['lance'], context)
+        sink_id = output['occurrence_id']
+        sink = _BatchSink(action, declaration)
+    else:
+        if declaration['target'] != output['target'] or declaration['options']['mode'] != output['mode']:
+            raise PublicationMismatch('Whole write differs from its sealed target')
+        sink_id = 'file' if output['target_kind'] == 'file' else 'lance'
+        from .object_sink import is_object_write_preparation
+        original = prepared[sink_id]
+        rows = original['rows'] if is_object_write_preparation(original) else original
+        if rows.get('schema') == 'demiflow.empty-write-selection.v1':
+            from .write_projection import NoEffectSink
+            if output['mode'] in {'create', 'overwrite'}:
+                raise PublicationMismatch('Required empty target effect has no native preparation')
+            sink = NoEffectSink(action, sink_id)
+        elif output['target_kind'] == 'file':
+            from .file_sink import PreparedFileInspection
+            sink = PreparedFileInspection(output['target'], check_stop=check_stop)
+        else:
+            from .lance_sink import LanceSink, spec_from_identity
+            sink = LanceSink(action, spec_from_identity(declaration['target']))
+    return inspect_write_preparation(action, sink, prepared[sink_id], context,
+                                     parent_action_id=output['parent_action_id'])
 
 
 def verify_write_fact(action, output, entry, fact, *, require_current_head, deadline, metadata_reader, check_deadline):

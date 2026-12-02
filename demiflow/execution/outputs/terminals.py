@@ -393,9 +393,10 @@ class TerminalSubscription:
         self._receiver, self._transport = receiver, transport
 
     def drain_releases(self):
-        if self._transport is not None:
-            return self._transport.drain_releases(limit=self._bounds.max_pending_events)
-        return 0
+        with self._batch_commands():
+            if self._transport is not None:
+                return self._transport.drain_releases(limit=self._bounds.max_pending_events)
+            return 0
 
     def restore(self, publication, *, store, work_outputs=()):
         from demiflow.execution.outputs.replay import PublishedRecordReader
@@ -587,6 +588,13 @@ class TerminalSubscription:
         return max(retained + metadata(self), getattr(self, '_working_bytes', 0))
 
     def read_admitted(self, *, max_records, deadline_ms, admit=None, admit_workspace=None, batch_values=False):
+        # Admission and physical release are phases of the same deliveries.
+        # Keep both in the original endpoint batch, including exceptional exits.
+        with self._batch_commands():
+            return self._read_admitted(max_records=max_records, deadline_ms=deadline_ms,
+                admit=admit, admit_workspace=admit_workspace, batch_values=batch_values)
+
+    def _read_admitted(self, *, max_records, deadline_ms, admit=None, admit_workspace=None, batch_values=False):
         import time
         if type(max_records) is not int or max_records < 1 or type(deadline_ms) is not int or deadline_ms < 0:
             raise DataflowError('INVALID_CONTRACT', 'Terminal read needs positive row count and nonnegative deadline')
