@@ -172,7 +172,7 @@ def test_start_failure_aborts_even_with_error_column(managed, monkeypatch, failu
         pattern = 'occupied'
     else:
         command = '# '+str(managed[0].root/'server.py')+'\n'+('raise SystemExit(3)' if failure == 'exit' else 'import time; time.sleep(60)')
-        monkeypatch.setattr(vllm, '_service_command', lambda *_: ([sys.executable, '-c', command], os.environ.copy()))
+        monkeypatch.setattr(vllm, '_service_command', lambda *_: ([sys.executable, '-S', '-c', command], os.environ.copy()))
         managed[0]._config['startup_timeout_s'] = .15
         pattern = 'exited' if failure == 'exit' else 'timed out'
     try:
@@ -447,7 +447,7 @@ def test_real_vllm_deployment_gates_refuse_before_any_service_start(managed, mon
     options = {'workers': 1, 'worker_mode': 'thread' if capability == 'thread' else 'process'}
     expected = 'Local process host' if capability == 'thread' else 'explicit native_resources.max_rss_bytes'
     if capability == 'process_without_inventory':
-        options['native_resources'] = {'max_rss_bytes': 64 << 20}
+        options['native_resources'] = {'max_rss_bytes': 2 << 30}
         expected = 'explicit deployment inventory'
     with pytest.raises(DataflowError, match=expected) as failed, local_execution(**options):
         node(native_service=spec).materialize()
