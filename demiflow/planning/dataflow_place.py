@@ -510,6 +510,10 @@ def _source_hosts(hosts, occurrences, source_domains):
 
 def _resident_replicas(stage, group, *, chunk_stages=()):
     """Count the actual whole cohort; only isolated stages have proven waves."""
+    if stage.stage_id in chunk_stages and stage.replica_max > len(stage.partitions):
+        # A sealed parallel chunk stage: the scheduler may start up to
+        # replica_max instances over its (fewer) logical partitions.
+        return stage.replica_max
     if len(group) == 1:
         return min(len(stage.partitions), stage.replica_target)
     required = len(stage.partitions)
@@ -891,6 +895,16 @@ def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow,
             raise _error("BUDGET_EXCEEDED", "stage exceeds max_partitions", stage_id=stage.stage_id)
         if not 1 <= stage.replica_min <= stage.replica_target <= stage.replica_max <= physical.policy.max_replicas:
             raise _error("INVALID_CONTRACT", "invalid replica bounds", stage_id=stage.stage_id)
+        if stage.replica_max > len(stage.partitions):
+            # Only a proved parallel chunk stage separates instances from partitions.
+            from .dataflow_chunks import parallel_chunk_stage
+            chunked = {occ for chunk in physical.chunk_policies.values() for occ in chunk.occurrences}
+            windows = [chunk.max_pending_chunks for chunk in physical.chunk_policies.values()
+                       if set(stage.occurrences) <= set(chunk.occurrences)]
+            if (not set(stage.occurrences) <= chunked or not parallel_chunk_stage(graph, stage)
+                    or stage.replica_max > max(windows, default=0)):
+                raise _error("INVALID_CONTRACT", "replicas exceed partitions outside a proved parallel chunk stage",
+                             stage_id=stage.stage_id)
         for occ in stage.occurrences:
             if occ not in nodes:
                 raise _error("INVALID_CONTRACT", "stage owns an unknown occurrence", occurrence_id=occ)

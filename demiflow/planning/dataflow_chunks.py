@@ -50,6 +50,36 @@ def _domain(graph, stages, snapshots, splits, source_domains):
     return None
 
 
+def parallel_chunk_stage(graph, stage):
+    """A middle stage whose every occurrence is stateless independent row work."""
+    from .dataflow_place import _independent_row_work
+    nodes = {node.occurrence_id: node for node in graph.nodes}
+    return all(nodes[occ].kind not in ('source', 'terminal') and nodes[occ].kernel.state == 'none'
+               and _independent_row_work(nodes[occ]) for occ in stage.occurrences)
+
+
+def _expand_replicas(graph, stages, chunk, policy, prove):
+    """Raise replica_max of parallel chunk stages above their partitions while the solver still proves them."""
+    ceiling = min(policy.max_replicas, policy.max_active_workers or policy.max_replicas, chunk.max_pending_chunks)
+    stages, placed = tuple(stages), None
+    for index, stage in enumerate(stages):
+        if not parallel_chunk_stage(graph, stage):
+            continue
+        target = ceiling
+        while target > len(stage.partitions) and target > stage.replica_max:
+            candidate = (*stages[:index], replace(stage, replica_max=target), *stages[index + 1:])
+            try:
+                proof = prove(candidate)
+            except DataflowError as exc:
+                if exc.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
+                    raise
+                target -= 1
+            else:
+                stages, placed = candidate, proof
+                break
+    return stages, placed
+
+
 def _exchanges(exchanges, chunk):
     return tuple(replace(exchange, mode=chunk.handoff_mode, scope_id=None,
                          storage_bytes=0, chunk_domain_id=chunk.domain_id)
@@ -146,6 +176,28 @@ def _evaluate(graph, stages, snapshots, splits, exchanges, residency, *, plan_re
                     final = chunk_requirements(graph, grants, exchanges=rewritten, snapshots=snapshots,
                         splits=splits, policy=policy, bounds=bounds, chunk_policy=candidate)
                     if final is not None and final[2] == progress:
+                        def prove(trial):
+                            proof = solve_residency(trial, rewritten, hosts=hosts, bounds=bounds,
+                                source_domains=source_domains, chunk_policies={domain: candidate},
+                                progress_spill_bytes=progress, checkpoint_workspace_bytes=overhead.memory.additional_bytes,
+                                max_active_workers=policy.max_active_workers,
+                                max_cpu_millis=sealed_execution_ceilings(graph).get('cpu_millis'),
+                                publication_reservation=PublicationReservation(graph, trial, bounds))
+                            if residency.execution_progress or residency.execution_group_progress:
+                                if proof.simultaneous_groups != residency.simultaneous_groups:
+                                    raise DataflowError('RESOURCE_INFEASIBLE', 'Parallel chunk stage changes the shared-call cohort proof')
+                                proof = replace(proof, execution_progress=residency.execution_progress,
+                                                execution_group_progress=residency.execution_group_progress)
+                            if proof.required_spill_bytes + checkpoint_business_minimum(bounds=bounds) > bounds.max_spill_bytes:
+                                raise DataflowError('RESOURCE_INFEASIBLE', 'Chunk P leaves no ordinary completion extent')
+                            again = chunk_requirements(graph, trial, exchanges=rewritten, snapshots=snapshots,
+                                splits=splits, policy=policy, bounds=bounds, chunk_policy=candidate)
+                            if again is None or again[2] != progress:
+                                raise DataflowError('RESOURCE_INFEASIBLE', 'Parallel chunk stage changes the owner proof')
+                            return proof
+                        expanded, proof = _expand_replicas(graph, grants, candidate, policy, prove)
+                        if proof is not None:
+                            grants, placed = expanded, proof
                         return candidate, progress, grants, rewritten, placed
             rows //= 2
     return None

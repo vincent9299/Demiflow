@@ -163,3 +163,74 @@ def test_shared_actor_window_overflow_still_refused():
     with pytest.raises(DataflowError) as refused:   # 140 + 140 - 40 = 240 MiB > 224 MiB
         colocate_shared_actors(_shared_graph(40 * MiB), stages, bounds=bounds, hosts=(host,))
     assert refused.value.code == 'BUDGET_EXCEEDED'
+
+
+def test_parallel_chunk_stage_counts_its_sealed_instances():
+    from types import SimpleNamespace
+    from demiflow.planning.dataflow_place import _resident_replicas
+    whole = SimpleNamespace(stage_id='s', partitions=('p0',), replica_target=1, replica_max=1)
+    wide = SimpleNamespace(stage_id='s', partitions=('p0',), replica_target=1, replica_max=2)
+    group = (whole, SimpleNamespace(stage_id='t', partitions=('q0',), replica_target=1, replica_max=1))
+    assert _resident_replicas(whole, group, chunk_stages={'s'}) == 1
+    assert _resident_replicas(wide, group, chunk_stages={'s'}) == 2   # the scheduler may start replica_max
+    assert _resident_replicas(wide, (wide,), chunk_stages={'s'}) == 2
+
+
+def test_expand_replicas_keeps_the_largest_proved_count_and_skips_ineligible(monkeypatch):
+    from dataclasses import make_dataclass
+    from types import SimpleNamespace
+    from demiflow.planning import dataflow_chunks
+    Stage = make_dataclass('Stage', ['stage_id', 'occurrences', 'partitions', 'replica_max'])
+    stages = (Stage('src', ('a',), ('p',), 1), Stage('map', ('b',), ('p',), 1), Stage('end', ('c',), ('p',), 1))
+    monkeypatch.setattr(dataflow_chunks, 'parallel_chunk_stage', lambda graph, stage: stage.stage_id == 'map')
+    proved = []
+    def prove(trial):
+        width = trial[1].replica_max
+        proved.append(width)
+        if width > 3:
+            raise DataflowError('RESOURCE_INFEASIBLE', 'does not fit')
+        return 'proof-%d' % width
+    policy = SimpleNamespace(max_replicas=8, max_active_workers=6)
+    out, proof = dataflow_chunks._expand_replicas(None, stages, SimpleNamespace(max_pending_chunks=5), policy, prove)
+    assert [s.replica_max for s in out] == [1, 3, 1] and proof == 'proof-3'
+    assert proved == [5, 4, 3]       # ceiling min(8, 6, W=5), then descending until proved
+
+
+@pytest.mark.parametrize('mode', ['thread', 'process'])
+def test_real_memory_chunk_plan_seals_parallel_middle_stage_and_runs(tmp_path, monkeypatch, mode):
+    """A real chunk candidate: the independent middle stage gets more instances than partitions, and still runs."""
+    import time
+    from demiflow import data
+    from test_chunk_driver_handoff import candidate_compile
+    from test_checkpoint_work_window import prepared
+    from test_chunk_physical_candidate import LIMITS
+    candidate_compile(monkeypatch)
+    with prepared(tmp_path, data.range(3).select_columns(['id']),
+            limits={**LIMITS, 'checkpoint_rows': 1000, 'checkpoint_interval_ms': 60000},
+            options={'max_active_workers': 4, 'default_partitions': 1, 'worker_mode': mode}) as ex:
+        chunk, = ex._physical.chunk_policies.values()
+        wide = [s for s in ex._physical.stages if s.replica_max > len(s.partitions)]
+        # 3 memory-connected stages + one extra middle instance = 4 workers, exactly the admitted budget.
+        assert len(wide) == 1 and wide[0].replica_max == chunk.max_pending_chunks == 2
+        ex.start()
+        values, deadline = [], time.monotonic() + 15
+        while len(values) < 3 and time.monotonic() < deadline:
+            ex.pump(deadline_ms=10)
+            rows = ex._terminal.read(max_records=1, deadline_ms=1)
+            if rows:
+                values.extend(dict(row.inline)['id'] for row in rows)
+                ex._terminal.mark_consumed(len(rows))
+        assert values == [0, 1, 2]
+
+
+def test_real_memory_chunk_without_spare_worker_keeps_one_instance_per_partition(tmp_path, monkeypatch):
+    from demiflow import data
+    from test_chunk_driver_handoff import candidate_compile
+    from test_checkpoint_work_window import prepared
+    from test_chunk_physical_candidate import LIMITS
+    candidate_compile(monkeypatch)
+    with prepared(tmp_path, data.range(3).select_columns(['id']),
+            limits={**LIMITS, 'checkpoint_rows': 1000, 'checkpoint_interval_ms': 60000},
+            options={'max_active_workers': 3, 'default_partitions': 1, 'worker_mode': 'thread'}) as ex:
+        assert ex._physical.chunk_policies
+        assert all(s.replica_max <= len(s.partitions) for s in ex._physical.stages)
