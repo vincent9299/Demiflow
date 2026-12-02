@@ -307,10 +307,13 @@ class DeliveryExchange:
         if spec.mode != 'memory_incremental' and block.peer is not None:
             raise DataflowError('INVALID_CONTRACT', 'durable edge cannot retain a live peer')
         self._peer_history_limit = bounds.max_pending_events
+        # Chunk work consumes its authenticated input_refs directly. It still
+        # owes the same consumption/physical release, but never a queue offer.
         entry = _Delivery(producer if target is not None else None, target, spec.edge_id,
             block.peer is not None, payload=dict(payload), row_count=block.row_count,
             producer_work=producer_work, receiver_work=receiver_work, chunk_position=chunk_position,
-            domain_retained=chunk_position is not None)
+            domain_retained=chunk_position is not None,
+            queue_state='direct' if chunk_position is not None else 'registered')
         # A proved local window retains actual durable output independently of
         # its channel credit, using the same original physical delivery table.
         # Ordinary parked material and its committed custody are unchanged.
@@ -333,7 +336,8 @@ class DeliveryExchange:
             return ()
         entries = [entry for entry in self._inflight.values()
                    if entry.receiver_identity == receiver_identity and entry.payload is not None
-                   and entry.edge not in (None, 'terminal') and not entry.admitted]
+                   and entry.edge not in (None, 'terminal') and not entry.admitted
+                   and entry.queue_state != 'direct']
         capacity, blocked = self._receiver_status.get(receiver_identity, (0, 0))
         if blocked > capacity or any(entry.queue_state == 'sent' for entry in entries):
             return ()
@@ -365,7 +369,8 @@ class DeliveryExchange:
         phase, revision = payload['phase'], payload['revision']
         capacity, blocked = self._receiver_status.get(owner, (0, 0))
         if phase == 'receiver_capacity':
-            if not any(entry.receiver_identity == owner for entry in self._inflight.values()):
+            if not any(entry.receiver_identity == owner and entry.queue_state != 'direct'
+                       for entry in self._inflight.values()):
                 return ()  # Its already retired original work owns no retry.
             self._receiver_status[owner] = max(capacity, revision), blocked
         else:
@@ -380,6 +385,8 @@ class DeliveryExchange:
             if (entry.receiver_identity != owner or entry.receiver is not receiver
                     or entry.payload['producer_partition'] != payload['producer_partition']):
                 raise DataflowError('FENCED', 'Receiver offer differs from its original physical/work binding')
+            if entry.queue_state == 'direct':
+                raise DataflowError('FENCED', 'Direct chunk input never entered receiver queue admission')
             if revision <= entry.queue_revision:
                 return ()
             entry.queue_revision = revision

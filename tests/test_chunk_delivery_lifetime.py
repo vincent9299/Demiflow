@@ -44,6 +44,16 @@ def test_two_original_chunks_keep_late_physical_release_and_bounded_tails(bounds
             assert not ledger.can_cut(domain_id=domain, position=(0, ordinal))
             assert not calls  # Registration alone does not return credit or run data.
             consumer.logical_worker_identity = (consumer.logical_worker_identity[0], next_work)
+            # The started work reads this body through its original input ref.
+            # A queue-capacity event must not offer that same input a second time.
+            assert ledger.receive_admission(dict(schema='demiflow.receiver_admission.v1',
+                phase='receiver_capacity', revision=1), consumer,
+                work_id=next_work[0], assignment_epoch=next_work[1]) == ()
+            with pytest.raises(DataflowError, match='Direct chunk input'):
+                ledger.receive_admission(dict(schema='demiflow.receiver_admission.v1',
+                    phase='queue_deferred', revision=2, delivery_id=block.block_id,
+                    producer_partition='p'), consumer,
+                    work_id=next_work[0], assignment_epoch=next_work[1])
             release = _ConsumerRelease(acknowledger, owner=next_work, delivery=block.block_id, producer_partition='p', rows=1)
             borrowed = read_peer(locator, bounds=bounds, receiver=cp.endpoint, transport=cp,
                                  deadline_ms=500, on_released=release.release)
