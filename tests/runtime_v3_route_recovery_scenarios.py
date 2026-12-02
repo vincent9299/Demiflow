@@ -350,7 +350,12 @@ def public_shared_models(fx):
             options={'max_response_bytes':65536,'max_event_bytes':65536,'trust_env':False})
         return routed.map(_model_result).union(source.map(_echo,concurrency=1,queue_depth=1))
     with _model_server() as calls:
-        result=_recover(fx,'public-shared-model-routes',build,eligible=lambda facts:0<len(calls)<12)
+        def eligible(facts):
+            counts = facts.setdefault('paid_request_counts', [])
+            if len(calls) not in counts:
+                counts.append(len(calls))
+            return 0 < len(calls) < 12
+        result=_recover(fx,'public-shared-model-routes',build,eligible=eligible)
         assert len(calls)==12
         expected={(i,branch) for i in range(12) for branch in ('echo','model')}
         assert {(r['i'],r['branch']) for r in result['rows']}==expected and len(result['rows'])==24

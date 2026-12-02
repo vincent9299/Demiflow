@@ -111,6 +111,38 @@ def complete_overwrite(block, schema, limits):
     return result
 
 
+def check_declared_row_fields(row, schema):
+    """Reject fields Arrow's explicit nested schema would otherwise discard."""
+    import pyarrow as pa
+
+    def fields(value, declared, path):
+        if type(value) is not dict:
+            return  # Native conversion reports ordinary type mismatches.
+        for key in value:
+            if key not in declared.names:
+                raise ValueError('Lance output has undeclared fields: ' + path + key)
+        for field in declared:
+            visit(value.get(field.name), field.type, path + field.name + '.')
+
+    def visit(value, dtype, path):
+        if value is None:
+            return
+        if pa.types.is_struct(dtype):
+            fields(value, dtype, path)
+        elif (pa.types.is_list(dtype) or pa.types.is_large_list(dtype)
+                or pa.types.is_fixed_size_list(dtype)) and type(value) in (list, tuple):
+            for item in value:
+                visit(item, dtype.value_type, path)
+        elif pa.types.is_map(dtype):
+            items = value.items() if type(value) is dict else value
+            if type(value) in (dict, list, tuple):
+                for item in items:
+                    if type(item) in (tuple, list) and len(item) == 2:
+                        visit(item[1], dtype.item_type, path)
+
+    fields(row, schema, '')
+
+
 def complete_nullable(block, schema, limits):
     """Pad target-owned missing fields without projecting or recasting values."""
     extra = set(block.schema.names) - set(schema.names)

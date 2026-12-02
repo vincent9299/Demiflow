@@ -291,6 +291,10 @@ class RunJournal:
         ''')
 
         # Additive ownership metadata; historical execution identity is unchanged.
+        commit_columns = {r[1] for r in db.execute('PRAGMA table_info(runtime_commits)')}
+        if 'publication_dispatches' not in commit_columns:
+            # NULL is unknown historical dispatch, never proof of no effect.
+            db.execute('ALTER TABLE runtime_commits ADD COLUMN publication_dispatches TEXT')
         columns = {r[1] for r in db.execute('PRAGMA table_info(runtime_artifacts)')}
         for name, definition in (('protected', 'INTEGER NOT NULL DEFAULT 0'), ('bytes', 'INTEGER NOT NULL DEFAULT 0'),
                                  ('reference_commit_id', 'TEXT'), ('checkpoint_cut_key', 'TEXT'),
@@ -2172,10 +2176,40 @@ class RunJournal:
                     return False
                 raise RecoveryContractError('Commit cannot be prepared in its current state')
             db.execute('UPDATE runtime_artifacts SET protected=1 WHERE reference_commit_id=?', (commit_id,))
-            db.execute("UPDATE runtime_commits SET status='prepared',prepared=? WHERE commit_id=?", (raw, commit_id))
-        # Only this caller performed the durable transition. A restarted caller
-        # observes prepared and cannot recover the lost first-dispatch grant.
+            db.execute("UPDATE runtime_commits SET status='prepared',prepared=?,publication_dispatches='[]' WHERE commit_id=?", (raw, commit_id))
+        # Only this caller performed the transition. Ordinary callbacks still
+        # require this live grant; reliable targets also have the durable
+        # never-dispatched evidence consumed by claim_publication_dispatch.
         return True
+
+    def claim_publication_dispatch(self, fence, commit_id, sink_id):
+        """Persist first-dispatch evidence in the original prepared commit.
+
+        The caller holds publication_guard across inspection, this durable
+        claim and the external call. A recorded claim means only that dispatch
+        may have occurred; it is never a receipt or permission to repeat it.
+        """
+        from demiflow.execution.contracts.recovery_contract import document, RecoveryContractError
+        with self.execution_guard(fence) as db:
+            row = db.execute('SELECT status,intent,publication_dispatches FROM runtime_commits '
+                             'WHERE commit_id=?', (commit_id,)).fetchone()
+            if row is None or row[0] != 'prepared':
+                raise RecoveryContractError('Publication dispatch requires the original prepared commit')
+            sinks = json.loads(row[1])['sinks']
+            if sink_id not in sinks:
+                raise RecoveryContractError('Publication dispatch sink differs from original intent')
+            if row[2] is None:
+                return False
+            claimed = json.loads(row[2])
+            if (type(claimed) is not list or any(type(value) is not str or value not in sinks for value in claimed)
+                    or len(claimed) != len(set(claimed))):
+                raise RecoveryContractError('Invalid original publication dispatch evidence')
+            if sink_id in claimed:
+                return False
+            claimed.append(sink_id)
+            db.execute('UPDATE runtime_commits SET publication_dispatches=? WHERE commit_id=?',
+                       (document(claimed).decode(), commit_id))
+            return True
 
     def confirm_commit(self, fence, commit_id, *, expected, status):
         from demiflow.execution.contracts.recovery_contract import COMMIT_STATES, RecoveryContractError

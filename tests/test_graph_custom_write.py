@@ -199,6 +199,36 @@ def test_callback_invalid_result_remains_unknown_and_failure_hook_runs_once(tmp_
     assert Path(str(path) + '.events').read_text().splitlines() == ['start', 'write', 'failed']
 
 
+def test_old_prepared_custom_scope_has_no_invented_first_dispatch(tmp_path, monkeypatch):
+    path = tmp_path/'old-prepared.json'
+    target = FourMethod(path)
+
+    def fault(name, commit_id):
+        if name == 'after_prepared' and Path(str(path) + '.prepared').exists():
+            raise RuntimeError('prepared scope interrupted')
+
+    monkeypatch.setattr(commit, 'fault_point', fault)
+    with pytest.raises(Exception, match='prepared scope interrupted'), \
+            RunContext.start(tmp_path/'run') as run, _local_execution(worker_mode='thread'):
+        reference = run.ref
+        data.range(1).write(target, mode='write').run()
+    from _publication_consumer_fixtures import write_facts
+    fact, = write_facts(run.journal)
+    # This is the exact migration value of a historical prepared fact; absent
+    # witness cannot be interpreted as a never-sent current publication.
+    with run.journal._transaction() as db:
+        db.execute('UPDATE runtime_commits SET publication_dispatches=NULL WHERE commit_id=?',
+                   (fact['commit_id'],))
+    before = Path(str(path) + '.events').read_bytes()
+    monkeypatch.setattr(commit, 'fault_point', lambda *args: None)
+    with pytest.raises(DataflowError, match='UNKNOWN_EFFECT'), \
+            RunContext.resume(reference), _local_execution(worker_mode='thread'):
+        data.range(1).write(target, mode='write').run()
+    assert write_facts(run.journal) == (fact,)
+    assert Path(str(path) + '.events').read_bytes() == before
+    assert not path.exists()
+
+
 
 def test_confirmed_callback_rejects_changed_prepared_scope_without_business_hooks(tmp_path, monkeypatch):
     path = tmp_path / 'rows.jsonl'

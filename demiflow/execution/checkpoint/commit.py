@@ -171,7 +171,10 @@ class CommitCoordinator:
                     if sink_id in fact["receipts"]:
                         raise RecoveryContractError("Previously committed sink data disappeared")
                     from demiflow.execution.outputs.sinks import publication_absence_is_verified
-                    if not initial_dispatch and not publication_absence_is_verified(sink, prepared['sinks'][sink_id]):
+                    first_dispatch = self.journal.claim_publication_dispatch(
+                        self.run.fence, context.commit_id, sink_id)
+                    if (not initial_dispatch and not first_dispatch
+                            and not publication_absence_is_verified(sink, prepared['sinks'][sink_id])):
                         from demiflow.execution.contracts.recovery_contract import UnresolvedCommit
                         raise UnresolvedCommit('Original publication has no inspect evidence proving absence')
                     fault_point("before_sink_commit", context.commit_id)
