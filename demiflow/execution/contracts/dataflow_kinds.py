@@ -70,6 +70,7 @@ ROLES = FAMILIES + (
     "task",              # task-scoped: rows are grouped into tasks unless the map is streaming
     "batch_membership",  # batches are recorded in the native batch-membership journal
     "keeps_layout",      # a declared block layout survives this kind
+    "native_input_view", # the actual unary implementation returns its input without materialization
     "global_ordering",   # its input port requires a globally ordered input
     "finite_complete",   # its input port requires a finite, complete input
 )
@@ -118,7 +119,7 @@ _RECORDS = (
     _kind("AgentMapOp", TYPED, ("model", "instance", "finite_complete"), (_MODEL_COMPILE, _MODEL_KERNEL, ("main",)), ("adapter", "journaled", "remote_api", False)),
     _kind("EmbeddingMapOp", TYPED, ("batch", "model", "instance", "batch_instance", "batch_membership", "keeps_layout", "finite_complete"), (_MODEL_COMPILE, _MODEL_KERNEL, ("main",)), ("adapter", "journaled", "remote_api", False)),
     _kind("StreamGroupBatchesOp", TYPED, ("stream_group",), (_COMPILE, _BATCH, ("main",)), ("auto_json", "pure", "cpu", False)),
-    _kind("LimitOp", TYPED, ("unary", "keeps_layout"), (_COMPILE, _UNARY, ("main",)), ("none", "pure", "cpu", False)),
+    _kind("LimitOp", TYPED, ("unary", "keeps_layout", "native_input_view"), (_COMPILE, _UNARY, ("main",)), ("none", "pure", "cpu", False)),
     _kind("SelectColumnsOp", TYPED, ("unary", "keeps_layout"), (_COMPILE, _UNARY, ("main",)),
           ("none", "pure", "cpu", True), row_local_adapters=('',)),
     _kind("DropColumnsOp", TYPED, ("unary", "keeps_layout"), (_COMPILE, _UNARY, ("main",)),

@@ -9,7 +9,7 @@ EXECUTION_EFFECTS = frozenset({'pure', 'replayable_external', 'committing', 'unk
 HISTORICAL_KERNEL_EFFECTS = EXECUTION_EFFECTS | {'journaled'}
 _FIELDS = frozenset({'row_local', 'batch_membership', 'state_ownership', 'instance_scope',
     'input_distribution', 'field_lineage', 'output_cardinality', 'snapshot_mode', 'replay_equivalence'})
-_OPTIONAL_FIELDS = frozenset({'pending_image', 'business_wait'})
+_OPTIONAL_FIELDS = frozenset({'pending_image', 'business_wait', 'native_input'})
 _KEYS = ('execution_contract', 'ordered_output', 'binding_adapter')
 _INPUT_FIELDS = frozenset({'kind', 'keys', 'key_encoding_version', 'partition_function'})
 _DISTRIBUTIONS = ('unknown', 'single', 'hash', 'range', 'round_robin')
@@ -38,6 +38,14 @@ def validate_execution_contract(spec):
             or type(config['ordered_output']) is not bool
             or not isinstance(adapter, Mapping) or set(adapter) != {'adapter_id', 'version'}):
         raise _invalid('capability fields, ordered output or binding adapter')
+    if 'native_input' in contract:
+        from .dataflow_kinds import kinds_with
+        if (contract['native_input'] != 'preserve_backing'
+                or spec.kind not in kinds_with('native_input_view')
+                or spec.state != 'none' or spec.effect != 'pure'
+                or len(spec.inputs) != 1 or spec.inputs[0].requirement != 'incremental'
+                or contract['batch_membership'] != 'row'):
+            raise _invalid('native input requires the original non-materializing implementation')
     if 'business_wait' in contract:
         mode = contract['business_wait']
         if type(mode) is not str or mode not in ('finite_finish', 'work_retirement'):

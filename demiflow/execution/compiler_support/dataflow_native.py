@@ -587,6 +587,8 @@ def operator_execution_fields(spec, *, operation=None, facts=None):
         input_distribution=_distribution(spec), field_lineage=_field_lineage(spec),
         output_cardinality='one' if resident_prompt else _cardinality(spec, fetch), snapshot_mode=snapshot,
         replay_equivalence='exact' if field_only else 'unproven')
+    if 'native_input_view' in roles:
+        contract['native_input'] = 'preserve_backing'
     from demiflow.execution.operator_bindings.checkpoint import pending_image_declaration, business_wait_declaration
     pending = pending_image_declaration(facts.get('declaration'), spec)
     if pending is not None:
@@ -636,6 +638,30 @@ def operator_execution_fields(spec, *, operation=None, facts=None):
         fields['local_read_roots'] = [actor.run_ref.directory]
 
     return fields, effect
+
+
+def native_input_workspace_bound(spec, layout_bound, *, bounds):
+    """Bound conversion by the original sealed non-materializing adapter.
+
+    Transport owns the input layout, shell and pin. The unary implementation
+    returns the exact Record without reading its payload, so this fact grants
+    no body allocation and removes no transport or output ownership. Other
+    adapters (including column projection and arbitrary UDFs) still materialize
+    their business inputs and provide no such proof.
+    """
+    from demiflow.execution.contracts.buffer_layout import FrozenRowLayoutBound
+    from demiflow.execution.contracts.operator_execution import validate_execution_contract
+
+    validate_execution_contract(spec)
+    contract = spec.configuration.get('execution_contract', {})
+    if contract.get('native_input') != 'preserve_backing':
+        return None
+    if (type(layout_bound) is not FrozenRowLayoutBound
+            or any(type(value) is not int or not 0 <= value <= 2**63 - 1
+                   for value in (layout_bound.encoded_bytes, layout_bound.metadata_bytes,
+                                 layout_bound.backing_bytes))):
+        raise DataflowError('INVALID_CONTRACT', 'Native input requires its original finite layout bound')
+    return 0
 
 
 def graph_write_declaration(operation):
