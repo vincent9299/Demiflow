@@ -204,3 +204,13 @@ def test_stored_join_write_plan_keeps_logical_credit_and_physical_workspace_sepa
         finally:
             execution.close()
         raise PreparationOnly()
+
+
+def test_relational_key_v1_retains_fixed_original_bytes_and_partition():
+    from hashlib import sha256
+    from demiflow.execution.contracts.relational_keys import group_key
+    raw = group_key({'k': {'b': [2, None], 'a': 1}}, ('k',)).encode()
+    assert raw == b'[["d",[[["s","a"],["i",1]],[["s","b"],["l",[["i",2],["n"]]]]]]]'
+    digest = sha256(raw).digest()
+    assert digest.hex() == '2789e8db169cfe6689ba52c4d1d9b4098a4a94b44280899a6fd6df6182c30a3b'
+    assert int.from_bytes(digest[:8], 'big') % 29 == 6
