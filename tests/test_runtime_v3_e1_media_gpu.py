@@ -29,6 +29,7 @@ _CUDA_WORK = '''
         for text in body['input']:
             feature=json.loads(text)
             record('gpu_begin', n=feature['n'], monotonic_ns=time.monotonic_ns())
+            first_gpu_work=not ledger.with_suffix('.gpu-started').exists()
             ledger.with_suffix('.gpu-started').touch()
             before=torch.cuda.Event(enable_timing=True)
             after=torch.cuda.Event(enable_timing=True)
@@ -36,10 +37,10 @@ _CUDA_WORK = '''
             vector=torch.tensor(feature['rgb'],device='cuda')*weights
             # The first real GPU request remains computing while the CPU gate
             # releases other media. Both intervals contain actual arithmetic.
-            deadline=time.monotonic()+(.5 if feature['n']==0 else .01)
+            deadline=time.monotonic()+(.5 if first_gpu_work else .01)
             steps=0
             while time.monotonic()<deadline:
-                torch.mm(matrix,matrix,out=product)
+                torch.add(matrix,matrix,out=product)
                 torch.cuda.synchronize()
                 steps+=1
             after.record(); torch.cuda.synchronize()
@@ -62,7 +63,15 @@ def _cpu_media(row, *, root, overlap):
         raise RuntimeError('CPU media worker inherited a CUDA device')
     n = int(Path(row['path']).stem)
     directory = Path(root)
-    if overlap and n != 0:
+    first = True
+    if overlap:
+        try:
+            fd = os.open(directory / 'first-media', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            first = False
+        else:
+            os.close(fd)
+    if overlap and not first:
         deadline = time.monotonic() + 20
         while not (directory / 'service/events.gpu-started').exists():
             if time.monotonic() >= deadline:
@@ -72,7 +81,7 @@ def _cpu_media(row, *, root, overlap):
     pixels = np.asarray(row['image'])
     rgb = pixels.mean(axis=(0, 1)).tolist()
     payload = memoryview(pixels).cast('B')
-    deadline = time.monotonic() + (.2 if overlap and n != 0 else .01)
+    deadline = time.monotonic() + (.2 if overlap and not first else .01)
     turns = 0
     while time.monotonic() < deadline:
         digest = hashlib.sha256(payload).hexdigest()
@@ -84,7 +93,7 @@ def _cpu_media(row, *, root, overlap):
     return {'n': n, 'text': json.dumps({'n': n, 'rgb': rgb})}
 
 
-@pytest.mark.parametrize('mode,memory', [('overlap', 8*1024**3), ('serial', 2304*1024**2)])
+@pytest.mark.parametrize('mode,memory', [('overlap', 8*1024**3), ('serial', 2144*1024**2)])
 def test_sixteen_media_eight_partitions_one_physical_model(
         tmp_path, monkeypatch, request, physical_gpu, mode, memory):
     import lance
@@ -133,6 +142,13 @@ def test_sixteen_media_eight_partitions_one_physical_model(
         save()
         source_stages = [stage for stage in physical.stages if set(stage.occurrences) & set(graph.sources)]
         assert sum(len(stage.partitions) for stage in source_stages) == 8, evidence['plan']
+        cpu = next(stage.stage_id for stage in physical.stages
+                   if any(kinds[occ] == 'MapOp' for occ in stage.occurrences))
+        gpu = next(stage.stage_id for stage in physical.stages
+                   if any(kinds[occ] == 'embedding' for occ in stage.occurrences))
+        same_group = any(cpu in group and gpu in group
+                         for group in physical.residency.simultaneous_groups)
+        assert same_group == (mode == 'overlap'), evidence['plan']
         return result
 
     def observed(execution, event):
@@ -219,7 +235,7 @@ def test_sixteen_media_eight_partitions_one_physical_model(
         if mode == 'overlap':
             assert overlaps, 'No actual CPU/GPU compute interval overlapped'
         else:
-            assert len(evidence['plan']['groups']) > 1, 'Reduced budget did not exercise finite phases'
+            assert not overlaps, 'Finite CPU/GPU phases unexpectedly overlapped'
         assert evidence['charged_samples']
         assert not monitor_errors, monitor_errors
         assert evidence['active_cuda_process']['devices']['active']
