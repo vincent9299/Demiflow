@@ -509,6 +509,41 @@ class DataflowExecution:
                                         len(self._active_worker_allocations))
         endpoint.transport_endpoint(deadline_ms=self._bounds.timeout_ms)
 
+    def _probe_restricted_transports(self, ready, *, deadline):
+        """Validate original physical pairs before any logical work can start.
+
+        Activation loads the physical instance and its command service. Work
+        dispatch constructs user instances, so a restricted placement must be
+        proved before dispatch, not merely before resuming the input runner.
+        The later route binding reuses these same original reader dependencies.
+        """
+        from ..contracts.transport_requirements import validate_transport_pair
+
+        endpoints = tuple(self._endpoints[lease.allocation_id] for lease, _, _ in ready)
+        def remaining():
+            value = int((deadline - time.monotonic()) * 1000)
+            if value <= 0:
+                raise DataflowError('DEADLINE_EXCEEDED', 'Restricted transport proof exceeded startup deadline')
+            return value
+        for spec in self._physical.exchanges:
+            if spec.transport_requirement == 'any':
+                continue
+            producers = tuple(endpoint for endpoint in endpoints if spec in endpoint._assignment.outputs)
+            receivers = tuple(endpoint for endpoint in endpoints if spec in endpoint._assignment.inputs)
+            if not producers and not receivers:
+                continue  # Internal fused edge, or a different original phase.
+            if not producers or not receivers:
+                raise DataflowError('RESOURCE_INFEASIBLE',
+                    'Restricted transport lacks both original physical peers in this phase')
+            for producer in producers:
+                for receiver in receivers:
+                    source = producer.transport_endpoint(deadline_ms=remaining())
+                    destination = receiver.transport_endpoint(deadline_ms=remaining())
+                    shared = producer.bind_transport_reader(destination,
+                        reader_endpoint=receiver, deadline_ms=remaining())
+                    validate_transport_pair(spec.transport_requirement, source, destination,
+                                            shared_allowed=shared)
+
     def _bind_live_transport(self, *, deadline):
         """Install only the sealed routes of the currently assigned work."""
         works = tuple(self._works[endpoint._work_binding[0]] for endpoint in self._endpoints.values()
@@ -1374,9 +1409,13 @@ class DataflowExecution:
             # every activation and all later business still count against the
             # unchanged interval. Never move it past partly activated work.
             self._checkpoint_at = time.monotonic()
-        source_ready = []
+        # No logical work (including actor construction) may run before all
+        # restricted physical pairs in this original cohort are confirmed.
         for lease, stage, demand in ready:
             self._activate(lease, stage)
+        self._probe_restricted_transports(ready, deadline=deadline)
+        source_ready = []
+        for lease, stage, demand in ready:
             if self._physical.chunk_policies and not demand.work.source_split_ids:
                 continue  # The same actual physical slot awaits a real ready chunk.
             self._dispatch_work(lease, stage, demand.work)
