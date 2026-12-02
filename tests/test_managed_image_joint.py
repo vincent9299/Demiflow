@@ -205,9 +205,11 @@ def launch_observed(root, value, window, monkeypatch, *, resume=False):
         image_checkpoint_fixture=(root/'flows/image.py').is_file())))
     driver = str(Path(__file__).with_name('joint_forge_fault_driver.py'))
     original = subprocess.Popen
-    target = str(runs.directory(root,value['run_id'])/'runtime/demiflow/workbench/runs/worker.py')
+    target = str(runs.directory(root,value['run_id'])/'runtime/demiflow/forge/runs/worker.py')
+    launches = []
     def launch(command,*args,**kwargs):
         if isinstance(command,list) and len(command)>4 and command[3]==target and command[4]=='supervise':
+            launches.append(command[3])
             command = command[:3]+[driver,target]+command[4:]
         return original(command,*args,**kwargs)
     with monkeypatch.context() as scope:
@@ -216,6 +218,7 @@ def launch_observed(root, value, window, monkeypatch, *, resume=False):
             runs.resume(root,value['run_id'],expected=value['digest'],expected_attempt=1)
         else:
             runs.start(root,value['run_id'],expected=value['digest'])
+    assert launches == [target], 'The real sealed supervisor must receive the fault observer'
 
 
 def start_fault(root, value, window, monkeypatch):
