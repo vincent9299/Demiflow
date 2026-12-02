@@ -408,27 +408,31 @@ def test_uncertain_worker_acceptance_preserves_original_mutation_and_reservation
     snapshots = resources.get
     calls = []
 
+    receipt = None
     def lose_first_receipt(context, plan):
+        nonlocal receipt
         calls.append((context, plan))
         if len(calls) == 1:
             if committed:
-                submit(context, plan)
+                receipt = submit(context, plan)
             raise ConnectionError('receipt unavailable')
-        return submit(context, plan)
+        # Model the ResourceManager's original operation/payload dedup receipt.
+        assert calls[0] == (context, plan)
+        if receipt is None:
+            receipt = submit(context, plan)
+        return receipt
 
     resources.apply = lose_first_receipt
     resources.get = lambda scope: dict(snapshots(scope), desired_revision=len(resources.applied))
     work = make_work()
-    if not committed:
-        with pytest.raises(DataflowError, match='acceptance remains unconfirmed'):
-            place(scheduler, work)
-        assert not scheduler.leases and scheduler._resident_used == 0
-        with pytest.raises(DataflowError, match='another worker acceptance'):
-            place(scheduler, make_work())
-        assert len(calls) == len(resources.boots) == 1
+    with pytest.raises(DataflowError, match='acceptance remains unconfirmed'):
+        place(scheduler, work)
+    assert not scheduler.leases and scheduler._resident_used == 0
+    with pytest.raises(DataflowError, match='another worker acceptance'):
+        place(scheduler, make_work())
+    assert len(calls) == len(resources.boots) == 1
     lease = place(scheduler, work)
-    if not committed:
-        assert len(calls) == 2 and calls[0] == calls[1]
+    assert len(calls) == 2 and calls[0] == calls[1]
     assert len(resources.applied) == len(resources.boots) == len(scheduler.leases) == 1
     assert resources.boots[lease.allocation_id] == lease.boot_id
     assert scheduler._resident_used == scheduler._cumulative_cost == work.resident_bytes

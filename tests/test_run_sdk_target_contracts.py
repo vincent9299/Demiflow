@@ -84,7 +84,7 @@ def test_field_declarations_reject_ambiguous_names_and_known_collisions():
         ds.rename_columns({'a': 'b'})
     with pytest.raises(ValueError, match='one name'):
         ds.rename_columns(['x'])
-    assert len(ds.sum().schema().names) == 2
+    assert [agg.get_target_column() for agg in ds.sum()._plan.operations[-1].aggregates] == ['a', 'b']
 
 
 def test_generic_exclusion_preserves_duplicate_left_rows_and_nulls(tmp_path):

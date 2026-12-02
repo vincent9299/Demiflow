@@ -104,6 +104,10 @@ class DataflowScheduler:
         self._cumulative_cost = 0
         self._desired_revision = 0
         self._closed = False
+        self._closing = False
+        self._close_mutation = None
+        self._close_accepted = False
+        self._close_fallback = None
         self._physical_exit_confirmed = False
         self._pending_apply = None
         self._requests = {}
@@ -135,7 +139,7 @@ class DataflowScheduler:
 
     # -- E010 enqueue -----------------------------------------------------
     def enqueue(self, work: ReadyWork) -> None:
-        if self._closed:
+        if self._closed or self._closing:
             raise DataflowError("CANCELLED", "scheduler is closed")
         if not isinstance(work, ReadyWork):
             raise DataflowError("INVALID_CONTRACT", "enqueue requires ReadyWork")
@@ -226,7 +230,8 @@ class DataflowScheduler:
 
     def place_job(self, occurrence, profile, operation_id):
         stage = next((job for job in self._physical.jobs if job.occurrence_id == occurrence), None)
-        if stage is None or self._resident_by_allocation:
+        if (self._closing or stage is None or self._resident_by_allocation
+                or self._pending_apply is not None or self._pending_retirement is not None):
             raise DataflowError('INVALID_CONTRACT', 'A sealed job needs an available placement phase')
         demand = (stage.stage_id, profile, operation_id, profile.requests['memory_bytes'])
         if self._job_budget is None or any(profile.requests[k] > self._job_budget[k]
@@ -252,12 +257,13 @@ class DataflowScheduler:
         if not self._fits_resident(resident, stages):
             raise DataflowError('RESOURCE_INFEASIBLE', 'resident group exceeds admitted memory budget')
         remaining = {h.host_id: dict(h.logical_resources) for h in (self._hosts if hosts is None else hosts)}
-        for stage_id, host, _ in live:
+        for stage_id, host, resident_bytes in live:
             if host not in remaining:
                 continue
             profile = self._stages[stage_id].profile
-            for key in ('cpu_millis', 'memory_bytes'):
-                remaining[host][key] = remaining[host].get(key, 0) - profile.requests[key]
+            remaining[host]['cpu_millis'] = remaining[host].get('cpu_millis', 0) - profile.requests['cpu_millis']
+            remaining[host]['memory_bytes'] = remaining[host].get('memory_bytes', 0) - max(
+                resident_bytes, profile.requests['memory_bytes'])
             remaining[host]['gpu'] = remaining[host].get('gpu', 0) - gpu_count(profile)
         assigned, groups = {}, {}
         for demand in pending:
@@ -265,10 +271,11 @@ class DataflowScheduler:
             key = ('group', tuple(sorted(affinity))) if len(affinity) > 1 else ('work', demand[2])
             groups.setdefault(key, []).append(demand)
         for group, demands in sorted(groups.items(), key=lambda pair: (
-                -sum(item[1].requests['memory_bytes'] for item in pair[1]),
+                -sum(max(item[3], item[1].requests['memory_bytes']) for item in pair[1]),
                 -sum(item[1].requests['cpu_millis'] for item in pair[1]), pair[0])):
             need = {key: sum(item[1].requests[key] for item in demands)
                     for key in ('cpu_millis', 'memory_bytes')}
+            need['memory_bytes'] = sum(max(item[3], item[1].requests['memory_bytes']) for item in demands)
             need['gpu'] = sum(gpu_count(item[1]) for item in demands)
             affinity = group[1] if group[0] == 'group' else ()
             pinned = {host for stage, host, _ in live if stage in affinity}
@@ -384,7 +391,7 @@ class DataflowScheduler:
             self._publication_reservation.admit(active, resident, self._resident_budget, publishing=True)
 
     def choose(self, *, now_ms: int) -> ScheduleChoice:
-        if self._closed:
+        if self._closed or self._closing:
             raise DataflowError("CANCELLED", "scheduler is closed")
         if not self._ready:
             return ScheduleChoice(None, self._policy.control_timeout_ms, "idle")
@@ -490,21 +497,11 @@ class DataflowScheduler:
             raise DataflowError("CAPACITY_PENDING", str(error), retryable=True,
                                 context={"allocation_id": allocation_id}) from error
         except Exception as error:
-            # The allocator may have committed before the caller lost the reply.
-            # A scoped observation for this unique allocation proves acceptance.
-            # Otherwise retain the exact payload and context for idempotent replay.
-            try:
-                observed = self._observation(allocation_id)
-                revision = self._resources.get(self.scope_id)["desired_revision"] if observed else None
-            except Exception as observation_error:
-                error.add_note("Resource observation unavailable: " + str(observation_error))
-                revision = None
-            if revision is None:
-                raise DataflowError("CAPACITY_PENDING", "worker acceptance remains unconfirmed",
-                                    retryable=True, context={"allocation_id": allocation_id}) from error
-            if revision != context.expected_revision + 1:
-                raise DataflowError("FENCED", "resource scope changed after uncertain acceptance",
-                                    context={"allocation_id": allocation_id}) from error
+            # A visible allocation and revision alone do not authenticate the
+            # requested program/profile. Preserve the original mutation and
+            # obtain its original idempotent receipt on the next admission turn.
+            raise DataflowError("CAPACITY_PENDING", "worker acceptance remains unconfirmed",
+                                retryable=True, context={"allocation_id": allocation_id}) from error
         self._desired_revision = revision
         self._requests[allocation_id] = plan.desired_workers[-1]
         self._allocation_by_operation[work.operation_id] = (work, allocation_id)
@@ -523,7 +520,7 @@ class DataflowScheduler:
         The desired plan includes existing live workers. Failed/pending physical
         allocations remain visible to close(), even if activation never ran.
         """
-        if self._closed:
+        if self._closed or self._closing:
             raise DataflowError("CANCELLED", "scheduler is closed")
         from demiflow.execution.scheduler.native_limits import admission_timeout_ms
 
@@ -631,7 +628,7 @@ class DataflowScheduler:
         """Reserve the logical slot on a lease that already passed physical admission."""
         run_id, attempt, fence = self._owner_binding()
         current = self.leases.get(lease.allocation_id)
-        if (self._closed or current is None or replace(current, expires_at_ms=lease.expires_at_ms) != lease
+        if (self._closed or self._closing or current is None or replace(current, expires_at_ms=lease.expires_at_ms) != lease
                 or current.expires_at_ms <= _now_ms() or lease.allocation_id in self._retirements
                 or type(work) is not PartitionWork or work.stage_id != lease.stage_id
                 or work.partition_id not in lease.partition_ids
@@ -676,93 +673,153 @@ class DataflowScheduler:
         self._allocation_by_work[work.work_id] = lease.allocation_id
         return self._assignment_epoch
 
+    def _known_allocations(self):
+        allocations = set(self.leases) | set(self._requests)
+        if self._pending_apply is not None:
+            allocations.add(self._pending_apply[1].allocation_id)
+        if self._pending_retirement is not None:
+            allocations.add(self._pending_retirement[0])
+        return allocations
+
+    def _recover_close_acceptance(self):
+        # A lost receipt can be recovered only from the original closed intent,
+        # with its exact payload/revision. SCOPE_CLOSED alone proves no exit.
+        if self._close_accepted or self._close_mutation is None:
+            return self._close_accepted
+        read = getattr(self._resources.state, 'scope', None)
+        if read is None:
+            return False
+        context, spec = self._close_mutation
+        run_id, attempt, fence = self._owner_binding()
+        if (attempt, fence) != (context.controller_epoch, context.authority_token):
+            raise DataflowError('FENCED', 'Scope close belongs to the original owner')
+        value = read(self.scope_id)
+        if (value is not None and value['run_id'] == run_id
+                and value['state'] in ('CLOSING', 'CLOSED')
+                and value['close_document'] == spec
+                and value['desired_revision'] == context.expected_revision + 1):
+            self._close_accepted = True
+            self._desired_revision = value['desired_revision']
+        return self._close_accepted
+
+    def _scope_exit_confirmed(self, *, deadline):
+        # Stream every original page. In particular, the first page's empty
+        # obligation list cannot stand in for later allocation observations.
+        missing = self._known_allocations()
+        pending_id = self._pending_apply[1].allocation_id if self._pending_apply else None
+        token, snapshot_id = None, None
+        while True:
+            if time.monotonic() >= deadline:
+                return False
+            page = (self._resources.get(self.scope_id) if token is None
+                    else self._resources.get(self.scope_id, token))
+            if snapshot_id is None:
+                snapshot_id = page.get('snapshot_id')
+            elif page.get('snapshot_id') != snapshot_id:
+                return False
+            if page.get('cleanup_obligations') or page.get('pending_and_shortfall'):
+                return False
+            for row in page['allocations']:
+                if row.get('cleanup') != 'CONFIRMED':
+                    return False
+                missing.discard(row['allocation_id'])
+            following = page.get('next_page_token')
+            if following is None:
+                break
+            if following == token:
+                raise DataflowError('INVALID_CONTRACT', 'Resource snapshot page did not advance')
+            token = following
+        if missing and self._close_accepted and missing == {pending_id}:
+            # The original close was accepted atomically by 08, after its
+            # last desired revision. No later apply can create this absent
+            # pending allocation. Complete snapshot absence PLUS that sealed
+            # intent proves it never became a physical owner; None alone does not.
+            missing.clear()
+        return not missing
+
+    def _wait_for_scope_exit(self, *, deadline, cleanup_progress):
+        _, _, fence = self._owner_binding()
+        while time.monotonic() < deadline:
+            self._resources.reconcile_once(fence, deadline, 1)
+            if cleanup_progress is not None:
+                cleanup_progress(deadline)
+            try:
+                if self._scope_exit_confirmed(deadline=deadline):
+                    return
+            except ResourceError as error:
+                if error.code != 'RESYNC_REQUIRED':
+                    raise
+            time.sleep(min(.01, max(0, deadline - time.monotonic())))
+        raise DataflowError('DEADLINE_EXCEEDED', 'owned worker exit remains unconfirmed')
+
     def close(self, *, deadline_ms: int, cleanup_progress=None) -> None:
         if self._closed:
             return
+        if type(deadline_ms) is not int or deadline_ms <= 0:
+            raise DataflowError('INVALID_CONTRACT', 'Close requires a positive remaining deadline')
+        deadline = time.monotonic() + deadline_ms / 1000
+        self._closing = True
         if self._execution_shares is not None:
             self._execution_shares.stop_action(self._action_id)
-        _, _, fence = self._owner_binding()
         try:
-            if self._pending_apply is not None or self._pending_retirement is not None:
-                self._desired_revision = self._resources.get(self.scope_id)["desired_revision"]
-            accepted = self._resources.close(self._context("close-" + uuid.uuid4().hex), {
-                "mode": "ABANDON", "engine_receipt_ref": "execution-close",
-                "terminate_deadline_ms": deadline_ms, "reason": "execution_close"})
+            if self._close_mutation is None:
+                if self._pending_apply is not None or self._pending_retirement is not None:
+                    self._desired_revision = self._resources.get(self.scope_id)['desired_revision']
+                self._close_mutation = (self._context('close-' + uuid.uuid4().hex), {
+                    'mode': 'ABANDON', 'engine_receipt_ref': 'execution-close',
+                    'terminate_deadline_ms': deadline_ms, 'reason': 'execution_close'})
+            if not self._close_accepted:
+                context, spec = self._close_mutation
+                accepted = self._resources.close(context, spec)
+                self._desired_revision = accepted['desired_revision']
+                self._close_accepted = True
+            self._wait_for_scope_exit(deadline=deadline, cleanup_progress=cleanup_progress)
         except Exception as failure:
-            # A failed scope terminal must not strand its already-owned workers.
-            # Retire only the original outstanding requests through the SAME
-            # ResourceManager. This does not invent an exit proof or claim that
-            # the scope closed; the original failure remains observable.
             try:
-                self._retire_after_close_failure(deadline_ms=deadline_ms, cleanup_progress=cleanup_progress)
+                remaining_ms = int((deadline - time.monotonic()) * 1000)
+                self._retire_after_close_failure(deadline_ms=remaining_ms,
+                                                 cleanup_progress=cleanup_progress)
                 self._physical_exit_confirmed = True
                 self._confirm_execution_scope_exit()
             except Exception as cleanup:
-                failure.add_note("Owned worker retirement also failed: " + str(cleanup))
+                if cleanup is not failure:
+                    failure.add_note('Owned worker retirement also failed: ' + str(cleanup))
             raise
-        self._desired_revision = accepted["desired_revision"]
-        deadline = time.monotonic() + deadline_ms / 1000.0
-        while True:
-            # Cleanup I/O may use the entire grace. Claim only the operation
-            # we can actually attempt; an unstarted leased sibling would wait
-            # its claim TTL even after the held thread has really exited.
-            self._resources.reconcile_once(fence, deadline, 1)
-            if cleanup_progress is not None:
-                cleanup_progress(deadline)
-            snapshot = self._resources.get(self.scope_id)
-            if not snapshot.get("cleanup_obligations") and all(a.get("cleanup") == "CONFIRMED" for a in snapshot["allocations"]):
-                self._work_assignments.clear()
-                self._allocation_by_work.clear()
-                self._closed = True
-                self._physical_exit_confirmed = True
-                self._confirm_execution_scope_exit()
-                return
-            if time.monotonic() >= deadline:
-                raise DataflowError("DEADLINE_EXCEEDED", "worker exit remains unconfirmed")
-            time.sleep(min(0.01, max(0, deadline - time.monotonic())))
+        self._work_assignments.clear()
+        self._allocation_by_work.clear()
+        self._pending_apply = None
+        self._pending_retirement = None
+        self._closed = True
+        self._physical_exit_confirmed = True
+        self._confirm_execution_scope_exit()
 
     def _retire_after_close_failure(self, *, deadline_ms: int, cleanup_progress=None) -> None:
-        allocations = tuple(self.leases)
-        if self._pending_apply is not None:
-            _, lease, _, _ = self._pending_apply
-            if self._observation(lease.allocation_id) is not None:
-                allocations += (lease.allocation_id,)
-        if not allocations:
-            return
-        deadline = time.monotonic() + deadline_ms / 1000.0
-        snapshot = self._resources.get(self.scope_id)
-        self._desired_revision = snapshot["desired_revision"]
-        retirements = tuple(ReleaseSpec(allocation_id, "ABANDON",
-            "close-failed-" + allocation_id, max(1, deadline_ms), "scope_close_failed")
-            for allocation_id in allocations)
-        try:
-            accepted = self._resources.apply(self._context(uuid.uuid4().hex),
-                ResourcePlan(self.scope_id, (), retirements))
-            self._desired_revision = accepted["desired_revision"]
-        except Exception as failure:
-            # close() may have committed and then lost its reply. In that case
-            # its original terminal intents already own the cleanup work.
-            if getattr(failure, "code", None) != "SCOPE_CLOSED":
-                raise
-        _, _, fence = self._owner_binding()
-        while True:
-            # Cleanup I/O may use the entire grace. Claim only the operation
-            # we can actually attempt; an unstarted leased sibling would wait
-            # its claim TTL even after the held thread has really exited.
-            self._resources.reconcile_once(fence, deadline, 1)
-            if cleanup_progress is not None:
-                cleanup_progress(deadline)
-            reader = getattr(self._resources.state, "read_allocation", None)
-            if reader is not None:
-                observations = [reader(self.scope_id, allocation_id) for allocation_id in allocations]
-            else:
-                rows = {row["allocation_id"]: row for row in self._resources.get(self.scope_id)["allocations"]}
-                observations = [rows.get(allocation_id) for allocation_id in allocations]
-            if all(row is not None and row.get("cleanup") == "CONFIRMED" for row in observations):
-                return
-            if time.monotonic() >= deadline:
-                raise DataflowError("DEADLINE_EXCEEDED", "owned worker exit remains unconfirmed after scope close failed")
-            time.sleep(min(.01, max(0, deadline - time.monotonic())))
+        if type(deadline_ms) is not int or deadline_ms <= 0:
+            raise DataflowError('DEADLINE_EXCEEDED', 'scope close exhausted its cleanup deadline')
+        deadline = time.monotonic() + deadline_ms / 1000
+        closed = self._recover_close_acceptance()
+        if not closed:
+            allocations = tuple(sorted(self._known_allocations()))
+            if allocations:
+                if self._close_fallback is None:
+                    self._desired_revision = self._resources.get(self.scope_id)['desired_revision']
+                    retirements = tuple(ReleaseSpec(allocation_id, 'ABANDON',
+                        'close-failed-' + allocation_id, deadline_ms, 'scope_close_failed')
+                        for allocation_id in allocations)
+                    self._close_fallback = (self._context('retire-' + uuid.uuid4().hex),
+                        ResourcePlan(self.scope_id, (), retirements))
+                context, plan = self._close_fallback
+                try:
+                    accepted = self._resources.apply(context, plan)
+                    self._desired_revision = accepted['desired_revision']
+                except ResourceError as error:
+                    if error.code != 'SCOPE_CLOSED':
+                        raise
+                    # Keep every uncertain identity. The full observation below
+                    # must still prove exit (or the original accepted close).
+                    self._recover_close_acceptance()
+        self._wait_for_scope_exit(deadline=deadline, cleanup_progress=cleanup_progress)
+
 
     # -- E013 complete ----------------------------------------------------
     def complete(self, work_id: str, *, assignment_epoch: int, completion_ref: ArtifactRef) -> None:
