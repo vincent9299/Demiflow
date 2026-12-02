@@ -120,8 +120,10 @@ def test_sixteen_media_eight_partitions_one_physical_model(
     fixture['expected_uuid'] = selected['uuid']
     monkeypatch.setenv('CUDA_DEVICE_ORDER', 'PCI_BUS_ID')
     evidence = {'mode': mode, 'run_memory': memory, 'service_rss': 2*1024**3,
-                'hardware_uuid': selected['uuid'], 'work_started': [], 'charged_samples': []}
+                'hardware_uuid': selected['uuid'], 'work_started': [], 'charged_samples': [],
+                'confirmed_phases': []}
     prepare, handle = DataflowExecution.prepare, DataflowExecution._handle_event
+    advance = DataflowExecution._advance_after_publication
 
     def save():
         (tmp_path / 'e1-proof.json').write_text(json.dumps(evidence, indent=2))
@@ -136,6 +138,7 @@ def test_sixteen_media_eight_partitions_one_physical_model(
             resident_bytes=stage.resident_bytes, profile=_thaw_json(stage.profile.requests))
             for stage in physical.stages],
             'source_splits': len(physical.splits),
+            'control_reserved_bytes': physical.residency.control_reserved_bytes,
             'groups': [list(group) for group in physical.residency.simultaneous_groups],
             'exchanges': [dict(mode=edge.mode, producers=list(edge.producer_partitions),
                                consumers=list(edge.consumer_partitions)) for edge in physical.exchanges]}
@@ -156,7 +159,8 @@ def test_sixteen_media_eight_partitions_one_physical_model(
         if event.kind == 'work_started':
             assert len(evidence['work_started']) < 80
             evidence['work_started'].append(dict(event.payload, work_id=event.work_id,
-                allocation_id=event.allocation_id, boot_id=event.boot_id))
+                allocation_id=event.allocation_id, boot_id=event.boot_id,
+                stage_id=execution._scheduler._lease_stage[event.allocation_id]))
             snapshot = device_pool('local').snapshot()
             if snapshot['active']:
                 evidence['charged_samples'].append({'devices': snapshot,
@@ -165,8 +169,19 @@ def test_sixteen_media_eight_partitions_one_physical_model(
             save()
         return result
 
+    def advanced(execution, image):
+        residency = execution._checkpoint.residency
+        assert len(evidence['confirmed_phases']) < 32
+        evidence['confirmed_phases'].append({'commit_id': image.commit_id,
+            'phase_complete': residency['phase_complete'],
+            'active_stages': list(residency['active_stages']),
+            'final': image.cut.final})
+        save()
+        return advance(execution, image)
+
     monkeypatch.setattr(DataflowExecution, 'prepare', prepared)
     monkeypatch.setattr(DataflowExecution, '_handle_event', observed)
+    monkeypatch.setattr(DataflowExecution, '_advance_after_publication', advanced)
     stop = threading.Event()
     monitor_errors = []
 
@@ -235,15 +250,28 @@ def test_sixteen_media_eight_partitions_one_physical_model(
         assert all(row['steps'] > 0 and row['elapsed_ms'] > 0 and
                    0 < row['allocated_peak'] < 8*1024**2 and row['reserved_peak'] <= 16*1024**2
                    for row in ends.values())
-        assert sum(row['event'] == 'start' for row in history) == 1, history
+        starts = [row for row in history if row['event'] == 'start']
         overlaps = [(cpu['n'], n) for cpu in evidence['cpu_work'] for n in ends
             if cpu['cpu_ns'] > 0 and max(cpu['start_ns'], begins[n]['monotonic_ns']) <
             min(cpu['end_ns'], ends[n]['monotonic_ns'])]
         evidence['actual_cpu_gpu_overlaps'] = overlaps
         if mode == 'overlap':
+            assert len(starts) == 1, history
             assert overlaps, 'No actual CPU/GPU compute interval overlapped'
         else:
             assert not overlaps, 'Finite CPU/GPU phases unexpectedly overlapped'
+            gpu = next(stage for stage in evidence['plan']['stages'] if 'embedding' in stage['kinds'])
+            cpu = next(stage for stage in evidence['plan']['stages'] if 'MapOp' in stage['kinds'])
+            evidence['cpu_gpu_coexistence_minimum'] = (gpu['resident_bytes'] + cpu['resident_bytes'] +
+                                                      evidence['plan']['control_reserved_bytes'])
+            assert evidence['cpu_gpu_coexistence_minimum'] > memory
+            gpu_cuts = [cut for cut in evidence['confirmed_phases'] if cut['phase_complete'] and
+                        gpu['id'] in cut['active_stages']]
+            assert len(starts) == len(gpu_cuts)
+            assert len({item['worker_process_id'] for item in evidence['work_started']
+                        if item['stage_id'] == gpu['id']}) == len(starts)
+            evidence['model_rebuild_reason'] = 'Original CPU/GPU/control reservations cannot coexist; each ' \
+                'initialization belongs to an original confirmed GPU phase and its real Worker process.'
         assert evidence['charged_samples']
         assert not monitor_errors, monitor_errors
         assert evidence['active_cuda_process']['devices']['active']
