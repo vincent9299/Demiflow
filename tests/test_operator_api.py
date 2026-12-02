@@ -183,14 +183,21 @@ def test_recorded_api_is_not_reexecuted_and_cached_pixels_are_verified(APIs, app
     env = declaration(APIs, 'codex')
     options = {'codex_agent': {'bin': str(app_server[0])}, 'timeout_s': 4}
     storage = {'sqlite_journal': {'path': str(tmp_path / 'api-calls.sqlite')}}
-    first = collect(node(env, options, storage))[0]
+    from _agent_runtime_fixtures import collect_actor_component
+    def component():
+        declaration = node(env, options)
+        declaration._stages[-1]._runtime.options.update(storage)
+        return collect_actor_component(declaration)[0]
+    # Private recorded API replay is the explicit domain-client contract.
+    # Native Dataset confirmation is exercised by the YAML test below.
+    first = component()
     assert first.get('answer') == 'done', first.get('error')
     before = len(events(app_server))
-    cached = collect(node(env, options, storage))[0]
+    cached = component()
     assert cached['call']['reused'] and len(APIs[0]) == 1
     assert len(events(app_server)) == before
     Path(unquote(urlsplit(APIs[2]['uri']).path)).unlink()
-    failed = collect(node(env, options, storage))[0]
+    failed = component()
     assert 'error' in failed and failed['error']['call']['reused']
     assert len(APIs[0]) == 1 and len(events(app_server)) == before
     with pytest.raises(ValueError, match='Recorded-only'):
@@ -366,15 +373,17 @@ def test_yaml_actor_runs_and_closes_through_real_runtime(APIs, tmp_path, server,
     server['respond'] = lambda body, index: ({'api_calls': calls, 'response': None} if index == 0
         else {'api_calls': [], 'response': {'result': 'done'}})
     ds = data.from_items([{'q': 'one'}]).map_agent('enrich', config=cfg,
-        inputs={'payload': 'q'}, output='answer', error_output='error', call_output='call',
-        options={'sqlite_journal': {'path': str(tmp_path / 'actor.sqlite')}})
-    row = collect(ds)[0]
+        inputs={'payload': 'q'}, output='answer', error_output='error', call_output='call')
+    from _agent_runtime_fixtures import collect_after_ack, resume_collect
+    with _local_execution(worker_mode='thread'):
+        rows, reference = collect_after_ack(ds, tmp_path/'run', monkeypatch)
+    row = rows[0]
     assert row.get('answer') == 'done', row.get('error')
     assert [o['result'] for o in row['call']['environment']['observations']] == [11, 13]
     assert [c[0] for c in fixtures.calls] == ['construct', 'start', 'invoke', 'invoke', 'stop', 'close']
     if runtime == 'codex':
-        cached = collect(ds)[0]
-        assert cached['call']['reused']
+        cached = resume_collect(ds, reference)[0]
+        assert cached == row
         assert [c[0] for c in fixtures.calls] == ['construct', 'start', 'invoke', 'invoke', 'stop', 'close']
 
 

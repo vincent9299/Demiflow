@@ -117,7 +117,7 @@ def test_metadata_budget_is_checked_before_decoder_process(tmp_path, monkeypatch
     started = []
     monkeypatch.setattr(decoder.subprocess, 'run', lambda *a, **kw: started.append(True))
     with RunContext.start(tmp_path / 'run', limits={'max_scratch_bytes': 16384}) as run:
-        with run.action({'kind': 'image-boundary-fixture'}) as action:
+        with run.action({'kind': 'materialize', 'source': {'fixture': 'image-boundary'}}) as action:
             sink = ObjectSink(action, max_object_bytes=4096)
             with pytest.raises(RecoveryContractError, match='scratch admission'):
                 store_received(sink, png(), OPTIONS)
@@ -133,7 +133,7 @@ def test_proof_covers_complete_decoder_policy_and_never_replaces_object_check(tm
         return original(*args, **kwargs)
     monkeypatch.setattr(decoder, 'decode_image', observed)
     with RunContext.start(tmp_path / 'run') as run:
-        with run.action({'kind': 'image-boundary-fixture'}) as action:
+        with run.action({'kind': 'materialize', 'source': {'fixture': 'image-boundary'}}) as action:
             sink = ObjectSink(action, max_object_bytes=4096)
             raw = png()
             reference = store_received(sink, raw, OPTIONS)
@@ -168,7 +168,7 @@ def test_changed_pixel_policy_cannot_reuse_success_proof(tmp_path):
                                       (png(16), 'pixels')])
 def test_invalid_content_never_publishes_an_object(tmp_path, raw, match):
     with RunContext.start(tmp_path / 'run') as run:
-        with run.action({'kind': 'image-boundary-fixture'}) as action:
+        with run.action({'kind': 'materialize', 'source': {'fixture': 'image-boundary'}}) as action:
             sink = ObjectSink(action, max_object_bytes=4096)
             with pytest.raises(ValueError, match=match):
                 store_received(sink, raw, OPTIONS)
@@ -179,7 +179,7 @@ def test_invalid_content_never_publishes_an_object(tmp_path, raw, match):
 
 def test_received_effect_can_finish_after_cooperative_stop(tmp_path):
     with RunContext.start(tmp_path / 'run') as run:
-        with run.action({'kind': 'image-boundary-fixture'}) as action:
+        with run.action({'kind': 'materialize', 'source': {'fixture': 'image-boundary'}}) as action:
             sink = ObjectSink(action, max_object_bytes=4096)
             def stopped():
                 raise RecoveryContractError('controlled cooperative stop')
@@ -196,7 +196,7 @@ def test_received_effect_can_finish_after_cooperative_stop(tmp_path):
 
 def test_decoder_floor_does_not_expand_original_memory_ceiling(tmp_path):
     with RunContext.start(tmp_path / 'run', limits={'max_rss_bytes': 32 * 1024**2}) as run:
-        with run.action({'kind': 'image-boundary-fixture'}) as action:
+        with run.action({'kind': 'materialize', 'source': {'fixture': 'image-boundary'}}) as action:
             sink = ObjectSink(action, max_object_bytes=4096)
             with pytest.raises(RecoveryContractError, match='at least 64 MiB'):
                 store_received(sink, png(), OPTIONS)

@@ -63,12 +63,14 @@ prompts:
     logs = []
     spec = VLLMService({'model_path': str(tmp_path), 'startup_timeout_s': 5,
                         'poll_interval_s': .01, 'shutdown_timeout_s': .1},
-                       root=tmp_path, log_path=tmp_path / 'service.log', log=logs.append)
+                       root=tmp_path, log_path=tmp_path / 'service.log')
     def node(rows=None, **kwargs):
         return data.from_items(rows if rows is not None else [{'value': i} for i in range(8)]).map_prompt(
             'test', config=pack, inputs={'value': 'value'}, output='result',
             service=spec, concurrency=4, **kwargs)
-    yield spec, node, processes, logs, port, pack
+    from demiflow.execution.pipeline.local_kernel import local_execution
+    with local_execution(worker_mode='thread'):
+        yield spec, node, processes, logs, port, pack
     # Even assertion failures must not leave test children behind.
     for p in processes:
         if p.poll() is None:
@@ -118,15 +120,15 @@ def test_config_and_native_command(tmp_path):
 
 def test_lazy_concurrent_start_replay_and_repeat_action(managed, tmp_path):
     spec, node, processes, logs, port, pack = managed
-    plan = node(options={'journal_dir': str(tmp_path / 'calls')})
+    plan = node(options={'sqlite_journal': {'path': str(tmp_path / 'calls.sqlite')}})
     assert not processes and not (tmp_path / '_demiflow').exists()
     assert plan.materialize().count().take(1)[0]['count'] == 8
-    assert len(processes) == 1 and sum('Model ready' in msg for msg in logs) == 1
+    assert len(processes) == 1 and spec.log_path.exists()
     assert_reaped(processes)
     # Both the same actor and a new node reuse full responses without loading.
     assert plan.materialize().count().take(1)[0]['count'] == 8
     spec._config['gpus'] = [7]  # Placement is excluded from request identity.
-    assert node(options={'journal_dir': str(tmp_path / 'calls')}, max_requests=0).materialize().count().take(1)[0]['count'] == 8
+    assert node(options={'sqlite_journal': {'path': str(tmp_path / 'calls.sqlite')}}, max_requests=0).materialize().count().take(1)[0]['count'] == 8
     assert len(processes) == 1
     # A new event loop on the original plan gets a fresh execution owner.
     fresh = node([{'value': 'new'}])
@@ -167,7 +169,6 @@ def test_start_failure_aborts_even_with_error_column(managed, monkeypatch, failu
 
 def test_downstream_failure_releases_and_logging_cannot_prevent_cleanup(managed):
     spec, node, processes, _, _, _ = managed
-    spec.log = lambda _: (_ for _ in ()).throw(RuntimeError('bad logger'))
     def fail(row): raise RuntimeError('downstream fixture')
     with pytest.raises(RuntimeError, match='downstream fixture'):
         node().map(fail).materialize()
@@ -227,6 +228,7 @@ def test_gpu_conflict_does_not_disturb_running_owner(managed):
 def test_resource_wait_starts_only_after_release(managed, resource):
     import fcntl
     spec, _, processes, logs, port, pack = managed
+    spec.log = logs.append
     spec._config['resource_wait_timeout_s'] = 3
     control = spec.root / '_demiflow/local_model_gpus'
     control.mkdir(parents=True)
@@ -263,6 +265,7 @@ def test_resource_wait_starts_only_after_release(managed, resource):
 def test_wait_timeout_cancel_release_partial_locks_without_touching_owner(managed, outcome):
     import fcntl
     spec, _, processes, logs, _, pack = managed
+    spec.log = logs.append
     spec._config.update(gpus=[0, 1], data_parallel_size=2,
                         resource_wait_timeout_s=.1 if outcome == 'timeout' else 3)
     control = spec.root / '_demiflow/local_model_gpus'
@@ -371,3 +374,47 @@ def test_prefix_cache_policy_is_explicit_and_optional(tmp_path):
         assert ([a for a in argv if 'enable-prefix-caching' in a] == ([] if flag is None else [flag]))
     with pytest.raises(ValueError,match='enable_prefix_caching'):
         vllm_config({'model_path':'model','enable_prefix_caching':0})
+
+
+def test_native_service_callback_remains_explicit_and_low_level_cleanup_is_independent(managed):
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    spec, node, processes, _, _, pack = managed
+    spec.log = lambda _: (_ for _ in ()).throw(RuntimeError('bad logger'))
+    with pytest.raises(DataflowError, match='log callbacks'):
+        node()
+    assert not processes
+    async def invoke():
+        owner = spec.bind(pack.prompt_definitions['test'].model)
+        try:
+            await owner.ensure_ready()
+        finally:
+            await owner.aclose()
+    asyncio.run(invoke())
+    assert_reaped(processes)
+
+
+@pytest.mark.parametrize('kind', ['prompt', 'embedding'])
+def test_vllm_normalizes_once_to_passive_native_service_before_sealing(managed, monkeypatch, kind):
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.services.http import ManagedHTTPService, freeze_managed_http
+    import demiflow.services.http as http
+    spec, node, processes, _, _, pack = managed
+    def forbid(*args, **kwargs):
+        pytest.fail('passive declaration constructed a live HTTP owner')
+    monkeypatch.setattr(http, '_HTTPOwner', forbid)
+    if kind == 'prompt':
+        actor = node()._stages[-1]
+        service = actor._runtime._service
+    else:
+        from demiflow.embeddings import EmbeddingModel
+        model = EmbeddingModel(name='fixture', revision='r1', dimensions=2,
+                               base_url=pack.prompt_definitions['test'].model.base_url)
+        actor = data.from_items([{'text': 'one'}]).map_embeddings(
+            model=model, inputs={'text': 'text'}, output='vector', service=spec)._stages[-1]
+        service = actor.service
+    assert type(service) is ManagedHTTPService and not processes
+    frozen = freeze_managed_http(service)
+    spec._config['gpus'] = [7]
+    monkeypatch.setenv('DECLARATION_AFTER_FREEZE', 'changed')
+    assert freeze_managed_http(service) == frozen
+    assert service.gpus == (0,)

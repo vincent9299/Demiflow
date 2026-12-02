@@ -71,13 +71,24 @@ elif mode == 'execute':
     from demiflow.execution.pipeline.run_context import current_run
     import demiflow.execution.checkpoint.commit as protocol
     from demiflow.execution.outputs.object_sink import ObjectSink
+    def cut_observation(run, fact):
+        from dataclasses import asdict
+        from demiflow.execution.storage.state_artifacts import StateArtifacts
+        from demiflow.execution.contracts.dataflow_codec import decode_wire_document
+        from demiflow.execution.seal.sealed_plans import load_execution_plan
+        state = (fact.get('prepared') or {}).get('state', {}).get('dataflow-cut-v3') if fact else None
+        if state is None:
+            return None
+        bounds = load_execution_plan(run.directory, fact['action_id'])['physical'].bounds
+        image = decode_wire_document(StateArtifacts(run).read(state)['image'],
+                                     type_name='RecoveryImage', bounds=bounds)
+        return {'final': image.cut.final, 'source_vector': [asdict(source) for source in image.source_vector]}
+
     def pause(commit_id=None, run=None):
         run = run or current_run()
         fact = run.journal.execution_commit(commit_id) if commit_id else None
         observe('fault')
-        from demiflow.execution.storage.state_artifacts import StateArtifacts
-        cut = (StateArtifacts(run).read(fact['prepared']['state']['dataflow-cut-v3'])
-               if fact and 'dataflow-cut-v3' in fact['prepared'].get('state', {}) else None)
+        cut = cut_observation(run, fact)
         write_json(Path(root)/'joint_fault_ready.json',dict(window=window['window'],fact=fact,cut=cut,run_id=run.ref.run_id))
         until = time.monotonic() + 120
         while time.monotonic() < until:
@@ -92,13 +103,16 @@ elif mode == 'execute':
             fact = run.journal.execution_commit(commit_id)
             final=window['window'].startswith('final_')
             point=window['window'].removeprefix('final_') if final else window['window']
-            from demiflow.execution.storage.state_artifacts import StateArtifacts
-            state = (fact.get('prepared') or {}).get('state', {}).get('dataflow-cut-v3')
-            cut = StateArtifacts(run).read(state) if state else None
-            matches = bool(cut) and (
-                fact['intent']['sinks'] == ['write_lance'] and cut['cut']['final'] if final else
-                fact['intent']['sinks'] == ['materialize'] and not cut['cut']['final']
-                and sum(source['next_sequence'] for source in cut['dataflow.sources.v3']) == 128)
+            cut = cut_observation(run, fact)
+            if final:
+                # The same committed graph WriteOp owns a child Lance scope.
+                # Its native/object preparation is authoritative; it has no
+                # independent RecoveryImage and is not a terminal label.
+                matches = fact['intent']['sinks'] == ['lance']
+            else:
+                matches = (bool(cut) and fact['intent']['sinks'] == ['materialize']
+                           and not cut['final']
+                           and sum(source['next_sequence'] for source in cut['source_vector']) == 128)
             if name == point and matches:
                 pause(commit_id)
         protocol.fault_point = fault

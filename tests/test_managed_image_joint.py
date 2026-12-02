@@ -1,5 +1,3 @@
-from relational_consumer_fixtures import run_lance_write
-from demiflow.lance import LanceWriteSpec
 """Latest P0–P2/resource + image joint acceptance, using actual Forge lifecycle.
 
 All HTTP is bounded loopback synthetic PNG/JSON. No provider or GPU is used.
@@ -99,9 +97,9 @@ def image_workspace_base(tmp_path_factory):
     root = tmp_path_factory.mktemp('joint-base')/'workspace'
     initialize_project(root)
     for name in ('flows','operators','tables','data'):(root/name).mkdir()
-    control = ws.read_control(root/'workspace.json');expected = ws.content_digest(control)
+    _, control, _ = ws.load_workspace(root);expected = ws.content_digest(control)
     control['locations']['local'] = dict(root='data',writable=True)
-    ws.write_control(root/'workspace.json',control,expected=expected)
+    ws.save_workspace_control(root,control,expected=expected)
     _, workspace, _ = ws.load_workspace(root)
     ws.bind_platform(root,expected=workspace['platform']['digest'],extras=['llm','images'])
     return root
@@ -124,7 +122,7 @@ def make_run(root, server, *, count=2, chain=False, materialize=False, limits=No
         schema=pa.schema([pa.field('instruction',pa.string(),nullable=False)])
         lance.write_dataset(pa.Table.from_pylist(items,schema=schema),str(root/'data/input.lance'))
         project_ops.attach_table(root,'input',relative_uri='input.lance',version=1,dataset_id='input',schema_name='input',schema_version='1')
-    code = 'from demiflow import data\nfrom demiflow.collect import FetchPolicy, LocalSource\n' + PROJECTION_SOURCE + '\n'
+    code = 'from demiflow import data\nfrom demiflow.lance import LanceWriteSpec\nfrom demiflow.collect import FetchPolicy, LocalSource\n' + PROJECTION_SOURCE + '\n'
     if chain:
         score = json_definition(server['base'])['prompts']['answer'];score['template'] = 'Score {{ pixels | image }}'
         pack['prompts']['score'] = score
@@ -165,7 +163,7 @@ def bundle(row: Input) -> Output:
         code += ".map_fetch(request='edited', output='__local_fetch', policy=FetchPolicy(local=LocalSource("+repr(str(root/'data'))+", path_layout='sha256_prefix2')), layout='bytes', max_bytes=4096, concurrency=1).map(fetched_body, fn_kwargs={'output': 'edited_pixels'})"
         columns = ['instruction','original','score','edited','edited_pixels']
     if materialize:code += '.materialize()'
-    code += '\n    return result.select_columns('+repr(columns)+").write_lance(target['uri'],mode='create',return_receipt=True)\n"
+    code += '\n    return result.select_columns('+repr(columns)+").write(LanceWriteSpec(target['uri'], mode='create')).run()\n"
     (root/'flows/image.py').write_text(code)
     (root/'flows/image.json').write_text(json.dumps(pack))
     params = dict(format='demiflow_forge_flow_parameters_v1',arguments=dict(target=dict(kind='output',location_id='local',relative_uri='joint.lance')))
@@ -262,8 +260,8 @@ def test_actual_forge_multibatch_cancel_resume_prefix(image_workspace_base,tmp_p
     ready = start_fault(root,value,window,monkeypatch)
     assert ready['fact']['status']==('prepared' if window=='after_prepared' else 'acked')
     assert 128 <= len(joint_http['requests']) <= 130
-    assert sum(source['next_sequence'] for source in ready['cut']['dataflow.sources.v3']) == 128
-    assert not ready['cut']['cut']['final']
+    assert sum(source['next_sequence'] for source in ready['cut']['source_vector']) == 128
+    assert not ready['cut']['final']
     runs.cancel(root,value['run_id']);previous = stop(root,value['run_id'])
     assert previous['status']=='cancelled' and previous['state']['usage_complete'] is True
     original_limits = runs.journal(root,value['run_id']).recovery_identity()['limits']
@@ -287,9 +285,13 @@ def test_actual_forge_multibatch_cancel_resume_prefix(image_workspace_base,tmp_p
     from types import SimpleNamespace
     from demiflow.execution.storage.state_artifacts import StateArtifacts
     states = StateArtifacts(SimpleNamespace(directory=runs.directory(root, value['run_id']), limits=original_limits))
-    cuts = [states.read(f['prepared']['state']['dataflow-cut-v3']) for f in outputs]
-    assert [sum(source['next_sequence'] for source in cut['dataflow.sources.v3']) for cut in cuts] == [128,130]
-    assert [cut['cut']['final'] for cut in cuts] == [False, True]
+    from demiflow.execution.contracts.dataflow_codec import decode_wire_document
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
+    bounds = load_execution_plan(runs.directory(root, value['run_id']), ready['fact']['action_id'])['physical'].bounds
+    cuts = [decode_wire_document(states.read(f['prepared']['state']['dataflow-cut-v3'])['image'],
+                                 type_name='RecoveryImage', bounds=bounds) for f in outputs]
+    assert [sum(source.next_sequence for source in cut.source_vector) for cut in cuts] == [128,130]
+    assert [cut.cut.final for cut in cuts] == [False, True]
     assert all(f['status']=='acked' for f in outputs) and joint_http['peak']<=2
     assert len({r['body']['prompt'] for r in joint_http['requests']})==130
     save_facts(root,value,result,joint_http,prefix_window=window,prefix_fact=ready['fact'],before_budgets=before_budgets)
@@ -312,7 +314,7 @@ def test_actual_forge_final_image_sink_resume_never_republishes(image_workspace_
     if window == 'after_acked': assert published_before_resume
     if published_before_resume: assert lance.dataset(uri).version == 1
     if damage:
-        item=ready['fact']['prepared']['sinks']['write_lance']['objects']['objects'][0]
+        item=ready['fact']['prepared']['sinks']['lance']['objects']['objects'][0]
         path=next((root/'data/.demiflow-objects').rglob(item['sha256']))
         path.write_bytes(b'x'*path.stat().st_size)
         with pytest.raises(ValueError,match='checksum differs'):

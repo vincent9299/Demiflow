@@ -22,6 +22,8 @@ def freeze_declaration(actor):
         # Deployment identity is separate from the historical vector/request
         # identity. Default service=None facts stay byte-for-byte unchanged.
         from demiflow.services.http import managed_http_digest
+        from demiflow.services.declaration import managed_service_declaration
+        actor.service = managed_service_declaration(actor.service, actor.model)
         actor._sealed_service_declaration = managed_http_digest(actor.service)
 
 

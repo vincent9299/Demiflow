@@ -537,7 +537,13 @@ class PromptActor(BoundOperatorLLMMap):
                 raise ValueError('Managed deployment requires online HTTP prompt execution')
         if service is not None:
             # Validate endpoint/transport when declaring, without starting it.
-            service.bind(validate_prompt_binding(operation, config).model)
+            from demiflow.services.http import ManagedHTTPService
+            if type(service) is ManagedHTTPService:
+                from demiflow.services.declaration import validate_endpoint
+                validate_endpoint(service, validate_prompt_binding(operation, config).model)
+            else:
+                # Standalone domain clients retain their explicit live service API.
+                service.bind(validate_prompt_binding(operation, config).model)
         super().__init__(operation, AsyncOperatorLLMRuntime(config, coordinator, options, service=service))
         self.when=None;self.call_output=None;self.error_output=None
         self._call_validations = {}

@@ -1036,6 +1036,9 @@ class Dataset:
         if len(set(extra))!=len(extra) or destinations.intersection(extra):raise ValueError('Prompt output columns must be distinct')
         if token_budget is not None and callable(getattr(token_budget,'validate_model',None)):
             token_budget.validate_model(operation.config.prompt_definitions[operation.prompt_name].model.name)
+        if service is not None:
+            from demiflow.services.declaration import managed_service_declaration
+            service = managed_service_declaration(service, definition.model)
         actor = PromptActor(operation, operation.config,
             InProcessOperatorLLMCoordinator(operation.max_requests), operation.options, service=service)
         if service is not None:

@@ -51,7 +51,14 @@ class EmbeddingActor:
         self.options, self.max_requests = runtime_options(options), max_requests
         self.service = service
         if service is not None:
-            service.bind(self.model)  # Validate endpoint binding without acquiring resources.
+            from demiflow.services.http import ManagedHTTPService
+            from demiflow.services.vllm import VLLMService
+            from demiflow.services.declaration import validate_endpoint
+            if type(service) in (ManagedHTTPService, VLLMService):
+                declaration = service.declaration(self.model) if type(service) is VLLMService else service
+                validate_endpoint(declaration, self.model)
+            else:
+                service.bind(self.model)  # Explicit standalone service API only.
         self.request_gate = request_gate if request_gate is not None else RequestGate(concurrency)
         self._diagnostics = None
         self._request_sender = None
