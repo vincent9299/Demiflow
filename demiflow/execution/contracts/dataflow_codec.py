@@ -720,8 +720,11 @@ def _wire_fields(type_name, payload, *, wire_schema=None):
         return tuple((name, ('lit', 'demiflow.dataflow_event.v5') if name == 'schema'
                       else _e(CHUNK_EVENT_KINDS) if name == 'kind' else spec)
                      for name, spec in original) + (('work_id', _S), ('assignment_epoch', _i(1)))
-    if type_name == 'HostDescriptor' and ('source_domains' in payload or 'online_reclamation_domains' in payload):
-        return (*original, ('source_domains', _STRS), ('online_reclamation_domains', _STRS))
+    if type_name == 'HostDescriptor':
+        domains = ((('source_domains', _STRS), ('online_reclamation_domains', _STRS))
+                   if 'source_domains' in payload or 'online_reclamation_domains' in payload else ())
+        shared = (('shared_memory', _B),) if 'shared_memory' in payload else ()
+        return (*original, *domains, *shared)
     if type_name == 'DomainProof' and any(key in payload for key in (
             'online_reclamation', 'reclamation_protocol', 'root_identity', 'capability_digest')):
         return (*original, ('online_reclamation', _B), ('reclamation_protocol', _OI),
@@ -819,7 +822,8 @@ def _frame_schema(type_name, payload):
             or type_name == 'WorkerAssignment' and any('output_distributions' in stage for stage in payload['stages'])):
         return 'demiflow.runtime_wire.v6'
     if (type_name == 'PhysicalDataflow' and payload.get('schema') in ('demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8')
-            or type_name == 'HostDescriptor' and ('source_domains' in payload or 'online_reclamation_domains' in payload)
+            or type_name == 'HostDescriptor' and any(key in payload for key in (
+                'source_domains', 'online_reclamation_domains', 'shared_memory'))
             or type_name == 'ExchangeSpec' and 'chunk_domain_id' in payload
             or type_name == 'DomainProof' and any(key in payload for key in (
                 'online_reclamation', 'reclamation_protocol', 'root_identity', 'capability_digest'))):
@@ -1277,6 +1281,8 @@ def _project_payload(value, type_name):
     if type_name == 'HostDescriptor' and not value.source_domains and not value.online_reclamation_domains:
         shape = {key: item for key, item in shape.items()
                  if key not in ('source_domains', 'online_reclamation_domains')}
+    if type_name == 'HostDescriptor' and not value.shared_memory:
+        shape = {key: item for key, item in shape.items() if key != 'shared_memory'}
     if type_name == 'DomainProof' and not value.online_reclamation:
         shape = {key: item for key, item in shape.items() if key not in (
             'online_reclamation', 'reclamation_protocol', 'root_identity', 'capability_digest')}
@@ -1761,6 +1767,7 @@ def _identity_project(value):
                      and field.name in {'distribution', 'transport_requirement'})
             and not (isinstance(value, HostDescriptor) and field.name in {'source_domains', 'online_reclamation_domains'}
                      and not value.source_domains and not value.online_reclamation_domains)
+            and not (isinstance(value, HostDescriptor) and field.name == 'shared_memory' and not value.shared_memory)
             and not (isinstance(value, DomainProof) and not value.online_reclamation and field.name in {
                 'online_reclamation', 'reclamation_protocol', 'root_identity', 'capability_digest'})
         }

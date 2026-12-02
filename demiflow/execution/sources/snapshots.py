@@ -454,6 +454,10 @@ def snapshot_source(
         immutable = {"kind": "FileSource", "format": source.format,
                      "file_count": len(entries), "manifest_digest": manifest_ref.digest,
                      "options_digest": _options_digest(source.options)}
+        from .native_output import file_native_output_declaration
+        native_output = file_native_output_declaration(source, entries, bounds=bounds)
+        if native_output is not None:
+            immutable['native_output_bound'] = native_output
         if declared is not None:
             import pyarrow as pa
             from demiflow.execution.contracts.record_schema import encode, KEY

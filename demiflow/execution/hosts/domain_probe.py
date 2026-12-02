@@ -43,7 +43,12 @@ def execute_probe(request, *, root, store_id, host_id, deadline, limits=None):
     with closing(RunArtifactStore(root=root, store_id=store_id, journal=None, bounds=bounds, readonly=True)) as store:
         try:
             kind, payload = request['kind'], request['payload']
-            if kind == 'source':
+            if kind == 'shared_memory':
+                if type(payload) is not dict or payload:
+                    raise DataflowError('INVALID_CONTRACT', 'Host shared-memory probe accepts no declarations')
+                from .shared_capability import probe_shared_memory
+                result = dict(shared_memory=probe_shared_memory(store=store, bounds=bounds, deadline=deadline))
+            elif kind == 'source':
                 from ..sources.access import probe_source_access
                 snapshot = decode_wire_document(payload, type_name='SourceSnapshot', bounds=bounds)
                 result = probe_source_access(snapshot, store=store, bounds=bounds, deadline=deadline)

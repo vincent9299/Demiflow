@@ -155,7 +155,11 @@ def driver_hosts(action: "RunAction", policy: RuntimePolicy, store: RunArtifactS
     for host in hosts:
         proof = verify_host_domain(host, store=store, challenge=challenge, bounds=bounds,
                                    deadline=deadline, provider=provider)
-        verified.append(replace(host, online_reclamation_domains=(store.store_id,) if proof.online_reclamation else ()))
+        from .shared_capability import observe_host_shared_memory
+        shared = observe_host_shared_memory(host, store=store, bounds=bounds,
+                                           deadline=deadline, provider=provider)
+        verified.append(replace(host, shared_memory=shared,
+            online_reclamation_domains=(store.store_id,) if proof.online_reclamation else ()))
     return tuple(verified)
 
 def _ray_hosts(policy: RuntimePolicy, revision: str, *, provider=None) -> tuple[HostDescriptor, ...]:

@@ -2223,6 +2223,12 @@ class CapabilityReport:
 
 @dataclass(frozen=True)
 class HostDescriptor:
+    """Observed host resources and reachability for candidate planning.
+
+    shared_memory is true only after the host adapter's local sealed-buffer and
+    descriptor-transfer probe. Actual worker-pair authorization is independent;
+    absent historical observations conservatively default to false.
+    """
     host_id: str
     provider: Provider
     runtime_revision: str
@@ -2231,8 +2237,10 @@ class HostDescriptor:
     isolation_capabilities: tuple[str, ...]
     source_domains: tuple[str, ...] = ()
     online_reclamation_domains: tuple[str, ...] = ()
+    shared_memory: bool = False
 
     def __post_init__(self):
+        _bool(self.shared_memory, "HostDescriptor.shared_memory")
         _ident(self.host_id, "HostDescriptor.host_id")
         _enum(self.provider, "HostDescriptor.provider", WORKER_PROVIDERS)
         _text(self.runtime_revision, "HostDescriptor.runtime_revision")
