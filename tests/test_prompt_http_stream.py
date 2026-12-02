@@ -115,6 +115,7 @@ def test_concurrent_rows_reuse_the_pool_under_the_declared_request_policy(sse_se
         rows=ds.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(json.loads(r['answer']) for r in rows)==list(range(6))
     assert sse_server['peak']==2  # the policy, not node concurrency 3, bounds requests in flight
+    (tmp_path/'connection-pools.json').write_text(json.dumps([list(v) for v in pool_connections.values()]))
     assert_reused_pools(pool_connections,6,2)
     assert all(r['call']['stream_complete'] and not r['call']['reused'] for r in rows)
     assert all(r['call']['usage']['completion_tokens']==7 for r in rows)
