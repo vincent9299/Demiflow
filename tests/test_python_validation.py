@@ -33,8 +33,10 @@ def inspect(tmp_path, catalog, body):
 def test_forge_accepts_only_terminating_runtime_check_without_guard_action(tmp_path, catalog, body):
     report = inspect(tmp_path, catalog, body)
     assert report['status'] == 'checked', report['diagnostics']
-    assert [node['kind'] for node in report['nodes'] if node['id'] in report['actions']] == [
-        'from_items', 'take_all', 'take_all']
+    # from_items declares the source and count declares an aggregate; only the two take_all calls consume.
+    assert [node['kind'] for node in report['nodes']] == ['from_items', 'count', 'take_all', 'take_all']
+    assert [node['role'] for node in report['nodes'][:2]] == ['source', 'transform']
+    assert report['actions'] == [node['id'] for node in report['nodes'][2:]]
     assert all(node['kind'] != 'require' for node in report['nodes'])
 
 
@@ -48,8 +50,9 @@ def test_runtime_condition_cannot_select_graph_or_run_exception_arguments(tmp_pa
     report = inspect(tmp_path, catalog, body)
     assert report['status'] == 'invalid', report['diagnostics']
     assert report['diagnostics'][0]['rule'] == 'FL-07'
-    assert [node['kind'] for node in report['nodes'] if node['id'] in report['actions']] == [
-        'from_items', 'take_all']  # Rejected before inspecting the new action.
+    # Rejected before inspecting the new declaration or action: the graph ends at the first confirmed take_all.
+    assert [node['kind'] for node in report['nodes']] == ['from_items', 'count', 'take_all']
+    assert report['actions'] == [report['nodes'][2]['id']]
 
 
 def test_python_check_before_action_records_failed_run_without_business(tmp_path):
