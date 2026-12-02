@@ -8,7 +8,7 @@ from demiflow import data
 from demiflow.execution import RunContext
 from demiflow.execution.contracts.relational_region import TYPED_JOIN_SUFFIX
 from demiflow.operators import typed_join
-from demiflow.execution.seal.sealed_plans import load_sealed_plan
+from demiflow.execution.seal.sealed_plans import load_execution_plan
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 
@@ -50,7 +50,7 @@ def test_string_join_uses_raw_columns_after_structural_chain(tmp_path, monkeypat
                                                  'max_batch_bytes':65536}) as run, _local_execution(
             workers=1, partitions=1, worker_mode='thread', memory_bytes=1<<30):
         rows = build().take_all(max_rows=1_000_000, max_bytes=1024**3)
-        plan = load_sealed_plan(run.directory, 'action-1')['physical']
+        plan = load_execution_plan(run.directory, 'action-1')['physical']
         assert any(stage.stage_id.endswith(TYPED_JOIN_SUFFIX) for stage in plan.stages)
     assert selections == [how]
     expected = []
@@ -108,7 +108,8 @@ def test_typed_projection_preserves_schema_and_field_metadata_at_both_public_ter
         left = data.read_lance(str(tmp_path/'left'), version=1).select_columns(['k','v']).rename_columns({'v':'value'})
         result = left.join(data.read_lance(str(tmp_path/'right'), version=1), on='k', right_on='key', how='semi')
         taken = result.take(5, format='pyarrow')
-        result.write_lance(str(tmp_path/'target'), mode='create')
+        from demiflow.lance import LanceWriteSpec
+        result.write(LanceWriteSpec(str(tmp_path/'target'), mode='create'), mode='create').run()
     written = lance.dataset(str(tmp_path/'target')).to_table()
     for table in (taken, written):
         assert table.to_pylist() == [{'k':1, 'value':11}]
