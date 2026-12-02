@@ -2115,15 +2115,10 @@ class RunJournal:
 
     def iter_execution_commits(self, action_id, *, through_sequence=None):
         """Indexed bounded pages; callers retain at most one decoded commit."""
-        after = 0
-        while True:
-            with self._connection() as db:
-                ids = db.execute('SELECT sequence,commit_id FROM runtime_commits WHERE action_id=? AND sequence>? AND sequence<=? ORDER BY sequence LIMIT 16',
-                    (action_id, after, through_sequence if through_sequence is not None else 16384)).fetchall()
-            if not ids:
-                return
-            for after, commit_id in ids:
-                yield self.execution_commit(commit_id)
+        from .commit_pages import iter_execution_commits
+        return iter_execution_commits(action_id, through_sequence=through_sequence,
+            connection=self._connection, read_commit=self.execution_commit,
+            error=lambda message, *, code: ValueError(message))
 
     def execution_commits(self, action_id):
         with self._connection() as db:

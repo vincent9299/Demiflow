@@ -193,6 +193,14 @@ class RunReader:
     def __init__(self, db):
         self.db = db
 
+    def iter_execution_commits(self, action_id, *, through_sequence=None):
+        """One decoded original commit at a time in this caller-owned snapshot."""
+        from contextlib import nullcontext
+        from .commit_pages import iter_execution_commits
+        return iter_execution_commits(action_id, through_sequence=through_sequence,
+            connection=lambda: nullcontext(self.db),
+            read_commit=lambda commit_id: _ReadonlyJournal._commit(self.db, commit_id), error=RunReadError)
+
     def fit_routes(self):
         """Original producer routes for an authorized stopped-run control operation."""
         if not self.has_table('runtime_sources'):
@@ -1175,6 +1183,12 @@ class _ReadonlyJournal:
     def execution_commit(self, commit_id):
         with self._connection() as db:
             return self._commit(db, commit_id)
+
+    def iter_execution_commits(self, action_id, *, through_sequence=None):
+        """Share indexed paging without acquiring a writer or retaining a connection."""
+        from .commit_pages import iter_execution_commits
+        return iter_execution_commits(action_id, through_sequence=through_sequence,
+            connection=self._connection, read_commit=self.execution_commit, error=RunReadError)
 
     def latest_execution_commit(self, action_id, *, confirmed=False):
         with self._connection() as db:
