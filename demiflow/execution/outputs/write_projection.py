@@ -158,16 +158,47 @@ def seal_selection(port, *, spec, instance, services):
     return services.store.put(iter((raw,)), max_bytes=len(raw), media_type=MEDIA)
 
 
-class _SelectedBlocks:
-    """The selected view of the original blocks, with their own holding window.
+class _SelectedWindow:
+    """The original generator window as the target sees the selected blocks.
 
-    Only forwards ``publication_window`` of the original generator: the target
-    encoder then admits inside that same grant. No budget is created here.
+    Admission and holding are the original window's own; nothing is budgeted
+    here. Only the known structure is shown the way a yielded block would be
+    projected, so an input with no rows still declares the target's columns
+    instead of every input column. The input itself is never narrowed.
     """
+    __slots__ = ('_window', '_columns')
+
+    def __init__(self, window, columns):
+        self._window, self._columns = window, columns
+
+    @property
+    def bounds(self):
+        return self._window.bounds
+
+    @property
+    def schema(self):
+        import pyarrow as pa
+        schema = self._window.schema
+        if schema is None or self._columns is None:
+            return schema
+        # Same order and membership as block.select() below.
+        return pa.schema([schema.field(name) for name in self._columns if name in schema.names],
+                         metadata=schema.metadata)
+
+    def held_bytes(self, block=None):
+        return self._window.held_bytes(block)
+
+    def admit(self, amount, *, block=None):
+        self._window.admit(amount, block=block)
+
+
+class _SelectedBlocks:
+    """The selected view of the original blocks, with their own holding window."""
     __slots__ = ('publication_window', '_blocks')
 
-    def __init__(self, source, blocks):
-        self.publication_window = getattr(source, 'publication_window', None)
+    def __init__(self, source, blocks, columns):
+        window = getattr(source, 'publication_window', None)
+        self.publication_window = None if window is None else _SelectedWindow(window, columns)
         self._blocks = blocks
 
     def __iter__(self):
@@ -182,7 +213,8 @@ class _SelectedBlocks:
 
 def selected_blocks(blocks, *, choices=None, columns=None, bounds):
     """Borrow original bounded Arrow blocks; project only the target's range."""
-    return _SelectedBlocks(blocks, _selected_blocks(blocks, choices=choices, columns=columns, bounds=bounds))
+    return _SelectedBlocks(blocks, _selected_blocks(blocks, choices=choices, columns=columns, bounds=bounds),
+                           columns)
 
 
 def _selected_blocks(blocks, *, choices, columns, bounds):

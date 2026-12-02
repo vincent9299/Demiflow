@@ -335,8 +335,9 @@ def test_public_write_reaches_the_sink_with_the_original_generator_window(tmp_pa
     lines = target.read_text().splitlines()
     assert lines[0] == 'id,text' and len(lines) == 501
     assert sorted(int(line.split(',')[0]) for line in lines[1:]) == list(range(500))
-    assert len(windows) == 1 and type(windows[0]) is PublicationWindow
-    assert amounts and all(window is windows[0] for window, _, _, _ in amounts)
+    # The sink saw the selected view of the one original generator window.
+    assert len(windows) == 1 and type(windows[0]._window) is PublicationWindow
+    assert amounts and all(window is windows[0]._window for window, _, _, _ in amounts)
     # Every sink admission was made on top of the generator's live holding.
     assert all(held > 0 and amount + held <= limit for _, amount, held, limit in amounts)
 
@@ -467,3 +468,60 @@ def test_close_failure_after_a_complete_write_keeps_the_handle_for_cleanup(tmp_p
         fact = publish(scope, sink, iter([table]), 40)
         assert fact['status'] == 'acked'
     assert (tmp_path / 'rows.json').read_bytes() == reference(table, 'json')
+
+
+class _Source:
+    """An original publication with a known structure and no rows."""
+
+    def __init__(self, schema, blocks=()):
+        self.publication_window = PublicationWindow(SimpleNamespace(max_resident_bytes=1 << 20))
+        self.publication_window.schema = schema
+        self._blocks = iter(blocks)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self._blocks)
+
+    def close(self):
+        pass
+
+
+@pytest.mark.parametrize('format', ['parquet', 'csv'])
+def test_empty_known_schema_follows_the_target_column_selection(tmp_path, format):
+    from demiflow.execution.outputs.write_projection import selected_blocks
+    full = pa.schema([('id', pa.int64()), ('name', pa.string()), ('internal', pa.binary())],
+                     metadata={b'origin': b'sealed'})
+    target = tmp_path / ('empty.' + format)
+    with write_scope(tmp_path) as (run, scope):
+        sink = FileSink(scope, FileWriteTarget(format, str(target)), mode='create')
+        source = _Source(full)
+        blocks = selected_blocks(source, choices=iter(()), columns=['name', 'id', 'absent'],
+                                 bounds=SimpleNamespace(max_resident_bytes=1 << 20))
+        publish(scope, sink, blocks, 0)
+        # The input declaration itself was not narrowed.
+        assert source.publication_window.schema.names == ['id', 'name', 'internal']
+    if format == 'parquet':
+        actual = pq.read_table(target)
+        assert actual.num_rows == 0
+        assert actual.schema.equals(pa.schema([('name', pa.string()), ('id', pa.int64())],
+                                              metadata={b'origin': b'sealed'}), check_metadata=True)
+    else:
+        assert target.read_bytes() == b'name,id\r\n'
+
+
+def test_selection_without_columns_keeps_the_whole_known_schema_and_same_window(tmp_path):
+    from demiflow.execution.outputs.write_projection import selected_blocks
+    full = pa.schema([('id', pa.int64()), ('name', pa.string())])
+    source = _Source(full, [pa.table({'id': [1, 2], 'name': ['a', 'b']})])
+    blocks = selected_blocks(source, bounds=SimpleNamespace(max_resident_bytes=1 << 20))
+    assert blocks.publication_window.schema.equals(full)
+    # Admission is the original window's own, not a second allowance.
+    with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
+        blocks.publication_window.admit((1 << 20) + 1)
+    target = tmp_path / 'rows.csv'
+    with write_scope(tmp_path) as (run, scope):
+        sink = FileSink(scope, FileWriteTarget('csv', str(target)), mode='create')
+        publish(scope, sink, blocks, 2)
+    assert target.read_bytes() == b'id,name\r\n1,a\r\n2,b\r\n'
