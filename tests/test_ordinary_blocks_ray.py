@@ -49,7 +49,12 @@ def test_actual_ray_ordinary_block_cold_resume_retains_original_prefix(tmp_path,
                         error.add_note('Actual provider/block/policy events: ' + repr((observed, blocks, events)))
                         raise
                 assert observed and set(observed) == {'ray_core'}
-                assert any(rows > 1 for rows in blocks)
+                # Each business row sleeps 20 ms, longer than the original
+                # 10 ms partial-block deadline. Timing may legitimately seal
+                # single rows; every actual block must obey the same sealed
+                # four-row admission window. Multirow sealing is separately
+                # proved with fast real producers in test_ordinary_blocks.
+                assert blocks and all(1 <= rows <= 4 for rows in blocks)
                 assert not blocker.attempts
         finally:
             executor.close()
