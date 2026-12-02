@@ -106,8 +106,13 @@ def consumer_materialization_bytes(node, bound, *, bounds):
 
 
 def window_rows(exchange, bound):
-    per_row = max(1, bound.backing_bytes)
-    return max(1, min(exchange.credit_rows, exchange.credit_bytes // per_row))
+    """Records simultaneously alive at the receiver: the sealed delivery count.
+
+    Every queued/prefetched delivery of the edge may be alive at once, so its
+    shell and pins are charged for all of them. Bytes never derive a row count.
+    """
+    del bound
+    return exchange.credit_rows
 
 
 def _costs(bound):
@@ -206,54 +211,57 @@ def validate_transport_requirements(graph, physical):
             raise _error('RESOURCE_INFEASIBLE', 'Restricted transport preparation exceeds its producer work buffer')
 
 
-def _default_window(bounds):
+def _default_window(graph, bounds):
     """The original plan_exchanges credit ceiling; sealed edges can only be smaller."""
     from types import SimpleNamespace
-    return SimpleNamespace(credit_rows=max(1, min(256, bounds.max_pending_events)),
-                           credit_bytes=max(1, min(bounds.max_resident_bytes, bounds.max_batch_bytes * 4)))
+    from demiflow.execution.contracts.dataflow import sealed_execution_ceilings
+    ceilings = sealed_execution_ceilings(graph)
+    rows = max(1, min(256, bounds.max_pending_events))
+    credit = max(1, min(bounds.max_resident_bytes, bounds.max_batch_bytes * 4))
+    return SimpleNamespace(credit_rows=min(rows, ceilings.get('inflight_rows', rows)),
+                           credit_bytes=min(credit, ceilings.get('inflight_bytes', credit)))
 
 
-def _native_need(candidate, bounds):
-    """Receiver bytes the native window holds in place of its private input batch.
+def native_floor(node, inputs, bounds):
+    """The kernel floor proved by its restricted native inputs (root rulings 31/32).
 
-    The universal floor reserves one private input batch (max_batch_bytes). The
-    native floor removed exactly that batch, so it must hold the shared shell,
-    pins and materialization of every row that batch could have contained,
-    bounded by the sealed edge window. The credit window itself is unchanged.
+    Only the universal floor's private input body may be removed, and at most
+    min(max_batch_bytes, live rows x complete backing). Every live delivery's
+    receiver shell, pins, metadata and materialization is charged first, so the
+    result is the net floor. Output, state and fixed costs are never removed,
+    and the sealed native_input_min_bytes is a hard lower limit.
     """
-    rows = max(1, min(candidate.window_rows, bounds.max_batch_bytes // max(1, candidate.backing_bytes)))
-    return rows * (candidate.shared.receiver_bytes + candidate.consumer_materialization_bytes)
+    config = node.kernel.configuration
+    universal = config.get('codec_min_bytes', node.kernel.profile.requests['memory_bytes'])
+    removable = min(bounds.max_batch_bytes, sum(item.window_rows * item.backing_bytes for item in inputs))
+    shells = sum(item.window_rows * (item.shared.receiver_bytes + item.consumer_materialization_bytes)
+                 for item in inputs)
+    return max(config['native_input_min_bytes'], universal - removable + shells)
 
 
 def native_window_graph(graph, edges, *, snapshots, splits, bounds):
     """A selection view whose qualified consumers use their native floor, or None.
 
     A consumer qualifies only when it seals native_input_min_bytes and every one
-    of its inputs is a proved shared edge. Its floor is that sealed value plus
-    the receiver shell/pin of the largest original credit window.
+    of its inputs is a proved shared edge. Its floor is native_floor over the
+    largest original delivery window (sealed edges can only be smaller).
     """
     from dataclasses import replace
     from demiflow.execution.contracts.dataflow import thaw_json
     selected = set(edges)
-    window = _default_window(bounds)
+    window = _default_window(graph, bounds)
     lowered = {}
     for node in graph.nodes:
         config = node.kernel.configuration
-        native = config.get('native_input_min_bytes')
         inputs = [edge for edge in graph.edges if edge.consumer == node.occurrence_id]
-        if native is None or not inputs or any(edge.edge_id not in selected for edge in inputs):
+        if config.get('native_input_min_bytes') is None or not inputs or any(
+                edge.edge_id not in selected for edge in inputs):
             continue
-        need = 0
-        for edge in inputs:
-            probe = _Probe(edge.edge_id, window.credit_rows, window.credit_bytes)
-            candidate = edge_candidate(graph, probe, snapshots=snapshots, splits=splits, bounds=bounds)
-            if candidate is None:
-                need = None
-                break
-            need += _native_need(candidate, bounds)
-        if need is None:
+        proved = [edge_candidate(graph, _Probe(edge.edge_id, window.credit_rows, window.credit_bytes),
+                                 snapshots=snapshots, splits=splits, bounds=bounds) for edge in inputs]
+        if any(item is None for item in proved):
             continue
-        floor = native + need
+        floor = native_floor(node, proved, bounds)
         if floor < config.get('codec_min_bytes', node.kernel.profile.requests['memory_bytes']):
             lowered[node.occurrence_id] = floor
     if not lowered:
@@ -292,7 +300,7 @@ def validate_native_windows(graph, physical, windows):
         inputs = [edge for edge in graph.edges if edge.consumer == occ]
         if native is None or not inputs:
             raise _error('INVALID_CONTRACT', 'Kernel window is below its universal floor without a native input proof')
-        need = 0
+        proved = []
         for edge in inputs:
             exchange = exchanges.get(edge.edge_id)
             if exchange is None or exchange.transport_requirement != SHARED:
@@ -301,6 +309,6 @@ def validate_native_windows(graph, physical, windows):
                                        splits=physical.splits, bounds=physical.bounds)
             if candidate is None:
                 raise _error('INVALID_CONTRACT', 'Native kernel window lacks its source or cost proof')
-            need += _native_need(candidate, physical.bounds)
-        if window < native + need:
+            proved.append(candidate)
+        if window < native_floor(nodes[occ], proved, physical.bounds):
             raise _error('RESOURCE_INFEASIBLE', 'Native kernel window cannot hold its receiver shell and pins')
