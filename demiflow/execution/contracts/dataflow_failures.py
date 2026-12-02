@@ -281,6 +281,21 @@ def failure_code(exc):
     return classify(exc, 0)
 
 
+def _failure_notes(exc):
+    # Read the native exception dictionary without invoking a subclass's
+    # attribute hooks. Notes are diagnostics, never exception reconstruction.
+    values = BaseException.__dict__['__dict__'].__get__(exc, BaseException).get('__notes__')
+    if type(values) not in (list, tuple):
+        return []
+    return [value[:512] for value in values[:4] if type(value) is str]
+
+
+def _payload_has_http(payload):
+    kind = payload.get('error_type')
+    return kind == _HTTP_TYPE or (kind == 'builtins.BaseExceptionGroup' and any(
+        _payload_has_http(child) for child in payload.get('children', ())))
+
+
 def failure_payload(exc, *, builtin_base=False, _depth=0, _budget=None):
     """The bounded, data-only description of a failure.
 
@@ -348,13 +363,18 @@ def failure_payload(exc, *, builtin_base=False, _depth=0, _budget=None):
                 break
             children.append(failure_payload(child, builtin_base=builtin_base, _depth=_depth + 1, _budget=_budget))
         payload['children'] = children
-        def contains_http(value):
-            return value.get('error_type') == _HTTP_TYPE or any(
-                contains_http(child) for child in value.get('children', ()))
-        if any(contains_http(child) for child in children):
+        if any(_payload_has_http(child) for child in children):
             payload.update(message='Worker exception group with HTTP status failure', traceback='')
         if len(children) != len(members):
             payload['message'] += ' [additional cleanup errors truncated by control budget]'
+    if not _payload_has_http(payload):
+        notes = _failure_notes(exc)
+        if notes:
+            payload['notes'] = notes
+            # Share the existing text allowance with traceback, including on
+            # another RPC hop; do not enlarge the control failure workspace.
+            room = (2048 if _depth else 8000) - sum(map(len, notes))
+            payload['traceback'] = payload['traceback'][-room:] if room else ''
     return payload
 
 
@@ -428,8 +448,19 @@ def restore_failure(payload, *, _depth=0, _budget=None):
         error = cls(message)
     else:
         error = DataflowError(code if code in DATAFLOW_ERROR_CODES else 'INTERNAL_PROTOCOL', message)
-    if payload.get('traceback') and payload.get('error_type') != _HTTP_TYPE:
+    notes = payload.get('notes', ())
+    if (type(notes) not in (list, tuple) or len(notes) > 4
+            or any(type(note) is not str or len(note) > 512 for note in notes)):
+        raise DataflowError('INVALID_CONTRACT', 'Failure notes must be bounded native text')
+    if not _payload_has_http(payload):
+        for note in notes:
+            error.add_note(note)
+    else:
+        notes = ()
+    if payload.get('traceback') and not _payload_has_http(payload):
         if type(payload['traceback']) is not str:
             raise DataflowError('INVALID_CONTRACT', 'Failure traceback must be bounded text')
-        error.add_note(payload['traceback'][-8000:])
+        room = (2048 if _depth else 8000) - sum(map(len, notes))
+        if room:
+            error.add_note(payload['traceback'][-room:])
     return error
