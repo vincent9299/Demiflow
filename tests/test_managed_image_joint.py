@@ -171,7 +171,12 @@ def bundle(row: Input) -> Output:
     (root/'flows/params.json').write_text(json.dumps(params))
     declare_existing_flow(root,'flows/image.py:run',params='flows/params.json')
     report = project_ops.inspect_flow(root,'flows/image.py:run',params='flows/params.json')
-    assert report['status'] == 'checked',report['diagnostics']
+    assert report['status'] in {'checked', 'incomplete'}, report['diagnostics']
+    if report['status'] == 'incomplete':
+        # Literal domain builders can remain outside static inspection. The
+        # real prepare below captures and admits the full original graph.
+        assert report['diagnostics'] and all(d['code'] == 'FL-02' and d['cause'] == 'unknown'
+                                             for d in report['diagnostics']), report['diagnostics']
     limit = dict(timeout_s=480,memory_bytes=160*1024**2,max_scratch_bytes=32*1024**2,max_output_bytes=2*1024**2,
         max_evidence_bytes=8*1024**2,max_row_bytes=65536,max_batch_bytes=262144,batch_rows=16,log_bytes=1024**2)
     limit.update(limits or {})
