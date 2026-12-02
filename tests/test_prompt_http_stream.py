@@ -105,8 +105,19 @@ def sse_server(monkeypatch):
     server.shutdown();server.server_close();thread.join()
 
 
-def test_concurrent_rows_reuse_the_pool_under_the_declared_request_policy(sse_server,tmp_path,pool_connections):
+def test_concurrent_rows_reuse_the_pool_under_the_declared_request_policy(sse_server,tmp_path,pool_connections,monkeypatch):
     from model_policy_fixture import execution_policy
+    attempts = []
+    send = httpx.AsyncClient.send
+    async def observed(client, *args, **kwargs):
+        fact = {'client':id(client), 'start':time.monotonic()}
+        attempts.append(fact)
+        response = await send(client, *args, **kwargs)
+        fact['headers'] = time.monotonic()
+        stream = response.extensions.get('network_stream')
+        fact['port'] = stream.get_extra_info('client_addr')[1] if stream else None
+        return response
+    monkeypatch.setattr(httpx.AsyncClient, 'send', observed)
     options={'stream':True,'gateway':'litellm','trust_env':False}
     ds=prompt(DataAPI().from_items([{'item':i} for i in range(6)]),concurrency=3,
               request_policy='model', options=options,call_output='call')
@@ -116,6 +127,7 @@ def test_concurrent_rows_reuse_the_pool_under_the_declared_request_policy(sse_se
     assert sorted(json.loads(r['answer']) for r in rows)==list(range(6))
     assert sse_server['peak']==2  # the policy, not node concurrency 3, bounds requests in flight
     (tmp_path/'connection-pools.json').write_text(json.dumps([list(v) for v in pool_connections.values()]))
+    (tmp_path/'connection-attempts.json').write_text(json.dumps(attempts))
     assert_reused_pools(pool_connections,6,2)
     assert all(r['call']['stream_complete'] and not r['call']['reused'] for r in rows)
     assert all(r['call']['usage']['completion_tokens']==7 for r in rows)
