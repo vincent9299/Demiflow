@@ -387,13 +387,15 @@ def plan_exchanges(
     policy: RuntimePolicy,
     bounds: Bounds,
     exchange_overrides: tuple[ExchangeSpec, ...] | None = None,
+    seal_windows: bool = True,
 ) -> tuple[tuple[StageSpec, ...], tuple[ExchangeSpec, ...]]:
     from .dataflow_distribution import bind_layouts
     if exchange_overrides is not None:
         if (len(exchange_overrides) != len(graph.edges)
                 or {edge.edge_id for edge in exchange_overrides} != {edge.edge_id for edge in graph.edges}):
             raise _error('INVALID_CONTRACT', 'Exchange override must cover every original edge once')
-        return bind_layouts(graph, stages, _share_exchange_storage(exchange_overrides, bounds))
+        return bind_layouts(graph, stages, _share_exchange_storage(exchange_overrides, bounds),
+                            seal_windows=seal_windows)
     nodes = _node_map(graph)
     owner = _stage_of_occurrence(stages)
     credit_rows = max(1, min(256, bounds.max_pending_events))
@@ -469,7 +471,8 @@ def plan_exchanges(
             read_domain=policy.store_id,
             reason=f"{mode}/{routing}:requirement={port.requirement},ordering={port.ordering}",
         ))
-    return bind_layouts(graph, stages, _share_exchange_storage(tuple(exchanges), bounds), optimize=True)
+    return bind_layouts(graph, stages, _share_exchange_storage(tuple(exchanges), bounds),
+                        optimize=True, seal_windows=seal_windows)
 
 
 def _share_exchange_storage(exchanges, bounds):
@@ -1692,7 +1695,8 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
         stages = place_key_exclusion(graph, snapshots, splits, stages, policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
         stages = place_typed_join(graph, snapshots, splits, stages, policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
     jobs, values = physical_values(graph, stages)
-    stages, exchanges = plan_exchanges(graph, stages, policy=policy, bounds=bounds)
+    stages, exchanges = plan_exchanges(graph, stages, policy=policy, bounds=bounds,
+                                      seal_windows=False)
     ordered_material = _ordered_union_material_edges(graph, snapshots, all_ordered=_ordered_finite)
     exchanges = tuple(replace(edge, mode='finite_sealed', scope_id='scope-' + edge.edge_id,
         storage_bytes=bounds.max_spill_bytes,
@@ -1703,7 +1707,8 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
     exchanges = _share_exchange_storage(exchanges, bounds)
     adapted = specialize_graph_exchanges(graph, stages, exchanges, bounds=bounds)
     if adapted != exchanges:
-        stages, exchanges = plan_exchanges(graph, stages, policy=policy, bounds=bounds, exchange_overrides=adapted)
+        stages, exchanges = plan_exchanges(graph, stages, policy=policy, bounds=bounds,
+                                          exchange_overrides=adapted, seal_windows=False)
     graph_requested_exchanges = exchanges
     try:
         stages, exchanges, residency = _select_budgeted_residency(
@@ -1810,6 +1815,11 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
     stages = _seal_whole_replica_targets(stages, residency)
     stages, reserved = allocate_workspace_slack(declared_graph, graph, stages, residency,
                                                 hosts=hosts, bounds=bounds, source_domains=source_domains)
+    # Seal channel windows against the final endpoint grants, after optional
+    # workspace allocation. Explicit graph ceilings and storage constraints
+    # already present in exchanges remain upper bounds.
+    from .dataflow_distribution import bind_layouts
+    stages, exchanges = bind_layouts(declared_graph, stages, exchanges)
     # Validate the exact grants and the original (not floor) publication contract.
     from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
     residency = solve_residency(stages, exchanges, hosts=hosts, bounds=bounds,

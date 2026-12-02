@@ -136,7 +136,7 @@ def instance_residency(graph, stage):
     return sum(owners.values())
 
 
-def bind_layouts(graph, stages, exchanges, *, optimize=False):
+def bind_layouts(graph, stages, exchanges, *, optimize=False, seal_windows=True):
     """Bind the sole derived distribution and split the already granted memory."""
     outputs, routed, selected = infer_layouts(graph, stages, exchanges, optimize=optimize)
     bound = []
@@ -150,6 +150,12 @@ def bind_layouts(graph, stages, exchanges, *, optimize=False):
             output_distributions={occ: outputs[occ] for occ in stage.occurrences}))
     owners = {occ: stage for stage in bound for occ in stage.occurrences}
     edges = {edge.edge_id: edge for edge in graph.edges}
+    if not seal_windows:
+        # Placement first solves the minimum working sets, then assigns the
+        # remaining original grant. Preserve declared channel ceilings until
+        # those endpoint windows are final; a temporary floor is not a limit.
+        return tuple(bound), tuple(replace(edge, distribution=routed[edge.edge_id])
+                                   for edge in selected)
     # The channel window is part of each endpoint's same work grant. Seal
     # this common ceiling, rather than letting each Worker clamp it differently
     # and later compare its completion against a larger run-wide window.
