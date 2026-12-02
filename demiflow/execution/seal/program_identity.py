@@ -338,7 +338,7 @@ def source_identity(source):
 def _source_identity(source):
     from demiflow.execution.compiler_support.capabilities import validate_source_request_policy
     validate_source_request_policy(getattr(source, 'request_policy', None))
-    from demiflow.data.sources import DatasourceSource, FileSource, ItemsSource, KeyedSource, MaterializedSource, UnionSource, SqlSource, LanceSource
+    from demiflow.data.sources import DatasourceSource, ItemsSource, KeyedSource, MaterializedSource, UnionSource
     # Composite plans bind child identities, never runtime handles/executors.
     # In particular a captured materialization is identified by its receipts,
     # not by serializing the lazy _CheckpointBlocks reader into a declaration.
@@ -365,16 +365,10 @@ def _source_identity(source):
         facts = source.datasource.snapshot_identity()
         return {"datasource": describe(type(source.datasource)),
                 "snapshot": facts, "declaration": identity(describe(vars(source.datasource)))}
-    if isinstance(source, FileSource):
-        # Declaration identity cannot read or version an external source. The
-        # original prepare/snapshot path captures content identity exactly once.
-        declaration = describe(source)
-        declaration['fields'].pop('request_policy', None)
-        return {"source": declaration}
-    declaration = describe(source)
-    if isinstance(source, (SqlSource, LanceSource)):
-        declaration['fields'].pop('request_policy', None)
-    return declaration
+    from demiflow.execution.sources.declarations import describe_source_program
+    declaration = describe_source_program(source, describe=describe)
+    return describe(source) if declaration is None else declaration
+
 
 def operation_identity(operation):
     """One semantic projection for action identity and code pins.

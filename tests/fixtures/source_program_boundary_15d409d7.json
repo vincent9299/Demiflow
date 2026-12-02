@@ -1,0 +1,384 @@
+{
+  "baseline_commit": "15d409d7acda2d68186ffc2435dd657faf21d730",
+  "fixture_sha256": "0b593b5094ae29c329490de22d1b7f16654abc07c653094bf3a7ae0608631e5c",
+  "values": {
+    "scan-default": {
+      "kind": {
+        "canonical": "\"lance\"",
+        "sha256": "4fdc744dd3175dabe44bb09f3e583aa004e858c6da2da9b00ab9052bc44751df"
+      },
+      "semantics": {
+        "canonical": "{\"kind\":\"lance\",\"query\":{\"fields\":{\"batch_readahead\":null,\"batch_size\":null,\"columns\":[],\"filter\":null,\"fragment_readahead\":null,\"limit\":null,\"projection\":[],\"storage_options\":[],\"uri\":\"/tmp/demiflow-relay-c-declaration-only.lance\",\"version\":null},\"type\":\"demiflow.lance.model.LanceScanSpec\"}}",
+        "sha256": "88d1704cb2943a5fff8702301c18e51899f2228c5b47f31a7e4c9c52dca92a9c"
+      },
+      "identity": {
+        "canonical": "{\"fields\":{\"native_options\":null,\"query\":{\"fields\":{\"batch_readahead\":null,\"batch_size\":null,\"columns\":[],\"filter\":null,\"fragment_readahead\":null,\"limit\":null,\"projection\":[],\"storage_options\":[],\"uri\":\"/tmp/demiflow-relay-c-declaration-only.lance\",\"version\":null},\"type\":\"demiflow.lance.model.LanceScanSpec\"}},\"type\":\"demiflow.data.sources.LanceSource\"}",
+        "sha256": "4fb5398d5826e61c90d0c5100efc4912d48572ce3d0470cf9fc6d604942b956b"
+      }
+    },
+    "scan-pinned-all-parameters": {
+      "kind": {
+        "canonical": "\"lance\"",
+        "sha256": "4fdc744dd3175dabe44bb09f3e583aa004e858c6da2da9b00ab9052bc44751df"
+      },
+      "semantics": {
+        "canonical": "{\"kind\":\"lance\",\"query\":{\"fields\":{\"batch_readahead\":4,\"batch_size\":3,\"columns\":[\"b\",\"a\"],\"filter\":\"a >= 2\",\"fragment_readahead\":5,\"limit\":9,\"projection\":[],\"storage_options\":[],\"uri\":\"/tmp/demiflow-relay-c-declaration-only.lance\",\"version\":7},\"type\":\"demiflow.lance.model.LanceScanSpec\"}}",
+        "sha256": "4fe721cb7fe0a2f1ba009586b70fb5c10a10e42e2a2233930974435d088eb681"
+      },
+      "identity": {
+        "canonical": "{\"fields\":{\"native_options\":null,\"query\":{\"fields\":{\"batch_readahead\":4,\"batch_size\":3,\"columns\":[\"b\",\"a\"],\"filter\":\"a >= 2\",\"fragment_readahead\":5,\"limit\":9,\"projection\":[],\"storage_options\":[],\"uri\":\"/tmp/demiflow-relay-c-declaration-only.lance\",\"version\":7},\"type\":\"demiflow.lance.model.LanceScanSpec\"}},\"type\":\"demiflow.data.sources.LanceSource\"}",
+        "sha256": "c1d7e57c774a2cc3840ebccfa319757d6a9671341011c13fe48d5935cf921670"
+      }
+    },
+    "scan-projection-order": {
+      "kind": {
+        "canonical": "\"lance\"",
+        "sha256": "4fdc744dd3175dabe44bb09f3e583aa004e858c6da2da9b00ab9052bc44751df"
+      },
+      "semantics": {
+        "canonical": "{\"kind\":\"lance\",\"query\":{\"fields\":{\"batch_readahead\":null,\"batch_size\":null,\"columns\":[],\"filter\":null,\"fragment_readahead\":null,\"limit\":null,\"projection\":[[\"z\",\"a+1\"],[\"a\",\"b\"]],\"storage_options\":[],\"uri\":\"/tmp/demiflow-relay-c-declaration-only.lance\",\"version\":null},\"type\":\"demiflow.lance.model.LanceScanSpec\"}}",
+        "sha256": "2ffa96c3f5ab7c0072edc60a8964445ee98c7a81697931afb6c997a858bc9299"
+      },
+      "identity": {
+        "canonical": "{\"fields\":{\"native_options\":null,\"query\":{\"fields\":{\"batch_readahead\":null,\"batch_size\":null,\"columns\":[],\"filter\":null,\"fragment_readahead\":null,\"limit\":null,\"projection\":[[\"z\",\"a+1\"],[\"a\",\"b\"]],\"storage_options\":[],\"uri\":\"/tmp/demiflow-relay-c-declaration-only.lance\",\"version\":null},\"type\":\"demiflow.lance.model.LanceScanSpec\"}},\"type\":\"demiflow.data.sources.LanceSource\"}",
+        "sha256": "5bdfb69f973a0e3211d197e3f4fb8cb3ea375404226a253f37b23bcdc175bcbd"
+      }
+    },
+    "scan-request-policy": {
+      "kind": {
+        "canonical": "\"lance\"",
+        "sha256": "4fdc744dd3175dabe44bb09f3e583aa004e858c6da2da9b00ab9052bc44751df"
+      },
+      "semantics": {
+        "canonical": "{\"kind\":\"lance\",\"query\":{\"fields\":{\"batch_readahead\":null,\"batch_size\":null,\"columns\":[],\"filter\":null,\"fragment_readahead\":null,\"limit\":null,\"projection\":[],\"storage_options\":[],\"uri\":\"/tmp/demiflow-relay-c-declaration-only.lance\",\"version\":null},\"type\":\"demiflow.lance.model.LanceScanSpec\"}}",
+        "sha256": "88d1704cb2943a5fff8702301c18e51899f2228c5b47f31a7e4c9c52dca92a9c"
+      },
+      "identity": {
+        "error": "demiflow.execution.contracts.dataflow_errors.DataflowError",
+        "message": "UNSUPPORTED_CAPABILITY: This source connector has no controlled_attempts adapter for request_policy"
+      }
+    },
+    "scan-empty-storage-options": {
+      "kind": {
+        "canonical": "\"lance\"",
+        "sha256": "4fdc744dd3175dabe44bb09f3e583aa004e858c6da2da9b00ab9052bc44751df"
+      },
+      "semantics": {
+        "canonical": "{\"kind\":\"lance\",\"query\":{\"fields\":{\"batch_readahead\":null,\"batch_size\":null,\"columns\":[],\"filter\":null,\"fragment_readahead\":null,\"limit\":null,\"projection\":[],\"storage_options\":[],\"uri\":\"/tmp/demiflow-relay-c-declaration-only.lance\",\"version\":null},\"type\":\"demiflow.lance.model.LanceScanSpec\"}}",
+        "sha256": "88d1704cb2943a5fff8702301c18e51899f2228c5b47f31a7e4c9c52dca92a9c"
+      },
+      "identity": {
+        "canonical": "{\"fields\":{\"native_options\":null,\"query\":{\"fields\":{\"batch_readahead\":null,\"batch_size\":null,\"columns\":[],\"filter\":null,\"fragment_readahead\":null,\"limit\":null,\"projection\":[],\"storage_options\":[],\"uri\":\"/tmp/demiflow-relay-c-declaration-only.lance\",\"version\":null},\"type\":\"demiflow.lance.model.LanceScanSpec\"}},\"type\":\"demiflow.data.sources.LanceSource\"}",
+        "sha256": "4fb5398d5826e61c90d0c5100efc4912d48572ce3d0470cf9fc6d604942b956b"
+      }
+    },
+    "reject-storage-options": {
+      "kind": {
+        "canonical": "\"lance\"",
+        "sha256": "4fdc744dd3175dabe44bb09f3e583aa004e858c6da2da9b00ab9052bc44751df"
+      },
+      "semantics": {
+        "canonical": "{\"kind\":\"lance\",\"query\":{\"fields\":{\"batch_readahead\":null,\"batch_size\":null,\"columns\":[],\"filter\":null,\"fragment_readahead\":null,\"limit\":null,\"projection\":[],\"storage_options\":[[\"region\",\"example\"]],\"uri\":\"/tmp/demiflow-relay-c-declaration-only.lance\",\"version\":null},\"type\":\"demiflow.lance.model.LanceScanSpec\"}}",
+        "sha256": "3e560297ad39e5756b9dab0ce2d8c1aa017196c664153582e7420a09852112d0"
+      },
+      "identity": {
+        "canonical": "{\"fields\":{\"native_options\":null,\"query\":{\"fields\":{\"batch_readahead\":null,\"batch_size\":null,\"columns\":[],\"filter\":null,\"fragment_readahead\":null,\"limit\":null,\"projection\":[],\"storage_options\":[[\"region\",\"example\"]],\"uri\":\"/tmp/demiflow-relay-c-declaration-only.lance\",\"version\":null},\"type\":\"demiflow.lance.model.LanceScanSpec\"}},\"type\":\"demiflow.data.sources.LanceSource\"}",
+        "sha256": "6f61ebec1ecfabe37943cd1e4b0d5f0e4018bd6f6f1ee713e3fc7b53b3cda55f"
+      }
+    },
+    "reject-native-options": {
+      "kind": {
+        "canonical": "\"lance\"",
+        "sha256": "4fdc744dd3175dabe44bb09f3e583aa004e858c6da2da9b00ab9052bc44751df"
+      },
+      "semantics": {
+        "canonical": "{\"kind\":\"lance\",\"query\":{\"fields\":{\"batch_readahead\":null,\"batch_size\":null,\"columns\":[],\"filter\":null,\"fragment_readahead\":null,\"limit\":null,\"projection\":[],\"storage_options\":[],\"uri\":\"/tmp/demiflow-relay-c-declaration-only.lance\",\"version\":null},\"type\":\"demiflow.lance.model.LanceScanSpec\"}}",
+        "sha256": "88d1704cb2943a5fff8702301c18e51899f2228c5b47f31a7e4c9c52dca92a9c"
+      },
+      "identity": {
+        "canonical": "{\"fields\":{\"native_options\":{\"fields\":{\"backend\":\"ray\",\"compute_kind\":\"\",\"initial_workers\":null,\"max_workers\":null,\"min_workers\":null,\"worker_resources\":{\"cpu\":2.0}},\"type\":\"demiflow.data.native_options.NativeOptions\"},\"query\":{\"fields\":{\"batch_readahead\":null,\"batch_size\":null,\"columns\":[],\"filter\":null,\"fragment_readahead\":null,\"limit\":null,\"projection\":[],\"storage_options\":[],\"uri\":\"/tmp/demiflow-relay-c-declaration-only.lance\",\"version\":null},\"type\":\"demiflow.lance.model.LanceScanSpec\"}},\"type\":\"demiflow.data.sources.LanceSource\"}",
+        "sha256": "d8fdd865f683afc6856e0b0a0e824f85fe4b0dce1a955daef17e34807be08f62"
+      }
+    },
+    "reject-query-subclass": {
+      "kind": {
+        "canonical": "\"lance\"",
+        "sha256": "4fdc744dd3175dabe44bb09f3e583aa004e858c6da2da9b00ab9052bc44751df"
+      },
+      "semantics": {
+        "canonical": "{\"kind\":\"lance\",\"query\":{\"fields\":{\"batch_readahead\":null,\"batch_size\":null,\"columns\":[],\"filter\":null,\"fragment_readahead\":null,\"limit\":null,\"projection\":[],\"storage_options\":[],\"uri\":\"/tmp/demiflow-relay-c-declaration-only.lance\",\"version\":null},\"type\":\"passive_source_fixtures.ScanSubclass\"}}",
+        "sha256": "5aaaab864264e5380199bfd06bda655b4e09fc18d192a3f02f645cdf1b006035"
+      },
+      "identity": {
+        "canonical": "{\"fields\":{\"native_options\":null,\"query\":{\"fields\":{\"batch_readahead\":null,\"batch_size\":null,\"columns\":[],\"filter\":null,\"fragment_readahead\":null,\"limit\":null,\"projection\":[],\"storage_options\":[],\"uri\":\"/tmp/demiflow-relay-c-declaration-only.lance\",\"version\":null},\"type\":\"passive_source_fixtures.ScanSubclass\"}},\"type\":\"demiflow.data.sources.LanceSource\"}",
+        "sha256": "c06c64b612e82382dccf647400a8567cb9b1c6ffc7d6ca1b7fa294ae6ea8315f"
+      }
+    },
+    "reject-source-subclass": {
+      "kind": {
+        "canonical": "\"lance\"",
+        "sha256": "4fdc744dd3175dabe44bb09f3e583aa004e858c6da2da9b00ab9052bc44751df"
+      },
+      "semantics": {
+        "canonical": "{\"kind\":\"lance\",\"query\":{\"fields\":{\"batch_readahead\":null,\"batch_size\":null,\"columns\":[],\"filter\":null,\"fragment_readahead\":null,\"limit\":null,\"projection\":[],\"storage_options\":[],\"uri\":\"/tmp/demiflow-relay-c-declaration-only.lance\",\"version\":null},\"type\":\"demiflow.lance.model.LanceScanSpec\"}}",
+        "sha256": "88d1704cb2943a5fff8702301c18e51899f2228c5b47f31a7e4c9c52dca92a9c"
+      },
+      "identity": {
+        "canonical": "{\"fields\":{\"native_options\":null,\"query\":{\"fields\":{\"batch_readahead\":null,\"batch_size\":null,\"columns\":[],\"filter\":null,\"fragment_readahead\":null,\"limit\":null,\"projection\":[],\"storage_options\":[],\"uri\":\"/tmp/demiflow-relay-c-declaration-only.lance\",\"version\":null},\"type\":\"demiflow.lance.model.LanceScanSpec\"}},\"type\":\"passive_source_fixtures.SourceSubclass\"}",
+        "sha256": "a86e5af261c6d2b7fd0297a026750b44210c8682c3b143189a81f1ef3a97df82"
+      }
+    },
+    "reject-vector-query": {
+      "kind": {
+        "canonical": "\"lance\"",
+        "sha256": "4fdc744dd3175dabe44bb09f3e583aa004e858c6da2da9b00ab9052bc44751df"
+      },
+      "semantics": {
+        "canonical": "{\"kind\":\"lance\",\"query\":{\"fields\":{\"columns\":[],\"filter\":null,\"metric\":null,\"storage_options\":[],\"top_k\":2,\"uri\":\"/tmp/demiflow-relay-c-declaration-only.lance\",\"vector\":[1.0,2.0],\"vector_column\":\"vector\",\"version\":null},\"type\":\"demiflow.lance.model.LanceVectorSearchSpec\"}}",
+        "sha256": "f4adf508bb58dcb110d53d5a8df05d98859978ccec83bff30f76bf8463c8315f"
+      },
+      "identity": {
+        "canonical": "{\"fields\":{\"native_options\":null,\"query\":{\"fields\":{\"columns\":[],\"filter\":null,\"metric\":null,\"storage_options\":[],\"top_k\":2,\"uri\":\"/tmp/demiflow-relay-c-declaration-only.lance\",\"vector\":[1.0,2.0],\"vector_column\":\"vector\",\"version\":null},\"type\":\"demiflow.lance.model.LanceVectorSearchSpec\"}},\"type\":\"demiflow.data.sources.LanceSource\"}",
+        "sha256": "45826bc4da65c11113a920ef059c708bd9cf4570aafe57f66f57d51478f939d8"
+      }
+    },
+    "reject-unknown-source": {
+      "kind": {
+        "canonical": "\"items\"",
+        "sha256": "3c22349f8d0b6077e455e7638fb49a4eee40103dc09ce17ed889569f429c91cb"
+      },
+      "semantics": {
+        "canonical": "{\"items\":[],\"kind\":\"items\",\"rows\":0}",
+        "sha256": "2ace8bf91e5afaf6ab5da05684f2ab6bae1336cdf215548825905af07d384d8b"
+      },
+      "identity": {
+        "canonical": "{\"literal_source\":\"f29bab55cf193dff5ac6d4817373909f35621fe6023cdf1c1ef129667576d23e\",\"rows\":0}",
+        "sha256": "80863b181d307f3237573df8364f2492a3c128edfc8433dc21c1d779a72f5bec"
+      }
+    },
+    "reject-version-zero": {
+      "kind": {
+        "error": "demiflow.errors.InvalidLanceRequest",
+        "message": "version must be a positive integer"
+      },
+      "semantics": {
+        "error": "demiflow.errors.InvalidLanceRequest",
+        "message": "version must be a positive integer"
+      },
+      "identity": {
+        "error": "demiflow.errors.InvalidLanceRequest",
+        "message": "version must be a positive integer"
+      }
+    },
+    "reject-limit-zero": {
+      "kind": {
+        "error": "demiflow.errors.InvalidLanceRequest",
+        "message": "limit must be a positive integer"
+      },
+      "semantics": {
+        "error": "demiflow.errors.InvalidLanceRequest",
+        "message": "limit must be a positive integer"
+      },
+      "identity": {
+        "error": "demiflow.errors.InvalidLanceRequest",
+        "message": "limit must be a positive integer"
+      }
+    },
+    "reject-batch-size-zero": {
+      "kind": {
+        "error": "demiflow.errors.InvalidLanceRequest",
+        "message": "batch_size must be a positive integer"
+      },
+      "semantics": {
+        "error": "demiflow.errors.InvalidLanceRequest",
+        "message": "batch_size must be a positive integer"
+      },
+      "identity": {
+        "error": "demiflow.errors.InvalidLanceRequest",
+        "message": "batch_size must be a positive integer"
+      }
+    },
+    "reject-batch-readahead-zero": {
+      "kind": {
+        "error": "demiflow.errors.InvalidLanceRequest",
+        "message": "batch_readahead must be a positive integer"
+      },
+      "semantics": {
+        "error": "demiflow.errors.InvalidLanceRequest",
+        "message": "batch_readahead must be a positive integer"
+      },
+      "identity": {
+        "error": "demiflow.errors.InvalidLanceRequest",
+        "message": "batch_readahead must be a positive integer"
+      }
+    },
+    "reject-fragment-readahead-zero": {
+      "kind": {
+        "error": "demiflow.errors.InvalidLanceRequest",
+        "message": "fragment_readahead must be a positive integer"
+      },
+      "semantics": {
+        "error": "demiflow.errors.InvalidLanceRequest",
+        "message": "fragment_readahead must be a positive integer"
+      },
+      "identity": {
+        "error": "demiflow.errors.InvalidLanceRequest",
+        "message": "fragment_readahead must be a positive integer"
+      }
+    },
+    "reject-projection-columns": {
+      "kind": {
+        "error": "demiflow.errors.InvalidLanceRequest",
+        "message": "columns and projection are mutually exclusive"
+      },
+      "semantics": {
+        "error": "demiflow.errors.InvalidLanceRequest",
+        "message": "columns and projection are mutually exclusive"
+      },
+      "identity": {
+        "error": "demiflow.errors.InvalidLanceRequest",
+        "message": "columns and projection are mutually exclusive"
+      }
+    },
+    "join": {
+      "kind": {
+        "canonical": "\"join\"",
+        "sha256": "4a26cf086f5286a4befe1967da3e46f203ca9eae7b8bf709fa67b5e1277beab8"
+      },
+      "semantics": {
+        "canonical": "{\"chunk_bytes\":4096,\"how\":\"left\",\"kind\":\"keyed\",\"max_rows\":32,\"on\":[\"id\"],\"op\":\"join\",\"output\":\"items\",\"right_on\":[\"key\"],\"suffix\":\"_r\"}",
+        "sha256": "36b3097943db6d4260958ec83ac5a19e15239d2685afe4671077b2fd3d26531f"
+      },
+      "identity": {
+        "canonical": "{\"keyed\":{\"chunk_bytes\":4096,\"how\":\"left\",\"initial\":null,\"kind\":\"join\",\"max_rows\":32,\"on\":[\"id\"],\"output\":\"items\",\"reducer\":null,\"reducer_contract\":null,\"reducer_kwargs\":null,\"right_on\":[\"key\"],\"suffix\":\"_r\"},\"left\":{\"arguments\":null,\"kind\":\"input\",\"operations\":[],\"sink\":null,\"source\":{\"literal_source\":\"6ef7c57bbd00b40c3bcc3cbc3be8ca4694e18210d823dbe8765145c5e3da1e59\",\"rows\":1}},\"right\":{\"arguments\":null,\"kind\":\"input\",\"operations\":[],\"sink\":null,\"source\":{\"literal_source\":\"6ef7c57bbd00b40c3bcc3cbc3be8ca4694e18210d823dbe8765145c5e3da1e59\",\"rows\":1}}}",
+        "sha256": "125e9985828a2f4b5a37073bd486a3424e7413b56fc253eaa61cf038cd59a078"
+      }
+    },
+    "groups": {
+      "kind": {
+        "canonical": "\"groups\"",
+        "sha256": "241d453f1fcf46106cac6508af155efbecda424227c47b2e079b9526380b4f97"
+      },
+      "semantics": {
+        "canonical": "{\"chunk_bytes\":4096,\"how\":\"inner\",\"kind\":\"keyed\",\"max_rows\":3,\"on\":[\"id\"],\"op\":\"groups\",\"output\":\"arrow\",\"right_on\":[],\"suffix\":\"_right\"}",
+        "sha256": "b1bba3155ed698aaefd2d8dc1a9641c132e5837da4d8298fc3df2a958f87b9ad"
+      },
+      "identity": {
+        "canonical": "{\"keyed\":{\"chunk_bytes\":4096,\"how\":\"inner\",\"initial\":null,\"kind\":\"groups\",\"max_rows\":3,\"on\":[\"id\"],\"output\":\"arrow\",\"reducer\":null,\"reducer_contract\":null,\"reducer_kwargs\":null,\"right_on\":[],\"suffix\":\"_right\"},\"left\":{\"arguments\":null,\"kind\":\"input\",\"operations\":[],\"sink\":null,\"source\":{\"literal_source\":\"6ef7c57bbd00b40c3bcc3cbc3be8ca4694e18210d823dbe8765145c5e3da1e59\",\"rows\":1}},\"right\":null}",
+        "sha256": "b8846564799df4dd62ab135382dc3095dbc66bd53045a050fb0a45e6cfe407c6"
+      }
+    },
+    "reduce": {
+      "kind": {
+        "canonical": "\"reduce\"",
+        "sha256": "b21eb5983d3896714800e52e53f01de4d3fa9e54da1d954b17dd5ab4515df1d8"
+      },
+      "semantics": {
+        "canonical": "{\"chunk_bytes\":4096,\"how\":\"inner\",\"kind\":\"keyed\",\"max_rows\":32,\"on\":[\"id\"],\"op\":\"reduce\",\"output\":\"items\",\"right_on\":[],\"suffix\":\"_right\"}",
+        "sha256": "35407599337efa58c7446d977b10ed830f864eaa0f4128c9ee83b31ca006b079"
+      },
+      "identity": {
+        "canonical": "{\"keyed\":{\"chunk_bytes\":4096,\"how\":\"inner\",\"initial\":{\"sum\":0},\"kind\":\"reduce\",\"max_rows\":32,\"on\":[\"id\"],\"output\":\"items\",\"reducer\":null,\"reducer_contract\":null,\"reducer_kwargs\":{\"scale\":2},\"right_on\":[],\"suffix\":\"_right\"},\"left\":{\"arguments\":null,\"kind\":\"input\",\"operations\":[],\"sink\":null,\"source\":{\"literal_source\":\"6ef7c57bbd00b40c3bcc3cbc3be8ca4694e18210d823dbe8765145c5e3da1e59\",\"rows\":1}},\"right\":null}",
+        "sha256": "5b044af616f79d7aec7df734e22f0d4b7e0eb911b71896a370450eb1f1ca6c7e"
+      }
+    },
+    "union": {
+      "kind": {
+        "canonical": "\"union\"",
+        "sha256": "7a1bdfd4b73bd2e7b3ae4c61c1f50c9ac611196f3c1e45d7429c1762ebaabbdb"
+      },
+      "semantics": {
+        "canonical": "{\"inputs\":2,\"kind\":\"union\",\"ordered\":true}",
+        "sha256": "aaadc476e9d97a109ab78f76b767009388b36f833fa0267248792237f2435c59"
+      },
+      "identity": {
+        "canonical": "{\"union\":[{\"arguments\":null,\"kind\":\"input\",\"operations\":[],\"sink\":null,\"source\":{\"literal_source\":\"6ef7c57bbd00b40c3bcc3cbc3be8ca4694e18210d823dbe8765145c5e3da1e59\",\"rows\":1}},{\"arguments\":null,\"kind\":\"input\",\"operations\":[],\"sink\":null,\"source\":{\"literal_source\":\"6ef7c57bbd00b40c3bcc3cbc3be8ca4694e18210d823dbe8765145c5e3da1e59\",\"rows\":1}}]}",
+        "sha256": "4922f4c3df5adfdd3f09139309a2acd748253534ae94cae5eaab59758e596d2d"
+      }
+    },
+    "materialized": {
+      "kind": {
+        "canonical": "\"materialized\"",
+        "sha256": "30ed8c5e79785956acb12a819d3d36e56e5d79c2df017cb2fb4d26c6264ed081"
+      },
+      "semantics": {
+        "canonical": "{\"kind\":\"materialized\",\"reference\":null,\"row_count\":99}",
+        "sha256": "c124a983a8a19bfb9d565c002012f2966b1d02096f8ffc22b157dbb9c1e4ebf8"
+      },
+      "identity": {
+        "error": "builtins.AttributeError",
+        "message": "'object' object has no attribute 'blocks'"
+      }
+    },
+    "reject-unknown-keyed-kind": {
+      "kind": {
+        "canonical": "\"unknown\"",
+        "sha256": "eb8bf0d80db323992f6b634aab492b1e6d9e96a8e87a511c2a0db75ab929452c"
+      },
+      "semantics": {
+        "canonical": "{\"chunk_bytes\":33554432,\"how\":\"inner\",\"kind\":\"keyed\",\"max_rows\":32,\"on\":[\"id\"],\"op\":\"unknown\",\"output\":\"items\",\"right_on\":[],\"suffix\":\"_right\"}",
+        "sha256": "21e270c71c1d221ad34a2ef8253086131374405a39146767474b9172bfe4fc49"
+      },
+      "identity": {
+        "canonical": "{\"keyed\":{\"chunk_bytes\":33554432,\"how\":\"inner\",\"initial\":null,\"kind\":\"unknown\",\"max_rows\":32,\"on\":[\"id\"],\"output\":\"items\",\"reducer\":null,\"reducer_contract\":null,\"reducer_kwargs\":null,\"right_on\":[],\"suffix\":\"_right\"},\"left\":{\"arguments\":null,\"kind\":\"input\",\"operations\":[],\"sink\":null,\"source\":{\"literal_source\":\"6ef7c57bbd00b40c3bcc3cbc3be8ca4694e18210d823dbe8765145c5e3da1e59\",\"rows\":1}},\"right\":null}",
+        "sha256": "90ffc4006aa4097b7d6217ffd3226b7b341d52051ae4ad49adf67f7508391adb"
+      }
+    },
+    "range": {
+      "kind": {
+        "canonical": "\"range\"",
+        "sha256": "75ac37b82701bed83374df14dd3dd54d34fddb79e64cc35cb08a5b933917a9e7"
+      },
+      "semantics": {
+        "canonical": "{\"count\":9,\"kind\":\"range\"}",
+        "sha256": "a5bc6d339edc1347be8b3005dc98f29b9e400644fbeb05d28d187d7f08b87b8a"
+      },
+      "identity": {
+        "canonical": "{\"fields\":{\"count\":9,\"native_options\":null},\"type\":\"demiflow.data.sources.RangeSource\"}",
+        "sha256": "23a5e06a9722bddb9325ebb90918aaf01551f7491dff4a531f37438561416620"
+      }
+    },
+    "file-options": {
+      "kind": {
+        "canonical": "\"file\"",
+        "sha256": "bfdde6f5651ac5e4e6711f3c2836d5f8c5c4b381a50eb87c51d990b7eb36501b"
+      },
+      "semantics": {
+        "canonical": "{\"format\":\"csv\",\"kind\":\"file\",\"options\":{\"batch_size\":3,\"columns\":[\"id\"]},\"paths\":[\"/tmp/never-open-source-boundary.csv\"]}",
+        "sha256": "279362baa66b4c3cc7903418f9773d1eda8f815b0841261e55bb1fc24e92e0e2"
+      },
+      "identity": {
+        "canonical": "{\"source\":{\"fields\":{\"format\":\"csv\",\"native_options\":null,\"options\":{\"batch_size\":3,\"columns\":[\"id\"]},\"paths\":[\"/tmp/never-open-source-boundary.csv\"]},\"type\":\"demiflow.data.sources.FileSource\"}}",
+        "sha256": "f85544c364096402c9e1dc16f26b17abcf70263efc493a2652bdcad4f33ffb97"
+      }
+    },
+    "sql": {
+      "kind": {
+        "canonical": "\"sql\"",
+        "sha256": "702c5227a3ee07f4bca0895381ccdda3db6f50a827476a7e07414e3ac4429844"
+      },
+      "semantics": {
+        "canonical": "{\"connection_factory\":{\"closure\":[],\"code\":\"2fd1665999f01ccd24c086a24f161b9ee8fa8a747b3a9abde1baad3eb3b1e308\",\"defaults\":null,\"kwdefaults\":null,\"module\":\"source_program_boundary_fixtures\",\"name\":\"forbidden_factory\",\"source_hash\":\"0b593b5094ae29c329490de22d1b7f16654abc07c653094bf3a7ae0608631e5c\"},\"kind\":\"sql\",\"options\":{\"batch_size\":3},\"sql\":\"select id from entries\"}",
+        "sha256": "0459929395e5cd9495fa0693621dcff460e1be905a8507a8eccfbd9cff2548bb"
+      },
+      "identity": {
+        "canonical": "{\"fields\":{\"connection_factory\":{\"closure\":[],\"code\":\"2fd1665999f01ccd24c086a24f161b9ee8fa8a747b3a9abde1baad3eb3b1e308\",\"defaults\":null,\"kwdefaults\":null,\"module\":\"source_program_boundary_fixtures\",\"name\":\"forbidden_factory\",\"source_hash\":\"0b593b5094ae29c329490de22d1b7f16654abc07c653094bf3a7ae0608631e5c\"},\"native_options\":null,\"options\":{\"batch_size\":3},\"sql\":\"select id from entries\"},\"type\":\"demiflow.data.sources.SqlSource\"}",
+        "sha256": "533d96d75f9db829361c7c992eaebe993d0b3230dcb46e3ecb83deff1aeecab8"
+      }
+    },
+    "iterable": {
+      "kind": {
+        "canonical": "\"iterable\"",
+        "sha256": "ff93b7815caf4578164e30c43e42210a8d468bcccf8fc2363776f1219a77b922"
+      },
+      "semantics": {
+        "canonical": "{\"factory\":{\"closure\":[],\"code\":\"2fd1665999f01ccd24c086a24f161b9ee8fa8a747b3a9abde1baad3eb3b1e308\",\"defaults\":null,\"kwdefaults\":null,\"module\":\"source_program_boundary_fixtures\",\"name\":\"forbidden_factory\",\"source_hash\":\"0b593b5094ae29c329490de22d1b7f16654abc07c653094bf3a7ae0608631e5c\"},\"kind\":\"iterable\"}",
+        "sha256": "f682030b6754bd99333bbd031ed6d059580c30f0fde1e3df6aba6140758679ad"
+      },
+      "identity": {
+        "canonical": "{\"fields\":{\"factory\":{\"closure\":[],\"code\":\"2fd1665999f01ccd24c086a24f161b9ee8fa8a747b3a9abde1baad3eb3b1e308\",\"defaults\":null,\"kwdefaults\":null,\"module\":\"source_program_boundary_fixtures\",\"name\":\"forbidden_factory\",\"source_hash\":\"0b593b5094ae29c329490de22d1b7f16654abc07c653094bf3a7ae0608631e5c\"}},\"type\":\"demiflow.data.sources.IterableSource\"}",
+        "sha256": "c1127f7b22718b43f82e660851b1a74499aa2771e7ec8567ce4c09a046bd9919"
+      }
+    }
+  }
+}

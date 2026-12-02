@@ -80,15 +80,19 @@ def consumer_arguments(kind, arguments, *, compiled=False):
 
 
 def _source_matches(source, declared, values, handles):
-    from demiflow.data.sources import RangeSource, LanceSource, MaterializedSource
+    from demiflow.data.sources import RangeSource, MaterializedSource
     from demiflow.data.flow_contract import normalize_arguments
-    from demiflow.execution.seal.plan_facts import source_facts
+    from demiflow.execution.sources.declarations import describe_source_declaration
+    from demiflow.data.runtime_contract import RuntimeContractError
     from demiflow.execution.sources.materialized_input import InputMaterializedHandle
     args = resolve(declared['arguments'], values)
     if type(source) is RangeSource and declared['kind'] == 'range':
         actual, expected = dict(n=source.count, backend_options=source.native_options), args
-    elif type(source) is LanceSource and declared['kind'] == 'read_table':
-        actual = source_facts(source)['arguments']
+    elif declared['kind'] == 'read_table':
+        try:
+            actual = describe_source_declaration(source)['arguments']
+        except RuntimeContractError:
+            return False
         normalized = normalize_arguments('read_table', 'lazy', args)
         expected = {key: normalized.get(key) for key in actual}
     elif type(source) is MaterializedSource and declared['kind'] == 'materialize':

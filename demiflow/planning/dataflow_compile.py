@@ -17,16 +17,9 @@ from ..data import plan as ops
 from ..data.dataflow_operation import NativeOperation
 from ..data.plan import CallableSpec, LogicalOp, LogicalPlan
 from ..data.sources import (
-    DatasourceSource,
-    FileSource,
     ItemsSource,
-    IterableSource,
     KeyedSource,
-    LanceSource,
-    MaterializedSource,
-    RangeSource,
     SourcePlan,
-    SqlSource,
     UnionSource,
 )
 from ..execution.contracts.dataflow import (
@@ -150,41 +143,7 @@ def _operation_semantic_facts(operation: LogicalOp) -> Mapping[str, Any]:
 
 
 def _source_semantic_facts(source: SourcePlan) -> Mapping[str, Any]:
-    """Structural source identity; never reads file contents or executes a source."""
-    if isinstance(source, ItemsSource):
-        return {"kind": "items", "rows": len(source.items),
-                "items": describe(source.items)}
-    if isinstance(source, RangeSource):
-        return {"kind": "range", "count": source.count}
-    if isinstance(source, FileSource):
-        # Only newly supported native option objects need a semantic projection;
-        # previously valid JSON option bytes keep their original representation.
-        options = {key: describe(value) if (type(value).__module__ == 'pyarrow._csv'
-                   and type(value).__name__ in {'ReadOptions', 'ParseOptions', 'ConvertOptions'})
-                   else value for key, value in source.options.items()}
-        return {"kind": "file", "format": source.format,
-                "paths": list(source.paths), "options": options}
-    if isinstance(source, SqlSource):
-        return {"kind": "sql", "sql": source.sql,
-                "options": dict(source.options),
-                "connection_factory": describe(source.connection_factory)}
-    if isinstance(source, LanceSource):
-        from demiflow.execution.compiler_support.dataflow_native import is_key_only
-        key_only = is_key_only(source)
-        return {"kind": "lance", "query": describe(source.query),
-                **({"key_only": True} if key_only else {})}
-    if isinstance(source, MaterializedSource):
-        ref = getattr(source.handle, "recovery_reference", None)
-        from demiflow.execution.compiler_support.capabilities import materialized_record_materials_bound
-        materials = materialized_record_materials_bound(source)
-        return {"kind": "materialized", "row_count": source.row_count,
-                "reference": describe(ref) if ref is not None else None,
-                **({'record_material_refs_max': materials} if materials is not None else {})}
-    if isinstance(source, IterableSource):
-        return {"kind": "iterable", "factory": describe(source.factory)}
-    if isinstance(source, DatasourceSource):
-        return {"kind": "datasource",
-                "datasource": describe(type(source.datasource))}
+    """Compose graph-source identity from the original passive source facts."""
     if isinstance(source, KeyedSource):
         return {"kind": "keyed", "op": source.kind,
                 "on": list(source.on), "right_on": list(source.right_on),
@@ -195,7 +154,8 @@ def _source_semantic_facts(source: SourcePlan) -> Mapping[str, Any]:
         return {"kind": "union", "inputs": len(source.inputs), "ordered": source.ordered}
     if type(source) is _LiteralEmptySource:
         return {"kind": "literal_empty"}
-    raise _error("INVALID_CONTRACT", "unknown source plan: " + type(source).__name__)
+    from demiflow.execution.sources.declarations import describe_source_semantics
+    return describe_source_semantics(source, describe=describe)
 
 
 def _source_kind(source: SourcePlan) -> str:
@@ -203,26 +163,10 @@ def _source_kind(source: SourcePlan) -> str:
         return source.kind
     if isinstance(source, UnionSource):
         return "union"
-    if isinstance(source, ItemsSource):
-        return "items"
-    if isinstance(source, RangeSource):
-        return "range"
-    if isinstance(source, FileSource):
-        return "file"
-    if isinstance(source, SqlSource):
-        return "sql"
-    if isinstance(source, LanceSource):
-        return "lance"
-    if isinstance(source, MaterializedSource):
-        return "materialized"
-    if isinstance(source, IterableSource):
-        return "iterable"
-    if isinstance(source, DatasourceSource):
-        from demiflow.execution.compiler_support.dataflow_native import datasource_kind
-        return datasource_kind(source.datasource)
     if type(source) is _LiteralEmptySource:
         return "literal_empty"
-    raise _error("INVALID_CONTRACT", "unknown source plan: " + type(source).__name__)
+    from demiflow.execution.sources.declarations import source_declaration_kind
+    return source_declaration_kind(source)
 
 
 def _lowering(symbol: str):
