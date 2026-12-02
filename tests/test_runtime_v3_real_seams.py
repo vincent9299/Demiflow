@@ -357,7 +357,7 @@ def test_real_local_host_verifies_loads_and_activates_map_program(tmp_path):
         lease = ex._scheduler.place(ex._initial_work(stage, stage.partitions[0]),
                                    prepare=ex._prepare_launch, host_id="local")
         endpoint = ex._endpoints[lease.allocation_id]
-        endpoint.activate(ex._assignment(lease, stage))
+        ex._activate(lease, stage)
         assert endpoint._activated
         endpoint.cancel("activation verification complete", deadline_ms=5000)
 
@@ -465,9 +465,12 @@ def test_real_sort_spill_preserves_typed_records_and_provenance(tmp_path):
             from demiflow.execution.contracts.dataflow_errors import DataflowError
             with pytest.raises(DataflowError, match="single sort frame"):
                 build_sort_runs(iter(records), spec=spec, services=small)
-            with pytest.raises(DataflowError, match="two input file slots"):
+            files_before = runtime.store.open_file_slots
+            with pytest.raises(DataflowError) as denied:
                 list(merge_sort_runs(runs + runs, spec=spec,
                      services=replace(runtime, bounds=replace(runtime.bounds, max_open_files=1))))
+            assert denied.value.code == 'BUDGET_EXCEEDED'
+            assert runtime.store.open_file_slots == files_before
         finally:
             reader.close()
 

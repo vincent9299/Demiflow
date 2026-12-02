@@ -40,7 +40,7 @@ def test_original_tiny_total_cannot_admit_control_before_business(tmp_path, monk
         raise AssertionError('Original insufficient control budget started business')
     monkeypatch.setattr(DataflowExecution, '_launch_phase', forbidden)
     with pytest.raises(DataflowError, match='Original control reservation'):
-        with RunContext.start(tmp_path / 'run'), _local_execution(memory_bytes=memory):
+        with RunContext.start(tmp_path / 'run'), _local_execution(workers=1, memory_bytes=memory):
             data.range(1).take_all(max_rows=1, max_bytes=4096)
 
 
@@ -237,12 +237,22 @@ def test_resume_tightens_live_worker_envelope_without_rewriting_sealed_plan(tmp_
         hosts = original_place(scheduler, pending)
         assert len(hosts) <= 1
         return hosts
+    from demiflow.execution.hosts.run_state import RunResourceState
+    original_charge = RunResourceState._charged
+    resumed_charges = []
+    def charged(state, db, scope):
+        result = original_charge(state, db, scope)
+        resumed_charges.append(dict(result))
+        assert result['workers'] <= 1
+        return result
     with RunContext.resume(ref), _local_execution(workers=1) as session:
         with monkeypatch.context() as patch:
             patch.setattr(DataflowScheduler, 'place_hosts', place)
+            patch.setattr(RunResourceState, '_charged', charged)
             assert pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': n} for n in range(1, 9)]
 
-        assert session.stats['admitted_bounds']['max_active_workers'] == 1
+        assert resumed_charges and max(charge['workers'] for charge in resumed_charges) == 1
+        assert session.stats['rows_output'] == 8
 
 
 @pytest.mark.parametrize('workers', (1, 8))

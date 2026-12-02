@@ -42,6 +42,8 @@ def _endpoint(sock):
     endpoint._sock = sock
     endpoint._business_batch = None
     endpoint._business_bytes = 0
+    endpoint._control_residency = None
+    endpoint._frame_admission = None
     from dataclasses import replace
     from test_runtime_v3_c import bounds
     endpoint._services = NS(bounds=replace(bounds(), max_pending_events=4096), policy=NS(control_timeout_ms=1000))
@@ -268,26 +270,28 @@ def test_lifecycle_response_and_events_share_one_reader_and_keep_fencing():
 
 
 def test_real_ray_terminal_acks_use_bounded_batch_rpcs(tmp_path, monkeypatch, private_ray_provider):
-    import sys
+    from collections import defaultdict
     from demiflow import data
     from demiflow.execution.hosts.ray_endpoints import RayHostEndpoint
     from demiflow.execution.pipeline.run_context import RunContext
-    original = _EndpointBase.flush_business
-    terminal = []
-    def flush(endpoint):
-        pending = tuple(endpoint._business_batch or ())
-        frame, at_terminal = sys._getframe(1), False
-        while frame is not None:
-            if frame.f_code.co_name == 'read_admitted':
-                at_terminal = True
-                break
-            frame = frame.f_back
-        result = original(endpoint)  # Count only successful actual actor replies.
-        if isinstance(endpoint, RayHostEndpoint) and pending and at_terminal:
-            assert all(command['kind'] == 'ack' for command, _ in pending)
-            terminal.append(tuple(command['delivery_id'] for command, _ in pending))
+    from demiflow.execution.exchange.deliveries import DeliveryExchange
+    original_send = RayHostEndpoint._send_business_frames
+    original_terminal = DeliveryExchange.terminal
+    terminal_keys, rpc_batches = set(), []
+    def registered(exchange, key, producer, **options):
+        result = original_terminal(exchange, key, producer, **options)
+        terminal_keys.add(key)
         return result
-    monkeypatch.setattr(_EndpointBase, 'flush_business', flush)
+    def send(endpoint, frames, *, batch):
+        result = original_send(endpoint, frames, batch=batch)
+        selected = tuple((command['delivery_id'], command['phase'])
+            for command, _ in frames if command.get('kind') == 'ack'
+            and command.get('delivery_id') in terminal_keys)
+        if selected:
+            rpc_batches.append((batch, selected, len(frames)))
+        return result
+    monkeypatch.setattr(DeliveryExchange, 'terminal', registered)
+    monkeypatch.setattr(RayHostEndpoint, '_send_business_frames', send)
     monkeypatch.setenv('DEMIFLOW_RESOURCE_ROOT', str(tmp_path/'capacity'))
     with RunContext.start(tmp_path/'run', limits={'timeout_s':120,
             'memory_bytes':256*1024**2, 'checkpoint_rows':512}) as run:
@@ -295,10 +299,16 @@ def test_real_ray_terminal_acks_use_bounded_batch_rpcs(tmp_path, monkeypatch, pr
             {'id':i*2} for i in range(512)]
         facts = run.journal.execution_commits('action-1')
         assert facts and facts[-1]['status'] == 'acked'
-    deliveries = [item for batch in terminal for item in batch]
-    assert len(deliveries) == 512 and len(set(deliveries)) == 512
-    assert all(1 <= len(batch) <= 64 for batch in terminal)
-    assert len(terminal) < len(deliveries), 'actual terminal ACKs still make one RPC per row'
+    assert len(terminal_keys) == 512
+    phases = defaultdict(list)
+    for batched, commands, count in rpc_batches:
+        assert batched and 1 <= count <= 64
+        for delivery, phase in commands:
+            phases[delivery].append(phase)
+    assert set(phases) == terminal_keys
+    assert all(value == ['input_admitted', 'release_body'] for value in phases.values())
+    assert len(rpc_batches) < len(terminal_keys), 'actual terminal ACKs still make one RPC per row'
+
 
 
 @pytest.mark.parametrize('fault', ['early_close', 'read_error'])
