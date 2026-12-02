@@ -285,6 +285,8 @@ class ThreadHostEndpoint(_EndpointBase):
             raise DataflowError('FENCED', 'business command before thread activation')
         # receive enqueues the command; it never invokes user code here.
         command = self._activity_command(command)
+        if command.get('kind') == 'receipt':
+            self.preflight_receipt(command)
         if command.get('kind') == 'assign_work':
             # The host control thread carries the original allocation context.
             if self._pending_work_send is None:

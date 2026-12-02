@@ -1228,7 +1228,7 @@ class DataflowCheckpointCoordinator:
                     or expected != {'model_digest': digest}):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Cut model digest differs from original action binding')
 
-    def commit(self, cut_id: str, *, sinks, model_bindings=None) -> RecoveryImage:
+    def commit(self, cut_id: str, *, sinks, model_bindings=None, preflight_receipts=None) -> RecoveryImage:
         from demiflow.execution.outputs.combine import combine_prepared_sinks
         from .drained import confirmed_work
         with self._lock:
@@ -1383,6 +1383,13 @@ class DataflowCheckpointCoordinator:
                             source_vector, confirmed, model_bindings, pending.residency))
                     self._validate_whole_residency(image, pending.residency, recovering=False)
                     self._verify_whole_material(image)
+                    if (boundary_proof is not None
+                            and any(c.role == 'business' for c in pending.captures.values())):
+                        if preflight_receipts is None:
+                            raise DataflowError('INVALID_CONTRACT',
+                                'Live capture publication requires original full receipt preflight')
+                    if preflight_receipts is not None:
+                        preflight_receipts(image, boundary_proof)
                     # Final sink descriptors and inherited roots join the same
                     # original candidate hold before the prepared handoff.
                     for ref in (*image.material_roots, *image.evidence_refs):

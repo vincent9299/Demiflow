@@ -548,6 +548,26 @@ class _EndpointBase:
             raise DataflowError('BUDGET_EXCEEDED', 'worker activity generation exhausted')
         return dict(command, activity_generation=generation)
 
+    def preflight_receipt(self, command):
+        """Admit the exact existing receipt frame without sending or mutating it."""
+        from demiflow.execution.hosts.worker_bootstrap import _MAX_CONTROL_BYTES
+        from demiflow.execution.contracts.recovery_contract import document
+        from demiflow.execution.contracts.transport import validate_transport_business_command
+        from demiflow.execution.contracts.checkpoint_control import (
+            decode_checkpoint_receipt, decode_restored_output_holds,
+        )
+        if command.get('kind') != 'receipt':
+            raise DataflowError('INVALID_CONTRACT', 'Receipt preflight accepts only an original receipt')
+        command = self._activity_command(command)  # Receipt validation has no activity side effect.
+        bounds = self._services.bounds
+        validate_transport_business_command(command, bounds=bounds)
+        if 'capture_id' in command:
+            decode_checkpoint_receipt(command, bounds=bounds)
+        elif 'restored_output_holds' in command:
+            decode_restored_output_holds(command['restored_output_holds'], bounds=bounds)
+        return document({'type': 'dataflow_command', 'command': command},
+                        min(_MAX_CONTROL_BYTES, bounds.max_control_bytes))
+
     def send_business(self, command):
         from demiflow.execution.hosts.worker_bootstrap import _MAX_CONTROL_BYTES, _CONTROL_BATCH_EVENTS
         from demiflow.execution.contracts.recovery_contract import document
@@ -556,7 +576,8 @@ class _EndpointBase:
         command = self._activity_command(command)
         from demiflow.execution.contracts.transport import validate_transport_business_command
         validate_transport_business_command(command, bounds=self._services.bounds)
-        raw = document({"type": "dataflow_command", "command": command})
+        raw = (self.preflight_receipt(command) if command.get('kind') == 'receipt'
+               else document({"type": "dataflow_command", "command": command}))
         if getattr(self, '_business_batch', None) is None:
             self._activity_generation = command.get('activity_generation', getattr(self, '_activity_generation', 0))
             self._send_business_frames(((command, raw),), batch=False)

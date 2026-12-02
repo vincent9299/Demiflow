@@ -2813,8 +2813,55 @@ class DataflowExecution:
                                      self._checkpoint.satisfied_splits()))
             self._start_publication()
 
-    def _finish_publication(self, image):
+    def _publication_receipts(self):
+        """Freeze the existing live receipt membership before publisher startup."""
+        capture = self._capture_round
+        targets = []
+        for endpoint in self._endpoints.values():
+            for contribution in self._contributions.values():
+                if (contribution.allocation_id != endpoint._allocation_id
+                        or contribution.boot_id != endpoint._boot_id
+                        or contribution.cut_id != self._cut.cut_id
+                        or contribution.completion_ref is not None):
+                    continue
+                if (capture is not None and capture.chunk
+                        and capture.anchor_by_work[contribution.work_id] != contribution.work_id):
+                    continue  # One physical handle retains the complete original bundle.
+                capture_id = (capture.registrations[contribution.work_id].capture_id
+                              if capture is not None else None)
+                targets.append((endpoint, contribution, capture_id))
+        return tuple(targets)
+
+    def _publication_receipt(self, image, contribution, *, capture_id, proof=None):
+        """Use the identical full receipt before ACK admission and after ACK send."""
         from ..contracts.dataflow import thaw_json
+        if proof is not None and (proof.cut_id, proof.plan_id, proof.action_id, proof.sequence) != (
+                image.cut.cut_id, self._physical.plan_id, self._action.action_id, image.cut.sequence):
+            raise DataflowError('FENCED', 'Receipt preflight differs from its original candidate proof')
+        extra = {}
+        if capture_id is not None:
+            prefix = (self._checkpoint.confirmed_prefix(image, contribution.work_id)
+                      if proof is None else proof.next_prefixes.get(contribution.work_id))
+            if prefix is None:
+                raise DataflowError('FENCED', 'Receipt preflight lacks its original work prefix')
+            extra = {'capture_id': capture_id, 'next_prefix': thaw_json(prefix)}
+        return {'kind': 'receipt', 'cut_id': contribution.cut_id,
+            'commit_id': image.commit_id, 'work_id': contribution.work_id,
+            'assignment_epoch': contribution.assignment_epoch,
+            **self._restored_output_occupancy(contribution.work_id, image,
+                opened=None if proof is None else proof.open_blocks), **extra}
+
+    def _preflight_publication_receipts(self, image, proof):
+        # Only bounded validation on the original endpoint. No send, receipt
+        # installation, frontier advancement or physical refund precedes ACK.
+        for endpoint, contribution, capture_id in self._publication_receipt_targets:
+            if proof is None and (capture_id is not None
+                    or contribution.work_id in self._restored_window_frontiers):
+                raise DataflowError('FENCED', 'Receipt preflight has no original candidate boundary')
+            endpoint.preflight_receipt(self._publication_receipt(image, contribution,
+                capture_id=capture_id, proof=proof))
+
+    def _finish_publication(self, image):
         durable = self._durable_residency
         # ObjectSink.prepare already transfers exactly its generation.
         # Calls finishing during publication append to the next generation.
@@ -2830,29 +2877,13 @@ class DataflowExecution:
         self._last_checkpoint_rows, self._last_checkpoint_outputs, deliveries, self._last_edge_acks = self._publication_frontiers
         self._exchange.published(deliveries)
         self._checkpoint_at = time.monotonic()
-        for endpoint in self._endpoints.values():
-            # A completed work contributed through 13 has no live snapshot to
-            # acknowledge. A prior ordinary snapshot still owns its receipt.
-            snapshots = (contribution for contribution in self._contributions.values()
-                         if contribution.allocation_id == endpoint._allocation_id
-                         and contribution.boot_id == endpoint._boot_id
-                         and contribution.cut_id == self._cut.cut_id
-                         and contribution.completion_ref is None)
-            for contribution in snapshots:
-                if (self._capture_round is not None and self._capture_round.chunk
-                        and self._capture_round.anchor_by_work[contribution.work_id] != contribution.work_id):
-                    continue  # One physical handle owns all actual bundle members.
-                try:
-                    extra = ({'capture_id': self._capture_round.registrations[contribution.work_id].capture_id,
-                              'next_prefix': thaw_json(self._checkpoint.confirmed_prefix(image, contribution.work_id))}
-                             if self._capture_round is not None else {})
-                    endpoint.send_business({"kind": "receipt", "cut_id": contribution.cut_id,
-                        "commit_id": image.commit_id, 'work_id': contribution.work_id,
-                        'assignment_epoch': contribution.assignment_epoch,
-                        **self._restored_output_occupancy(contribution.work_id, image), **extra})
-                except Exception:
-                    if not self._publication_stopping:
-                        raise
+        for endpoint, contribution, capture_id in self._publication_receipt_targets:
+            try:
+                endpoint.send_business(self._publication_receipt(image, contribution,
+                    capture_id=capture_id))
+            except Exception:
+                if not self._publication_stopping:
+                    raise
         for work_id, ref in getattr(image, 'completed_work', {}).items():
             item = self._pending_completions.get(work_id)
             if item is not None and item['ref'] == ref:
@@ -2994,14 +3025,15 @@ class DataflowExecution:
             self._storage_pause_round.dispatch_pause()
         return False
 
-    def _restored_output_occupancy(self, work_id, image):
-        """Project only this attempt's old blocks from the sole confirmed proof."""
+    def _restored_output_occupancy(self, work_id, image, *, opened=None):
+        """Project old blocks from the original candidate or confirmed proof."""
         original = self._restored_window_frontiers.get(work_id)
         if original is None:
             return {}
         from ..contracts.local_boundary import checkpoint_stream_id
         generation, frontiers = original
-        opened = self._checkpoint.confirmed_open_blocks(image)
+        if opened is None:
+            opened = self._checkpoint.confirmed_open_blocks(image)
         outputs = {}
         for frontier in frontiers:
             stream = frontier['stream']
@@ -3080,7 +3112,8 @@ class DataflowExecution:
         self._source_credit_needs_rotation = False
         cut_id, context = self._cut.cut_id, copy_context()
 
-        options = {}
+        self._publication_receipt_targets = self._publication_receipts()
+        options = {'preflight_receipts': self._preflight_publication_receipts}
         if self._fit:
             options['model_bindings'] = self._fit.checkpoint_bindings(self._restore_image)
 

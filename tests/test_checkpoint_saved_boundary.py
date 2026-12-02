@@ -105,7 +105,10 @@ def test_original_ack_and_recovery_recheck_saved_boundary_and_terminal_manifest(
         sink = make_adapter(service._action, coordinator._physical, store)
         with pytest.raises(DataflowError, match='original confirmed boundary'):
             coordinator.confirmed_prefix(None, value.work_id)
-        image = coordinator.commit(value.cut_id, sinks={SINK_ID: sink})
+        from test_checkpoint_receipt_preflight import receipt_driver
+        driver = receipt_driver(coordinator, registration, value)
+        image = coordinator.commit(value.cut_id, sinks={SINK_ID: sink},
+                                   preflight_receipts=driver._preflight_publication_receipts)
         assert service._journal.execution_commit(image.commit_id)['status'] == 'acked'
         assert value.local_boundary_ref in image.material_roots
         assert image.resume_work_ids == (value.work_id,)
