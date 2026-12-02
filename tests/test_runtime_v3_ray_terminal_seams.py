@@ -1,6 +1,7 @@
 """Final candidate Ray-only terminal seam checks; same original engine authority."""
 import json
 import pytest
+from _publication_window_fixtures import execution_bytes_for, narrow_consumer
 from demiflow import data
 from demiflow.execution.action_driver.dataflow import DataflowExecution
 from demiflow.execution.pipeline.run_context import RunContext
@@ -54,10 +55,11 @@ def actual_ray(monkeypatch, private_ray_provider):
 
 
 def test_final_ack_replay_without_worker_or_new_commit(tmp_path, monkeypatch, actual_ray):
+    narrow_consumer(monkeypatch, 256*1024)
     rows = [{'i': i, 'payload': 'x' * 6000} for i in range(20)]
     source = tmp_path / 'rows.jsonl'
     source.write_text(''.join(json.dumps(row) + '\n' for row in rows))
-    limits = {'timeout_s': 30, 'memory_bytes': 256 * 1024,
+    limits = {'timeout_s': 30, 'memory_bytes': execution_bytes_for('ray_core'),
               'max_row_bytes': 16 * 1024, 'max_batch_bytes': 32 * 1024}
     class InterruptedAfterAction(Exception):
         pass

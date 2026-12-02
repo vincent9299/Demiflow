@@ -33,7 +33,7 @@ def test_user_iterator_close_preserves_nonfinal_source_prefix(tmp_path, monkeypa
 
 @pytest.mark.parametrize('workers', [1, 2])
 def test_closed_subscription_acknowledges_late_real_output(tmp_path, monkeypatch, workers):
-    """Delay one genuine terminal envelope past close, without forging output."""
+    """Delay the genuine bounded terminal tail past close in producer order."""
     import time
     from dataclasses import replace
     from demiflow.execution.outputs.terminals import TerminalSubscription
@@ -53,8 +53,10 @@ def test_closed_subscription_acknowledges_late_real_output(tmp_path, monkeypatch
         return subscribe(execution)
     monkeypatch.setattr(DataflowExecution, 'subscribe_terminal', remember)
     def delayed(execution, event):
-        if (event.kind == 'terminal' and execution._terminal._queue
-                and not held and not released):
+        if event.kind == 'terminal' and not released and (held or execution._terminal._queue):
+            # Preserve the authenticated producer's FIFO order while delaying
+            # the real tail; later envelopes cannot overtake the held one.
+            assert len(held) < execution._bounds.max_pending_events
             held.append(event)
             return
         return handle_event(execution, event)
@@ -65,33 +67,52 @@ def test_closed_subscription_acknowledges_late_real_output(tmp_path, monkeypatch
                 active[-1].pump(deadline_ms=1)
             assert held, 'the real producer must emit its second bounded record'
         return read(subscription, **kwargs)
-    def observe_ack(exchange, delivery, receiver):
+    def observe_ack(exchange, delivery, receiver, **kwargs):
         acknowledgements.append(delivery)
-        return ack(exchange, delivery, receiver)
+        return ack(exchange, delivery, receiver, **kwargs)
     def release_after_close(subscription):
         close(subscription)
         if not held:
             return
         execution = active[-1]
-        event = held.pop()
-        delivery = event.payload['delivery_id']
-        assert execution._terminal.closed and execution._stopping
-        assert delivery not in execution._exchange._inflight
-        before = list(acknowledgements)
-        with pytest.raises(DataflowError, match='FENCED'):
-            execution._validate_event(replace(event, boot_id='stale-boot',
-                payload=_thaw_json(event.payload)))
-        assert acknowledgements == before
-        execution._validate_event(event)
-        handle_event(execution, event)
-        assert acknowledgements.count(delivery) == 1
-        assert delivery not in execution._exchange._inflight and not execution._terminal._queue
+        first = held[0]
+        while held:
+            event = held.pop(0)
+            delivery = event.payload['delivery_id']
+            assert execution._terminal.closed and execution._stopping
+            assert delivery not in execution._exchange._inflight
+            before = list(acknowledgements)
+            with pytest.raises(DataflowError, match='FENCED'):
+                execution._validate_event(replace(event, boot_id='stale-boot',
+                    payload=_thaw_json(event.payload)))
+            assert acknowledgements == before
+            execution._validate_event(event)
+            handle_event(execution, event)
+            assert acknowledgements.count(delivery) == 1
+            entry = execution._exchange._inflight.get(delivery)
+            # ACK requests release; the producer still owns its body until its
+            # actual release reply. Keep that original physical receipt pending.
+            assert entry is not None and (entry.peer or entry.physical_output)
+            assert entry.admitted and entry.released
+            assert entry.pending_release or entry.domain_retained
+            assert not execution._terminal._queue
+        event = first
         released.append((execution, event))
 
     monkeypatch.setattr(DataflowExecution, '_handle_event', delayed)
     monkeypatch.setattr(DeliveryExchange, 'acknowledge', observe_ack)
     monkeypatch.setattr(TerminalSubscription, 'read_admitted', await_real_envelope)
-    monkeypatch.setattr(TerminalSubscription, 'close', release_after_close)
+    def observed_close(subscription):
+        try:
+            return release_after_close(subscription)
+        except BaseException:
+            import traceback
+            # Handle cleanup preserves the primary outcome; retain the original
+            # observer failure too if later draining reports a secondary error.
+            with (tmp_path/'late-output-close-error.txt').open('a') as log:
+                log.write(traceback.format_exc())
+            raise
+    monkeypatch.setattr(TerminalSubscription, 'close', observed_close)
     with RunContext.start(tmp_path/'run', limits={'timeout_s':20,
             'checkpoint_interval_ms':60000}) as run, _local_execution(
             workers=workers, worker_mode='thread'):

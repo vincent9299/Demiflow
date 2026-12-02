@@ -2259,9 +2259,23 @@ def iter_record_dependencies(chunks, bounds, *, max_bytes, max_rows, resident_by
     maximum = line_limit(bounds) if max_line_bytes is None else max_line_bytes
     if type(maximum) is not int or not 0 < maximum <= line_limit(bounds):
         _fail('INVALID_CONTRACT', 'record dependencies require an original finite line bound')
-    yield from _iter_record_frame_values(chunks, bounds, max_bytes=max_bytes, max_rows=max_rows,
-        resident_bytes=resident_bytes, frame_call=None, decode=_decode_record_dependencies,
-        maximum_line=maximum, finite=None if allow_target else False)
+    if (type(max_bytes) is not int or max_bytes < 0 or type(max_rows) is not int or max_rows < 0):
+        _fail('INVALID_CONTRACT', 'record stream needs bounded byte/row ceilings')
+    from .record_dependency_stream import project_frames
+    maximum_resident = resident_limit(bounds, resident_bytes)
+    def decode_projection(raw, metadata, held):
+        _admit(held + _raw_workspace(metadata, typed=False, max_depth=min(64, bounds.max_depth)),
+               maximum_resident, retained=held)
+        item = json.loads(metadata)
+        if not _frame_fields_match(item, {'record_id', 'sequence'}, None if allow_target else False):
+            _fail('CORRUPT_ARTIFACT', 'invalid record frame fields')
+        _json_shape(item, bounds.max_control_bytes)
+        return _decode_record_dependencies(raw, record_id=item['record_id'],
+            sequence=item['sequence'], bounds=bounds, resident_bytes=maximum_resident,
+            retained=held + len(metadata) + metadata_bytes(item))
+    yield from project_frames(chunks, bounds, maximum_bytes=max_bytes, maximum_rows=max_rows,
+        resident=maximum_resident, maximum_line=maximum, allow_target=allow_target,
+        decode=decode_projection)
 
 
 def _iter_record_frame_values(chunks, bounds, *, max_bytes, max_rows, resident_bytes,

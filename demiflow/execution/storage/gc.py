@@ -700,8 +700,9 @@ class _Trace:
                 # The original store iterator can hold its preceding chunk
                 # while reading the next one. Reserve both inside this slice.
                 decode_resident = resident - 2 * chunk_bytes
-                maximum_line = (None if media == RECORD_FRAMES_MEDIA_TYPE else
-                                min(line_limit(self.bounds), self.bounds.max_resident_bytes // 16))
+                # The codec validates the whole original frame while retaining
+                # only dependency fields; legal business width is not metadata.
+                maximum_line = line_limit(self.bounds)
                 def chunks():
                     for chunk in store.read(ref, max_bytes=max(1, ref.size_bytes),
                                             chunk_bytes=chunk_bytes):
@@ -725,7 +726,7 @@ class _Trace:
                             # empty pending buffer and returned reference facts.
                             # Admit the UTF-8 copy before constructing it, then
                             # retain those same owners during the old JSON read.
-                            held = 3 * chunk_bytes + 512 + metadata_bytes((original, materials, legacy))
+                            held = 3 * chunk_bytes + 4096 + metadata_bytes((original, materials, legacy))
                             admit_workspace(held + 4 * len(legacy) + 64, self.bounds,
                                             resident_bytes=resident)
                             value = self.decode(legacy.encode(), retained=held)

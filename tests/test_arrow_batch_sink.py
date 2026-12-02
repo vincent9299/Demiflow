@@ -125,13 +125,12 @@ def test_v3_public_arrow_batches_cross_fragments_without_row_conversions(tmp_pat
     out = lance.dataset(target).to_table()
     assert out['id'].to_pylist() == [i + 1 for i in order]
     assert out['blob'].to_pylist() == [bytes([i]) * 1500 for i in order]
-    if declared:
-        assert rebuilt == []
-        assert sum(carried) == 20
-        assert not any(e['event'] in {'python_fallback', 'python_decode'} for e in events(observed))
-    else:
-        assert rebuilt == [6, 6, 5] and not carried
-        assert any(e['event'] == 'python_fallback' for e in events(observed))
+    # The current WriteOp preserves the actual returned Arrow schema for
+    # inferred targets too. Both routes keep the same six original batches,
+    # expanded 20 rows and native values without rebuilding Python rows.
+    assert rebuilt == []
+    assert sum(carried) == 20
+    assert not any(e['event'] in {'python_fallback', 'python_decode'} for e in events(observed))
 
 
 def test_mapped_arrow_refuses_oversized_output_without_lance_publication(tmp_path):

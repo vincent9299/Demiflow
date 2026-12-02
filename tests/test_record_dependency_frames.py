@@ -175,3 +175,85 @@ def test_dependency_collector_preserves_bounded_legacy_delivery_reference(tmp_pa
             patch.setattr(json, 'loads', lambda *a: pytest.fail('decoded before original hold admission'))
             with pytest.raises(UnprovenGC, match='workspace'):
                 trace.decode(b'{}', retained=bounds.max_resident_bytes//4)
+
+
+def test_projection_preserves_independent_original_metadata_ceilings(tmp_path):
+    with store_fixture(tmp_path) as (_, store, port):
+        bounds = replace(port._bounds, max_control_bytes=2048)
+        record = replace(row_record({'value': 1}, bounds),
+                         source_position={'source': 'x'*1980})
+        raw = codec.encode_frame(record, bounds, target='y'*1200)
+        # Both original metadata objects fit, although their combined byte
+        # lengths (and raw parser bookkeeping) exceed one logical ceiling.
+        document, outer = codec.decode_frame(raw, bounds, finite=True)
+        assert codec.decode_document(document, record_id=outer['record_id'],
+            sequence=outer['sequence'], bounds=bounds).source_position == record.source_position
+        assert dependencies(raw, bounds, resident_bytes=65536, allow_target=True) == [((), (), None, False)]
+
+
+@pytest.mark.parametrize('media', [RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA, codec.RECORD_FRAMES_MEDIA_TYPE])
+def test_wide_dependency_projection_uses_original_narrow_resident_window(tmp_path, monkeypatch, media):
+    with store_fixture(tmp_path, ceiling=32*1024**2) as (run, store, port):
+        material = put(store, b'original child')
+        bounds = port._bounds
+        record = row_record({'payload': b'wide-original\x00'*250000}, bounds, materials=(material,))
+        size, parts = codec.frame_parts(record, bounds)
+        ref = store.put(parts, max_bytes=size, media_type=media)
+        resident = 64*1024  # Consumer grant; original record/line caps stay sealed.
+        def forbidden(*args, **kwargs):
+            pytest.fail('dependency projection reconstructed business payload')
+        monkeypatch.setattr(codec, '_decode_value', forbidden)
+        monkeypatch.setattr(codec, 'decode_frame', forbidden)
+        tracemalloc.start()
+        try:
+            actual = list(codec.iter_record_dependencies(store.read(ref, max_bytes=size, chunk_bytes=4096),
+                bounds, max_bytes=size, max_rows=1, resident_bytes=resident,
+                allow_target=media != codec.RECORD_FRAMES_MEDIA_TYPE))
+            assert actual == [((), (material,), None, True)]
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert peak < resident
+
+
+@pytest.mark.parametrize('split', [1, 7, 17, 4096])
+def test_projected_envelopes_accept_original_escaped_keys_and_unicode_boundaries(tmp_path, split):
+    with store_fixture(tmp_path) as (_, store, port):
+        bounds = port._bounds
+        child = put(store, b'child')
+        record = row_record({'value': '\u6d4b\u8bd5\U0001f9ea"\\', 'uri':'file://ordinary-business'}, bounds, materials=(child,))
+        frame = json.loads(codec.encode_frame(record, bounds))
+        # Reordered, valid noncanonical JSON with escaped envelope keys and a
+        # surrogate pair is still the original closed frame/document contract.
+        inner = json.loads(frame['document'])
+        frame['document'] = json.dumps(inner, ensure_ascii=True).replace('"mr"', '"m\\u0072"')
+        raw = json.dumps({'sequence':frame['sequence'], 'record_id':frame['record_id'],
+                          'document':frame['document']}, ensure_ascii=True).encode()
+        raw = raw.replace(b'"document"', b'"d\\u006fcument"') + b'\n'
+        actual = list(codec.iter_record_dependencies((raw[i:i+split] for i in range(0,len(raw),split)),
+                      bounds, max_bytes=len(raw), max_rows=1, resident_bytes=65536))
+        assert actual == [((),(child,),None,True)]
+
+
+@pytest.mark.parametrize('damage', ['bad_escape', 'trailing_json', 'missing_close', 'duplicate_edge', 'invalid_number'])
+def test_projected_payload_still_authenticates_complete_json_before_dependencies(tmp_path, damage):
+    with store_fixture(tmp_path) as (_, store, port):
+        bounds = port._bounds
+        child = put(store, b'child')
+        frame = json.loads(codec.encode_frame(row_record({'payload':'x'*9000}, bounds, materials=(child,)), bounds))
+        doc = frame['document']
+        if damage == 'bad_escape':
+            doc = doc.replace('x'*9000, 'x'*8999 + '\\q')
+        elif damage == 'trailing_json':
+            doc += ' false'
+        elif damage == 'missing_close':
+            doc = doc[:-1]
+        elif damage == 'duplicate_edge':
+            doc = doc[:-1] + ',"r":null}'
+        else:
+            doc = doc.replace('"eb":', '"eb":01,"duplicate":')
+        frame['document'] = doc
+        raw = json.dumps(frame).encode() + b'\n'
+        with pytest.raises(DataflowError) as failure:
+            dependencies(raw, bounds, resident_bytes=65536)
+        assert failure.value.code == 'CORRUPT_ARTIFACT'

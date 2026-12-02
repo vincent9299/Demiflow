@@ -204,6 +204,11 @@ def test_stop_flag_does_not_prove_journal_thread_exit():
     thread=threading.Thread(target=gate.wait);thread.start()
     service=object.__new__(DriverJournalService)
     service._closed=True;service._workers=[thread]
+    service._lock=threading.RLock()
+    service._control_inline_executing=0
+    service._request_budget_workspace=None
+    service._request_budget_declarations={}
+    service._request_budget_hold=None
     try:assert not service.physically_stopped()
     finally:gate.set();thread.join(5)
     assert service.physically_stopped()

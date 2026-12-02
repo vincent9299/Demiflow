@@ -2,30 +2,37 @@
 from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from types import SimpleNamespace
 import pytest
+from _publication_window_fixtures import EXECUTION_BYTES
 from runtime_v3_resource_scenarios import arrow_worker_preallocation, observe_execution
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 
 def test_small_legal_arrow_batch_reaches_terminal_under_original_budget(tmp_path):
-    with observe_execution(workers=4, memory_bytes=4 * 1024**2) as observed:
+    with observe_execution(workers=4, memory_bytes=EXECUTION_BYTES) as observed:
         arrow_worker_preallocation(tmp_path, rejected=False)
     terminal = next(n for n in observed['plans'][0]['graph']['nodes'] if n['kind'] == 'terminal')
     window = terminal['kernel']['configuration']['terminal_memory']
-    # New plans include the measured codec workspace, while preserving the
-    # original index capacity and unchanged 4-MiB total admission below.
-    assert window == {'payload_bytes': 128 * 1024, 'metadata_bytes': 3072}
-    assert terminal['kernel']['profile']['requests']['memory_bytes'] == 128 * 1024 + 3072
-    assert observed['launches'] and observed['charged_peak']['memory_bytes'] <= 4 * 1024**2
+    from demiflow.execution.contracts.dataflow import TERMINAL_WORKSPACE
+    grant = terminal['kernel']['profile']['requests']['memory_bytes']
+    assert window == {'schema': TERMINAL_WORKSPACE, 'resident_bytes': grant}
+    control = observed['plans'][0]['physical']['residency']['control_reserved_bytes']
+    assert control == EXECUTION_BYTES // 8
+    assert observed['launches'] and observed['charged_peak']['memory_bytes'] + control <= EXECUTION_BYTES
+    # The actual actor still measured the original 4KiB Arrow allocation cap.
+    import json
+    proof = json.loads((tmp_path/'proof.json').read_text())
+    assert proof['actual_arrow']['peak_bytes'] <= 4096 and proof['rows'] == 8
+
 
 
 def test_insufficient_terminal_state_fails_before_any_launch(tmp_path):
     from demiflow import data
     from demiflow.execution.pipeline.run_context import RunContext
-    with observe_execution(workers=4, memory_bytes=4 * 1024**2) as observed:
+    with observe_execution(workers=4, memory_bytes=EXECUTION_BYTES) as observed:
         with pytest.raises(DataflowError, match='terminal state budget cannot hold one block and root'):
-            with RunContext.start(tmp_path/'run', limits=dict(memory_bytes=4*1024**2,
+            with RunContext.start(tmp_path/'run', limits=dict(memory_bytes=EXECUTION_BYTES,
                     max_row_bytes=1024, max_batch_bytes=4096, max_state_bytes=2048)), _local_execution(workers=4):
-                data.from_items([{'v': 1}]).count()
+                data.from_items([{'v': 1}]).count().run()
     assert not observed['launches']
 
 

@@ -1,6 +1,7 @@
 """Actual I/O workspaces use the original credit, not four declared max rows."""
 from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import pytest
+from _publication_window_fixtures import EXECUTION_BYTES, narrow_consumer
 
 from demiflow import data
 from demiflow.execution.pipeline.run_context import RunContext
@@ -13,6 +14,7 @@ from test_runtime_v3_terminal_replay_admission import InterruptedAfterAction, _f
 def test_default_single_worker_small_memory_live_and_replay(tmp_path, monkeypatch, terminal):
     from demiflow.execution.action_driver.dataflow import DataflowExecution
     rows = [{'i': 1}]
+    narrow_consumer(monkeypatch, 96*1024)
     def consume():
         ds = data.from_items(rows)
         if terminal == 'take_all':
@@ -22,8 +24,8 @@ def test_default_single_worker_small_memory_live_and_replay(tmp_path, monkeypatc
         return [row for batch in ds.iter_batches(batch_size=2, batch_format='pyarrow')
                 for row in batch.to_pylist()]
     with pytest.raises(InterruptedAfterAction):
-        with RunContext.start(tmp_path/'run', limits={'timeout_s': 30}) as run, _local_execution(
-                workers=1, memory_bytes=96*1024, worker_mode='thread'):
+        with RunContext.start(tmp_path/'run', limits={'timeout_s': 30, 'max_row_bytes': 24*1024, 'max_batch_bytes': 24*1024}) as run, _local_execution(
+                workers=1, memory_bytes=EXECUTION_BYTES, worker_mode='thread'):
             ref = run.ref
             assert consume() == rows
             commits = run.journal.execution_commits('action-1')
@@ -33,7 +35,7 @@ def test_default_single_worker_small_memory_live_and_replay(tmp_path, monkeypatc
         raise AssertionError('final ACK replay launched workers')
     monkeypatch.setattr(DataflowExecution, '_launch_phase', forbidden_launch)
     with RunContext.resume(ref) as run, _local_execution(
-            workers=1, memory_bytes=96*1024, worker_mode='thread'):
+            workers=1, memory_bytes=EXECUTION_BYTES, worker_mode='thread'):
         assert consume() == rows
         assert run.journal.execution_commits('action-1') == commits
     assert _fd_count(tmp_path/'run') == 0
@@ -76,7 +78,7 @@ def test_schema_change_conversion_retains_real_replay_prefetch(tmp_path, monkeyp
         return list(data.from_arrow([first, second]).iter_batches(batch_size=33, batch_format='pyarrow'))
     with pytest.raises(InterruptedAfterAction):
         with RunContext.start(tmp_path/'run', limits=limits) as run, _local_execution(
-                workers=1, memory_bytes=256*1024, worker_mode='thread'):
+                workers=1, memory_bytes=EXECUTION_BYTES, worker_mode='thread'):
             ref = run.ref
             batches = work()
             assert batches[0].equals(first) and batches[1].equals(second)
@@ -85,6 +87,7 @@ def test_schema_change_conversion_retains_real_replay_prefetch(tmp_path, monkeyp
     def forbidden_launch(*args, **kwargs):
         raise AssertionError('schema replay launched a worker')
     monkeypatch.setattr(DataflowExecution, '_launch_phase', forbidden_launch)
+    narrow_consumer(monkeypatch, (64 if limited else 96)*1024)
     original = terminals._convert_batch
     reserves, constructor_calls = [], []
     def convert(rows, fmt, handle, **kw):
@@ -106,7 +109,7 @@ def test_schema_change_conversion_retains_real_replay_prefetch(tmp_path, monkeyp
     monkeypatch.setattr(terminals, '_convert_batch', convert)
     def resume():
         with RunContext.resume(ref) as run, _local_execution(
-                workers=1, memory_bytes=(64 if limited else 96)*1024, worker_mode='thread'):
+                workers=1, memory_bytes=EXECUTION_BYTES, worker_mode='thread'):
             batches = work()
             assert batches[0].equals(first) and batches[1].equals(second)
             assert run.journal.execution_commits('action-1') == commits

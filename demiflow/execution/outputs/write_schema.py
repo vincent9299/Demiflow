@@ -171,3 +171,64 @@ def complete_nullable(block, schema, limits):
     if result.nbytes > logical:
         raise DataflowError('BUDGET_EXCEEDED', 'Nullable output exceeds logical row/batch budget')
     return result
+
+
+def unify_inferred_nullable(left, right, limits):
+    """Unify only previously unknown null types within one finite write scope.
+
+    Field order, metadata and known types stay fixed. This is not numeric
+    promotion, schema evolution, projection, or an external target mutation.
+    """
+    check_schema(left, limits)
+    check_schema(right, limits)
+    if left.equals(right, check_metadata=True):
+        return left
+
+    def fields(a, b):
+        return (len(a) == len(b) and all(
+            x.name == y.name and x.nullable == y.nullable and x.metadata == y.metadata
+            and types(x.type, y.type) for x, y in zip(a, b)))
+
+    def types(a, b):
+        if a.equals(b, check_metadata=True) or pa.types.is_null(a) or pa.types.is_null(b):
+            return True
+        if pa.types.is_struct(a) and pa.types.is_struct(b):
+            return fields(a, b)
+        if ((pa.types.is_list(a) and pa.types.is_list(b))
+                or (pa.types.is_large_list(a) and pa.types.is_large_list(b))
+                or (pa.types.is_fixed_size_list(a) and pa.types.is_fixed_size_list(b)
+                    and a.list_size == b.list_size)):
+            return fields((a.value_field,), (b.value_field,))
+        if pa.types.is_map(a) and pa.types.is_map(b):
+            return a.keys_sorted == b.keys_sorted and fields((a.key_field, a.item_field),
+                                                            (b.key_field, b.item_field))
+        return False
+
+    if left.metadata != right.metadata or not fields(left, right):
+        raise ValueError('Lance inferred schema changed a known type, field, or metadata')
+    return check_schema(pa.unify_schemas((left, right)), limits)
+
+
+def cast_inferred_nullable(block, schema, limits, *, retained_bytes=0):
+    """Cast a staged null-bearing batch before allocation under its same grant."""
+    if type(retained_bytes) is not int or retained_bytes < 0:
+        raise DataflowError('INVALID_CONTRACT', 'Previous native batch retention must be finite bytes')
+    if block.schema.equals(schema, check_metadata=True):
+        return block
+    if not unify_inferred_nullable(block.schema, schema, limits).equals(schema, check_metadata=True):
+        raise ValueError('Lance staged schema differs from its prepared inference')
+    from demiflow.execution.contracts.record_codec import cast_allocation
+    from .batch_conversion import native_writer_workspace
+    allocation = cast_allocation(pa.Table.from_batches([block]) if isinstance(block, pa.RecordBatch)
+                                 else block, schema)
+    # Retained input, cast output and the two original writer copies coexist.
+    output = block.nbytes + allocation
+    required = retained_bytes + block.get_total_buffer_size() + allocation + 2*output
+    required += native_writer_workspace(schema, schema_bounds(limits))
+    logical = limits['max_row_bytes' if block.num_rows == 1 else 'max_batch_bytes']
+    if required > limits['memory_bytes'] or output > logical:
+        raise DataflowError('BUDGET_EXCEEDED', 'Inferred nullable cast exceeds original publication workspace')
+    result = block.cast(schema, safe=True)
+    if result.nbytes > logical:
+        raise DataflowError('BUDGET_EXCEEDED', 'Inferred nullable cast exceeds logical row/batch bound')
+    return result

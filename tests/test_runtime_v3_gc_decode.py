@@ -140,6 +140,30 @@ def test_record_closure_rejects_oversize_line_before_decode(tmp_path, monkeypatc
         maximum = line_limit(bounds) if limit == 'frame' else bounds.max_resident_bytes//16
         ref = put(store, b'"'+b'x'*maximum+b'"'+(b'\n' if terminated else b''), RECORDS_MEDIA)
         monkeypatch.setattr(_Trace, 'decode', lambda *a: pytest.fail('oversize line decoded'))
+        # This original large top-level string is not a Record envelope. The
+        # streaming closed-object reader can reject its first token without
+        # retaining the old line or invoking JSON allocation.
+        with pytest.raises(DataflowError) as error:
+            material_closure_members(run, bounds, (ref,))
+        assert error.value.code == 'CORRUPT_ARTIFACT'
+
+
+@pytest.mark.parametrize('terminated', [False, True])
+def test_record_closure_preserves_original_line_ceiling_while_streaming(tmp_path, monkeypatch, terminated):
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.execution.contracts.record_codec import line_limit
+    from demiflow.execution.storage.gc import material_closure_members
+    from demiflow.execution.storage.segments import RECORDS_MEDIA
+    from test_runtime_v3_artifact_accounting import store_fixture
+    from test_runtime_v3_published_gc import put
+    with store_fixture(tmp_path) as (run, store, _):
+        bounds = replace(store._bounds, max_row_bytes=4096, max_batch_bytes=8192,
+                         max_control_bytes=2048, max_resident_bytes=1024**2)
+        # Valid object prefix postpones field-set checks; the original finite
+        # line ceiling must reject before the unfinished envelope can allocate.
+        raw = b'{' + b' ' * line_limit(bounds) + b'}' + (b'\n' if terminated else b'')
+        ref = put(store, raw, RECORDS_MEDIA)
+        monkeypatch.setattr(_Trace, 'decode', lambda *a: pytest.fail('oversize line decoded'))
         with pytest.raises(DataflowError, match='line bound') as error:
             material_closure_members(run, bounds, (ref,))
         assert error.value.code == 'BUDGET_EXCEEDED'

@@ -122,6 +122,8 @@ class LanceSink(Datasink):
         writer = None
         rows = logical_bytes = 0
         schema = self.spec.schema
+        inferred_schema = self.spec.schema is None and append_schema is None and overwrite_target is None
+        inference_changed = False
         if overwrite_target is not None and schema is not None:
             from .write_schema import overwrite_schema
             schema = overwrite_schema(overwrite_target, schema, self.run.limits)
@@ -146,7 +148,13 @@ class LanceSink(Datasink):
                     # IPC framing/alignment plus retained buffers; native allocations
                     # remain covered by the driver isolation, not by this estimate.
                     self.run.reserve_artifact_bytes(path, stream.tell() + 2 * block.get_total_buffer_size() + 65536)
-                    schema = schema or block.schema
+                    if inferred_schema and schema is not None:
+                        from .write_schema import unify_inferred_nullable
+                        unified = unify_inferred_nullable(schema, block.schema, self.run.limits)
+                        inference_changed |= not unified.equals(schema, check_metadata=True) or not unified.equals(block.schema, check_metadata=True)
+                        schema = unified
+                    else:
+                        schema = schema or block.schema
                     block_schema = schema if overwrite_target is not None else self.spec.schema or block.schema
                     if block.schema != block_schema:
                         from .write_schema import complete_nullable
@@ -222,6 +230,10 @@ class LanceSink(Datasink):
                 digest.update(raw)
         result = dict(path=str(path.relative_to(self.run.directory)), bytes=path.stat().st_size,
                       sha256=digest.hexdigest(), rows=rows, schema_hash=schema_hash(schema), base_version=base)
+        if inference_changed:
+            from demiflow.execution.contracts.record_schema import encode
+            from .write_schema import schema_bounds
+            result['inferred_schema'] = encode(schema, bounds=schema_bounds(self.run.limits))
         if schema_additions:
             from demiflow.lance.schema_merge import persist_schema_merge
             result['schema_merge'] = persist_schema_merge(self.run, self.spec,
@@ -318,6 +330,15 @@ class LanceSink(Datasink):
             raise RecoveryContractError('Retired terminal publication is inspection-only')
         path = self._path(prepared)
         effective = self.spec
+        inferred_schema = None
+        if 'inferred_schema' in prepared:
+            from demiflow.execution.contracts.record_schema import decode
+            from .write_schema import schema_bounds
+            if self.spec.schema is not None:
+                raise RecoveryContractError('Explicit Lance schema cannot acquire inferred types')
+            inferred_schema = decode(prepared['inferred_schema'], bounds=schema_bounds(self.run.limits))
+            if schema_hash(inferred_schema) != prepared['schema_hash']:
+                raise RecoveryContractError('Prepared inferred Lance schema hash differs')
         if self.spec.mode in {"append", "overwrite"}:
             effective = replace(self.spec, mode="create" if prepared["base_version"] is None else self.spec.mode,
                                 expected_version=prepared["base_version"])
@@ -362,9 +383,16 @@ class LanceSink(Datasink):
                     effective = replace(effective, schema=pa.ipc.open_stream(stream).schema)
                     stream.seek(0)
                 def original_batches():
+                    previous_bytes = 0
                     while stream.tell() < prepared['bytes']:
                         reader = pa.ipc.open_stream(stream)
-                        yield from reader
+                        for batch in reader:
+                            if inferred_schema is not None:
+                                from .write_schema import cast_inferred_nullable
+                                batch = cast_inferred_nullable(batch, inferred_schema, self.run.limits,
+                                                               retained_bytes=previous_bytes)
+                                previous_bytes = batch.get_total_buffer_size()
+                            yield batch
                 receipt = write_lance(effective, original_batches(), limits=self.run.limits, check_stop=self.run.check_stop,
                     operation_id=context.commit_id if effective.mode != "merge" else None,
                     _source_row_count=(prepared['rows'] if effective.mode == 'merge' and self.exact_merge_source else None),

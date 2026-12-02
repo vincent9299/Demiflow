@@ -194,3 +194,43 @@ def test_actual_process_exit_after_native_effect_recovers_without_republication(
     assert after['status']=='acked' and after['commit_id']==before['commit_id']
     assert result['committed_version']==lance.dataset(str(tmp_path/'out.lance')).version==1
     assert lance.dataset(str(tmp_path/'out.lance')).to_table().to_pylist()==[{'value':2},{'value':3}]
+
+
+@pytest.mark.parametrize('field', ['schema', 'parent_action', 'occurrence'])
+def test_original_native_scope_identity_cannot_be_rebound(tmp_path, monkeypatch, field):
+    """Retired kind/action/operation guards live on the real current child scope."""
+    from demiflow.execution.checkpoint import commit as protocol
+    from demiflow.execution.outputs.lance_sink import LanceSink
+    from _publication_consumer_fixtures import write_facts
+    spec = LanceWriteSpec(str(tmp_path/'out.lance'), mode='create')
+    journal = RunJournal(tmp_path/'run')
+    def pause(name, commit_id):
+        if name == 'after_prepared' and journal.execution_commit(commit_id)['action_id'] != 'action-1':
+            raise RuntimeError('pause after native prepare')
+    with monkeypatch.context() as fault:
+        fault.setattr(protocol, 'fault_point', pause)
+        with pytest.raises(RuntimeError, match='pause after native prepare'):
+            with RunContext.start(tmp_path/'run') as run:
+                reference = run.ref
+                _write(spec)
+    fact, = write_facts(journal)
+    assert fact['status'] == 'prepared' and not fact['receipts']
+    with journal._transaction() as db:
+        parent, encoded = db.execute('SELECT parent_action_id,declaration FROM runtime_commit_scopes WHERE scope_id=?',
+                                     (fact['action_id'],)).fetchone()
+        declaration = json.loads(encoded)
+        if field == 'parent_action':
+            parent = 'foreign-action'
+        else:
+            declaration['schema' if field == 'schema' else 'node_id'] = 'foreign-kind-or-occurrence'
+        db.execute('UPDATE runtime_commit_scopes SET parent_action_id=?,declaration=? WHERE scope_id=?',
+                   (parent, json.dumps(declaration), fact['action_id']))
+    def forbidden(*args, **kwargs):
+        pytest.fail('corrupted original scope must never prepare or publish')
+    monkeypatch.setattr(LanceSink, 'prepare', forbidden)
+    monkeypatch.setattr(LanceSink, 'commit', forbidden)
+    with pytest.raises((RecoveryContractError, DataflowError)):
+        with RunContext.resume(reference):
+            _write(spec)
+    assert not Path(spec.uri).exists()
+    assert journal.execution_commit(fact['commit_id']) == fact

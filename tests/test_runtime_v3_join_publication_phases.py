@@ -66,24 +66,36 @@ def test_original_wide_join_native_return_loss_reuses_acked_phases(tmp_path, mon
     with monkeypatch.context() as patch:
         patch.setattr(DataflowExecution,'prepare',prepared)
         patch.setattr(LanceSink,'commit',lost)
-        with pytest.raises(Interrupted,match='receipt lost'):
+        with pytest.raises(DataflowError,match='receipt lost') as lost_reply:
             with RunContext.start(tmp_path/'run', limits={'max_row_bytes':16*1024**2,
                     'max_batch_bytes':32*1024**2,'timeout_s':120}) as run, _execution(memory):
                 ref = run.ref
                 _write(target,rows,right,schema=schema)
+    assert lost_reply.value.code == 'INTERNAL_PROTOCOL'
     assert observations and lance.dataset(str(target)).version == 1
     before = run.journal.execution_commits('action-1')
-    assert before[-1]['status'] == 'prepared'
+    native_before = write_facts(run.journal)
+    assert native_before[-1]['status'] == 'prepared'
     assert sum(f['status']=='acked' for f in before) >= 3
+    launch = DataflowExecution._prepare_launch
+    def unfinished_output_only(execution, lease, stage):
+        nodes = {node.occurrence_id: node for node in execution._graph.nodes}
+        assert all(nodes[occ].kernel.kind == 'WriteOp' or nodes[occ].kind == 'terminal'
+                   for occ in stage.occurrences), 'recovery restarted a completed source/join'
+        return launch(execution, lease, stage)
     def forbidden(*args, **kwargs):
-        pytest.fail('recovery restarted a completed source/join/terminal')
+        pytest.fail('recovery prepared or committed the native publication twice')
     with monkeypatch.context() as patch:
-        patch.setattr(DataflowExecution,'_prepare_launch',forbidden)
+        patch.setattr(DataflowExecution,'_prepare_launch',unfinished_output_only)
+        patch.setattr(LanceSink, 'prepare', forbidden)
+        patch.setattr(LanceSink, 'commit', forbidden)
         with RunContext.resume(ref) as resumed, _execution(memory):
             receipt = _write(target,rows,right,schema=schema)
             facts = resumed.journal.execution_commits('action-1')
-            assert facts[:-1] == before[:-1]
-            assert facts[-1]['status'] == 'acked'
+            assert facts[:len(before)] == before
+            native_after = write_facts(resumed.journal)
+            assert native_after[:-1] == native_before[:-1]
+            assert native_after[-1]['status'] == 'acked'
     assert receipt.committed_version == lance.dataset(str(target)).version == 1
     actual = lance.dataset(str(target)).to_table().to_pylist()
     assert sorted((r['k'],r['tag'] or '') for r in actual) == [(1,'a'),(1,'b'),(2,'')]
@@ -125,8 +137,10 @@ def test_join_phase_ack_keeps_payload_roots_and_resumes_or_rejects_corruption(tm
             raw = b'private-unrooted-join-phase-orphan'
             first.update(execution=execution, orphan=execution._store.put(iter((raw,)),max_bytes=len(raw),media_type='application/octet-stream'))
         return result
-    def interrupted(execution,image):
-        stages = execution._phases[execution._phase_index]
+    def interrupted(execution,image, **kwargs):
+        phase_index = (execution._durable_residency.active_index
+                       if execution._durable_residency is not None else execution._phase_index)
+        stages = execution._phases[phase_index]
         nodes = {n.occurrence_id:n for n in execution._graph.nodes}
         if any(nodes[o].kernel.kind=='join' for s in execution._physical.stages if s.stage_id in stages for o in s.occurrences):
             assert execution._action.context.journal.execution_commit(image.commit_id)['status']=='acked'
@@ -135,7 +149,7 @@ def test_join_phase_ack_keeps_payload_roots_and_resumes_or_rejects_corruption(tm
                          payloads=_finite_payloads(execution))
             assert first['payloads']
             raise Interrupted('after original join phase ACK')
-        return retire(execution,image)
+        return retire(execution,image, **kwargs)
     limits = {'memory_bytes':64*1024**2,'max_row_bytes':16*1024**2,'max_batch_bytes':32*1024**2,'timeout_s':120}
     with monkeypatch.context() as patch:
         patch.setattr(DataflowExecution,'prepare',prepared)
@@ -172,8 +186,9 @@ def test_join_phase_ack_keeps_payload_roots_and_resumes_or_rejects_corruption(tm
     with monkeypatch.context() as patch:
         patch.setattr(DataflowExecution,'_prepare_launch',launching)
         if damage:
-            with pytest.raises(DataflowError,match='absent|reference|digest|bytes|artifact|Artifact'):
+            with pytest.raises(DataflowError) as rejected:
                 resume()
+            assert rejected.value.code == 'CORRUPT_ARTIFACT'
             assert not target.exists()
         else:
             receipt = resume()
