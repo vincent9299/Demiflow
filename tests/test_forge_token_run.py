@@ -59,8 +59,7 @@ def test_incomplete_inspection_still_checks_actual_first_graph_dependencies(root
     import json
     from _forge_project_fixtures import declare_existing_flow
     from demiflow.forge.runs.sequence_permissions import inspect_permissions
-    from demiflow.forge.project_bindings import resolve_arguments
-    from demiflow.forge.table_bindings import make_resolver
+    from demiflow.forge.project import location_root
     model_files(root)
     budget = declaration(root)
     text = (root / 'flows/model.py').read_text()
@@ -78,9 +77,13 @@ def test_incomplete_inspection_still_checks_actual_first_graph_dependencies(root
     entry = 'flows/custom.py:run'
     declare_existing_flow(root, entry, params='flows/custom.json')
     _, control, _ = ws.load_workspace(root)
-    arguments, tables, targets, _ = resolve_arguments(root, control, parameters,
-        table_resolver=make_resolver(ws.table_binding, runs.result_table))
-    permissions, passive = inspect_permissions(root, entry, arguments, tables, targets, control=control)
+    _, reference, source = ws.table_binding(root, control, 'candidates')
+    arguments = {'source': {'uri': str(source), 'version': reference.lance_version},
+        'target': {'uri': str(location_root(root, control['locations']['local']) / 'custom.lance')}}
+    # The unsupported construction loop precedes all Dataset operations, so
+    # static inspection cannot reach any table metadata. Real preparation
+    # below resolves and verifies those same bindings in its isolated worker.
+    permissions, passive = inspect_permissions(root, entry, arguments, {}, {}, control=control)
     assert permissions is None and passive['status'] != 'checked'
     with pytest.raises(ValueError, match='dependencies.*snapshot'):
         runs.prepare(root, entry, params='flows/custom.json')
