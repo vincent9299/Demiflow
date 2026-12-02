@@ -2807,6 +2807,20 @@ class WorkerGraphRunner:
             self._close_inputs(occ)
 
     def _close_inputs(self, occurrence):
+        # Satisfied downstream demand can stop a finite result iterator just
+        # after its yield. The finished node will never be stepped again, but
+        # its suspended generator still owns the real fold/native resources.
+        # Close that original iterator before declaring its input stop. A
+        # failed close retains the entry and fails the work; no synthetic EOF
+        # or successful completion substitutes for physical cleanup.
+        keys = [edge.edge_id for edge in self._incoming.get(occurrence, ())]
+        keys.extend(region.plan.region_id for region in self._relational_regions.values()
+                    if region.plan.exit_occurrence == occurrence)
+        for key in keys:
+            iterator = self._active_finishes.get(key)
+            if iterator is not None:
+                iterator.close()
+                del self._active_finishes[key]
         for edge in self._incoming.get(occurrence, ()):
             if edge.edge_id in self._closed_inputs:
                 continue
@@ -2933,6 +2947,8 @@ class WorkerGraphRunner:
                 finally:
                     self._leave_node(previous)
                 processed += 1
+                if occurrence in self._finished:
+                    break  # The actual downstream stop closed this iterator.
                 if self._park_requested and kernel.finish_replayable:
                     self._park_finish_pending = self._park_can_output(occurrence)
                 if processed >= max_records or time.monotonic() >= deadline:
