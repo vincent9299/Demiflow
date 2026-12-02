@@ -166,10 +166,10 @@ class ChannelSetState:
                 "completions": {},
                 "stopped": set(),
             }
-            # One credit window per connection; the byte window is clamped to
-            # the shared resident budget so a default row count can never
-            # over-allocate the global window (shrink, not over-commit).
-            reader_bytes = min(spec.credit_bytes, bounds.max_resident_bytes)
+            # Credit is sealed once by the planner. A reader or validator's
+            # local workspace cannot redefine that conserved connection total.
+            # reserve/enqueue still enforce this instance's resident budget.
+            reader_bytes = spec.credit_bytes
             for reader_id in spec.consumer_partitions:
                 _ident(reader_id, "reader_id")
                 readers[(spec.channel_id, reader_id)] = {

@@ -723,7 +723,7 @@ def _validate_completion_state(doc, spec, bounds):
                 or not _bounded_integer(saved["cursor"], -1) or not _bounded_integer(saved["rows_left"])
                 or not _bounded_integer(saved["bytes_left"])
                 or saved["rows_left"] + rows != spec.credit_rows
-                or saved["bytes_left"] + size != min(spec.credit_bytes, bounds.max_resident_bytes)
+                or saved["bytes_left"] + size != spec.credit_bytes
                 or (saved["tombstone"] is not None and type(saved["tombstone"]) is not str)):
             _fail("CORRUPT_ARTIFACT", "channel completion reader credit does not conserve its original grant")
     if doc["tombstone"] is not None and type(doc["tombstone"]) is not str:

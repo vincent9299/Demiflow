@@ -37,6 +37,28 @@ def case(durable=False):
     return state, dict(contribution=contribution, boundary=boundary, work=work, outputs=(spec,), frontier=frontier)
 
 
+def test_reader_credit_is_stable_across_workspaces_without_expanding_resident_grant():
+    from demiflow.execution.exchange.dataflow_channels import _validate_completion_state
+
+    original, args = case()
+    spec, = args['outputs']
+    narrow = replace(original.bounds, max_resident_bytes=32)
+    state = ChannelSetState((spec,), bounds=narrow)
+    state.bind_routing(RoutingCounters(values={}, route_epoch=spec.route_epoch))
+    doc = state.snapshot_document(spec.channel_id)
+    assert doc['readers']['c']['bytes_left'] == spec.credit_bytes == 64
+    _validate_completion_state(doc, spec, original.bounds)
+    _validate_completion_state(doc, spec, narrow)
+    # A larger logical connection ceiling is no extra physical allocation.
+    with pytest.raises(DataflowError, match='can never be admitted'):
+        state.reserve(spec.channel_id, 'c', rows=1, size_bytes=33, operation_id='a' * 64)
+    first = state.reserve(spec.channel_id, 'c', rows=1, size_bytes=24, operation_id='a' * 64)
+    with pytest.raises(DataflowError, match='credit window exhausted'):
+        state.reserve(spec.channel_id, 'c', rows=1, size_bytes=16, operation_id='b' * 64)
+    state.release(first)
+    assert state.snapshot_document(spec.channel_id)['readers']['c']['bytes_left'] == 64
+
+
 @pytest.mark.parametrize('durable', [False, True])
 def test_only_original_saved_connection_credit_is_rebuilt_and_route_tail_stays(durable):
     state, args = case(durable)
