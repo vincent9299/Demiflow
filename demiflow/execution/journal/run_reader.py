@@ -52,6 +52,20 @@ _SUMMARY_FIELDS = ('state', 'rows_input', 'rows_output', 'calls', 'errors', 'ela
 _SUMMARY_SCOPE = ('plan_id', 'dag_id', 'plan_revision', 'occurrence_id')
 _PAGE_SCOPE = ('plan_id', 'dag_id', 'plan_revision')
 
+# Preparation may create these original schemas before it has executable work.
+# Every nonempty execution/ownership table prevents reclaiming that directory.
+_PREPARATION_EMPTY_TABLES = frozenset({
+    'stages', 'activities', 'resets', 'completion', 'action_events', 'node_observations',
+    'runtime_identity', 'runtime_owner', 'runtime_actions', 'runtime_effects',
+    'runtime_dataflow_recovery', 'runtime_dataflow_staging', 'runtime_dataflow_objects',
+    'runtime_dataflow_gc_protocol', 'runtime_dataflow_gc', 'runtime_dataflow_settlements',
+    'runtime_artifacts', 'runtime_object_roots', 'runtime_sources', 'runtime_commits',
+    'runtime_receipts', 'runtime_budgets', 'runtime_reservations', 'artifact_owner',
+    'runtime_artifact_closures', 'runtime_artifact_closure_members', 'runtime_artifact_scopes',
+    'runtime_artifact_scope_producers', 'runtime_artifact_scope_members',
+    'runtime_artifact_scope_roots', 'forge_action_reservations', 'control_events',
+})
+
 
 # A control document is stored as TEXT. Casting to BLOB makes substr count bytes, so the
 # budget holds before the value reaches Python; the CASE keeps the storage-class check that
@@ -844,8 +858,12 @@ class RunReader:
 
     def preparation_evidence(self):
         """Conservative evidence only; directory ownership remains the host's."""
-        if len(self.tables()) > 32:
-            raise RunReadError('Preparation journal shape exceeds budget')
+        allowed = _PREPARATION_EMPTY_TABLES | {
+            'manifest', 'execution_state', 'attempts', 'runtime_summary',
+            'runtime_storage', 'runtime_reservation_count'}
+        tables = self.tables(limit=len(allowed) + 1)
+        if tables - allowed:
+            raise RunReadError('Preparation contains unknown journal tables')
         state = self.document('execution_state', _STATE_BYTES)
         empty = dict(prepare_request_id=None, run_id=None, root=None)
         if state is not None:
@@ -856,8 +874,27 @@ class RunReader:
         manifest = self.document('manifest', _MANIFEST_BYTES)
         if manifest is not None:
             empty = {key: manifest.get(key) for key in empty}
-        if any(self.has_rows(t) for t in ('action_events', 'completion', 'stages', 'activities')):
+        if any(self.db.execute(f'SELECT 1 FROM "{table}" LIMIT 1').fetchone() is not None
+               for table in sorted(tables & _PREPARATION_EMPTY_TABLES)):
             raise RunReadError('Preparation contains execution facts')
+        if 'attempts' in tables:
+            rows = self.db.execute(
+                'SELECT attempt, substr(CAST(document AS BLOB),1,?) FROM attempts LIMIT 2',
+                (_STATE_BYTES + 1,)).fetchall()
+            if rows and (len(rows) != 1 or rows[0][0] != 1 or len(rows[0][1]) > _STATE_BYTES
+                         or json.loads(rows[0][1]) != {'status': None, 'revision': 0, 'attempt': 1}):
+                raise RunReadError('Preparation contains an existing attempt')
+        for table, initial in (('runtime_storage', (1, 0, 0, 0)),
+                               ('runtime_reservation_count', (1, 0))):
+            if table in tables:
+                rows = self.db.execute(f'SELECT * FROM "{table}" LIMIT 2').fetchall()
+                if rows and [tuple(row) for row in rows] != [initial]:
+                    raise RunReadError('Preparation contains retained usage')
+        summary = self.document('runtime_summary', _STATE_BYTES)
+        if summary is not None and (manifest is None or summary != {key: manifest.get(key) for key in (
+                'run_id', 'root', 'entry', 'digest', 'report_digest', 'parameter_path',
+                'outputs', 'limits', 'created_at')}):
+            raise RunReadError('Preparation summary differs from its manifest')
         return dict(status='never_started', manifest_present=manifest is not None, **empty)
 
     def native_maintenance_state(self):
