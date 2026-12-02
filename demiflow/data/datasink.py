@@ -54,7 +54,12 @@ class Datasink(ABC):
         raise NotImplementedError("Datasink has no durable prepare contract")
 
     def commit(self, prepared: Mapping[str, Any], context: WriteContext) -> Mapping[str, Any]:
-        """Publish prepared data idempotently for context.commit_id."""
+        """Publish prepared data once for context.commit_id and return its receipt.
+
+        Whether a repeated commit is safe depends on the target's real ability
+        to recognise this commit; the contract does not promise idempotence. An
+        unknown outcome is resolved through inspect, never by publishing again.
+        """
         raise NotImplementedError("Datasink has no durable commit contract")
 
     def inspect(self, prepared: Mapping[str, Any], context: WriteContext) -> Mapping[str, Any] | None:
