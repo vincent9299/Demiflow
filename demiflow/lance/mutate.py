@@ -284,15 +284,17 @@ def _prepare_merge(spec, batches, *, _source_row_count=None, limits=None, key_st
     def checked():
         nonlocal count
         from itertools import chain
-        for table in chain(() if first is None else (first,), tables):
-            try:
+        try:
+            for table in chain(() if first is None else (first,), tables):
                 table = _cast_patch(table, patch_schema)
                 seen.check(table, spec.on)
                 count += table.num_rows
-            except Exception as exc:
-                validation.append(exc)
-                raise
-            yield from table.to_batches()
+                yield from table.to_batches()
+        except Exception as exc:
+            # Preserve errors from pulling the original bounded input as well
+            # as key/schema checks across the native Arrow C stream boundary.
+            validation.append(exc)
+            raise
 
     builder = ds.merge_insert(list(spec.on)).when_matched_update_all()
     target_rows = ds.count_rows()

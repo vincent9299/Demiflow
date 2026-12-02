@@ -202,14 +202,8 @@ class GraphWriteService:
             return False
         source, = (item for item in self.execution._physical.sources
                    if item.source_id == incoming[0].producer)
-        fixed = source.immutable_identity
-        query = fixed.get('query', {})
-        return (source.finite is True and source.replay == 'seek'
-            and fixed.get('kind') == 'LanceSource' and type(fixed.get('version')) is int
-            and fixed['version'] > 0 and query.get('kind') == 'scan'
-            and query.get('version') in (None, fixed['version'])
-            and not query.get('columns') and not query.get('projection') and query.get('filter') is None
-            and (query.get('limit') is None or type(query['limit']) is int and query['limit'] > 0))
+        from demiflow.execution.sources.snapshots import exact_scan_rows
+        return exact_scan_rows(source)
 
     def bounds_for(self, node):
         """Project one sealed occurrence inside the same serial publication grant."""
