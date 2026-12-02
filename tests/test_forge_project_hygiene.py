@@ -491,9 +491,17 @@ def test_incremental_paths_check_ignores_filtered_benign_diagnostics_on_unrelate
     register_flow(root, 'flows/changed.py:run', params='configs/changed.json')
     register_flow(root, 'flows/unrelated.py:run', params='configs/unrelated.json')
 
+    # Registration now validates ordinary parameter guards. After valid
+    # registration, an unrelated invalid binding must still stay outside the
+    # selected incremental inspection; its own inspection must reject it.
+    (root / 'configs' / 'unrelated.json').write_text('{"approved": false}\n', encoding='utf-8')
     report = pipeline_check.check_project(root, paths=['flows/changed.py'], include_hygiene=True)
     assert report['status'] == 'passed', report
     assert not any(d['rule'] == 'FL-10' and d['path'] == 'flows/unrelated.py' for d in report['diagnostics'])
+    unrelated = pipeline_check.check_project(root, paths=['flows/unrelated.py'], include_hygiene=True)
+    assert unrelated['status'] == 'failed', unrelated
+    assert any(d['rule'] == 'FL-06' and 'requires approval' in d['detail']
+               for d in unrelated['diagnostics']), unrelated
 
 
 def test_quick_check_file_catches_syntax_private_imports_cross_project_and_toml_yaml(tmp_path):
