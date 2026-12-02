@@ -59,8 +59,11 @@ def test_an_agent_holding_the_current_guidance_is_told_nothing(tmp_path):
     assert first['text'] == '' and first['basis'] == update['basis']
 
 
-def test_resumed_agent_gets_each_changed_part_with_the_user_message_marked(tmp_path):
+def test_resumed_agent_gets_each_changed_part_with_the_user_message_marked(tmp_path, monkeypatch):
     scope = _scope(tmp_path)
+    # Order and selection only: the newest platform changes grow with every release, and the size limit has its
+    # own test below.
+    monkeypatch.setattr(su, 'UPDATE_BYTES', 64 * 1024)
     stale_skill = {**su.skill_basis(), STEP: 'older', '已删除的一步': 'x'}
     earlier = su.platform_changes()[-3]['id']
     update = su.session_update(_held(rules={'basis': {**rules_basis(), 'DF-08': 'older'}}, skill={'basis': stale_skill},

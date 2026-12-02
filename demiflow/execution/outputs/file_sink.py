@@ -6,9 +6,15 @@ inode plus content digest, never by coincidentally equal target bytes. Existing
 files are replaced only if their bound identity still matches. A fixed flock
 coordinates platform writers; unrelated external mutation is detected at each
 inspection and is never adopted as our successful publication.
+
+Where a sandbox refuses links into another directory (Landlock before ABI 2),
+the commit copies the staged bytes beside the target, records that copy's inode
+in its own staging before publishing it, and recovery proves ownership by that
+inode plus the content digest.
 """
 from contextlib import contextmanager
 import csv
+import errno
 import fcntl
 import hashlib
 import io
@@ -191,10 +197,60 @@ class FileSink(Datasink):
                 'data': {'path': str(self.target), 'format': self.format,
                          'rows': prepared['rows'], 'bytes': prepared['bytes'], 'sha256': prepared['sha256']}}
 
+    def _copy_marker(self, context):
+        return self.root / (context.commit_id + '.copied')
+
+    def _copy_identity(self, context):
+        try:
+            raw = self._copy_marker(context).read_bytes()
+        except FileNotFoundError:
+            return None
+        if len(raw) > 4096:
+            raise RecoveryContractError('File publication copy record exceeds budget')
+        value = json.loads(raw)
+        return value['device'], value['inode']
+
+    def _publish_copy(self, path, prepared, context):
+        """Copy beside the target, record the copy's inode, then link or replace within the target's directory."""
+        copy = self.target.with_name('.' + self.target.name + '.' + context.commit_id + '.copy')
+        copy.unlink(missing_ok=True)  # an interrupted earlier attempt of this commit
+        marker = self._copy_marker(context)
+        self.run.allocate_artifact(marker, commit_id=context.commit_id, atomic=False)
+        source = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            with os.fdopen(source, 'rb') as reader:
+                descriptor = os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                     stat.S_IMODE(os.fstat(reader.fileno()).st_mode))
+                digest, size = hashlib.sha256(), 0
+                with os.fdopen(descriptor, 'wb') as writer:
+                    for chunk in iter(lambda: reader.read(1024 * 1024), b''):
+                        digest.update(chunk)
+                        size += len(chunk)
+                        writer.write(chunk)
+                    writer.flush()
+                    os.fsync(writer.fileno())
+                    held = os.fstat(writer.fileno())
+            if size != prepared['bytes'] or digest.hexdigest() != prepared['sha256']:
+                raise RecoveryContractError('File staging identity or checksum differs')
+            pending = marker.with_name(marker.name + '.tmp')
+            with open(pending, 'w', encoding='utf-8') as stream:
+                json.dump({'device': held.st_dev, 'inode': held.st_ino}, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(pending, marker)
+            self._sync(self.root)
+            if self.baseline is None:
+                os.link(copy, self.target, follow_symlinks=False)
+            else:
+                os.replace(copy, self.target)
+        finally:
+            copy.unlink(missing_ok=True)
+
     def inspect(self, prepared, context):
         self._prepared_path(prepared, context)
         info = _info(self.target)
-        if info is not None and (info['device'], info['inode']) == (prepared['device'], prepared['inode']):
+        if info is not None and (info['device'], info['inode']) in (
+                (prepared['device'], prepared['inode']), self._copy_identity(context)):
             if info['bytes'] != prepared['bytes'] or _digest(self.target) != prepared['sha256']:
                 raise UnresolvedCommit('Published file changed after this commit')
             return self._receipt(prepared, context)
@@ -208,17 +264,22 @@ class FileSink(Datasink):
             if receipt is not None:
                 return receipt
             path = self._prepared_path(prepared, context)
-            if self.baseline is None:
-                os.link(path, self.target, follow_symlinks=False)
-            else:
-                link = self.root / (context.commit_id + '.publish')
-                if link.exists() or link.is_symlink():
-                    linked = _info(link)
-                    if (linked['device'], linked['inode']) != (prepared['device'], prepared['inode']):
-                        raise UnresolvedCommit('File publication staging changed')
+            try:
+                if self.baseline is None:
+                    os.link(path, self.target, follow_symlinks=False)
                 else:
-                    os.link(path, link, follow_symlinks=False)
-                os.replace(link, self.target)
+                    link = self.root / (context.commit_id + '.publish')
+                    if link.exists() or link.is_symlink():
+                        linked = _info(link)
+                        if (linked['device'], linked['inode']) != (prepared['device'], prepared['inode']):
+                            raise UnresolvedCommit('File publication staging changed')
+                    else:
+                        os.link(path, link, follow_symlinks=False)
+                    os.replace(link, self.target)
+            except OSError as exc:
+                if exc.errno != errno.EXDEV:
+                    raise
+                self._publish_copy(path, prepared, context)
             self._sync(self.target.parent)
             return self._receipt(prepared, context)
 

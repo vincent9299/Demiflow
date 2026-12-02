@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import secrets
 import tempfile
 import zipfile
 from pathlib import Path
@@ -83,6 +84,9 @@ def fetch_runtime_bundle(ref: "ArtifactRef", *, cache: Path, store: "ArtifactSto
     cache.mkdir(parents=True, exist_ok=True)
     staging_root = Path(tempfile.mkdtemp(prefix=".bundle-", dir=cache))
     download = staging_root / "bundle.zip"
+    # Extract beside the final name: publishing is a rename within `cache`, which a sandbox that refuses moves
+    # into another directory (Landlock before ABI 2) still allows.
+    extracted = cache / (".bundle-tree-" + secrets.token_hex(16))
     try:
         digest = hashlib.sha256()
         size = 0
@@ -95,7 +99,6 @@ def fetch_runtime_bundle(ref: "ArtifactRef", *, cache: Path, store: "ArtifactSto
                 stream.write(chunk)
         if size != ref.size_bytes or digest.hexdigest() != ref.digest:
             raise DataflowError("INVALID_CONTRACT", "bundle bytes do not match its reference")
-        extracted = staging_root / "tree"
         extracted.mkdir()
         with zipfile.ZipFile(download) as archive:
             members = archive.infolist()
@@ -126,10 +129,13 @@ def fetch_runtime_bundle(ref: "ArtifactRef", *, cache: Path, store: "ArtifactSto
             os.replace(extracted, target_dir)
         return target_dir
     finally:
-        for item in staging_root.glob("**/*"):
-            if item.is_file():
-                item.unlink(missing_ok=True)
-        for item in sorted(staging_root.glob("**/*"), reverse=True):
-            if item.is_dir():
-                item.rmdir()
-        staging_root.rmdir()
+        for base in (extracted, staging_root):
+            if not base.is_dir() or base.is_symlink():
+                continue  # the extracted tree was published, or never created
+            for item in base.glob("**/*"):
+                if item.is_file():
+                    item.unlink(missing_ok=True)
+            for item in sorted(base.glob("**/*"), reverse=True):
+                if item.is_dir():
+                    item.rmdir()
+            base.rmdir()

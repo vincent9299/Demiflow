@@ -14,6 +14,9 @@ import time
 from demiflow.agent_transport import encode, strict_json
 from demiflow.forge.schema import ForgeError, reject
 
+# A write to the provider fails only after this long without any progress: no input accepted and no output read.
+STALL_SECONDS = 60.0
+
 
 def wire(value, maximum=1024 * 1024):
     try:
@@ -69,6 +72,7 @@ class Transport:
         self.response_bytes, self.response_sizes = 0, {}
         self.output_bytes = self.frame_count = 0
         self.out = bytearray(); self.closed = False
+        self.sending = False
         self.stdout_registered = True
         for name, stream in (('stdout', process.stdout), ('stderr', process.stderr)):
             os.set_blocking(stream.fileno(), False)
@@ -81,14 +85,26 @@ class Transport:
         if len(self.out) + len(raw) > 2 * self.limits.frame_bytes:
             reject('Provider write queue exceeded budget', 'resource_limit')
         self.out.extend(raw)
-        deadline = time.monotonic() + 5
-        while self.out:
-            try:
-                written = os.write(self.process.stdin.fileno(), self.out)
-                del self.out[:written]
-            except BlockingIOError:
-                if time.monotonic() > deadline: reject('Provider input backpressure timeout', 'resource_limit')
-                self.poll(0.05)
+        # A provider that is working, or writing its own output, reads its input late. Keep draining its output
+        # (with a larger queue while sending) and fail only when neither side has moved for `stall` seconds.
+        stall = getattr(self.limits, 'stall_seconds', STALL_SECONDS)
+        deadline = time.monotonic() + stall
+        self.sending = True
+        try:
+            while self.out:
+                try:
+                    written = os.write(self.process.stdin.fileno(), self.out)
+                    del self.out[:written]
+                    deadline = time.monotonic() + stall
+                except BlockingIOError:
+                    if time.monotonic() > deadline:
+                        reject(f'Provider input backpressure timeout: no progress for {stall:g} s', 'resource_limit')
+                    seen = self.output_bytes + self.stderr_total
+                    self.poll(0.05)
+                    if self.output_bytes + self.stderr_total != seen:
+                        deadline = time.monotonic() + stall
+        finally:
+            self.sending = False
 
     def request(self, method, params):
         if len(self.pending) >= 16: reject('Too many provider RPC requests', 'resource_limit')
@@ -107,8 +123,9 @@ class Transport:
 
     def _decode_buffer(self):
         """Admit complete frames only while the bounded consumer queue has room."""
+        events, queued = (4096, 16 * self.limits.frame_bytes) if self.sending else (128, 2 * self.limits.frame_bytes)
         while True:
-            if len(self.events) >= 128 or self.queued_bytes >= 2 * self.limits.frame_bytes:
+            if len(self.events) >= events or self.queued_bytes >= queued:
                 return False
             end = self.buffer.find(b'\n')
             if end < 0:
@@ -117,7 +134,7 @@ class Transport:
                 return True
             if end > self.limits.frame_bytes:
                 reject('Provider frame exceeded byte budget', 'resource_limit')
-            if self.queued_bytes + end > 2 * self.limits.frame_bytes:
+            if self.queued_bytes + end > queued:
                 return False
             raw = bytes(self.buffer[:end]); del self.buffer[:end + 1]
             if not raw: continue

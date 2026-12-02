@@ -163,6 +163,15 @@ def test_shared_flow_dependency_findings_are_deduplicated_across_units(tmp_path)
     assert set(paths) <= {check['path'] for check in result['checks']}
 
 
+def test_report_is_the_one_json_object_among_prose_and_a_failure_quotes_the_output_tail():
+    assert extract_report('我先看了 flows。\n结论如下：\n{"checks": [1], "x": {"y": 2}}\n') == {'checks': [1], 'x': {'y': 2}}
+    assert extract_report('```\nflows/a.py\nflows/b.py\n```\n{"checks": []}') == {'checks': []}
+    with pytest.raises(ForgeError, match='多个 JSON 报告'):
+        extract_report('```json\n{"checks": []}\n```\n```json\n{"checks": [1]}\n```')
+    with pytest.raises(ForgeError, match='输出末尾：只有说明文字'):
+        extract_report('只有说明文字，没有报告')
+
+
 def test_explanatory_json_fence_is_unambiguous_and_multiple_objects_are_rejected():
     assert extract_report('评审结果如下：\r\n```json\r\n{"checks": []}\r\n```\n结束') == {'checks': []}
     with pytest.raises(ForgeError):
@@ -458,6 +467,51 @@ def test_guard_keeps_native_forge_registration_then_restores_last_authorized_ver
     apply_control_writes(root, evidence, 'interval', snapshot)
     assert enforce_protected_files(root, snapshot) == ['workspace.json']
     assert (root / 'workspace.json').read_bytes() == authorized
+
+
+def test_guard_keeps_a_registration_published_over_the_control_channel(cli_project):
+    """The host's control-channel registration updates the turn's snapshot: kept, while a later hand edit is restored."""
+    from demiflow.forge.development.check import register_flow
+    from demiflow.forge.development.guard import capture_protected_files, enforce_protected_files, guarded_control_writes
+    root, _, _ = cli_project
+    (root / 'flows/second.py').write_bytes((root / 'flows/main.py').read_bytes())
+    snapshot = capture_protected_files(root)
+    with guarded_control_writes(root, snapshot, lambda: None):
+        register_flow(root, 'flows/second.py:run')
+    authorized = (root / 'workspace.json').read_bytes()
+    assert b'flows/second.py:run' in authorized
+    assert enforce_protected_files(root, snapshot) == []
+    (root / 'workspace.json').write_text('{"name":"unauthorized"}')
+    assert enforce_protected_files(root, snapshot) == ['workspace.json']
+    assert (root / 'workspace.json').read_bytes() == authorized
+
+
+def test_cli_loop_keeps_a_registration_the_host_published_over_the_control_channel(cli_project, tmp_path):
+    """In restricted mode `forge register` reaches the host bridge, which records into the interval's snapshot."""
+    from demiflow.forge.development import run_development
+    from demiflow.forge.development.check import register_flow
+    from demiflow.forge.development.guard import guarded_control_writes
+    from demiflow.forge.development.state import DevelopmentState
+    from demiflow.forge.project import load_project
+
+    root, _, _ = cli_project
+    (root / 'flows/second.py').write_bytes((root / 'flows/main.py').read_bytes())
+    seen = []
+
+    def author(root, prompt, **options):
+        seen.append(options['control_snapshot'])
+        with guarded_control_writes(root, options['control_snapshot'], lambda: None):
+            register_flow(root, 'flows/second.py:run')
+        options['notify'](dict(session='bridge-author'))
+        options['notify'](dict(delivery='acknowledged'))
+        return dict(provider='codex', session='bridge-author', completed=True, acknowledged=True, cleanup='complete')
+
+    state = DevelopmentState(tmp_path / 'bridge-state', root)
+    result = run_development(state, goal='Register the second flow', binding=dict(provider='codex'), author=author,
+                             reviewer=None, auto_review=False)
+    assert len(seen) == 1 and 'workspace.json' in seen[0]
+    assert not result.get('protected_violations')
+    assert 'flows/second.py:run' in load_project(root)[1]['entries']
 
 
 def test_manual_verified_blocker_carries_scope_to_recheck_even_with_auto_review_off(tmp_path):

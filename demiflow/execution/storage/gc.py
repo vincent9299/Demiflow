@@ -5,6 +5,7 @@ an incomplete bounded trace leave both bytes and quota alone. It is deliberately
 not a collector for active actions between cuts.
 """
 from contextlib import contextmanager
+import errno
 import hashlib
 import json
 import os
@@ -35,6 +36,19 @@ def gc_paths(journal, item):
     _no_symlink(target)
     _no_symlink(quarantine)
     return target, quarantine
+
+
+def gc_sibling(target, gc_id):
+    """The quarantine beside the object, used where a sandbox refuses the move into gc/ (Landlock before ABI 2)."""
+    sibling = target.with_name('.gc-' + gc_id)
+    _no_symlink(sibling)
+    return sibling
+
+
+def _quarantined(quarantine, sibling):
+    if quarantine.exists() and sibling.exists():
+        raise UnprovenGC('GC object has two quarantine paths')
+    return quarantine if quarantine.exists() else sibling if sibling.exists() else None
 
 
 def _check_time(deadline):
@@ -68,31 +82,41 @@ def _reconcile(journal, fence, item, *, deadline=None):
     if not exclusive_here(journal.directory / '.dataflow-store'):
         raise UnprovenGC('GC requires its original exclusive physical inode')
     target, quarantine = gc_paths(journal, item)
+    sibling = gc_sibling(target, item['gc_id'])
     if item['status'] == 'prepared':
         if target.exists():
-            if quarantine.exists():
+            if quarantine.exists() or sibling.exists():
                 raise UnprovenGC('GC target and quarantine both exist')
             _verify_file(target, item, deadline=deadline)
             exclusive_here(journal.directory / '.dataflow-store')
             quarantine.parent.mkdir(exist_ok=True)
             _no_symlink(quarantine.parent)
-            os.rename(target, quarantine)
+            try:
+                os.rename(target, quarantine)
+            except OSError as exc:
+                if exc.errno != errno.EXDEV:
+                    raise
+                # The same inode moves within objects/, so the physical proof below is unchanged.
+                os.rename(target, sibling)
+            else:
+                _sync_directory(quarantine.parent)
             _sync_directory(target.parent)
-            _sync_directory(quarantine.parent)
             _fault('after_rename')
-        if not quarantine.exists():
+        held = _quarantined(quarantine, sibling)
+        if held is None:
             # No verified quarantine fact: absence alone grants no refund.
             raise UnprovenGC('Prepared GC object is missing without physical proof')
-        _verify_file(quarantine, item, deadline=deadline)
+        _verify_file(held, item, deadline=deadline)
         journal.confirm_dataflow_gc_quarantine(fence, item['gc_id'])
         _fault('after_quarantine')
     if target.exists():
         raise UnprovenGC('Quarantined GC object was republished')
-    if quarantine.exists():
-        _verify_file(quarantine, item, deadline=deadline)
+    held = _quarantined(quarantine, sibling)
+    if held is not None:
+        _verify_file(held, item, deadline=deadline)
         exclusive_here(journal.directory / '.dataflow-store')
-        quarantine.unlink()
-        _sync_directory(quarantine.parent)
+        held.unlink()
+        _sync_directory(held.parent)
     # After a crash in unlink->finish, the original *verified quarantine* fact,
     # its unique owned path and this exclusive original inode prove removal.
     # This is not an arbitrary missing file being treated as free space.

@@ -48,6 +48,9 @@ class SessionCallbacks:
     check_cancel: Callable[[], None] | None = None
     # Check-gated flow registration served to `forge register` through the sandbox control channel.
     register_flow: Callable[..., dict[str, Any]] | None = None
+    # The caller's protected-file snapshot. Control files the host publishes over the control channel during
+    # the turn are recorded in it, so the caller's end-of-turn guard keeps them as the authorized version.
+    control_snapshot: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
