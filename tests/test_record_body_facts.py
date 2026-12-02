@@ -187,3 +187,24 @@ def test_given_frame_document_rechecks_current_provenance_bound():
     raw = codec.encode_document(row, original)
     with pytest.raises(DataflowError, match='control byte budget'):
         codec.frame_parts(row, replace(original, max_control_bytes=128), raw=raw)
+
+
+def test_pending_source_total_updates_at_replacement_and_counts_lazy_fact_growth(monkeypatch):
+    from demiflow.execution.sources.source_readers import ItemsReader
+    from demiflow.execution.contracts.dataflow import SourceSnapshot
+    b = bounds(max_row_bytes=4096)
+    reader = ItemsReader(SourceSnapshot('a'*64, 'items', {}, True, 'seek', None),
+                         services=SimpleNamespace(bounds=b, store=None, assignment=None))
+    reader._literal_rows = SimpleNamespace(retained_bytes=0, buffered_bytes=0)
+    reader._opened = True
+    row = record({'value': b'x'*100}, {'offset': 0})
+    reader._pending_record = row
+    before = reader.pending_record_bytes
+    expected = codec.retained_record_bytes(row, b)
+    assert before == expected and reader.pending_inline_bytes == row._body_facts.native_bytes
+    monkeypatch.setattr(codec, 'retained_record_bytes', no_encoding)
+    assert reader.pending_record_bytes == before
+    codec.record_body_facts(row, b, need='all')
+    assert reader.pending_record_bytes > before
+    reader.acknowledge_output()
+    assert reader.pending_record_bytes == reader.pending_inline_bytes == 0

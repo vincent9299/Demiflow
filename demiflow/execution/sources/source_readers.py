@@ -137,6 +137,21 @@ class _BaseReader:
         self._chunk_detached = False
         self._chunk_schema = None
 
+    @property
+    def _pending_record(self):
+        return self._pending_record_value
+
+    @_pending_record.setter
+    def _pending_record(self, record):
+        # A source owns exactly one pending shell. Its immutable metadata is
+        # measured on replacement, not every time the worker asks for holding.
+        self._pending_record_value = record
+        self._pending_hold_bytes = 0
+        if record is not None and getattr(self, '_literal_rows', None) is not None:
+            from demiflow.execution.contracts.record_codec import retained_record_bytes, _body_facts_bytes
+            self._pending_hold_bytes = (retained_record_bytes(record, self._services.bounds)
+                                        - _body_facts_bytes(record))
+
     def bind_chunk_services(self, services: RuntimeServices | None) -> None:
         """Bind one durable source scope before any write; detach preserves type.
 
@@ -468,8 +483,10 @@ class ItemsReader(_BaseReader):
         record = self._pending_record
         if self._literal_rows is None or record is None:
             return 0
-        from demiflow.execution.contracts.record_codec import retained_record_bytes
-        return retained_record_bytes(record, self._services.bounds)
+        from demiflow.execution.contracts.record_codec import _body_facts_bytes
+        # Lazy fact fields may grow after source publication. Recount only that
+        # fixed three-integer cache; an old cached total would omit this growth.
+        return self._pending_hold_bytes + _body_facts_bytes(record)
 
     @property
     def retained_bytes(self):
