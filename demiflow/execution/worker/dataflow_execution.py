@@ -1483,7 +1483,7 @@ class DataflowWorkerExecutor:
         if remaining_ms <= 0:
             raise _dataflow_error('DEADLINE_EXCEEDED', 'Work cleanup exceeded its original deadline')
         close_channels(self._channels, reason='work finished', deadline_ms=remaining_ms)
-        if self._channels.resident_bytes:
+        if self._channels.buffered_bytes:
             raise _dataflow_error('CAPACITY_PENDING', 'Original channel still owns buffer resources')
         if chunk_work:
             from .chunk_completion import release_chunk_completion

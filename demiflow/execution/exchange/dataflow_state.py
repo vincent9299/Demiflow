@@ -222,6 +222,12 @@ class ChannelSetState:
         with self._lock:
             return self._resident_bytes + self._credit_metadata_bytes()
 
+    @property
+    def buffered_bytes(self):
+        """Outstanding encoded bodies, distinct from the ledger allocation."""
+        with self._lock:
+            return self._resident_bytes
+
     def _credit_metadata_bytes(self, extra=None):
         """Actual lease descriptions; their logical byte credit is not a body.
 
