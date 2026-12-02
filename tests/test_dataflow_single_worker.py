@@ -20,7 +20,7 @@ def test_native_suffix_keeps_original_deduplication_state(tmp_path, monkeypatch)
     def fail(row):
         raise RuntimeError('downstream failed')
     with pytest.raises(RuntimeError,match='downstream failed'):
-        data.from_items([{'id':'a','sha':'1'}]).deduplicate('sha',path=tmp_path/'keys',key='id').map(fail).run_stream()
+        data.from_items([{'id':'a','sha':'1'}]).deduplicate('sha',path=tmp_path/'keys',key='id').map(fail).run()
     assert seen
 
 
