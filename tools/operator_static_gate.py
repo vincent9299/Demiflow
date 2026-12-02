@@ -975,7 +975,122 @@ def _expression(expr, scope, modules, package, budget, visited=frozenset()):
     return set()
 
 
-def _trace(ref, modules, exports, budget):
+# Constructors of plain data, and the attributes every class or function has. Nothing here can
+# produce or reach a package definition, so a member of such a value depends only on the value.
+_PLAIN_FACTORIES = frozenset({"dict", "list", "set", "frozenset", "tuple", "object", "bytes", "bytearray",
+                              "str", "int", "float", "bool", "range"})
+_CLASS_ATTRIBUTES = frozenset({"__module__", "__qualname__", "__name__", "__doc__", "__new__", "__init__"})
+_FUNCTION_ATTRIBUTES = frozenset({"__code__", "__name__", "__qualname__", "__doc__", "__module__",
+                                  "__defaults__", "__kwdefaults__"})
+
+
+def _outside_package(references, modules, exports, budget, depth):
+    """Every branch ends outside the package, or at a definition already proved to hold an outside value."""
+    if not references or depth >= _MAX_TRACE:
+        return False
+    for reference in references:
+        for target, _ in _trace(reference, modules, exports, budget, depth + 1):
+            if target is None:
+                return False
+            if _internal(target.module) and not _holds_outside_value(target, modules, exports, budget, depth + 1):
+                return False
+    return True
+
+
+def _stored_into(modules, exports, budget):
+    """Original definitions that some module assigns an attribute or item of, or passes to setattr.
+
+    None until every module is indexed: before that a store in a later module is still unseen.
+    """
+    known = getattr(budget, "_gate_stored_into", None)
+    if known is None:
+        if any("definitions" not in meta for meta in modules.values()):
+            return None
+        known = budget._gate_stored_into = set()
+        for meta in modules.values():
+            for reference in meta.get("stored_into", ()):
+                known.update(target for target, _ in _trace(reference, modules, exports, budget, 1) if target is not None)
+                budget.admit("rows", len(known))
+    return known
+
+
+def _holds_outside_value(ref, modules, exports, budget, depth):
+    """A once-bound value built from literals or by an outside callable, or a function whose every
+    decorator is outside the package: its attributes belong to that outside object. A store into it
+    anywhere in the package could install a package definition, so such a value proves nothing."""
+    definition = modules.get(ref.module, {}).get("definitions", {}).get(ref.symbol)
+    if not definition:
+        return False
+    stored = _stored_into(modules, exports, budget)
+    if stored is None or ref in stored:
+        return False
+    if definition["kind"] == "value":
+        origin = definition.get("origin")
+        return origin == "literal" or bool(origin) and origin[0] == "call" and _outside_package(
+            origin[1], modules, exports, budget, depth)
+    if definition["kind"] == "function":
+        decorators = definition.get("decorators")
+        return bool(decorators) and all(_outside_package(item, modules, exports, budget, depth) for item in decorators)
+    return False
+
+
+def _member_owners(candidate, modules, exports, budget, depth):
+    """Where a member of a known definition really lives: None when that cannot be proved.
+
+    Returns the references to follow instead. The definition itself is returned when the member
+    belongs to an object from outside the package or to the language; the class member is returned
+    when the value is an instance of a package class or the member is inherited from a package base.
+    """
+    definitions = modules[candidate.module]["definitions"]
+    parts = candidate.symbol.split(".")
+    for size in range(len(parts) - 1, 0, -1):
+        head, rest = ".".join(parts[:size]), parts[size:]
+        definition = definitions.get(head)
+        if definition is None:
+            continue
+        holder = Ref(candidate.module, head)
+        if definition["kind"] == "value":
+            if _holds_outside_value(holder, modules, exports, budget, depth):
+                return [holder]
+            origin = definition.get("origin")
+            if origin and origin[0] == "call" and len(origin[1]) == 1:
+                constructed = [target for target, _ in _trace(next(iter(origin[1])), modules, exports, budget, depth + 1)]
+                if len(constructed) == 1 and constructed[0] is not None and _internal(constructed[0].module) and modules[
+                        constructed[0].module]["definitions"].get(constructed[0].symbol, {}).get("kind") == "class":
+                    member = constructed[0]
+                    for name in rest:
+                        member = member.attribute(name, modules)
+                    return [member]
+            return None
+        if definition["kind"] == "function":
+            if len(rest) == 1 and rest[0] in _FUNCTION_ATTRIBUTES or _holds_outside_value(
+                    holder, modules, exports, budget, depth):
+                return [holder]
+            return None
+        if definition["kind"] == "class":
+            bases = definition.get("bases")
+            if bases is None:
+                return None
+            inherited = []
+            for base in bases:
+                for target, _ in _trace(base, modules, exports, budget, depth + 1):
+                    if target is None:
+                        return None
+                    if _internal(target.module):
+                        member = target
+                        for name in rest:
+                            member = member.attribute(name, modules)
+                        inherited.append(member)
+            if len(rest) == 1 and (rest[0] in _CLASS_ATTRIBUTES or rest[0] == "__dataclass_fields__" and definition.get("dataclass")):
+                return [holder]
+            proved = [member for member in inherited
+                      if all(found is not None for found, _ in _trace(member, modules, exports, budget, depth + 1))]
+            return proved[:1] or None
+        return None
+    return None
+
+
+def _trace(ref, modules, exports, budget, depth=0):
     pending = [(ref, ())]
     while pending:
         candidate, path = pending.pop()
@@ -1001,8 +1116,12 @@ def _trace(ref, modules, exports, budget):
             definition = modules[candidate.module]["definitions"].get(candidate.symbol)
             if not candidate.symbol or definition and definition["kind"] != "ambiguous":
                 yield candidate, path
-            else:
+                continue
+            owners = None if definition or depth >= _MAX_TRACE else _member_owners(candidate, modules, exports, budget, depth)
+            if owners is None:
                 yield None, path
+            else:
+                pending.extend((owner, path) for owner in owners)
         else:
             for alias in reversed(aliases):
                 for attribute in remainder.split(".") if remainder else ():
@@ -1376,6 +1495,60 @@ def _index_module(meta, tree, modules, budget, exports, findings, load_literal):
                 meta["definitions"][qualified]["reflection_safe"] = not node.bases and not node.keywords and all(
                     isinstance(decorator, ast.Name) and scope.lookup(decorator.id)[1] == [Ref("dataclasses", "dataclass")]
                     for decorator in node.decorator_list)
+    stored = set()
+    for scope in scopes:
+        for part in scope.nodes:
+            receiver = None
+            if isinstance(part, (ast.Attribute, ast.Subscript)) and isinstance(part.ctx, (ast.Store, ast.Del)):
+                receiver = part.value
+            elif (isinstance(part, ast.Call) and isinstance(part.func, ast.Name) and part.func.id in ("setattr", "delattr")
+                  and part.args and not scope.lookup(part.func.id)[1]):
+                receiver = part.args[0]
+            if receiver is not None:
+                stored.update(_expression(receiver, scope, modules, package, budget))
+                # A name bound in this module is its own definition, whatever built its value.
+                while isinstance(receiver, (ast.Attribute, ast.Subscript)):
+                    receiver = receiver.value
+                if isinstance(receiver, ast.Name):
+                    holder, values = scope.lookup(receiver.id)
+                    owner = meta["definitions"].get(holder.qualified) if holder.qualified else {"kind": "module"}
+                    if values and owner and owner["kind"] in ("module", "class"):
+                        stored.add(Ref(module, ".".join(filter(None, (holder.qualified, receiver.id)))))
+    meta["stored_into"] = stored
+    # Facts for resolving a member of a definition: how a once-bound value is built, which
+    # callables decorate a function, and the bases of a class with no metaclass or unknown decorator.
+    for scope in scopes:
+        holder = meta["definitions"].get(scope.qualified) if scope.qualified else {"kind": "module"}
+        if holder and holder["kind"] in ("module", "class"):
+            for name, bindings in scope.bindings.items():
+                found = meta["definitions"].get(".".join(filter(None, (scope.qualified, name))))
+                if not found or found["kind"] != "value" or len(bindings) != 1 or not isinstance(bindings[0], ast.AST):
+                    continue
+                value = bindings[0]
+                if isinstance(value, (ast.Constant, ast.Dict, ast.List, ast.Tuple, ast.Set)):
+                    found["origin"] = "literal"
+                elif isinstance(value, ast.Call):
+                    if (isinstance(value.func, ast.Name) and value.func.id in _PLAIN_FACTORIES
+                            and not scope.lookup(value.func.id)[1]):
+                        found["origin"] = "literal"
+                    else:
+                        found["origin"] = ("call", frozenset(_expression(value.func, scope, modules, package, budget)))
+        for node in scope.nodes:
+            qualified = ".".join(filter(None, (scope.qualified, getattr(node, "name", ""))))
+            found = meta["definitions"].get(qualified) if hasattr(node, "name") else None
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and found and found["kind"] == "function":
+                found["decorators"] = tuple(frozenset(_expression(
+                    item.func if isinstance(item, ast.Call) else item, scope, modules, package, budget))
+                    for item in node.decorator_list)
+            elif isinstance(node, ast.ClassDef) and found and found["kind"] == "class":
+                decorators = [scope.lookup(item.id)[1] == [Ref("dataclasses", "dataclass")] if isinstance(item, ast.Name)
+                              else isinstance(item, ast.Call) and isinstance(item.func, ast.Name)
+                              and scope.lookup(item.func.id)[1] == [Ref("dataclasses", "dataclass")]
+                              for item in node.decorator_list]
+                bases = [_expression(base, scope, modules, package, budget) for base in node.bases]
+                if not node.keywords and all(decorators) and all(len(base) == 1 for base in bases):
+                    found["bases"] = tuple(next(iter(base)) for base in bases)
+                    found["dataclass"] = bool(decorators)
     meta["package"] = package
     meta["type_only_lines"] = {n.lineno for n in ast.walk(tree)
                                if getattr(n, "_gate_type_only", False) and isinstance(n, (ast.Import, ast.ImportFrom))}
