@@ -178,3 +178,40 @@ def test_publication_drain_waits_for_actual_exit_after_other_cleanup_errors():
     assert progress == ['release', 'control', 'publication'] * 2
     assert len(caught.value.__notes__) == 1
     assert 'control-failed' in caught.value.__notes__[0]
+
+
+@pytest.mark.parametrize('changed', ['work_id', 'assignment_epoch', None])
+def test_terminal_stop_authority_cannot_cross_reused_worker_work(changed):
+    execution = object.__new__(driver.DataflowExecution)
+    event = SimpleNamespace(allocation_id='allocation', boot_id='boot', attempt=2,
+        fence='fence', plan_revision='revision', work_id='original-work', assignment_epoch=3)
+    execution._terminal_stop_sources = {'allocation':
+        ('boot', 2, 'fence', 'revision', 'original-work', 3, frozenset({'split'}))}
+    if changed is not None:
+        setattr(event, changed, 'other-work' if changed == 'work_id' else 4)
+    assert execution._terminal_stop_authorized(event, 'split') == (changed is None)
+
+
+def test_demand_proof_is_bounded_across_deep_shared_subgraphs():
+    execution = object.__new__(driver.DataflowExecution)
+    # A deep chain of diamonds used to recurse exponentially before proving
+    # the only actual terminal-satisfied edge, or hit Python's stack bound.
+    edges = []
+    for n in range(1100):
+        for side in ('left', 'right'):
+            edges.extend((SimpleNamespace(edge_id=f'{n}-{side}-out', producer=str(n), consumer=f'{n}-{side}'),
+                SimpleNamespace(edge_id=f'{n}-{side}-in', producer=f'{n}-{side}', consumer=str(n + 1))))
+    edges.append(SimpleNamespace(edge_id='satisfied', producer='1100', consumer='terminal'))
+    execution._graph = SimpleNamespace(edges=edges)
+    execution._physical = SimpleNamespace(stages=(), exchanges=[
+        SimpleNamespace(edge_id=edge.edge_id, consumer_partitions=('p',)) for edge in edges])
+    checked = []
+
+    def satisfied(edge_id, partitions):
+        checked.append(edge_id)
+        return edge_id == 'satisfied'
+
+    execution._exchange = SimpleNamespace(consumers_satisfied=satisfied)
+    assert execution._source_demand_satisfied('0')
+    assert len(checked) == len(edges)
+    assert not execution._source_demand_satisfied('terminal')

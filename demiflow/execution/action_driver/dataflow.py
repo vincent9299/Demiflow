@@ -330,6 +330,7 @@ class DataflowExecution:
             work = self._current_work(endpoint)
             self._terminal_stop_sources[allocation_id] = (
                 lease.boot_id, self._attempt(), self._fence(), self._physical.plan_revision,
+                work.work_id, endpoint._work_binding[1],
                 frozenset(work.source_split_ids))
 
     # -- helpers ----------------------------------------------------------
@@ -512,10 +513,12 @@ class DataflowExecution:
             endpoint.prepare(assignment, deadline_ms=_startup_remaining(deadline))
             _startup_remaining(deadline)
         except BaseException as error:
-            try:
-                endpoint.discard_prepared()
-            except Exception as cleanup:
-                error.add_note("Discarding the unsubmitted launch also failed: " + str(cleanup))
+            for discard in (endpoint.discard_prepared,
+                    lambda: self._services.journal_service.discard_prepared_worker(lease)):
+                try:
+                    discard()
+                except BaseException as cleanup:
+                    _retain_cleanup_error(error, cleanup, 'Discarding the unsubmitted launch also failed: ')
             raise
         self._endpoints[lease.allocation_id] = endpoint
         return lease
@@ -1076,19 +1079,6 @@ class DataflowExecution:
                 self._graph_write.retain_output = self._fit.retain_graph_output
                 self._graph_write.confirm_output = self._fit.confirm_graph_output
 
-        # Both selections use the same already fixed mandatory control lanes.
-        # Unknown owner shapes are unavailable from the outset, never a flag
-        # set after an exporter is already holding memory.
-        if self._services.diagnostics and self._action.record['result'] is None:
-            from .control_residency import diagnostic_shapes_proven
-            if diagnostic_shapes_proven(self):
-                from ..journal.driver_diagnostics import start_driver_diagnostics
-                config = self._action.context.execution
-                self._driver_diagnostics = start_driver_diagnostics(self._action.context,
-                    action_id=self._action.action_id, occurrences=tuple(node.occurrence_id for node in graph.nodes),
-                    budget=control_budget, capacity_bytes=self._services.diagnostic_buffer_bytes,
-                    probabilities=self._services.diagnostics,
-                    target=config.diagnostics_root or self._action.context.directory)
         if completed_live_nodes:
             # A final result belongs to the original journal, not the released
             # live registry. Authenticate that result through the SAME native
@@ -1139,6 +1129,19 @@ class DataflowExecution:
         if self._closed or self._cancelled:
             raise DataflowError("CANCELLED", "execution is closed")
         self._check_stop()
+        # Both selections use the same already fixed mandatory control lanes.
+        # Unknown owner shapes are unavailable from the outset, never a flag
+        # set after an exporter is already holding memory.
+        if self._services.diagnostics and self._action.record['result'] is None:
+            from .control_residency import diagnostic_shapes_proven
+            if diagnostic_shapes_proven(self):
+                from ..journal.driver_diagnostics import start_driver_diagnostics
+                config = self._action.context.execution
+                self._driver_diagnostics = start_driver_diagnostics(self._action.context,
+                    action_id=self._action.action_id, occurrences=tuple(node.occurrence_id for node in self._graph.nodes),
+                    budget=self._control_residency.budget, capacity_bytes=self._services.diagnostic_buffer_bytes,
+                    probabilities=self._services.diagnostics,
+                    target=config.diagnostics_root or self._action.context.directory)
         from functools import partial
         from demiflow.execution.hosts.endpoints import batch_business_commands
         self._terminal = TerminalSubscription(self._bounds, self._exchange,
@@ -2662,25 +2665,45 @@ class DataflowExecution:
     def _terminal_stop_authorized(self, event, split_id):
         authorized = self._terminal_stop_sources.get(event.allocation_id)
         return (authorized is not None
-                and authorized[:4] == (event.boot_id, event.attempt, event.fence, event.plan_revision)
-                and split_id in authorized[4])
+                and authorized[:6] == (event.boot_id, event.attempt, event.fence, event.plan_revision,
+                                       event.work_id, event.assignment_epoch)
+                and split_id in authorized[6])
 
     def _source_demand_satisfied(self, occurrence):
-        outgoing = [edge for edge in self._graph.edges if edge.producer == occurrence]
-        if not outgoing:
-            return False
-        for edge in outgoing:
-            spec = next((x for x in self._physical.exchanges if x.edge_id == edge.edge_id), None)
-            if spec is not None and self._exchange.consumers_satisfied(edge.edge_id, spec.consumer_partitions):
+        # One bounded graph walk, including diamonds and deep fused chains.
+        # A terminal with no outgoing edge needs an actual satisfaction fact;
+        # merely arriving at a leaf does not establish early completion.
+        outgoing = {}
+        for edge in self._graph.edges:
+            outgoing.setdefault(edge.producer, []).append(edge)
+        transports = {edge.edge_id: edge for edge in self._physical.exchanges}
+        stages = {member: stage for stage in self._physical.stages for member in stage.occurrences}
+        memo, active, dependencies = {}, set(), {}
+        pending = [(occurrence, False)]
+        while pending:
+            current, expanded = pending.pop()
+            if current in memo:
                 continue
-            if spec is None:
-                stage = next((s for s in self._physical.stages
-                              if {edge.producer, edge.consumer} <= set(s.occurrences)), None)
-                if stage is not None and self._exchange.consumers_satisfied(edge.edge_id, stage.partitions):
+            if expanded:
+                memo[current] = bool(outgoing.get(current)) and all(memo[child] for child in dependencies[current])
+                active.remove(current)
+                continue
+            if current in active:
+                raise DataflowError('FENCED', 'Sealed source demand contains a cycle')
+            active.add(current)
+            children = []
+            for edge in outgoing.get(current, ()):
+                spec = transports.get(edge.edge_id)
+                stage = stages.get(edge.producer)
+                partitions = (spec.consumer_partitions if spec is not None else
+                    stage.partitions if stage is not None and stages.get(edge.consumer) is stage else None)
+                if partitions is not None and self._exchange.consumers_satisfied(edge.edge_id, partitions):
                     continue
-            if not self._source_demand_satisfied(edge.consumer):
-                return False
-        return True
+                children.append(edge.consumer)
+            dependencies[current] = children
+            pending.append((current, True))
+            pending.extend((child, False) for child in children if child not in memo)
+        return memo[occurrence]
 
     def _local_checkpoint_ready(self):
         """Choose capture only for actual completed finite prefixes.
@@ -3350,8 +3373,7 @@ class DataflowExecution:
         publication = self._publication(image)
         rows = publication["manifest"]["total_rows"]
         self._confirmed_rows = rows
-        self._source_exhausted = image.cut.final and all(c.end_of_input
-            for contribution in image.contributions for c in contribution.sources)
+        self._source_exhausted = image.cut.final and self._checkpoint.inputs_complete()
         from demiflow.execution.outputs.terminals import published_result
         from demiflow.execution.journal.dataflow_stage_facts import confirmed_write_receipts
         if self._graph_write is not None:
@@ -3639,6 +3661,9 @@ class DataflowExecution:
     def _defer_live_thread_cleanup(self):
         if self._policy.provider != 'local' or self._policy.worker_mode != 'thread':
             return False
+        current = getattr(self, '_deferred_cleanup', None)
+        if current is not None and current.is_alive():
+            return True
         from demiflow.execution.hosts.thread import live_thread_units
         live = live_thread_units(self._services.resources.provider)
         if not live:
