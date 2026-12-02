@@ -184,7 +184,7 @@ def _compile_chunk_candidate(graph, whole, *, hosts, source_domains):
         chunk_policies={chunk.domain_id: chunk}, checkpoint_storage_bytes=progress)
     candidate = replace(candidate, plan_id=compute_physical_digest(candidate))
     from .dataflow_place import validate_physical_dataflow
-    validate_physical_dataflow(graph, candidate)
+    validate_physical_dataflow(graph, candidate, progress_bound=False)
     return candidate
 
 

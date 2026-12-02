@@ -18,6 +18,13 @@ from demiflow.planning.dataflow_place import compile_physical_dataflow, validate
 from demiflow.planning.dataflow_policy import resolve_runtime_policy
 
 
+def _driver_splits(snapshots):
+    """One split per source, as the driver always plans (empty sources included)."""
+    from demiflow.execution.sources.snapshots import _split
+    return tuple(_split(snapshot.source_id, {'partition': 0, 'start': 0, 'end': 0}, {'index': 0},
+                        estimated_bytes=None, required_domain='local') for snapshot in snapshots)
+
+
 def trainer(request, context):
     raise AssertionError("planning ran the trainer")
 
@@ -53,7 +60,7 @@ def place(graph):
     }, True, "seek", None) if "fixed_dataset_source" in nodes[n].kernel.configuration
         else SourceSnapshot(n, "source", {}, True, "seek", None) for n in graph.sources)
     ref = ArtifactRef("a" * 64, 1, "local", "a", "application/json")
-    return compile_physical_dataflow(graph, snapshots, (), policy=policy,
+    return compile_physical_dataflow(graph, snapshots, _driver_splits(snapshots), policy=policy,
                                      hosts=(host,), bounds=bounds, constants_ref=ref)
 
 

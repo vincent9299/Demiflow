@@ -841,7 +841,7 @@ def _check_bounds(bounds: Bounds) -> None:
             raise _error("BUDGET_EXCEEDED", "bounds field must be a positive int (0 never means unlimited)", field=name)
 
 
-def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow) -> None:
+def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow, *, progress_bound: bool = True) -> None:
     if physical.schema not in ("demiflow.physical_dataflow.v8", "demiflow.physical_dataflow.v7", "demiflow.physical_dataflow.v6", "demiflow.physical_dataflow.v5",
                               "demiflow.physical_dataflow.v4" if graph.jobs else "demiflow.physical_dataflow.v3"):
         raise _error("INVALID_CONTRACT", "unexpected physical schema")
@@ -851,6 +851,7 @@ def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow)
     if physical.schema == 'demiflow.physical_dataflow.v8':
         from .dataflow_distribution import validate_layouts
         validate_layouts(graph, physical)
+    _validate_execution_progress(graph, physical, bound=progress_bound)
     nodes = _node_map(graph)
     if physical.chunk_policies:
         from .dataflow_chunks import validate_chunk_candidate
@@ -1440,10 +1441,8 @@ def compile_physical_dataflow(
 
 def _bind_execution_progress(graph, physical, *, node_groups):
     """Prove actual simultaneous callback frontiers of supported streaming paths."""
-    from collections import Counter, deque
-    from demiflow.execution.contracts.dataflow import ExecutionLimits, execution_cohort_id
-    from demiflow.execution.contracts.recovery_contract import document
     from .dataflow_policy import PREFLIGHT_BOUNDS
+    from demiflow.execution.contracts.dataflow import ExecutionLimits
 
     if not isinstance(node_groups, Mapping):
         raise _error('INVALID_CONTRACT', 'execution groups require the frozen run mapping')
@@ -1451,6 +1450,29 @@ def _bind_execution_progress(graph, physical, *, node_groups):
         raise _error('BUDGET_EXCEEDED', 'execution group table exceeds the fixed run graph bound')
     for group, maximum in node_groups.items():
         ExecutionLimits(maximum, group=group)
+    derived = _derive_execution_progress(graph, physical, node_groups=node_groups)
+    if derived is None:
+        return physical
+    progress, group_progress = derived
+    residency = replace(physical.residency, execution_progress=progress, execution_group_progress=group_progress)
+    result = replace(physical, residency=residency, plan_id='0' * 64)
+    result = replace(result, plan_id=compute_physical_digest(result))
+    validate_physical_dataflow(graph, result)
+    return result
+
+
+def _derive_execution_progress(graph, physical, *, node_groups):
+    """The one pure progress rule: (node progress, group progress), or None without shared declarations.
+
+    ``node_groups`` is the frozen run table when compiling. Sealed-plan
+    verification passes None: the run caps are not sealed facts, so only the
+    group cap comparisons are skipped; every declaration, cohort and count is
+    still derived from the original graph and the sealed residency.
+    """
+    from collections import Counter, deque
+    from demiflow.execution.contracts.dataflow import ExecutionLimits, execution_cohort_id
+    from demiflow.execution.contracts.recovery_contract import document
+
     controls, declarations = {}, {}
     for node in graph.nodes:
         config = node.kernel.configuration
@@ -1460,18 +1482,19 @@ def _bind_execution_progress(graph, physical, *, node_groups):
                 raise _error('INVALID_CONTRACT', 'shared execution requires its original declaration identity')
             continue
         limits = ExecutionLimits(config['concurrency'], config.get('node_concurrency'), config.get('concurrency_group'))
-        if limits.group is not None and limits.group not in node_groups:
+        if node_groups is not None and limits.group is not None and limits.group not in node_groups:
             raise _error('INVALID_CONTRACT', 'execution group has no frozen run limit')
         if declaration in declarations and declarations[declaration] != limits:
             raise _error('INVALID_CONTRACT', 'one execution declaration has inconsistent limits')
         controls[node.occurrence_id], declarations[declaration] = (declaration, limits), limits
     if not controls:
-        return physical
-    referenced_groups = {limits.group: node_groups[limits.group]
-                         for limits in declarations.values() if limits.group is not None}
-    if len(referenced_groups) > physical.bounds.max_nodes:
-        raise _error('BUDGET_EXCEEDED', 'execution groups exceed the original graph bound')
-    document(referenced_groups, physical.bounds.max_control_bytes)
+        return None
+    if node_groups is not None:
+        referenced_groups = {limits.group: node_groups[limits.group]
+                             for limits in declarations.values() if limits.group is not None}
+        if len(referenced_groups) > physical.bounds.max_nodes:
+            raise _error('BUDGET_EXCEEDED', 'execution groups exceed the original graph bound')
+        document(referenced_groups, physical.bounds.max_control_bytes)
 
     stages = _stage_of_occurrence(physical.stages)
     cohorts = {stage: execution_cohort_id(group)
@@ -1531,7 +1554,7 @@ def _bind_execution_progress(graph, physical, *, node_groups):
                     values = progress.setdefault(cohort, {})
                     values[declaration] = max(values.get(declaration, 0), count)
                 for group, count in group_counts.items():
-                    if count > node_groups[group]:
+                    if node_groups is not None and count > node_groups[group]:
                         raise _error('RESOURCE_INFEASIBLE', 'execution group cannot advance its live callback chain')
                     values = group_progress.setdefault(cohort, {})
                     values[group] = max(values.get(group, 0), count)
@@ -1550,12 +1573,30 @@ def _bind_execution_progress(graph, physical, *, node_groups):
     if visited != len(nodes):
         raise _error('INVALID_CONTRACT', 'execution progress requires an acyclic original graph')
     document({'nodes': progress, 'groups': group_progress}, physical.bounds.max_control_bytes)
-    residency = replace(physical.residency, execution_progress=progress, execution_group_progress=group_progress)
-    result = replace(physical, residency=residency, plan_id='0' * 64)
-    result = replace(result, plan_id=compute_physical_digest(result))
-    validate_physical_dataflow(graph, result)
-    return result
+    return progress, group_progress
 
+
+
+def _validate_execution_progress(graph, physical, *, bound=True):
+    """Sealed shared-call facts must equal what the original declarations prove.
+
+    Intermediate candidates are validated before progress is bound; they must
+    not carry any progress yet. The final plan must carry exactly the derived
+    progress, so a stripped or altered table is refused.
+    """
+    if not bound:
+        if physical.residency.execution_progress or physical.residency.execution_group_progress:
+            raise _error('INVALID_CONTRACT', 'Execution progress is bound only on the final physical plan')
+        return
+    if physical.schema not in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6',
+                               'demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8'):
+        return  # Earlier schemas cannot carry shared execution progress (contracts PhysicalDataflow).
+    derived = _derive_execution_progress(graph, physical, node_groups=None)
+    progress, group_progress = derived if derived is not None else ({}, {})
+    plain = lambda value: {key: dict(item) for key, item in value.items()}
+    if (plain(physical.residency.execution_progress) != plain(progress)
+            or plain(physical.residency.execution_group_progress) != plain(group_progress)):
+        raise _error('INVALID_CONTRACT', 'Sealed execution progress differs from its original declarations')
 
 def _select_physical_dataflow(
     graph, snapshots, splits, *, policy, hosts, bounds, constants_ref, finite_spool_bound=None,
@@ -1694,6 +1735,9 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
         s.replay == "attempt_only" for s in snapshots), measured_relational=_measured_relational)
     from .dataflow_training import physical_values, reference_only_sources
     refs = reference_only_sources(graph)
+    # Version-only training inputs have no executable split, but their access
+    # domain is still a required capability of this plan (infer_recovery).
+    all_splits = tuple(splits)
     splits = tuple(split for split in splits if split.source_id not in refs)
     stages = partition_stages(graph, policy=policy, bounds=bounds)
     stages = _refine_source_partitions(graph, stages, splits, snapshots, policy, bounds, _source_width)
@@ -1863,11 +1907,12 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
         max_active_workers=policy.max_active_workers, max_cpu_millis=cpu_ceiling,
         publication_reservation=PublicationReservation(declared_graph, stages, bounds, declared=reserved), source_domains=source_domains)
     graph = declared_graph
-    capability = infer_recovery(graph, snapshots, policy=policy, splits=splits)
+    capability = infer_recovery(graph, snapshots, policy=policy, splits=all_splits)
     if not capability.supported:
         raise _error(
             "UNSUPPORTED_CAPABILITY",
-            "required recovery is not provable for this graph",
+            "required recovery is not provable for this graph: "
+            + (capability.reasons[0] if capability.reasons else "unknown"),
             reason=capability.reasons[0] if capability.reasons else "unknown",
         )
     scopes = tuple(
@@ -1905,7 +1950,7 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
         constants_ref=constants_ref,
     )
     physical = replace(physical, plan_id=compute_physical_digest(physical))
-    validate_physical_dataflow(graph, physical)
+    validate_physical_dataflow(graph, physical, progress_bound=False)
     if graph.jobs:
         from .dataflow_training import validate_training_inputs
         validate_training_inputs(graph, physical, bounds=bounds)

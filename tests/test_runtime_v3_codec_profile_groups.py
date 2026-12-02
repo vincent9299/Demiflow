@@ -14,6 +14,13 @@ from demiflow.planning.dataflow_compile import lower_action
 from demiflow.planning.dataflow_policy import resolve_runtime_policy
 
 
+def _driver_splits(snapshots):
+    """One split per source, as the driver always plans (empty sources included)."""
+    from demiflow.execution.sources.snapshots import _split
+    return tuple(_split(snapshot.source_id, {'partition': 0, 'start': 0, 'end': 0}, {'index': 0},
+                        estimated_bytes=None, required_domain='local') for snapshot in snapshots)
+
+
 def request(dataset):
     return ActionRequest(kind='take_all', source=dataset._source, plan=dataset._plan,
         arguments={'max_rows': 128, 'max_bytes': 1 << 20}, sink=None, programs=(), provider='local',
@@ -25,7 +32,7 @@ def physical(graph, policy, bounds):
     from demiflow.planning.dataflow_place import compile_physical_dataflow
     from test_runtime_v3_p import _constants, _host
     snapshots = tuple(SourceSnapshot(occ, 'items', {}, True, 'seek', None) for occ in graph.sources)
-    return compile_physical_dataflow(graph, snapshots, (), policy=policy, bounds=bounds,
+    return compile_physical_dataflow(graph, snapshots, _driver_splits(snapshots), policy=policy, bounds=bounds,
                                      hosts=(_host(),), constants_ref=_constants())
 
 
@@ -105,7 +112,7 @@ def test_optional_codec_slack_preserves_placeable_multi_host_group():
     per_host = 2 * (bounds.max_row_bytes + bounds.max_batch_bytes) + MIN_TERMINAL_WORKSPACE
     hosts = tuple(replace(_host(name), logical_resources={'cpu_millis': 16000,
         'memory_bytes': per_host, 'gpu': 0}) for name in ('first', 'second'))
-    selected = compile_physical_dataflow(graph, snapshots, (), policy=policy, bounds=bounds,
+    selected = compile_physical_dataflow(graph, snapshots, _driver_splits(snapshots), policy=policy, bounds=bounds,
                                          hosts=hosts, constants_ref=_constants())
     scheduler = DataflowScheduler(selected, resources=SimpleNamespace(), hosts=hosts)
     assert len(selected.residency.simultaneous_groups) == 1

@@ -185,7 +185,10 @@ def test_sdk_actions_with_different_graph_budgets_lower_commit_and_place_with_on
             assert run.get_execution_shares(bounds=small) is state
             snapshots = tuple(SourceSnapshot(occurrence, 'items', {}, True, 'seek', None)
                               for occurrence in compiled.graph.sources)
-            physical = compile_physical_dataflow(compiled.graph, snapshots, (), policy=policy,
+            splits = tuple(__import__('demiflow.execution.sources.snapshots', fromlist=['_split'])._split(
+                snapshot.source_id, {'partition': 0, 'start': 0, 'end': 0}, {'index': 0}, estimated_bytes=None,
+                required_domain='local') for snapshot in snapshots)
+            physical = compile_physical_dataflow(compiled.graph, snapshots, splits, policy=policy,
                 bounds=small, hosts=(_host(),), constants_ref=_constants(), node_groups=run.execution.node_groups)
             assert physical.bounds.max_nodes == 3
             assert physical.schema == 'demiflow.physical_dataflow.v8'

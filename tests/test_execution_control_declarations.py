@@ -243,7 +243,11 @@ def _physical(dataset, *, group_limit):
     compiled = lower_action(_request(dataset), bounds=bounds, inputs=CompileInputs(node_groups=groups))
     graph = compiled.graph
     snapshots = tuple(SourceSnapshot(occurrence, 'items', {}, True, 'seek', None) for occurrence in graph.sources)
-    plan = compile_physical_dataflow(graph, snapshots, (), policy=policy, bounds=bounds,
+    # The driver plans at least one split per source; compile with those facts.
+    splits = tuple(__import__('demiflow.execution.sources.snapshots', fromlist=['_split'])._split(
+        snapshot.source_id, {'partition': 0, 'start': 0, 'end': 0}, {'index': 0}, estimated_bytes=None,
+        required_domain='local') for snapshot in snapshots)
+    plan = compile_physical_dataflow(graph, snapshots, splits, policy=policy, bounds=bounds,
                                     hosts=(_host(),), constants_ref=_constants(), node_groups=groups)
     return compiled, plan
 

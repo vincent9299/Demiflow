@@ -87,3 +87,33 @@ def test_pack_graph_residency_proves_each_proposal_with_publication(monkeypatch)
     assert exchanges == (parked,) and residency == 'durable-proof'
     assert len(calls) == 1 and calls[0]['publication_workspace_bytes'] == 4096
     assert calls[0]['publication_reservation'] == ('reservation', ('stage',))
+
+
+def test_seal_validation_rejects_progress_that_differs_from_declarations(monkeypatch):
+    """validate_physical_dataflow re-derives execution progress with the binding's own rule."""
+    from types import SimpleNamespace
+    from demiflow.planning import dataflow_place
+    calls = []
+
+    def derive(graph, physical, *, node_groups):
+        calls.append(node_groups)
+        return {'cohort': {'decl': 2}}, {}
+    monkeypatch.setattr(dataflow_place, '_derive_execution_progress', derive)
+    sealed = lambda progress: SimpleNamespace(schema='demiflow.physical_dataflow.v8',
+        residency=SimpleNamespace(execution_progress=progress, execution_group_progress={}))
+    dataflow_place._validate_execution_progress(None, sealed({'cohort': {'decl': 2}}))
+    with pytest.raises(DataflowError) as changed:
+        dataflow_place._validate_execution_progress(None, sealed({'cohort': {'decl': 1}}))
+    assert changed.value.code == 'INVALID_CONTRACT'
+    # Run group caps are not sealed facts: seal verification derives without them.
+    assert calls == [None, None]
+
+
+def test_seal_validation_rejects_progress_without_declarations(monkeypatch):
+    from types import SimpleNamespace
+    from demiflow.planning import dataflow_place
+    monkeypatch.setattr(dataflow_place, '_derive_execution_progress', lambda graph, physical, *, node_groups: None)
+    physical = SimpleNamespace(schema='demiflow.physical_dataflow.v8',
+        residency=SimpleNamespace(execution_progress={'cohort': {'decl': 1}}, execution_group_progress={}))
+    with pytest.raises(DataflowError):
+        dataflow_place._validate_execution_progress(None, physical)
