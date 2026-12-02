@@ -559,6 +559,12 @@ def pack_graph_residency(graph, stages, exchanges, residency, *, requested, host
         return exchanges, residency
     from .dataflow_place import solve_residency
     from demiflow.execution.contracts.dataflow import sealed_execution_ceilings
+    from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation, graph_workspace_bytes
+    # The final compile re-proves the sealed plan with the publication
+    # reservation. A proposal proved without it could pass here, then fail that
+    # final proof and discard the legal durable plan it replaced.
+    publication = graph_workspace_bytes(graph)
+    reservation = PublicationReservation(graph, stages, bounds)
     originals = {edge.edge_id: edge for edge in requested}
     selected = exchanges
     attempts = 0
@@ -574,7 +580,9 @@ def pack_graph_residency(graph, stages, exchanges, residency, *, requested, host
         try:
             candidate = solve_residency(stages, proposed, hosts=hosts, bounds=bounds,
                 max_active_workers=policy.max_active_workers,
-                max_cpu_millis=sealed_execution_ceilings(graph).get('cpu_millis'), source_domains=source_domains)
+                max_cpu_millis=sealed_execution_ceilings(graph).get('cpu_millis'),
+                publication_workspace_bytes=publication, publication_reservation=reservation,
+                source_domains=source_domains)
         except DataflowError as error:
             if error.code != 'RESOURCE_INFEASIBLE':
                 raise

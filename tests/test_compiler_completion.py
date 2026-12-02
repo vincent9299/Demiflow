@@ -1,0 +1,89 @@
+"""04 compiler completion (CLAUDE-COMPILER-COMPLETE): recovery report facts and restored-memory publication proof."""
+from dataclasses import replace
+
+import pytest
+
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+
+
+def _report(graph_sources, snapshots, splits, *, required='checkpoint'):
+    from types import SimpleNamespace
+    from demiflow.planning.dataflow_place import infer_recovery
+    graph = SimpleNamespace(sources=tuple(graph_sources), nodes=())
+    policy = SimpleNamespace(store_id='store-a', required_recovery=required)
+    return infer_recovery(graph, tuple(snapshots), policy=policy, splits=splits)
+
+
+def _snapshot(source_id, replay='seek', finite=True):
+    from types import SimpleNamespace
+    return SimpleNamespace(source_id=source_id, replay=replay, finite=finite)
+
+
+def _split(source_id, domain):
+    from types import SimpleNamespace
+    return SimpleNamespace(source_id=source_id, required_domain=domain)
+
+
+A, B = 'a' * 64, 'b' * 64
+
+
+def test_physical_facts_report_real_source_domains():
+    report = _report((A, B), (_snapshot(A), _snapshot(B)), (_split(A, 'nfs-1'), _split(A, 'nfs-1'), _split(B, 's3-x')))
+    assert report.supported and report.reasons == ()
+    assert report.required_domains == ('nfs-1', 's3-x', 'store-a')
+
+
+def test_explain_without_facts_is_unresolved_not_local():
+    report = _report((A,), (), None)
+    assert not report.supported
+    assert report.reasons == ('unresolved: source facts missing', 'unresolved: source access domains unavailable')
+    assert report.required_domains == ('store-a',) and report.recovery == 'checkpoint'
+
+
+def test_split_facts_not_covering_every_source_are_unresolved():
+    report = _report((A, B), (_snapshot(A), _snapshot(B)), (_split(A, 'nfs-1'),))
+    assert not report.supported and report.reasons == ('unresolved: source access domains missing',)
+
+
+def test_conflicting_domains_or_orphan_splits_are_invalid():
+    with pytest.raises(DataflowError) as conflict:
+        _report((A,), (_snapshot(A),), (_split(A, 'nfs-1'), _split(A, 'nfs-2')))
+    assert conflict.value.code == 'INVALID_CONTRACT'
+    with pytest.raises(DataflowError) as orphan:
+        _report((A,), (_snapshot(A),), (_split(B, 'nfs-1'),))
+    assert orphan.value.code == 'INVALID_CONTRACT'
+
+
+def test_proven_lower_recovery_is_unsupported_not_unresolved():
+    report = _report((A,), (_snapshot(A, replay='attempt_only'),), (_split(A, 'd'),), required='checkpoint')
+    assert not report.supported and report.recovery == 'attempt_only'
+    assert report.reasons[-1] == 'unsupported: required recovery exceeds provable (required=checkpoint, provable=attempt_only)'
+
+
+def test_pack_graph_residency_proves_each_proposal_with_publication(monkeypatch):
+    """Every restored-memory proposal is proved with the same publication reservation as the final compile."""
+    from types import SimpleNamespace
+    from demiflow.planning import dataflow_graph_adapter, dataflow_place
+    from demiflow.execution.scheduler import dataflow_publication_budget as budget
+    calls = []
+
+    def solve(stages, exchanges, **kwargs):
+        calls.append(kwargs)
+        if not kwargs.get('publication_workspace_bytes') or kwargs.get('publication_reservation') is None:
+            raise AssertionError('proposal proved without the publication reservation')
+        raise DataflowError('RESOURCE_INFEASIBLE', 'publication does not fit beside the restored memory edge')
+    monkeypatch.setattr(dataflow_place, 'solve_residency', solve)
+    monkeypatch.setattr(budget, 'graph_workspace_bytes', lambda graph: 4096)
+    monkeypatch.setattr(budget, 'PublicationReservation', lambda graph, stages, bounds: ('reservation', stages))
+    node = SimpleNamespace(kernel=SimpleNamespace(configuration={'graph_route': {}}))
+    graph = SimpleNamespace(nodes=(node,))
+    original = SimpleNamespace(edge_id='e', mode='memory_incremental')
+    parked = SimpleNamespace(edge_id='e', mode='durable_incremental', reason='requires_checkpointed_parking')
+    monkeypatch.setattr('demiflow.execution.contracts.dataflow.sealed_execution_ceilings', lambda graph: {})
+    exchanges, residency = dataflow_graph_adapter.pack_graph_residency(
+        graph, ('stage',), (parked,), 'durable-proof', requested=(original,), hosts=(), bounds=None,
+        policy=SimpleNamespace(max_active_workers=None))
+    # The proposal fails only because the publication is counted, so the prior legal durable plan is kept.
+    assert exchanges == (parked,) and residency == 'durable-proof'
+    assert len(calls) == 1 and calls[0]['publication_workspace_bytes'] == 4096
+    assert calls[0]['publication_reservation'] == ('reservation', ('stage',))

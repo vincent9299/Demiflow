@@ -115,7 +115,8 @@ def test_explain_aggregate_uses_the_graph_without_source_or_live_action(monkeypa
     source = data.from_iter(forbidden).count()
     monkeypatch.setattr(dataflow, 'make_driver_services', forbidden)
     report = explain_dataset(source._source, source._plan, provider='local', options={})
-    assert report.supported and report.required_profiles
+    assert not report.supported and report.reasons == ('unresolved: source facts missing', 'unresolved: source access domains unavailable')
+    assert report.recovery == 'checkpoint' and report.required_profiles
 
 
 @pytest.mark.parametrize('retired', ['take_batch', 'collect_summary', 'take_all'])

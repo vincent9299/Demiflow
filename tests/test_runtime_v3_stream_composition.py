@@ -90,7 +90,9 @@ def test_public_explain_separates_metadata_from_closed_runtime_policy(provider):
         plan = DataAPI(executor).from_iter(forbidden).map(lambda row: row, execution='inline')
         result = executor.plan(plan._source, plan._plan, 'take_all', source_parallelism_cap=2,
                                terminal_parallelism_cap=1)
-        assert result.supported
+        # Explain never reads the source, so its recovery facts stay unresolved rather than unsupported.
+        assert not result.supported and result.reasons == ('unresolved: source facts missing', 'unresolved: source access domains unavailable')
+        assert result.recovery == 'checkpoint'
         for options, code in (({'action_kind': 'missing'}, 'UNSUPPORTED_CAPABILITY'),
                               ({'terminal_category': 'missing'}, 'INVALID_CONTRACT'),
                               ({'terminal_category': []}, 'INVALID_CONTRACT'),

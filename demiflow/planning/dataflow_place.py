@@ -752,9 +752,43 @@ def infer_recovery(
     snapshots: tuple[SourceSnapshot, ...],
     *,
     policy: RuntimePolicy,
+    splits: tuple[SourceSplit, ...] | None = None,
 ) -> CapabilityReport:
+    """Report the recovery capability provable from the facts actually supplied.
+
+    ``recovery`` is only the upper bound of known facts. Missing source facts
+    make the report unsupported with an ``unresolved:`` reason; explain may
+    pass none, physical compilation must cover every graph source exactly.
+    ``required_domains`` is the store domain plus every split's real access
+    domain; without splits it is not guessed and the gap is reported.
+    """
     cap = _RECOVERY_STRENGTH["checkpoint"]
     reasons: list[str] = []
+    unresolved: list[str] = []
+    sources = set(graph.sources)
+    owners: dict[str, SourceSnapshot] = {}
+    for snapshot in snapshots:
+        if snapshot.source_id in owners:
+            raise _error("INVALID_CONTRACT", "duplicate source facts", source_id=snapshot.source_id)
+        owners[snapshot.source_id] = snapshot
+    if not sources <= owners.keys():
+        unresolved.append("unresolved: source facts missing")
+    domains = {policy.store_id}
+    if splits is None:
+        if sources:
+            unresolved.append("unresolved: source access domains unavailable")
+    else:
+        by_source: dict[str, str] = {}
+        for split in splits:
+            if split.source_id not in owners:
+                raise _error("INVALID_CONTRACT", "source split has no source facts", source_id=split.source_id)
+            known = by_source.setdefault(split.source_id, split.required_domain)
+            if known != split.required_domain:
+                raise _error("INVALID_CONTRACT", "one source declares conflicting access domains",
+                             source_id=split.source_id)
+        if not sources <= by_source.keys():
+            unresolved.append("unresolved: source access domains missing")
+        domains.update(by_source.values())
     for snapshot in snapshots:
         if snapshot.replay == "attempt_only":
             cap = min(cap, _RECOVERY_STRENGTH["attempt_only"])
@@ -775,9 +809,11 @@ def infer_recovery(
             cap = min(cap, _RECOVERY_STRENGTH["delivery_only"])
             reasons.append(f"node {node.occurrence_id} effect=unknown_replay_forbidden")
     recovery = _RECOVERY_NAME[cap]
-    supported = cap >= _RECOVERY_STRENGTH[policy.required_recovery]
-    if not supported:
-        reasons.append(f"required_recovery={policy.required_recovery} exceeds provable={recovery}")
+    supported = cap >= _RECOVERY_STRENGTH[policy.required_recovery] and not unresolved
+    if cap < _RECOVERY_STRENGTH[policy.required_recovery]:
+        reasons.append(f"unsupported: required recovery exceeds provable "
+                       f"(required={policy.required_recovery}, provable={recovery})")
+    reasons.extend(unresolved)
     profiles: list[ResourceProfile] = []
     seen: set[str] = set()
     for node in graph.nodes:
@@ -789,7 +825,7 @@ def infer_recovery(
         supported=supported,
         reasons=tuple(reasons),
         recovery=recovery,
-        required_domains=(policy.store_id,),
+        required_domains=tuple(sorted(domains)),
         required_profiles=tuple(profiles),
     )
 
@@ -1827,7 +1863,7 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
         max_active_workers=policy.max_active_workers, max_cpu_millis=cpu_ceiling,
         publication_reservation=PublicationReservation(declared_graph, stages, bounds, declared=reserved), source_domains=source_domains)
     graph = declared_graph
-    capability = infer_recovery(graph, snapshots, policy=policy)
+    capability = infer_recovery(graph, snapshots, policy=policy, splits=splits)
     if not capability.supported:
         raise _error(
             "UNSUPPORTED_CAPABILITY",

@@ -397,7 +397,9 @@ def test_ray_explain_accepts_stream_options_and_rejects_legacy_tuning_before_io(
         plan = api.from_iter(forbidden).map(lambda row: row, execution='thread')
         for action in ('take_all', 'run', 'materialize'):
             report = executor.plan(plan._source, plan._plan, action)
-            assert report.supported
+            # Without source facts explain reports only the unresolved gaps, never an unsupported capability.
+            assert not report.supported and report.reasons == ('unresolved: source facts missing', 'unresolved: source access domains unavailable')
+            assert report.recovery == 'checkpoint'
         with pytest.raises(ValueError, match='unsupported'):
             api.from_iter(forbidden).map(lambda row: row,
                 backend_options={'ray': {'batch_size': 2}})

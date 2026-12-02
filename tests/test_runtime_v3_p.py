@@ -591,9 +591,17 @@ def test_p007():
 
     pure = _node("m", "map", _kernel("map", "cpu"))
     g3 = _graph([src, pure], [_edge("s", "m")], ("m",), ("s",))
-    report3 = place.infer_recovery(g3, (_snapshot("s", replay="seek"),), policy=_policy(required_recovery="checkpoint"))
+    # Physical compilation supplies every source's split facts; explain without them stays unresolved.
+    from types import SimpleNamespace
+    splits = (SimpleNamespace(source_id=_id("s"), required_domain="nfs-a"),)
+    report3 = place.infer_recovery(g3, (_snapshot("s", replay="seek"),), policy=_policy(required_recovery="checkpoint"),
+                                   splits=splits)
     assert report3.supported is True
     assert report3.recovery == "checkpoint"
+    assert "nfs-a" in report3.required_domains
+    unresolved = place.infer_recovery(g3, (_snapshot("s", replay="seek"),), policy=_policy(required_recovery="checkpoint"))
+    assert unresolved.supported is False and unresolved.recovery == "checkpoint"
+    assert unresolved.reasons == ("unresolved: source access domains unavailable",)
 
 
 # --- P008 ---
