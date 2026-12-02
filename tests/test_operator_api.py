@@ -355,6 +355,10 @@ def test_actor_thread_cancellation_drains_before_close(APIs):
 @pytest.mark.parametrize('runtime', ['demiflow', 'codex'])
 def test_yaml_actor_runs_and_closes_through_real_runtime(APIs, tmp_path, server, app_server, monkeypatch, runtime):
     import yaml
+    lifecycle = tmp_path/'operator-lifecycle.jsonl'
+    monkeypatch.setenv('DEMIFLOW_TEST_OPERATOR_LIFECYCLE', str(lifecycle))
+    def actual_calls():
+        return [json.loads(line) for line in lifecycle.read_text().splitlines()] if lifecycle.exists() else []
     from demiflow.agent import load_agent_config
     task = yaml.safe_load(PACK)['prompts']['enrich']; model = task.pop('model')
     path = tmp_path / 'actor.yaml'
@@ -385,12 +389,12 @@ def test_yaml_actor_runs_and_closes_through_real_runtime(APIs, tmp_path, server,
             raise InterruptedAfterOutput()
     assert row.get('answer') == 'done', row.get('error')
     assert [o['result'] for o in row['call']['environment']['observations']] == [11, 13]
-    assert [c[0] for c in fixtures.calls] == ['construct', 'start', 'invoke', 'invoke', 'stop', 'close']
+    assert [c[0] for c in actual_calls()] == ['construct', 'start', 'invoke', 'invoke', 'stop', 'close']
     if runtime == 'codex':
         with RunContext.resume(reference), _local_execution(worker_mode='thread'):
             cached = collect(ds)[0]
         assert cached == row
-        assert [c[0] for c in fixtures.calls] == ['construct', 'start', 'invoke', 'invoke', 'stop', 'close']
+        assert [c[0] for c in actual_calls()] == ['construct', 'start', 'invoke', 'invoke', 'stop', 'close']
 
 
 def test_standard_yaml_forms_preserve_historical_contract_identity():

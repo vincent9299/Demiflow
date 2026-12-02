@@ -163,7 +163,7 @@ def bundle(row: Input) -> Output:
         code += ".map_fetch(request='edited', output='__local_fetch', policy=FetchPolicy(local=LocalSource("+repr(str(root/'data'))+", path_layout='sha256_prefix2')), layout='bytes', max_bytes=4096, concurrency=1).map(fetched_body, fn_kwargs={'output': 'edited_pixels'})"
         columns = ['instruction','original','score','edited','edited_pixels']
     if materialize:code += '.materialize()'
-    code += '\n    return result.select_columns('+repr(columns)+").write(LanceWriteSpec(target['uri'], mode='create')).run()\n"
+    code += '\n    return result.select_columns('+repr(columns)+").write(LanceWriteSpec(target['uri'], mode='create'), mode='create').run()\n"
     (root/'flows/image.py').write_text(code)
     (root/'flows/image.json').write_text(json.dumps(pack))
     params = dict(format='demiflow_forge_flow_parameters_v1',arguments=dict(target=dict(kind='output',location_id='local',relative_uri='joint.lance')))

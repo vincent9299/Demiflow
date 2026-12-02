@@ -374,6 +374,35 @@ def test_wide_sort_writes_payload_once_across_merge_passes(
             assert row['wide'] == 'x' * width
             order.append(row['i'])
     assert order == sorted(range(rows), key=lambda i: i % 3)
+    # The public run funds today's control owner separately. Exercise its
+    # unchanged 2 MiB sorting grant with the same original wide records through
+    # the actual finite-input kernel, store, extent and merge implementations.
+    extents.clear(); references.clear(); runs.clear()
+    from dataclasses import replace
+    from demiflow.execution.kernels.operator import OperatorKernel
+    from test_runtime_v3_artifact_accounting import store_fixture
+    from test_runtime_v3_shuffle_seed import _services, _record
+    from test_runtime_v3_c import make
+    with store_fixture(tmp_path/'sort-component', ceiling=32 << 20) as (_, store, port):
+        base = _services(store, port)
+        budget = replace(base.bounds, max_resident_bytes=2 << 20, max_row_bytes=210000,
+                         max_batch_bytes=1 << 20, max_spill_bytes=32 << 20)
+        services = replace(base, bounds=budget, assignment=replace(base.assignment,
+            bounds=replace(budget, max_depth=512, max_control_bytes=1 << 20)))
+        spec = make('KernelSpec', kind='SortOp', configuration={
+            'keys':['k'], 'descending':False, 'wide_body_refs':True,
+            'occurrence_id':'a'*64},
+            inputs=(make('InputPort', name='main', requirement='finite_complete', ordering='global'),))
+        kernel = OperatorKernel(spec, services=services, partition_id='p0')
+        try:
+            kernel.start()
+            for index in range(rows):
+                assert list(kernel.push('main', _record(wide({'id':index}), index, max_bytes=210000))) == []
+            result = list(kernel.finish('main'))
+            assert [item.inline['i'] for item in result] == order
+            assert all(item.inline['wide'] == 'x'*width for item in result)
+        finally:
+            kernel.close()
     assert len(extents) == len(references) == (rows if uses_offsets else 0)
     assert extents == references and len(set(references)) == len(references)
     if key_padding:

@@ -53,3 +53,21 @@ def execution_memory(original, *, graph_metadata_bytes=1 << 20):
     needed = 8 * (control + graph_metadata_bytes)
     rounded = ((needed + (1 << 20) - 1) // (1 << 20)) * (1 << 20)
     return max(original, rounded)
+
+
+def funded_graph_memory(dataset, original, limits):
+    """Fund unchanged declared business profiles beside the control fraction.
+
+    Query the passive graph only: no source opens, actor instances, seal or run.
+    Sum every original minimum conservatively; this fixture does not depend on
+    optional planner slack or shrink the original row/batch/state ceilings.
+    """
+    from demiflow.planning.dataflow_policy import resolve_runtime_policy
+    from demiflow.planning.dataflow_compile import lower_action
+    from test_runtime_v3_codec_profile_groups import request
+    base = execution_memory(original)
+    _, bounds = resolve_runtime_policy({}, {**limits, 'memory_bytes': base}, provider='local')
+    graph = lower_action(request(dataset), bounds=bounds).graph
+    business = sum(node.kernel.profile.requests.get('memory_bytes', 0) for node in graph.nodes)
+    total = max(base, (8 * business + 6) // 7)
+    return ((total + (1 << 20) - 1) // (1 << 20)) * (1 << 20)

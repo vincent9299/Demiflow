@@ -1,5 +1,5 @@
 from operator_test_callbacks import _slow_map
-from relational_consumer_fixtures import execution_memory
+from relational_consumer_fixtures import execution_memory, funded_graph_memory
 from demiflow.lance import LanceWriteSpec
 """Single-machine stage execution: semantics, real worker use, bounded cleanup."""
 from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
@@ -77,13 +77,15 @@ def test_temp_directory_is_accepted_and_left_untouched(tmp_path):
 def test_fused_map_shuffle_reduce_uses_workers_and_preserves_fold_order(mode, tmp_path):
     # Preserve the original local payload windows; fund control independently.
     from demiflow.execution.pipeline.run_context import RunContext
-    with RunContext.start(tmp_path / 'run', limits={'memory_bytes': execution_memory(3*65536),
-            'max_row_bytes': 3*65536//4, 'max_batch_bytes': 3*65536//4}), \
+    dataset = (data.range(120).map(_slow_map).filter(lambda r: r['v'] % 2 == 0)
+               .reduce_by_key('k', lambda a,r: {'k':r['k'], 'values':(a or {}).get('values',[])+[r['v']],
+                                             'pid':os.getpid()}, chunk_bytes=300))
+    windows = {'max_row_bytes': 3*65536//4, 'max_batch_bytes': 3*65536//4}
+    memory = funded_graph_memory(dataset, 3*65536, windows)
+    with RunContext.start(tmp_path / 'run', limits={**windows, 'memory_bytes': memory}), \
             _local_execution(workers=3, worker_mode=mode, partitions=7, batch_rows=12,
-                              memory_bytes=execution_memory(3*65536)) as local:
-        result = (data.range(120).map(_slow_map).filter(lambda r: r['v'] % 2 == 0)
-                  .reduce_by_key('k', lambda a,r: {'k':r['k'], 'values':(a or {}).get('values',[])+[r['v']],
-                                                'pid':os.getpid()}, chunk_bytes=300).take_all(max_rows=1_000_000, max_bytes=1024**3))
+                             memory_bytes=memory) as local:
+        result = dataset.take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert {r['k']:r['values'] for r in result} == {k:[i for i in range(120) if i%13==k and i%2==0] for k in range(13)}
         workers = execution_facts(local)['workers_used']
         assert len(workers) > 1

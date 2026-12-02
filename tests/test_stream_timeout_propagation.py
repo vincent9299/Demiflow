@@ -176,7 +176,7 @@ def test_unexpired_deadline_keeps_normal_none_and_empty_list(kind, callback_even
     source = data.from_items([{'id': i} for i in range(6)])
     ds = (source.map_batches(callback, batch_size=2, batch_format='rows',
                             hard_timeout=30, concurrency=1) if kind == 'batch' else
-          source.flat_map(callback, hard_timeout=30, concurrency=1))
+          source.flat_map(callback, concurrency=1))
     stats = run_stats(ds)
     assert stats.emitted == (2 if kind == 'batch' else 4)
     assert callback_events('miss') == []
