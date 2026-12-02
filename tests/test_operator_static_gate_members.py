@@ -251,3 +251,77 @@ def test_item_store_into_a_literal_table_removes_the_proof_for_its_members(repos
     assert 'demiflow.ports:TABLE.get' in exports(run(repos, files, edges=edges))
     files['demiflow/relay_first.py'] = RELAY + "from .ports import TABLE\n"
     assert not exports(run(repos, files, edges=edges))
+
+
+# ---- review of the first version: an outside object can expose what it was given ------------------------------
+
+@pytest.mark.parametrize('declaration,use', [
+    ("from types import SimpleNamespace\nfrom .feature import Nimbus\nSAMPLE = SimpleNamespace(run=Nimbus)\n", "SAMPLE.run"),
+    ("from functools import partial\nfrom .feature import Nimbus\nSAMPLE = partial(Nimbus)\n", "SAMPLE.func"),
+    ("from functools import partial\nfrom .feature import Nimbus\nSAMPLE = partial(print, Nimbus)\n", "SAMPLE.args"),
+    ("from types import SimpleNamespace\nfrom .feature import Nimbus\nSAMPLE = SimpleNamespace(**{'run': Nimbus})\n", "SAMPLE.run"),
+    ("from types import SimpleNamespace\nfrom .feature import Nimbus\nITEMS = [Nimbus]\nSAMPLE = SimpleNamespace(*ITEMS)\n", "SAMPLE.run"),
+    ("from types import SimpleNamespace\nfrom .feature import Nimbus\nSAMPLE = SimpleNamespace(table={'run': Nimbus})\n", "SAMPLE.table"),
+    ("from .feature import Nimbus\nSAMPLE = dict(run=Nimbus)\n", "SAMPLE.run"),
+])
+def test_outside_constructor_given_a_package_object_proves_nothing_about_its_members(repos, declaration, use):
+    files = {CONTRACT: declaration + "class Narrow: pass\n",
+             COMMON: "from .ports import SAMPLE\ndef call():\n    return " + use + "()\n"}
+    result = run(repos, files, edges=[[caller(COMMON), 'demiflow.ports:SAMPLE'], [caller(COMMON, 'call'), 'demiflow.ports:SAMPLE'],
+                                      [caller(CONTRACT), 'demiflow.feature:Nimbus']])
+    assert 'demiflow.ports:' + use in exports(result), result['violations']
+
+
+def test_outside_decorator_given_a_package_object_proves_nothing_about_the_function(repos):
+    files = {CONTRACT: "import click\nfrom .feature import Nimbus\n@click.group(cls=Nimbus)\ndef main(): pass\nclass Narrow: pass\n",
+             COMMON: "from .ports import main\n@main.command('run')\ndef run(): pass\n"}
+    result = run(repos, files, edges=[[caller(COMMON), 'demiflow.ports:main'], [caller(CONTRACT), 'demiflow.feature:Nimbus']])
+    assert 'demiflow.ports:main.command' in exports(result), result['violations']
+    plain = {**files, CONTRACT: "import click\n@click.group(name='main', chain=True)\ndef main(): pass\nclass Narrow: pass\n"}
+    assert run(repos, plain, edges=[[caller(COMMON), 'demiflow.ports:main']])['status'] == 'passed'
+
+
+def test_package_class_instance_built_from_arguments_is_still_checked_as_that_class(repos):
+    files = {AUTHORITY: "class RunJournal:\n    def __init__(self, path): pass\n    def record(self): pass\n",
+             CONTRACT: "from .authority import RunJournal\nPATH = 'journal'\nHANDLE = RunJournal(PATH)\nclass Narrow: pass\n",
+             COMMON: "from .ports import HANDLE\ndef write():\n    return HANDLE.record()\n"}
+    result = run(repos, files, edges=[[caller(COMMON), 'demiflow.ports:HANDLE'], [caller(COMMON, 'write'), 'demiflow.ports:HANDLE']])
+    assert not exports(result)
+    assert any(row['actual'] == 'demiflow.authority:RunJournal.record' for row in result['violations']), result['violations']
+
+
+TWO = ("class Left:\n    @classmethod\n    def from_dict(cls, value): return cls()\n"
+       "class Right:\n    @classmethod\n    def from_dict(cls, value): return cls()\n")
+
+
+@pytest.mark.parametrize('declaration', [
+    TWO + "class Narrow(Left, Right): pass\n",                 # the owner depends on the resolution order
+    TWO + "class Narrow(Right, Left): pass\n",
+    TWO + "class Middle(Left, Right): pass\nclass Narrow(Middle): pass\n",   # several bases one level up
+    TWO + "class Narrow(Left, ValueError): pass\n",            # an outside base beside a package base
+])
+def test_member_inherited_through_several_bases_stays_unresolved(repos, declaration):
+    files = {CONTRACT: declaration,
+             COMMON: "from .ports import Narrow\ndef load():\n    return Narrow.from_dict({})\n"}
+    result = run(repos, files, edges=[[caller(COMMON, 'load'), 'demiflow.ports:Left.from_dict'],
+                                      [caller(COMMON, 'load'), 'demiflow.ports:Right.from_dict']])
+    assert 'demiflow.ports:Narrow.from_dict' in exports(result), result['violations']
+
+
+def test_single_base_chain_resolves_to_the_nearest_definer(repos):
+    files = {CONTRACT: (BASE + "class Middle(Base):\n    @classmethod\n    def from_dict(cls, value): return cls()\n"
+                        "class Narrow(Middle): pass\n"),
+             COMMON: "from .ports import Narrow\ndef load():\n    return Narrow.from_dict({})\n"}
+    edges = [[caller(CONTRACT), 'demiflow.ports:Base'], [caller(CONTRACT), 'demiflow.ports:Middle']]
+    far = run(repos, files, edges=[*edges, [caller(COMMON, 'load'), 'demiflow.ports:Base.from_dict']])
+    assert any(row['actual'] == 'demiflow.ports:Middle.from_dict' and row['rule'] == 'edge_not_allowed'
+               for row in far['violations']), far['violations']
+    near = run(repos, files, edges=[*edges, [caller(COMMON, 'load'), 'demiflow.ports:Middle.from_dict']])
+    assert near['status'] == 'passed', near['violations']
+
+
+def test_language_attributes_do_not_need_a_resolution_order(repos):
+    files = {CONTRACT: TWO + "class Narrow(Left, ValueError): pass\n",
+             COMMON: "from .ports import Narrow\ndef names():\n    return Narrow.__module__, Narrow.__qualname__\n"}
+    result = run(repos, files, edges=[[caller(CONTRACT), 'demiflow.ports:Left'], [caller(COMMON, 'names'), 'demiflow.ports:Narrow']])
+    assert result['status'] == 'passed', result['violations']

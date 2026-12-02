@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import builtins
 from collections import defaultdict
 from dataclasses import dataclass, field
 import hashlib
@@ -984,6 +985,28 @@ _FUNCTION_ATTRIBUTES = frozenset({"__code__", "__name__", "__qualname__", "__doc
                                   "__defaults__", "__kwdefaults__"})
 
 
+def _plain_data(node, depth=0):
+    """Constants and literal containers of constants: nothing a constructor could expose as a package object."""
+    if depth > 8:
+        return False
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        return isinstance(node.operand, ast.Constant)
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return all(_plain_data(item, depth + 1) for item in node.elts)
+    if isinstance(node, ast.Dict):
+        return all(key is not None and _plain_data(key, depth + 1) for key in node.keys) and all(
+            _plain_data(value, depth + 1) for value in node.values)
+    return False
+
+
+def _plain_call(node):
+    """A call whose every argument is plain data, with no * or ** expansion."""
+    return (all(not isinstance(item, ast.Starred) and _plain_data(item) for item in node.args)
+            and all(item.arg is not None and _plain_data(item.value) for item in node.keywords))
+
+
 def _outside_package(references, modules, exports, budget, depth):
     """Every branch ends outside the package, or at a definition already proved to hold an outside value."""
     if not references or depth >= _MAX_TRACE:
@@ -1053,7 +1076,7 @@ def _member_owners(candidate, modules, exports, budget, depth):
             if _holds_outside_value(holder, modules, exports, budget, depth):
                 return [holder]
             origin = definition.get("origin")
-            if origin and origin[0] == "call" and len(origin[1]) == 1:
+            if origin and origin[0] in ("call", "instance") and len(origin[1]) == 1:
                 constructed = [target for target, _ in _trace(next(iter(origin[1])), modules, exports, budget, depth + 1)]
                 if len(constructed) == 1 and constructed[0] is not None and _internal(constructed[0].module) and modules[
                         constructed[0].module]["definitions"].get(constructed[0].symbol, {}).get("kind") == "class":
@@ -1071,21 +1094,19 @@ def _member_owners(candidate, modules, exports, budget, depth):
             bases = definition.get("bases")
             if bases is None:
                 return None
-            inherited = []
-            for base in bases:
-                for target, _ in _trace(base, modules, exports, budget, depth + 1):
-                    if target is None:
-                        return None
-                    if _internal(target.module):
-                        member = target
-                        for name in rest:
-                            member = member.attribute(name, modules)
-                        inherited.append(member)
             if len(rest) == 1 and (rest[0] in _CLASS_ATTRIBUTES or rest[0] == "__dataclass_fields__" and definition.get("dataclass")):
                 return [holder]
-            proved = [member for member in inherited
-                      if all(found is not None for found, _ in _trace(member, modules, exports, budget, depth + 1))]
-            return proved[:1] or None
+            # With one base the nearest definer along the chain is the member. With several bases the
+            # owner depends on the method resolution order, which is not modelled: stay unresolved.
+            if len(bases) != 1:
+                return None
+            targets = [target for target, _ in _trace(bases[0], modules, exports, budget, depth + 1)]
+            if len(targets) != 1 or targets[0] is None or not _internal(targets[0].module):
+                return None
+            member = targets[0]
+            for name in rest:
+                member = member.attribute(name, modules)
+            return [member]
         return None
     return None
 
@@ -1527,25 +1548,34 @@ def _index_module(meta, tree, modules, budget, exports, findings, load_literal):
                 value = bindings[0]
                 if isinstance(value, (ast.Constant, ast.Dict, ast.List, ast.Tuple, ast.Set)):
                     found["origin"] = "literal"
-                elif isinstance(value, ast.Call):
+                elif isinstance(value, ast.Call) and _plain_call(value):
+                    # An outside object may expose what it was given (SimpleNamespace(fn=...),
+                    # functools.partial(...).func), so only plain-data arguments prove anything.
                     if (isinstance(value.func, ast.Name) and value.func.id in _PLAIN_FACTORIES
                             and not scope.lookup(value.func.id)[1]):
                         found["origin"] = "literal"
                     else:
                         found["origin"] = ("call", frozenset(_expression(value.func, scope, modules, package, budget)))
+                elif isinstance(value, ast.Call):
+                    # A package class built from arbitrary arguments is still that class.
+                    found["origin"] = ("instance", frozenset(_expression(value.func, scope, modules, package, budget)))
         for node in scope.nodes:
             qualified = ".".join(filter(None, (scope.qualified, getattr(node, "name", ""))))
             found = meta["definitions"].get(qualified) if hasattr(node, "name") else None
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and found and found["kind"] == "function":
-                found["decorators"] = tuple(frozenset(_expression(
-                    item.func if isinstance(item, ast.Call) else item, scope, modules, package, budget))
-                    for item in node.decorator_list)
+                # A decorator given anything but plain data could attach that object to its result.
+                if all(not isinstance(item, ast.Call) or _plain_call(item) for item in node.decorator_list):
+                    found["decorators"] = tuple(frozenset(_expression(
+                        item.func if isinstance(item, ast.Call) else item, scope, modules, package, budget))
+                        for item in node.decorator_list)
             elif isinstance(node, ast.ClassDef) and found and found["kind"] == "class":
                 decorators = [scope.lookup(item.id)[1] == [Ref("dataclasses", "dataclass")] if isinstance(item, ast.Name)
                               else isinstance(item, ast.Call) and isinstance(item.func, ast.Name)
                               and scope.lookup(item.func.id)[1] == [Ref("dataclasses", "dataclass")]
                               for item in node.decorator_list]
-                bases = [_expression(base, scope, modules, package, budget) for base in node.bases]
+                bases = [{Ref("builtins", base.id)} if isinstance(base, ast.Name) and not scope.lookup(base.id)[1]
+                         and isinstance(getattr(builtins, base.id, None), type)
+                         else _expression(base, scope, modules, package, budget) for base in node.bases]
                 if not node.keywords and all(decorators) and all(len(base) == 1 for base in bases):
                     found["bases"] = tuple(next(iter(base)) for base in bases)
                     found["dataclass"] = bool(decorators)
