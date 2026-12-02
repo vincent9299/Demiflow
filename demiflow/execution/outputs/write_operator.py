@@ -627,7 +627,8 @@ class GraphWriteService:
                             batch_rows=self.batch_rows,
                             publication_workspace=read_bounds.max_resident_bytes,
                             declared_schema=getattr(target, 'schema', None) if selection is None else None,
-                            publication_metadata=True, finite=True)
+                            publication_metadata=True, finite=True,
+                            staged_writer=config['target_kind'] in {'lance_whole', 'lance_schema_merge'})
                         return selected_blocks(original,
                             choices=selection_bits(selection, store=self.store, bounds=read_bounds)
                                     if selection is not None else None,

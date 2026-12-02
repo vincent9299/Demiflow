@@ -503,7 +503,8 @@ def completion_business_minimum(*, bounds):
 
 
 def publication_blocks(manifest, *, store, bounds, batch_rows, publication_workspace,
-                       publication_metadata, declared_schema=None, fixed_scan_batches=False, finite=False):
+                       publication_metadata, declared_schema=None, fixed_scan_batches=False, finite=False,
+                       staged_writer=False):
     """Read an ACKed or pending row publication inside its admitted memory envelope."""
     import contextlib
     import itertools
@@ -549,29 +550,64 @@ def publication_blocks(manifest, *, store, bounds, batch_rows, publication_works
         nonlocal index_bytes
         index_bytes = value
 
-    def table():
+    def tables():
+        from sys import getsizeof
         from demiflow.execution.contracts.record_codec import admit_batch_conversion
         from demiflow.execution.outputs.batch_conversion import native_arrow_table, native_writer_workspace
-        writer_window = []
-        reserved = (held() - batch_resident + stream.buffered_bytes + (0 if publication_metadata else 65536)
-                    if publication_workspace else 0)
-        admit_batch_conversion(batch, 'pyarrow', schema=schema, bounds=bounds,
-            reserved_bytes=reserved, resident_workspace=bool(publication_workspace),
-            writer_copies=2 if publication_workspace else 0,
-            writer_metadata=publication_metadata,
-            observe_writer_workspace=writer_window.append if publication_metadata else None)
-        result = native_arrow_table(batch, schema)
-        if publication_workspace:
-            if size > bounds.max_batch_bytes or result.nbytes > bounds.max_batch_bytes:
-                raise DataflowError('BUDGET_EXCEEDED', 'native sink payload exceeds max_batch_bytes')
-            overhead = writer_window[0] if publication_metadata else 65536
-            if publication_metadata and native_writer_workspace(result.schema, bounds) > overhead:
-                raise DataflowError('BUDGET_EXCEEDED', 'native writer schema exceeds its constructor admission')
-            call(admit_workspace, 3 * result.get_total_buffer_size() + overhead,
-                 bounds, _frame_retained=stream.buffered_bytes)
-        elif size + result.nbytes > bounds.max_batch_bytes:
-            raise DataflowError('BUDGET_EXCEEDED', 'native sink conversion coexistence exceeds max_batch_bytes')
-        return result
+        start = 0
+        while start < len(batch):
+            count = len(batch) - start
+            while True:
+                # A slice copies only pointers; all original rows remain held.
+                partial = start != 0 or count != len(batch)
+                if partial:
+                    call(admit_workspace, getsizeof([]) + count * 8, bounds,
+                         _frame_retained=stream.buffered_bytes)
+                values = batch[start:start + count] if partial else batch
+                other_rows = (batch_resident - check_size(values, bounds.max_resident_bytes)
+                              + getsizeof(values) if partial else 0)
+                reserved = (held() - batch_resident + other_rows + stream.buffered_bytes
+                            + (0 if publication_metadata else 65536) if publication_workspace else 0)
+                writer_window = []
+                options = dict(schema=schema, bounds=bounds, reserved_bytes=reserved,
+                    resident_workspace=bool(publication_workspace),
+                    writer_copies=2 if publication_workspace else 0,
+                    writer_metadata=publication_metadata,
+                    observe_writer_workspace=writer_window.append if publication_metadata else None)
+                try:
+                    try:
+                        admit_batch_conversion(values, 'pyarrow', **options)
+                    except DataflowError as exc:
+                        if not (staged_writer and publication_workspace and exc.code == 'BUDGET_EXCEEDED'):
+                            raise
+                        # Lance's IPC writer is created only after conversion
+                        # returns, and closes before requesting the next block.
+                        # Its actual copies are admitted below before yielding;
+                        # the previous returned array remains in held().
+                        admit_batch_conversion(values, 'pyarrow', **{**options, 'writer_copies': 0})
+                except DataflowError as exc:
+                    if not staged_writer or exc.code != 'BUDGET_EXCEEDED' or count == 1:
+                        raise
+                    del values
+                    count = max(1, count // 2)
+                    continue
+                break
+            result = native_arrow_table(values, schema)
+            if publication_workspace:
+                if size > bounds.max_batch_bytes or result.nbytes > bounds.max_batch_bytes:
+                    raise DataflowError('BUDGET_EXCEEDED', 'native sink payload exceeds max_batch_bytes')
+                overhead = writer_window[0] if publication_metadata else 65536
+                if publication_metadata and native_writer_workspace(result.schema, bounds) > overhead:
+                    raise DataflowError('BUDGET_EXCEEDED', 'native writer schema exceeds its constructor admission')
+                # Input rows, prior returned array, current array and two writer
+                # copies all remain charged before the writer sees this block.
+                call(admit_workspace, 3 * result.get_total_buffer_size() + overhead,
+                     bounds, _frame_retained=stream.buffered_bytes)
+            elif size + result.nbytes > bounds.max_batch_bytes:
+                raise DataflowError('BUDGET_EXCEEDED', 'native sink conversion coexistence exceeds max_batch_bytes')
+            yield result
+            start += count
+            del result, values
 
     def arrow_table(value):
         if output_schema is not None:
@@ -660,10 +696,10 @@ def publication_blocks(manifest, *, store, bounds, batch_rows, publication_works
                         + metadata_bytes((record.payload_ref, record.schema_ref, record.record_id)) + 256)
                     if is_arrow_record(record):
                         if batch:
-                            output = table()
-                            yield output
-                            last_output_bytes = output.get_total_buffer_size()
-                            del output
+                            for output in tables():
+                                yield output
+                                last_output_bytes = output.get_total_buffer_size()
+                                del output
                             batch, size = [], 0
                             batch_resident = check_size(batch, bounds.max_resident_bytes)
                         # Derived rows may share a source offset (expansion) or cross
@@ -707,10 +743,10 @@ def publication_blocks(manifest, *, store, bounds, batch_rows, publication_works
                     # immutable owner included in held_record_bytes.
                     if batch and (record.schema_ref != schema_ref or len(batch) >= batch_rows
                             or size + record.encoded_bytes > bounds.max_batch_bytes // 2):
-                        output = table()
-                        yield output
-                        last_output_bytes = output.get_total_buffer_size()
-                        del output
+                        for output in tables():
+                            yield output
+                            last_output_bytes = output.get_total_buffer_size()
+                            del output
                         batch, size = [], 0
                         batch_resident = check_size(batch, bounds.max_resident_bytes)
                     if record.inline is None:
@@ -752,7 +788,10 @@ def publication_blocks(manifest, *, store, bounds, batch_rows, publication_works
             finally:
                 stream.close()
         if batch:
-            yield table()
+            for output in tables():
+                yield output
+                last_output_bytes = output.get_total_buffer_size()
+                del output
         if pending is not None:
             yield arrow_table(pa.Table.from_batches([pending[1].slice(pending[2], pending[3])]))
     finally:
