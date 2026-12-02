@@ -91,19 +91,22 @@ class DurableResidency:
     def can_drain_in_place(self):
         """The current cohort can finish without running an absent peer."""
         active = set(self.partition_groups[self.active_index])
-        remaining = self.all_partitions - active - self.completed
         if any(self._value_inputs.get(stage, set()) - self.completed for stage in self.groups[self.active_index]):
             return False
         for edge in self._physical.exchanges:
             producers, consumers = set(edge.producer_partitions), set(edge.consumer_partitions)
             if not active.intersection(producers | consumers):
                 continue
-            if remaining and edge.mode != 'finite_sealed':
-                return False
-            if edge.mode == 'durable_incremental':
-                return False
-            if edge.mode == 'memory_incremental' and not (producers | consumers) <= active:
-                return False
+            if (edge.mode == 'durable_incremental'
+                    or edge.mode == 'memory_incremental' and not (producers | consumers) <= active):
+                # Completed producers cannot run again to unblock this cohort.
+                # launch_parked replays their actual retained deliveries and
+                # target EOI proofs; these still decide when the input ends.
+                # Parking their last consumer on every launch would preserve
+                # the same unfinished cut forever. Unfinished/absent producers
+                # still require an ordinary durable phase handoff.
+                if not producers <= self.completed or not consumers <= active | self.completed:
+                    return False
             if (edge.mode == 'finite_sealed' and active.intersection(consumers)
                     and producers - active and edge.channel_id not in self._exchange.finite_seals):
                 return False
