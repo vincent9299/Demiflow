@@ -132,7 +132,11 @@ def test_each_action_selects_actual_port_for_original_run_admission(tmp_path, mo
     def make(executor, *args, **kwargs):
         assert current_dataset_executor() is executor
         selected.append(executor)
-        return original(executor, *args, **kwargs)
+        request = original(executor, *args, **kwargs)
+        assert request.worker_host_ref is request.action.context.worker_host
+        assert request.worker_host_ref.execution_binding == request.action.context.execution_binding
+        assert not hasattr(request, 'provider') and not hasattr(request.execution, 'worker_host_ref')
+        return request
     monkeypatch.setattr(dataflow_api, 'make_action_request', make)
     # Current baseline M01 opens an implicit run without the canonical config;
     # the exact canonical-config producer/consumer seam is tested after merge.
