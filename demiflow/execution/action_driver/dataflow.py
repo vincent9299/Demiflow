@@ -3097,6 +3097,26 @@ class DataflowExecution:
                     return False  # Pending evidence must contribute in this actual cut.
         return True
 
+    def _finite_phase_metadata(self, phase_index, *, phase_done):
+        """Freeze never-dispatched partitions alongside the actual cut owners.
+
+        A finite phase can need several waves of the same physical workers.
+        Pending partitions have no worker state; dispatched but unconfirmed
+        work remains in the cut's original work/assignment maps. After a wave
+        is ACKed, retain the explicit projection even when its pending set is
+        empty so the coordinator can prove the whole phase really completed.
+        """
+        prior = self._checkpoint.residency
+        if not (self._whole_pending or len(self._phases) > 1 or self._completed_stages
+                or prior is not None and prior.get('schema') == 'demiflow.finite_residency.v2'):
+            return None
+        from demiflow.execution.checkpoint.residency import finite_metadata
+        return finite_metadata(active_stages=self._phases[phase_index],
+            completed_stages=self._completed_stages, phase_done=phase_done,
+            satisfied_splits=self._checkpoint.satisfied_splits(),
+            finite_seals=self._exchange.finite_seals,
+            pending_partitions=tuple(self._whole_pending))
+
     def _advance_cut(self):
         if (self._chunk_domains and not self._checkpoint_requested and self._cut is None
                 and not all(state['finished'] for state in self._chunk_domains.values())):
@@ -3168,16 +3188,11 @@ class DataflowExecution:
                               for key, owner in owners.items()):
                 if not self._ensure_checkpoint_capacity():
                     return
-                residency = None
                 if self._durable_residency is not None:
                     residency = self._durable_residency.metadata(
                         False, self._checkpoint.satisfied_splits())
-                elif len(self._phases) > 1 or self._completed_stages:
-                    from demiflow.execution.checkpoint.residency import finite_metadata
-                    residency = finite_metadata(active_stages=self._phases[phase_index],
-                        completed_stages=self._completed_stages, phase_done=False,
-                        satisfied_splits=self._checkpoint.satisfied_splits(),
-                        finite_seals=self._exchange.finite_seals)
+                else:
+                    residency = self._finite_phase_metadata(phase_index, phase_done=False)
                 self._capture_round = CaptureRound(self, {key: self._works[key] for key in owners}, owners,
                                                   completed=completed, residency=residency)
                 self._cut = self._capture_round.cut
@@ -3241,16 +3256,10 @@ class DataflowExecution:
                 self._cut = self._checkpoint.begin(final=final,
                     participants=participants,
                     residency=durable.metadata(phase_done, self._checkpoint.satisfied_splits()), **membership)
-            elif len(self._phases) > 1 or self._completed_stages:
-                from demiflow.execution.checkpoint.residency import finite_metadata
-                residency = finite_metadata(active_stages=self._phases[phase_index],
-                    completed_stages=self._completed_stages, phase_done=phase_done,
-                    satisfied_splits=self._checkpoint.satisfied_splits(), finite_seals=self._exchange.finite_seals)
+            else:
                 self._cut = self._checkpoint.begin(final=final,
                     participants=participants,
-                    residency=residency, **membership)
-            else:
-                self._cut = self._checkpoint.begin(final=final, participants=participants, **membership)
+                    residency=self._finite_phase_metadata(phase_index, phase_done=phase_done), **membership)
             for work_id, owner in owners.items():
                 completed = self._pending_completions.get(work_id)
                 if completed is not None:
