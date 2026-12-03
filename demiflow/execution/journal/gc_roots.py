@@ -90,9 +90,7 @@ def _write_roots(db, action, commit, prepared, *, limit, bounds):
 
 def _scope_roots(declaration, *, bounds):
     from demiflow.execution.outputs.material_roots import write_material_roots
-    if declaration.get('schema') == 'demiflow.stream_lance.v3':
-        raise UnprovenGC('Historical write scope requires the original outputs semantic projection')
-    if declaration.get('schema') != 'demiflow.write.v1':
+    if declaration.get('schema') not in ('demiflow.write.v1', 'demiflow.stream_lance.v3'):
         return
     for ref in write_material_roots(declaration=declaration, prepared=None, receipt=None, bounds=bounds):
         yield dict(role='material', reference=asdict(ref))
