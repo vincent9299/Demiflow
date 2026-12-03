@@ -444,12 +444,35 @@ class TerminalSubscription:
         self._working_bytes = 0
         self.closed = False
 
-    def bind_transport(self, receiver, transport):
-        if self._receiver is not None and (self._receiver != receiver or self._transport is not transport):
-            raise DataflowError('FENCED', 'Terminal transport cannot change its original controller')
-        if transport.endpoint != receiver or receiver.allocation_id is not None:
-            raise DataflowError('FENCED', 'Terminal transport requires its actual controller identity')
-        self._receiver, self._transport = receiver, transport
+    def bind_transport(self, endpoint, *, bounds, shared_min_bytes, deadline_ms,
+                       producer=None, shared_allowed=False):
+        from demiflow.execution.contracts.transport import TransportEndpoint
+        from demiflow.execution.exchange.dataflow_transport import PeerBuffers
+        if (type(endpoint) is not TransportEndpoint or endpoint.controller_id is None
+                or endpoint.allocation_id is not None or bounds != self._bounds
+                or type(deadline_ms) is not int or deadline_ms <= 0
+                or type(shared_allowed) is not bool or producer is None and shared_allowed):
+            raise DataflowError('FENCED', 'Terminal reader requires its original controller and bounds')
+        if self.closed:
+            raise DataflowError('FENCED', 'Closed terminal cannot install a transport')
+        if self._transport is None:
+            if producer is not None:
+                raise DataflowError('FENCED', 'Install the original controller before its producers')
+            transport = PeerBuffers(bounds=bounds, store=self._store, endpoint=endpoint,
+                                    shared_min_bytes=shared_min_bytes, serve=False)
+            self._receiver, self._transport = endpoint, transport
+            self._shared_min_bytes = shared_min_bytes
+        elif self._receiver != endpoint or self._shared_min_bytes != shared_min_bytes:
+            raise DataflowError('FENCED', 'Terminal transport cannot change its original reader or threshold')
+        if producer is not None:
+            if type(producer) is not TransportEndpoint or producer.allocation_id is None:
+                raise DataflowError('FENCED', 'Terminal producer must be an authenticated worker')
+            self._transport.bind_peer(producer, shared_allowed=shared_allowed)
+
+    @property
+    def transport(self):
+        """Borrow the original controller transport without transferring ownership."""
+        return self._transport
 
     def drain_releases(self):
         with self._batch_commands():
@@ -611,7 +634,7 @@ class TerminalSubscription:
 
     def receive(self, payload, producer, *, work_id, assignment_epoch):
         if not self.closed and len(self._queue) >= self._bounds.max_pending_events:
-            raise DataflowError("BUDGET_EXCEEDED", "terminal subscription credit exceeded")
+            raise DataflowError("CAPACITY_PENDING", "Terminal reader still owns its delivery window", retryable=True)
         key = payload['delivery_id']
         if self._receiver is None:
             raise DataflowError('FENCED', 'Terminal delivery precedes its controller transport binding')
@@ -1038,25 +1061,15 @@ def result_schema_ref(result, *, services):
     return ref
 
 
-def published_result(kind, publication, *, result_ref, completion=None,
-                     write_receipts=None, source_exhausted=None):
-    """Deliver the public result from an already confirmed original publication.
-
-    Rows are the manifest's actual total; an empty manifest is a legal result
-    and no scalar is inferred from a partition. The driver's completion is the
-    only termination fact. ``source_exhausted`` is the driver's previous
-    spelling of that same fact and is read only while completion is omitted.
-    """
+def published_result(kind, publication, *, result_ref, completion, write_receipts):
+    """Project the confirmed publication and the driver's explicit completion."""
     from demiflow.execution.contracts.dataflow import TerminalResult
-    rows = publication['manifest']['total_rows']
-    if completion is None:
-        if type(source_exhausted) is not bool:
-            raise _error('INVALID_CONTRACT', 'published result requires the driver completion')
-        completion = 'source_exhausted' if source_exhausted else 'terminal_satisfied'
-    return TerminalResult(kind=kind, rows=rows, scalar=None,
+    if completion not in {'cancelled', 'source_exhausted', 'terminal_satisfied'}:
+        raise _error('INVALID_CONTRACT', 'published result requires an explicit driver completion')
+    return TerminalResult(kind=kind, rows=publication['manifest']['total_rows'], scalar=None,
         result_ref=result_ref, write_result=None,
         complete=completion in {'source_exhausted', 'terminal_satisfied'},
-        completion=completion, write_receipts=write_receipts if write_receipts is not None else {})
+        completion=completion, write_receipts=write_receipts)
 
 
 def run_result(result, *, run_ref, action_id):

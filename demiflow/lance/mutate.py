@@ -417,8 +417,13 @@ def _cast_patch(table, schema):
 
 def merge_lance(spec, batches, *, _source_row_count=None, limits=None, key_storage=None, check_stop=None):
     """Prepare from the already computed batches, then publish with one version CAS."""
-    return _commit_merge(spec, _prepare_merge(spec, batches, _source_row_count=_source_row_count,
-                                              limits=limits, key_storage=key_storage, check_stop=check_stop))
+    if spec.schema is not None and set(spec.schema.names) - set(_open(spec).schema.names):
+        prepared = _prepare_added_columns_merge(spec, batches, limits=limits,
+            check_stop=check_stop, _source_row_count=_source_row_count)
+    else:
+        prepared = _prepare_merge(spec, batches, _source_row_count=_source_row_count,
+                                  limits=limits, key_storage=key_storage, check_stop=check_stop)
+    return _commit_merge(spec, prepared)
 
 
 @dataclass(frozen=True)
@@ -432,6 +437,100 @@ class _PreparedMerge:
     ignored_rows: int
     target_rows_after: int | None = None
     schema_changed: bool = False
+    schema_preparation: object = None
+    release_preparation: object = None
+
+
+def _prepare_added_columns_merge(spec, batches, *, limits, check_stop, _source_row_count=None):
+    """Prepare new columns through the same isolated clone as graph writes."""
+    import os
+    import sys
+    import time
+    from .schema_merge import (added_columns, run_schema_merge_preparation,
+                               local_merge_uri, SCHEMA_MERGE_RSS)
+    from .write import _normalize_tables
+    from demiflow.execution.pipeline.run_context import current_run
+    from demiflow.execution.hosts.preparation_staging import owned_preparation_stage
+
+    stop = check_stop or (lambda: None)
+    stop()
+    target = _open(spec)
+    added_columns(spec, target.schema)
+    # Standalone native tools already own a finite local index grant. The
+    # declared limits, when supplied, may only narrow that native workspace.
+    disk = _KEY_DEFAULTS['max_disk_bytes'] if limits is None else limits['max_scratch_bytes']
+    rows_limit = _KEY_DEFAULTS['max_keys'] if limits is None else limits['max_output_rows']
+    memory = SCHEMA_MERGE_RSS + (8 << 20) if limits is None else limits['memory_bytes']
+    batch_rows = 512 if limits is None else min(512, limits['batch_rows'])
+    output_bytes = disk // 4 if limits is None else min(disk // 4, limits['max_output_bytes'])
+    timeout = 60 if limits is None else limits['timeout_s']
+    if memory < SCHEMA_MERGE_RSS + (4 << 20) or disk < 4 << 20:
+        raise InvalidLanceRequest('Added-column merge lacks its original finite preparation grant')
+    run = current_run()
+    owner = (owned_preparation_stage(run, disk) if run is not None
+             else _standalone_merge_stage(local_merge_uri(spec.uri).parent))
+    directory, lease = owner.__enter__()
+    try:
+        source, rows, encoded = directory / 'source.arrow', 0, 0
+        with source.open('xb') as stream:
+            for table in _normalize_tables(batches):
+                stop()
+                if not table.schema.equals(spec.schema, check_metadata=True):
+                    raise InvalidLanceRequest('Added-column source differs from its fixed patch schema')
+                rows += table.num_rows
+                encoded += table.nbytes
+                if rows > rows_limit or encoded > output_bytes:
+                    raise InvalidLanceRequest('Added-column input exceeds its original row/byte grant')
+                bound = 2 * table.get_total_buffer_size() + 65536
+                if bound > memory - SCHEMA_MERGE_RSS or stream.tell() + bound > disk // 2:
+                    raise InvalidLanceRequest('Added-column IPC exceeds its preparation grant before allocation')
+                with pa.ipc.new_stream(stream, spec.schema) as writer:
+                    writer.write_table(table)
+            if not stream.tell():
+                with pa.ipc.new_stream(stream, spec.schema):
+                    pass
+            stream.flush()
+            os.fsync(stream.fileno())
+        if _source_row_count is not None and rows != _source_row_count:
+            raise InvalidLanceRequest('Added-column source count differs from the original sealed input')
+        stage = directory / 'prepared'
+        stage.mkdir()
+        facts = run_schema_merge_preparation(spec, source=source, source_rows=rows, stage=stage,
+            diagnostics=directory / 'diagnostics', disk_bytes=disk - source.stat().st_size,
+            max_output_rows=rows_limit, batch_rows=batch_rows, timeout_s=timeout,
+            check_stop=stop, scratch_root=directory, inherited_fds=(lease,))
+        def release():
+            owner.__exit__(None, None, None)
+        return _PreparedMerge(None, facts['base'], facts['schema_hash'], facts['rows'],
+            facts['updated'], 0, facts['rows'] - facts['updated'], facts['target_rows'], True,
+            (facts, stage, stop), release)
+    except BaseException:
+        owner.__exit__(*sys.exc_info())
+        raise
+
+
+@contextmanager
+def _standalone_merge_stage(parent):
+    """Preserve the native stage if its child has not physically exited."""
+    import fcntl
+    import os
+    import shutil
+    from demiflow.execution.hosts.native_preparation import PreparationExitUnknown
+    directory = Path(tempfile.mkdtemp(prefix='demiflow-merge-', dir=parent))
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    complete = True
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield directory, fd
+    except PreparationExitUnknown:
+        complete = False
+        raise
+    finally:
+        try:
+            if complete:
+                shutil.rmtree(directory)
+        finally:
+            os.close(fd)
 
 
 def _prepare_merge(spec, batches, *, _source_row_count=None, limits=None, key_storage=None, check_stop=None):
@@ -516,6 +615,15 @@ def _prepare_merge(spec, batches, *, _source_row_count=None, limits=None, key_st
 
 def _commit_merge(spec, prepared):
     """Only the original writer commits, including results from isolated workers."""
+    if prepared.schema_preparation is not None:
+        from .schema_merge import publish_schema_merge
+        facts, stage, stop = prepared.schema_preparation
+        try:
+            return publish_schema_merge(spec, facts, stage=stage, check_stop=stop)
+        finally:
+            # Published sidecars have their own target links, including unknown
+            # outcomes. Only this private clone is retired after actual exit.
+            prepared.release_preparation()
     lance = require_lance()
     guard = _VersionGuard(prepared.read_version)
     updated, inserted, count = prepared.updated_rows, prepared.inserted_rows, prepared.input_rows

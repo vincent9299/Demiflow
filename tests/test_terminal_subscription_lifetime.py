@@ -56,16 +56,30 @@ class Terminal:
         self.wire = wire or bounds
         self.source, self.controller = _endpoint('source'), _endpoint('reader', controller=True)
         self.sender = PeerBuffers(bounds=self.wire, endpoint=self.source)
-        self.reader = PeerBuffers(bounds=bounds, endpoint=self.controller, serve=False)
         self.sender.bind_peer(self.controller, shared_allowed=True)
-        self.reader.bind_peer(self.source, shared_allowed=True)
         self.commands = []
         self.work = identity(['work'])
         self.producer = SimpleNamespace(_transport_endpoint=self.source, send_business=self.commands.append,
             logical_worker_identity=((self.source.allocation_id, self.source.boot_id), (self.work, 1)))
-        self.exchange = DeliveryExchange(bounds=bounds)
+        from demiflow.execution.contracts.dataflow import ArtifactRef, PhysicalDataflow, ResidencyPlan
+        from demiflow.execution.contracts.dataflow_codec import compute_physical_digest
+        from test_whole_channel_completion import _stage
+        policy, _ = resolve_runtime_policy({}, {}, provider='local')
+        # This live-peer test does not read durable bodies. The exchange still
+        # receives the actual closed physical membership and original bounds.
+        store = SimpleNamespace(store_id=policy.store_id)
+        physical = PhysicalDataflow(schema='demiflow.physical_dataflow.v3', dag_id=identity('dag'),
+            plan_id=identity('plan'), plan_revision=1, stages=(_stage('partition'),), exchanges=(),
+            residency=ResidencyPlan((), 0, 0, 0), scopes=(), sources=(), splits=(), policy=policy,
+            bounds=bounds, recovery='checkpoint', limitations=(),
+            constants_ref=ArtifactRef('a' * 64, 2, policy.store_id, 'a' * 64, 'application/json'))
+        physical = replace(physical, plan_id=compute_physical_digest(physical))
+        self.exchange = DeliveryExchange(bounds=bounds, physical=physical, store=store)
         self.subscription = TerminalSubscription(bounds, self.exchange, batch_commands=nullcontext)
-        self.subscription.bind_transport(self.controller, self.reader)
+        self.subscription.bind_transport(self.controller, bounds=bounds, shared_min_bytes=1 << 20, deadline_ms=500)
+        self.reader = self.subscription.transport
+        self.subscription.bind_transport(self.controller, bounds=bounds, shared_min_bytes=1 << 20, deadline_ms=500,
+                                         producer=self.source, shared_allowed=True)
         self.locators = {}
 
     def deliver(self, name, records, *, native):
@@ -79,7 +93,7 @@ class Terminal:
         key = identity(['delivery', name])
         block = TransferBlock('demiflow.transfer_block.v1', identity(['block', name]), len(records), size, None, locator)
         payload = dict(delivery_id=key, producer_partition='partition', target_partition=None, edge_id=None,
-            route_epoch=0, block=transfer_document(block), first_route_sequence=records[0].sequence,
+            route_epoch=0, block=transfer_document(block, bounds=self.wire), first_route_sequence=records[0].sequence,
             last_route_sequence=records[-1].sequence)
         self.locators[key] = locator
         self.subscription.receive(payload, self.producer, work_id=self.work, assignment_epoch=1)

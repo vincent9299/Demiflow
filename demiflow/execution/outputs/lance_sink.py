@@ -451,6 +451,13 @@ def verify_target_write_receipt(parsed, declaration, intent, *, expected_uri,
             raise PublicationMismatch('Write observation differs from original declaration')
     elif intent is not None:
         request_hash = intent['request_hash']
+        from demiflow.lance.model import _json_hash
+        original_spec = intent.get('spec')
+        if (type(original_spec) is not dict or original_spec.get('kind') not in
+                {'create', 'append', 'overwrite', 'merge'}
+                or _json_hash(original_spec) != request_hash):
+            raise PublicationMismatch('Write observation lacks its original mode and request declaration')
+        mode = original_spec['kind']
     else:
         raise PublicationMismatch('Write receipt has no original request identity')
     if parsed.uri != expected_uri or parsed.request_hash != request_hash:

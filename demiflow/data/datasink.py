@@ -40,6 +40,8 @@ def validate_write_result(result: WriteResult) -> WriteResult:
 
 
 class Datasink(ABC):
+    commit_scope = "whole"
+
     def recovery_identity(self):
         """Immutable destination/config declaration, without live credentials."""
         raise NotImplementedError('Durable sinks must declare native recovery identity')
@@ -94,6 +96,8 @@ class Datasink(ABC):
 @dataclass(frozen=True)
 class FileWriteTarget:
     """The passive declaration of the existing whole-file replacement."""
+
+    commit_scope = "whole"
 
     format: str
     path: str

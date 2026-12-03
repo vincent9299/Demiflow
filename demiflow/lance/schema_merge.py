@@ -214,11 +214,23 @@ def _value_columns(index, keys, key_fields, additions, limits):
                 hits.append(pa.ipc.read_record_batch(pa.py_buffer(raw), additions))
         if retained > maximum:
             raise InvalidLanceRequest('Lance merge null window exceeds the admitted byte budget')
+        # All native output buffers coexist with the admitted input/payloads.
+        # Primitive payload rows are each selected at most once (target keys
+        # were proven unique); null slots add bounded offsets/validity only.
+        slots = len(positions)
         if hits:
             found = pa.Table.from_batches(hits, schema=additions)
+            allocation = found.get_total_buffer_size() + (slots + 1) * (8 + 16 * len(additions))
+            if retained + allocation > maximum:
+                raise InvalidLanceRequest('Lance merge take coexistence exceeds its budget before allocation')
             outputs.append(found.take(pa.array(positions, type=pa.int64())))
         else:
-            outputs.append(pa.Table.from_arrays([pa.nulls(len(positions), type=field.type)
+            allocation = sum((slots + 1) * (16 + (field.type.bit_width // 8
+                if pa.types.is_integer(field.type) or pa.types.is_floating(field.type) else 1))
+                for field in additions)
+            if retained + allocation > maximum:
+                raise InvalidLanceRequest('Lance merge null coexistence exceeds its budget before allocation')
+            outputs.append(pa.Table.from_arrays([pa.nulls(slots, type=field.type)
                                                  for field in additions], schema=additions))
         retained += outputs[-1].get_total_buffer_size()
         if retained > maximum:
@@ -227,6 +239,9 @@ def _value_columns(index, keys, key_fields, additions, limits):
     if not outputs:
         return pa.RecordBatch.from_arrays([pa.nulls(0, type=field.type) for field in additions], schema=additions)
     table = outputs[0] if len(outputs) == 1 else pa.concat_tables(outputs)
+    allocation = table.get_total_buffer_size() + (keys.num_rows + 1) * 16 * len(additions)
+    if retained + allocation > maximum:
+        raise InvalidLanceRequest('Lance merge combine coexistence exceeds its budget before allocation')
     table = table.combine_chunks()
     if retained + table.get_total_buffer_size() > maximum:
         raise InvalidLanceRequest('Lance merge Arrow result exceeds the admitted byte budget')
@@ -393,7 +408,7 @@ def persist_schema_merge(run, spec, *, source, source_rows, root, disk_limit, ba
 
     # While transferring ownership, the ordinary per-file charge coexists
     # with native scratch's grant. Holding both leaves no uncharged interval.
-    remaining = min(disk_limit, run.limits['max_scratch_bytes']) - run.journal.storage_usage()
+    remaining = min(disk_limit, run.limits['max_scratch_bytes']) - run.journal.storage_admission_usage()
     disk = min(256 * 1024**2, (remaining - 128 * 1024) // 2)
     if disk < 2 * 1024**2:
         raise ExecutionBudgetExceeded('max_scratch_bytes', 'No bounded Lance schema preparation workspace')

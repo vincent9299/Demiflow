@@ -63,9 +63,8 @@ def test_published_result_uses_manifest_rows_and_the_driver_completion_only():
     stray = {'manifest': {'total_rows': 3, 'partitions': [{'scalar': 7}]}}
     result = terminals.published_result('take', stray, result_ref=None, completion='cancelled', write_receipts={})
     assert (result.rows, result.scalar, result.complete, result.completion) == (3, None, False, 'cancelled')
-    with pytest.raises(DataflowError) as error:
+    with pytest.raises(TypeError, match='completion'):
         terminals.published_result('take', empty, result_ref=None)
-    assert error.value.code == 'INVALID_CONTRACT'
 
 
 class _Rows:

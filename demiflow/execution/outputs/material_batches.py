@@ -14,11 +14,11 @@ def approved_material_target(value):
     return document_target(value)
 
 
-def material_sink(target, action, store, bounds, *, sink_id, rows):
+def material_sink(target, action, store, bounds, *, sink_id, rows, write_options):
     """Bind the trusted target to the same publication grant, never user flags."""
     from .sinks import resolve_native_target
     return resolve_native_target(action, target,
-        write_options=dict(mode='write', commit_scope='batch', request_policy=None),
+        write_options=write_options,
         material_store=store, material_bounds=bounds, selected_rows=rows, material_sink_id=sink_id)
 
 
@@ -28,7 +28,8 @@ class MaterialBatchTarget:
         self.owner = owner
         self.target = approved_material_target(thaw_json(owner.node.kernel.configuration['target']))
         self.declaration = self.target.recovery_identity()
-        self.options = dict(mode='write', commit_scope='batch', request_policy=None)
+        from .write_operator import sealed_write_options
+        self.options = sealed_write_options(thaw_json(owner.node.kernel.configuration))
         key = identity([owner.action.action_id, owner.node.occurrence_id, 'write-target']) + '-material-target'
         owner.service.require_original_target_binding(owner.node.occurrence_id, key)
         owner.run.journal.bind_source(owner.run.fence, key,
@@ -82,7 +83,8 @@ class MaterialBatchSink(Datasink):
         self.target = approved_material_target(declaration['target'])
         batch = declaration['batch']
         rows = batch['rows'] if batch.get('selected') is None else len(batch['selected'])
-        self.native = (material_sink(self.target, scope, store, bounds, sink_id=self.sink_id, rows=rows)
+        self.native = (material_sink(self.target, scope, store, bounds, sink_id=self.sink_id, rows=rows,
+            write_options=declaration['write_options'])
                        if declaration['no_effect'] is None else None)
 
     def prepare(self, rows, context):
@@ -157,7 +159,8 @@ class MaterialBatchSink(Datasink):
                 rows.close()
             return
         sink = material_sink(self.target, action, self.store, self.bounds,
-                             sink_id=self.sink_id, rows=native['data']['rows'])
+                             sink_id=self.sink_id, rows=native['data']['rows'],
+                             write_options=declaration['write_options'])
         sink.inspect_recorded(prepared['native'],
                               commit_write_context(action, native['commit_id']), native)
 

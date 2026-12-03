@@ -60,8 +60,14 @@ def describe_write_permission(arguments, *, action_id, permission_ref):
     target = LanceWriteSpec(**fields)
     # Selection presence is all this capability query needs; no business
     # predicate is imported, reconstructed or called.
-    operation = WriteOp(target, arguments['mode'], arguments['commit_scope'],
-                        arguments['request_policy'], arguments['when'], arguments['output_ref'])
+    from demiflow.data.native_options import parse_native_options
+    on = arguments.get('on')
+    operation = WriteOp(target=target, mode=arguments['mode'],
+        on=(on,) if type(on) is str else tuple(on or ()),
+        when_not_matched=arguments.get('when_not_matched', 'error'),
+        native_options=parse_native_options(arguments.get('backend_options'), family='sink'),
+        request_policy=arguments.get('request_policy'), when=arguments.get('when'),
+        output_ref=arguments.get('output_ref'))
     return dict(permission_ref=permission_ref, parent_action_id=action_id,
                 **_write_target_fields(graph_write_configuration(operation)))
 
