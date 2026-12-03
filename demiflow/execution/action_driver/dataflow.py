@@ -1892,7 +1892,7 @@ class DataflowExecution:
                 try:
                     self._drain_publication()
                 except BaseException as cleanup:
-                    failure.add_note('Checkpoint publication also failed: ' + str(cleanup))
+                    _retain_cleanup_error(failure, cleanup, 'Checkpoint publication also failed: ')
             raise
 
     def _pump_once(self, *, deadline_ms: int) -> ExecutionStatus:
@@ -2356,7 +2356,10 @@ class DataflowExecution:
             self._failure = restore_failure(payload)
             self._state = "failed"
             # An already-started publisher can still pump controls on unwind.
-            self._services.journal_service.stop_model_admission(COOPERATIVE_FAILURE_STOP_REASON)
+            try:
+                self._services.journal_service.stop_model_admission(COOPERATIVE_FAILURE_STOP_REASON)
+            except BaseException as cleanup:
+                _retain_cleanup_error(self._failure, cleanup, 'Model admission stop also failed: ')
             raise self._failure
         if event.kind == 'closed':
             return  # Closure is a physical observation, never logical completion.

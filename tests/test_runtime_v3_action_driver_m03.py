@@ -465,6 +465,42 @@ def test_business_error_keeps_nested_cleanup_failures():
     assert any('second-owner' in note for note in business.__notes__)
 
 
+def test_worker_failure_survives_model_stop_and_publication_cleanup():
+    from demiflow.execution.contracts.dataflow_failures import failure_payload
+    from demiflow.execution.contracts.control_errors import COOPERATIVE_FAILURE_STOP_REASON
+
+    execution = object.__new__(driver.DataflowExecution)
+    execution._endpoints = {'allocation': object()}
+    execution._scheduler = SimpleNamespace(leases={'allocation': object()})
+    execution._publication_future, execution._completed_save = object(), None
+    attempts = []
+
+    def stop(reason):
+        attempts.append(('stop', reason))
+        raise OSError('model-stop-failed')
+
+    def drain():
+        attempts.append(('publication', None))
+        execution._publication_future = None
+        failure = RuntimeError('publication-cleanup-failed')
+        failure.add_note('original writer cleanup retained')
+        raise failure
+
+    execution._services = SimpleNamespace(journal_service=SimpleNamespace(stop_model_admission=stop))
+    execution._drain_publication = drain
+    event = SimpleNamespace(kind='failure', allocation_id='allocation',
+        payload=failure_payload(ValueError('original worker failure')))
+    execution._pump_once = lambda **kwargs: execution._handle_event(event)
+    with pytest.raises(ValueError, match='original worker failure') as caught:
+        execution.pump(deadline_ms=1)
+    assert execution._failure is caught.value and execution._state == 'failed'
+    assert attempts == [('stop', COOPERATIVE_FAILURE_STOP_REASON), ('publication', None)]
+    assert execution._publication_future is None
+    assert any('model-stop-failed' in note for note in caught.value.__notes__)
+    assert any('publication-cleanup-failed' in note for note in caught.value.__notes__)
+    assert 'original writer cleanup retained' in caught.value.__notes__
+
+
 def _whole_driver(stages, exchanges=()):
     execution = object.__new__(driver.DataflowExecution)
     execution._action = SimpleNamespace(action_id='action')
