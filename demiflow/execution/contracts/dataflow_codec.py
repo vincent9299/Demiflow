@@ -1323,7 +1323,7 @@ def _cross_workerevent(p):
             if p['schema'] == 'demiflow.dataflow_event.v4':
                 _validate_payload(p['payload'], 'ArtifactCommand')
             else:
-                decode_artifact_command(p['payload'])
+                _artifact_command_fields(p['payload'], work_wire=False)
     if p["kind"] == "work_started":
         payload = p["payload"]
         if (p["schema"] != "demiflow.dataflow_event.v4" or type(payload) is not dict
@@ -3247,17 +3247,24 @@ def decode_effect_command(payload) -> EffectCommand:
 _ARTIFACT_SCOPE_FIELDS = frozenset(("allocation_scope_id", "scope_proposal", "transfer_operation_id", "checkpoint_id", "checkpoint_capture_id"))
 
 
-def decode_artifact_command(payload, *, work_wire=False) -> ArtifactCommand:
+def _artifact_command_fields(payload, *, work_wire):
+    """Validate original physical/work fields without constructing any DTO."""
     required = {"operation_id", "kind", "owner"}
     allowed = required | {"ref", "size_bytes"}
     if work_wire:
         required = allowed = allowed | _ARTIFACT_SCOPE_FIELDS
     if type(payload) is not dict or not required <= payload.keys() <= allowed:
         raise _err("Artifact command fields are not closed for this work wire")
-    return ArtifactCommand(operation_id=payload["operation_id"], kind=payload["kind"],
-                           ref=decode_artifact_reference(payload.get("ref")), owner=payload["owner"],
-                           size_bytes=payload.get("size_bytes", 0),
-                           **{name: payload.get(name) for name in _ARTIFACT_SCOPE_FIELDS})
+    fields = dict(operation_id=payload['operation_id'], kind=payload['kind'],
+                  ref=payload.get('ref'), owner=payload['owner'], size_bytes=payload.get('size_bytes', 0),
+                  **{name: payload.get(name) for name in _ARTIFACT_SCOPE_FIELDS})
+    _validate_payload(fields, 'ArtifactCommand')
+    return fields
+
+
+def decode_artifact_command(payload, *, work_wire=False) -> ArtifactCommand:
+    fields = _artifact_command_fields(payload, work_wire=work_wire)
+    return ArtifactCommand(**dict(fields, ref=decode_artifact_reference(fields['ref'])))
 
 def decode_native_command(payload) -> NativeJournalCommand:
     if type(payload) is not dict or set(payload) != {
