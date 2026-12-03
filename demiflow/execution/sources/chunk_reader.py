@@ -259,13 +259,17 @@ class SourceChunkReader:
             # retained source set; keep its original finite workspace cap.
             self._blocks._metadata_accounted = True
 
-    def next_chunk(self, *, max_records, deadline_ms, flush=False):
+    def next_chunk(self, *, max_records, deadline_ms, flush=False,
+                   before_source_read=None, after_source_accept=None):
         """Advance only admitted rows; yielding never changes durable membership."""
         if self._closed:
             raise DataflowError('CANCELLED', 'Chunk source is closed')
         if (type(max_records) is not int or not 0 < max_records <= CONTROL_INT_MAX
                 or type(deadline_ms) is not int or deadline_ms <= 0 or type(flush) is not bool):
             raise DataflowError('INVALID_CONTRACT', 'Chunk step requires bounded records and deadline')
+        if any(callback is not None and not callable(callback)
+               for callback in (before_source_read, after_source_accept)):
+            raise DataflowError('INVALID_CONTRACT', 'Source admission requires callable original worker hooks')
         if self._unsent:
             return 'chunk', self._ready[self._unsent.pop(0)][0], 0
         if self._source_eof:
@@ -292,6 +296,12 @@ class SourceChunkReader:
             if self.services.clock_ms() >= deadline_ms:
                 return 'pending', None, 1
             self.services.check_stop()
+            if before_source_read is not None:
+                admitted = before_source_read()
+                if type(admitted) is not bool:
+                    raise DataflowError('INVALID_CONTRACT', 'Source admission must return an exact boolean')
+                if not admitted:
+                    return 'pending', None, 1
             poll = self.reader.next_record()
             if poll.status == 'pending':
                 return 'pending', None, poll.retry_after_ms
@@ -320,6 +330,12 @@ class SourceChunkReader:
                 self._blocks.append_parts(record, parts, size=size)
             self._rows += 1
             self._bytes += size
+            if after_source_accept is not None:
+                # The original Record is the source charge. Durable framing
+                # has different bytes and cannot substitute for that fact.
+                # A failed accounting callback stops this work; it does not
+                # undo the accepted material or refund its original owner.
+                after_source_accept(record)
             self.reader.acknowledge_output()
             if self.reader._eoi or self._rows == self.policy.max_rows:
                 return 'chunk', self._seal(), 0
