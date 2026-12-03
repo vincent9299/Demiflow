@@ -1276,7 +1276,20 @@ class WorkerGraphRunner:
             # paid-call views. Inheriting the producer context would charge
             # and bind this callback to the wrong physical/work owner.
             with self.e._frame_workspace.business_scope():
-                self._direct_context.copy().run(self._receive_delivery, payload, prefetched=block)
+                context = self._direct_context.copy()
+                context.run(self._start_delivery, payload, prefetched=block)
+                context.run(self._advance_delivery, max_records=1,
+                            deadline=time.monotonic() + 0.05)
+                owner = self._active_delivery
+                if owner is not None and owner.borrowed is None:
+                    # The quantum expired before the original iterator began.
+                    # No release callback or admission was installed; return
+                    # this same offer to 11's existing queue fallback.
+                    owner.close()
+                    self._active_delivery = None
+                    self._active_input_values = ()
+                    self._frame_metadata_bytes = None
+                    return False
                 from demiflow.execution.contracts.record_codec import admit_workspace
                 self._frame_call(admit_workspace, 0, self.bounds)
             return True
@@ -4174,6 +4187,13 @@ class WorkerGraphRunner:
         # output-budget/collision validation, before this original EOI appears.
         self._finish_node(occurrence)
 
+    def _finish_output_handoff(self, owner, occurrence, record, kernel):
+        owner.retain(record)
+        yield from self._output_steps(occurrence, record)
+        if self._park_requested and kernel.finish_replayable:
+            self._park_finish_pending = self._park_can_output(occurrence)
+        return 1
+
     def _advance_regions(self, *, max_records, deadline_ms, drain_only=False, _deadline=None):
         processed = 0
         deadline = time.monotonic() + deadline_ms / 1000 if _deadline is None else _deadline
@@ -4215,6 +4235,7 @@ class WorkerGraphRunner:
                     record = next(iterator)
                 except StopIteration:
                     self._leave_node(previous)
+                    iterator.close()
                     self._active_finishes.pop(key)
                     for member in region.plan.occurrences:
                         for edge in self._incoming.get(member, ()):
@@ -4225,14 +4246,16 @@ class WorkerGraphRunner:
                     self._leave_node(previous)
                     raise
                 try:
-                    self._output(occurrence, record)
+                    self._start_input_handoff(iterator, occurrence,
+                        lambda owner: self._finish_output_handoff(owner, occurrence, record, kernel))
+                    processed += self._advance_input_handoff(max_records=max_records-processed,
+                        deadline=deadline)
                 finally:
                     self._leave_node(previous)
-                processed += 1
+                if self._active_input_handoff is not None:
+                    return processed
                 if occurrence in self._finished:
                     break  # The actual downstream stop closed this iterator.
-                if self._park_requested and kernel.finish_replayable:
-                    self._park_finish_pending = self._park_can_output(occurrence)
                 if processed >= max_records or time.monotonic() >= deadline:
                     return processed
         return processed
@@ -4253,7 +4276,8 @@ class WorkerGraphRunner:
             return processed
         processed += self._advance_regions(max_records=max_records - processed,
             deadline_ms=deadline_ms, drain_only=drain_only, _deadline=deadline)
-        if processed >= max_records or time.monotonic() >= deadline:
+        if (getattr(self, '_active_input_handoff', None) is not None
+                or processed >= max_records or time.monotonic() >= deadline):
             return processed
         outputs = processed
         # Graph membership bounds this state. A completed node may close its
@@ -4317,19 +4341,23 @@ class WorkerGraphRunner:
                             out = next(iterator)
                         except StopIteration:
                             self._leave_node(previous)
+                            iterator.close()
                             self._active_finishes.pop(edge.edge_id)
                         except BaseException:
                             self._leave_node(previous)
                             raise
                         else:
                             try:
-                                self._output(occurrence, out)
+                                self._start_input_handoff(iterator, occurrence,
+                                    lambda owner: self._finish_output_handoff(owner, occurrence, out, kernel))
+                                count = self._advance_input_handoff(max_records=max_records-processed,
+                                    deadline=deadline)
                             finally:
                                 self._leave_node(previous)
-                            if self._park_requested and kernel.finish_replayable:
-                                self._park_finish_pending = self._park_can_output(occurrence)
-                            processed += 1
-                            outputs += 1
+                            processed += count
+                            outputs += count
+                            if self._active_input_handoff is not None:
+                                return processed
                             advanced = True
                             if outputs >= max_records or time.monotonic() >= deadline:
                                 return processed
@@ -4747,6 +4775,9 @@ class WorkerGraphRunner:
         # dependencies until its actual close succeeds, while other roots can
         # retire independently. Successful iterators are never closed twice.
         for key, iterator in tuple(self._active_finishes.items()):
+            handoff = getattr(self, '_active_input_handoff', None)
+            if handoff is not None and handoff.reader is iterator:
+                continue
             if close(iterator):
                 del self._active_finishes[key]
         for name in ('_fixed_key_exclusion',):

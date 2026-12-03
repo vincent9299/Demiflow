@@ -60,17 +60,27 @@ def test_original_region_generator_survives_expired_quantum_without_lost_rows(mo
     runner._enter_node = lambda occurrence: None
     runner._leave_node = lambda previous: None
     runner._finish_node = runner._finished.add
+    runner.e = NS()
+    runner.services, runner.bounds = kernel._services, kernel._services.bounds
+    runner._frame_call = lambda function, *args, **kw: function(*args, **kw)
+    from test_module_09_input_quantum import bind_original_handoff
+    bind_original_handoff(runner)
     rows = []
     def output(occurrence, record):
         rows.append(record.inline['value'])
         now[0] += .02
-    runner._output = output
+        yield 1
+    runner._output_steps = output
     try:
         for expected in range(1, 4):
             assert runner._advance_regions(max_records=3, deadline_ms=5) == 1
             assert rows == list(range(expected))
             assert runner._active_finishes['region'] is iterator
             assert not runner._finished
+            owner = runner._active_input_handoff
+            assert owner.reader is iterator and owner.record is not None
+            assert runner._advance_input_handoff(max_records=1, deadline=now[0]+1) == 1
+            assert owner.closed and not runner._finished
         assert runner._advance_regions(max_records=3, deadline_ms=5) == 0
         assert not runner._active_finishes and kernel._occurrence in runner._finished
     finally:
@@ -96,3 +106,55 @@ def test_port_and_node_eoi_each_consume_the_same_record_quantum(monkeypatch):
     assert runner._finished_ports == {'edge'} and not runner._finished
     assert runner._advance_input_completions(max_records=1, deadline_ms=5) == 1
     assert runner._finished == {'terminal'}
+
+
+def test_finite_port_eoi_waits_for_every_original_output_handoff():
+    import time
+    from demiflow.execution.kernels.operator import OperatorKernel
+    from test_runtime_v3_k import InputPort, services, spec, rec
+    from test_module_09_input_quantum import bind_original_handoff
+    kernel = OperatorKernel(spec('RepartitionOp', {'occurrence_id': 'c'*64},
+        inputs=[InputPort('main', 'finite_complete')]), services=services(), partition_id='p0')
+    kernel.start()
+    for index in range(2):
+        assert list(kernel.push('main', rec({'value': index}, sequence=index))) == []
+    occurrence = kernel._occurrence
+    runner = WorkerGraphRunner.__new__(WorkerGraphRunner)
+    runner.e = NS(_node_specs={occurrence: NS(kind='transform')}, _kernels={(occurrence, 'p0'): kernel})
+    runner.services, runner.bounds, runner.partition = kernel._services, kernel._services.bounds, 'p0'
+    runner._frame_call = lambda function, *args, **kw: function(*args, **kw)
+    runner._work_binding = (NS(work_id='original', chunk=None), 3)
+    bind_original_handoff(runner)
+    runner._finite_input = NS(step=lambda **kw: 0)
+    runner._relational_regions, runner._region_members, runner._exchange = {}, set(), {}
+    runner._incoming = {occurrence: (NS(edge_id='edge', input_port='main', producer='upstream'),)}
+    runner._active_finishes = {}
+    runner._finished, runner._finished_ports, runner._chunk_closed_ports = set(), set(), set()
+    runner._finished_inputs = {('edge', 'p0')}
+    runner._paused = runner._park_requested = runner._park_mode = False
+    runner._cut = None
+    runner._finish_node = runner._finished.add
+    rows = []
+    def output(occ, record):
+        assert occ == occurrence
+        rows.append(record.inline['value'])
+        yield 1
+        yield 1
+    runner._output_steps = output
+    try:
+        for expected in range(2):
+            assert runner._advance_input_completions(max_records=1, deadline_ms=1000) == 1
+            owner = runner._active_input_handoff
+            assert owner.reader is runner._active_finishes['edge']
+            assert rows == list(range(expected+1))
+            for _ in range(2):
+                assert not runner._finished_ports and not runner._finished
+                assert runner._advance_input_handoff(max_records=1, deadline=time.monotonic()+1) == 1
+            assert owner.closed and runner._active_input_handoff is None
+        assert runner._advance_input_completions(max_records=1, deadline_ms=1000) == 1
+        assert runner._finished_ports == {'edge'} and not runner._finished
+        assert not runner._active_finishes
+        assert runner._advance_input_completions(max_records=1, deadline_ms=1000) == 1
+        assert runner._finished == {occurrence}
+    finally:
+        kernel.close()
