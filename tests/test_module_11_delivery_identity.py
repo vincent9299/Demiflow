@@ -128,6 +128,11 @@ def test_park_proof_validates_every_item_before_changing_any_fact(original):
         exchange.prove_parked(identity('cut'), 'p', {'durable_deliveries': {first['delivery_id']: first}})
     assert exchange.parked_snapshot() == before
     assert set(exchange._inflight) == set(before)
+    with pytest.raises(DataflowError, match='another original channel'):
+        exchange.prove_parked(identity('cut'), 'c', {'consumed_deliveries': {
+            first['delivery_id']: spec.channel_id, second['delivery_id']: 'foreign'}})
+    assert exchange.parked_snapshot() == before
+    assert set(exchange._inflight) == set(before)
 
 
 def test_credit_notification_keeps_cut_evidence_and_never_targets_a_rebound_work(original):

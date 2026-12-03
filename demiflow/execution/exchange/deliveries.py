@@ -825,8 +825,12 @@ class DeliveryExchange:
                 yield target
 
     def _park_updates(self, cut_id, partition, frontier):
+        from collections.abc import Mapping
         published = frontier.get('durable_deliveries', {})
-        consumed = set(frontier.get('consumed_deliveries', ()))
+        consumed = frontier.get('consumed_deliveries', {})
+        if (not isinstance(published, Mapping) or not isinstance(consumed, Mapping)
+                or max(len(published), len(consumed)) > self._bounds.max_pending_events):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Park proof exceeds its original delivery fact window')
         updates = []
         for key, entry in self._parked.items():
             payload = entry['payload']
@@ -842,6 +846,8 @@ class DeliveryExchange:
                 updates.append((key, update))
                 continue
             if key in consumed:
+                if consumed[key] != self._edges[payload['edge_id']].channel_id:
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Park consumption belongs to another original channel')
                 update.update(consumed=True, consumer_cut=cut_id)
             elif entry['consumed'] and entry['consumer_cut'] is None:
                 raise DataflowError('CORRUPT_ARTIFACT', 'consumer ACK has no matching input frontier')
