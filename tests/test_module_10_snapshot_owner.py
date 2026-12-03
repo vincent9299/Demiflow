@@ -1,12 +1,14 @@
 """Pending capability never executes user getters or accepts a lookalike owner."""
 from types import SimpleNamespace
 
+import pytest
+
 from demiflow.execution.operator_bindings.state import snapshot_ready
 
 
-def spec():
+def spec(mode='none'):
     return SimpleNamespace(configuration={'execution_contract': {
-        'pending_image': {'snapshot_pending': True}}})
+        'snapshot_mode': mode, 'pending_image': {'snapshot_pending': True}}})
 
 
 def test_arbitrary_owner_properties_are_not_snapshot_probes():
@@ -36,3 +38,19 @@ def test_only_original_exact_embedding_recovery_can_supply_row_local_fact():
     assert not snapshot_ready(owner, spec=spec(), pending=True)
     owner._native_recovery = SimpleNamespace(actor=owner, row_local=True)
     assert not snapshot_ready(owner, spec=spec(), pending=True)
+
+
+@pytest.mark.parametrize('mode', ['versioned', 'unsupported'])
+@pytest.mark.parametrize('pending', [False, True])
+def test_unavailable_snapshot_mode_is_an_explicit_recovery_restriction(mode, pending):
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    with pytest.raises(DataflowError) as caught:
+        snapshot_ready(object(), spec=spec(mode), pending=pending)
+    assert caught.value.code == 'UNSUPPORTED_CAPABILITY'
+
+
+def test_quiescent_requires_real_drain_and_none_does_not_claim_input_membership():
+    assert not snapshot_ready(object(), spec=spec('quiescent'), pending=True)
+    assert snapshot_ready(object(), spec=spec('quiescent'), pending=False)
+    value = SimpleNamespace(configuration={'execution_contract': {'snapshot_mode': 'none'}})
+    assert snapshot_ready(object(), spec=value, pending=True)

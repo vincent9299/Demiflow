@@ -14,11 +14,24 @@ def snapshot_ready(state_owner, *, spec, pending=False):
     the existing trusted row-local recovery adapter; arbitrary mutable owners
     must drain. This query never calls a business snapshot hook or performs I/O.
     """
+    facts = spec.configuration.get('execution_contract', {})
+    mode = facts.get('snapshot_mode')
+    if mode in {'versioned', 'unsupported'}:
+        raise DataflowError('UNSUPPORTED_CAPABILITY',
+                           'Operator has no registered stable snapshot for ' + mode)
+    if mode not in {'none', 'quiescent'}:
+        raise DataflowError('INVALID_CONTRACT', 'Operator lacks its sealed snapshot mode')
     if not pending:
         return True
+    if mode == 'quiescent':
+        return False
     from .checkpoint import pending_image_capability
     fact = pending_image_capability(spec)
-    if fact is None or not fact['snapshot_pending']:
+    if fact is None:
+        # This proves semantic state only. The worker separately requires a
+        # complete original pending-input image before capturing active calls.
+        return True
+    if not fact['snapshot_pending']:
         return False
     if state_owner is None:
         return True  # An unused slot has no live mutable semantic owner.
@@ -72,7 +85,9 @@ def freeze_state(state_owner, *, max_bytes, occurrence, resolve,
     if policy.mode == 'auto_json':
         return {'mode': 'plain_json', 'value': snapshot_auto_state(
             state_owner, max_bytes=max_bytes, occurrence=occurrence)}
-    return {'mode': 'nonrecoverable', 'reason': policy.reason or 'state adapter missing'}
+    reason = policy.reason or 'state adapter missing'
+    mark_restriction(reason)
+    return {'mode': 'nonrecoverable', 'reason': reason}
 
 
 def validate_state_image(state_owner, state, *, spec, progressed):
