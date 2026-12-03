@@ -20,12 +20,14 @@ _PACKING_KEYS = frozenset({'batch_size', 'max_batch', 'concurrency', 'queue_dept
 class _EffectTransport:
     """Typed driver RPC adapter over the native effect ledger (no second ledger)."""
 
-    def __init__(self, port: WorkerJournalPort, actor_id: str, bounds: Bounds) -> None:
+    def __init__(self, port: WorkerJournalPort, actor_id: str, bounds: Bounds, *, check_active) -> None:
         self._port = port
         self._actor_id = actor_id
         self._bounds = bounds
+        self._check_active = check_active
 
     def _check(self, command: EffectCommand):
+        self._check_active()
         if command.actor_id != self._actor_id:
             raise DataflowError('INVALID_CONTRACT', 'Effect command actor mismatch')
         if not command.request_digest:
@@ -36,6 +38,7 @@ class _EffectTransport:
         reply = self._port.effect(command)
         if reply.operation_id != command.operation_id:
             raise DataflowError('INTERNAL_PROTOCOL', 'Effect reply operation_id mismatch')
+        self._check_active()
         return reply
 
     def lookup(self, command: EffectCommand) -> EffectReply:
@@ -47,8 +50,8 @@ class _EffectTransport:
         return self._send(command)
 
 
-def make_effect_transport(port: WorkerJournalPort, *, actor_id: str, bounds: Bounds) -> NativeEffectTransport:
-    return _EffectTransport(port, actor_id, bounds)
+def make_effect_transport(port: WorkerJournalPort, *, actor_id: str, bounds: Bounds, check_active) -> NativeEffectTransport:
+    return _EffectTransport(port, actor_id, bounds, check_active=check_active)
 
 
 def embedding_cache_key(record_id: str, *, model_digest: str, payload_digest: str,
@@ -101,7 +104,8 @@ def bind_model_services(instance: CallableInstance, spec: KernelSpec, *, service
     elif kind == 'agent':
         journal.bind_agent_adapter(instance, services=services, node_id=node_id)
     elif kind == 'fetch':
-        instance._effect_transport = make_effect_transport(services.journal, actor_id=node_id, bounds=services.bounds)
+        instance._effect_transport = make_effect_transport(services.journal, actor_id=node_id, bounds=services.bounds,
+            check_active=services.check_stop)
     else:
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Unknown model kernel kind: ' + str(kind))
     from .request_diagnostics import bind_model_diagnostics

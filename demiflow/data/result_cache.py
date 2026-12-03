@@ -160,9 +160,17 @@ class CacheCall:
                 or any(c not in '0123456789abcdef' for c in program_digest)):
             raise ValueError('Cache requires an authenticated program digest')
         if model_identity is not None:
-            # Managed models get an explicit closed identity in their adapter;
-            # unproven arbitrary service dictionaries never authorize cache reuse.
-            raise ValueError('Managed model result caching requires a proven model identity adapter')
+            if (not isinstance(model_identity, Mapping)
+                    or set(model_identity) != {'manifest_digest', 'step', 'predictor_digest'}
+                    or type(model_identity['step']) is not int or not 1 <= model_identity['step'] < 2**63
+                    or any(type(model_identity[key]) is not str or len(model_identity[key]) != 64
+                        or any(c not in '0123456789abcdef' for c in model_identity[key])
+                        for key in ('manifest_digest', 'predictor_digest'))):
+                raise ValueError('Cache model identity requires fixed manifest, step and predictor digests')
+            # Keep an immutable closed projection. Runtime paths, assignment
+            # epochs and mutable caller dictionaries cannot change a cache key.
+            model_identity = ('fixed-model-v1', model_identity['manifest_digest'],
+                              model_identity['step'], model_identity['predictor_digest'])
         identity = (program_digest, model_identity)
         if hasattr(self, '_program_identity') and self._program_identity != identity:
             raise ValueError('Cached callable program identity differs')
