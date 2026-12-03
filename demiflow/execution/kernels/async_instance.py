@@ -69,23 +69,45 @@ class _AsyncWorkPool(concurrent.futures.ThreadPoolExecutor):
         release = owner.completion.hold() if owner is not None and owner.completion is not None else None
         if owner is None:
             owner = _SERVICE_WORK.get()
-        try:
-            future = super().submit(copy_context().run, fn, *args, **kwargs)
-        except BaseException:
-            if release is not None:
-                release()
-            raise
-        from ...resources.capacity import track_owned_thread
-        for thread in tuple(self._threads):
-            track_owned_thread(thread)
+        # ThreadPoolExecutor can enqueue work and then fail to start a thread.
+        # Register the original completion first, so that failure can cancel
+        # an unstarted callback without releasing a callback already running.
+        future = concurrent.futures.Future()
+        pending = [copy_context(), fn, args, kwargs]
         with self._active_lock:
             self._active[future] = owner
         def done(completed):
+            # A cancelled queue item must no longer retain the old input or
+            # work Context while waiting for a physical pool thread to dequeue.
+            pending.clear()
             with self._active_lock:
                 self._active.pop(completed, None)
         future.add_done_callback(done)
         if release is not None:
             future.add_done_callback(release)
+        def run():
+            if not future.set_running_or_notify_cancel():
+                return
+            try:
+                context, function, positional, keywords = pending
+                result = context.run(function, *positional, **keywords)
+            except BaseException as error:
+                future.set_exception(error)
+            else:
+                future.set_result(result)
+        from ...resources.capacity import track_owned_thread
+        try:
+            super().submit(run)
+        except BaseException as primary:
+            future.cancel()  # A real running callback keeps its original hold.
+            for thread in tuple(self._threads):
+                try:
+                    track_owned_thread(thread)
+                except BaseException as error:
+                    primary.add_note(f'Original async thread registration failed: {error!r}')
+            raise
+        for thread in tuple(self._threads):
+            track_owned_thread(thread)
         return future
 
     def pending_for(self, owner):
