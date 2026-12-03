@@ -785,6 +785,8 @@ class DataflowExecution:
                         exchanges=physical.exchanges, splits=physical.splits,
                         policy=physical.policy, bounds=physical.bounds)
                     if windows is not None and work.stage_id in windows:
+                        if residency is not None:
+                            residency.reserve_retained((work.work_id, contribution.cut_id, prefix['outputs']))
                         self._restored_window_frontiers[work.work_id] = (contribution.cut_id, prefix['outputs'])
                     elif prefix['outputs']:
                         raise DataflowError('FENCED', 'Restored output occupancy has no original bounded work window')
@@ -1313,7 +1315,8 @@ class DataflowExecution:
                 self._set_result(self._restore_image)
                 return
             from demiflow.execution.contracts.dataflow import RECOVERY_IMAGE_SCHEMA
-            if self._restore_image.schema not in (RECOVERY_IMAGE_SCHEMA, 'demiflow.dataflow_recovery_image.v6'):
+            if self._restore_image.schema not in (RECOVERY_IMAGE_SCHEMA,
+                    'demiflow.dataflow_recovery_image.v6', 'demiflow.dataflow_recovery_image.v7'):
                 raise DataflowError('INCOMPATIBLE_HISTORY',
                     'Continuing this action needs original logical work recovery evidence. Start a new run.')
             restore_node_metrics(self, self._restore_image)
@@ -1345,6 +1348,13 @@ class DataflowExecution:
                     parts |= member_partitions(self._physical, residency, 'active')
                 retired_ids = set(participant_ids(self._physical, parts))
             for contribution in self._restore_image.contributions:
+                if (contribution.completion_ref is not None
+                        and self._restore_image.completed_work.get(contribution.work_id)
+                            == contribution.completion_ref):
+                    # A v7 natural completion can retain actual operator state
+                    # as evidence. Its work is already complete, so this state
+                    # is never hydrated or required to resume an actor.
+                    continue
                 # Older iterator-close cuts can mark the terminal's input
                 # closed while a finite kernel still has an unproduced suffix.
                 # This is not evidence of satisfying the declared action: the
@@ -2732,7 +2742,7 @@ class DataflowExecution:
             channel_producer_completions, read_completion_frontiers, read_cut_output_stops,
         )
         image = self._restore_image
-        if image is None or image.schema != RECOVERY_IMAGE_SCHEMA:
+        if image is None or image.schema not in (RECOVERY_IMAGE_SCHEMA, 'demiflow.dataflow_recovery_image.v7'):
             return
         remaining = self._bounds.max_state_bytes
         specs = {item.channel_id: item for item in self._physical.exchanges}
@@ -2846,7 +2856,8 @@ class DataflowExecution:
                 self._send_completion_accepted(work.work_id)
             return
         if (len(self._pending_completions) >= self._bounds.max_partitions
-                or sum(item['ref'].size_bytes for item in self._pending_completions.values())
+                or sum(item['ref'].size_bytes for item in self._pending_completions.values()
+                       if type(item['ref']) is ArtifactRef)
                     + ref.size_bytes > self._bounds.max_state_bytes):
             raise DataflowError('BUDGET_EXCEEDED', 'Pending work completions exceed the original metadata budget')
         residency = getattr(self, '_control_residency', None)

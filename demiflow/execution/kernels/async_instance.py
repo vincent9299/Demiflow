@@ -162,8 +162,9 @@ class AsyncInstance:
         Kernel construction retains this instance before invoking this method,
         so a partially failed binding still has the same physical close path.
         """
-        if self.resources is not None or self._started or self._closed:
-            raise DataflowError('FENCED', 'Explicit resources require their original vacant instance')
+        if (self.resources is not None or self._closed or not self._work_open
+                or self._shared is not None or self._stopping.is_set()):
+            raise DataflowError('FENCED', 'Explicit resources require their original vacant resource binding')
         self.resources = resources
         self._resources_closed = False
         methods = ('bind_tasks', 'astart', 'aclose')
@@ -359,7 +360,7 @@ class AsyncInstance:
 
     def start(self):
         if self._shared is not None:
-            return self._shared.base.start()
+            return self._shared.start()
         if self._closed or self._stopping.is_set():
             raise DataflowError("INVALID_CONTRACT", "cannot start a closed operator")
         if self._started:

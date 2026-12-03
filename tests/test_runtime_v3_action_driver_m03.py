@@ -198,6 +198,103 @@ def test_restored_metric_and_credit_frontiers_stay_on_original_control_hold():
     assert budget.usage()['control'] == 0
 
 
+def _completed_whole_fixture():
+    from dataclasses import replace
+    from demiflow.execution.contracts.dataflow import ArtifactRef, PhysicalDataflow, ResidencyPlan
+    from demiflow.execution.contracts.dataflow_codec import compute_physical_digest
+    from demiflow.execution.contracts.recovery_contract import identity
+    from demiflow.planning.dataflow_policy import resolve_runtime_policy
+    from test_runtime_v3_x import make_bounds
+    from test_whole_channel_completion import _stage, _completion
+
+    bounds = make_bounds()
+    policy, _ = resolve_runtime_policy({}, {}, provider='local')
+    physical = PhysicalDataflow(schema='demiflow.physical_dataflow.v3', dag_id=identity('dag'),
+        plan_id=identity('plan'), plan_revision=1, stages=(_stage('p1'),), exchanges=(),
+        residency=ResidencyPlan((), 0, 0, 0), scopes=(), sources=(), splits=(), policy=policy,
+        bounds=bounds, recovery='checkpoint', limitations=(),
+        constants_ref=ArtifactRef(identity('constants'), 2, 'store', 'constants', 'application/json'))
+    physical = replace(physical, plan_id=compute_physical_digest(physical))
+    return _completion(physical, {}), physical
+
+
+@pytest.mark.parametrize('schema', ['demiflow.dataflow_recovery_image.v5', 'demiflow.dataflow_recovery_image.v7'])
+def test_completed_channel_restore_consumes_original_whole_work_in_new_image(schema):
+    from demiflow.execution.contracts.dataflow import ArtifactRef
+    from demiflow.execution.contracts.dataflow_codec import encode_wire
+    from demiflow.execution.contracts.recovery_contract import identity
+    value, physical = _completed_whole_fixture()
+    bounds = physical.bounds
+    raw = encode_wire(value, type_name='WorkCompletion', bounds=bounds)
+    ref = ArtifactRef(identity('original-completion'), len(raw), 'store', 'completion',
+        'application/vnd.demiflow.work_completion.v1')
+    reads = []
+
+    def read(original, *, max_bytes):
+        assert original == ref and len(raw) <= max_bytes
+        reads.append(original)
+        return iter((raw,))
+
+    execution = object.__new__(driver.DataflowExecution)
+    execution._bounds, execution._store = bounds, SimpleNamespace(read=read)
+    execution._control_residency = None
+    execution._physical = physical
+    execution._exchange = SimpleNamespace()
+    execution._completed_frontier_coordinates = {}
+    # This is the coordinator's authenticated image boundary, not a v7 codec
+    # test: the exact newer 13/16 providers are combined in the root candidate.
+    execution._restore_image = SimpleNamespace(schema=schema,
+        completed_work={value.work_id: ref}, contributions=(), material_roots=())
+    execution._restore_completed_channels()
+    assert reads == [ref]
+    assert execution._completed_frontier_coordinates[value.work_id] == (ref, value.stage_id, value.partition_id)
+    execution._restore_image.completed_work = {identity('other-work'): ref}
+    with pytest.raises(DataflowError, match='original acknowledged work'):
+        execution._restore_completed_channels()
+
+
+def test_whole_completion_can_share_original_pending_map_with_inline_chunk():
+    from demiflow.execution.contracts.dataflow import ArtifactRef, PartitionWork
+    from demiflow.execution.contracts.dataflow_codec import encode_wire
+    from demiflow.execution.contracts.recovery_contract import identity
+    value, physical = _completed_whole_fixture()
+    bounds = physical.bounds
+    work = PartitionWork('demiflow.partition_work.v1', value.work_id, value.stage_id,
+        value.partition_id, (), ())
+    raw = encode_wire(value, type_name='WorkCompletion', bounds=bounds)
+    ref = ArtifactRef(identity('completion'), len(raw), 'store', 'completion',
+        'application/vnd.demiflow.work_completion.v1')
+    holds, accepted = [], []
+
+    def retain(original, *, owner):
+        holds.append((original, owner))
+        return SimpleNamespace(present=True, charged_bytes=0)
+
+    execution = object.__new__(driver.DataflowExecution)
+    execution._bounds, execution._control_residency = bounds, None
+    execution._works = {work.work_id: work}
+    execution._chunk_domains = {}
+    execution._phase_work_assignments = {work.work_id: (value.allocation_id, value.boot_id, value.assignment_epoch)}
+    execution._done, execution._idle = {value.allocation_id}, set()
+    inline = {'ref': identity('original-inline-completion')}
+    execution._pending_completions = {'original-other-domain': inline}
+    execution._run_id, execution._attempt, execution._fence = lambda: value.run_id, lambda: value.attempt, lambda: value.fence
+    execution._action = SimpleNamespace(action_id=value.action_id)
+    execution._physical = physical
+    execution._endpoints = {value.allocation_id: SimpleNamespace(_assignment=SimpleNamespace(source_splits=()))}
+    execution._store = SimpleNamespace(read=lambda original, **kw: iter((raw,)), retain_closure=retain)
+    execution._cut = None
+    execution._send_completion_accepted = accepted.append
+    event = SimpleNamespace(work_id=work.work_id, allocation_id=value.allocation_id,
+        boot_id=value.boot_id, assignment_epoch=value.assignment_epoch, payload_ref=ref)
+    execution._accept_work_completion(event)
+    execution._accept_work_completion(event)
+    assert execution._pending_completions['original-other-domain'] is inline
+    assert execution._pending_completions[work.work_id]['completion'] == value
+    assert len(holds) == 1 and holds[0][0] == ref
+    assert accepted == [work.work_id, work.work_id]
+
+
 def test_unknown_exit_retains_original_endpoints_and_control_service():
     execution = object.__new__(driver.DataflowExecution)
     endpoint = object()

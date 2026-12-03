@@ -254,3 +254,53 @@ def test_partial_private_construction_retains_original_resources_for_retry(monke
     assert resources.closes == 2 and kernel._closed and held._closed
     assert events == (['detach', 'actor-close'] if failure_stage == 'work_bind' else []) + [
         'resource-close', 'resource-close']
+
+
+@pytest.mark.parametrize('failure_stage', ['resource_bind', 'work_bind'])
+def test_partial_shared_member_keeps_other_member_and_original_resource_owner(monkeypatch, failure_stage):
+    from demiflow.execution.kernels.shared import SharedActor
+    from demiflow.execution.operator_bindings import work
+    primary, events = ValueError('original shared member failed'), []
+    class Actor:
+        def __call__(self, row):
+            return row
+        async def aclose(self):
+            events.append('actor-close')
+    class Resources:
+        closes = 0
+        def bind_tasks(self, *, create_task):
+            self.create_task = create_task
+            if failure_stage == 'resource_bind':
+                raise primary
+        async def astart(self):
+            pytest.fail('failed shared member started resources')
+        async def aclose(self):
+            self.closes += 1
+            events.append('resource-close')
+            if self.closes == 1:
+                raise RuntimeError('shared resource still held')
+    actor, resources = Actor(), Resources()
+    kernel = kernel_for(actor)
+    occurrence = kernel._occurrence
+    from test_chunk_contract import work as original_work
+    kernel._services.work = original_work()
+    kernel._services.assignment_epoch = 3
+    shared = SharedActor({'members': (occurrence, 'other'), 'owner': occurrence, 'state_owner': occurrence}, actor)
+    other = shared.acquire('other', actor, kernel._services, timeout=None, await_calls=True, lifecycle=None)
+    other.start()
+    kernel._shared_actor = shared
+    monkeypatch.setattr(work, 'bind_explicit_resources', lambda declaration, **kw: (declaration, resources))
+    def bind(*a, **kw):
+        raise primary
+    monkeypatch.setattr(work, 'bind_work', bind)
+    with pytest.raises(ValueError) as caught:
+        kernel.start()
+    assert caught.value is primary and shared.active == {'other'}
+    assert not shared.base._closed and not events
+    assert resources in shared.base.resources.members
+    with pytest.raises(BaseExceptionGroup, match='physically closed'):
+        other.close()
+    assert not other._closed and not shared.base._closed
+    other.close()
+    assert other._closed and shared.base._closed
+    assert events == ['actor-close', 'resource-close', 'resource-close']

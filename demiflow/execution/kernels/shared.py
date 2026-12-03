@@ -15,6 +15,7 @@ class _SharedResources:
     """
     def __init__(self):
         self.members = []
+        self.closed = set()
         self.started = 0
         self.create_task = None
 
@@ -37,10 +38,14 @@ class _SharedResources:
     async def aclose(self):
         failures = []
         for resources in reversed(self.members):
+            if id(resources) in self.closed:
+                continue
             try:
                 await resources.aclose()
             except BaseException as error:
                 failures.append(error)
+            else:
+                self.closed.add(id(resources))
         if failures:
             raise BaseExceptionGroup('Shared actor resources have not physically closed', failures)
 
@@ -55,7 +60,7 @@ class SharedActor:
         self.restored = set()
         self._resources = None
 
-    def acquire(self, occurrence, target, services, *, timeout, await_calls, lifecycle, resources=None):
+    def acquire(self, occurrence, target, services, *, timeout, await_calls, lifecycle, resources=None, retain=None):
         from demiflow.execution.kernels.async_instance import AsyncInstance
         if occurrence not in self.binding['members'] or occurrence in self.active:
             raise DataflowError('INVALID_CONTRACT', 'Shared actor occurrence is absent or acquired twice')
@@ -67,28 +72,31 @@ class SharedActor:
             self.base.check_lifecycle()
             if self.base._closed or self.base._stopping.is_set():
                 raise DataflowError('FENCED', 'Shared actor original owner has already exited')
-        if resources is not None:
-            if self._resources is None:
-                self._resources = _SharedResources()
-            self._resources.add(resources)
         if self.base is None:
-            self.base = AsyncInstance(self.owner, services, owner=self.owner, lifecycle=lifecycle,
-                                      resources=self._resources)
-        elif resources is not None:
-            # A later occurrence can first declare resources. Attach them to
-            # the same existing loop and physical cleanup owner, not its view.
-            if self.base.resources is None:
-                self.base.resources = self._resources
-                self.base._resources_closed = False
-                self._resources.bind_tasks(create_task=self.base.create_service_task)
-            if self.base._started:
-                self.base.resolve(self._resources.astart())
-        self.active.add(occurrence)
+            self.base = AsyncInstance(self.owner, services, owner=self.owner, lifecycle=lifecycle)
         view = AsyncInstance(target, services, owner=self.owner, timeout=timeout, await_calls=await_calls)
         view._shared = self
         view._shared_occurrence = occurrence
         view._stopping = self.base._stopping
+        self.active.add(occurrence)
+        if retain is not None:
+            retain(view)
+        if resources is not None:
+            if self._resources is None:
+                self._resources = _SharedResources()
+                self.base.bind_resources(self._resources)
+            # The base and the occurrence's retained view both exist before
+            # any resource hook runs. A failed member cannot strand a resource
+            # or close another active occurrence's semantic owner.
+            self._resources.add(resources)
         return view
+
+    def start(self):
+        if self.base._started:
+            if self._resources is not None:
+                self.base.resolve(self._resources.astart())
+            return
+        self.base.start()
 
     def release(self, occurrence, *, deadline=None):
         self.active.discard(occurrence)
