@@ -19,6 +19,8 @@ class FrameWorkspace:
         self._business_depth = 0
         self._queued = 0
         self._generation = 0
+        self._save_active = False
+        self._save_retained_by = None
 
     def _used(self):
         return (max(self._business, self._business_peak) + sum(self._capture.values())
@@ -143,13 +145,37 @@ class FrameWorkspace:
                 self._wake('business')
 
     @contextmanager
-    def save_scope(self):
+    def save_scope(self, *, key=None, retained_roots=None):
         from demiflow.execution.contracts.record_codec import codec_workspace_scope
+        if retained_roots is not None and key is None:
+            raise DataflowError('INVALID_CONTRACT', 'Saving roots require their original capture identity')
+        with self._lock:
+            if self._save_active or self._save_retained_by is not None:
+                raise DataflowError('CAPACITY_PENDING', 'Original save resources have not exited')
+            self._save_active = True
         try:
             with codec_workspace_scope(lambda peak, retained, maximum: self.claim('save', peak, retained, maximum)):
                 yield
         finally:
+            pending = retained_roots is not None and retained_roots()
             with self._lock:
-                self._save_peak = 0
-                self._generation += 1
-            self._wake('save')
+                self._save_active = False
+                if pending:
+                    self._save_retained_by = key
+                else:
+                    self._save_peak = 0
+                    self._generation += 1
+            if not pending:
+                self._wake('save')
+
+    def release_save_roots(self, key):
+        """Return the original save peak only after its retained owners close."""
+        with self._lock:
+            if self._save_retained_by is None:
+                return
+            if self._save_active or self._save_retained_by != key:
+                raise DataflowError('FENCED', 'Save cleanup differs from its original capture')
+            self._save_peak = 0
+            self._save_retained_by = None
+            self._generation += 1
+        self._wake('save')

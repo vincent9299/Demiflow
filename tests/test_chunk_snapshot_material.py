@@ -14,11 +14,12 @@ from test_runtime_v3_artifact_accounting import store_fixture
 def handle_for(runner, store):
     def frame_call(function, *args, retained=0, _frame_retained=0, **kwargs):
         return function(*args, resident_bytes=runner.bounds.max_resident_bytes,
-                        retained=retained + max(0, _frame_retained), **kwargs)
-    return NS(work=runner.services.work,
+                        retained=retained + max(0, _frame_retained) + (1024 if handle.save_roots else 0), **kwargs)
+    handle = NS(work=runner.services.work, save_roots=[], workspace=None,
         services=NS(store=store, bounds=runner.bounds, assignment=None, check_stop=lambda: None),
         physical=NS(policy=NS(store_id=store.store_id), exchanges=(), sources=(), splits=()), graph=NS(nodes=()),
         frame_call=frame_call, check_deadline=lambda: None)
+    return handle
 
 
 def advance_to_first_record(runner):

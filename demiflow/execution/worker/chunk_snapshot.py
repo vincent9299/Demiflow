@@ -5,10 +5,80 @@ store and complete frame bounds; neither operation invokes an algorithm,
 advances a business cursor, acknowledges a delivery or releases the domain W.
 """
 from dataclasses import dataclass, asdict, field
+from contextlib import contextmanager
 
 from demiflow.execution.contracts.dataflow import ArtifactRef, TransferBlock
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.record_codec import admit_workspace, metadata_bytes, frame_parts
+
+
+class _SaveRoots:
+    """Three bounded temporary owners in the original single save call."""
+    def __init__(self):
+        # Parts, input iterator, forest writer. No per-record history survives.
+        self.slots = [None, None, None]
+
+    def own(self, index, value):
+        if self.slots[index] is not None:
+            raise DataflowError('FENCED', 'Original save slot has not closed')
+        self.slots[index] = value
+        return value
+
+    def close_one(self, index):
+        value = self.slots[index]
+        if value is not None:
+            close = getattr(value, 'close', None)
+            if close is not None:
+                close()
+            self.slots[index] = None
+
+    def close(self):
+        failures = []
+        for index in range(len(self.slots)):
+            try:
+                self.close_one(index)
+            except BaseException as error:
+                failures.append(error)
+        if len(failures) == 1:
+            raise failures[0]
+        if failures:
+            raise BaseExceptionGroup('Original temporary save roots have not all closed', failures)
+
+
+def close_save_roots(handle):
+    roots = getattr(handle, 'save_roots', ())
+    # There is only one synchronous writer at a time. A failed one remains
+    # registered and prevents another temporary owner set from accumulating.
+    for owner in tuple(roots):
+        owner.close()
+        roots.remove(owner)
+    workspace = getattr(handle, 'workspace', None)
+    if workspace is not None:
+        workspace.release_save_roots(handle.command.capture_id)
+
+
+@contextmanager
+def save_owners(handle):
+    if handle.save_roots:
+        raise DataflowError('FENCED', 'Original temporary save cleanup is still pending')
+    # Fixed owner/list/slot metadata is admitted before constructing them.
+    # The same save peak stays charged if any actual resource fails to close.
+    handle.frame_call(admit_workspace, 1024, handle.services.bounds)
+    owner = _SaveRoots()
+    handle.save_roots.append(owner)
+    try:
+        yield owner
+    except BaseException as primary:
+        try:
+            owner.close()
+        except BaseException as cleanup:
+            primary.add_note(f'Original temporary save cleanup remains pending: {cleanup!r}')
+        else:
+            handle.save_roots.remove(owner)
+        raise
+    else:
+        owner.close()
+        handle.save_roots.remove(owner)
 
 
 def _close_holds(capture):
@@ -113,12 +183,12 @@ def save_records(records, *, rows, logical_bytes, handle, maximum_frame_bytes):
     """Save actual rows in the original forest writer and settle its real tail."""
     from demiflow.execution.storage.segments import RecordBlocks
     services, bounds = handle.services, handle.services.bounds
-    blocks = RecordBlocks(services.store, bounds, handle.work.partition_id,
-        assignment=services.assignment, check_stop=services.check_stop, partitioned=False,
-        frame_call=handle.frame_call, metadata_accounted=False, reconcile_tail=True)
-    count = logical = encoded = 0
-    iterator = iter(records)
-    try:
+    with save_owners(handle) as owner:
+        blocks = owner.own(2, RecordBlocks(services.store, bounds, handle.work.partition_id,
+            assignment=services.assignment, check_stop=services.check_stop, partitioned=False,
+            frame_call=handle.frame_call, metadata_accounted=False, reconcile_tail=True))
+        count = logical = encoded = 0
+        iterator = owner.own(1, iter(records))
         for record in iterator:
             handle.check_deadline()
             count += 1
@@ -126,13 +196,12 @@ def save_records(records, *, rows, logical_bytes, handle, maximum_frame_bytes):
             if count > rows or logical > logical_bytes:
                 raise DataflowError('CORRUPT_ARTIFACT', 'Captured chunk body exceeds its original declaration')
             size, parts = handle.frame_call(frame_parts, record, bounds, retained=blocks.retained_bytes)
-            try:
-                if encoded + size > maximum_frame_bytes:
-                    raise DataflowError('BUDGET_EXCEEDED', 'Captured chunk exceeds its sealed reliable frame bound')
-                blocks.append_parts(record, parts, size=size)
-                encoded += size
-            finally:
-                parts.close()
+            owner.own(0, parts)
+            if encoded + size > maximum_frame_bytes:
+                raise DataflowError('BUDGET_EXCEEDED', 'Captured chunk exceeds its sealed reliable frame bound')
+            blocks.append_parts(record, parts, size=size)
+            encoded += size
+            owner.close_one(0)
         record = None
         if (count, logical) != (rows, logical_bytes):
             raise DataflowError('CORRUPT_ARTIFACT', 'Captured chunk body omits original rows or bytes')
@@ -143,12 +212,6 @@ def save_records(records, *, rows, logical_bytes, handle, maximum_frame_bytes):
         if (actual_rows, actual_bytes) != (count, encoded):
             raise DataflowError('CORRUPT_ARTIFACT', 'Captured material differs from its actual forest')
         return ref, actual_rows, actual_bytes
-    finally:
-        record = None
-        close = getattr(iterator, 'close', None)
-        if close is not None:
-            close()
-        blocks.close()
 
 
 def persist_input(capture, *, handle):
@@ -193,17 +256,15 @@ def persist_output(capture, *, handle):
     else:
         from demiflow.execution.storage.block_capture import restore_record_blocks
         from demiflow.execution.storage.segments import RecordBlocks
-        blocks = restore_record_blocks(capture.blocks, services=handle.services,
-            frame_call=handle.frame_call, blocks_type=RecordBlocks)
-        try:
+        with save_owners(handle) as owner:
+            blocks = owner.own(2, restore_record_blocks(capture.blocks, services=handle.services,
+                frame_call=handle.frame_call, blocks_type=RecordBlocks))
             keys = blocks.prepare_blocks()
             if len(keys) != 1:
                 raise DataflowError('FENCED', 'Partial output changed its original independent layout')
             _, ref, rows, size = blocks.seal_block(keys[0])
             if (rows, size) != (capture.rows, capture.logical_bytes):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Partial output changed after its fixed boundary')
-        finally:
-            blocks.close()
     if rows != capture.rows or size > capture.maximum_frame_bytes:
         raise DataflowError('BUDGET_EXCEEDED', 'Saved output exceeded its original whole-work frame proof')
     return dict(root_ref=asdict(ref), rows=rows, encoded_bytes=size)

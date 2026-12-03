@@ -89,6 +89,7 @@ class SnapshotHandle:
     saved: dict = field(default_factory=dict, compare=False)  # Single saver-owned persistence progress.
     growth_holds: dict = field(default_factory=dict, compare=False)
     closed_roots: set = field(default_factory=set, compare=False)
+    save_roots: list = field(default_factory=list, compare=False, repr=False)
 
     @property
     def work_binding(self):
@@ -156,6 +157,10 @@ class SnapshotHandle:
             raise DataflowError('DEADLINE_EXCEEDED', 'Original checkpoint capture save deadline')
 
     def close_roots(self):
+        from .chunk_snapshot import close_save_roots
+        # A failed temporary iterator can still borrow these captured inputs.
+        # Close its actual owners before releasing any dependency root.
+        close_save_roots(self)
         failures = []
         roots = (self.chunk_input, self.chunk_output, self.chunk_retained,
                  *self.gaps, self.terminal_blocks, *(frozen for _, frozen in self.finite_blocks))
@@ -176,7 +181,8 @@ class SnapshotHandle:
     def frame_call(self, function, *args, retained=0, _frame_retained=0, **kwargs):
         self.check_deadline()
         return function(*args, resident_bytes=stage_resident_bytes(self.services.assignment),
-                        retained=self.retained_bytes + self.retained_control_bytes + retained + max(0, _frame_retained), **kwargs)
+                        retained=self.retained_bytes + self.retained_control_bytes + retained + max(0, _frame_retained)
+                        + (1024 if self.save_roots else 0), **kwargs)
 
 
 @dataclass(frozen=True)
@@ -810,6 +816,8 @@ def persist_snapshot(handle):
     from demiflow.execution.exchange.dataflow_channels import snapshot_channels
     from demiflow.execution.storage.segments import RecordBlocks
     from demiflow.execution.exchange.segments import seal_finite_blocks
+    from .chunk_snapshot import close_save_roots, save_owners
+    close_save_roots(handle)
     handle.check_deadline()
     services, command = handle.services, handle.command
     store, bounds = services.store, services.bounds
@@ -824,14 +832,12 @@ def persist_snapshot(handle):
             continue
         handle.check_deadline()
         handle.frame_call(admit_workspace, 2 * frozen.retained_bytes, bounds)
-        blocks = restore_record_blocks(frozen, services=services,
-            frame_call=handle.frame_call, blocks_type=RecordBlocks)
-        try:
+        with save_owners(handle) as owner:
+            blocks = owner.own(2, restore_record_blocks(frozen, services=services,
+                frame_call=handle.frame_call, blocks_type=RecordBlocks))
             ref, count = seal_finite_blocks(blocks)
             raw = document(dict(ref=artifact_reference_fields(ref), count=count, bytes=frozen.size))
             states[identity(['finite-spool', spec.channel_id])] = _put(store, raw, 'application/json')
-        finally:
-            blocks.close()
     sources = handle.saved.get('sources')
     if sources is None:
         from .chunk_snapshot import source_material_limit
@@ -909,6 +915,20 @@ def persist_snapshot(handle):
         local_boundary_ref=local_ref, chunk=handle.work.chunk)
 
 
+def _clear_error_stacks(failure):
+    """Drop temporary stacks, including nested cleanup failures, before refund."""
+    pending, seen = [failure], set()
+    while pending:
+        item = pending.pop()
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        item.__traceback__ = None
+        pending.extend(value for value in (item.__cause__, item.__context__) if value is not None)
+        if isinstance(item, BaseExceptionGroup):
+            pending.extend(item.exceptions)
+
+
 class CheckpointSaver:
     """One registered physical thread, one real save call, no executor/pool."""
     def __init__(self, wake):
@@ -949,24 +969,24 @@ class CheckpointSaver:
                 self._running = handle
             result = error = None
             from contextlib import nullcontext
-            scope = nullcontext() if handle.workspace is None else handle.workspace.save_scope()
-            with scope:
-                try:
-                    result = persist_snapshot(handle)
-                except BaseException as failure:
-                    # Clear every error stack before returning the temporary
-                    # memory claim. A chained traceback can still own buffers
-                    # after the real writer has left its finally blocks.
-                    error = failure
-                    pending, seen = [failure], set()
-                    while pending:
-                        item = pending.pop()
-                        if id(item) in seen:
-                            continue
-                        seen.add(id(item))
-                        item.__traceback__ = None
-                        pending.extend(value for value in (item.__cause__, item.__context__) if value is not None)
-                    del item, pending, seen
+            try:
+                from .chunk_snapshot import close_save_roots
+                close_save_roots(handle)
+                scope = (nullcontext() if handle.workspace is None else handle.workspace.save_scope(
+                    key=handle.command.capture_id, retained_roots=lambda: bool(handle.save_roots)))
+                with scope:
+                    try:
+                        result = persist_snapshot(handle)
+                    except BaseException as failure:
+                        # The stack can own temporary buffers even after their
+                        # writers closed. Clear it before save_scope refunds.
+                        error = failure
+                        _clear_error_stacks(error)
+            except BaseException as failure:
+                # Real temporary owners stay on the original handle. Stack
+                # removal cannot release their save peak or capture inputs.
+                error = failure
+                _clear_error_stacks(error)
             with self._condition:
                 self._running = None
                 self._completed = handle, result, error

@@ -1300,7 +1300,7 @@ class DataflowWorkerExecutor:
         if finished is not None:
             handle, contribution, error = finished
             if error is not None:
-                if getattr(error, 'code', None) == 'CAPACITY_PENDING':
+                if getattr(error, 'code', None) == 'CAPACITY_PENDING' and not handle.save_roots:
                     self._checkpoint_waiting = ('memory' if error.context.get('checkpoint_memory_pending') else 'gap')
                 else:
                     raise error
