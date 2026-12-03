@@ -17,7 +17,7 @@ from test_checkpoint_work_window import prepared, identity_row
 from test_chunk_checkpoint_bounds import candidate
 
 
-def test_actual_native_parent_and_reliable_restore_fit_one_source_proof(tmp_path):
+def test_actual_native_parent_and_reliable_restore_fit_one_source_proof(tmp_path, source_openings):
     path = tmp_path / 'native.csv'
     path.write_text('x,s\n' + ''.join(f'{i},v{i}\n' for i in range(80)))
     snapshot, split, services = fixture(FileSource('csv', (str(path),),
@@ -26,11 +26,11 @@ def test_actual_native_parent_and_reliable_restore_fit_one_source_proof(tmp_path
         kernel=NS(kind=snapshot.kind, configuration={})),))
     args = dict(exchanges=(), sources=(snapshot,), splits=(split,),
                 policy=source_policy(), bounds=services.bounds)
-    reader = source.open_source_reader(snapshot, split, cursor=None, services=services)
+    reader = source.open_source_reader(snapshot, split, cursor=None, services=services, register_opening=source_openings.append)
     try:
         records = collect(reader)
     finally:
-        reader.close()
+        source_openings[-1].close()
     # Format queries use the sealed facts even after the real source is gone.
     path.unlink()
     proof = checkpoint_row_format_bound(graph, **args)
@@ -72,3 +72,13 @@ def test_original_native_graph_requires_sealed_source_in_each_passive_query(tmp_
         proof = chunk_snapshot_overhead(graph, physical.stages, **args)
         assert proof is not None
         assert proof.input_bytes >= physical.bounds.max_batch_bytes
+
+import pytest
+
+
+@pytest.fixture
+def source_openings():
+    owners = []
+    yield owners
+    for owner in reversed(owners):
+        owner.close()

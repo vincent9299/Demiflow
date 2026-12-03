@@ -531,14 +531,14 @@ class AsyncInstance:
             coroutine.close()
             raise DataflowError('INVALID_CONTRACT', 'Service task requires its started, open owner loop')
         from .concurrent_calls import INVOCATION_SCOPE, _CALL_COMPLETION
-        from ..worker.row_scope import set_row_scope
+        from ..worker.row_scope import clear_service_row_scope
         context = copy_context()
         context.run(_CALLBACK_WORK.set, None)
         context.run(_SERVICE_WORK.set, self)
         context.run(CALLBACK_DEADLINE.set, None)
         context.run(INVOCATION_SCOPE.set, None)
         context.run(_CALL_COMPLETION.set, None)
-        context.run(set_row_scope, None)
+        context.run(clear_service_row_scope)
         return self.loop.create_task(coroutine, context=context)
 
     def _service_done(self, task):

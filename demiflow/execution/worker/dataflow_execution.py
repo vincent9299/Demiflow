@@ -125,6 +125,8 @@ class DataflowWorkerExecutor:
         self._state = "constructed"
         self._kernels: dict = {}
         self._readers: dict = {}
+        self._source_openings = {}
+        self._business_owner = None
         self._channels = None
         self._input_specs: tuple = ()
         self._output_specs: tuple = ()
@@ -718,12 +720,12 @@ class DataflowWorkerExecutor:
 
     def _start_current_work(self) -> None:
         from demiflow.execution.sources.snapshots import open_source_reader
-        pass
         from demiflow.execution.exchange.dataflow_channels import open_channels
         from demiflow.execution.kernels.dataflow import make_kernel
         with self._control_lock:
             work = self._services.work
-            if (self._state != 'starting' or threading.current_thread() is not self._work_start_thread
+            if (self._state != 'starting' or self._business_owner is None
+                    or threading.current_thread() is not self._business_owner.thread
                     or work is None or self._work_binding != (work, self._services.assignment_epoch)):
                 raise _dataflow_error("FENCED", "Business startup requires its original assigned work",
                                       context={"state": self._state})
@@ -804,8 +806,11 @@ class DataflowWorkerExecutor:
                     from .source_chunks import source_chunk_options
                     options = source_chunk_options(self, source_id, split)
                     with source_run_scope(self._source_run):
-                        reader = open_source_reader(snapshot, split, cursor=cursor, services=services, **options)
-                    self._readers[split.split_id] = reader
+                        open_source_reader(snapshot, split, cursor=cursor, services=services,
+                            register_opening=lambda opening, split_id=split.split_id:
+                                self._register_source_opening(split_id, opening, (work, services.assignment_epoch)),
+                            **options)
+                    self._readers[split.split_id] = self._source_openings[split.split_id].reader
             if self._channels is None:
                 self._channels = open_channels(tuple(spec for spec in self._input_specs + self._output_specs
                     if spec.chunk_domain_id is None), services=self._services)
@@ -835,11 +840,11 @@ class DataflowWorkerExecutor:
 
     def _run_current_work(self):
         """Begin only the runner owned by the current authorized work."""
-        if threading.current_thread() is not self._work_start_thread:
-            raise _dataflow_error('FENCED', 'The original work service owns runner startup')
+        if self._business_owner is None or threading.current_thread() is not self._business_owner.thread:
+            raise _dataflow_error('FENCED', 'The original business thread owns runner startup')
         with source_run_scope(self._source_run):
             # The business thread and its async/thread calls copy this context.
-            self._runner.start()
+            self._runner.start(inline=True)
 
     def start_work_service(self):
         """Start the one command service for this physically assigned instance."""
@@ -992,8 +997,63 @@ class DataflowWorkerExecutor:
             self._execution_slots.bind_work(work, assignment_epoch=epoch)
         if restore_ref is not None:
             self._restore_work(restore_ref, work=work)
-        self._start_current_work()
-        self._run_current_work()
+        from .business_thread import WorkBusinessThread
+        def run():
+            self._start_current_work()
+            self._run_current_work()
+        def failed(error):
+            with self._work_condition:
+                self._state = 'failed'
+                self._work_condition.notify_all()
+            if not self._cancel_event.is_set():
+                from demiflow.execution.contracts.dataflow_failures import failure_payload
+                try:
+                    self._mailbox.send(self._event('failure',
+                        payload=failure_payload(error, builtin_base=True), work_binding=(work, epoch)))
+                except BaseException:
+                    # Keep the original thread available for source cleanup
+                    # even when the failed mailbox cannot accept a diagnostic.
+                    pass
+        owner = self._business_owner = WorkBusinessThread(run, failed=failed, wake=self._wake_storage)
+        try:
+            owner.start()
+        except BaseException:
+            if owner.thread.ident is None:
+                self._business_owner = None
+            raise
+
+    def _register_source_opening(self, split_id, opening, binding):
+        """Register the real cleanup owner before 05 performs any source I/O."""
+        from demiflow.execution.sources.snapshots import SourceOpenOwnership
+        with self._control_lock:
+            if (type(opening) is not SourceOpenOwnership or binding != self._work_binding
+                    or self._state != 'starting' or self._cancel_event.is_set()
+                    or self._business_owner is None
+                    or threading.current_thread() is not self._business_owner.thread
+                    or split_id not in binding[0].source_split_ids or split_id in self._source_openings):
+                raise _dataflow_error('FENCED', 'Source opening lost its original work owner')
+            self._source_openings[split_id] = opening
+
+    def _close_sources(self, *, deadline):
+        def close():
+            errors = []
+            with source_run_scope(self._source_run):
+                for split_id, opening in tuple(self._source_openings.items()):
+                    try:
+                        opening.close()
+                        if not opening.cleanup_complete:
+                            raise _dataflow_error('CAPACITY_PENDING', 'Original source cleanup is unconfirmed')
+                    except BaseException as error:
+                        errors.append(error)
+                    else:
+                        self._source_openings.pop(split_id)
+                        self._readers.pop(split_id, None)
+            if errors:
+                raise BaseExceptionGroup('Original source cleanup failed', errors)
+        if self._source_openings:
+            if self._business_owner is None:
+                raise _dataflow_error('FENCED', 'Source cleanup lost its original thread')
+            self._business_owner.call('sources-close', close, deadline=deadline)
 
     def _allocate_work_output(self, work, epoch, size_bytes, *, alignment, deadline_ms):
         """Use the actual current work grant and observed outbound topology."""
@@ -1623,6 +1683,7 @@ class DataflowWorkerExecutor:
             self._state = 'releasing'
             self._admit_open = False
         runner.await_work_release(deadline=deadline)
+        self._business_owner.drain_cleanup(deadline=deadline)
         if self._cancel_event.is_set():
             raise _dataflow_error('CANCELLED', 'Original work was cancelled before cleanup')
         for cut_receipt in runner.take_completion_receipts():
@@ -1636,11 +1697,11 @@ class DataflowWorkerExecutor:
                 if aclose is not None:
                     aclose()
             del self._kernels[key]
-        for split_id, reader in tuple(self._readers.items()):
-            with source_run_scope(self._source_run):
-                reader.close()
-            del self._readers[split_id]
-        runner.close(cancel=False, deadline=deadline)
+        self._business_owner.call('runner-close', lambda: runner.close(cancel=False, deadline=deadline),
+                                  deadline=deadline)
+        self._close_sources(deadline=deadline)
+        self._business_owner.close(deadline=deadline)
+        self._business_owner = None
         self._peer.set_local_receiver(None)
         self._drain_transport()
         if self._peer.unpublished_outputs((work_id, assignment_epoch)):
@@ -1792,8 +1853,7 @@ class DataflowWorkerExecutor:
             assignment = self.assignment
             if any(command.get(key) != getattr(assignment, key) for key in ('run_id', 'attempt', 'fence')):
                 raise _dataflow_error('FENCED', 'Lease renewal belongs to another run/attempt')
-            self._instance_services.journal.renew_lease(command)
-            return
+            return self._instance_services.journal.renew_lease(command)
         with self._control_lock:
             runner = getattr(self, '_runner', None)
             work, epoch = self._work_binding or (None, None)
@@ -2092,12 +2152,22 @@ class DataflowWorkerExecutor:
         if not self._work_service_operation_lock.acquire(timeout=max(0, deadline - time.monotonic())):
             raise _dataflow_error('DEADLINE_EXCEEDED', 'Work startup or release still owns its original resources')
         self._work_service_operation_lock.release()
+        business = self._business_owner
+        if business is not None:
+            business.wait_done(deadline=deadline)
+            business.drain_cleanup(deadline=deadline)
         assembling = getattr(self, '_assembling_runner', None)
         if assembling is not None:
-            assembling.close(deadline=deadline)
+            if business is None:
+                assembling.close(deadline=deadline)
+            else:
+                business.call('assembling-close', lambda: assembling.close(deadline=deadline), deadline=deadline)
             self._assembling_runner = None
         if hasattr(self, '_runner'):
-            self._runner.close(deadline=deadline)
+            if business is None:
+                self._runner.close(deadline=deadline)
+            else:
+                business.call('runner-close', lambda: self._runner.close(deadline=deadline), deadline=deadline)
         if self._checkpoint_saver is not None:
             self._checkpoint_saver.stop(deadline=deadline)
         errors = []
@@ -2154,15 +2224,13 @@ class DataflowWorkerExecutor:
                 errors.append(exc)
             else:
                 self._pool_close_failure = None
-        for split_id, reader in list(self._readers.items()):
-            try:
-                view = getattr(self, '_source_run', None) or source_run_view(self._services)
-                with source_run_scope(view):
-                    reader.close()
-            except BaseException as exc:
-                errors.append(exc)
-            else:
-                self._readers.pop(split_id, None)
+        try:
+            self._close_sources(deadline=deadline)
+            if business is not None:
+                business.close(deadline=deadline)
+                self._business_owner = None
+        except BaseException as exc:
+            errors.append(exc)
         if self._peer is not None:
             try:
                 self._peer.set_local_receiver(None)

@@ -702,6 +702,7 @@ class WorkerJournalClient:
         self._action_id = action_id
         self._transport = transport
         self._physical_lease = lease
+        self._last_lease_renewal = None
         self._bounds = bounds
         self._pending = {}
         self._capture_pending = set()
@@ -1202,18 +1203,27 @@ class WorkerJournalClient:
             raise DataflowError('FENCED', 'Worker grant has expired')
 
     def renew_lease(self, command):
-        """A fixed control message, never a worker-requested budget extension."""
+        """Atomically apply one original target and return only its actual ACK."""
         from dataclasses import replace
-        lease = self._lease
-        expected = {'kind', 'run_id', 'attempt', 'fence', 'allocation_id', 'boot_id', 'expires_at_ms'}
-        if set(command) != expected:
-            raise DataflowError('INVALID_CONTRACT', 'Unsupported lease renewal shape')
+        from demiflow.execution.contracts.lease_control import decode_lease_renewal, encode_lease_renewed
+        command = decode_lease_renewal(command, bounds=self._bounds)
         grant = self._grant()
         if any(command[key] != grant[key] for key in ('run_id', 'attempt', 'fence')):
             raise DataflowError('FENCED', 'Lease renewal differs from sealed worker grant')
-        expiry = command['expires_at_ms']
-        if (command['allocation_id'] != lease.allocation_id or command['boot_id'] != lease.boot_id
-                or lease.expires_at_ms <= int(time.time() * 1000) or type(expiry) is not int
-                or expiry <= lease.expires_at_ms):
-            raise DataflowError('FENCED', 'Stale, foreign or expired lease renewal')
-        self._root._physical_lease = replace(lease, expires_at_ms=expiry)
+        root = self._root
+        with root._lock:
+            lease = root._physical_lease
+            if (command['allocation_id'] != lease.allocation_id or command['boot_id'] != lease.boot_id
+                    or lease.expires_at_ms <= int(time.time() * 1000)):
+                raise DataflowError('FENCED', 'Stale, foreign or expired lease renewal')
+            previous = root._last_lease_renewal
+            if previous is not None and previous['operation_id'] == command['operation_id']:
+                if previous != command or lease.expires_at_ms != command['expires_at_ms']:
+                    raise DataflowError('FENCED', 'Repeated renewal changed its original target')
+                return encode_lease_renewed(command, applied_expires_at_ms=lease.expires_at_ms, bounds=self._bounds)
+            if command['previous_expires_at_ms'] != lease.expires_at_ms:
+                raise DataflowError('FENCED', 'Lease renewal no longer names the original expiry')
+            renewed = replace(lease, expires_at_ms=command['expires_at_ms'])
+            reply = encode_lease_renewed(command, applied_expires_at_ms=renewed.expires_at_ms, bounds=self._bounds)
+            root._physical_lease, root._last_lease_renewal = renewed, command
+            return reply

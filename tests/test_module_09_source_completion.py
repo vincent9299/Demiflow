@@ -37,12 +37,13 @@ def test_actual_source_cursor_and_usage_survive_completion_without_ordinary_outp
             lease=NS(allocation_id='allocation', boot_id='boot'))
         services = NS(bounds=bounds, assignment=assignment, work=work, store=store)
         executor = NS(_input_specs=(), _output_specs=(NS(chunk_domain_id=reader.policy.domain_id),),
-            _readers={reader.split.split_id: reader}, _kernels={}, _effect_refs=(),
+            _readers={reader.split.split_id: reader.reader}, _kernels={}, _effect_refs=(),
             _node_specs={reader.split.source_id: NS(kind='source')})
         def frame_call(function, *args, **kwargs):
             kwargs.pop('_frame_retained', None)
             return function(*args, **kwargs)
         runner = NS(e=executor, bounds=bounds, services=services, _work_binding=(work, 1),
+            _source_readers={reader.split.split_id: reader},
             _checkpoint_exact=True, _checkpoint_replay=None, _checkpoint_window=None,
             _source_window=use, _frame_call=frame_call)
         captured = capture_completion_state(runner, reason='source_exhausted',

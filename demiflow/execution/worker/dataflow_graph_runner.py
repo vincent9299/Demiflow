@@ -370,7 +370,7 @@ class _SourceContinuation:
             return 0
         # A reader may still own this exact pending Record. The runner already
         # includes its charge; only the new suspended call metadata is added.
-        retained = (0 if self.record is getattr(self.reader, '_pending_record', None)
+        retained = (0 if self.record is self.reader.pending_record
                     else self.record_bytes)
         return 4096 + retained
 
@@ -387,7 +387,7 @@ class _SourceContinuation:
             with growth_scope(self.reservation):
                 yield from runner._output_steps(self.source, self.record)
             runner._source_rows_since_cut += 1
-            if self.reader._eoi and not self.reader._replay_pending:
+            if self.reader.input_exhausted:
                 runner._finish_source_split(self.split_id, self.source)
             if not runner._source_overlap and runner._source_rows_since_cut >= runner._source_quantum:
                 runner._source_checkpoint_paused = runner._paused = True
@@ -468,6 +468,11 @@ class WorkerGraphRunner:
 
     def __init__(self, executor):
         self.e = executor
+        self._business_owner = getattr(executor, '_business_owner', None)
+        self._source_readers = dict(executor._readers)
+        for split_id, opening in getattr(executor, '_source_openings', {}).items():
+            if opening.chunk_reader is not None:
+                self._source_readers[split_id] = opening.chunk_reader
         self.services = executor._services
         self.bounds = self.services.bounds
         self._work_binding = executor._work_binding
@@ -608,13 +613,13 @@ class WorkerGraphRunner:
                 max_row_bytes=self.bounds.max_row_bytes)
         from demiflow.planning.dataflow_place import batch_carrier
         carrier = batch_carrier(executor._graph, physical)
-        for reader in executor._readers.values():
+        for reader in self._source_readers.values():
             from demiflow.execution.sources.source_readers import SourceChunkReader
             if type(reader) is SourceChunkReader:
                 reader.bind_frame_call(self._frame_call)
             else:
                 reader.batch_carrier = carrier
-                reader._shared_frame_call = self._frame_call
+                reader.bind_frame_call(self._frame_call)
         # Global resident-group selection belongs to 03/07. This work's
         # narrowed codec grant cannot prove that other stages are absent.
         # The original authenticated park_policy installs a real whole-phase
@@ -706,7 +711,7 @@ class WorkerGraphRunner:
             if {left, right} != set(splits):
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'join probe differs from its original source splits')
             field, = executor._node_specs[join].kernel.configuration['on']
-            scan = executor._readers[splits[left]].pinned_keys(field, positions=True)
+            scan = self._source_readers[splits[left]].pinned_keys(field, positions=True)
             if scan is not None and scan.probe_payload_is_bounded():
                 right_edge, = [e.edge_id for e in self._incoming[join] if e.input_port == 'right']
                 self._join_probe = (splits[left], right_edge, join, scan)
@@ -961,7 +966,7 @@ class WorkerGraphRunner:
                 return False
             return self.e._channels.can_reserve_descriptions(descriptions)
 
-    def start(self):
+    def start(self, *, inline=False):
         if self._thread is not None:
             return
         frontier = self._read_restore_frontier()
@@ -1078,7 +1083,7 @@ class WorkerGraphRunner:
                             (self._exchange[edge.edge_id].producer_partitions
                              if edge.edge_id in self._exchange else (self.partition,))}
             if (not self._finished <= set(self.e._node_specs)
-                    or not self._finished_splits <= set(self.e._readers)
+                    or not self._finished_splits <= set(self._source_readers)
                     or not self._finished_inputs <= valid_inputs
                     or not self._closed_inputs <= {edge for edge, _ in valid_inputs}
                     or not self._closed_outputs <= {edge.edge_id for edge in self.e._graph.edges
@@ -1112,6 +1117,12 @@ class WorkerGraphRunner:
                                'consumer_partition': self.partition})
         context = copy_context()
         self._direct_context = context.copy()
+        if inline:
+            if self._business_owner is None or threading.current_thread() is not self._business_owner.thread:
+                raise DataflowError('FENCED', 'Runner must use its original business thread')
+            self._thread = threading.current_thread()
+            self._run()
+            return
         self._thread = threading.Thread(target=context.run, args=(self._run,), name='dataflow-business', daemon=True)
         try:
             self._thread.start()
@@ -1771,7 +1782,7 @@ class WorkerGraphRunner:
         self.wake()
 
     def _suspend_storage_readers(self):
-        for reader in self.e._readers.values():
+        for reader in self._source_readers.values():
             suspend = getattr(reader, 'suspend_storage', None)
             if suspend is not None:
                 suspend()
@@ -1780,6 +1791,15 @@ class WorkerGraphRunner:
             self._checkpoint_replay.suspend_storage()
 
     def prepare_storage_pause(self):
+        if self._business_owner is not None and threading.current_thread() is not self._business_owner.thread:
+            if not self._business_owner.done.is_set():
+                return False
+            done, result = self._business_owner.poll(('source-suspend', self._storage_pause_id),
+                                                    self._prepare_storage_pause_owned)
+            return done and result
+        return self._prepare_storage_pause_owned()
+
+    def _prepare_storage_pause_owned(self):
         if self._storage_pause_ready:
             return True
         # The natural business loop may already have returned. The service
@@ -2330,7 +2350,7 @@ class WorkerGraphRunner:
         if remaining() and self._sealed_cut is None and not self._paused and not self._cut and not replayed:
             if self._fixed_key_exclusion is not None:
                 processed += self._fixed_key_exclusion.step(self)
-            for split_id, reader in (() if self._fixed_key_exclusion else self.e._readers.items()):
+            for split_id, reader in (() if self._fixed_key_exclusion else self._source_readers.items()):
                 if not remaining():
                     break
                 if split_id in self._finished_splits:
@@ -2415,13 +2435,13 @@ class WorkerGraphRunner:
             # the domain separately retains all accepted unconsumed chunks.
             self._send('eoi', {'scope': 'worker', 'cursors': [_cursor_json(
                 (r.reader if type(r) is SourceChunkReader else r).snapshot())
-                for r in self.e._readers.values()],
+                for r in self._source_readers.values()],
                 'pruned_splits': [s.split_id for s in self._source_splits
-                    if s.split_id in self._finished_splits and not self.e._readers[s.split_id]._eoi]})
+                    if s.split_id in self._finished_splits and not self._source_readers[s.split_id].end_of_input]})
         if notify_idle:
             self._flush_metrics()
             self._send('idle', {'done': done, 'activity_generation': idle_generation,
-                'source_done': set(self.e._readers) <= self._finished_splits})
+                'source_done': set(self._source_readers) <= self._finished_splits})
         if self.e._checkpoint_command is not None and self.e._checkpoint_handle is None:
             self._flush_delivery_blocks(reason='pause')
         if remaining():
@@ -2448,7 +2468,7 @@ class WorkerGraphRunner:
                 and all(kernel.checkpoint_ready and not kernel.pending_calls for kernel in self.e._kernels.values()))
         return (not self.e._cancel_event.is_set()
                 and set(self.e._node_specs) == self._finished
-                and set(self.e._readers) == self._finished_splits
+                and set(self._source_readers) == self._finished_splits
                 and not self._queue and not self._cut_controls and self._cut is None
                 # A fixed local capture can finish after the last business
                 # row. Its real receipt must install that original prefix
@@ -2466,7 +2486,7 @@ class WorkerGraphRunner:
         if self._work_binding is not None and self._work_binding[0].chunk is not None:
             return 'terminal_satisfied' if self._closed_inputs or self._closed_outputs else 'chunk_exhausted'
         if (self._closed_inputs or self._closed_outputs
-                or any(not reader._eoi for reader in self.e._readers.values())):
+                or any(not reader.end_of_input for reader in self._source_readers.values())):
             return 'terminal_satisfied'
         return 'source_exhausted'
 
@@ -2766,11 +2786,11 @@ class WorkerGraphRunner:
                 # new storage, held chunk and extracted line. Count it once.
                 reader_bytes -= reader.buffered_bytes
             source_bytes = sum(getattr(source, 'retained_bytes', 0)
-                               for source in getattr(self.e, '_readers', {}).values())
+                               for source in self._source_readers.values())
             # A frame codec counts its own input Record. Other source splits'
             # suspended pending records remain distinct retained owners.
-            for source in getattr(self.e, '_readers', {}).values():
-                pending = getattr(source, '_pending_record', None)
+            for source in self._source_readers.values():
+                pending = source.pending_record
                 if pending is not None and any(value is pending for value in args):
                     source_bytes -= getattr(source, 'pending_inline_bytes', 0)
             if _frame_source_reader_growth is not None:
@@ -2806,7 +2826,7 @@ class WorkerGraphRunner:
             if source is not None:
                 retained += source.retained_bytes
                 if (source.record is not None and any(value is source.record for value in args)
-                        and source.record is not getattr(source.reader, '_pending_record', None)):
+                        and source.record is not source.reader.pending_record):
                     retained -= source.record_bytes
             handoff = getattr(self, '_active_input_handoff', None)
             if handoff is not None:
@@ -4652,7 +4672,7 @@ class WorkerGraphRunner:
             from .chunk_output import capture_chunk_completion
             return capture_chunk_completion(self, reason=reason)
         from demiflow.execution.sources.source_readers import SourceChunkReader
-        if any(type(reader) is SourceChunkReader for reader in self.e._readers.values()):
+        if any(type(reader) is SourceChunkReader for reader in self._source_readers.values()):
             from .source_chunks import capture_source_completion
             return capture_source_completion(self, reason=reason)
         return self._capture_natural_completion(reason=reason)
@@ -4711,8 +4731,11 @@ class WorkerGraphRunner:
         thread = self._thread
         if thread is None or thread is threading.current_thread() or self._pending_completion_ref is None:
             raise DataflowError('FENCED', 'Work release needs its original completed runner')
-        thread.join(timeout=max(0, deadline - time.monotonic()))
-        if thread.is_alive():
+        if self._business_owner is not None:
+            self._business_owner.wait_done(deadline=deadline)
+        else:
+            thread.join(timeout=max(0, deadline - time.monotonic()))
+        if self._business_running():
             raise DataflowError('DEADLINE_EXCEEDED', 'Original business thread has not naturally exited')
         with self._condition:
             while self._credits or self._credit_payloads:
@@ -4731,6 +4754,11 @@ class WorkerGraphRunner:
             self._frame_metadata_bytes = None
             return receipts
 
+    def _business_running(self):
+        owner = self._business_owner
+        return (not owner.done.is_set()) if owner is not None else (
+            self._thread is not None and self._thread.is_alive())
+
     def close(self, *, cancel=True, deadline=None):
         if getattr(self, '_closed_locally', False):
             return
@@ -4743,15 +4771,18 @@ class WorkerGraphRunner:
                 self.e._mailbox.cancel_pending()
             self.wake()
             if self._thread is not None and self._thread is not threading.current_thread():
-                self._thread.join(timeout=max(0, deadline - time.monotonic()))
-                if self._thread.is_alive():
+                if self._business_owner is not None:
+                    self._business_owner.wait_done(deadline=deadline)
+                else:
+                    self._thread.join(timeout=max(0, deadline - time.monotonic()))
+                if self._business_running():
                     raise DataflowError('DEADLINE_EXCEEDED', 'Business thread still owns its scratch buffers')
         else:
             with self._condition:
-                if (self._pending_completion_ref is None or self._thread is None or self._thread.is_alive()
+                if (self._pending_completion_ref is None or self._thread is None or self._business_running()
                         or not self._inputs_sealed or self._queue or self._credits or self._credit_payloads):
                     raise DataflowError('CAPACITY_PENDING', 'Finished work still has an original runner or delivery owner '
-                        f'(thread={self._thread is not None and self._thread.is_alive()}, '
+                        f'(thread={self._business_running()}, '
                         f'sealed={self._inputs_sealed}, queue={[item["kind"] for item in tuple(self._queue)[:8]]}, '
                         f'credits={len(self._credits)}, payloads={len(self._credit_payloads)})')
         # A local producer can still be executing this receiver's callback

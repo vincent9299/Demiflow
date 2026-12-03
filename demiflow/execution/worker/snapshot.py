@@ -435,9 +435,9 @@ def capture_completion_state(runner, *, reason, channels, frontier, source_chunk
         if type(raw) is not bytes or len(raw) > image_bounds[key[0]]:
             raise DataflowError('INVALID_CONTRACT', 'Natural kernel image exceeds its original passive proof')
         images[key[0]] = raw
-    for reader in e._readers.values():
+    for reader in runner._source_readers.values():
         reader.acknowledge_output()
-    sources = tuple(capture_source_state(reader, bounds=bounds) for reader in e._readers.values())
+    sources = tuple(capture_source_state(reader, bounds=bounds) for reader in runner._source_readers.values())
     if any(source.pending_records for source in sources):
         raise DataflowError('CAPACITY_PENDING', 'Natural whole source has an unprocessed pending record')
     if reason == 'source_exhausted' and any(not source.cursor.end_of_input for source in sources):
@@ -445,10 +445,11 @@ def capture_completion_state(runner, *, reason, channels, frontier, source_chunk
     source_domain = None
     if source_chunk:
         from demiflow.execution.sources.source_readers import SourceChunkReader
-        readers = tuple(e._readers.values())
+        readers = tuple(runner._source_readers.values())
         if (reason != 'source_exhausted' or work.chunk is not None or len(readers) != 1
                 or type(readers[0]) is not SourceChunkReader or len(sources) != 1
-                or readers[0]._ready or readers[0]._rows or not readers[0]._source_eof
+                or not readers[0].input_exhausted or sources[0].chunk_state is None
+                or sources[0].chunk_state.building is not None or sources[0].chunk_state.ready
                 or work.source_split_ids != (readers[0].split.split_id,) or e._kernels or e._input_specs
                 or any(spec.chunk_domain_id != readers[0].policy.domain_id for spec in e._output_specs)
                 or set(e._node_specs) != {readers[0].split.source_id} or e._effect_refs):
@@ -811,11 +812,11 @@ def _capture_snapshot(runner, command, *, deadline, captures):
             if dynamic is not None or measured_finite_capture(kernel.spec) else kernel.snapshot())
     if any(len(image) > image_bounds[occurrence] for occurrence, image in images.items()):
         raise DataflowError('INVALID_CONTRACT', 'Kernel image exceeds its original passive format proof')
-    for reader in e._readers.values():
+    for reader in runner._source_readers.values():
         # The step lock proves the last source output has already crossed its
         # operator boundary; this acknowledges it without reading or writing.
         reader.acknowledge_output()
-    sources = tuple(capture_source_state(reader, bounds=bounds) for reader in e._readers.values())
+    sources = tuple(capture_source_state(reader, bounds=bounds) for reader in runner._source_readers.values())
     chunk_input = chunk_output = chunk_retained = chunk_progress = None
     if chunk_mode:
         from .chunk_snapshot import capture_input, capture_output, capture_source_retained, captured_progress

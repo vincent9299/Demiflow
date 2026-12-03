@@ -129,7 +129,7 @@ def test_early_resume_observes_real_gate_and_keeps_last_released_work(tmp_path, 
             native.close()
 
 
-def test_literal_read_really_closes_and_continues_from_original_unconsumed_cursor(tmp_path):
+def test_literal_read_really_closes_and_continues_from_original_unconsumed_cursor(tmp_path, source_openings):
     from demiflow.data.sources import ItemsSource
     from demiflow.execution.sources.snapshots import snapshot_source, plan_source_splits, open_source_reader
     from demiflow.execution.sources.literal_source import literal_reference
@@ -139,7 +139,7 @@ def test_literal_read_really_closes_and_continues_from_original_unconsumed_curso
         source = ItemsSource(example())
         snapshot = snapshot_source(source, action=NS(action_id='storage-pause-literal'), store=store, bounds=bounds)
         reader = open_source_reader(snapshot, plan_source_splits(snapshot, source, target_partitions=1, bounds=bounds)[0],
-            cursor=None, services=services_for(store, bounds, snapshot, literal_reference(source, bounds)))
+            cursor=None, services=services_for(store, bounds, snapshot, literal_reference(source, bounds)), register_opening=source_openings.append)
         try:
             first = reader.next_record().record
             assert first.inline['i'] == 0 and store._io_gate.active > 0
@@ -154,7 +154,7 @@ def test_literal_read_really_closes_and_continues_from_original_unconsumed_curso
             assert reader.next_record().record.inline['i'] == 1
             assert reader._next_sequence == 2
         finally:
-            reader.close()
+            source_openings[-1].close()
 
 
 def test_saved_gap_read_pause_keeps_processed_ranges_and_never_repeats_callback(tmp_path):
@@ -277,3 +277,11 @@ def test_finite_stream_pause_keeps_actual_frame_position_and_no_duplicate_output
             assert rows == expected
         finally:
             drain.close()
+
+
+@pytest.fixture
+def source_openings():
+    owners = []
+    yield owners
+    for owner in reversed(owners):
+        owner.close()

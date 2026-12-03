@@ -57,7 +57,8 @@ def test_all_work_views_use_one_validated_root_cache_and_same_renewed_lease(tmp_
         assert len(reads) == 1 and all(doc is root._grant() for doc in documents)
         assert '_grant_doc' not in view.__dict__ and '_grant_lock' not in view.__dict__
         lease = root._lease
-        root.renew_lease({'kind': 'renew_lease', **{k: source[k] for k in ('run_id', 'attempt', 'fence')},
+        root.renew_lease({'schema': 'demiflow.worker_lease_renew.v1', 'kind': 'renew_lease',
+            'operation_id': 'original-renewal', 'previous_expires_at_ms': lease.expires_at_ms, **{k: source[k] for k in ('run_id', 'attempt', 'fence')},
             'allocation_id': lease.allocation_id, 'boot_id': lease.boot_id,
             'expires_at_ms': lease.expires_at_ms+1000})
         assert view._lease is root._lease and view._lease.expires_at_ms == lease.expires_at_ms+1000

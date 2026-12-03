@@ -148,7 +148,7 @@ def test_actual_record_above_smaller_hard_window_remains_reader_owned_before_ack
 
 
 @pytest.mark.parametrize('matches', [[], [1, 4], [1, 2, 3, 4]])
-def test_actual_pinned_probe_charges_all_source_rows_once(tmp_path, matches):
+def test_actual_pinned_probe_charges_all_source_rows_once(tmp_path, matches, source_openings):
     """The real fast caller includes negatives and never charges hydration twice."""
     import pyarrow as pa
     lance = pytest.importorskip('lance')
@@ -160,13 +160,13 @@ def test_actual_pinned_probe_charges_all_source_rows_once(tmp_path, matches):
     path = tmp_path / 'original.lance'
     lance.write_dataset(pa.table({'k': [1, 2, 3, 4], 'payload': [9, 99999, None, -1]}), str(path))
     snapshot, split, services = fixture(LanceSource(LanceScanSpec(uri=str(path), batch_size=4)))
-    ordinary = source.open_source_reader(snapshot, split, cursor=None, services=services)
+    ordinary = source.open_source_reader(snapshot, split, cursor=None, services=services, register_opening=source_openings.append)
     try:
         records = collect(ordinary)
     finally:
-        ordinary.close()
+        source_openings[0].close()
     expected_bytes = sum(record.encoded_bytes for record in records)
-    reader = source.open_source_reader(snapshot, split, cursor=None, services=services)
+    reader = source.open_source_reader(snapshot, split, cursor=None, services=services, register_opening=source_openings.append)
     scan = reader.pinned_keys('k', positions=True)
     runner = WorkerGraphRunner.__new__(WorkerGraphRunner)
     runner.bounds = services.bounds
@@ -195,4 +195,12 @@ def test_actual_pinned_probe_charges_all_source_rows_once(tmp_path, matches):
         assert runner._metrics[snapshot.source_id]['rows_output'] == 4
     finally:
         scan.close()
-        reader.close()
+        source_openings[-1].close()
+
+
+@pytest.fixture
+def source_openings():
+    owners = []
+    yield owners
+    for owner in reversed(owners):
+        owner.close()

@@ -95,12 +95,13 @@ def test_load_failure_closes_actual_acquired_peer_outside_control_lock(monkeypat
     worker._state = 'constructed'
     stage = NS(stage_id='stage', occurrences=())
     assignment = NS(action_id='action', plan_id='plan', plan_revision=0, sealed=object(), stages=(stage,),
-        capture_cohort=(), request_bindings=None, inputs=(), outputs=())
+        capture_cohort=(), request_bindings=None, inputs=(), outputs=(), source_splits=())
     worker._services.programs = {}
     worker._services.request_bindings = None
     worker._services.with_source_snapshots = lambda snapshots: worker._services
-    physical = NS(plan_id='plan', plan_revision=0, stages=(stage,), sources=(), chunk_policies={})
-    monkeypatch.setattr(plan, 'load_sealed_dataflow', lambda *a, **k: (NS(), physical, {'programs': {}}))
+    physical = NS(plan_id='plan', plan_revision=0, stages=(stage,), sources=(), chunk_policies={},
+                  exchanges=(), splits=())
+    monkeypatch.setattr(plan, 'load_sealed_dataflow', lambda *a, **k: (NS(edges=()), physical, {'programs': {}}))
     monkeypatch.setattr(worker, '_validate_assignment', lambda value: None)
     monkeypatch.setattr(worker, '_prepare_factories', lambda *a: None)
     monkeypatch.setattr(worker, '_prepare_execution_slots', lambda *a: None)
