@@ -1213,11 +1213,16 @@ def test_real_whole_completion_proof_keeps_original_terminal_output_through_fina
     assert image.contributions[0] is contribution and contribution.cut_id == cut.cut_id
 
 
-@pytest.mark.parametrize('storage_bytes,register,residency_kind', [
-    (None, False, 'finite'), (1 << 20, False, 'finite'), (1 << 20, True, 'finite'),
-    (None, False, 'durable'),
+@pytest.mark.parametrize('storage_bytes,register,residency_kind,handoff', [
+    (None, False, 'finite', None), (1 << 20, False, 'finite', None),
+    (1 << 20, True, 'finite', None), (None, False, 'durable', None),
+    (1 << 20, True, 'finite', 'after_prepared'),
+    (1 << 20, True, 'finite', 'after_sink_commit_before_receipt'),
+    (1 << 20, True, 'finite', 'missing_close_proof'),
+    (1 << 20, True, 'finite', 'retirement_reply_lost'),
 ])
-def test_native_whole_v2_completion_uses_original_p_ack_and_recovery(tmp_path, storage_bytes, register, residency_kind):
+def test_native_whole_v2_completion_uses_original_p_ack_and_recovery(
+        tmp_path, monkeypatch, storage_bytes, register, residency_kind, handoff):
     """Actual 13/14/15 candidate custody and original ACK, without a live capture."""
     from demiflow.execution.contracts import local_boundary as local
     from demiflow.execution.contracts.dataflow import WORK_COMPLETION_MEDIA
@@ -1276,6 +1281,66 @@ def test_native_whole_v2_completion_uses_original_p_ack_and_recovery(tmp_path, s
             assert not pending.captured_events
             assert value.completion_ref == ref and value.local_boundary_ref is not None
             sink = make_adapter(service._action, physical, store)
+            if handoff:
+                from demiflow.execution.checkpoint import commit as commit_module
+                fault = handoff if handoff in ('after_prepared', 'after_sink_commit_before_receipt') else 'after_prepared'
+                def interrupted(where, commit_id):
+                    if where == fault:
+                        raise OSError('original preparation interrupted')
+                with monkeypatch.context() as crash:
+                    crash.setattr(commit_module, 'fault_point', interrupted)
+                    with pytest.raises(OSError, match='original preparation interrupted'):
+                        c.commit(cut.cut_id, sinks={SINK_ID: sink})
+                original = c
+                original_roots = set(pending.owned_refs)
+                assert original_roots
+                with pytest.raises(DataflowError, match='has not physically stopped'):
+                    original.close(driver_service=service)
+                with pytest.raises(DataflowError, match='changed its original driver service'):
+                    original.close(driver_service=object())
+                _discard_original_unsubmitted_fixture_worker(service, lease)
+                service.close(deadline_ms=1000)
+                assert service.physically_stopped()
+                assert not original.close(driver_service=None if handoff == 'missing_close_proof' else service)
+                assert original._pending[cut.cut_id] is pending
+                assert all(run.journal.recoverable_driver_closure(item, owner=cut.cut_id)
+                           for item in original_roots)
+                c = checkpoint.DataflowCheckpointCoordinator(service._action, physical, store=store)
+                assert c._previous_owner is original
+                with pytest.raises(DataflowError, match='CAPACITY_PENDING'):
+                    c.begin(final=False, **_membership(work, lease))
+                if handoff == 'missing_close_proof':
+                    with pytest.raises(DataflowError, match='exact physical handoff'):
+                        c.recover(sinks={SINK_ID: sink})
+                    assert original._pending[cut.cut_id] is pending
+                    # The real generation CAS already adopted ACK roots. The
+                    # original cleanup obligations/purpose still survive; no
+                    # fabricated saver exit may retire them.
+                    assert set(pending.owned_refs) == original_roots
+                    assert run.journal.source_binding(pending.storage_key) is not None
+                    assert run.journal.recovery_generation(graph.action_id) is not None
+                    assert not original.close(driver_service=service)
+                if handoff == 'retirement_reply_lost':
+                    native_cleanup = type(run.journal).cleanup_checkpoint_storage
+                    def lost_reply(journal, *args, **kwargs):
+                        result = native_cleanup(journal, *args, **kwargs)
+                        if cut.cut_id in result['retired']:
+                            raise OSError('original retirement reply lost')
+                        return result
+                    with monkeypatch.context() as lost:
+                        lost.setattr(type(run.journal), 'cleanup_checkpoint_storage', lost_reply)
+                        with pytest.raises(OSError, match='original retirement reply lost'):
+                            c.recover(sinks={SINK_ID: sink})
+                    assert original._pending[cut.cut_id] is pending
+                    assert run.journal.source_binding(pending.storage_key) is None
+                image = c.recover(sinks={SINK_ID: sink})
+                assert run.journal.execution_commit(image.commit_id)['status'] == 'acked'
+                assert not original._pending and c._previous_owner is None
+                assert run.journal.source_binding(pending.storage_key) is None
+                assert not any(run.journal.recoverable_driver_closure(item, owner=cut.cut_id)
+                               for item in original_roots)
+                assert c.recover(sinks={SINK_ID: sink}) == image
+                return
             image = c.commit(cut.cut_id, sinks={SINK_ID: sink})
             assert image.schema == 'demiflow.dataflow_recovery_image.v7'
             assert c.confirmed_source_window_usage(image) == ()  # This sealed work has no source splits.
@@ -1819,3 +1884,61 @@ def test_active_finite_candidate_proves_actual_saved_seal_without_natural_comple
         with pytest.raises(DataflowError, match='frontier|EOI'):
             c._prove_local_candidate(pending)
         assert contribution.operator_states == original
+
+
+def test_later_gap_receiver_keeps_immutable_native_context_and_original_business_boundary():
+    """13 registration at the native acceptance boundary; no fake gap-save proof."""
+    from types import SimpleNamespace as NS
+    from demiflow.execution.contracts.dataflow import WorkerEvent, thaw_json
+    from test_local_boundary_contract import coverage
+    c, pending, old, current, _, before, admit, bindings, attempts, fail = _dynamic_chunk_capture_case()
+    c._physical.exchanges = (NS(edge_id='edge', route_epoch=1,
+        consumer=old.stage_id, producer_partitions=('upstream',), consumer_partitions=(old.partition_id,)),)
+    business = admit(old, before)
+    request = pending.request
+    gap = dict(edge_id='edge', producer_partition='upstream', target_partition=old.partition_id,
+        route_epoch=1, downstream_boundary='9' * 64, start_range=coverage())
+    def register():
+        return c.register_capture(request.cut_id, logical_unit=(current.stage_id, current.partition_id),
+            works={current.work_id: current}, assignments={current.work_id: ('allocation', 'boot', 4)},
+            completed={}, material_only=True, gap_binding=gap)
+    with pytest.raises(DataflowError, match='unfinished frozen downstream'):
+        register()
+    event = WorkerEvent('demiflow.dataflow_event.v4', 'checkpoint_captured', '7' * 64,
+        'run', 1, 'fence', 'allocation', 'boot', 0, 'scope', 1, None,
+        dict(cut_id=request.cut_id, capture_id=business.capture_id, boundary_digest='9' * 64,
+             output_frontier=dict(work_id=old.work_id, outputs=[])), old.work_id, 3)
+    c.observe_captured(event)
+    fail.append(True)
+    with pytest.raises(OSError, match='native reply lost'):
+        register()
+    assert len(pending.captures) == 1
+    result = register()
+    assert result.request is None and result.work_ids == {current.work_id}
+    assert result.native_binding['cut_id'] == request.cut_id
+    assert result.native_binding['works'][0]['assignment_epoch'] == 4
+    assert thaw_json(result.native_binding) == bindings[result.capture_id]
+    assert register() is result
+    assert pending.request is request and current.work_id not in request.work_specs
+    assert pending.captures[business.capture_id] is business
+    with pytest.raises(TypeError):
+        result.native_binding['gap']['route_epoch'] = 2
+    gap['start_range'] = coverage(rows=((0, 2),))
+    with pytest.raises(DataflowError, match='retry changed'):
+        register()
+    gap['start_range'] = coverage()
+    pending.local_boundaries[old.work_id] = object()  # Already issued immutable business boundary.
+    before_attempts = len(attempts)
+    with pytest.raises(DataflowError, match='unfinished frozen downstream'):
+        register()
+    assert len(attempts) == before_attempts
+
+
+
+def _discard_original_unsubmitted_fixture_worker(service, lease):
+    from demiflow.execution.hosts.run_state import RunResourceState
+    # _bound_worker registers only the staged logical grant. Initialize 08's
+    # real lazy tables; do not add an allocation or invent an exit receipt.
+    with service._journal.execution_guard(service._fence) as db:
+        RunResourceState._ensure_tables(db)
+    service.discard_prepared_worker(lease)

@@ -396,7 +396,7 @@ def _coordinator(parent, service, work, *, partitions=None, checkpoint_storage_b
     if checkpoint_storage_bytes is not None:
         run = service._action.context
         run.journal.reserve_checkpoint_plan(run.fence, service._action.action_id, physical_digest=physical.plan_id)
-    return DataflowCheckpointCoordinator(service._action, physical, store=parent)
+    return DataflowCheckpointCoordinator(service._action, physical, store=parent, driver_service=service)
 
 
 def _membership(work, lease):
