@@ -217,6 +217,9 @@ def native_source_rows(batch, *, reader, extra_fields=()):
         views = tuple(buffers)
         # Include projected-away columns retained by the original batch owner.
         backing = max(batch.get_total_buffer_size(), retained_buffer_bytes(views))
+        if backing > bounds.max_batch_bytes:
+            raise DataflowError('BUDGET_EXCEEDED',
+                                'Native source backing exceeds max_batch_bytes')
         base = dict(schema='demiflow.buffer_layout.v1', records=[], values=values, buffers=spans)
         maximum = 2**63 - 1
         row_nodes = [dict(kind='arrow_element', array_index=maximum, row_index=maximum)
