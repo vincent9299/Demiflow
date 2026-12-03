@@ -162,6 +162,8 @@ class _BaseReader:
         self._eoi = False
         self._pending: tuple[ArtifactRef, ...] = ()
         self._replay_pending = deque()
+        self._native_source_block = None
+        self._native_source_hold = 0
         self._pending_record = None
         self._lease_ref: ArtifactRef | None = None
         self._closed = False
@@ -195,6 +197,27 @@ class _BaseReader:
     def _pending_shell_bytes(self, record):
         from demiflow.execution.contracts.record_codec import retained_record_bytes, _body_facts_bytes
         return retained_record_bytes(record, self._services.bounds) - _body_facts_bytes(record)
+
+    @property
+    def pending_record_bytes(self):
+        record = self._pending_record
+        if record is None:
+            return 0
+        from demiflow.execution.contracts.record_codec import retained_record_bytes, _record_native_bytes
+        size = retained_record_bytes(record, self._services.bounds)
+        from demiflow.execution.contracts.dataflow import BufferRowRef
+        if (type(record.inline) is BufferRowRef
+                and record.inline.block is self._native_source_block):
+            size -= _record_native_bytes(record, self._services.bounds)
+        return size
+
+    @property
+    def buffered_bytes(self):
+        return self._native_source_hold
+
+    @property
+    def retained_bytes(self):
+        return self.buffered_bytes + self.pending_record_bytes
 
     def bind_chunk_services(self, services: RuntimeServices | None) -> None:
         """Bind one durable source scope before any write; detach preserves type.
@@ -738,11 +761,11 @@ class FileReader(_BaseReader):
 
     @property
     def buffered_bytes(self):
-        return self._decode_hold
+        return self._decode_hold + self._native_source_hold
 
     @property
     def retained_bytes(self):
-        return self._decode_hold + self.pending_record_bytes
+        return self.buffered_bytes + self.pending_record_bytes
 
     def _hold_decode(self, size):
         self._decode_hold = size
@@ -1077,11 +1100,19 @@ class FileReader(_BaseReader):
                                             'CSV decoded buffers and input blocks exceed batch budget')
                     held = input_hold + batch.get_total_buffer_size()
                     self._hold_decode(held)
+                    following = source_control_integer(ordinal, 'CSV record_index', advance=batch.num_rows)
+                    from demiflow.execution.sources.arrow_payload import native_source_rows
+                    extra = (('path', self._display_paths[self._file_index]),) if options.get('include_paths') else ()
+                    native = native_source_rows(batch, reader=self, extra_fields=extra)
+                    if native is not None:
+                        yield from native
+                        ordinal = following
+                        continue
                     if self._snapshot.immutable_identity.get('record_carrier_v1') == 'mapped_arrow':
                         from demiflow.execution.sources.arrow_payload import publish_source_rows
                         yield from publish_source_rows(batch, reader=self, retained_bytes=2 * block_bytes,
                             position_at=lambda i: {'file_index':self._file_index, 'record_index':ordinal + i})
-                        ordinal += batch.num_rows
+                        ordinal = following
                         continue
                     for index in range(batch.num_rows):
                         self._services.check_stop()
@@ -1100,6 +1131,7 @@ class FileReader(_BaseReader):
                         box = [row]
                         del row
                         yield box.pop()
+                    ordinal = following
                 finally:
                     # Do not retain a previous batch while asking Arrow to
                     # allocate and decode the next one.
@@ -1402,14 +1434,19 @@ class LanceReader(_BaseReader):
             exact = replace(exact, batch_size=min(exact.batch_size, batch_rows))
         self._arrow_scan_rows = getattr(exact, 'batch_size', None) or batch_rows
         def rows(batch, fragment_id, start):
-            if batch.nbytes > self._services.bounds.max_batch_bytes:
-                raise DataflowError('BUDGET_EXCEEDED', 'Lance decoded batch exceeds max_batch_bytes')
+            if batch.get_total_buffer_size() > self._services.bounds.max_batch_bytes:
+                raise DataflowError('BUDGET_EXCEEDED', 'Lance decoded backing exceeds max_batch_bytes')
             # Every position this batch can publish is proven before any
             # schema, carrier or row exists.
             source_control_integer(start, 'Lance row_offset', advance=batch.num_rows)
             if columns and exact.projection:
                 batch = batch.select(columns)
             self._schema_ref = self._schemas.put(batch.schema)
+            from demiflow.execution.sources.arrow_payload import native_source_rows
+            native = native_source_rows(batch, reader=self)
+            if native is not None:
+                yield from native
+                return
             from demiflow.execution.sources.arrow_payload import publish_batch
             from demiflow.execution.contracts.record_codec import ArrowPayload
             from demiflow.execution.sources.arrow_payload import fallback_row
@@ -1494,6 +1531,8 @@ class LanceReader(_BaseReader):
         if isinstance(self._plan, LanceKeySource):
             row = dict(row)
             position["row_id"] = row.pop("_rowid")
+            if type(position['row_id']) is not int or not 0 <= position['row_id'] < 2**64:
+                raise DataflowError('SOURCE_CHANGED', 'Lance native row_id is not its fixed uint64 value')
         self._fragment_id = fragment_id
         self._row_offset = following
         self._offset = {"version": self._version, "fragment_id": fragment_id,

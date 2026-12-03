@@ -301,8 +301,8 @@ class SourceChunkReader:
             validate_source_chunk_metadata(self.reader._snapshot, self.split, _cursor(self.reader),
                                            record, bounds=self.services.bounds)
             if self._blocks is None:
-                from demiflow.execution.contracts.record_codec import retained_record_bytes
-                retained = sum(retained_record_bytes(item, self.services.bounds) for item in (*self._records, record))
+                from demiflow.execution.contracts.record_codec import retained_records_bytes
+                retained = retained_records_bytes((*self._records, record), self.services.bounds)
                 if retained > min(self.policy.max_chunk_resident_bytes, self.services.bounds.max_resident_bytes):
                     raise DataflowError('BUDGET_EXCEEDED', 'Source records exceed sealed chunk resident proof')
                 size = record.encoded_bytes
@@ -404,11 +404,11 @@ class SourceChunkReader:
     @property
     def retained_bytes(self):
         """Current building records and descriptors; published bodies belong to 11."""
-        from demiflow.execution.contracts.record_codec import metadata_bytes, retained_record_bytes
+        from demiflow.execution.contracts.record_codec import metadata_bytes, retained_records_bytes
         from demiflow.execution.contracts.dataflow_codec import _project_payload
-        descriptors = tuple(_project_payload(value[0], 'WorkChunk') for value in self._ready.values())
+        descriptors = tuple(_project_payload(value[0], 'WorkChunk', bounds=self.services.bounds) for value in self._ready.values())
         return ((0 if self.reader._chunk_setup_pending else self.reader.retained_bytes) + metadata_bytes(descriptors)
-                + sum(retained_record_bytes(record, self.services.bounds) for record in self._records)
+                + retained_records_bytes(self._records, self.services.bounds)
                 + (self._blocks.retained_bytes if self._blocks is not None else 0))
 
     @property
