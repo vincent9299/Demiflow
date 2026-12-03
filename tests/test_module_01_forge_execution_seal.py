@@ -9,6 +9,24 @@ from demiflow.forge.runs import manager as runs
 from demiflow.forge.schema import ForgeError
 from test_forge_runs import base, root, prepared, execute, wait
 from test_forge_resume import stopped
+from test_managed_sequence_permissions import catalog, inspect_flow
+
+
+@pytest.mark.parametrize('scope', ['whole', 'batch'])
+def test_receipt_selection_uses_the_original_target_scope(tmp_path, catalog, scope):
+    report = inspect_flow(tmp_path, catalog,
+        "    result = data.range(2).write(LanceWriteSpec(target, mode='create', "
+        "commit_scope=" + repr(scope) + "), mode='create').run()\n"
+        "    return next(iter(result.write_receipts.values()))\n")
+    if scope == 'whole':
+        assert report['status'] == 'checked', report['diagnostics']
+        write, = (node for node in report['nodes'] if node['kind'] == 'write')
+        assert 'commit_scope' not in write['normalized_parameters']
+        assert write['normalized_parameters']['target']['value']['commit_scope'] == scope
+    else:
+        assert report['status'] != 'checked'
+        assert any('one original whole WriteOp' in row['detail'] for row in report['diagnostics'])
+    assert not (tmp_path / 'output.lance').exists()
 
 
 @pytest.mark.parametrize('report_state', ['missing', 'corrupt'])
