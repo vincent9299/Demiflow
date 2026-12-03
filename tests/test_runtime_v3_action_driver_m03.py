@@ -1490,6 +1490,8 @@ def _source_window_driver(authority, action):
     from demiflow.execution.scheduler.control_budget import ControlBudget
     scheduler, _, lease, work, binding = assigned(authority, action)
     execution = object.__new__(driver.DataflowExecution)
+    execution._observation_rows = 0
+    execution._track_input_progress = False
     for field in _RETAINED_FIELDS:
         setattr(execution, field, {})
     execution._polled_events = []
