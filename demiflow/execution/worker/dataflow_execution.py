@@ -280,6 +280,10 @@ class DataflowWorkerExecutor:
                 raise _dataflow_error("FENCED", "stale boot cannot load assignment",
                                       context={"boot_id": assignment.lease.boot_id})
             self._validate_assignment(assignment)
+            if bound is not None and bound != assignment:
+                raise _dataflow_error('FENCED', 'Assignment differs from its original physical services binding')
+            if self._services.request_bindings != assignment.request_bindings:
+                raise _dataflow_error('FENCED', 'Assignment request bindings differ from the original physical sender')
             self._cache = Path(tempfile.mkdtemp(prefix="demiflow-worker-cache-"))
             try:
                 graph, physical, pin = load_sealed_dataflow(
@@ -421,9 +425,14 @@ class DataflowWorkerExecutor:
         self._execution_ports = {key: value for key, value in self._execution_ports.items() if key in live}
 
     def _validate_assignment(self, assignment):
-        if assignment.schema not in ("demiflow.dataflow_assignment.v3", "demiflow.dataflow_assignment.v4",
-                                      "demiflow.dataflow_assignment.v5", "demiflow.dataflow_assignment.v6", "demiflow.dataflow_assignment.v7", "demiflow.dataflow_assignment.v8", "demiflow.dataflow_assignment.v9"):
-            raise _dataflow_error("INVALID_CONTRACT", "unsupported assignment schema")
+        from demiflow.execution.contracts.dataflow import WorkerAssignment
+        from demiflow.execution.contracts.dataflow_codec import validate_dataflow_record
+        if type(assignment) is not WorkerAssignment:
+            raise _dataflow_error('INVALID_CONTRACT', 'Worker load requires its original typed assignment')
+        # The neutral contract owns published versions and their required
+        # fields, including v10's explicit RequestBindings. A second list here
+        # drifts from the actual producer and cannot validate missing authority.
+        validate_dataflow_record(assignment, type_name='WorkerAssignment', bounds=assignment.bounds)
         if not assignment.stages:
             raise _dataflow_error("INVALID_CONTRACT", "assignment has no stages")
         if not assignment.lease.partition_ids:
@@ -784,7 +793,8 @@ class DataflowWorkerExecutor:
                 or work.partition_id not in assignment.lease.partition_ids):
             raise _dataflow_error('FENCED', 'Chunk work lacks its original loaded physical assignment')
         return validate_chunk_work(work, action_id=assignment.action_id, plan_revision=assignment.plan_revision,
-            stages=physical.stages, splits=physical.splits, policies=physical.chunk_policies)
+            stages=physical.stages, splits=physical.splits, policies=physical.chunk_policies,
+            bounds=assignment.bounds)
 
     def start_work(self, work, *, assignment_epoch, restore_ref=None):
         """Occupy the original slot before constructing this work's private execution."""

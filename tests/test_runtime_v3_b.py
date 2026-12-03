@@ -192,7 +192,7 @@ def _start(worker):
             continue
         assignment = other.assignment
         partition = assignment.lease.partition_ids[0]
-        work = execution._initial_work(other.stage, partition).work
+        work = execution._initial_work(other.stage, partition)
         other.work = work
         other.driver.journal_service.register_worker(assignment.lease, other.stage.occurrences,
             work=work, assignment_epoch=other.epoch)
