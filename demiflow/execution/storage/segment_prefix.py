@@ -3,7 +3,7 @@
 Only a boundary leaf may need row-format interpretation by its caller. This
 module knows neither sinks nor commits and grants no publication authority.
 """
-from .segments import SEGMENTS_MEDIA, RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA, FINITE_RECORDS_MEDIA, ARROW_STREAM_MEDIA
+from .segments import SEGMENTS_MEDIA, _LEAF_MEDIA
 from .segments import _read, _ref, _entry, _fail
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
@@ -13,9 +13,8 @@ def verify_segment_head(store, root, bounds, *, rows, size):
         node = _read(store, root, bounds)
         if node['rows'] != rows or node['bytes'] != size:
             _fail('Segment root counters differ from the original output descriptor')
-        _children(store, _entry(root, rows=rows, size=size, height=node['height']), bounds)
         return _entry(root, rows=rows, size=size, height=node['height'])
-    if root.media_type not in (RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA, FINITE_RECORDS_MEDIA, ARROW_STREAM_MEDIA):
+    if root.media_type not in _LEAF_MEDIA:
         _fail('Output root is not an original record segment')
     if root.size_bytes != size:
         _fail('Output leaf bytes differ from its original descriptor')

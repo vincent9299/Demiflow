@@ -247,8 +247,8 @@ def test_invalid_restore_keeps_original_readable_prefix(tmp_path):
         key = blocks.prepare_blocks()[0]
         _, ref, rows, size = blocks.seal_block(key)
         original = blocks.blocks
-        with pytest.raises(DataflowError, match='totals disagree'):
-            blocks.restore(dict(rows=2, bytes=size, partitions=[dict(data_ref=asdict(ref), rows=rows, bytes=size)]))
+        with pytest.raises(DataflowError, match='differs from its manifest'):
+            blocks.restore(dict(data_ref=asdict(ref), rows=2, bytes=size))
         assert blocks.blocks is original and (blocks.rows, blocks.bytes) == (rows, size)
         assert b''.join(block_chunks(store, blocks.seal_block(key)[1], bounds())) == b'original\n'
         blocks.close()

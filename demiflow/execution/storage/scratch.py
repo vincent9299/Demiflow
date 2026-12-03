@@ -32,9 +32,13 @@ class KernelScratch:
         self.operation = store._staging_operation() if stage_id is None else stage_id
         self.owner, self.path = staging_paths(store.root, store.store_id, self.operation)
         self._promoting = False
+        self._entered = False
 
     @scratch_operation
     def __enter__(self):
+        if self._entered:
+            raise DataflowError('FENCED', 'Scratch storage cannot reopen its original operation')
+        self._entered = True
         self._file_slots = self.store.file_slots(self.store.SCRATCH_FILES)
         self._file_slots.__enter__()
         try:

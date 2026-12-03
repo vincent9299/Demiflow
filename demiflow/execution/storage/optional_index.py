@@ -47,7 +47,7 @@ def optional_index(journal, fence, store, *, capacity, write, memory=None):
         with store.file_slots(4):
             path.parent.mkdir(parents=True, exist_ok=True)
             descriptor = os.open(path, (os.O_RDWR | os.O_CREAT if write else os.O_RDONLY)
-                                 | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+                                 | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
             try:
                 fcntl.flock(descriptor, (fcntl.LOCK_EX if write else fcntl.LOCK_SH) | fcntl.LOCK_NB)
                 held = os.fstat(descriptor)

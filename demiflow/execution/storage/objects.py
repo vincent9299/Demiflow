@@ -44,6 +44,12 @@ _FILE_VIEWS = weakref.WeakValueDictionary()
 _FILE_VIEWS_LOCK = threading.Lock()
 
 
+def _file_count(value):
+    if type(value) is not int or not 0 <= value < 2**63:
+        raise DataflowError('INVALID_CONTRACT', 'Artifact file count must be a nonnegative int63')
+    return value
+
+
 def _open_files(root):
     # Weak values expire after all views and outstanding leases are gone; no
     # run registry, durable reservation or second resource allocator is created.
@@ -401,7 +407,7 @@ class RunArtifactStore:
 
     def available_file_slots(self, *, maximum=None):
         """Effective remaining window of every live view; snapshot, not a grant."""
-        maximum = self._bounds.max_open_files if maximum is None else min(maximum,self._bounds.max_open_files)
+        maximum = self._bounds.max_open_files if maximum is None else min(_file_count(maximum),self._bounds.max_open_files)
         with self._file_state.lock:
             return max(0,self._remaining_files_locked(maximum))
 
@@ -413,12 +419,14 @@ class RunArtifactStore:
                                   self.READ_FILES, self.PUT_FILES, self.SCRATCH_FILES)
 
     def require_file_slots(self, count, *, maximum=None):
-        maximum = self._bounds.max_open_files if maximum is None else min(maximum,self._bounds.max_open_files)
+        _file_count(count)
+        maximum = self._bounds.max_open_files if maximum is None else min(_file_count(maximum),self._bounds.max_open_files)
         with self._file_state.lock:
             if count > self._remaining_files_locked(maximum):
                 raise DataflowError('BUDGET_EXCEEDED', 'Artifact open file budget is insufficient')
 
     def _acquire_files(self, count):
+        _file_count(count)
         with self._file_state.lock:
             limit = self._bounds.max_open_files
             if count > self._remaining_files_locked(limit):
@@ -924,12 +932,15 @@ def _file_digest(path: Path, *, max_bytes: int, object_lease=None, deadline=None
                 if deadline is not None and time.monotonic() >= deadline:
                     raise DataflowError('DEADLINE_EXCEEDED', 'Artifact inspection exceeded its original maintenance deadline')
                 chunk = stream.read(min(65536 if deadline is not None else _MAX_CHUNK_BYTES, max_bytes - total + 1))
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise DataflowError('DEADLINE_EXCEEDED', 'Artifact inspection exceeded its original maintenance deadline')
                 if not chunk:
                     break
                 total += len(chunk)
                 if total > max_bytes:
                     raise DataflowError('CORRUPT_ARTIFACT', 'Artifact grew beyond its reference')
                 digest.update(chunk)
+                del chunk
         object_lease.check(path=path)
     finally:
         if own:

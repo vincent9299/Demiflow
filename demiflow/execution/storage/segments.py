@@ -547,6 +547,9 @@ class RecordBlocks:
             raise DataflowError('INVALID_CONTRACT', 'Invalid bounded logical block partition')
         key = (tag.occurrence_id, tag.index) if tag is not None else (self.partition_id, -1)
         if key not in self.blocks:
+            if tag is not None and any(old is not None and old.occurrence_id == tag.occurrence_id
+                                       and old.count != tag.count for old, _ in self.blocks.values()):
+                raise DataflowError('INVALID_CONTRACT', 'logical block count changed within an action')
             if len(self.blocks) >= self.bounds.max_partitions:
                 raise DataflowError('BUDGET_EXCEEDED', 'terminal logical blocks exceed max_partitions')
             self._admit_metadata(blocks=1)
@@ -630,9 +633,9 @@ class RecordBlocks:
         if tag is not None and (tag.occurrence_id, tag.count) not in self._layouts:
             if tag.count > self.bounds.max_partitions:
                 raise DataflowError('BUDGET_EXCEEDED', 'logical block count exceeds max_partitions')
-            self._layouts.add((tag.occurrence_id, tag.count))
             for index in range(tag.count):
                 self._block(BlockPartition(tag.occurrence_id, index, tag.count))
+            self._layouts.add((tag.occurrence_id, tag.count))
         key = self._block(tag)
         self._check_workspace()
         if size > record_tail_storage_bound(bounds=self.bounds):
@@ -793,7 +796,13 @@ class RecordBlocks:
         from demiflow.execution.contracts.dataflow_codec import validate_sink_reference
         if type(manifest) is not dict:
             _fail('terminal restore requires an explicit manifest')
+        from ..contracts.record_codec import metadata_bytes
+        self._check_workspace(4 * metadata_bytes(manifest) + 4096)
         if 'partitions' in manifest:
+            from ..outputs.manifests import validate_work_shape
+            # 12 owns the versioned working projection; storage never guesses
+            # a work format from cumulative/publication or anonymous JSON.
+            validate_work_shape(manifest, bounds=self.bounds)
             parts = manifest['partitions']
             if type(parts) not in (list, tuple):
                 _fail('terminal manifest partitions must be a sequence')
@@ -814,7 +823,8 @@ class RecordBlocks:
                                     or any(type(name) is not str for name in columns)
                                     or len(set(columns)) != len(columns)):
             _fail('terminal manifest columns are invalid')
-        blocks, layouts, held = {}, set(), [columns]
+        blocks, layouts, counts = {}, set(), {}
+        held = [columns, counts]
         with self.hold_metadata(manifest), self.hold_metadata(held):
             for part in parts:
                 if type(part) is not dict or not {'data_ref', 'rows', 'bytes'} <= set(part):
@@ -833,6 +843,9 @@ class RecordBlocks:
                 key = (tag.occurrence_id, tag.index) if tag is not None else (self.partition_id, -1)
                 if key in blocks:
                     _fail('terminal manifest repeats a logical block')
+                if tag is not None:
+                    if counts.setdefault(tag.occurrence_id, tag.count) != tag.count:
+                        _fail('terminal manifest changes a logical block count')
                 self._check_workspace((len(blocks) + 1) * 1024 + 2048)
                 forest = SegmentForest(self.store, self.bounds, frame_call=self._index_call,
                                        metadata_context=self.hold_metadata)
@@ -847,6 +860,8 @@ class RecordBlocks:
                     or sum(f.bytes for _, f in blocks.values()) != manifest['bytes']):
                 _fail('terminal partition totals disagree with manifest')
             # No live state changes until the entire replacement is validated.
+            layouts = {(occurrence, count) for occurrence, count in layouts
+                       if all((occurrence, index) in blocks for index in range(count))}
             self.close()
             self._metadata_revision += 1
             self.blocks, self._layouts = blocks, layouts

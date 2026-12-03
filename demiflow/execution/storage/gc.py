@@ -981,6 +981,7 @@ class _Trace:
         for root in self.refs:
             pending = [(root, False)]
             while pending:
+                self.check()
                 key, leaving = pending.pop()
                 if key in depths:
                     continue
@@ -1373,7 +1374,8 @@ def _collect(journal, fence, *, bounds, max_objects=64, deadline=None, checkpoin
                 # Existing owner-inode reconciliation may settle actually
                 # closed scratch. Every still-live/UNKNOWN unlisted owner
                 # blocks the next proof; no absence/timeout earns a refund.
-                recover_staging(action, bounds=bounds, max_items=min(4096, bounds.max_pending_events))
+                recover_staging(action, bounds=bounds, max_items=min(4096, bounds.max_pending_events),
+                                deadline=deadline)
                 with journal.execution_guard(fence) as db:
                     purpose = require_ready(db, fence, checkpoint[0], checkpoint[1], bounds)
             for item in journal.dataflow_gc_intents():

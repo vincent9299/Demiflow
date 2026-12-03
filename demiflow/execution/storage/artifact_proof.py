@@ -11,6 +11,8 @@ from demiflow.execution.contracts.recovery_contract import RecoveryContractError
 
 class ArtifactProofs:
     def __init__(self, capacity=256):
+        if type(capacity) is not int or not 0 <= capacity < 2**63:
+            raise ValueError('Artifact proof cache capacity must be a nonnegative int63')
         self.capacity = capacity
         self.values = OrderedDict()
         self.lock = threading.Lock()
@@ -41,9 +43,14 @@ class ArtifactProofs:
                     self.hits += 1
             if not cached:
                 digest = hashlib.sha256()
-                for raw in iter(lambda: source.read(1024**2), b''):
+                consumed = 0
+                while raw := source.read(min(65536, size - consumed + 1)):
+                    consumed += len(raw)
+                    if consumed > size:
+                        raise RecoveryContractError('Artifact proof size changed')
                     digest.update(raw)
-                if digest.hexdigest() != sha256:
+                    del raw
+                if consumed != size or digest.hexdigest() != sha256:
                     raise RecoveryContractError('Artifact checksum differs')
             if (self.signature(before) != self.signature(os.fstat(source.fileno())) or
                     self.signature(before) != self.signature(path.stat())):

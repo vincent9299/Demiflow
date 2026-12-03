@@ -45,9 +45,15 @@ def open_regular_file(path):
         fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
                      dir_fd=parent)
         with os.fdopen(fd, 'rb') as stream:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode):
                 raise RecoveryContractError("Model member must be a regular file")
             yield stream
+            after = os.fstat(fd)
+            visible = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+            version = lambda info: (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            if version(before) != version(after) or version(after) != version(visible):
+                raise RecoveryContractError("Model member changed during its original read")
     finally:
         os.close(parent)
 
@@ -59,6 +65,8 @@ def _transfer(source, expected, size, output=None, *, check_stop):
         if check_stop is not None:
             check_stop()
         data = source.read(min(1024 * 1024, size - length + 1))
+        if check_stop is not None:
+            check_stop()
         if not data:
             break
         length += len(data)
@@ -67,6 +75,7 @@ def _transfer(source, expected, size, output=None, *, check_stop):
         digest.update(data)
         if output is not None:
             output.write(data)
+        del data
     if length != size or digest.hexdigest() != expected:
         raise RecoveryContractError("Model object content differs from its immutable identity")
 
@@ -225,9 +234,12 @@ class ModelStore:
 
 
 def read_metadata(path, limit):
+    if type(limit) is not int or not 0 <= limit < 2**63:
+        raise ValueError("Job metadata requires a bounded byte limit")
+    path = Path(path).absolute()
     if path.resolve(strict=True) != path:
         raise ValueError("Job metadata must be a direct file")
-    with path.open('rb') as stream:
+    with open_regular_file(path) as stream:
         raw = stream.read(limit + 1)
     if len(raw) > limit:
         raise ValueError("Job metadata exceeds its admitted byte limit")

@@ -20,6 +20,7 @@ class ArrowBatchCache:
     def close(self):
         with self._lock:
             self.ref = self.batch = self.header = None
+            self._projection = None
 
     def load(self, ref):
         import pyarrow as pa
@@ -160,7 +161,9 @@ _UNBOUND_ASSIGNMENT = object()
 
 def batch_cache(store, bounds, *, assignment=_UNBOUND_ASSIGNMENT):
     cache = getattr(store, '_arrow_payload_cache', None)
-    if cache is None:
+    if cache is None or cache.bounds != bounds:
+        if cache is not None:
+            cache.close()
         cache = ArrowBatchCache(store, bounds, assignment=None if assignment is _UNBOUND_ASSIGNMENT else assignment)
         store._arrow_payload_cache = cache
     if assignment is not _UNBOUND_ASSIGNMENT:

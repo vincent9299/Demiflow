@@ -367,17 +367,24 @@ def _shared_identity(root, fd, local, nonce):
 def protocol_identity(root):
     path = Path(root) / HEADER
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except FileNotFoundError:
         return None
     try:
+        held = os.fstat(fd)
+        if not stat.S_ISREG(held.st_mode) or held.st_size > 256:
+            raise DataflowError('FENCED', 'Published object protocol header is not bounded regular metadata')
         with os.fdopen(fd, 'rb', closefd=False) as stream:
             raw = stream.read(257)
+        visible, after = path.lstat(), os.fstat(fd)
+        signature = lambda info: (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        if signature(held) != signature(after) or signature(visible) != signature(after):
+            raise DataflowError('FENCED', 'Published object protocol header changed while reading')
         value = json.loads(raw)
         if len(raw) > 256 or type(value) is not list:
             raise ValueError('invalid lease header')
         return validate_identity(value)
-    except (ValueError, TypeError) as exc:
+    except (ValueError, TypeError, OSError) as exc:
         raise DataflowError('FENCED', 'Published object protocol header is invalid') from exc
     finally:
         os.close(fd)
