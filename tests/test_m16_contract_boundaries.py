@@ -585,3 +585,39 @@ def test_runtime_request_binding_views_keep_original_physical_sender(quota):
     with pytest.raises(d.DataflowError, match='Historical runtime'):
         replace(services, assignment=replace(assignment,
             schema='demiflow.dataflow_assignment.v9', request_bindings=None))
+
+
+def test_wire_artifact_roots_ignore_business_json_reference_lookalikes():
+    from dataclasses import asdict
+    from test_runtime_v3_c import aref
+    actual = aref()
+    fake = replace(actual, key='untrusted', digest='f' * 64)
+    source = make('SourceSnapshot', immutable_identity=asdict(fake), manifest_ref=actual)
+    physical = make('PhysicalDataflow', sources=(source,), constants_ref=actual)
+    frame = json.loads(wire.encode_wire(physical, type_name='PhysicalDataflow', bounds=bounds()))
+    assert wire.wire_artifact_roots(frame, type_name='PhysicalDataflow', bounds=bounds()) == (actual,)
+    with pytest.raises(d.DataflowError, match='BUDGET_EXCEEDED'):
+        wire.wire_artifact_roots(frame, type_name='PhysicalDataflow', bounds=bounds(max_control_bytes=128))
+    frame['payload']['sources'][0]['manifest_ref']['size_bytes'] += 1
+    with pytest.raises(d.DataflowError, match='conflicting original identities'):
+        wire.wire_artifact_roots(frame, type_name='PhysicalDataflow', bounds=bounds())
+
+
+def test_wire_artifact_roots_share_original_history_digest_validation(monkeypatch):
+    from test_runtime_v3_c import aref
+    physical = make('PhysicalDataflow', schema='demiflow.physical_dataflow.v3')
+    payload = wire._project_payload(physical, 'PhysicalDataflow', bounds=bounds(),
+                                    wire_schema=wire.WIRE_SCHEMA)
+    projection = wire._physical_history_identity(payload, 'PhysicalDataflow', wire.WIRE_SCHEMA)
+    del projection['plan_id']
+    payload['plan_id'] = wire._canonical_sha(['dataflow-physical-v3', projection])
+    frame = dict(schema=wire.WIRE_SCHEMA, type='PhysicalDataflow', payload=payload)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('No executable history construction')
+    monkeypatch.setattr(wire, '_construct_payload', forbidden)
+    assert wire.wire_artifact_roots(frame, type_name='PhysicalDataflow', bounds=bounds()) == (aref(),)
+    old = wire.decode_physical_history_projection(json.dumps(frame).encode(), bounds=bounds())
+    assert old['physical_digest'] == payload['plan_id']
+    payload['plan_id'] = '0' * 64
+    with pytest.raises(d.DataflowError, match='CORRUPT_ARTIFACT'):
+        wire.wire_artifact_roots(frame, type_name='PhysicalDataflow', bounds=bounds())

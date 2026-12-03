@@ -2167,7 +2167,7 @@ def _validate_physical_history_rules(payload, type_name):
                 raise _err('Historical kernel windows must name assigned occurrences')
             for value in windows.values():
                 _check_int(value, 'Historical kernel window', 1)
-        _construct_profile(payload['profile'], 'Historical profile')
+        _validate_profile(payload['profile'], 'Historical profile')
     elif type_name == 'FiniteScope':
         _cross_finitescope(payload)
     elif type_name == 'RuntimePolicy':
@@ -2175,8 +2175,8 @@ def _validate_physical_history_rules(payload, type_name):
         if mode is not None and (mode != 'thread' or payload['provider'] != 'local'):
             raise _err('Historical thread worker mode requires local provider')
         if payload.get('native_limits') is not None:
-            from .dataflow import _native_limits
-            _native_limits(payload['native_limits'])
+            from .dataflow import _validate_native_limits
+            _validate_native_limits(payload['native_limits'])
     elif type_name == 'ValueEdge':
         if not (payload['kind'] == 'fixed_dataset' and payload['step'] is None
                 and payload['output_port'] == 'dataset' or
@@ -2205,8 +2205,6 @@ def _physical_history_identity(payload, type_name, wire_schema):
         if kind in ('refs', 'dtos'):
             name = 'ArtifactRef' if kind == 'refs' else spec[1]
             return [_physical_history_identity(item, name, wire_schema) for item in value]
-        if kind == 'profile':
-            return _construct_profile(value, 'Historical profile').to_dict()
         return value
 
     omitted = {'RuntimePolicy': {'max_active_workers', 'native_limits', 'worker_mode'},
@@ -2216,6 +2214,26 @@ def _physical_history_identity(payload, type_name, wire_schema):
             if not (name in omitted and payload.get(name) is None)
             and not (type_name == 'PhysicalDataflow' and not payload.get('jobs')
                      and name in {'jobs', 'value_edges'})}
+
+
+def _physical_history_frame(frame, *, bounds):
+    """Same original full format and digest check for bytes and parsed readers."""
+    if type(frame) is not dict or set(frame) != {'schema', 'type', 'payload'}:
+        raise _err('Physical history frame must have closed schema/type/payload')
+    if frame['schema'] not in (WIRE_SCHEMA, 'demiflow.runtime_wire.v4'):
+        raise DataflowError('INCOMPATIBLE_HISTORY', 'Unsupported physical history wire version')
+    if frame['type'] != 'PhysicalDataflow':
+        raise _err('Physical history type differs')
+    _measure_document(frame, bounds)
+    payload = frame['payload']
+    _validate_payload(payload, 'PhysicalDataflow', wire_schema=frame['schema'])
+    projection = _physical_history_identity(payload, 'PhysicalDataflow', frame['schema'])
+    del projection['plan_id']
+    digest = _canonical_sha(['dataflow-physical-v4' if payload.get('jobs') else
+                             'dataflow-physical-v3', projection])
+    if digest != payload['plan_id']:
+        raise _err('Historical physical digest differs from its original plan_id')
+    return payload, digest
 
 
 def decode_physical_history_projection(raw: bytes, *, bounds: Bounds) -> Mapping[str, object]:
@@ -2230,21 +2248,7 @@ def decode_physical_history_projection(raw: bytes, *, bounds: Bounds) -> Mapping
     try:
         frame = json.loads(raw.decode('utf-8'), parse_constant=_reject_constant,
                            object_pairs_hook=_no_duplicate_keys)
-        if type(frame) is not dict or set(frame) != {'schema', 'type', 'payload'}:
-            raise _err('Physical history frame must have closed schema/type/payload')
-        if frame['schema'] not in (WIRE_SCHEMA, 'demiflow.runtime_wire.v4'):
-            raise DataflowError('INCOMPATIBLE_HISTORY', 'Unsupported physical history wire version')
-        if frame['type'] != 'PhysicalDataflow':
-            raise _err('Physical history type differs')
-        _measure_document(frame, bounds)
-        payload = frame['payload']
-        _validate_payload(payload, 'PhysicalDataflow', wire_schema=frame['schema'])
-        projection = _physical_history_identity(payload, 'PhysicalDataflow', frame['schema'])
-        del projection['plan_id']
-        digest = _canonical_sha(['dataflow-physical-v4' if payload.get('jobs') else
-                                 'dataflow-physical-v3', projection])
-        if digest != payload['plan_id']:
-            raise _err('Historical physical digest differs from its original plan_id')
+        payload, digest = _physical_history_frame(frame, bounds=bounds)
         return MappingProxyType(dict(
             schema=payload['schema'], dag_id=payload['dag_id'], plan_id=payload['plan_id'],
             plan_revision=payload['plan_revision'], bounds=Bounds(**payload['bounds']),
@@ -2257,6 +2261,81 @@ def decode_physical_history_projection(raw: bytes, *, bounds: Bounds) -> Mapping
         raise DataflowError('CORRUPT_ARTIFACT', str(exc)) from exc
     except (UnicodeError, ValueError, TypeError, KeyError, ResourceError) as exc:
         raise DataflowError('CORRUPT_ARTIFACT', 'Invalid physical history document') from exc
+
+
+def wire_artifact_roots(frame: dict, *, type_name: str, bounds: Bounds) -> tuple[ArtifactRef, ...]:
+    """Read only declared reference fields; ordinary JSON never grants a root.
+
+    The result is a bounded passive dependency projection. The original storage
+    owner separately authenticates reachability, physical versions and holds.
+    """
+    _check_bounds(bounds)
+    if type_name not in ('DataflowGraph', 'PhysicalDataflow', 'WorkerAssignment'):
+        raise _err('Unsupported artifact root wire carrier')
+    if type(frame) is not dict:
+        raise _err('Artifact root projection requires the original closed wire frame')
+    historical = (type_name == 'PhysicalDataflow'
+                  and frame.get('schema') in (WIRE_SCHEMA, 'demiflow.runtime_wire.v4'))
+    wire_schema = frame.get('schema') if historical else None
+    if historical:
+        try:
+            payload, _ = _physical_history_frame(frame, bounds=bounds)
+        except DataflowError as exc:
+            if exc.code in {'BUDGET_EXCEEDED', 'INCOMPATIBLE_HISTORY'}:
+                raise
+            raise DataflowError('CORRUPT_ARTIFACT', str(exc)) from exc
+    else:
+        payload = _frame_payload(frame, type_name)
+        _measure_document(frame, bounds)
+        _validate_payload(payload, type_name)
+    roots = {}
+
+    def record(ref):
+        key = ref['store_id'], ref['key']
+        previous = roots.setdefault(key, ref)
+        if previous != ref:
+            raise _err('Artifact root projection contains conflicting original identities')
+
+    def visit(value, name):
+        if name == 'ArtifactRef':
+            record(value)
+            return
+        for field, spec in _wire_fields(name, value, wire_schema=wire_schema):
+            walk(value.get(field), spec)
+
+    def walk(value, spec):
+        if value is None:
+            return
+        kind = spec[0]
+        if kind in ('ref', 'opt_ref'):
+            record(value)
+        elif kind == 'refs':
+            for item in value:
+                record(item)
+        elif kind == 'refmap':
+            for item in value.values():
+                record(item)
+        elif kind in ('dto', 'opt_dto'):
+            visit(value, spec[1])
+        elif kind == 'dtos':
+            for item in value:
+                visit(item, spec[1])
+        elif kind in ('dtomap', 'share_dtomap'):
+            for item in value.values():
+                visit(item, spec[1])
+        elif kind == 'union':
+            visit(value['payload'], value['type'])
+        elif kind == 'unions':
+            for item in value:
+                walk(item, ('union', spec[1]))
+        elif kind == 'unionmap':
+            for item in value.values():
+                walk(item, ('union', spec[1]))
+        # JSON, credentials, profiles, strings and private runtime values have
+        # no declared ArtifactRef semantics and are deliberately not traversed.
+
+    visit(payload, type_name)
+    return tuple(ArtifactRef(**ref) for _, ref in sorted(roots.items()))
 
 
 def _canonical_sha(document):
