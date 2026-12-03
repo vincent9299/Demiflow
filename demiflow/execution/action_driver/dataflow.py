@@ -1458,6 +1458,7 @@ class DataflowExecution:
                 self._exchange.restore_finite(prior['finite_seals'])
             self._durable_residency = DurableResidency(self._physical, self._graph, self._exchange,
                 bounds=self._bounds, prior=prior, image=self._restore_image,
+                assert_recovered_custody=self._checkpoint.assert_recovered_parked_custody,
                 restore_outputs=None if self._chunk_domains else self._restore_completed_channels)
             self._phases = self._durable_residency.groups
             if self._chunk_domains:
