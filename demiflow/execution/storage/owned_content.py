@@ -347,6 +347,98 @@ def prepare_external_bindings(action, *, graph, hosts, store, bounds, deadline, 
                         proof=proof, challenge_ref=challenge, bounds=bounds)
 
 
+
+def bind_external_content(store, *, spec, services, occurrence):
+    """Authenticate a sealed reader before its first business read.
+
+    The original work-scoped journal resolves the actual admitted host proof.
+    The returned maker only verifies content in that one persistent namespace;
+    it never admits a provider from a row's URI or opens the driver database.
+    """
+    import time
+    from dataclasses import asdict
+    from collections.abc import Mapping
+    from demiflow.objects import (LocalObjectStore, ObjectRef, local_content_declaration,
+                                  inspect_local_content)
+    from ..contracts.dataflow import (KernelSpec, RuntimeServices, NativeJournalCommand,
+                                      NativeJournalReply, DomainProof, ExternalContent, thaw_json)
+    from ..contracts.recovery_contract import identity
+    from ..contracts.record_codec import admit_workspace, metadata_bytes
+    from ..hosts.store_capabilities import external_content_namespace
+    if (type(store) is not LocalObjectStore or type(spec) is not KernelSpec
+            or type(services) is not RuntimeServices or services.work is None
+            or services.assignment_epoch is None):
+        raise DataflowError('FENCED', 'External reader requires its original admitted work')
+    bounds = services.bounds
+    stages = tuple(stage for stage in services.assignment.stages
+                   if stage.stage_id == services.work.stage_id)
+    if len(stages) != 1 or occurrence not in stages[0].occurrences:
+        raise DataflowError('FENCED', 'External reader differs from its original work occurrence')
+    original = local_content_declaration(store, dict(root=str(store.directory), relocations=(),
+                                                      layout='sha256_prefix2'))
+    declarations = spec.configuration.get('external_content_stores', ())
+    if (type(declarations) is not tuple or len(declarations) > bounds.max_nodes
+            or spec.configuration.get('material_output') is not True
+            or sum(declaration == original for declaration in declarations) != 1):
+        raise DataflowError('FENCED', 'External reader lacks its exact sealed provider declaration')
+    retained = 4 * metadata_bytes(original) + 4096
+    admit_workspace(retained, bounds)
+    request_key = identity(['external-content-binding-query-v1', original['provider'],
+                            thaw_json(original['store_identity'])])
+    operation_id = identity(['external-content-binding-query-v1', services.assignment.action_id,
+                             occurrence, request_key])
+    command = NativeJournalCommand(operation_id=operation_id, operation='external_content_binding',
+        action_id=services.assignment.action_id, node_id=occurrence, request_key=request_key,
+        request_ref=None, value_ref=None, reservation=None,
+        options=dict(provider=original['provider'], store_identity=thaw_json(original['store_identity'])))
+    services.check_stop()
+    deadline = time.monotonic() + bounds.timeout_ms / 1000
+    reply = services.journal.native_request(command)
+    services.check_stop()
+    if (type(reply) is not NativeJournalReply or reply.operation_id != operation_id or reply.value_ref is not None
+            or not isinstance(reply.value, Mapping) or set(reply.value) != {'provider', 'store_identity', 'proof'}
+            or reply.value['provider'] != original['provider']
+            or reply.value['store_identity'] != original['store_identity']):
+        raise DataflowError('FENCED', 'External reader lost its original provider query reply')
+    retained += 4 * metadata_bytes(reply.value)
+    admit_workspace(retained + 65536, bounds)
+    proof = DomainProof(**reply.value['proof'])
+    if (not proof.durable or proof.host_id != services.assignment.lease.host_id
+            or proof.store_id != original['store_identity']['store_id']):
+        raise DataflowError('FENCED', 'External reader proof differs from its original admitted host')
+    def current(limit):
+        services.check_stop()
+        if time.monotonic() >= limit:
+            raise DataflowError('DEADLINE_EXCEEDED', 'External reader exhausted its original operation deadline')
+    current(deadline)
+    with services.store.file_slots(3):
+        if external_content_namespace(original['store_identity'], deadline=deadline) != proof.namespace_digest:
+            raise DataflowError('FENCED', 'External reader lost its original physical namespace')
+    current(deadline)
+
+    def make_reference(object_ref, size_bytes):
+        services.check_stop()
+        if (type(object_ref) is not ObjectRef or type(size_bytes) is not int or not 0 <= size_bytes < 2**63
+                or LocalObjectStore.recovery_identity(store) != dict(original['store_identity'])):
+            raise DataflowError('FENCED', 'External material differs from its bound original provider')
+        reference = ExternalContent('external_content', original['provider'], proof.store_id,
+                                    asdict(object_ref), size_bytes, proof, original['retention'])
+        admit_workspace(retained + 4 * metadata_bytes(reference) + 65536, bounds)
+        limit = time.monotonic() + bounds.timeout_ms / 1000
+        with services.store.file_slots(5):
+            if external_content_namespace(original['store_identity'], deadline=limit) != proof.namespace_digest:
+                raise DataflowError('FENCED', 'External material lost its original physical namespace')
+            try:
+                inspect_local_content(store, object_ref, expected_size=size_bytes, check_stop=lambda: current(limit))
+            except (OSError, ValueError) as exc:
+                raise DataflowError('CORRUPT_ARTIFACT', 'External material failed its original full-byte inspection') from exc
+            if external_content_namespace(original['store_identity'], deadline=limit) != proof.namespace_digest:
+                raise DataflowError('FENCED', 'External material namespace changed during inspection')
+        current(limit)
+        return reference
+    return make_reference
+
+
 def inspect_external_content(journal, reference, *, store, bounds, deadline, check):
     """Inspect only a persistent provider authenticated by its original journal.
 
