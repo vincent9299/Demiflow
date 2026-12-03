@@ -652,7 +652,7 @@ def _publication_blocks(window, manifest, *, store, bounds, batch_rows, publicat
     import itertools
     import pyarrow as pa
     from demiflow.execution.contracts.record_codec import _decode_payload
-    from demiflow.execution.contracts.record_codec import decode_frame, decode_document, line_limit, read_chunk_bytes, admit_workspace, metadata_bytes, raw_workspace, _typed_shape, _json_shape
+    from demiflow.execution.contracts.record_codec import decode_frame, decode_document, line_limit, read_chunk_bytes, admit_workspace, metadata_bytes, raw_workspace, retained_record_bytes
     from demiflow.execution.storage.streams import frame_stream, read_document
     from demiflow.execution.contracts.dataflow import thaw_record_value
     from demiflow.execution.storage.record_schema import RecordSchemas
@@ -839,10 +839,10 @@ def _publication_blocks(window, manifest, *, store, bounds, batch_rows, publicat
                         sequence=item['sequence'], bounds=bounds,
                         _frame_retained=stream.buffered_bytes)
                     del raw, item
-                    held_record_bytes = (_typed_shape(record.inline, bounds.max_row_bytes)[1]
-                        if record.inline is not None else 0)
-                    held_record_bytes += (_json_shape(record.source_position, bounds.max_control_bytes)[1]
-                        + metadata_bytes((record.payload_ref, record.schema_ref, record.record_id)) + 256)
+                    # The next row remains alive while the previous window is
+                    # converted. Count its original typed dependencies and
+                    # native owner through the shared Record accounting too.
+                    held_record_bytes = retained_record_bytes(record, bounds)
                     if is_arrow_record(record):
                         if batch:
                             for output in tables():

@@ -304,7 +304,7 @@ class GraphWriteBatches:
                         blocks.close()
         finally:
             if self.material is not None:
-                sink.close()
+                self.service._close_sink(sink)
         if fact['status'] != 'acked':
             raise UnresolvedCommit('Original batch write has no ACKed scope')
         if batch['finish'] and self.material is None and self.service.confirm_output is not None:
@@ -384,6 +384,9 @@ class GraphWriteBatches:
             raise DataflowError('UNKNOWN_EFFECT', 'Cannot establish original confirmed batch write') from exc
         except (OSError, ValueError, RecoveryContractError) as exc:
             raise DataflowError('CORRUPT_ARTIFACT', 'Confirmed batch write receipt differs') from exc
+        finally:
+            if self.material is not None:
+                self.service._close_sink(sink)
         native = verified['receipts'][occurrence]['data']['native']
         if no_effect is None:
             selected_rows = batch['rows'] if batch.get('selected') is None else len(batch['selected'])
@@ -444,7 +447,7 @@ class GraphWriteBatches:
         from .write_operator import WRITE_SCHEMA
         from demiflow.execution.checkpoint.commit import CommitCoordinator
         from demiflow.execution.contracts import state_codec
-        from demiflow.execution.contracts.dataflow import RECOVERY_IMAGE_SCHEMA
+        from demiflow.execution.contracts.dataflow import RECOVERY_IMAGE_SCHEMA, RECOVERY_IMAGE_SCHEMA_V7
         from demiflow.execution.contracts.dataflow_codec import compute_participant_id, compute_whole_work_id
         from demiflow.execution.journal.dataflow_stage_facts import stream_scopes
         from demiflow.execution.storage.streams import read_kernel_image
@@ -458,7 +461,8 @@ class GraphWriteBatches:
                                         self.stage.stage_id, partition)
         completion = image.completed_work.get(work_id) if image is not None else None
         if completion is not None and (
-                image.schema != RECOVERY_IMAGE_SCHEMA or not self.service.execution._checkpoint.is_latest_image(image)
+                image.schema not in (RECOVERY_IMAGE_SCHEMA, RECOVERY_IMAGE_SCHEMA_V7)
+                or not self.service.execution._checkpoint.is_latest_image(image)
                 or not any(c.participant_id == participant and c.work_id == work_id
                            and c.completion_ref == completion for c in image.contributions)):
             raise DataflowError('CORRUPT_ARTIFACT', 'Completed write lacks its original ACKed work proof')

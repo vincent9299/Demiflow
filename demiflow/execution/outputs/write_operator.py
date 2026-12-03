@@ -264,6 +264,20 @@ class GraphWriteService:
     def close_pending(self):
         return bool(self._unclosed_sinks)
 
+    def _close_sink(self, sink):
+        """Keep the exact phase adapter if its physical close must be retried."""
+        import sys
+        original = sys.exception()
+        try:
+            sink.close()
+        except BaseException as error:
+            if not any(held is sink for held in self._unclosed_sinks):
+                self._unclosed_sinks.append(sink)
+            if original is not None:
+                original.add_note('Original write adapter close is still pending: ' + str(error))
+            else:
+                raise
+
     def close_unclosed_sinks(self):
         """Pure close of staging handles a failed preparation left open.
 
@@ -525,7 +539,8 @@ class GraphWriteService:
                    if item.work_id == work and item.completion_ref == ref]
         if (fact is None or fact['status'] != 'acked' or fact['action_id'] != self.action.action_id
                 or image.cut.plan_revision != physical.plan_revision or len(origins) != 1
-                or ref not in image.material_roots or ref.media_type != WORK_COMPLETION_MEDIA):
+                or ref not in (*image.material_roots, *image.evidence_refs)
+                or ref.media_type != WORK_COMPLETION_MEDIA):
             raise DataflowError('CORRUPT_ARTIFACT', 'Writer completion lacks its original acknowledged boundary')
         value = self.execution._checkpoint._read_boundary_completion(origins[0])
         if (value.work_id, value.stage_id, value.partition_id) != (work, stage.stage_id, partition):

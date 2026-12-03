@@ -435,3 +435,75 @@ def test_history_summary_keeps_material_reference_and_rejects_missing_effect():
     receipt['data']['native'] = None
     with pytest.raises(PublicationMismatch, match='lost its original'):
         write_history_summary(declaration=declaration, receipt=receipt, bounds=bounds())
+
+
+def test_publication_charges_next_records_materials_while_converting_previous_batch(tmp_path, monkeypatch):
+    from dataclasses import asdict
+    from demiflow.execution.contracts import record_codec
+    from demiflow.execution.contracts.dataflow import Record
+    from demiflow.execution.storage.segments import MATERIAL_RECORDS_MEDIA
+    from demiflow.execution.outputs.sinks import publication_blocks
+    with _output_store(tmp_path) as (_, store, port):
+        limit = port._bounds
+        # Actual registered material references, carried only in the sidecar.
+        materials = tuple(store.put(iter((bytes((i,)),)), max_bytes=1,
+            media_type='application/octet-stream') for i in range(24))
+        first = Record('a' * 64, {}, None, {'id': 1}, record_codec.row_bytes({'id': 1}, max_bytes=limit.max_row_bytes), 0)
+        second = Record('b' * 64, {}, None, {'id': 2}, record_codec.row_bytes({'id': 2}, max_bytes=limit.max_row_bytes), 1,
+                        material_refs=materials)
+        raw = record_codec.encode_frame(first, limit) + record_codec.encode_frame(second, limit)
+        ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=MATERIAL_RECORDS_MEDIA)
+        manifest = dict(partitions=[dict(partition_id='part', data_ref=asdict(ref), rows=2,
+                                        bytes=len(raw))], total_rows=2, total_bytes=len(raw), columns=['id'])
+        admissions = []
+        original = record_codec.admit_batch_conversion
+        def observe(values, *args, **kwargs):
+            admissions.append((values[0]['id'], kwargs['reserved_bytes']))
+            return original(values, *args, **kwargs)
+        monkeypatch.setattr(record_codec, 'admit_batch_conversion', observe)
+        source = publication_blocks(manifest, store=store, bounds=limit, batch_rows=1,
+            publication_workspace=limit.max_resident_bytes, publication_metadata=True)
+        try:
+            assert [row for batch in source for row in batch.to_pylist()] == [{'id': 1}, {'id': 2}]
+        finally:
+            source.close()
+        first_reservation = next(amount for row, amount in admissions if row == 1)
+        assert first_reservation >= record_codec.retained_record_bytes(second, limit)
+
+
+@pytest.mark.parametrize('primary', [False, True])
+def test_material_batch_close_keeps_original_adapter_until_physical_retry(primary):
+    from demiflow.execution.outputs.write_operator import GraphWriteService
+    from demiflow.execution.outputs.lance_sink import _BatchSink
+    from demiflow.execution.outputs.material_batches import MaterialBatchSink
+    class OriginalHandle:
+        attempts = 0
+        closed = False
+        def close(self):
+            self.attempts += 1
+            if self.attempts == 1:
+                raise OSError('original native handle remains open')
+            self.closed = True
+    handle = OriginalHandle()
+    material = MaterialBatchSink.__new__(MaterialBatchSink)
+    material.native = handle
+    adapter = _BatchSink.__new__(_BatchSink)
+    adapter._material = material
+    service = GraphWriteService.__new__(GraphWriteService)
+    service._unclosed_sinks = []
+    if primary:
+        error = RuntimeError('publication outcome unknown')
+        with pytest.raises(RuntimeError) as observed:
+            try:
+                raise error
+            finally:
+                service._close_sink(adapter)
+        assert observed.value is error
+        assert any('close is still pending' in note for note in error.__notes__)
+    else:
+        with pytest.raises(OSError, match='remains open'):
+            service._close_sink(adapter)
+    assert service.close_pending and service._unclosed_sinks == [adapter]
+    assert not handle.closed
+    service.close_unclosed_sinks()
+    assert not service.close_pending and handle.closed and handle.attempts == 2
