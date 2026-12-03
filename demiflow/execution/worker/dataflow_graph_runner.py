@@ -116,6 +116,8 @@ class WorkerGraphRunner:
         self._drained_reason = None
         self._completion_owner = None
         self._pending_completion_ref = None
+        self._completion_capture = None
+        self._capture_cleanup_roots = []
         self._memory_frontiers = {}
         self._transport_tails = {}
         self._checkpoint_input_blocks = {}
@@ -124,15 +126,13 @@ class WorkerGraphRunner:
         self._checkpoint_metadata_bytes = 0
         self._checkpoint_replay = None
         boundary = getattr(executor, '_restored_boundary', None)
-        # Ordinary whole work keeps its original v2 channel proof. Only a
-        # sealed local-capture plan or an existing LocalBoundary needs the
-        # exact block table; without a local ACK that table cannot retire.
-        # A legacy whole contribution still cannot be promoted to exact proof.
+        # Every new whole work retains its actual natural boundary, including
+        # plans without optional live capture. Only an original local boundary
+        # can restore exact history; a legacy contribution cannot invent it.
         from demiflow.execution.worker.checkpoint_budget import checkpoint_capture_cohort
         cohort = checkpoint_capture_cohort(executor._graph, executor._physical,
             getattr(executor.assignment, 'capture_cohort', ()))
-        self._checkpoint_exact = (boundary is not None or
-            work.partition_id in cohort and self._restore_contribution is None)
+        self._checkpoint_exact = boundary is not None or self._restore_contribution is None
         chunk_boundary = boundary if boundary is not None and boundary['schema'] == 'demiflow.local_boundary.v3' else None
         self._restored_finite_boundary = boundary if chunk_boundary is None else None
         if boundary is not None and chunk_boundary is None:
@@ -2055,6 +2055,10 @@ class WorkerGraphRunner:
                               if self._checkpoint_window is not None else 0)
             retained = (restored_bytes + peer_bytes + kernel_bytes + reader_bytes + source_bytes + _frame_retained
                         + self._checkpoint_metadata_bytes + replay_bytes)
+            completion_capture = getattr(self, '_completion_capture', None)
+            if completion_capture is not None:
+                retained += completion_capture.retained
+            retained += sum(root.retained_bytes for root in getattr(self, '_capture_cleanup_roots', ()))
             retained += getattr(self, '_arrow_output_metadata_bytes', 0)
             arrow_records = getattr(self, '_arrow_output_records', ())
             if arrow_records:
@@ -2680,6 +2684,8 @@ class WorkerGraphRunner:
             prefetched, release = staged['borrowed'], staged['release']
         borrowed = prefetched
         records = None
+        count = 0
+        admission_complete = False
         previous_input_hold = getattr(self, '_frame_input_hold_bytes', 0)
         try:
             if prefetched is not None and staged is None:
@@ -2748,7 +2754,19 @@ class WorkerGraphRunner:
                 self._consumed_deliveries[command['delivery_id']] = spec.channel_id
             self._remember_checkpoint_block(payload, output=False)
             self._receiver_admission.complete(command)
+            admission_complete = True
             release.admit(count)
+        except BaseException as primary:
+            if count and not admission_complete and (memory or consumed is None):
+                # A failed later callback does not erase the earlier actual
+                # handoffs. Report that prefix without granting admission or
+                # checkpoint success, once per failed block rather than once
+                # per row in the bounded control outbox.
+                try:
+                    release.progress(count)
+                except BaseException as progress:
+                    primary.add_note(f'Original consumed prefix notification remains pending: {progress!r}')
+            raise
         finally:
             try:
                 if records is not None:
@@ -3530,18 +3548,11 @@ class WorkerGraphRunner:
         if any(type(reader) is SourceChunkReader for reader in self.e._readers.values()):
             from .source_chunks import capture_source_completion
             return capture_source_completion(self, reason=reason)
-        from demiflow.execution.contracts.dataflow import WORK_COMPLETION_MEDIA, WorkCompletion
-        from demiflow.execution.contracts.dataflow_codec import compute_participant_id, encode_wire
-        from demiflow.execution.contracts.recovery_contract import identity
-
         binding = self._work_binding
         if binding is None or binding[0].chunk is not None or self._thread is not threading.current_thread():
             raise DataflowError('FENCED', 'Completion needs the assigned whole business work')
         if reason not in ('source_exhausted', 'terminal_satisfied') or reason != self._drained_reason:
             raise DataflowError('INVALID_CONTRACT', 'Completion reason differs from the drained runner')
-        assignment = self.e.assignment
-        lease = assignment.lease
-        work, epoch = binding
         with self._condition:
             if self._pending_completion_ref is not None:
                 return self._pending_completion_ref
@@ -3555,7 +3566,9 @@ class WorkerGraphRunner:
                 if (self.partition in spec.producer_partitions and spec.edge_id not in self._closed_outputs
                         and spec.edge_id not in self._emitted_eoi):
                     raise DataflowError('CAPACITY_PENDING', 'Whole work is missing original output EOI')
-            channels, frontier = self._capture_channel_frontier()
+            capture = getattr(self, '_completion_capture', None)
+            channels, frontier = (self._capture_channel_frontier() if capture is None
+                                  else (capture.channels, capture.frontier))
             self._inputs_sealed = True
             admission = getattr(self, '_receiver_admission', None)
             if admission is not None:
@@ -3564,46 +3577,18 @@ class WorkerGraphRunner:
                 admission.wait_generation = admission.wait_bytes = None
                 self._receiver_admission = None
                 del admission
-        for reader in self.e._readers.values():
-            reader.acknowledge_output()
-        sources = tuple(reader.snapshot() for reader in self.e._readers.values())
-        if reason == 'source_exhausted' and any(not cursor.end_of_input for cursor in sources):
-            raise DataflowError('CAPACITY_PENDING', 'Whole work has an unproven source EOF')
-        store = self.services.store
-        exact = None
-        if self._checkpoint_exact:
-            try:
-                exact = self.checkpoint_exchange_coverage()
-            except DataflowError as exc:
-                if (exc.code != 'CAPACITY_PENDING' or not any(spec.mode == 'finite_sealed'
-                        and spec.edge_id in self._closed_inputs for spec in self.e._input_specs)):
-                    raise
-                # The existing whole completion records actual input stopping.
-                # It cannot advertise v3 exact processed coverage for a finite
-                # tail that was never consumed, even though the work is done.
-        refs = snapshot_channels(channels, cut=None, store=store, work_id=work.work_id, frontier=frontier,
-                                 exact_coverage=exact)
-        buffers = tuple(completion.manifest_ref for spec in self.e._output_specs
-                        for completion in channels.completions(spec.channel_id).values())
-        sinks = self._terminal_manifests(final=True, retained=(refs, buffers, sources))
-        completion = WorkCompletion(schema='demiflow.work_completion.v1', run_id=assignment.run_id,
-            action_id=assignment.action_id, attempt=assignment.attempt, fence=assignment.fence, plan_id=assignment.plan_id,
-            plan_revision=assignment.plan_revision, stage_id=work.stage_id, partition_id=work.partition_id,
-            work_id=work.work_id, participant_id=compute_participant_id(work.stage_id, work.partition_id),
-            allocation_id=lease.allocation_id, boot_id=lease.boot_id, assignment_epoch=epoch,
-            sources=sources, operator_states={}, channels={channel: {'kind': 'whole_frontier',
-                'state_ref': _artifact_json(ref)} for channel, ref in refs.items()}, buffers=buffers,
-            effects=tuple(self.e._effect_refs), sinks=sinks, completion_reason=reason)
-        raw = encode_wire(completion, type_name='WorkCompletion', bounds=self.bounds)
-        if len(raw) > self.bounds.max_state_bytes:
-            raise DataflowError('BUDGET_EXCEEDED', 'Whole work completion exceeds the original state budget')
-        owner = identity(['work-completion-owner-v1', assignment.run_id, assignment.action_id,
-                          lease.allocation_id, lease.boot_id, work.work_id, epoch])
-        ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=WORK_COMPLETION_MEDIA)
-        if store.retain_closure(ref, owner=owner).present is not True:
-            raise DataflowError('UNKNOWN_EFFECT', 'Whole work completion closure was not confirmed')
-        self._completion_owner, self._pending_completion_ref = owner, ref
-        return ref
+        from .snapshot import capture_completion_state, persist_work_completion
+        with self.e._frame_workspace.business_scope():
+            if capture is None:
+                capture = capture_completion_state(self, reason=reason, channels=channels, frontier=frontier)
+                self._completion_capture = capture
+            result = persist_work_completion(self, capture)
+        # The reliable closure now owns the saved facts. Drop actual image
+        # roots before publishing newly available memory to the active saver.
+        del capture, channels, frontier
+        from demiflow.execution.contracts.record_codec import admit_workspace
+        self._frame_call(admit_workspace, 0, self.bounds)
+        return result
 
     def snapshot(self, request):
         binding_fields = {}
@@ -3726,50 +3711,68 @@ class WorkerGraphRunner:
         try:
             if getattr(self, '_closed_locally', False):
                 return
-            for iterator in self._active_finishes.values():
-                iterator.close()
-            self._active_finishes.clear()
-            if self._fixed_key_exclusion is not None:
-                self._fixed_key_exclusion.close()
-            if self._join_probe is not None:
-                self._join_probe[3].close()
-                self._join_probe_values = self._join_probe = None
-            replay = getattr(self, '_checkpoint_replay', None)
-            if replay is not None:
-                replay.close()
-            self._finite_input.close()
-            output = getattr(self, '_chunk_output', None)
-            if output is not None:
-                output.close()
-            blocks = getattr(self, '_delivery_blocks', None)
-            if blocks is not None:
-                blocks.close()
-            with self._condition:
-                ingress = tuple(getattr(self, '_checkpoint_ingress', {}).values())
-            for item in ingress:
-                if item['borrowed'] is not None:
-                    item['borrowed'].close()
-            with self._condition:
-                getattr(self, '_checkpoint_ingress', {}).clear()
-                self._frame_metadata_bytes = None
-                from .receiver_admission import is_reserved
-                queued_bytes = sum(value.queue_bytes for value in self._queue if is_reserved(value))
-                self._queue.clear()
-                self._queue_metadata_bytes = 0
-                self._frame_metadata_bytes = None
-                admission = getattr(self, '_receiver_admission', None)
-                if admission is not None:
-                    admission.blocked.clear()
-                    admission.completed.clear()
-                    admission._retained_bytes = None
-            if queued_bytes:
-                self.e._frame_workspace.release_queue(queued_bytes)
-            self._terminal_blocks.close()
-            for stream in self._finite.values():
-                stream.close()
+            from .snapshot import close_capture_cleanup_roots
+            failures = []
+            for close_roots in (lambda: close_capture_cleanup_roots(self), self._close_business_roots):
+                try:
+                    close_roots()
+                except BaseException as error:
+                    failures.append(error)
+            if len(failures) == 1:
+                raise failures[0]
+            if failures:
+                raise BaseExceptionGroup('Original runner roots have not all closed', failures)
+            self._completion_capture = None
             self._closed_locally = True
         finally:
             self._step_lock.release()
+
+    def _close_business_roots(self):
+        """Close the original work roots after its real callback has exited."""
+        if getattr(self, '_business_roots_closed', False):
+            return
+        for iterator in self._active_finishes.values():
+            iterator.close()
+        self._active_finishes.clear()
+        if self._fixed_key_exclusion is not None:
+            self._fixed_key_exclusion.close()
+        if self._join_probe is not None:
+            self._join_probe[3].close()
+            self._join_probe_values = self._join_probe = None
+        replay = getattr(self, '_checkpoint_replay', None)
+        if replay is not None:
+            replay.close()
+        self._finite_input.close()
+        output = getattr(self, '_chunk_output', None)
+        if output is not None:
+            output.close()
+        blocks = getattr(self, '_delivery_blocks', None)
+        if blocks is not None:
+            blocks.close()
+        with self._condition:
+            ingress = tuple(getattr(self, '_checkpoint_ingress', {}).values())
+        for item in ingress:
+            if item['borrowed'] is not None:
+                item['borrowed'].close()
+        with self._condition:
+            getattr(self, '_checkpoint_ingress', {}).clear()
+            self._frame_metadata_bytes = None
+            from .receiver_admission import is_reserved
+            queued_bytes = sum(value.queue_bytes for value in self._queue if is_reserved(value))
+            self._queue.clear()
+            self._queue_metadata_bytes = 0
+            self._frame_metadata_bytes = None
+            admission = getattr(self, '_receiver_admission', None)
+            if admission is not None:
+                admission.blocked.clear()
+                admission.completed.clear()
+                admission._retained_bytes = None
+        if queued_bytes:
+            self.e._frame_workspace.release_queue(queued_bytes)
+        self._terminal_blocks.close()
+        for stream in self._finite.values():
+            stream.close()
+        self._business_roots_closed = True
 
 
 def admit_checkpoint_metadata(size, bounds, **kwargs):

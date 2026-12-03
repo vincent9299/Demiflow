@@ -339,7 +339,8 @@ async def test_embedding_rebind_keeps_http_pools_and_drops_old_authority(server)
     from demiflow.execution.worker.row_scope import RowScope, set_row_scope
     from test_runtime_v3_k import services
     operation = data.from_items([{'text': 'one'}]).map_embeddings(model=server['model'],
-        inputs={'text': 'text'}, batch_size=1, concurrency=1)._plan.operations[-1]
+        inputs={'text': 'text'}, batch_size=1, concurrency=1,
+        options={'max_request_bytes': 65536, 'max_response_bytes': 65536})._plan.operations[-1]
     declaration = native_model_declaration(operation)
     assert embedding_residency_declared(declaration)
     actor = declaration.instantiate()

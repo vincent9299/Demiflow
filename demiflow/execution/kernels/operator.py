@@ -514,17 +514,22 @@ class _SpoolPort:
     def bounded_order_records(self, services, input_bytes, metadata_limit, *, ordered_members=False):
         from copy import copy
         from demiflow.execution.kernels.ordering import OrderingServices
-        from demiflow.execution.contracts.record_codec import metadata_bytes
-
-        descriptors = self._ref_metadata_bytes + self._borrowed_metadata_bytes + 512 + 64 * len(self._refs)
-        held = self.retained_resident_bytes
+        # Existing segments, borrowed descriptors and native parents remain
+        # charged to this port's original P. The algorithm's E reader owns
+        # only its new view/iterator and any ordering copy, then its actual
+        # decoded bodies. Charging P again here can make a valid split fail.
+        if (type(input_bytes) is not int or not 0 < input_bytes <= CONTROL_INT_MAX
+                or type(metadata_limit) is not int or not 0 < metadata_limit <= CONTROL_INT_MAX
+                or type(ordered_members) is not bool):
+            raise _err('INVALID_CONTRACT', 'Ordering reader needs its original bounded subwindows')
+        held = 512
         members = ()
         if ordered_members and self._borrowed:
             edge = self._borrowed[0]['input']['edge_id']
             members = next(channel.producer_partitions for channel in services.assignment.inputs
                            if channel.edge_id == edge)
             held += 512 + 128 * (len(members) + len(self._borrowed))
-        if descriptors > metadata_limit or held >= input_bytes:
+        if held > metadata_limit or held >= input_bytes:
             raise _err('BUDGET_EXCEEDED', 'ordering input descriptors exceed their reader subwindow')
         scoped = copy(self)
         scoped._services = OrderingServices(services, input_bytes)

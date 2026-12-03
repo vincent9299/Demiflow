@@ -91,8 +91,14 @@ def test_physical_v7_closes_nested_policy_and_exchange_versions(tmp_path):
                 decode_wire_document(frame, type_name='PhysicalDataflow', bounds=original.bounds)
         frame['schema'] = 'demiflow.runtime_wire.v5'
         frame['payload']['schema'] = 'demiflow.physical_dataflow.v6'
-        with pytest.raises(DataflowError, match='Chunk policies'):
+        with pytest.raises(DataflowError, match='newer explicit runtime wire version'):
             decode_wire_document(frame, type_name='PhysicalDataflow', bounds=original.bounds)
+        # Check the old physical schema independently; current nested values
+        # must not be re-labelled as old wire DTOs to reach a later gate.
+        with pytest.raises(DataflowError, match='Chunk policies'):
+            replace(physical, schema='demiflow.physical_dataflow.v6')
+        frame['schema'] = 'demiflow.runtime_wire.v6'
+        frame['payload']['schema'] = 'demiflow.physical_dataflow.v7'
         frame['payload']['chunk_policies'] = {}
         with pytest.raises(DataflowError, match='physical policy'):
             decode_wire_document(frame, type_name='PhysicalDataflow', bounds=original.bounds)
@@ -196,12 +202,19 @@ def test_public_graph_candidate_reuses_real_owner_bounds_and_sealed_loader(tmp_p
         assert not original.chunk_policies and execution._physical is original
         # Pointing an old empty-policy Assignment at the new physical ref must
         # not activate its program factories or silently execute it as whole.
-        from test_runtime_v3_real_seams import reader_services
+        from demiflow.execution.contracts.dataflow import RuntimeServices, WorkerLease
+        from time import time
         from demiflow.execution.worker.dataflow_execution import DataflowWorkerExecutor
         from demiflow.execution.worker.mailbox import ControlMailbox
-        runtime = reader_services(execution, execution._services)
-        assignment = replace(runtime.assignment, sealed=sealed, plan_id=chosen.plan_id)
-        runtime = replace(runtime, assignment=assignment)
+        stage = original.stages[0]
+        lease = WorkerLease('reader-test', 'reader-boot', stage.stage_id, stage.partitions,
+            'local', 'reader-test', execution._sealed.code_pin_ref, 2**62)
+        assignment = replace(execution._assignment(lease, stage), sealed=sealed, plan_id=chosen.plan_id)
+        # Loading a mismatched sealed policy must fail before any program is
+        # installed. This direct loader fixture grants no host source access.
+        runtime = RuntimeServices(execution._services.store, execution._services.journal_service,
+            chosen.bounds, assignment, lambda: int(time() * 1000), lambda: None, {}, {},
+            host_source_domains=(), request_bindings=assignment.request_bindings)
         with pytest.raises(DataflowError, match='Chunk .*original sealed'):
             load_worker_programs(assignment, store=execution._services.store, bounds=chosen.bounds)
         worker = DataflowWorkerExecutor(services=runtime,
@@ -238,19 +251,30 @@ def test_durable_candidate_requires_actual_online_capability_and_uses_same_budge
         assert [s.partitions for s in chosen.stages] == [s.partitions for s in original.stages]
 
 
-@pytest.mark.parametrize('kind', ['unknown_udf', 'fixed_batch', 'relation', 'multi_input', 'unknown_source'])
+@pytest.mark.parametrize('kind', ['unknown_udf', 'fixed_batch', 'relation', 'multi_input'])
 def test_public_unknown_or_nonindependent_shapes_keep_complete_whole_candidate(tmp_path, kind):
     source = data.range(8)
     dataset = {'unknown_udf': lambda: source.map(identity_row),
         'fixed_batch': lambda: source.map_batches(lambda rows: rows, batch_size=2),
         'relation': lambda: source.sort('id'),
-        'multi_input': lambda: source.union(source),
-        'unknown_source': lambda: data.from_iter(lambda: iter([{'id': 0}])).select_columns(['id'])}[kind]()
+        'multi_input': lambda: source.union(source)}[kind]()
     with prepared(tmp_path, dataset, limits=LIMITS, options={'default_partitions': 1}) as execution:
         original = execution._physical
         before = encode_wire(original, type_name='PhysicalDataflow', bounds=original.bounds)
         assert _compile_chunk_candidate(execution._graph, original, **source_facts(execution, online=True)) is original
         assert encode_wire(original, type_name='PhysicalDataflow', bounds=original.bounds) == before
+
+
+
+def test_unknown_source_without_host_binding_is_refused_before_chunk_planning(tmp_path, monkeypatch):
+    from demiflow.planning import dataflow_chunks
+    def forbidden(*args, **kwargs):
+        raise AssertionError('An unbound connector cannot reach chunk planning')
+    monkeypatch.setattr(dataflow_chunks, '_compile_chunk_candidate', forbidden)
+    dataset = data.from_iter(lambda: iter([{'id': 0}])).select_columns(['id'])
+    with pytest.raises(DataflowError, match='Connector has no original deployment access binding'):
+        with prepared(tmp_path, dataset, limits=LIMITS, options={'default_partitions': 1}):
+            raise AssertionError('Unknown source preparation acquired undeclared host access')
 
 
 def test_absent_source_access_and_insufficient_original_disk_keep_whole(tmp_path):

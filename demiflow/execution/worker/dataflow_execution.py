@@ -267,6 +267,23 @@ class DataflowWorkerExecutor:
 
     # ---- B002 load ----
     def load(self, assignment: "WorkerAssignment") -> None:
+        """Load a sealed assignment and retire failed physical construction.
+
+        Validation precedes acquisition. Once acquisition begins, a failure
+        closes the original executor outside its control lock; incomplete
+        cleanup retains its actual resources for the host's next close.
+        """
+        try:
+            self._load_assignment(assignment)
+        except BaseException as primary:
+            if self._state == 'load_failed':
+                try:
+                    self.close()
+                except BaseException as cleanup:
+                    primary.add_note(f'Original load cleanup remains pending: {cleanup!r}')
+            raise
+
+    def _load_assignment(self, assignment):
         from demiflow.execution.seal.plan import load_sealed_dataflow
         with self._control_lock:
             if self._state != "constructed":
@@ -284,8 +301,9 @@ class DataflowWorkerExecutor:
                 raise _dataflow_error('FENCED', 'Assignment differs from its original physical services binding')
             if self._services.request_bindings != assignment.request_bindings:
                 raise _dataflow_error('FENCED', 'Assignment request bindings differ from the original physical sender')
-            self._cache = Path(tempfile.mkdtemp(prefix="demiflow-worker-cache-"))
+            self._state = 'loading'
             try:
+                self._cache = Path(tempfile.mkdtemp(prefix="demiflow-worker-cache-"))
                 graph, physical, pin = load_sealed_dataflow(
                     assignment.sealed, action_id=assignment.action_id,
                     store=self._services.store, bounds=self._services.bounds)
@@ -318,7 +336,7 @@ class DataflowWorkerExecutor:
                 self._prepare_execution_slots(assignment, graph)
                 self._prepare_transport(assignment)
             except BaseException:
-                self._cleanup_cache()
+                self._state = 'load_failed'
                 raise
             self.assignment = assignment
             self._graph = graph
@@ -567,7 +585,8 @@ class DataflowWorkerExecutor:
             self._restored_boundary, _ = read_saved_boundary(contribution, work=work,
                 graph=self._graph, physical=self._physical, store=services.store, bounds=services.bounds)
         channel_refs = {key: ArtifactRef(**dict(value)) for key, value in contribution.channels.items()}
-        self._channels = restore_channels(self._input_specs + self._output_specs, channel_refs, services=services)
+        self._channels = restore_channels(tuple(spec for spec in self._input_specs + self._output_specs
+            if spec.chunk_domain_id is None), channel_refs, services=services)
         self._restored_cursors = {cursor.split_id: cursor for cursor in contribution.sources}
         self._restored_states = dict(contribution.operator_states)
         from demiflow.execution.contracts.recovery_contract import identity
@@ -679,8 +698,8 @@ class DataflowWorkerExecutor:
                         reader = open_source_reader(snapshot, split, cursor=cursor, services=services, **options)
                     self._readers[split.split_id] = reader
             if self._channels is None:
-                self._channels = open_channels(self._input_specs + self._output_specs,
-                                               services=self._services)
+                self._channels = open_channels(tuple(spec for spec in self._input_specs + self._output_specs
+                    if spec.chunk_domain_id is None), services=self._services)
             self._check_finite_stop()
             from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
             runner = WorkerGraphRunner(self)

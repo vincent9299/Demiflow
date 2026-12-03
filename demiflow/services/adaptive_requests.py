@@ -4,7 +4,6 @@ import copy
 import math
 import time
 from collections import deque
-from contextlib import asynccontextmanager
 
 from demiflow.services.request_limits import RequestGate
 
@@ -139,21 +138,3 @@ class AdaptiveRequestGate(RequestGate):
             self.last_reason=reason
             self.changed.set()
         super().result(success=success,transient=transient,fatal=fatal,elapsed_s=elapsed_s)
-
-    @asynccontextmanager
-    async def enter(self):
-        started=time.monotonic()
-        self.check()
-        # No await between checking capacity, clearing the event, and deciding
-        # to wait: a release/resize cannot be lost in the single event loop.
-        while self.active>=self.capacity:
-            self.changed.clear()
-            await self.changed.wait()
-            self.check()
-        self.check()
-        self.active+=1;self.admitted+=1
-        self.peak=max(self.peak,self.active);self.wait_s+=time.monotonic()-started
-        try:yield
-        finally:
-            self.active-=1
-            self.changed.set()

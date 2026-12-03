@@ -70,6 +70,20 @@ def test_stopped_source_usage_carries_exact_original_cap_without_cut_or_refund()
             replace(SourceWindowUsage(grant, 1, 4), **changes)
 
 
+def test_source_usage_original_grant_is_included_in_bounded_control_residency():
+    from demiflow.execution.contracts.control_memory import owned_control_memory
+    grant = SourceWindowGrant('1', 4, 1024)
+    usage = SourceWindowUsage(grant, 2, 512)
+    for unique in (False, True):
+        own = owned_control_memory(usage, maximum=1 << 20, unique=unique)
+        assert own > owned_control_memory(grant, maximum=1 << 20, unique=unique)
+        with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
+            owned_control_memory(usage, maximum=own - 1, unique=unique)
+    # Supporting resident accounting does not register a second runtime wire.
+    with pytest.raises(DataflowError):
+        encode_wire(usage, type_name='SourceWindowUsage', bounds=bounds())
+
+
 def test_compilation_borrows_frozen_ids_and_preserves_alias_replay():
     bindings = {'token-a': 'node-a', 'alias-a': 'node-a'}
     replay = [[0, 'node-a', ExecutionLimits(3, 1, 'group-a')],

@@ -697,11 +697,11 @@ def invoke_batch(
     if not records:
         return
     if spec.configuration.get('completion_barrier') == 'ordered_fixed_write':
-        from demiflow.execution.outputs.write_operator import submit_write_batch
+        from demiflow.execution.outputs.write_operator import submit_write
         from demiflow.execution.outputs.write_projection import choose_record, output_reference, project_record
         choices = [choose_record(record, spec=spec, instance=instance, services=services) for record in records]
         selected = [index for index, choice in enumerate(choices) if choice] if instance is not None else None
-        reply = submit_write_batch(spec, records, services=services, ordinal=ordinal, selected=selected)
+        reply = submit_write(spec, records, services=services, ordinal=ordinal, selected=selected)
         reference = output_reference(reply, spec) if spec.configuration.get('output_ref') else None
         selected_ordinal = 0
         for record, choice in zip(records, choices):
@@ -891,8 +891,8 @@ def finish_kernel(
     if mode == 'fixed_batch':
         if not fixed or any(value is not None for value in (finite_input, instance, cursor, schemas, retain)):
             raise _err('INVALID_CONTRACT', 'Fixed-batch finish accepts only its original ordinal')
-        from demiflow.execution.outputs.write_operator import submit_write_batch
-        submit_write_batch(spec, (), services=services, ordinal=ordinal, finish=True)
+        from demiflow.execution.outputs.write_operator import submit_write
+        submit_write(spec, (), services=services, ordinal=ordinal, finish=True)
         return
     if (fixed or ordinal != 0 or finite_input is None or finite_input.eoi is not True
             or type(cursor) is not dict or not callable(retain)):

@@ -472,9 +472,19 @@ class _EndpointBase:
             previous = self._last_released_work
             if (event.kind == 'work_released' and previous is not None
                     and (event.work_id, event.assignment_epoch) == previous[:2]
-                    and event.payload is not None and set(event.payload) == {'completion_ref'}
-                    and ArtifactRef(**dict(event.payload['completion_ref'])) == previous[2]):
-                return
+                    and event.payload is not None):
+                from ..contracts.chunk_control import CHUNK_EVENT_SCHEMA
+                completion = previous[2]
+                if event.schema == CHUNK_EVENT_SCHEMA:
+                    expected = ({'completion_ref': None, 'completion_digest': completion}
+                                if type(completion) is str else
+                                {'completion_ref': asdict(completion), 'completion_digest': None})
+                elif event.schema == 'demiflow.dataflow_event.v4' and type(completion) is ArtifactRef:
+                    expected = {'completion_ref': asdict(completion)}
+                else:
+                    expected = None
+                if event.payload == expected:
+                    return  # An exact retry never binds or releases the next work.
             if event.work_id is None and event.kind in {'read_configuration', 'check_grant'}:
                 return
             if event.work_id is None and event.kind == 'artifact' and event.payload is not None:
@@ -533,7 +543,8 @@ class _EndpointBase:
             if assignment.schema not in ('demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'):
                 raise DataflowError('FENCED', 'Chunk dispatch requires its explicit deployed domain')
             validate_chunk_work(work, action_id=assignment.action_id, plan_revision=assignment.plan_revision,
-                stages=assignment.stages, splits=assignment.source_splits, policies=assignment.chunk_policies)
+                stages=assignment.stages, splits=assignment.source_splits, policies=assignment.chunk_policies,
+                bounds=assignment.bounds)
         else:
             from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
             if (work.input_refs or work.work_id != compute_whole_work_id(assignment.action_id,
@@ -564,7 +575,8 @@ class _EndpointBase:
         work, _, _ = self._work_dispatch
         assignment = self._assignment
         policy = (validate_chunk_work(work, action_id=assignment.action_id, plan_revision=assignment.plan_revision,
-            stages=assignment.stages, splits=assignment.source_splits, policies=assignment.chunk_policies)
+            stages=assignment.stages, splits=assignment.source_splits, policies=assignment.chunk_policies,
+            bounds=assignment.bounds)
             if work.chunk is not None else None)
         validate_work_completion_identity(completion_ref, chunk_policy=policy)
         self._last_released_work = released

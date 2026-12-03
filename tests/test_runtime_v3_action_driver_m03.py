@@ -608,6 +608,143 @@ def _whole_stage(name, count, replicas):
         resident_bytes=1024, profile=SimpleNamespace(requests={'memory_bytes': 1024}))
 
 
+@pytest.mark.parametrize('commit_fails', [False, True])
+def test_publication_keeps_frozen_ack_identities_until_original_commit_finishes(commit_fails):
+    from threading import Event
+    from demiflow.execution.exchange.deliveries import DeliveryExchange
+    from demiflow.execution.contracts.recovery_contract import identity
+    from demiflow.execution.contracts.control_memory import owned_control_memory
+    from demiflow.execution.scheduler.control_budget import ControlBudget
+
+    exchange = object.__new__(DeliveryExchange)
+    first, late = identity('first-delivery'), identity('late-delivery')
+    summary = ('original-producer', 'original-reader', 'original-partition', None)
+    exchange._released_peers = {first: summary}
+    exchange._acked, exchange._edge_acks = 0, {}  # Zero-row ACK still has an identity.
+    exchange._inflight, exchange._finite_acks = {}, {}
+    exchange._peer_history_limit = 8
+    budget = ControlBudget(capacity_bytes=65536, completion_bytes=8192)
+    hold = budget.acquire(('publication', 1), 4096, lane='control')
+
+    def reserve(value, *, copies):
+        assert hold.grow(copies * owned_control_memory(value, maximum=65536))
+
+    started, finish = Event(), Event()
+    image = SimpleNamespace(drained_outputs=(), completed_work={})
+
+    def commit(cut_id, **options):
+        assert cut_id == 'original-cut'
+        started.set()
+        assert finish.wait(5)
+        if commit_fails:
+            raise OSError('original-commit-unconfirmed')
+        return image
+
+    execution = object.__new__(driver.DataflowExecution)
+    execution._exchange = exchange
+    execution._checkpoint = SimpleNamespace(commit=commit)
+    execution._cut = SimpleNamespace(cut_id='original-cut', final=True)
+    execution._publication_future = execution._completed_save = execution._capture_round = None
+    execution._publication_ack_summaries = {}
+    execution._publication_stopping = False
+    execution._control_residency = SimpleNamespace(reserve_retained=reserve)
+    execution._checkpoint_frontiers = lambda: (0, {})
+    execution._publication_receipts = lambda: ()
+    execution._fit = execution._durable_residency = None
+    execution._chunk_domains, execution._pending_completions, execution._sinks = {}, {}, {}
+    execution._checkpoint_deadline = time.monotonic() + 5
+    continued = []
+    execution._finish_publication_release = lambda actual: continued.append(actual)
+    try:
+        execution._start_publication()
+        assert started.wait(5)
+        frozen = execution._publication_ack_summaries['original-cut']
+        assert frozen == ((first, identity(summary)),)
+        assert hold.size > 4096
+        exchange._released_peers[late] = summary
+        execution._poll_publication()
+        assert set(exchange._released_peers) == {first, late} and not continued
+        finish.set()
+        execution._publication_thread.join(5)
+        assert not execution._publication_thread.is_alive()
+        if commit_fails:
+            with pytest.raises(OSError, match='original-commit-unconfirmed'):
+                execution._poll_publication()
+            assert execution._publication_ack_summaries['original-cut'] is frozen
+            assert set(exchange._released_peers) == {first, late} and not continued
+        else:
+            execution._poll_publication()
+            assert not execution._publication_ack_summaries
+            assert set(exchange._released_peers) == {late}
+            assert continued == [image] and execution._restore_image is image
+    finally:
+        finish.set()
+        if execution._publication_thread is not None:
+            execution._publication_thread.join(5)
+        hold.release()
+
+
+@pytest.mark.parametrize('all_confirmed', [False, True])
+def test_next_whole_cut_waits_for_original_storage_reclamation(monkeypatch, all_confirmed):
+    from demiflow.execution.action_driver import checkpoint_storage
+
+    execution = _whole_driver([_whole_stage('stage', 1, 1)])
+    generation = {'revision': 7, 'confirmed_commit_id': 'original-commit'}
+    capacity_checks, pauses = [], []
+
+    def capacity(fence, action_id, *, physical_digest):
+        capacity_checks.append((fence, action_id, physical_digest))
+        return False
+
+    class Pause:
+        complete = False
+
+        def __init__(self, owner, original_generation):
+            assert owner is execution and original_generation is generation
+
+        def dispatch_pause(self):
+            pauses.append(generation)
+
+        def advance(self):
+            pass
+
+    monkeypatch.setattr(checkpoint_storage, 'StoragePauseRound', Pause)
+    execution._action.context = SimpleNamespace(fence='original-fence', journal=SimpleNamespace(
+        ensure_checkpoint_plan_capacity=capacity, recovery_generation=lambda action: generation))
+    execution._physical.checkpoint_storage_bytes = 4096
+    execution._physical.plan_id = 'original-plan'
+    execution._whole_pending.clear()
+    execution._storage_pause_round = execution._awaiting_capture_image = None
+    execution._awaiting_release_image = execution._durable_residency = None
+    execution._cut = execution._capture_round = execution._publication_future = None
+    execution._phases, execution._phase_index = (('stage',),), 0
+    execution._checkpoint_requested = False
+    execution._state = 'running'
+    execution._idle, execution._done, execution._checkpoint_deferred = set(), set(), set()
+    execution._check_checkpoint_deadline = lambda: None
+    execution._current_work_endpoints = lambda: {}
+    execution._phase_drained = lambda workers: True
+    execution._exchange.can_cut = lambda: True
+    if all_confirmed:
+        execution._restore_image = SimpleNamespace(completed_work={'work': 'original-completion'})
+    else:
+        execution._phase_work_assignments['work'] = ('original-allocation', 'original-boot', 2)
+        execution._pending_completions['work'] = {'ref': 'original-completion'}
+    execution._checkpoint = SimpleNamespace(begin=lambda **kwargs: pytest.fail(
+        'A new cut borrowed storage while the original generation still occupied it'))
+    owners = dict(execution._phase_work_assignments)
+    completions = dict(execution._pending_completions)
+
+    execution._advance_cut()
+    execution._advance_cut()  # The same pending pause owns the next control turn.
+
+    assert capacity_checks == [('original-fence', 'action', 'original-plan')]
+    assert pauses == [generation]
+    assert execution._cut is None
+    assert execution._phase_work_assignments == owners
+    assert execution._pending_completions == completions
+
+
 def test_eight_whole_partitions_use_two_physical_demands_and_keep_pending_members():
     from demiflow.execution.contracts.dataflow import PartitionWork
     stage = _whole_stage('stage', 8, 2)

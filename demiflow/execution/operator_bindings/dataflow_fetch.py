@@ -1,13 +1,14 @@
 """The ordinary bound worker adapter for destination-free downloads."""
 import asyncio
 from functools import partial
+from datetime import datetime, timezone
 import hashlib
 import time
 
 from demiflow.collect.fetch_declaration import FetchDeclaration
-from demiflow.collect.raw_contract import request
+from demiflow.collect.raw_contract import request, validate_result
 from demiflow.execution.contracts.dataflow import (
-    MaterialOutput, NativeJournalCommand, resource_budget_operation_id, resource_budget_scope,
+    ArtifactRef, MaterialOutput, NativeJournalCommand, resource_budget_operation_id, resource_budget_scope,
 )
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import document
@@ -96,6 +97,10 @@ class FetchCall:
         concurrency = self.declaration.concurrency
         self.io = BlockingIOPool(concurrency, name='demiflow-download')
         self._setup = asyncio.Lock()
+        # Connection maintenance belongs to the operator lifetime. Creating it
+        # in a row callback would make that callback wait for its own transport
+        # to close before it could return the downloaded result.
+        await self._open_transfer()
 
     async def _open_transfer(self):
         from demiflow.collect.raw_transport import Transfer
@@ -217,7 +222,8 @@ class FetchCall:
         document(incoming, policy.max_request_bytes)
         bound = self.projection['max_object_bytes']
         if incoming.get('expected_size', 0) > bound:
-            return self._result(row, status='error', reason='object_too_large')
+            return self._result(row, status='error', reason='object_too_large',
+                source={'uri': incoming['uri']}, checks=self._checks(incoming, verified=False))
         await self._open_transfer()
         budget = _TransferBudget(self.send, action=self.action, occurrence=self.occurrence,
                                  record=scope.occurrence, digest=self.projection['declaration_digest'])
@@ -249,7 +255,8 @@ class FetchCall:
                 await self.io.run(budget.phase, 'release_storage', attempt=number, stage_id=attempt['stage_id'])
             if promoted is not None:
                 totals = await self.io.run(budget.phase, 'totals')
-                return await self._success(row, promoted, source=source, **totals)
+                return await self._success(row, promoted, source=source,
+                    checks=self._checks(incoming, verified=True), **totals)
             if not error.retryable or number == policy.max_attempts:
                 break
             delay = max(error.retry_after, min(policy.backoff_cap_s, policy.backoff_initial_s * 2**(number-1)))
@@ -257,7 +264,8 @@ class FetchCall:
                 break
             await asyncio.sleep(delay)
         totals = await self.io.run(budget.phase, 'totals')
-        return self._result(row, status='error', reason=error.reason, partial_bytes=error.partial, **totals)
+        return self._result(row, status='error', reason=error.reason, partial_bytes=error.partial,
+            source={'uri': incoming['uri']}, checks=self._checks(incoming, verified=False), **totals)
 
     async def _existing(self, row, value, materials):
         if type(value) is dict:
@@ -267,7 +275,7 @@ class FetchCall:
         document(value.to_dict(), self.declaration.policy.max_request_bytes)
         material = None
         for ref in materials:
-            if ref.digest == value.sha256 and self.store.object_uri(ref) == value.uri:
+            if type(ref) is ArtifactRef and ref.digest == value.sha256 and self.store.object_uri(ref) == value.uri:
                 material = ref
                 break
         if material is None:
@@ -275,10 +283,12 @@ class FetchCall:
                 return await self._local(row, value)
             raise DataflowError('FENCED', 'Content reference is not an authenticated input material')
         if material.size_bytes > self.projection['max_object_bytes']:
-            return self._result(row, status='error', reason='object_too_large')
+            return self._result(row, status='error', reason='object_too_large',
+                source={'uri': value.uri}, checks=self._checks({'expected_sha256': value.sha256}, verified=False))
         if self.declaration.layout == 'reference':
             await self.io.run(self._verify_material, material)
-        return await self._success(row, material, source={'uri': value.uri}, attempts=0, http_requests=0)
+        return await self._success(row, material, source={'uri': value.uri}, attempts=0, http_requests=0,
+            checks=self._checks({'expected_sha256': value.sha256}, verified=True))
 
     async def _local(self, row, value):
         from demiflow.objects import local_object_uri
@@ -289,9 +299,11 @@ class FetchCall:
             material = await self.io.run(self._copy_local, uri, value.sha256)
         except (OSError, ValueError, TypeError, KeyError) as error:
             return self._result(row, status='error', reason='invalid_local_object',
-                                detail=str(error)[:240], attempts=0, http_requests=0)
+                detail=str(error)[:240], attempts=0, http_requests=0, source={'uri': value.uri},
+                checks=self._checks({'expected_sha256': value.sha256}, verified=False))
         return await self._success(row, material,
-            source={'uri': value.uri, 'resolved_uri': uri}, attempts=0, http_requests=0)
+            source={'uri': value.uri, 'resolved_uri': uri}, attempts=0, http_requests=0,
+            checks=self._checks({'expected_sha256': value.sha256}, verified=True))
 
     def _copy_local(self, uri, digest):
         from demiflow.objects import iter_local_object
@@ -321,13 +333,13 @@ class FetchCall:
         if self.declaration.layout == 'reference':
             return self._result(row, status='ok', material=ref,
                                 raw_ref=ObjectRef(self.store.object_uri(ref), ref.digest).to_dict(),
-                                size_bytes=ref.size_bytes, **facts)
-        result = self._result(row, status='ok', size_bytes=ref.size_bytes, **facts)
-        output = result.value[self.declaration.output]
+                                size_bytes=ref.size_bytes,
+                                storage_domain={'kind': 'run_artifact', 'store_id': ref.store_id}, **facts)
+        output = self._receipt(status='ok', size_bytes=ref.size_bytes, **facts)
         output['body'] = b''
-        body = await self.io.run(self._read_body, ref, result.value)
+        body = await self.io.run(self._read_body, ref, {**row, self.declaration.output: output})
         output['body'] = body
-        return result
+        return self._pack_result(row, output, ref=ref)
 
     def _read_body(self, ref, result):
         from demiflow.execution.contracts.record_codec import admit_workspace, metadata_bytes, row_bytes
@@ -348,8 +360,35 @@ class FetchCall:
         self.check_stop()
         return bytes(body)
 
-    def _result(self, row, *, status, material=None, **facts):
-        result = {'status': status, 'raw_ref': None, **facts}
+    @staticmethod
+    def _checks(incoming, *, verified):
+        size, digest = incoming.get('expected_size'), incoming.get('expected_sha256')
+        return dict(expected_size=size, expected_sha256=digest,
+                    size_verified=verified and size is not None,
+                    sha256_verified=verified and digest is not None)
+
+    def _receipt(self, *, status, **facts):
+        result = dict(status=status, terminal=True, raw_ref=None, size_bytes=None, partial_bytes=0,
+            reason=None, detail=None, checks=self._checks({}, verified=False),
+            attempts=0, http_requests=0, retrieved_at=datetime.now(timezone.utc).isoformat(),
+            storage_domain=None)
+        result.update(facts)
+        # Source is produced by the original transport/verified reader. Private
+        # transport digest scratch never belongs to the public source receipt.
+        if type(result.get('source')) is dict:
+            result['source'] = {key: value for key, value in result['source'].items() if key != '_sha256'}
         document(result, self.declaration.policy.max_receipt_bytes)
+        if self.declaration.layout == 'bytes':
+            result['body'] = None
+        return result
+
+    def _pack_result(self, row, result, *, ref=None, material=None):
+        fact = (None if ref is None else dict(uri=self.store.object_uri(ref), sha256=ref.digest,
+                                             bytes=ref.size_bytes, store_id=ref.store_id))
+        validate_result(result, fact, result['storage_domain'], protocol=self.declaration.result_protocol,
+                        layout=self.declaration.layout, maximum=self.declaration.policy.max_receipt_bytes)
         return MaterialOutput({**row, self.declaration.output: result},
                               () if material is None else (material,))
+
+    def _result(self, row, *, status, material=None, **facts):
+        return self._pack_result(row, self._receipt(status=status, **facts), ref=material, material=material)

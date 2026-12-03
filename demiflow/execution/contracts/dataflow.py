@@ -2153,11 +2153,11 @@ class EffectReply:
 
 def _validate_worker_event_binding(schema, kind, payload):
     """Check passive event/work shape; original journal/host authority is separate."""
-    physical_only = {'ready', 'idle', 'closed'}
+    physical_only = {'ready', 'closed'}
     if schema == 'demiflow.dataflow_event.v3':
         # Storage observations describe the actual physical lease even while
         # idle. A real startup failure likewise has no invented business work.
-        if kind in physical_only | {'failure', 'check_grant'} | STORAGE_CHECKPOINT_EVENTS:
+        if kind in physical_only | {'idle', 'failure', 'check_grant'} | STORAGE_CHECKPOINT_EVENTS:
             return
         if (kind == 'artifact' and isinstance(payload, _RuntimeMapping)
                 and payload.get('kind') in {'begin_staging', 'grow_staging', 'inspect', 'release_staging'}):
@@ -2165,6 +2165,9 @@ def _validate_worker_event_binding(schema, kind, payload):
         raise _err('Business WorkerEvent requires its original work and assignment epoch')
     if schema == 'demiflow.dataflow_event.v4' and kind in physical_only:
         raise _err('Physical WorkerEvent cannot acquire a business work identity')
+    # Runner idle describes the quiet frontier of its frozen original work.
+    # It keeps that work/epoch even after the physical executor is rebound.
+    # 03 authenticates the current owner and activity generation separately.
 
 
 @dataclass(frozen=True)

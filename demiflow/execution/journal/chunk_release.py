@@ -51,7 +51,7 @@ def prepare_memory_release(journal, *, bounds, completion, completion_digest,
     work = PartitionWork('demiflow.partition_work.v1', work_id, completion.stage_id,
         completion.partition_id, (), (completion.chunk.input_ref,), completion.chunk)
     policy = validate_chunk_work(work, action_id=action_id, plan_revision=physical.plan_revision,
-        stages=physical.stages, splits=physical.splits, policies=physical.chunk_policies)
+        stages=physical.stages, splits=physical.splits, policies=physical.chunk_policies, bounds=bounds)
     if (policy.handoff_mode != 'memory_incremental' or len(raw) > policy.max_chunk_metadata_bytes
             or completion.sources or completion.operator_states or completion.effects):
         raise DataflowError('FENCED', 'Inline completion differs from its proved independent memory domain')

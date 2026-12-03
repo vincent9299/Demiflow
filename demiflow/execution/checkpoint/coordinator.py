@@ -1350,7 +1350,9 @@ class DataflowCheckpointCoordinator:
             boundary_digests=digests, terminal_evidence=terminals)
 
     def _inherit_whole_participants(self, request, residency):
-        from demiflow.execution.checkpoint.residency import FINITE_SCHEMA, SCHEMAS, member_partitions, participant_ids
+        from demiflow.execution.checkpoint.residency import (
+            FINITE_SCHEMA, FINITE_WAVE_SCHEMA, SCHEMAS, member_partitions, participant_ids,
+            finite_pending_participants)
 
         prior = self._last_image
         previous, completed_work = (), {}
@@ -1367,13 +1369,20 @@ class DataflowCheckpointCoordinator:
             if active != all_participants - confirmed:
                 raise DataflowError('INVALID_CONTRACT', 'Whole cut omitted work without prior ACKed completion')
             return tuple(c for c in previous if c.participant_id in confirmed)
-        if type(residency) is not dict or residency.get('schema') not in (FINITE_SCHEMA, *SCHEMAS):
+        if type(residency) is not dict or residency.get('schema') not in (FINITE_SCHEMA, FINITE_WAVE_SCHEMA, *SCHEMAS):
             raise DataflowError('INVALID_CONTRACT', 'Whole cut has invalid phase residency')
         try:
             phase = set(participant_ids(self._physical, member_partitions(self._physical, residency, 'active')))
         except (AttributeError, KeyError, TypeError) as exc:
             raise DataflowError('INVALID_CONTRACT', 'Whole cut has invalid phase membership') from exc
-        if active != phase - confirmed:
+        if residency['schema'] == FINITE_WAVE_SCHEMA:
+            unstarted = finite_pending_participants(self._physical, residency, error_code='INVALID_CONTRACT')
+            previous_ids = {c.participant_id for c in previous}
+            if (unstarted & (active | previous_ids) or not previous_ids - confirmed <= active
+                    or active != phase - confirmed - unstarted):
+                raise DataflowError('INVALID_CONTRACT',
+                    'Finite wave omitted unfinished work or changed its explicit pending membership')
+        elif active != phase - confirmed:
             raise DataflowError('INVALID_CONTRACT', 'Whole cut omitted active phase work without prior ACKed completion')
         return tuple(c for c in previous if c.participant_id not in active)
 
@@ -1661,13 +1670,26 @@ class DataflowCheckpointCoordinator:
             return
         registered = {capture.logical_unit for capture in pending.captures.values()
                       if capture.role == 'business'}
+        completed = set()
+        for participant, value in pending.completion_contributions.items():
+            work = pending.request.work_specs.get(value.work_id)
+            if (pending.contributions.get(participant) is value
+                    and value.schema == 'demiflow.dataflow_cut_contribution.v7'
+                    and value.local_boundary_ref is not None and value.completion_ref is not None
+                    and value.work_id in pending.local_boundaries
+                    and value.work_id in pending.boundary_digests
+                    and work is not None and work.chunk is None):
+                # Synchronous natural whole completion has already saved its
+                # full boundary through the original candidate P. It owns no
+                # live Worker capture and needs no invented registration.
+                completed.add((work.stage_id, work.partition_id))
         required = {(unit['stage_id'], unit['partition_id']) for unit in pending.logical_units.values()}
         inherited = self._final_inherited_units(pending)
         if pending.initial_request.schema == 'demiflow.dataflow_cut_request.v5' and pending.inherited:
             from .chunk_sources import validate
             inherited = {(pending.request.work_specs[key].stage_id,
                           pending.request.work_specs[key].partition_id) for key in validate(self, pending)}
-        if registered | (set(inherited) & required) != required:
+        if registered | completed | (set(inherited) & required) != required:
             raise DataflowError('INVALID_CONTRACT', 'Cut logical scope lacks registered captures')
 
     def _verify_model_bindings(self, bindings, contributions, *, work_specs=None):

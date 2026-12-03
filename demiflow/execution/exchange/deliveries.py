@@ -255,7 +255,7 @@ class DeliveryExchange:
                     consumed=False, producer_cut=None, consumer_cut=None)]))
                 amount += len(document([payload['delivery_id'], dict(
                     producer_owner=candidate.producer_identity, consumer_owner=candidate.receiver_identity,
-                    producer=None)]))
+                    producer=None, producer_exited=False)]))
             amount += 256  # New route-tail coordinates and later bounded ACK counters.
             minimum = self._bounds.max_state_bytes // max(1, len(reserved))
             if amount > minimum:
@@ -414,7 +414,7 @@ class DeliveryExchange:
             self._store.retain(block.artifact, owner=self._park_owner(key))
             self._parked[key] = parked
             self._park_proofs[key] = dict(producer_owner=entry.producer_identity,
-                consumer_owner=entry.receiver_identity, producer=None)
+                consumer_owner=entry.receiver_identity, producer=None, producer_exited=False)
         self._inflight[key] = entry
         self._target_last[tail_key] = payload['last_route_sequence']
         if target is not None and dispatch:
@@ -566,6 +566,7 @@ class DeliveryExchange:
                 or (released or consumed_rows) and not admitted or entry.admitted and not admitted
                 or entry.released and not released):
             raise DataflowError('INVALID_CONTRACT', 'delivery acknowledgement is not a monotonic prefix')
+        producer_exited = self._park_producer_exited(key, entry)
         delta = consumed_rows - entry.consumed_rows
         entry.consumed_rows = consumed_rows
         self._acked += delta
@@ -573,7 +574,7 @@ class DeliveryExchange:
             self._edge_acks[entry.edge] = self._edge_acks.get(entry.edge, 0) + delta
         entry.admitted = admitted
         if admitted and not entry.admission_notified:
-            if entry.producer is not None:
+            if entry.producer is not None and not producer_exited:
                 command = _ack_command(key, entry.producer_identity,
                                        **({'phase': 'input_admitted'} if entry.peer or entry.physical_output else {}))
                 entry.producer.send_business(command)
@@ -591,7 +592,7 @@ class DeliveryExchange:
             parked = self._parked.get(key)
             if parked is not None:
                 parked['consumed'] = True
-                if entry.producer is not None: self._credited.add(key)
+                if entry.producer is not None and not producer_exited: self._credited.add(key)
         for target, command in self._dispatch_receiver(entry.receiver_identity) + self._flush_eoi():
             target.send_business(command)
 
@@ -662,10 +663,45 @@ class DeliveryExchange:
     def snapshot_acks(self):
         return self._acked, self._edge_acks.copy()
 
-    def published(self, sampled_count):
+    def snapshot_ack_summaries(self, *, reserve_retained):
+        """Freeze the original bounded released identities for one real cut.
+
+        The caller's existing control owner admits construction and retention
+        before any tuple/hash copy. The readonly original table includes the
+        full identities; two measured copies also cover the smaller sorted
+        key/fingerprint projection and its bounded hash workspace.
+        """
+        from types import MappingProxyType
+        if not callable(reserve_retained):
+            raise DataflowError('INVALID_CONTRACT', 'ACK summary freeze requires original control admission')
+        reserve_retained(MappingProxyType(self._released_peers), copies=2)
+        return tuple((key, identity(self._released_peers[key])) for key in sorted(self._released_peers))
+
+    def published(self, sampled_count, *, captured_summaries):
         if type(sampled_count) is not int or not 0 <= sampled_count <= self._acked:
             raise DataflowError('INVALID_CONTRACT', 'published ACK count exceeds its original sampled prefix')
+        from ..contracts.dataflow import _sha256
+        if type(captured_summaries) is not tuple or len(captured_summaries) > self._peer_history_limit:
+            raise DataflowError('INVALID_CONTRACT', 'Published ACK summaries exceed their original closed window')
+        previous = None
+        for item in captured_summaries:
+            if type(item) is not tuple or len(item) != 2:
+                raise DataflowError('INVALID_CONTRACT', 'Published ACK summary is not an immutable identity pair')
+            key, fingerprint = item
+            _sha256(key, 'Published original delivery')
+            _sha256(fingerprint, 'Published original summary')
+            if previous is not None and key <= previous:
+                raise DataflowError('INVALID_CONTRACT', 'Published ACK summaries repeat or reorder original identities')
+            previous = key
+        # Validate the complete projection before changing either progress or
+        # summaries. A later ACK, changed binding or live body remains intact.
         self._acked -= sampled_count
+        for key, fingerprint in captured_summaries:
+            summary = self._released_peers.get(key)
+            if key not in self._inflight and summary is not None and identity(summary) == fingerprint:
+                del self._released_peers[key]
+                if self._finite_acks.get(key) == summary[1]:
+                    self._finite_acks.pop(key, None)
 
     def transfer_parked_custody(self, *, image, deliveries, producer, completion, frontier):
         """Transfer only the finished producer's exact, already committed parked records."""
@@ -779,6 +815,8 @@ class DeliveryExchange:
         returned = False
         for key, entry in self._parked.items():
             if entry['consumed'] and entry['payload']['producer_partition'] in partitions and key not in self._credited:
+                if self._park_proofs.get(key, {}).get('producer_exited', False):
+                    continue
                 active = self._inflight.get(key)
                 saved = self._released_peers.get(key)
                 owner = self._park_proofs.get(key, {}).get('producer_owner')
@@ -795,6 +833,33 @@ class DeliveryExchange:
         if returned:
             endpoint.send_business({'kind': 'resume', 'work_id': current[1][0], 'assignment_epoch': current[1][1]})
 
+    def _park_producer_exited(self, key, delivery):
+        """Observe only the retained original endpoint's confirmed physical exit.
+
+        This volatile fact neither acknowledges a lease nor survives a cold
+        restore. The original producer and consumer cut proofs still govern
+        custody release. A lost socket or a replacement endpoint proves none
+        of those facts.
+        """
+        proof = self._park_proofs.get(key)
+        if proof is None or key not in self._parked:
+            return False
+        if proof.get('producer_exited', False):
+            return True
+        if delivery is None or delivery.producer is None:
+            return False
+        owner = delivery.producer_identity
+        if (owner != proof['producer_owner']
+                or delivery.producer.logical_worker_identity[0] != owner[0]):
+            raise DataflowError('FENCED', 'Park exit differs from its original physical producer')
+        closed = getattr(delivery.producer, 'closed', None)
+        if not callable(closed) or closed() is not True:
+            return False
+        updated = dict(proof, producer_exited=True)
+        self._check_control_growth(len(document([key, updated])) - len(document([key, proof])))
+        self._park_proofs[key] = updated
+        return True
+
     def redeliver_parked(self, by_partition):
         # Canonical JSON orders object keys, whereas business order comes from
         # the original producer and route sequence.
@@ -809,7 +874,8 @@ class DeliveryExchange:
                     continue  # Already dispatched to this exact live work.
                 # Per-edge progress counts only deliveries observed in this
                 # driver generation. Cold replay begins with an empty frontier.
-                original = (prior.producer if prior is not None and prior.producer is not None
+                producer_exited = self._park_producer_exited(key, prior)
+                original = (prior.producer if not producer_exited and prior is not None and prior.producer is not None
                             and prior.producer.logical_worker_identity == prior.producer_identity else None)
                 descriptor = self._descriptor(payload, original, target)
                 proof = self._park_proofs.get(key)
@@ -907,7 +973,7 @@ class DeliveryExchange:
             if not entry['consumed'] or receipt is None or consumed is None:
                 continue
             self._confirmed_park_owner(committed, consumed, consumer, proof['consumer_owner'])
-            if key not in self._credited and not receipt['completed']:
+            if key not in self._credited and not receipt['completed'] and not proof.get('producer_exited', False):
                 continue
             retired.append((key, ref))
         growth = sum(len(document([key, proof])) - (len(document([key, self._park_proofs[key]]))

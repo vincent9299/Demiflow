@@ -1,6 +1,6 @@
 """Passive declarations for a destination-free ordinary download."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from demiflow.collect.raw_contract import FetchPolicy, fetch_policy, integer, wire_quantum
 from demiflow.execution.contracts.recovery_contract import identifier, identity
@@ -15,6 +15,7 @@ class FetchDeclaration:
     request_policy_ref: str | None = None
     layout: str = 'reference'
     max_bytes: int = 8 * 1024**2
+    result_protocol: str = field(default='content-v2', init=False)
 
     def __post_init__(self):
         identifier(self.request_field)
@@ -33,7 +34,7 @@ class FetchDeclaration:
         policy = self.policy
         maximum = min(self.max_bytes, policy.max_object_bytes, bounds.max_spill_bytes)
         facts = ['ordinary-fetch-v2', self.request_field, self.output, policy.declaration(),
-                 self.concurrency, self.layout, self.max_bytes]
+                 self.concurrency, self.layout, self.max_bytes, self.result_protocol]
         if self.request_policy_ref is not None:
             facts.append(self.request_policy_ref)
         return {'declaration_digest': identity(facts),
