@@ -92,3 +92,95 @@ def test_external_material_loss_or_unregistered_proof_never_completes_trace(tmp_
         with pytest.raises(DataflowError, match='FENCED|CORRUPT_ARTIFACT'):
             trace.walk(roots=(parent,))
         assert not trace.external_dependencies
+
+
+def test_final_closure_transaction_keeps_the_exact_external_version_verified_by_trace(tmp_path, monkeypatch):
+    from demiflow.execution.contracts.recovery_contract import identity
+    from demiflow.execution.journal.artifact_closures import complete
+    with material(tmp_path) as (ex, root, body, reference):
+        journal, fence = ex._action.context.journal, ex._action.context.fence
+        parent = frame(ex, reference)
+        operation = identity('external-version-before-final-transaction')
+        actual_walk = _Trace.walk
+        def walk(trace, **options):
+            result = actual_walk(trace, **options)
+            target = root / reference.object_ref['sha256'][:2] / reference.object_ref['sha256']
+            replacement = target.with_name('replacement')
+            replacement.write_bytes(body)
+            replacement.replace(target)
+            return result
+        with monkeypatch.context() as fault:
+            fault.setattr(_Trace, 'walk', walk)
+            with pytest.raises(DataflowError, match='FENCED|CORRUPT_ARTIFACT'):
+                journal.retain_artifact_closure(fence, parent, owner='original-holder',
+                    operation_id=operation, bounds=ex._bounds)
+        with journal._connection() as db:
+            assert not complete(db, operation)
+
+
+def test_artifact_root_reuse_cannot_hide_missing_original_external_content(tmp_path):
+    from demiflow.execution.contracts.recovery_contract import identity
+    from demiflow.execution.journal.artifact_closures import complete
+    with material(tmp_path) as (ex, root, _, reference):
+        journal, fence = ex._action.context.journal, ex._action.context.fence
+        parent = frame(ex, reference)
+        first, second = identity('external-before-missing'), identity('external-after-missing')
+        journal.retain_artifact_closure(fence, parent, owner='first', operation_id=first, bounds=ex._bounds)
+        (root / reference.object_ref['sha256'][:2] / reference.object_ref['sha256']).unlink()
+        with pytest.raises(DataflowError, match='FENCED|CORRUPT_ARTIFACT'):
+            journal.retain_artifact_closure(fence, parent, owner='second', operation_id=second, bounds=ex._bounds)
+        with journal._connection() as db:
+            assert not complete(db, second)
+
+
+def test_actual_external_version_hold_reuses_verified_bytes_but_checks_live_incarnation(tmp_path, monkeypatch):
+    from demiflow.execution.storage.owned_content import hold_external_versions, external_content_version_here
+    import demiflow.objects
+    with material(tmp_path) as (ex, root, body, reference):
+        parent = frame(ex, reference)
+        trace = _Trace(ex._action.context.journal, ex._bounds, typed_roots=True, deadline=ex._preparation_deadline)
+        trace.walk(roots=(parent,))
+        dependency, = trace.external_dependencies
+        slots = ex._store.open_file_slots
+        monkeypatch.setattr(demiflow.objects, 'inspect_local_content',
+                            lambda *a, **kw: pytest.fail('Version recheck reread already verified immutable bytes'))
+        journal = ex._action.context.journal
+        with pytest.raises(DataflowError, match='No original external content'):
+            external_content_version_here(journal.directory, reference=reference)
+        with hold_external_versions(journal, ex._bounds, (dependency, dependency),
+                store_id=parent.store_id, deadline=ex._preparation_deadline):
+            observed = external_content_version_here(journal.directory, reference=reference)
+            assert observed == dependency['physical_version']
+            with pytest.raises(TypeError):
+                observed['size'] = 0
+            assert ex._store.open_file_slots == slots + 3
+            target = root / reference.object_ref['sha256'][:2] / reference.object_ref['sha256']
+            replacement = target.with_name('replacement')
+            replacement.write_bytes(body)
+            replacement.replace(target)
+            with pytest.raises(DataflowError, match='physical version'):
+                external_content_version_here(journal.directory, reference=reference)
+        assert ex._store.open_file_slots == slots
+        with pytest.raises(DataflowError, match='No original external content'):
+            external_content_version_here(journal.directory, reference=reference)
+
+
+@pytest.mark.parametrize('limit', ('files', 'deadline'))
+def test_external_hold_cannot_skip_original_limits_or_leave_an_observation(tmp_path, limit):
+    import time
+    from demiflow.execution.storage.owned_content import hold_external_versions, external_content_version_here
+    with material(tmp_path) as (ex, _, _, reference):
+        journal = ex._action.context.journal
+        parent = frame(ex, reference)
+        trace = _Trace(journal, ex._bounds, typed_roots=True, deadline=ex._preparation_deadline)
+        trace.walk(roots=(parent,))
+        slots = ex._store.open_file_slots
+        bounds = replace(ex._bounds, max_open_files=4) if limit == 'files' else ex._bounds
+        deadline = time.monotonic() - 1 if limit == 'deadline' else ex._preparation_deadline
+        with pytest.raises(DataflowError, match='BUDGET_EXCEEDED|DEADLINE_EXCEEDED'):
+            with hold_external_versions(journal, bounds, trace.external_dependencies,
+                    store_id=parent.store_id, deadline=deadline):
+                pytest.fail('External version hold exceeded its original limit')
+        assert ex._store.open_file_slots == slots
+        with pytest.raises(DataflowError, match='No original external content'):
+            external_content_version_here(journal.directory, reference=reference)

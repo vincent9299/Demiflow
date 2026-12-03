@@ -118,12 +118,15 @@ class _ExternalChallengeObservation:
         if (namespace != self.observation['namespace_digest'] or not stat.S_ISREG(current.st_mode)
                 or _content_version(current) != expected or _content_version(os.fstat(self.body)) != expected):
             raise DataflowError('FENCED', 'Original external challenge changed its physical version')
-        try:
-            os.stat(self.pending, dir_fd=self.shard, follow_symlinks=False)
-        except FileNotFoundError:
-            self.check()
-            return self.observation
-        raise DataflowError('UNKNOWN_EFFECT', 'Original external challenge retains pending bytes')
+        if self.pending is not None:
+            try:
+                os.stat(self.pending, dir_fd=self.shard, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise DataflowError('UNKNOWN_EFFECT', 'Original external challenge retains pending bytes')
+        self.check()
+        return self.observation
 
 
 def external_challenge_here(journal_directory, *, operation_id):
@@ -382,3 +385,130 @@ def inspect_external_content(journal, reference, *, store, bounds, deadline, che
         if external_content_namespace(original, deadline=deadline) != reference.domain.namespace_digest:
             raise DataflowError('FENCED', 'External material namespace changed during inspection')
     return observed['physical_version']
+
+
+@contextmanager
+def _hold_external_version(journal, reference, version, *, store, bounds, deadline, _retained=0):
+    """Hold and reobserve a previously inspected original persistent version."""
+    import math
+    import time
+    from collections.abc import Mapping
+    from contextlib import ExitStack
+    from pathlib import Path
+    from dataclasses import replace
+    from demiflow.objects import LocalObjectStore, ObjectRef
+    from ..contracts.dataflow import ExternalContent, _json_map
+    from ..contracts.record_codec import admit_workspace, metadata_bytes
+    if (type(reference) is not ExternalContent or reference.provider != 'local_sha256_v1'
+            or reference.retention != 'provider_persistent'
+            or not isinstance(version, Mapping) or set(version) != {'dev', 'ino', 'size', 'mtime_ns', 'ctime_ns'}
+            or any(type(value) is not int or not 0 <= value < 2**63 for value in version.values())
+            or version['size'] != reference.size_bytes
+            or type(deadline) not in (int, float) or not math.isfinite(deadline)):
+        raise DataflowError('FENCED', 'External hold lacks its exact original physical version')
+    def check():
+        if time.monotonic() >= deadline:
+            raise DataflowError('DEADLINE_EXCEEDED', 'External version hold exhausted its original deadline')
+    check()
+    remaining = bounds.max_resident_bytes // 4 - _retained
+    if remaining < 32:
+        raise DataflowError('BUDGET_EXCEEDED', 'External holds exhausted their original metadata workspace')
+    # Bound each original SQL text before decoding while earlier handles remain
+    # resident. This only narrows the existing lookup's control/state ceilings.
+    lookup_bounds = replace(bounds, max_resident_bytes=remaining,
+        max_control_bytes=min(bounds.max_control_bytes, remaining // 32),
+        max_state_bytes=min(bounds.max_state_bytes, remaining // 32))
+    binding = journal.external_content_binding(reference, bounds=lookup_bounds)
+    retained_bytes = 4 * (metadata_bytes(reference) + metadata_bytes(binding) + metadata_bytes(version)) + 4096
+    admit_workspace(retained_bytes, bounds, retained=_retained,
+                    resident_bytes=bounds.max_resident_bytes // 4)
+    original = binding['store_identity']
+    provider = LocalObjectStore(**{key: value for key, value in original.items() if key != 'layout'})
+    content = ObjectRef(**reference.object_ref)
+    if (LocalObjectStore.recovery_identity(provider) != dict(original)
+            or content.uri != (Path(original['directory']) / content.sha256[:2] / content.sha256).as_uri()):
+        raise DataflowError('FENCED', 'External version hold cannot relocate its original content')
+    observation = _json_map(dict(namespace_digest=reference.domain.namespace_digest,
+                                physical_version=dict(version)), 'Original external physical version')
+    with store.file_slots(3), ExitStack() as held:
+        try:
+            check()
+            root = _open_content_root(original['directory'], check)
+            held.callback(os.close, root)
+            shard = os.open(content.sha256[:2], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                            dir_fd=root)
+            held.callback(os.close, shard)
+            body = os.open(content.sha256, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                           dir_fd=shard)
+            held.callback(os.close, body)
+            handle = _ExternalChallengeObservation(root=root, shard=shard, body=body, identity=original,
+                reference=content, pending=None, observation=observation, store=store, check=check)
+            handle.retained_bytes = retained_bytes
+            handle.current()
+        except OSError as exc:
+            raise DataflowError('FENCED', 'External material lost its original held physical version') from exc
+        yield handle
+
+
+def _external_version_key(reference):
+    from ..contracts.dataflow import ExternalContent
+    from ..contracts.dataflow_codec import encode_record_material_reference
+    from ..contracts.recovery_contract import identity
+    if type(reference) is not ExternalContent:
+        raise DataflowError('FENCED', 'External version observation requires its original typed reference')
+    return identity(encode_record_material_reference(reference))
+
+
+@contextmanager
+def hold_external_versions(journal, bounds, dependencies, *, store_id, deadline):
+    """Retain actual fresh and inherited versions through final closure SQL."""
+    from collections.abc import Mapping
+    from contextlib import ExitStack, closing
+    from pathlib import Path
+    from ..contracts.record_codec import admit_workspace, metadata_bytes
+    from .objects import readonly_run_store
+    from .lease import _LOCAL
+    if type(dependencies) is not tuple or len(dependencies) > journal.recovery_identity()['limits']['max_artifacts']:
+        raise DataflowError('BUDGET_EXCEEDED', 'External holds exceed the original finite member bound')
+    previous = getattr(_LOCAL, 'external_content_versions', {})
+    retained = metadata_bytes(dependencies) + 1024 * (len(dependencies) + len(previous)) + 4096
+    admit_workspace(retained, bounds, resident_bytes=bounds.max_resident_bytes // 4)
+    directory = str(Path(journal.directory).absolute())
+    with ExitStack() as held:
+        store = None
+        current = {}
+        for fact in dependencies:
+            if (not isinstance(fact, Mapping) or set(fact) != {'reference', 'physical_version', 'role'}
+                    or fact['role'] != 'material'):
+                raise DataflowError('FENCED', 'External hold lost its original material observation')
+            reference, version = fact['reference'], fact['physical_version']
+            key = (directory, _external_version_key(reference))
+            if key in current:
+                if current[key].observation['physical_version'] != version:
+                    raise DataflowError('FENCED', 'External holds disagree on the original physical version')
+                continue
+            if store is None:
+                store = held.enter_context(closing(readonly_run_store(journal.directory, store_id=store_id, bounds=bounds)))
+            handle = held.enter_context(_hold_external_version(journal, reference, version,
+                store=store, bounds=bounds, deadline=deadline, _retained=retained))
+            retained += handle.retained_bytes
+            current[key] = handle
+        _LOCAL.external_content_versions = {**previous, **current}
+        try:
+            yield
+        finally:
+            _LOCAL.external_content_versions = previous
+
+
+def external_content_version_here(journal_directory, *, reference):
+    """Reobserve this thread's exact held version inside the original SQL."""
+    from pathlib import Path
+    from .lease import _LOCAL
+    key = (str(Path(journal_directory).absolute()), _external_version_key(reference))
+    handle = getattr(_LOCAL, 'external_content_versions', {}).get(key)
+    if handle is None:
+        raise DataflowError('FENCED', 'No original external content version is held here')
+    try:
+        return handle.current()['physical_version']
+    except OSError as exc:
+        raise DataflowError('FENCED', 'External material lost its original held physical version') from exc
