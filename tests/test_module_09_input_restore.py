@@ -36,7 +36,7 @@ def test_finite_restore_rejects_second_invalid_member_without_adopting_first(tmp
 
 @pytest.mark.parametrize('format', ['records', 'record_frames', 'buffer_views'])
 def test_peer_validation_and_restored_skips_each_consume_original_step(format):
-    from test_chunk_input import actual_peer_input
+    from test_chunk_snapshot_material import actual_peer_input
     with actual_peer_input(format, count=4) as (runner, producer, _, _, route):
         drain = runner._finite_input
         key = (runner.services.work.work_id, 3, route['edge_id'], producer.endpoint.identity)
@@ -67,11 +67,11 @@ def test_peer_validation_and_restored_skips_each_consume_original_step(format):
 
 def test_cooperative_peer_validation_rejects_false_count_before_any_business():
     from dataclasses import replace
-    from test_chunk_input import actual_peer_input
+    from test_chunk_snapshot_material import actual_peer_input
     with actual_peer_input(count=3) as (runner, producer, _, block, route):
         work = replace(runner.services.work, input_refs=(replace(block, row_count=2),))
         runner.services.work = work
-        runner._work_binding = work, 3
+        runner._work_binding = runner.e._work_binding = work, 3
         runner.e._transport_inputs[(work.work_id, 3, route['edge_id'], producer.endpoint.identity)] = (
             route, producer.endpoint, True)
         drain = runner._finite_input

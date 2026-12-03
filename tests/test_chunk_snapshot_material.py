@@ -7,7 +7,29 @@ import pytest
 from demiflow.execution.contracts.dataflow import ArtifactRef
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.worker.chunk_snapshot import capture_input, persist_input, save_records
-from test_chunk_input import actual_peer_input, drain_all, setup_input
+from contextlib import contextmanager
+from test_chunk_input import actual_peer_input as _actual_peer_input, drain_all, setup_input as _setup_input
+from test_module_09_input_quantum import bind_original_handoff
+
+
+def _bind_original_consumer(runner):
+    bind_original_handoff(runner)
+    def push(*args):
+        runner._push(*args)
+        yield from ()  # This fixture's original terminal collects without fanout.
+    runner._push_steps = push
+    return runner
+
+
+@contextmanager
+def actual_peer_input(*args, **kwargs):
+    with _actual_peer_input(*args, **kwargs) as values:
+        _bind_original_consumer(values[0])
+        yield values
+
+
+def setup_input(*args, **kwargs):
+    return _bind_original_consumer(_setup_input(*args, **kwargs))
 from test_runtime_v3_artifact_accounting import store_fixture
 
 

@@ -6,7 +6,8 @@ import pytest
 from demiflow.execution.contracts.dataflow import ArtifactRef
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.worker.chunk_snapshot import capture_input, persist_input
-from test_chunk_input import actual_peer_input, setup_input, drain_all
+from test_chunk_input import drain_all
+from test_chunk_snapshot_material import actual_peer_input, setup_input
 from test_chunk_snapshot_material import advance_to_first_record, handle_for
 from test_runtime_v3_artifact_accounting import store_fixture
 

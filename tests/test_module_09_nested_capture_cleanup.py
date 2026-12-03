@@ -10,7 +10,7 @@ from demiflow.execution.worker.source_chunks import advance_source_chunk
 from test_chunk_cut_contract import cut
 from test_chunk_source_reader import memory_source
 from test_chunk_source_runtime import original_runner
-from test_chunk_input import actual_peer_input
+from test_chunk_snapshot_material import actual_peer_input
 
 
 def test_partial_source_acquisition_keeps_failed_borrow_and_closes_independent_hold(monkeypatch):
