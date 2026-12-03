@@ -411,17 +411,48 @@ def capture_boundary_facts(runner, *, sources, state_ids, chunk_mode, prefix):
     return inputs, outputs, finite_gaps, prefix
 
 
+def close_capture_cleanup_roots(runner):
+    """Retry failed partial captures on their original business owner.
+
+    A successful close removes only that root. Other independent roots are
+    still attempted, and failed roots remain reachable for the next cleanup.
+    The business step lock excludes any new capture while this list is held.
+    """
+    roots = getattr(runner, '_capture_cleanup_roots', [])
+    failures, pending, seen = [], [], set()
+    for capture in roots:
+        if id(capture) in seen:
+            continue
+        seen.add(id(capture))
+        try:
+            capture.close()
+        except BaseException as error:
+            pending.append(capture)
+            failures.append(error)
+    runner._capture_cleanup_roots = pending
+    if len(failures) == 1:
+        raise failures[0]
+    if failures:
+        raise BaseExceptionGroup('Original partial capture roots have not all closed', failures)
+
+
 def capture_snapshot(runner, command, *, deadline):
     """Called only under the original business step lock; perform no writes."""
+    close_capture_cleanup_roots(runner)
     captures = []
     try:
         # The immutable cut still carries completed downstream context. Its
         # material is saved once by 03's admitted driver slot; this Worker
         # captures only its original active work and does not attach children.
         return _capture_snapshot(runner, command, deadline=deadline, captures=captures)
-    except BaseException:
-        for capture in captures:
-            capture.close()
+    except BaseException as primary:
+        # Keep the actual roots before any fallible release. No handle was
+        # published, so the original runner remains their sole cleanup owner.
+        runner._capture_cleanup_roots = captures
+        try:
+            close_capture_cleanup_roots(runner)
+        except BaseException as cleanup:
+            primary.add_note(f'Original partial capture cleanup remains pending: {cleanup!r}')
         raise
 
 
