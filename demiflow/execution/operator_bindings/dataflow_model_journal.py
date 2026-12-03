@@ -277,7 +277,7 @@ class RemotePromptJournal(PromptJournalPort):
         value_ref = self._stage(record)
         return self._rpc(self._command('response', request, value_ref=value_ref))
 
-    def failed(self, request: Mapping, error: BaseException, elapsed: float | None) -> None:
+    def failed(self, request: Mapping, error: BaseException, elapsed: float | None = None) -> None:
         if self.optional_records is not None:
             raise DataflowError('INVALID_CONTRACT', 'Optional records require the original asynchronous record_failure offer')
         if not self.records_enabled:
@@ -397,7 +397,7 @@ class _BorrowedJournal:
     def response(self, request, record):
         return self.journal.response(request, record)
 
-    def failed(self, request, error, elapsed):
+    def failed(self, request, error, elapsed=None):
         return self.journal.failed(request, error, elapsed)
 
     def references(self, request):
