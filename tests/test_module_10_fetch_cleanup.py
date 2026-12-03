@@ -120,3 +120,18 @@ async def test_search_session_closes_all_owners_and_keeps_failed_worker_for_retr
         await first
     await second
     assert calls == ['other', 'proxy', 'other', 'worker', 'proxy'] and worker.attempts == 2
+
+
+@pytest.mark.asyncio
+async def test_search_close_keeps_original_callers_self_exit_exclusion():
+    from demiflow.collect.native_search.runtime import NativeSearchSession
+    value = object.__new__(NativeSearchSession)
+    value.inflight, value.active_calls = {}, {asyncio.current_task()}
+    value._session_close_task, value.workers = None, []
+    closed = []
+    class Proxy:
+        async def aclose(self): closed.append(True)
+    value.proxy_pool = Proxy()
+    async with asyncio.timeout(1):
+        await value.aclose()
+    assert closed == [True] and value.closed
