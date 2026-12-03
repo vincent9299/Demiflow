@@ -108,8 +108,11 @@ class MapStreamOptions:
     hard_timeout: float | None = None
     node_concurrency: int | None = None
     concurrency_group: str | None = None
+    request_policy: str | None = None
 
     def __post_init__(self):
+        from .batch_options import validate_request_policy
+        validate_request_policy(self.request_policy)
         _validate_execution_limits(self.concurrency, self.node_concurrency, self.concurrency_group)
         for name in ("concurrency", "queue_depth"):
             value = getattr(self, name)
@@ -132,6 +135,8 @@ class MapStreamOptions:
         if self.hard_timeout is not None and (type(self.hard_timeout) not in (int, float)
                 or not math.isfinite(self.hard_timeout) or self.hard_timeout <= 0):
             raise ValueError('map hard_timeout must be finite and positive')
+        if self.hard_timeout is not None and self.execution == 'thread':
+            raise ValueError('map hard_timeout requires an asynchronous inline callable')
 
     def validate_callable(self, spec):
         if self.callable_scope == "worker" and not spec.is_class:
@@ -171,9 +176,12 @@ class FlatMapOp(LogicalOp):
     concurrency: int = field(default=1, kw_only=True)
     node_concurrency: int | None = field(default=None, kw_only=True)
     concurrency_group: str | None = field(default=None, kw_only=True)
+    request_policy: str | None = field(default=None, kw_only=True)
     _execution_token: str | None = field(default=None, repr=False, compare=False, kw_only=True)
 
     def __post_init__(self):
+        from .batch_options import validate_request_policy
+        validate_request_policy(self.request_policy)
         _initialize_execution_control(self)
 
 
@@ -225,9 +233,12 @@ class FilterOp(LogicalOp):
     concurrency: int = field(default=1, kw_only=True)
     node_concurrency: int | None = field(default=None, kw_only=True)
     concurrency_group: str | None = field(default=None, kw_only=True)
+    request_policy: str | None = field(default=None, kw_only=True)
     _execution_token: str | None = field(default=None, repr=False, compare=False, kw_only=True)
 
     def __post_init__(self):
+        from .batch_options import validate_request_policy
+        validate_request_policy(self.request_policy)
         _initialize_execution_control(self)
 
 
@@ -375,10 +386,36 @@ class PredictOp(LogicalOp):
 class WriteOp(LogicalOp):
     target: object
     mode: str
-    commit_scope: str
-    request_policy: str | None
+    on: tuple[str, ...] = ()
+    when_not_matched: str = 'error'
+    native_options: NativeOptions | None = None
+    request_policy: str | None = None
     when: object | None = None
     output_ref: str | None = None
+
+    def __post_init__(self):
+        from .batch_options import validate_request_policy
+        from .native_options import validate_stream_native_options
+
+        if type(self.mode) is not str or self.mode not in {'create', 'append', 'overwrite', 'merge'}:
+            raise ValueError('unsupported Dataset.write mode')
+        if (type(self.on) is not tuple or any(type(name) is not str or not name for name in self.on)
+                or len(set(self.on)) != len(self.on)):
+            raise ValueError('Dataset.write on requires distinct nonempty column names')
+        if (type(self.when_not_matched) is not str
+                or self.when_not_matched not in {'error', 'ignore', 'insert'}):
+            raise ValueError('Dataset.write when_not_matched must be error, ignore or insert')
+        if self.mode == 'merge':
+            if not self.on:
+                raise ValueError('Dataset.write merge requires explicit matching columns: on')
+        elif self.on or self.when_not_matched != 'error':
+            raise ValueError('Dataset.write matching options require mode=merge')
+        validate_request_policy(self.request_policy)
+        validate_stream_native_options(self.native_options)
+        if self.when is not None and not callable(self.when):
+            raise TypeError('Dataset.write when must be a callable predicate')
+        if self.output_ref is not None and (type(self.output_ref) is not str or not self.output_ref):
+            raise ValueError('Dataset.write output_ref must be a nonempty field name')
 
 
 @dataclass(frozen=True)

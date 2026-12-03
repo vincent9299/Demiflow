@@ -94,7 +94,33 @@ class RequestShareState:
         self._clock = clock
         self._prior_quota_epoch = prior_quota_epoch
         self._recovering = prior_quota_epoch is not None
+        self._closing = False
+        self._closed = False
         self._lock = threading.Lock()
+
+    def begin_close(self):
+        """Stop new admission while original senders still own their shares."""
+        with self._lock:
+            if self._closing:
+                return
+            self._closing = True
+            for sender in self._senders.values():
+                self._clear_waiting(sender)
+                for key, held in sender.grants.items():
+                    if held.concurrency:
+                        self._mark_reclaim(self._quotas[key], sender.binding.sender_id, held, 'concurrency')
+                    if held.rate:
+                        self._mark_reclaim(self._quotas[key], sender.binding.sender_id, held, 'rate')
+
+    def close(self):
+        """Return true only after original exit evidence settles every sender."""
+        self.begin_close()
+        with self._lock:
+            if self._senders or self._recovering:
+                return False
+            # Keep the original cooling facts, even after the authority closes.
+            self._closed = True
+            return True
 
     def _check_binding(self, binding):
         if (type(binding) is not RequestSenderBinding
@@ -106,6 +132,8 @@ class RequestShareState:
         """Install the current authorized work of a supervisor-observed sender."""
         self._check_binding(binding)
         with self._lock:
+            if self._closing:
+                raise _fenced('Request share authority is closing')
             sender = self._senders.get(binding.sender_id)
             if sender is None:
                 if len(self._senders) >= self._bounds.max_pending_events:
@@ -168,6 +196,8 @@ class RequestShareState:
         sender.wake_pending = sender.wake_sent = False
 
     def _wake_waiters(self, quota):
+        if self._closing:
+            return
         for sender_id in quota.waiters:
             sender = self._senders[sender_id]
             if sender.active and sender.waiting_operation is not None and not sender.wake_sent:
@@ -318,6 +348,8 @@ class RequestShareState:
     def next_wakeup(self, *, action_id=None):
         """Absolute monotonic wakeup for the original control pump, or no timer."""
         with self._lock:
+            if self._closed:
+                return None
             now = self._clock()
             self._advance(now)
             if any(sender.wake_pending and (action_id is None or action_id == sender.binding.action_id)
@@ -330,6 +362,8 @@ class RequestShareState:
             raise DataflowError('INVALID_CONTRACT', 'Request share reclaim limit must be positive')
         results = []
         with self._lock:
+            if self._closed:
+                return ()
             self._advance(self._clock())
             for sender in self._senders.values():
                 if not sender.active or (action_id is not None and sender.binding.action_id != action_id):
@@ -350,6 +384,8 @@ class RequestShareState:
             raise DataflowError('INVALID_CONTRACT', 'Request share wakeup limit must be positive')
         results = []
         with self._lock:
+            if self._closing:
+                return ()
             self._advance(self._clock())
             for sender in self._senders.values():
                 if not sender.wake_pending or (action_id is not None and sender.binding.action_id != action_id):
@@ -383,6 +419,8 @@ class RequestShareState:
                 any(limit.concurrency is not None for limit in matching.values())):
             raise DataflowError('INVALID_CONTRACT', 'Request share demand does not cover the exact quota dimensions')
         with self._lock:
+            if self._closing:
+                raise _fenced('Request share authority is closing')
             sender = self._sender(binding, current_work=True)
             if self._recovering:
                 raise DataflowError('UNKNOWN_EFFECT', 'Previous request senders lack original exit evidence')

@@ -1,4 +1,5 @@
 """Native model payload copies use the original finite stage and run grants."""
+from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileInputs
 from dataclasses import replace
 
 import lance
@@ -45,7 +46,7 @@ def test_native_codec_targets_fit_one_original_incremental_component():
         config=parse_prompt_pack(PACK), inputs={'payload': 'id'}, output='answer',
         concurrency=1, queue_depth=1, max_requests=1)
     policy, bounds = resolve_runtime_policy({}, {}, provider='local')
-    graph = lower_action(request(dataset), bounds=bounds).graph
+    graph = lower_action(request(dataset), bounds=bounds, inputs=CompileInputs()).graph
     model = next(n.kernel for n in graph.nodes if n.kernel.kind == 'prompt')
     assert model.profile.requests['memory_bytes'] > 65_005_338
     assert model.profile.requests['cpu_millis'] == 100
@@ -64,7 +65,7 @@ def test_native_publication_is_separate_from_workers_and_must_be_sealed(tmp_path
     policy, bounds = resolve_runtime_policy({}, {}, provider='local')
     dataset = data.from_items([{'id': 1}]).write(
         LanceWriteSpec(str(tmp_path/'out.lance'), mode='create'), mode='create')
-    graph = lower_action(request(dataset), bounds=bounds).graph
+    graph = lower_action(request(dataset), bounds=bounds, inputs=CompileInputs()).graph
     publication = graph_workspace_bytes(graph)
     control = min(bounds.max_control_bytes, bounds.max_resident_bytes // 8)
     assert publication > 65_005_338
@@ -85,7 +86,7 @@ def test_explicit_native_model_grant_is_not_enlarged_and_still_rejects_real_peak
         'enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'id'}, output='answer', max_requests=1,
         backend_options={'ray': {'worker_resources': {'memory_bytes': 32 * 1024**2, 'cpu': 0.25}}})
     _, bounds = resolve_runtime_policy({}, {}, provider='local')
-    model = next(n.kernel for n in lower_action(request(dataset), bounds=bounds).graph.nodes
+    model = next(n.kernel for n in lower_action(request(dataset), bounds=bounds, inputs=CompileInputs()).graph.nodes
                  if n.kernel.kind == 'prompt')
     assert model.profile.requests == {'cpu_millis': 250, 'memory_bytes': 32 * 1024**2}
     with pytest.raises(DataflowError, match='record frame codec workspace exceeds original resident budget') as error:

@@ -1,0 +1,246 @@
+"""Typed closure roles and reuse keep the original physical authority."""
+from dataclasses import asdict
+import json
+from pathlib import Path
+
+import pytest
+
+import demiflow
+from demiflow.execution.contracts.errors import UnprovenGC
+from demiflow.execution.contracts.recovery_contract import identity
+from demiflow.execution.storage.gc import _Trace, artifact_object_version, hold_artifact_versions
+from demiflow.execution.storage.objects import RunArtifactStore
+from test_runtime_v3_artifact_accounting import store_fixture
+
+
+@pytest.fixture(autouse=True)
+def imported_tree():
+    assert Path(demiflow.__file__).resolve().is_relative_to(Path(__file__).resolve().parents[1])
+
+
+def put(store, raw, media='application/octet-stream'):
+    return store.put(iter([raw]), max_bytes=max(1, len(raw)), media_type=media)
+
+
+def test_evidence_authenticates_bytes_without_promoting_audit_references(tmp_path):
+    with store_fixture(tmp_path) as (run, store, _):
+        child = put(store, b'audit-only')
+        evidence = put(store, json.dumps(asdict(child)).encode(), 'application/json')
+        trace = _Trace(run.journal, store._bounds, typed_roots=True)
+        assert trace.walk(roots=(), evidence_roots=(evidence,)) == {(evidence.store_id, evidence.digest)}
+        assert trace.ref_roles[(evidence.store_id, evidence.key, evidence.media_type)] == 'evidence'
+        # A later semantic material edge cannot inherit the weaker audit role.
+        with pytest.raises(UnprovenGC, match='Unknown generic JSON'):
+            trace.walk(roots=(evidence,))
+        store.close()
+
+
+def test_complete_proof_skips_bytes_only_with_same_immutable_object(tmp_path, monkeypatch):
+    with store_fixture(tmp_path) as (run, store, _):
+        root = put(store, b'original immutable bytes')
+        proof = dict(closure_id=identity('closure'), revision=1, root=root, role='material',
+                     closure_schema='typed-artifact-closure-v1', member_count=1,
+                     members_digest=identity([root.digest]), max_depth=0,
+                     object_version=artifact_object_version(run.journal, store._bounds, root))
+        trace = _Trace(run.journal, store._bounds, typed_roots=True)
+        with monkeypatch.context() as patch:
+            patch.setattr(RunArtifactStore, 'read', lambda *a, **kw: pytest.fail('reused complete bytes were read again'))
+            assert trace.walk(roots=(root,), reuse_verified=lambda ref, role: proof) == {(root.store_id, root.digest)}
+        assert len(trace.reused_closures) == 1
+        proof['revision'] = 9
+        assert trace.reused_closures[0]['revision'] == 1
+        replacement = store._objects / 'replacement'
+        replacement.write_bytes(b'original immutable bytes')
+        replacement.replace(store._objects / root.key)
+        with pytest.raises(UnprovenGC, match='object version has changed'):
+            _Trace(run.journal, store._bounds, typed_roots=True).walk(roots=(root,), reuse_verified=lambda *a: proof)
+        with pytest.raises(UnprovenGC, match='restricted'):
+            _Trace(run.journal, store._bounds).walk(roots=(root,), reuse_verified=lambda *a: proof)
+        store.close()
+
+
+def test_untyped_business_dictionary_is_not_a_material_root(tmp_path):
+    with store_fixture(tmp_path) as (run, store, _):
+        ref = put(store, b'only a business value')
+        trace = _Trace(run.journal, store._bounds, typed_roots=True)
+        with pytest.raises(UnprovenGC, match='Unknown typed root'):
+            trace.value(asdict(ref))
+        assert not trace.refs
+        store.close()
+
+
+def test_legacy_finite_carrier_uses_actual_record_frames_with_targets(tmp_path):
+    from dataclasses import replace
+    from demiflow.execution.contracts.record_codec import frame_parts
+    from demiflow.execution.storage.segments import FINITE_RECORDS_MEDIA
+    from test_runtime_v3_x import make_record
+    with store_fixture(tmp_path) as (run, store, _):
+        material = put(store, b'original finite material')
+        business = put(store, b'ordinary finite value')
+        row = replace(make_record({'business': asdict(business)}), material_refs=(material,))
+        _, parts = frame_parts(row, store._bounds, target='p0')
+        try:
+            root = store.put(parts, max_bytes=store._bounds.max_control_bytes,
+                             media_type=FINITE_RECORDS_MEDIA)
+        finally:
+            parts.close()
+        trace = _Trace(run.journal, store._bounds, typed_roots=True)
+        assert trace.walk(roots=(root,)) == {(ref.store_id, ref.digest) for ref in (root, material)}
+        store.close()
+
+
+def test_original_record_frame_leaf_roundtrips_segment_index(tmp_path):
+    from dataclasses import replace
+    from demiflow.execution.contracts.record_codec import frame_parts, RECORD_FRAMES_MEDIA_TYPE
+    from demiflow.execution.storage.segments import SegmentForest, block_totals
+    from test_runtime_v3_x import make_record
+    with store_fixture(tmp_path) as (run, store, _):
+        material = put(store, b'original source material')
+        row = replace(make_record({'id': 1}), material_refs=(material,))
+        _, parts = frame_parts(row, store._bounds)
+        try:
+            leaf = store.put(parts, max_bytes=store._bounds.max_control_bytes,
+                             media_type=RECORD_FRAMES_MEDIA_TYPE)
+        finally:
+            parts.close()
+        forest = SegmentForest(store, store._bounds)
+        forest.append(leaf, rows=1)
+        root = forest.seal()
+        assert block_totals(store, root, store._bounds) == (1, leaf.size_bytes)
+        assert _Trace(run.journal, store._bounds, typed_roots=True).walk(roots=(root,)) == {
+            (ref.store_id, ref.digest) for ref in (root, leaf, material)}
+        store.close()
+
+
+def test_journal_state_audit_stays_opaque_until_original_prepared_role(tmp_path):
+    from demiflow.execution.contracts import state_codec
+    from demiflow.execution.storage.state_artifacts import StateArtifacts
+    with store_fixture(tmp_path) as (run, store, _):
+        actual = put(store, b'original prepared material')
+        business = put(store, b'not a declared state reference')
+        state = state_codec.dumps({'actual': actual, 'business': asdict(business)},
+                                  max_bytes=store._bounds.max_state_bytes)
+        reference = StateArtifacts(run).put('checkpoint', json.loads(state))
+        trace = _Trace(run.journal, store._bounds, typed_roots=True)
+        trace._journal_root({'role': 'state', 'reference': reference}, recovery=True)
+        assert trace.walk(roots=()) == set()
+        trace._journal_root({'role': 'prepared_state', 'reference': reference})
+        assert trace.walk(roots=()) == {(actual.store_id, actual.digest)}
+        with pytest.raises(UnprovenGC, match='disagree on content size'):
+            trace._journal_root({'role': 'prepared_state',
+                                 'reference': {**reference, 'bytes': reference['bytes'] + 1}})
+        store.close()
+
+
+def test_journal_projection_rejects_business_rows_and_authenticates_audit_bytes(tmp_path):
+    from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+    from demiflow.execution.storage.state_artifacts import StateArtifacts
+    with store_fixture(tmp_path) as (run, store, _):
+        reference = StateArtifacts(run).put('checkpoint', {'untyped': 'audit-only'})
+        trace = _Trace(run.journal, store._bounds, typed_roots=True)
+        with pytest.raises(UnprovenGC, match='semantic projection'):
+            trace._journal_root(json.dumps(reference))
+        with pytest.raises(UnprovenGC, match='Unknown journal root role'):
+            trace._journal_root({'role': 'state', 'reference': reference})
+        path = run.directory / reference['path']
+        path.write_bytes(b'x' * reference['bytes'])
+        with pytest.raises(RecoveryContractError, match='checksum'):
+            trace._journal_root({'role': 'state', 'reference': reference}, recovery=True)
+        assert not trace.refs and not trace._native_state_roles
+        store.close()
+
+
+def test_verified_versions_hold_actual_object_lock_through_registration(tmp_path):
+    import time
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.execution.storage.lease import ObjectFileLease
+    with store_fixture(tmp_path) as (run, store, _):
+        ref = put(store, b'bytes verified once')
+        trace = _Trace(run.journal, store._bounds, typed_roots=True)
+        trace.walk(roots=(ref,))
+        assert trace.max_depth == 0
+        version = trace.object_versions[(ref.store_id, ref.key, ref.media_type)]
+        assert version == artifact_object_version(run.journal, store._bounds, ref)
+        with hold_artifact_versions(run.journal, store._bounds, ((ref, version),), deadline=time.monotonic() + 5):
+            with pytest.raises(DataflowError, match='live physical lease'):
+                ObjectFileLease(path=store._objects / ref.key, expected_size=ref.size_bytes, exclusive=True)
+        lease = ObjectFileLease(path=store._objects / ref.key, expected_size=ref.size_bytes, exclusive=True)
+        lease.close()
+        store.close()
+
+
+def test_original_state_tags_preserve_refs_and_ignore_business_lookalikes(tmp_path):
+    from demiflow.execution.contracts import state_codec
+    with store_fixture(tmp_path) as (run, store, _):
+        actual = put(store, b'actual typed material')
+        business = put(store, b'only mentioned by a user value')
+        state = {'material': actual, 'business': asdict(business),
+                 'text': json.dumps(asdict(business)), 'data_b64': 'not-a-reference'}
+        raw = state_codec.dumps(state, max_bytes=store._bounds.max_state_bytes)
+        root = put(store, raw, 'application/x-demiflow-kernel-image-v3')
+        trace = _Trace(run.journal, store._bounds, typed_roots=True)
+        assert trace.walk(roots=(root,)) == {(root.store_id, root.digest), (actual.store_id, actual.digest)}
+        assert trace.max_depth == 1
+        store.close()
+
+
+def test_original_aggregate_state_projection_keeps_its_material(tmp_path):
+    from demiflow.execution.contracts import state_codec
+    from demiflow.execution.contracts.dataflow import AggregateState
+    with store_fixture(tmp_path) as (run, store, _):
+        actual = put(store, b'original aggregate material')
+        raw = state_codec.dumps(AggregateState('count', '1', actual, 7),
+                                max_bytes=store._bounds.max_state_bytes)
+        root = put(store, raw, 'application/x-demiflow-kernel-image-v3')
+        trace = _Trace(run.journal, store._bounds, typed_roots=True)
+        assert trace.walk(roots=(root,)) == {(root.store_id, root.digest), (actual.store_id, actual.digest)}
+        store.close()
+
+
+def test_terminal_index_closure_uses_original_closed_index_validation(tmp_path):
+    from demiflow.execution.contracts.record_codec import encode_frame, _encode_payload
+    from demiflow.execution.contracts.dataflow import ArtifactRef, Record
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.execution.storage.segments import SegmentForest, RECORDS_MEDIA, SEGMENTS_MEDIA
+    with store_fixture(tmp_path) as (run, store, _):
+        forest = SegmentForest(store, store._bounds)
+        leaves = []
+        for sequence in range(2):
+            row = {'n': sequence}
+            size = len(_encode_payload(row, max_bytes=store._bounds.max_row_bytes))
+            record = Record(identity(['row', sequence]), {}, None, row, size, sequence)
+            leaf = put(store, encode_frame(record, store._bounds), RECORDS_MEDIA)
+            leaves.append(leaf)
+            forest.append(leaf, rows=1)
+        internal = ArtifactRef(**forest.roots[0]['ref'])
+        root = forest.seal()
+        trace = _Trace(run.journal, store._bounds, typed_roots=True)
+        assert trace.walk(roots=(root,)) == {(r.store_id, r.digest) for r in (*leaves, internal, root)}
+        node = json.loads(b''.join(store.read(root, max_bytes=root.size_bytes)))
+        node['rows'] += 1
+        corrupt = put(store, json.dumps(node).encode(), SEGMENTS_MEDIA)
+        with pytest.raises(DataflowError, match='child totals'):
+            _Trace(run.journal, store._bounds, typed_roots=True).walk(roots=(corrupt,))
+        store.close()
+
+
+def test_packed_state_records_version_after_one_complete_original_read(tmp_path, monkeypatch):
+    from demiflow.execution.contracts import state_codec
+    with store_fixture(tmp_path) as (run, store, _):
+        child = put(store, b'packed state dependency')
+        raw = state_codec._MAGIC + b'2\n'
+        for index in range(2):
+            image = state_codec.dumps({'ref': child}, max_bytes=store._bounds.max_state_bytes)
+            raw += state_codec._header(str(index), 'p', image)[1] + image + b'\n'
+        root = put(store, raw, state_codec.PACK_MEDIA)
+        read = RunArtifactStore._read
+        calls = []
+        def counted(self, ref, **options):
+            calls.append(ref)
+            yield from read(self, ref, **options)
+        monkeypatch.setattr(RunArtifactStore, '_read', counted)
+        trace = _Trace(run.journal, store._bounds, typed_roots=True)
+        assert trace.walk(roots=(root,)) == {(r.store_id, r.digest) for r in (child, root)}
+        assert trace.object_versions[(root.store_id, root.key, root.media_type)] is not None
+        assert calls.count(root) == 1
+        store.close()

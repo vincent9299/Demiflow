@@ -31,12 +31,19 @@ class RecoveryRows:
     def __init__(self, kernel):
         from .operator import _SpoolPort, _segment_rows
         self.kernel = kernel
-        self.inputs = _SpoolPort('actor-recovery-inputs', kernel._services, _segment_rows(kernel._services))
+        self.inputs = _SpoolPort('actor-recovery-inputs', kernel._recovery_services, _segment_rows(kernel._services),
+            memory_bytes=kernel._finite_windows['recovery_input_bytes'], allow_spill=False)
         # A callback's output is staged before publishing its prefix. One-row
         # output segments keep it inside the original input+output windows.
-        self.outputs = _SpoolPort('actor-recovery-outputs', kernel._services, 1)
+        self.outputs = self._new_outputs()
         self.input_cursor = self.output_cursor = 0
         self.prepared = self.finalized = False
+
+    def _new_outputs(self):
+        from .operator import _SpoolPort
+        kernel = self.kernel
+        return _SpoolPort('actor-recovery-outputs', kernel._recovery_services, 1,
+            memory_bytes=kernel._finite_windows['recovery_output_bytes'], allow_spill=False)
 
     def _put_output(self, record):
         bounds = self.kernel._services.bounds
@@ -98,8 +105,7 @@ class RecoveryRows:
                 self.output_cursor += 1
                 yield from kernel._emit(iter((record,)))
             self.outputs.release()
-            from .operator import _SpoolPort
-            self.outputs = _SpoolPort('actor-recovery-outputs', kernel._services, 1)
+            self.outputs = self._new_outputs()
             self.output_cursor = 0
             if self.finalized:
                 return
@@ -122,15 +128,26 @@ class RecoveryRows:
         if (type(value) is not dict or set(value) != expected or type(value['version']) is not int or value['version'] != 1
                 or value['prepared'] is not True or type(value['finalized']) is not bool):
             raise DataflowError('INCOMPATIBLE_HISTORY', 'Invalid actor recovery-row image')
-        self.inputs.restore(value['inputs']); self.outputs.restore(value['outputs'])
-        for name, maximum in (('input_cursor', self.inputs._count), ('output_cursor', self.outputs._count)):
+        if (self.prepared or self.input_cursor or self.output_cursor
+                or any(port._count or port._refs or port._pending or port._borrowed
+                       for port in (self.inputs, self.outputs))):
+            raise DataflowError('FENCED', 'Recovery rows already own an original live image')
+        candidate = RecoveryRows(self.kernel)
+        candidate.inputs.restore(value['inputs'])
+        candidate.outputs.restore(value['outputs'])
+        for name, maximum in (('input_cursor', candidate.inputs._count), ('output_cursor', candidate.outputs._count)):
             if type(value[name]) is not int or not 0 <= value[name] <= maximum:
                 raise DataflowError('CORRUPT_ARTIFACT', 'Invalid actor recovery-row cursor')
-            setattr(self, name, value[name])
-        if self.inputs._count > self.kernel._services.bounds.max_output_rows or self.outputs._count > self.kernel._services.bounds.max_output_rows:
+            setattr(candidate, name, value[name])
+        if candidate.inputs._count > self.kernel._services.bounds.max_output_rows or candidate.outputs._count > self.kernel._services.bounds.max_output_rows:
             raise DataflowError('BUDGET_EXCEEDED', 'Recovered actor rows exceed original row bound')
-        if not self.inputs.eoi or value['finalized'] and self.input_cursor != self.inputs._count:
+        if not candidate.inputs.eoi or value['finalized'] and candidate.input_cursor != candidate.inputs._count:
             raise DataflowError('CORRUPT_ARTIFACT', 'Actor recovery-row image is not a completed input spool')
+        # Reading and validating the image never acquires an artifact owner.
+        # Only this successful handoff installs both ports and their cursors;
+        # a rejected candidate must not release refs still owned by the image.
+        self.inputs, self.outputs = candidate.inputs, candidate.outputs
+        self.input_cursor, self.output_cursor = candidate.input_cursor, candidate.output_cursor
         self.prepared, self.finalized = True, value['finalized']
 
     def close(self):

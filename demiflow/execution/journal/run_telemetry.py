@@ -1,6 +1,7 @@
 """Optional bounded performance sidecar. Never authorizes or finalizes a run."""
 
 import time
+from collections.abc import Mapping
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 
@@ -271,6 +272,11 @@ class Telemetry:
             return False
         return self._exporter.submit(action_id=action_id, allocation_id=allocation_id,
             boot_id=boot_id, work_id=work_id, assignment_epoch=assignment_epoch, samples=samples)
+
+    def request_samples_flush(self):
+        """Ask the existing optional exporter to flush, without waiting for I/O."""
+        if self._exporter is not None:
+            self._exporter.request_flush()
 
     def _drain_samples(self):
         self._exporter.run()
@@ -578,24 +584,44 @@ def observe_graph_progress(observations, graph, bounds, payload):
 
 def committed_graph_metrics(graph, physical, image, store, *, bounds, live_rows=None):
     """Project available output counts for the final image's authenticated Work."""
-    import json
-    from demiflow.execution.contracts.dataflow import RECOVERY_IMAGE_SCHEMA
+    from demiflow.execution.contracts.dataflow import RECOVERY_IMAGE_SCHEMA, RECOVERY_IMAGE_SCHEMA_V7
     from demiflow.execution.contracts.recovery_contract import identity
     from demiflow.execution.contracts.dataflow_codec import compute_participant_id
     if image is None or not image.cut.final:
         raise DataflowError('INVALID_CONTRACT', 'graph result has no original final cut')
     owners = {compute_participant_id(stage.stage_id, partition): (stage, partition)
               for stage in physical.stages for partition in stage.partitions}
+    chunk_image = image.schema == 'demiflow.dataflow_recovery_image.v6'
+    if chunk_image:
+        stages = {stage.stage_id: stage for stage in physical.stages}
+        for work in image.cut.work_specs.values():
+            stage = stages.get(work.stage_id)
+            if stage is None or work.partition_id not in stage.partitions:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Graph final work differs from its sealed stage')
+            participant = compute_participant_id(work.stage_id, work.partition_id,
+                work_id=None if work.chunk is None else work.work_id)
+            owners[participant] = stage, work.partition_id
     wanted = {node.occurrence_id for node in graph.nodes if node.kernel.configuration.get('graph_observe')}
     result = {}
     for contribution in image.contributions:
         if contribution.participant_id not in owners:
             raise DataflowError('CORRUPT_ARTIFACT', 'unknown participant in graph final cut')
         stage, partition = owners[contribution.participant_id]
+        if chunk_image:
+            work = image.cut.work_specs.get(contribution.work_id)
+            if (work is None or contribution.cut_id != image.cut.cut_id
+                    or contribution.participant_id != compute_participant_id(work.stage_id, work.partition_id,
+                        work_id=None if work.chunk is None else work.work_id)):
+                raise DataflowError('CORRUPT_ARTIFACT', 'Graph final contribution differs from its original work')
+            if work.chunk is not None:
+                # The retained active window is not a complete history of this
+                # node's retired chunks. Do not reopen retired frontiers or
+                # promote current-window/live counts to an entire-run total.
+                continue
         occurrences = wanted.intersection(stage.occurrences)
         if not occurrences:
             continue
-        if image.schema == RECOVERY_IMAGE_SCHEMA:
+        if image.schema in (RECOVERY_IMAGE_SCHEMA, RECOVERY_IMAGE_SCHEMA_V7) or chunk_image:
             if (live_rows is not None and contribution.chunk is None and contribution.completion_ref is not None
                     and image.completed_work.get(contribution.work_id) == contribution.completion_ref):
                 for occurrence in occurrences:
@@ -607,7 +633,8 @@ def committed_graph_metrics(graph, physical, image, store, *, bounds, live_rows=
         ref = contribution.operator_states.get(identity(['worker-frontier', partition]))
         if ref is None:
             continue
-        frontier = json.loads(b''.join(store.read(ref, max_bytes=bounds.max_state_bytes)))
+        from demiflow.execution.storage.reading import read_json_artifact
+        frontier = read_json_artifact(store, ref, max_bytes=bounds.max_state_bytes)
         if frontier.get('schema') not in ('demiflow.worker-frontier.v3', 'demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6'):
             raise DataflowError('CORRUPT_ARTIFACT', 'graph contribution has an unknown frontier')
         if frontier['schema'] in ('demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6'):
@@ -624,21 +651,34 @@ def committed_graph_metrics(graph, physical, image, store, *, bounds, live_rows=
     return result
 
 
-def record_execution_metadata(request, execution):
-    """Transfer the original final view, then retire actually closed control copies."""
+def record_execution_metadata(request, execution, *, initialize: bool = False,
+                              force: bool = False) -> Mapping | None:
+    """Return passive SDK facts and retire the original final control copies.
+
+    Initialization only projects the existing execution; it neither creates an
+    observation owner nor marks its final view delivered. A forced diagnostic
+    flush merely wakes the already admitted exporter. The SDK caller owns the
+    public metadata value and its observer, including callback failures.
+    """
+    if type(initialize) is not bool or type(force) is not bool:
+        raise TypeError('Metadata initialization and force flags must be bool')
     try:
-        _record_execution_metadata(request, execution)
+        if force:
+            diagnostics = getattr(execution, '_driver_diagnostics', None)
+            if diagnostics is not None:
+                diagnostics.request_flush()
+        return _record_execution_metadata(request, execution)
     finally:
-        retire = getattr(execution, 'retire_control_observations', None)
-        if retire is not None:
-            retire()
+        if not initialize:
+            retire = getattr(execution, 'retire_control_observations', None)
+            if retire is not None:
+                retire()
 
 
 def _record_execution_metadata(request, execution):
     """Retain the SDK result identity and original completion, without a report ledger."""
     if request.observe is None:
         return
-    from demiflow.data.stats import ExecutionMetadata
     graph, physical = execution._graph, execution._physical
     failure = getattr(execution, '_failure', None)
     if failure is not None:
@@ -655,8 +695,8 @@ def _record_execution_metadata(request, execution):
         'action_id': request.action.action_id}
     if failure is not None:
         diagnostics['failure_type'] = type(failure).__module__ + '.' + type(failure).__qualname__
-    request.observe(ExecutionMetadata(source_name=type(request.source).__name__, stages=(),
-        rows_output=execution._confirmed_rows, diagnostics=diagnostics, run_ref=request.action.context.ref))
+    return dict(source_name=type(request.source).__name__, stages=(),
+        rows_output=execution._confirmed_rows, diagnostics=diagnostics, run_ref=request.action.context.ref)
 
 
 def observe_stream_progress(execution, stats):
@@ -672,4 +712,4 @@ def observe_stream_progress(execution, stats):
         rows_in = sum(value['rows_input'] for value in counters if value['rows_input'] is not None)
         rows_out = sum(value['rows_output'] for value in counters)
         total += rows_in + rows_out
-    return total
+    return total - getattr(execution, '_restored_metric_output_baseline', 0)

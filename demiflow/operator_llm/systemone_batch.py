@@ -141,7 +141,10 @@ class BatchTransport:
     supplies settle; complete responses survive waiter cancellation. Queue,
     selected payloads and in-flight batches retain the existing hard bounds.
     """
-    def __init__(self, options, send, *, create_task=None, controlled_send=False):
+    def __init__(self, options, send, *, create_task=None, controlled_send=False, managed=False):
+        if managed and create_task is None:
+            from demiflow.execution.contracts.dataflow_errors import DataflowError
+            raise DataflowError('INVALID_CONTRACT', 'Managed batch sender requires its original service task owner')
         self.options, self.send = batch_options(options), send
         self.controlled_send = controlled_send
         self._create_task = create_task or asyncio.create_task
@@ -150,6 +153,7 @@ class BatchTransport:
         self.condition = asyncio.Condition()
         self.workers = []
         self.closed = False
+        self._close_waiter = None
 
     async def submit(self, payload, *, context=None):
         if not isinstance(payload, bytes):
@@ -300,10 +304,21 @@ class BatchTransport:
 
     async def aclose(self):
         async with self.condition:
-            if self.closed:
-                return
             self.closed = True
             self.condition.notify_all()
+            if self._close_waiter is None:
+                self._close_waiter = asyncio.gather(*self.workers, return_exceptions=True)
         # Closed selection rejects new POSTs. Started responses and every
         # member's original settlement finish before HTTP/journal pool closure.
-        await asyncio.gather(*self.workers)
+        cancelled = None
+        while not self._close_waiter.done():
+            try:
+                await asyncio.shield(self._close_waiter)
+            except asyncio.CancelledError as error:
+                cancelled = cancelled or error
+        results = self._close_waiter.result()
+        if cancelled is not None:
+            raise cancelled
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result

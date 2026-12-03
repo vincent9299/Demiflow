@@ -51,7 +51,7 @@ def prepare_memory_release(journal, *, bounds, completion, completion_digest,
     work = PartitionWork('demiflow.partition_work.v1', work_id, completion.stage_id,
         completion.partition_id, (), (completion.chunk.input_ref,), completion.chunk)
     policy = validate_chunk_work(work, action_id=action_id, plan_revision=physical.plan_revision,
-        stages=physical.stages, splits=physical.splits, policies=physical.chunk_policies)
+        stages=physical.stages, splits=physical.splits, policies=physical.chunk_policies, bounds=bounds)
     if (policy.handoff_mode != 'memory_incremental' or len(raw) > policy.max_chunk_metadata_bytes
             or completion.sources or completion.operator_states or completion.effects):
         raise DataflowError('FENCED', 'Inline completion differs from its proved independent memory domain')
@@ -73,8 +73,9 @@ def check_memory_release(db, proof, *, action_id, partition_id, completion_diges
         if type(ref) is not ArtifactRef:
             raise DataflowError('FENCED', 'Final memory output lacks its actual durable root')
         root = document(asdict(ref)).decode()
-        if not db.execute("SELECT 1 FROM runtime_artifact_closures c WHERE root_document=? "
+        candidates = db.execute("SELECT operation_id FROM runtime_artifact_closures c WHERE root_document=? "
                 "AND worker_origin IS NULL AND status='complete' AND member_count>0 "
-                'AND (SELECT count(*) FROM runtime_artifact_closure_members WHERE operation_id=c.operation_id) '
-                '=c.member_count LIMIT 1', (root,)).fetchone():
+                "AND (closure_role='material' OR closure_role IS NULL) LIMIT 16385", (root,)).fetchall()
+        from .artifact_closures import complete
+        if len(candidates) > 16384 or not any(complete(db, op) for (op,) in candidates):
             raise DataflowError('FENCED', 'Final memory output has no complete original driver custody')

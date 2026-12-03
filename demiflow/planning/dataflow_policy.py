@@ -241,6 +241,8 @@ def resolve_runtime_policy(
     )
 
     mode = options.get("worker_mode", "process")
+    if type(mode) is not str or mode not in _STR_OPTIONS['worker_mode']:
+        raise _reject("worker_mode must be process or thread", field="worker_mode")
     if mode == "thread" and provider != "local":
         raise _reject("thread worker mode requires the local provider")
     policy = RuntimePolicy(

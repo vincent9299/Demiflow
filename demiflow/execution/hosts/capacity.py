@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 
 from demiflow.resources.capacity import inherited_envelope
+from demiflow.resources.contracts import ResourceError
 
 _DOMAIN = ContextVar('demiflow_local_capacity_domain', default=None)
 _STORE_CAPABILITIES = ContextVar('demiflow_store_capabilities', default=None)
@@ -61,8 +62,16 @@ def local_capacity_domain(directory, *, device_inventory=None, store_capabilitie
     root = Path(directory)
     if not root.is_absolute() or str(root.resolve()) != directory:
         raise ValueError('Local capacity domain must be canonical and absolute')
-    if scratch_bytes is not None and (type(scratch_bytes) is not int or not 0 < scratch_bytes < 2**63):
-        raise ValueError('Deployment scratch capacity must be a finite positive integer')
+    if scratch_bytes is not None and (type(scratch_bytes) is not int or not 0 <= scratch_bytes < 2**63):
+        raise ValueError('Deployment scratch capacity must be a finite nonnegative integer')
+    parent = inherited_envelope()
+    if parent is not None:
+        expected = Path(parent['resource_directory']) / 'dataflow'
+        reserved = parent['control_reserved']
+        if root != expected or reserved is None:
+            raise ResourceError('UNSUPPORTED_CAPABILITY', 'Capacity domain cannot replace the original parent grant')
+        if scratch_bytes is not None and scratch_bytes > parent['scratch_bytes'] - reserved['scratch_bytes']:
+            raise ResourceError('UNSATISFIABLE_CONSTRAINT', 'Scratch domain exceeds the original parent grant')
     token = _DOMAIN.set(root)
     inventory = _DEVICE_INVENTORY.set(device_inventory)
     capabilities = _STORE_CAPABILITIES.set(store_capabilities)
@@ -92,9 +101,13 @@ def local_capacity():
     envelope = inherited_envelope()
     if envelope is not None:
         reserved = envelope['control_reserved']
-        return Path(envelope['resource_directory']) / 'dataflow', {
-            key: envelope[key] - (reserved[key] if reserved is not None else 0)
-            for key in ('cpu_millis', 'memory_bytes', 'scratch_bytes')}
+        if reserved is None:
+            raise ResourceError('UNSUPPORTED_CAPABILITY', 'A leaf allocation has no control share for child workers')
+        capacity = {key: envelope[key] - reserved[key]
+                    for key in ('cpu_millis', 'memory_bytes', 'scratch_bytes')}
+        if _SCRATCH_CAPACITY.get() is not None:
+            capacity['scratch_bytes'] = min(capacity['scratch_bytes'], _SCRATCH_CAPACITY.get())
+        return Path(envelope['resource_directory']) / 'dataflow', capacity
     cpus = len(os.sched_getaffinity(0)) * 1000
     memory = os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE')
     cgroup = Path('/sys/fs/cgroup')

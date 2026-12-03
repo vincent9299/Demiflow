@@ -12,6 +12,7 @@ from demiflow.execution.storage.reading import read_plan_artifact
 
 SCHEMA = 'demiflow.native_stage_commit.v3'
 _NATIVE = 'demiflow.stream_lance.v3'
+_WRITE_SCHEMAS = frozenset({_NATIVE, 'demiflow.write.v1'})
 
 
 def stage_binding(journal, directory, parent, node, report_digest):
@@ -106,7 +107,11 @@ def iter_native_stage_commits(journal, directory, *, parents, report_digest):
 
 
 def stream_scopes(journal, fence, action_id, node, *, max_commits, max_control_bytes,
-                  schema=_NATIVE, write_scope=None, readonly=False):
+                  schema='demiflow.write.v1', write_scope=None, readonly=False):
+    if (schema not in _WRITE_SCHEMAS or write_scope not in (None, 'batch', 'whole')
+            or type(max_commits) is not int or not 1 <= max_commits <= 16384
+            or type(max_control_bytes) is not int or max_control_bytes < 1):
+        raise DataflowError('INVALID_CONTRACT', 'Invalid bounded stream scope request')
     # The original table remains the authority. Its expression index orders
     # bounded pages without materializing every saved request in Python.
     with journal._connection() as db:
@@ -122,15 +127,15 @@ def stream_scopes(journal, fence, action_id, node, *, max_commits, max_control_b
     previous=(-1,'');count=0
     while True:
         with journal._connection() as db:
-            row=db.execute('SELECT scope_id,declaration,'+ordinal+' FROM runtime_commit_scopes '
+            row=db.execute('SELECT scope_id,substr(CAST(declaration AS BLOB),1,?),'+ordinal+' FROM runtime_commit_scopes '
                 'WHERE parent_action_id=? AND '+owner+"=? AND json_extract(declaration,'$.schema')=? " + predicate +
                 'AND ('+ordinal+'>? OR ('+ordinal+'=? AND scope_id>?)) '
                 'ORDER BY '+ordinal+',scope_id LIMIT 1',
-                (action_id,node,schema,*values,previous[0],previous[0],previous[1])).fetchone()
+                (min(65536,max_control_bytes)+1,action_id,node,schema,*values,previous[0],previous[0],previous[1])).fetchone()
         if row is None:return
         key,raw,current=row;count+=1
         if (type(current) is not int or current<0 or count>max_commits
-                or len(raw.encode())>min(65536,max_control_bytes)):
+                or type(raw) is not bytes or len(raw)>min(65536,max_control_bytes)):
             raise DataflowError('CORRUPT_ARTIFACT','Native stream scope exceeds bounded recovery contract')
         previous=(current,key)
         yield key,json.loads(raw)
@@ -138,10 +143,16 @@ def stream_scopes(journal, fence, action_id, node, *, max_commits, max_control_b
 def stream_scope(journal, action_id, key):
     with journal._connection() as db:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_commit_scopes'").fetchone():return None
-        row=db.execute('SELECT parent_action_id,declaration FROM runtime_commit_scopes WHERE scope_id=?',(key,)).fetchone()
+        row=db.execute('SELECT parent_action_id,substr(CAST(declaration AS BLOB),1,65537) '
+                       'FROM runtime_commit_scopes WHERE scope_id=?',(key,)).fetchone()
     if row is None:return None
     if row[0]!=action_id:raise DataflowError('FENCED','Stream scope belongs to another action')
-    return json.loads(row[1])
+    if type(row[1]) is not bytes or len(row[1]) > 65536:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Stream scope exceeds bounded recovery contract')
+    value = json.loads(row[1])
+    if type(value) is not dict or value.get('schema') not in _WRITE_SCHEMAS:
+        raise DataflowError('INCOMPATIBLE_HISTORY', 'Unknown stream scope schema')
+    return value
 
 
 def iter_graph_write_facts(journal, action_id, occurrences, *, bounds):

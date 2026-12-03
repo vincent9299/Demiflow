@@ -35,6 +35,8 @@ class _SharedOwner:
     def __init__(self,spec):
         self.spec=spec;self.lease=None;self.startup=None;self._closed=False
         self._created=False
+        self._close_task=None
+        self._retiring=False
     @property
     def base_url(self): return self.spec.configuration['base_url'].rstrip('/')
     @property
@@ -100,23 +102,41 @@ class _SharedOwner:
         finally:
             if slot is not None: slot.close()
     async def aclose(self):
-        if self._closed: return
-        self._closed=True
-        if self.startup is not None:
-            await asyncio.gather(self.startup,return_exceptions=True)
-        await asyncio.to_thread(self._close)
+        await self._finish_close(rollback=False)
 
     async def rollback(self):
         """A failed composite launch stops newly acquired idle components only."""
-        if self._closed: return
+        await self._finish_close(rollback=True)
+
+    async def _finish_close(self, *, rollback):
         self._closed=True
+        if self._close_task is None:
+            self._close_task=asyncio.create_task(self._drain_close(rollback=rollback))
+        task, cancelled=self._close_task,None
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as error:
+                cancelled=error
+            except BaseException:
+                break
+        try:
+            task.result()
+        except BaseException:
+            if self._close_task is task:
+                self._close_task=None  # Keep the original retirement fact for retry.
+            raise
+        if cancelled is not None:
+            raise cancelled
+
+    async def _drain_close(self, *, rollback):
         if self.startup is not None:
             await asyncio.gather(self.startup,return_exceptions=True)
-        await asyncio.to_thread(self._close, self._created)
+        await asyncio.to_thread(self._close, rollback and self._created)
 
     def _close(self, rollback=False):
-        if self.lease is None: return
-        if not self.spec.stop_when_idle and not rollback:
+        if self.lease is None and not self._retiring: return
+        if not self.spec.stop_when_idle and not rollback and not self._retiring:
             self.lease.close();self.lease=None
             return  # Persistent by default; services.manage owns explicit stop.
         from .manage import _stop_service
@@ -124,9 +144,14 @@ class _SharedOwner:
         # Serialize last-user shutdown with acquiring the next lease. Finishing
         # one arm must never stop a service still used by another arm.
         with locked(directory/'ensure.lock',self.spec.configuration.get('startup_timeout_s',600)+30):
-            self.lease.close();self.lease=None
+            if self.lease is not None:
+                self.lease.close();self.lease=None
+            self._retiring=True
             with (directory/'users.lock').open('a') as users:
                 try: fcntl.flock(users,fcntl.LOCK_EX|fcntl.LOCK_NB)
-                except BlockingIOError: return
+                except BlockingIOError:
+                    self._retiring=False
+                    return
                 _stop_service(self.spec.root,self.spec.name,
                               timeout_s=self.spec.configuration.get('shutdown_timeout_s',30)+5)
+                self._retiring=False

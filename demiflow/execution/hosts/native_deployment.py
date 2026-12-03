@@ -94,11 +94,13 @@ class NativeWorkerDeployment:
                 'deployment': self.reference, 'host_id': host_id, 'first_attempt': run.attempt})
         self._bind_run(run, HostRunIdentity(run.ref.run_id, run.attempt, run.fence), store_id)
 
-    def open_run(self, run, *, store, policy, bounds):
+    def open_run(self, run, *, store, policy, bounds, deadline):
+        from demiflow.resources.capacity import _check_deadline
+        _check_deadline(deadline, required=True)
         identity = HostRunIdentity(run.ref.run_id, run.attempt, run.fence)
         self._bind_run(run, identity, store.store_id)
         sessions, host_specs, worker_argv = {}, [], {}
-        stop = time.monotonic() + min(bounds.timeout_ms, policy.control_timeout_ms) / 1000
+        stop = deadline
         with ExitStack() as pending:
             for host in self.hosts:
                 run.check_stop()

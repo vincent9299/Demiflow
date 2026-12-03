@@ -131,7 +131,8 @@ def bind_service_tasks(owner, *, create_task):
     from .deployment import _DeploymentLease
     from .shared_http import _SharedOwner
     from .searxng import _SearxOwner
-    known = {_HTTPOwner, _GroupLease, _ReplicaLease, _DeploymentLease, _SharedOwner, _SearxOwner}
+    from demiflow.execution.operator_bindings.dataflow_managed_http import WorkerHTTPOwner
+    known = {_HTTPOwner, WorkerHTTPOwner, _GroupLease, _ReplicaLease, _DeploymentLease, _SharedOwner, _SearxOwner}
     pending, seen, owners = [owner], set(), []
     while pending:
         current = pending.pop()

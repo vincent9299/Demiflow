@@ -335,15 +335,18 @@ def test_native_state_atomic_double_hold_transfers_p_without_double_charge(tmp_p
         purpose = DriverArtifactPort(service._action, bounds=service._bounds).for_checkpoint(cut_key).checkpoint_context()
         value = {'original': 'x' * 500}
         raw = document(value)
-        assert journal.storage_usage() == 4096
+        assert journal.storage_usage() == 0
+        assert journal.storage_admission_usage() == 4096
         saved = StateArtifacts(run, checkpoint=purpose).put('state', value)
-        assert journal.storage_usage() == 4096
+        assert journal.storage_usage() == len(raw)
+        assert journal.storage_admission_usage() == 4096
         assert _amounts(journal)[1][cut_key] == 4096 - len(raw)
         with journal._connection() as db:
             assert db.execute('SELECT bytes,checkpoint_cut_key FROM runtime_artifacts WHERE path=?', (saved['path'],)).fetchone() == (len(raw), cut_key)
             assert db.execute("SELECT 1 FROM runtime_artifacts WHERE path LIKE '%.staging'").fetchone() is None
         assert StateArtifacts(run, checkpoint=purpose).put('state', value) == saved
-        assert journal.storage_usage() == 4096
+        assert journal.storage_usage() == len(raw)
+        assert journal.storage_admission_usage() == 4096
         journal.close_checkpoint_storage(service._fence, cut_key=cut_key, bounds=service._bounds)
         assert journal.storage_usage() == len(raw)
         assert StateArtifacts(run).read(saved) == value
@@ -365,7 +368,8 @@ def test_native_state_never_writes_when_p_cannot_cover_atomic_double_hold(tmp_pa
         purpose = DriverArtifactPort(service._action, bounds=service._bounds).for_checkpoint(cut_key).checkpoint_context()
         with pytest.raises(ExecutionBudgetExceeded, match='atomic state'):
             StateArtifacts(run, checkpoint=purpose).put('state', {'value': 'x' * 400})
-        assert journal.storage_usage() == 600 and _amounts(journal)[1][cut_key] == 600
+        assert journal.storage_usage() == 0
+        assert journal.storage_admission_usage() == 600 and _amounts(journal)[1][cut_key] == 600
         assert not list((run.directory / 'state').glob('*.json'))
         with journal._connection() as db:
             assert db.execute('SELECT count(*) FROM runtime_artifacts').fetchone() == (0,)
@@ -391,6 +395,13 @@ def _coordinator(parent, service, work, *, partitions=None):
     return DataflowCheckpointCoordinator(service._action, physical, store=parent)
 
 
+def _membership(work, lease):
+    """Use the fixture's original logical work and physical owner."""
+    return dict(work_specs={work.work_id: work},
+        work_assignments={work.work_id: (lease.allocation_id, lease.boot_id, 3)},
+        completed_work={}, chunk_frontiers={}, handoff_completions={})
+
+
 def test_registered_already_completed_work_retires_without_a_synthetic_saver(tmp_path):
     from demiflow.execution.contracts.dataflow import WORK_COMPLETION_MEDIA
     from demiflow.execution.contracts.dataflow_codec import compute_participant_id
@@ -398,7 +409,7 @@ def test_registered_already_completed_work_retires_without_a_synthetic_saver(tmp
     with _bound_worker(tmp_path) as (parent, service, lease, work, _, _):
         coordinator = _coordinator(parent, service, work)
         context, bounds = service._action.context, coordinator._physical.bounds
-        cut = coordinator.begin(final=False, checkpoint_storage_bytes=65536)
+        cut = coordinator.begin(final=False, checkpoint_storage_bytes=65536, **_membership(work, lease))
         done = completion(run_id=context.ref.run_id, action_id=service._action.action_id,
             attempt=context.attempt, fence=context.fence, plan_id=coordinator._physical.plan_id,
             stage_id=work.stage_id, partition_id=work.partition_id, work_id=work.work_id,
@@ -408,7 +419,7 @@ def test_registered_already_completed_work_retires_without_a_synthetic_saver(tmp
         ref = parent.put(iter((raw,)), max_bytes=len(raw), media_type=WORK_COMPLETION_MEDIA)
         registration = coordinator.register_capture(cut.cut_id,
             logical_unit=(work.stage_id, work.partition_id), works={work.work_id: work},
-            assignments={work.work_id: (lease.allocation_id, lease.boot_id, 3)}, completed={work.work_id: ref})
+            assignments={}, completed={work.work_id: ref})
         binding = service._journal.source_binding(registration.capture_id)
         assert binding['works'] == [] and len(binding['completed']) == 1
         contribution, = coordinator._pending[cut.cut_id].saved_captures[registration.capture_id]
@@ -422,7 +433,7 @@ def test_registered_already_completed_work_retires_without_a_synthetic_saver(tmp
 def test_coordinator_registers_before_returning_request_and_old_contribution_is_not_saver_ack(tmp_path):
     with _bound_worker(tmp_path) as (parent, service, lease, work, _, _):
         coordinator = _coordinator(parent, service, work)
-        cut = coordinator.begin(final=False, checkpoint_storage_bytes=1024)
+        cut = coordinator.begin(final=False, checkpoint_storage_bytes=1024, **_membership(work, lease))
         with pytest.raises(DataflowError, match='sealed edge'):
             coordinator.register_capture(cut.cut_id, logical_unit=(work.stage_id, work.partition_id),
                 works={work.work_id: work}, assignments={work.work_id: (lease.allocation_id, lease.boot_id, 3)},
@@ -444,7 +455,7 @@ def test_coordinator_registers_before_returning_request_and_old_contribution_is_
 def test_coordinator_new_saved_path_retires_after_original_candidate_cleanup(tmp_path):
     with _bound_worker(tmp_path) as (parent, service, lease, work, _, _):
         coordinator = _coordinator(parent, service, work)
-        cut = coordinator.begin(final=False, checkpoint_storage_bytes=1024)
+        cut = coordinator.begin(final=False, checkpoint_storage_bytes=1024, **_membership(work, lease))
         registration = coordinator.register_capture(cut.cut_id, logical_unit=(work.stage_id, work.partition_id),
             works={work.work_id: work}, assignments={work.work_id: (lease.allocation_id, lease.boot_id, 3)}, completed={})
         value = _contribution({'cut_id': cut.cut_id}, lease, work)
@@ -477,7 +488,7 @@ def test_actual_coordinator_sink_state_and_ack_share_p_without_polluting_origina
         partition = parent.put(iter((raw,)), max_bytes=len(raw), media_type=MANIFEST_MEDIA)
         original_store = sink._store
         original_cache = sink._verified_leaves
-        cut = coordinator.begin(final=False, checkpoint_storage_bytes=1 << 20)
+        cut = coordinator.begin(final=False, checkpoint_storage_bytes=1 << 20, **_membership(work, lease))
         registration = coordinator.register_capture(cut.cut_id, logical_unit=(work.stage_id, work.partition_id),
             works={work.work_id: work}, assignments={work.work_id: (lease.allocation_id, lease.boot_id, 3)}, completed={})
         value = replace(_contribution({'cut_id': cut.cut_id}, lease, work), sinks={SINK_ID: partition})
@@ -527,10 +538,9 @@ def test_memory_completed_capture_uses_inline_original_proof_without_creating_co
             allocation_id=lease.allocation_id, boot_id=lease.boot_id)
         with journal._connection() as db:
             before = db.execute('SELECT count(*) FROM runtime_dataflow_objects').fetchone()
-        cut = coordinator.begin(final=False, checkpoint_storage_bytes=1024)
+        cut = coordinator.begin(final=False, checkpoint_storage_bytes=1024, **_membership(work, lease))
         registered = coordinator.register_capture(cut.cut_id, logical_unit=(work.stage_id, work.partition_id),
-            works={work.work_id: work}, assignments={work.work_id: (lease.allocation_id, lease.boot_id, 3)},
-            completed={work.work_id: value})
+            works={work.work_id: work}, assignments={}, completed={work.work_id: value})
         original = journal.source_binding(registered.capture_id)
         assert original['works'] == [] and original['completed'][0]['completion']['kind'] == 'inline'
         with journal._connection() as db:
@@ -597,14 +607,27 @@ def test_global_material_context_does_not_authorize_another_unit_capture(tmp_pat
                   foreign.work_id: ('foreign-allocation', 'foreign-boot', 9)}
         original = coordinator.begin(final=False, work_specs=works, work_assignments=owners,
             completed_work={}, chunk_frontiers={}, handoff_completions={}, checkpoint_storage_bytes=4096)
-        # This component isolates the already-frozen v5 context representation.
-        # It does not add a chunk policy or enable ordinary SDK selection.
+        # This component isolates event authorization after native registration.
+        # Dynamic chunk admission is tested with actual sealed domain members;
+        # a whole plan cannot acquire it just by changing its request schema.
         request = replace(original, schema=CUT_SCHEMA)
         pending = coordinator._pending[request.cut_id]
         pending.request = pending.initial_request = request
-        registration = coordinator.register_capture(request.cut_id,
-            logical_unit=(work.stage_id, work.partition_id), works={work.work_id: work},
-            assignments={work.work_id: owners[work.work_id]}, completed={})
+        from demiflow.execution.checkpoint.coordinator import CaptureRegistration
+        from demiflow.execution.contracts.local_boundary import checkpoint_capture_key, checkpoint_logical_unit_id
+        coordinates = dict(plan_revision=0, stage_id=work.stage_id, partition_id=work.partition_id)
+        capture_id = checkpoint_capture_key(pending.storage_key, **coordinates)
+        service._journal.register_checkpoint_capture(service._fence, cut_key=pending.storage_key,
+            capture_key=capture_id, bounds=service._bounds, binding=dict(
+                schema='demiflow.checkpoint_capture.v1', cut_key=pending.storage_key, cut_id=request.cut_id,
+                unit_id=checkpoint_logical_unit_id(**coordinates), plan_revision=0, role='business',
+                request_digest=wire_digest(request, 'CutRequest', service._bounds), completed=[], gap=None,
+                works=[dict(work_id=work.work_id, work_digest=wire_digest(work, 'PartitionWork', service._bounds),
+                    allocation_id=lease.allocation_id, boot_id=lease.boot_id, assignment_epoch=3,
+                    allocation_scope_id=None)]))
+        registration = CaptureRegistration(capture_id, 'business', request,
+            (work.stage_id, work.partition_id), frozenset((work.work_id,)))
+        pending.captures[capture_id] = registration
         assert registration.request is request and pending.request is request
         assert registration.work_ids == frozenset((work.work_id,))
         binding = service._journal.source_binding(registration.capture_id)

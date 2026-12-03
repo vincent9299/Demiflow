@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Barrier
+import time
 
 import pytest
 
@@ -34,7 +35,7 @@ def test_node_only_run_lazily_owns_one_authority_and_never_reopens_after_exit(tm
         state = run.get_execution_shares(bounds=bounds)
         assert type(state) is ExecutionShareState and state.node_groups == {}
         assert (state.run_id, state.fence, state.quota_epoch) == (run.ref.run_id, run.fence, run.attempt)
-        assert run.request_shares is None
+        assert run.get_request_shares(bounds=bounds) is None
         assert run.get_execution_shares(bounds=bounds) is state
         assert run.journal.source_binding('execution-control-origin') is None
         assert run.get_execution_shares(bounds=replace(bounds, max_nodes=1)) is state
@@ -53,6 +54,36 @@ def test_parallel_actions_borrow_same_frozen_run_group_authority(tmp_path):
             states = list(pool.map(lambda _: borrow(), range(4)))
         assert all(state is states[0] for state in states)
         assert dict(states[0].node_groups) == {'models': 2}
+
+
+@pytest.mark.parametrize('limits,mode', [
+    (None, 'target'),
+    ({'checkpoint_unconfirmed_rows': 7, 'checkpoint_unconfirmed_bytes': 4096}, 'hard'),
+])
+def test_source_window_uses_frozen_original_run_limits_before_any_action_borrows(tmp_path, limits, mode):
+    with RunContext.start(tmp_path / 'run', limits=limits) as run:
+        original = run.journal.recovery_identity()['limits']
+        capacity = {'rows': original['checkpoint_unconfirmed_rows'],
+                    'bytes': original['checkpoint_unconfirmed_bytes']}
+        bounds = _bounds(run)
+        assert run._execution_shares is None
+        assert run._source_window_limits['byte_mode'] == mode
+        assert run._source_window_limits['headroom_bytes'] == 0
+        with pytest.raises(TypeError):
+            run._source_window_limits['bytes'] = 2 * capacity['bytes']
+        # Neither a later mutable limits view nor the first caller's graph or
+        # row budget can replace the original run's single shared window.
+        run.limits = {**run.limits, 'checkpoint_unconfirmed_rows': 1,
+                      'checkpoint_unconfirmed_bytes': 1}
+        state = run.get_execution_shares(bounds=replace(bounds, max_nodes=1))
+        assert state.source_window_capacity == capacity
+        with pytest.raises(TypeError):
+            state.source_window_capacity['bytes'] = capacity['bytes'] + bounds.max_row_bytes
+        assert run.get_execution_shares(bounds=bounds) is state
+        assert state.source_window_capacity == capacity
+        assert state.node_groups == {}
+        assert (state.run_id, state.fence, state.quota_epoch) == (run.ref.run_id, run.fence, run.attempt)
+        assert run.journal.recovery_identity()['limits'] == original
 
 
 def test_control_binding_snapshot_and_conflicts_are_atomic_and_never_persisted(tmp_path):
@@ -154,7 +185,7 @@ def test_sdk_actions_with_different_graph_budgets_lower_commit_and_place_with_on
     from demiflow.execution.contracts.dataflow import SourceSnapshot
     from demiflow.planning.dataflow_compile import lower_action
     from demiflow.planning.dataflow_place import compile_physical_dataflow
-    from test_dataflow_compile_inputs import _request
+    from demiflow.execution.executors.dataflow_api import make_action_request
     from test_execution_control_declarations import never_called
     from test_runtime_v3_p import _constants, _host
 
@@ -167,7 +198,9 @@ def test_sdk_actions_with_different_graph_budgets_lower_commit_and_place_with_on
         for _ in range(8):
             many = many.map(never_called, node_concurrency=2, concurrency_group='group-0')
         with run.action({'kind': 'run', 'purpose': 'compile larger original graph'}) as first:
-            request = replace(_request(many, kind='run', arguments={}, action_id=first.action_id), action=first)
+            request = make_action_request(many._executor, many._source, many._plan,
+                                          kind='run', arguments={})
+            assert request.action is first and request.worker_host_ref is run.worker_host
             compiled = lower_action(request, bounds=large, inputs=compile_inputs(request,
                 control_declarations=run.control_declarations, node_groups=run.execution.node_groups))
             assert len(compiled.control_bindings) == 8
@@ -176,7 +209,9 @@ def test_sdk_actions_with_different_graph_budgets_lower_commit_and_place_with_on
             first.complete({'compile_only': True})
         one = data.range(2).map(never_called, node_concurrency=1, concurrency_group='group-1')
         with run.action({'kind': 'run', 'purpose': 'compile smaller subsequent graph'}) as second:
-            request = replace(_request(one, kind='run', arguments={}, action_id=second.action_id), action=second)
+            request = make_action_request(one._executor, one._source, one._plan,
+                                          kind='run', arguments={})
+            assert request.action is second and request.worker_host_ref is run.worker_host
             compiled = lower_action(request, bounds=small, inputs=compile_inputs(request,
                 control_declarations=run.control_declarations, node_groups=run.execution.node_groups))
             assert len(compiled.graph.nodes) == 3 and len(compiled.control_bindings) == 1
@@ -211,7 +246,8 @@ def test_failed_original_resource_recovery_cannot_create_fresh_authority(tmp_pat
     else:
         resumed = RunContext.resume(reference)
     from demiflow.execution.hosts import execution_recovery
-    def unconfirmed(journal, configuration, fence, *, preserve_jobs=False):
+    def unconfirmed(journal, configuration, fence, *, preserve_jobs=False, deadline):
+        assert time.monotonic() < deadline <= time.monotonic() + configuration['limits']['cancel_grace_s']
         assert preserve_jobs and configuration['run_id'] == reference.run_id
         assert not resumed.active and not resumed._execution_control_ready
         assert resumed._execution_shares is None
@@ -237,9 +273,10 @@ def test_recovery_rebuilds_only_memory_ids_after_actual_original_cleanup_path(tm
     resumed = RunContext.resume(reference)
     from demiflow.execution.hosts import execution_recovery
     real, observed = execution_recovery.recover_execution_resources, []
-    def recover(journal, configuration, fence, *, preserve_jobs=False):
+    def recover(journal, configuration, fence, *, preserve_jobs=False, deadline):
         assert not resumed._execution_control_ready and resumed._execution_shares is None
-        result = real(journal, configuration, fence, preserve_jobs=preserve_jobs)
+        assert time.monotonic() < deadline <= time.monotonic() + configuration['limits']['cancel_grace_s']
+        result = real(journal, configuration, fence, preserve_jobs=preserve_jobs, deadline=deadline)
         observed.append((configuration['run_id'], preserve_jobs))
         return result
     monkeypatch.setattr(execution_recovery, 'recover_execution_resources', recover)

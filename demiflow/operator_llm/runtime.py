@@ -1,6 +1,7 @@
 """Operator LLM call coordination and backend-neutral row lowering."""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import threading
@@ -127,6 +128,12 @@ class OperatorLLMRuntime:
             # The synchronous worker uses the same option-aware transport,
             # including offline responses and journals, and closes it per call.
             import asyncio
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                pass
+            else:
+                raise RuntimeError('Synchronous model call cannot run on an active event loop; use the async runtime')
             async def execute():
                 runtime = AsyncOperatorLLMRuntime(self.config, self.coordinator, self.options)
                 runtime._diagnostics = self._diagnostics
@@ -307,6 +314,7 @@ class AsyncOperatorLLMRuntime(OperatorLLMRuntime):
         self._service = service
         self._service_owner = None
         self._service_owners = {}
+        self._close_task = None
         self.request_gate = None
         self.token_budget = None
         self.concurrency = 1
@@ -367,7 +375,8 @@ class AsyncOperatorLLMRuntime(OperatorLLMRuntime):
                         native_journal = journal
                 # Set business retention before an owned HTTP client builds
                 # its options and request identity; overrides remain untouched.
-                native_options = {'retain_call_output': self._retain_call_output}
+                native_options = {'retain_call_output': self._retain_call_output,
+                                  'create_task': self._create_service_task}
                 if native_journal is not None:
                     native_options['native_journal'] = native_journal
                 client = (create_async_operator_llm_client(prompt.model,self.options,**native_options)
@@ -376,7 +385,6 @@ class AsyncOperatorLLMRuntime(OperatorLLMRuntime):
                     recovery.bind_client(client)
                 from .client import AsyncOperatorLLMClient
                 if type(client) is AsyncOperatorLLMClient:
-                    client._create_service_task = self._create_service_task
                     client._diagnostics = self._diagnostics
                     client._request_sender = self._request_sender
                     client._request_gate = self.request_gate
@@ -484,27 +492,52 @@ class AsyncOperatorLLMRuntime(OperatorLLMRuntime):
                 raise
 
     async def aclose(self):
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._close_resources())
+        task, cancelled = self._close_task, None
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as error:
+                cancelled = cancelled or error
+            except BaseException:
+                break
+        try:
+            task.result()
+        except BaseException:
+            if self._close_task is task:
+                self._close_task = None
+            raise
+        if cancelled is not None:
+            raise cancelled
+
+    async def _close_resources(self):
         from .response_records import drain_records
         recovery = getattr(self, 'native_recovery', None)
         record_failure = await drain_records(recovery.journal if recovery is not None else None)
-        clients, self._clients = self._clients, {}
-        owner, self._service_owner = self._service_owner, None
-        owners, self._service_owners = self._service_owners, {}
         errors = [] if record_failure is None else [record_failure]
-        for client in clients.values():
+        for model, client in tuple(self._clients.items()):
             try:
                 await client.aclose()
             except BaseException as exc:
                 errors.append(exc)
+            else:
+                del self._clients[model]
         # Structural leases need not be hashable.
         seen=set()
-        for resource in [*owners.values(), *([owner] if owner is not None else [])]:
+        for resource in [*self._service_owners.values(), *([self._service_owner] if self._service_owner is not None else [])]:
             if id(resource) in seen: continue
             seen.add(id(resource))
             try: await resource.aclose()
             except BaseException as exc: errors.append(exc)
+            else:
+                self._service_owners = {model: owner for model, owner in self._service_owners.items()
+                                       if owner is not resource}
+                if self._service_owner is resource:
+                    self._service_owner = None
         if not errors and self._request_sender is not None:
             await self._request_sender.close()
+            self._request_sender = None
         if errors: raise errors[0]
 
 
@@ -539,7 +572,12 @@ class PromptActor(BoundOperatorLLMMap):
     @property
     def cancel_drain_timeout_s(self):
         options = self._runtime.options or {}
-        return options.get('timeout_s',120)+1
+        from .http_retry import http_error_retry_policy
+        retry = http_error_retry_policy(options.get('http_error_retry'))
+        attempts = 1 if retry is None else 1 + retry['max_retries']
+        backoff = 0 if retry is None else sum(retry['backoff_s'])
+        prompt = resolve_prompt(self._runtime.config, self._operation.prompt_name)
+        return (prompt.schema_retries + 1) * (attempts * options.get('timeout_s', 120) + backoff) + 1
 
     def __init__(self, operation, config, coordinator, options=None, *, service=None):
         model = validate_prompt_binding(operation, config).model
@@ -598,7 +636,8 @@ class PromptActor(BoundOperatorLLMMap):
             from demiflow.services.request_limits import ServiceStopped
             import sqlite3
             from ..data.runtime_contract import RuntimeContractError
-            if isinstance(exc, RuntimeContractError) or isinstance(exc, (ModelServiceError, ServiceStopped, OSError, sqlite3.Error)) and not isinstance(exc, TimeoutError):
+            from demiflow.execution.contracts.dataflow_errors import DataflowError
+            if isinstance(exc, (RuntimeContractError, DataflowError)) or isinstance(exc, (ModelServiceError, ServiceStopped, OSError, sqlite3.Error)) and not isinstance(exc, TimeoutError):
                 raise
             from .journal import UncertainPromptCall
             if isinstance(exc, UncertainPromptCall):
@@ -639,13 +678,107 @@ class PromptActor(BoundOperatorLLMMap):
         # Agent interaction traces and external-cache contracts are unchanged.
         recovery = getattr(self._runtime, 'native_recovery', None)
         project = getattr(recovery, 'delivery_trace', None)
-        return project(trace) if trace is not None and self.environment is None and callable(project) else trace
+        trace = project(trace) if trace is not None and self.environment is None and callable(project) else trace
+        maximum = (self._runtime.options or {}).get('max_response_bytes', 8 * 1024**2) + 65536
+        return _delivery_receipt(trace, max_bytes=maximum)
 
     async def aclose(self):
         await self._runtime.aclose()
         self._runtime.coordinator.release_execution()
         self._runtime.artifact_store=None
 
+
+
+_DELIVERY_FIELDS = frozenset({
+    'request_id', 'request_path', 'response_path', 'journal_path', 'request_ref', 'response_ref', 'error_ref',
+    'kind', 'state', 'attempt', 'reused', 'model', 'model_source', 'http_status', 'provider_error_code',
+    'request_sent', 'batch_cancelled_before_dispatch', 'http_retry_scheduled', 'retry_delay_s',
+    'http_retry', 'elapsed_s', 'computed_at', 'seconds', 'stream_complete', 'timeout_phase',
+    'finish_reason', 'reasoning_chars', 'batch_size', 'batch_index', 'model_revision', 'evidence_sha256',
+    'usage', 'stream', 'stream_log_path', 'offline_metadata', 'provider_called', 'artifacts',
+    'artifact_error', 'runtime', 'web_search', 'image_generation', 'native_searches', 'budget_unit',
+    'execution_status', 'exit_code', 'peak_rss_bytes', 'peak_scratch_bytes',
+})
+_RECEIPT_REF_FIELDS = frozenset({'journal_path', 'request_id', 'kind', 'attempt'})
+_STREAM_FIELDS = frozenset({'bytes_received', 'events_received', 'first_byte_s', 'first_event_s',
+    'first_content_s', 'max_body_gap_s', 'done', 'finish_reason', 'stream_complete'})
+_USAGE_FIELDS = frozenset({'prompt_tokens', 'completion_tokens', 'total_tokens', 'input_tokens',
+    'output_tokens', 'prompt_tokens_details', 'completion_tokens_details', 'input_tokens_details',
+    'output_tokens_details', 'cached_tokens', 'audio_tokens', 'reasoning_tokens',
+    'accepted_prediction_tokens', 'rejected_prediction_tokens', 'cache_creation_input_tokens',
+    'cache_read_input_tokens'})
+
+
+def _delivery_receipt(trace, *, max_bytes):
+    """Copy the bounded delivery receipt, excluding internal request/response bodies.
+
+    Explicit user offline metadata and environment observations remain business
+    data. Model attempts/turns always use the same closed receipt projection.
+    """
+    import math
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    remaining = max_bytes
+    def charge(size):
+        nonlocal remaining
+        remaining -= size
+        if remaining < 0:
+            raise DataflowError('BUDGET_EXCEEDED', 'Prompt delivery receipt exceeds its response window')
+    def value(item, depth=0, allowed=None):
+        if depth > 64:
+            raise DataflowError('BUDGET_EXCEEDED', 'Prompt delivery receipt nesting exceeds its bound')
+        charge(32)
+        if item is None or type(item) in (bool, int):
+            return item
+        if type(item) is float and math.isfinite(item):
+            return item
+        if type(item) is str:
+            charge(4 * len(item))
+            return item
+        if isinstance(item, Mapping):
+            result = {}
+            for key, child in item.items():
+                if type(key) is not str:
+                    raise DataflowError('INVALID_CONTRACT', 'Prompt receipt fields must be strings')
+                if allowed is not None and key not in allowed:
+                    continue
+                charge(64 + 4 * len(key))
+                result[key] = value(child, depth + 1, allowed=allowed)
+            return result
+        if type(item) in (tuple, list):
+            return [value(child, depth + 1, allowed=allowed) for child in item]
+        raise DataflowError('INVALID_CONTRACT', 'Prompt delivery receipt is not finite data')
+    def receipt(item, depth=0):
+        if item is None:
+            return None
+        if not isinstance(item, Mapping) or depth > 4:
+            raise DataflowError('INVALID_CONTRACT', 'Prompt delivery receipt has invalid attempt nesting')
+        charge(64)
+        result = {}
+        for key in sorted(_DELIVERY_FIELDS):
+            if key in item:
+                charge(64 + 4 * len(key))
+                allowed = (_STREAM_FIELDS if key == 'stream' else _USAGE_FIELDS if key == 'usage' else
+                           _RECEIPT_REF_FIELDS if key in ('request_ref', 'response_ref', 'error_ref') else None)
+                result[key] = value(item[key], allowed=allowed)
+        if 'attempts' in item:
+            attempts = item['attempts']
+            if type(attempts) not in (tuple, list):
+                raise DataflowError('INVALID_CONTRACT', 'Prompt attempts require their original sequence')
+            result['attempts'] = [receipt(attempt, depth + 1) for attempt in attempts]
+        if 'environment' in item:
+            environment = item['environment']
+            if not isinstance(environment, Mapping):
+                raise DataflowError('INVALID_CONTRACT', 'Prompt environment receipt must be a mapping')
+            projected = {key: value(environment[key]) for key in ('protocol', 'runtime', 'observations')
+                         if key in environment}
+            if 'turns' in environment:
+                turns = environment['turns']
+                if type(turns) not in (tuple, list):
+                    raise DataflowError('INVALID_CONTRACT', 'Prompt turns require their original sequence')
+                projected['turns'] = [receipt(turn, depth + 1) for turn in turns]
+            result['environment'] = projected
+        return result
+    return receipt(trace)
 
 def _strict_object(value: Any, prompt_name: str) -> dict[str, Any]:
     if isinstance(value, Mapping):

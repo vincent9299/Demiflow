@@ -42,12 +42,12 @@ def test_natural_completion_exact_ranges_bind_new_version_without_changing_origi
         physical, completed, refs, exact = _fixture(store)
         original = {key: _read(store, value) for key, value in refs.items()}
         docs = exchange.read_completion_frontiers(completed, physical=physical, store=store, bounds=physical.bounds)
-        assert all(ref.media_type == exchange.CHANNEL_COMPLETION_MEDIA_V3 for ref in refs.values())
+        assert all(ref.media_type == exchange.CHANNEL_COMPLETION_MEDIA_V4 for ref in refs.values())
         assert docs['incoming']['exact_coverage'] == dict(inputs=exact['inputs'], outputs=[], prefix=exact['prefix'])
         assert docs['outgoing']['exact_coverage'] == dict(inputs=[], outputs=exact['outputs'], prefix=exact['prefix'])
         projection = exchange.bind_completion_channels(completed, cut=_cut(completed), physical=physical,
                                                        store=store, bounds=physical.bounds)
-        assert all(ref.media_type == exchange.CHANNEL_STATE_MEDIA_V5 for ref in projection.values())
+        assert all(ref.media_type == exchange.CHANNEL_STATE_MEDIA_V6 for ref in projection.values())
         for channel, ref in projection.items():
             bound = json.loads(_read(store, ref))
             assert bound['exact_coverage'] == docs[channel]['exact_coverage']
@@ -67,7 +67,7 @@ def test_exact_completion_rejects_missing_or_foreign_ranges(tmp_path, change):
         if change == 'changed-route': values[0]['stream']['route_epoch'] += 1
         if change == 'peer': values[0]['peer'] = {}
         if change == 'overlap': values[0]['coverage']['blocks'] *= 2
-        bad = _put(store, doc, exchange.CHANNEL_COMPLETION_MEDIA_V3)
+        bad = _put(store, doc, exchange.CHANNEL_COMPLETION_MEDIA_V4)
         channels = dict(completed.channels)
         channels['outgoing'] = dict(kind='whole_frontier', state_ref=asdict(bad))
         with pytest.raises(DataflowError):

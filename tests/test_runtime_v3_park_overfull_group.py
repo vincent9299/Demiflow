@@ -5,6 +5,7 @@ into disk-backed boundaries so groups can run in turn. A group that fits keeps i
 live edge: parking it as well would make its stages hand a bounded window to each
 other through checkpoints, relaunching their workers for every window.
 """
+from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileInputs
 from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow import data
 from demiflow.execution.action_driver.dataflow import DataflowExecution
@@ -38,7 +39,7 @@ def _select(dataset):
     # Default budget, unfused stages: a reducer's full window cannot share the
     # resident budget with its consumer, while the source and map fit together.
     policy, bounds = resolve_runtime_policy({'fusion': False}, {}, provider='local')
-    graph = lower_action(request(dataset), bounds=bounds).graph
+    graph = lower_action(request(dataset), bounds=bounds, inputs=CompileInputs()).graph
     return graph, physical(graph, policy, bounds)
 
 

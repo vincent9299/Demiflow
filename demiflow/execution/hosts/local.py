@@ -160,6 +160,15 @@ def _run_isolated(
             if name in os.environ
         }
         child_environment.update(dict(operator_environment or {}))
+        from demiflow.resources.capacity import ENVELOPE_ENV, inherited_process_allocation, inherited_envelope
+        from demiflow.resources.process_observation import UNIT_ENV
+        inherited_environment, unit_fds = inherited_process_allocation()
+        envelope = inherited_envelope()
+        if envelope is not None and envelope['control_reserved'] is None:
+            raise PipelineRunFailure('A leaf allocation has no original Driver control slice')
+        for name in (UNIT_ENV, ENVELOPE_ENV):
+            child_environment.pop(name, None)
+        child_environment.update(inherited_environment)
         child_environment.setdefault("DEMIURGE_LOG_LEVEL", "INFO")
         child_environment.setdefault("DEMIURGE_LOG_FORMAT", "json")
         bundle_root = Path(str(request["bundle_root"])).resolve()
@@ -171,7 +180,7 @@ def _run_isolated(
                 (*command, '--worker-admission-fd', str(admission_fd)), cwd=bundle_root,
                 stdin=subprocess.PIPE, stdout=stdout_file,
                 stderr=subprocess.PIPE, start_new_session=True, env=child_environment,
-                pass_fds=(admission_fd,),
+                pass_fds=(admission_fd, *unit_fds),
             )
         stderr_chunks: list[bytes] = []
         stderr_size = [0]

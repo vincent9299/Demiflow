@@ -434,7 +434,7 @@ def test_natural_completion_can_reuse_its_original_ack_prefix_after_block_compac
     doc['exact_coverage']['prefix'] = prefix
     doc['exact_coverage']['outputs'][0]['coverage'] = dict(kind='edge', through_route=2, blocks=[])
     raw = document(doc)
-    ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=exchange.CHANNEL_COMPLETION_MEDIA_V3)
+    ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=ref.media_type)
     completed = replace(completed, channels={spec.channel_id: dict(kind='whole_frontier', state_ref=asdict(ref))})
     cid = second[-2]['c'].work_id
     proof = prove_local_boundaries({cid: second[-1][cid]}, cut=second[4], physical=second[3], graph=second[2],

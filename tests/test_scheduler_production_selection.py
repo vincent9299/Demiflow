@@ -17,7 +17,7 @@ def test_scheduler_override_cannot_enlarge_the_original_permission():
         native_limits={'max_rss_bytes': 1024, 'cgroup_headroom_bytes': 64}))
     for bounds in (object(), replace(physical.bounds, max_resident_bytes=2048)):
         with pytest.raises(DataflowError, match='narrow'):
-            DataflowScheduler(physical, resources=ResourceObservations(), bounds=bounds)
+            DataflowScheduler(physical, action_id='fixture', resources=ResourceObservations(), bounds=bounds)
     for policy in (replace(physical.policy, max_active_workers=3),
                    replace(physical.policy, max_active_workers=None),
                    replace(physical.policy, store_id='another-store'),
@@ -26,9 +26,9 @@ def test_scheduler_override_cannot_enlarge_the_original_permission():
                    replace(physical.policy, native_limits=None)):
         resources = ResourceObservations()
         with pytest.raises(DataflowError, match='narrow'):
-            DataflowScheduler(physical, resources=resources, policy=policy)
+            DataflowScheduler(physical, action_id='fixture', resources=resources, policy=policy)
         assert not resources.applied
-    DataflowScheduler(physical, resources=ResourceObservations(),
+    DataflowScheduler(physical, action_id='fixture', resources=ResourceObservations(),
         bounds=replace(physical.bounds, max_resident_bytes=512),
         policy=replace(physical.policy, max_active_workers=1,
             native_limits={'max_rss_bytes': 512, 'cgroup_headroom_bytes': 128}))
@@ -37,15 +37,15 @@ def test_scheduler_override_cannot_enlarge_the_original_permission():
 def test_placement_needs_the_original_launch_root_before_any_resource_mutation():
     from test_runtime_v3_e import make_physical, make_sealed, make_work, ResourceObservations, _ref
     physical, resources = make_physical(), ResourceObservations()
-    scheduler = DataflowScheduler(physical, resources=resources)
+    scheduler = DataflowScheduler(physical, action_id='fixture', resources=resources)
     # Static placement remains available without creating a sealed runtime.
     assert scheduler.choose(now_ms=0).work is None
     prepared = []
     with pytest.raises(DataflowError, match='sealed launch roots'):
-        scheduler.place(make_work(), prepare=lambda *args: prepared.append(args))
+        scheduler.place(make_work(), prepare=lambda *args: prepared.append(args), deadline_ms=1000)
     assert not resources.applied and not prepared and not scheduler.grants
     with pytest.raises(DataflowError, match='constants differ'):
-        DataflowScheduler(physical, resources=resources,
+        DataflowScheduler(physical, action_id='fixture', resources=resources,
             sealed=replace(make_sealed(physical), constants_ref=_ref('foreign')))
 
 
@@ -83,12 +83,12 @@ def test_residency_checks_every_endpoint(members, packed):
 
 
 def allocation_scheduler():
-    from test_runtime_v3_e import make_physical, make_sealed, ResourceObservations
+    from test_runtime_v3_e import make_physical, make_sealed, make_host, ResourceObservations
     physical = make_physical()
     stage = replace(physical.stages[0], replica_target=2, replica_max=2)
     resources = ResourceObservations()
-    scheduler = DataflowScheduler(replace(physical, stages=(stage,)), resources=resources, sealed=make_sealed(physical),
-        hosts=(NS(host_id='machine', logical_resources={'cpu_millis': 250, 'memory_bytes': 512}),))
+    scheduler = DataflowScheduler(replace(physical, stages=(stage,)), action_id='fixture', resources=resources, sealed=make_sealed(physical),
+        hosts=(make_host(physical, name='machine', cpu_millis=250, memory_bytes=512),))
     return scheduler, stage, resources
 
 
@@ -98,7 +98,7 @@ def test_original_effective_capacity_stays_charged_before_physical_retirement(ca
     from test_runtime_v3_e import make_work
     scheduler, stage, resources = allocation_scheduler()
     original = make_work()
-    lease = scheduler.place(original, prepare=resources.prepare, host_id='machine')
+    lease = scheduler.place(original, prepare=resources.prepare, host_id='machine', deadline_ms=1000)
     resources.allocations[lease.allocation_id]['effective_resources'] = capacity
     resources.allocations[lease.allocation_id]['cleanup'] = 'CONFIRMED'
     # A fact on the read interface does not run the sole physical-release path.
@@ -120,7 +120,7 @@ def test_provider_normalization_is_rechecked_before_lease_delivery():
         return receipt
     resources.apply = normalized
     with pytest.raises(DataflowError, match='exceeds verified host'):
-        scheduler.place(make_work(), prepare=resources.prepare, host_id='machine')
+        scheduler.place(make_work(), prepare=resources.prepare, host_id='machine', deadline_ms=1000)
     # It was physically accepted, so rejection must retain original cleanup duty.
     assert len(scheduler.leases) == len(resources.applied) == 1
     assert scheduler._resident_used == 16
@@ -129,7 +129,7 @@ def test_provider_normalization_is_rechecked_before_lease_delivery():
 def test_missing_effective_capacity_is_waiting_not_zero_occupation():
     from test_runtime_v3_e import make_work
     scheduler, stage, resources = allocation_scheduler()
-    lease = scheduler.place(make_work(), prepare=resources.prepare, host_id='machine')
+    lease = scheduler.place(make_work(), prepare=resources.prepare, host_id='machine', deadline_ms=1000)
     resources.allocations[lease.allocation_id]['effective_resources'] = None
     with pytest.raises(DataflowError, match='capacity is not observed') as error:
         scheduler.place_hosts([(stage, make_work())])

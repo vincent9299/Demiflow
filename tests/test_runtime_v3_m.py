@@ -846,7 +846,8 @@ def test_m002():
 # --- M003 make_effect_transport ---------------------------------------------
 def test_m003():
     services, store, port = make_services()
-    transport = models.make_effect_transport(port, actor_id='node-1', bounds=services.bounds)
+    transport = models.make_effect_transport(port, actor_id='node-1', bounds=services.bounds,
+                                             check_active=services.check_stop)
     digest = identity(['request', 'a'])
     eid = 'effect-1'
     assert transport.lookup(effect_command('lookup', eid, digest)).status == 'absent'

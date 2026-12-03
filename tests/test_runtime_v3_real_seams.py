@@ -252,7 +252,7 @@ def test_two_real_local_allocations_share_manager_and_close_confirmed(tmp_path):
         try:
             for stage in ex._physical.stages[:2]:
                 work = ex._initial_work(stage, stage.partitions[0])
-                lease = ex._scheduler.place(work, prepare=ex._prepare_launch, host_id="local")
+                lease = ex._scheduler.place(work, prepare=ex._prepare_launch, host_id="local", deadline_ms=ex._policy.control_timeout_ms)
                 assert ex._endpoints[lease.allocation_id]._manager is services.resources
             snapshot = services.resources.get(scope)
             assert len(snapshot["allocations"]) == 2
@@ -355,7 +355,7 @@ def test_real_local_host_verifies_loads_and_activates_map_program(tmp_path):
         transform = next(node for node in ex._graph.nodes if node.kind == "transform")
         stage = next(stage for stage in ex._physical.stages if transform.occurrence_id in stage.occurrences)
         lease = ex._scheduler.place(ex._initial_work(stage, stage.partitions[0]),
-                                   prepare=ex._prepare_launch, host_id="local")
+                                   prepare=ex._prepare_launch, host_id="local", deadline_ms=ex._policy.control_timeout_ms)
         endpoint = ex._endpoints[lease.allocation_id]
         ex._activate(lease, stage, deadline_ms=ex._policy.control_timeout_ms)
         assert endpoint._activated

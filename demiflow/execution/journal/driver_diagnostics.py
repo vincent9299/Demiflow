@@ -23,6 +23,10 @@ class DriverDiagnostics:
         self.telemetry.close()
         self.reap()
 
+    def request_flush(self):
+        """Request one optional background flush without joining its owner."""
+        self.telemetry.request_samples_flush()
+
     def submit(self, event, *, occurrences):
         """Consume only an already authenticated progress event's spare data.
 

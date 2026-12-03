@@ -1,13 +1,13 @@
 """Pre-admitted fixed Record frames on the existing immutable store format."""
 import hashlib
 
-from demiflow.execution.contracts.dataflow import Record
+from demiflow.execution.contracts.dataflow import Record, validate_record_material_refs
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import identifier, identity
 from demiflow.execution.contracts.record_codec import (
-    admit_row_copies, frame_parts, frame_storage_bound, row_bytes,
+    admit_row_copies, admit_workspace, frame_parts, frame_storage_bound, metadata_bytes, row_bytes,
 )
-from .segments import RECORDS_MEDIA
+from .segments import RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA
 
 
 class ReservedRecordLeaf:
@@ -35,6 +35,8 @@ class ReservedRecordLeaf:
         self._scratch = None
         self._digest = hashlib.sha256()
         self._ref = None
+        self._materials = False
+        self._failed = False
 
     def __enter__(self):
         if self._scratch is not None or self._ref is not None:
@@ -51,34 +53,48 @@ class ReservedRecordLeaf:
         self._scratch = scratch
         return self
 
-    def append(self, value):
+    def append(self, value, *, material_refs=()):
         """Encode one actual original value, using only the approved Record codec."""
+        if self._failed:
+            raise DataflowError('FENCED', 'Fixed record leaf has an incomplete original append')
         if self._scratch is None or self._ref is not None or self.count >= self.rows:
             raise DataflowError('INVALID_CONTRACT', 'Fixed record leaf has no remaining admitted member')
         if value is None:
             raise DataflowError('INVALID_CONTRACT', 'Fixed record leaf requires an original non-null inline value')
+        validate_record_material_refs(material_refs)
+        material_bytes = metadata_bytes(material_refs) if material_refs else 0
+        admit_workspace(self.retained + material_bytes, self.bounds)
         admit_row_copies(value, self.bounds, resident_bytes=self.bounds.max_resident_bytes,
-                         retained=self.retained)
+                         retained=self.retained + material_bytes)
         size = row_bytes(value, max_bytes=self.payload_bytes)
         record = Record(record_id=identity([self.origin, self.count]),
                         source_position={'scope': self.origin, 'ordinal': self.count},
-                        inline=value, payload_ref=None, encoded_bytes=size, sequence=self.count)
+                        inline=value, payload_ref=None, encoded_bytes=size, sequence=self.count,
+                        material_refs=material_refs)
         _, parts = frame_parts(record, self.bounds, resident_bytes=self.bounds.max_resident_bytes,
                                retained=self.retained)
         try:
-            for part in parts:
-                self._scratch.append(part)
-                self._digest.update(part)
-        finally:
-            parts.close()
+            try:
+                for part in parts:
+                    self._scratch.append(part)
+                    self._digest.update(part)
+            finally:
+                parts.close()
+        except BaseException:
+            self._failed = True
+            raise
         self.count += 1
+        self._materials = self._materials or bool(material_refs)
 
     def seal(self):
         """Promote the same admitted inode only after every fixed member exists."""
+        if self._failed:
+            raise DataflowError('FENCED', 'Fixed record leaf has an incomplete original append')
         if self._scratch is None or self.count != self.rows:
             raise DataflowError('INVALID_CONTRACT', 'Fixed record leaf lacks its complete original members')
         if self._ref is None:
-            self._ref = self._scratch.promote(digest=self._digest.hexdigest(), media_type=RECORDS_MEDIA)
+            media = MATERIAL_RECORDS_MEDIA if self._materials else RECORDS_MEDIA
+            self._ref = self._scratch.promote(digest=self._digest.hexdigest(), media_type=media)
         return self._ref
 
     def __exit__(self, kind, value, traceback):
@@ -94,7 +110,7 @@ def read_record_leaf(store, bounds, ref, *, rows, origin, check_stop, retained=0
         decode_document, decode_frame, line_limit, read_chunk_bytes,
     )
     identifier(origin)
-    if ref.media_type != RECORDS_MEDIA or type(rows) is not int or not 0 < rows <= bounds.max_output_rows:
+    if ref.media_type not in (RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA) or type(rows) is not int or not 0 < rows <= bounds.max_output_rows:
         raise DataflowError('CORRUPT_ARTIFACT', 'Fixed record material has an invalid original extent')
     stream = frame_stream(store.read(ref, max_bytes=max(1, ref.size_bytes),
                                     chunk_bytes=read_chunk_bytes(bounds)), bounds)
@@ -114,7 +130,8 @@ def read_record_leaf(store, bounds, ref, *, rows, origin, check_stop, retained=0
             del raw, item
             if (record.sequence != count or record.source_position != {'scope': origin, 'ordinal': count}
                     or record.record_id != identity([origin, count]) or record.payload_ref is not None or record.inline is None
-                    or record.material_refs or record.schema_ref is not None or record.block_partition is not None):
+                    or (record.material_refs and ref.media_type != MATERIAL_RECORDS_MEDIA)
+                    or record.schema_ref is not None or record.block_partition is not None):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Fixed record material changed its original member order')
             count += 1
             yield record

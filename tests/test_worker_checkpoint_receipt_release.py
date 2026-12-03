@@ -22,7 +22,7 @@ def executor_case():
     executor._checkpoint_saver = SimpleNamespace(busy=False)
     executor._frame_workspace = SimpleNamespace(release_capture=lambda value: events.append('workspace'))
     prefix = decode_checkpoint_prefix(dict(inputs=[], outputs=[], output_positions=[]), bounds=bounds)
-    handle = SimpleNamespace(command=command, work=work, completed_handles=(), completed_material=None,
+    handle = SimpleNamespace(command=command, work=work,
         saved={'next_prefix': prefix}, close_roots=lambda: events.append('roots'),
         services=SimpleNamespace(store=SimpleNamespace(close=lambda: events.append('store'))))
     executor._checkpoint_handle = handle
@@ -73,24 +73,20 @@ def test_physical_close_failure_keeps_handle_and_original_release_request():
     assert executor._checkpoint_handle is None
 
 
-def test_repeated_bundle_receipt_reemits_every_original_member_after_send_failure():
+def test_repeated_active_receipt_reemits_original_release_after_send_failure():
     executor, handle, receipt, events = executor_case()
-    child_work = replace(handle.work, work_id=identity('original child'))
-    child_command = replace(handle.command, capture_id=identity('original child capture'))
-    handle.completed_handles = (SimpleNamespace(command=child_command, work=child_work),)
     executor._checkpoint_saved = True
     executor.accept_receipt(receipt['commit_id'], cut_id=receipt['cut_id'])
     delivered = []
     def interrupted(command, work):
         delivered.append((command, work))
-        if command is child_command:
-            raise OSError('original carrier disconnected')
+        raise OSError('original carrier disconnected')
     executor._emit_checkpoint_released = interrupted
     with pytest.raises(OSError, match='carrier disconnected'):
         executor._release_checkpoint_handle()
     assert executor._checkpoint_handle is None
     assert events == ['wake', 'roots', 'store', 'workspace']
-    expected = [(handle.command, handle.work), (child_command, child_work)]
+    expected = [(handle.command, handle.work)]
     assert delivered == expected
     executor._emit_checkpoint_released = lambda command, work: delivered.append((command, work))
     executor.receive(receipt)

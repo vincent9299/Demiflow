@@ -47,6 +47,12 @@ class RayDatasetExecutor(DatasetExecutor):
         self._last_metadata: ExecutionMetadata | None = None
         self._run_ref = None
         self._closed = False
+        if not self._configuration_from_run:
+            from demiflow.execution.pipeline.execution_config import ExecutionConfig
+            self._execution_config = ExecutionConfig(
+                workers=self._workers, native_resources=self._native_resources,
+                resource_root=self.resource_root, planning=self._planning_policy.to_dict(),
+            )
 
     def plan(
         self, source, plan, action_kind, *, terminal_category="action",
@@ -75,16 +81,6 @@ class RayDatasetExecutor(DatasetExecutor):
     def schema(self, source: SourcePlan, plan: LogicalPlan) -> Any | None:
         """Read declared schema through the common compiler without execution."""
         return super().schema(source, plan)
-
-    def columns(
-        self, source: SourcePlan, plan: LogicalPlan, *, fetch_if_missing: bool,
-    ) -> list[str] | None:
-        if not fetch_if_missing:
-            return None
-        from demiflow.execution.executors.dataflow_api import make_action_request, run_dataset_action
-        request = make_action_request(self, source, plan, kind="columns",
-                                      arguments={"fetch_if_missing": fetch_if_missing})
-        return run_dataset_action(request)
 
     def num_blocks(self, source: SourcePlan, plan: LogicalPlan) -> int:
         if not isinstance(source, MaterializedSource) or not plan.is_empty:

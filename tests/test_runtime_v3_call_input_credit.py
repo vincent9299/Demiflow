@@ -1,3 +1,4 @@
+from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileInputs
 from _concurrent_call_fixtures import observed_calls
 from operator_test_callbacks import _same, _same_async, _same_batch, _slow_async
 from relational_consumer_fixtures import run_stats, execution_memory
@@ -28,7 +29,7 @@ from test_runtime_v3_k import InputPort, program, rec, rows_of, services as kern
 
 def _compiled(dataset, kind, limits=None):
     policy, bounds = resolve_runtime_policy({}, limits or {}, provider='local')
-    graph = lower_action(request(dataset), bounds=bounds).graph
+    graph = lower_action(request(dataset), bounds=bounds, inputs=CompileInputs()).graph
     kernel = next(node.kernel for node in graph.nodes if node.kernel.kind == kind)
     return kernel, graph, policy, bounds
 

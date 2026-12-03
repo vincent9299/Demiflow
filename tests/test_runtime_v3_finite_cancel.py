@@ -57,7 +57,9 @@ def _join_worker(tmp_path):
         assignment = execution._assignment(lease, stage)
         driver.journal_service.register_worker(lease, stage.occurrences)
         file_slots_before = driver.store.open_file_slots
-        services = make_runtime_services(assignment, transport=DirectTransport(driver), cache=tmp_path/'cache')
+        host = next(host for host in execution._services.hosts if host.host_id == lease.host_id)
+        services = make_runtime_services(assignment, transport=DirectTransport(driver), cache=tmp_path/'cache',
+                                         host_source_domains=host.source_domains)
         mailbox = ControlMailbox(bounds=services.bounds, check_stop=services.check_stop)
         worker = DataflowWorkerExecutor(services=services, mailbox=mailbox)
         try:

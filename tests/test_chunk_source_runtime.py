@@ -18,6 +18,8 @@ from test_runtime_v3_x import make_bounds
 
 
 class Owner:
+    _check_metric = staticmethod(WorkerGraphRunner._check_metric)
+    _next_metric = WorkerGraphRunner._next_metric
     def wake(self):
         pass
     def _chunk_input_admitted(self, delivery):
