@@ -22,6 +22,8 @@ LOCAL_BOUNDARY_SCHEMA_V2 = 'demiflow.local_boundary.v2'
 LOCAL_BOUNDARY_MEDIA_V2 = 'application/x-demiflow-local-boundary-v2'
 LOCAL_BOUNDARY_SCHEMA_V3 = 'demiflow.local_boundary.v3'
 LOCAL_BOUNDARY_MEDIA_V3 = 'application/x-demiflow-local-boundary-v3'
+LOCAL_BOUNDARY_SCHEMA_V4 = 'demiflow.local_boundary.v4'
+LOCAL_BOUNDARY_MEDIA_V4 = 'application/x-demiflow-local-boundary-v4'
 COMPLETED_BOUNDARY_SCHEMA = 'demiflow.completed_boundary.v1'
 COMPLETED_BOUNDARY_MEDIA = 'application/vnd.demiflow.completed_boundary.v1'
 LOGICAL_FRONTIER_SCHEMA_V2 = 'demiflow.logical_output_frontier.v2'
@@ -859,6 +861,15 @@ def _gap(value, budget):
 
 
 def _boundary(value, budget):
+    if value.get('schema') == LOCAL_BOUNDARY_SCHEMA_V4:
+        _fields(value, _BOUNDARY_KEYS | {'prefix', 'completed_digest'})
+        _digest(value['cut_id'])
+        _digest(value['completed_digest'])
+        _uint(value['plan_revision'])
+        parsed = _boundary_facts(value, budget, versioned=True)
+        if parsed['pending_inputs'] or parsed['gaps']:
+            _fail('completed whole boundary still has pending input or gaps')
+        return parsed
     if value.get('schema') == LOCAL_BOUNDARY_SCHEMA_V3:
         from .chunk_boundary import parse
         _fields(value, _BOUNDARY_KEYS | {'prefix', 'chunk_state'})
@@ -1064,7 +1075,7 @@ def _boundary_material_roots(boundary, *, bounds):
     return tuple(found[key] for key in sorted(found))
 
 
-def local_boundary_digest(*, cut_id, work_id, plan_revision, inputs, outputs, pending_inputs, state_digests, bounds, prefix=None, chunk_progress=None):
+def local_boundary_digest(*, cut_id, work_id, plan_revision, inputs, outputs, pending_inputs, state_digests, bounds, prefix=None, chunk_progress=None, completed_digest=None):
     """Correlate the fixed logical input/output/state triple, excluding saved locations and later gaps.
 
     State digests name original member bytes, not a whole pack. The digest is
@@ -1121,6 +1132,11 @@ def local_boundary_digest(*, cut_id, work_id, plan_revision, inputs, outputs, pe
             _fail('chunk digest requires its original work and explicit prefix')
         value[0] = 'checkpoint-local-boundary-v3'
         value.append(progress)
+    if completed_digest is not None:
+        if prefix is None or chunk_progress is not None or fixed_pending:
+            _fail('completed whole digest requires explicit prefix and no pending/chunk state')
+        value[0] = 'checkpoint-local-boundary-v4'
+        value.append(_digest(completed_digest))
     budget.raw(value)
     return identity(value)
 

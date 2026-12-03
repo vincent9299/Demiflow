@@ -1438,12 +1438,15 @@ class PartitionWork:
 
 WORK_CHUNK_MEDIA = "application/x-demiflow-work-chunk-v1"
 WORK_COMPLETION_MEDIA = "application/x-demiflow-work-completion-v1"
+WORK_COMPLETION_SCHEMA_V2 = 'demiflow.work_completion.v2'
+CUT_CONTRIBUTION_SCHEMA_V7 = 'demiflow.dataflow_cut_contribution.v7'
+RECOVERY_IMAGE_SCHEMA_V7 = 'demiflow.dataflow_recovery_image.v7'
 
 
 @dataclass(frozen=True)
 class WorkCompletion:
     """A finished logical work and its held evidence, never a commit receipt."""
-    schema: Literal["demiflow.work_completion.v1"]
+    schema: Literal["demiflow.work_completion.v1", "demiflow.work_completion.v2"]
     run_id: str
     action_id: str
     attempt: int
@@ -1465,10 +1468,18 @@ class WorkCompletion:
     sinks: Mapping[str, ArtifactRef]
     completion_reason: Literal["source_exhausted", "terminal_satisfied", "chunk_exhausted"]
     chunk: WorkChunk | None = None
+    boundary_ref: ArtifactRef | None = None
 
     def __post_init__(self):
-        if self.schema != "demiflow.work_completion.v1" or (self.chunk is not None and type(self.chunk) is not WorkChunk):
+        if self.schema not in ("demiflow.work_completion.v1", WORK_COMPLETION_SCHEMA_V2) or (self.chunk is not None and type(self.chunk) is not WorkChunk):
             raise _err("WorkCompletion requires a supported schema and typed chunk")
+        if self.schema == WORK_COMPLETION_SCHEMA_V2:
+            from .local_boundary import COMPLETED_BOUNDARY_MEDIA
+            if (self.chunk is not None or type(self.boundary_ref) is not ArtifactRef
+                    or self.boundary_ref.media_type != COMPLETED_BOUNDARY_MEDIA):
+                raise _err('Whole completion v2 requires its original completed boundary')
+        elif self.boundary_ref is not None:
+            raise _err('Historical completion cannot infer a completed boundary')
         for name in ('run_id', 'action_id', 'fence', 'stage_id', 'partition_id',
                      'allocation_id', 'boot_id', 'participant_id'):
             _ident(getattr(self, name), 'WorkCompletion.' + name)
@@ -1495,7 +1506,7 @@ class WorkCompletion:
         if self.completion_reason == 'source_exhausted' and any(not c.end_of_input for c in self.sources):
             raise _err('Whole source exhaustion requires actual source EOF cursors')
         states = _ref_map(self.operator_states, 'WorkCompletion.operator_states')
-        if states:
+        if states and self.schema != WORK_COMPLETION_SCHEMA_V2:
             raise _err('A finished work cannot carry resumable operator state')
         object.__setattr__(self, 'operator_states', states)
         if not isinstance(self.channels, _RuntimeMapping):
@@ -1922,13 +1933,20 @@ class CutContribution:
             return
         from .chunk_checkpoint import CONTRIBUTION_SCHEMA
         chunk_version = self.schema == CONTRIBUTION_SCHEMA
-        if (self.schema not in ('demiflow.dataflow_cut_contribution.v4', 'demiflow.dataflow_cut_contribution.v5', CONTRIBUTION_SCHEMA)
+        if (self.schema not in ('demiflow.dataflow_cut_contribution.v4', 'demiflow.dataflow_cut_contribution.v5', CONTRIBUTION_SCHEMA, CUT_CONTRIBUTION_SCHEMA_V7)
                 or (self.chunk is not None and (not chunk_version or type(self.chunk) is not WorkChunk))):
             raise _err('Unsupported work contribution schema')
         _sha256(self.work_id, 'CutContribution.work_id')
         _ident(self.allocation_id, 'CutContribution.allocation_id')
         _int(self.assignment_epoch, 'CutContribution.assignment_epoch', minimum=1, maximum=2**63-1)
         _opt_ref(self.completion_ref, 'CutContribution.completion_ref')
+        if self.schema == CUT_CONTRIBUTION_SCHEMA_V7:
+            from .local_boundary import LOCAL_BOUNDARY_MEDIA_V4
+            if (type(self.completion_ref) is not ArtifactRef or self.completion_ref.media_type != WORK_COMPLETION_MEDIA
+                    or type(self.local_boundary_ref) is not ArtifactRef
+                    or self.local_boundary_ref.media_type != LOCAL_BOUNDARY_MEDIA_V4):
+                raise _err('Completed whole contribution requires original completion and local v4 boundary')
+            return
         if self.completion_ref is not None and self.operator_states:
             raise _err('Completion contribution cannot carry resumable operator state')
         if self.schema == 'demiflow.dataflow_cut_contribution.v5' or chunk_version and self.local_boundary_ref is not None:
@@ -1993,8 +2011,10 @@ class RecoveryImage:
             if completed or self.resume_work_ids or self.material_roots or self.evidence_refs:
                 raise _err('Historical RecoveryImage cannot carry inferred work or artifact roles')
             return
-        if self.schema != RECOVERY_IMAGE_SCHEMA or self.cut.work_specs is None:
+        if self.schema not in (RECOVERY_IMAGE_SCHEMA, RECOVERY_IMAGE_SCHEMA_V7) or self.cut.work_specs is None:
             raise _err('Current RecoveryImage requires a logical-work cut')
+        if self.schema == RECOVERY_IMAGE_SCHEMA_V7 and self.cut.schema != 'demiflow.dataflow_cut_request.v4':
+            raise _err('Whole recovery v7 requires its original whole-work cut')
         ids = _str_tuple(self.resume_work_ids, 'RecoveryImage.resume_work_ids')
         object.__setattr__(self, 'resume_work_ids', ids)
         material, evidence = canonical_recovery_roots(self.material_roots, self.evidence_refs)
@@ -2006,8 +2026,11 @@ class RecoveryImage:
         participants = set()
         work_ids = set()
         from .dataflow_codec import compute_participant_id
+        contribution_versions = (('demiflow.dataflow_cut_contribution.v5', CUT_CONTRIBUTION_SCHEMA_V7)
+            if self.schema == RECOVERY_IMAGE_SCHEMA_V7 else
+            ('demiflow.dataflow_cut_contribution.v4', 'demiflow.dataflow_cut_contribution.v5'))
         for contribution in self.contributions:
-            if contribution.schema not in ('demiflow.dataflow_cut_contribution.v4', 'demiflow.dataflow_cut_contribution.v5'):
+            if contribution.schema not in contribution_versions:
                 raise _err('Current RecoveryImage cannot inherit participant-only contributions')
             if contribution.participant_id in participants or contribution.work_id in work_ids:
                 raise _err('RecoveryImage repeats a participant or logical work')
@@ -2130,7 +2153,7 @@ class EffectReply:
 
 @dataclass(frozen=True)
 class WorkerEvent:
-    schema: Literal["demiflow.dataflow_event.v3", "demiflow.dataflow_event.v4", "demiflow.dataflow_event.v5"]
+    schema: Literal["demiflow.dataflow_event.v3", "demiflow.dataflow_event.v4", "demiflow.dataflow_event.v5", "demiflow.dataflow_event.v6"]
     kind: Literal["ready", "work_started", "work_finished", "work_released", "chunk_ready", "progress", "cut", "effect", "artifact", "reserve", "read_action", "read_configuration", "restrict_recovery", "check_grant", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_pressure", "checkpoint_captured", "checkpoint_saved", "checkpoint_gap_saved", "checkpoint_released", "checkpoint_completed", "checkpoint_storage_quiesced", "checkpoint_storage_resumed"]
     operation_id: str
     run_id: str
