@@ -24,7 +24,7 @@ import uuid
 from typing import TYPE_CHECKING, Iterator
 
 from demiflow.execution.contracts.dataflow_errors import DataflowError
-from demiflow.execution.outputs.dataflow_handles import RuntimeActionHandle, StoredMaterializedHandle, _error
+from demiflow.execution.outputs.dataflow_handles import RuntimeActionHandle, StoredMaterializedHandle, _error, _PULL_CREDIT_RECORDS
 
 if TYPE_CHECKING:  # runtime-type imports stay deferred (C04); no import cycle
     from demiflow.execution.contracts.dataflow import (
@@ -688,8 +688,9 @@ class TerminalSubscription:
 
     def _read_admitted(self, *, max_records, deadline_ms, admit=None, admit_workspace=None, batch_values=False):
         import time
-        if type(max_records) is not int or max_records < 1 or type(deadline_ms) is not int or deadline_ms < 0:
-            raise DataflowError('INVALID_CONTRACT', 'Terminal read needs positive row count and nonnegative deadline')
+        if (type(max_records) is not int or not 1 <= max_records <= _PULL_CREDIT_RECORDS
+                or type(deadline_ms) is not int or deadline_ms < 0):
+            raise DataflowError('INVALID_CONTRACT', 'Terminal read exceeds its original pull credit or has an invalid deadline')
         from .confirmed_replay import before_read, after_read
         max_records = before_read(self, max_records)
         if not max_records:

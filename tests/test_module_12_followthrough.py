@@ -208,3 +208,83 @@ def _output_store(tmp_path):
                                      journal=port, bounds=limit)
             yield run, store, port
             raise EndScope()
+
+
+@pytest.mark.parametrize('mode,rows', [('append', [{'id': 3, 'keep': 'z'}]),
+                                     ('merge', [{'id': 1, 'keep': 'changed'}]), ('merge', [])])
+def test_native_sink_prepared_target_facts_and_original_retry(tmp_path, mode, rows):
+    import lance
+    from demiflow.execution.outputs.lance_sink import LanceSink
+    from demiflow.execution.contracts.recovery_contract import identity, UnresolvedCommit
+    from demiflow.lance.model import LanceWriteReceipt
+    path = tmp_path / 'sink.lance'
+    original = lance.write_dataset(pa.table({'id': [1, 2], 'keep': ['x', 'y']}), path)
+    schema = original.schema
+    spec = LanceWriteSpec(str(path), mode=mode, expected_version=original.version,
+                         schema=schema, **(dict(on=('id',), when_not_matched='error') if mode == 'merge' else {}))
+    with _output_store(tmp_path / 'run') as (run, store, port):
+        sink = LanceSink(port._action, spec, exact_merge_source=True)
+        context = SimpleNamespace(commit_id=identity(['sink commit', mode, rows]))
+        prepared = sink.prepare([pa.Table.from_pylist(rows, schema=schema)], context)
+        assert prepared['input_schema_hash'] and prepared['schema_hash']
+        assert prepared['effect'] == ('none' if mode == 'merge' and not rows else 'publish')
+        result = sink.commit(prepared, context)
+        parsed = LanceWriteReceipt.from_dict(result['data'])
+        assert parsed.to_dict() == result['data']
+        assert parsed.target_rows_after == (3 if mode == 'append' else 2)
+        assert parsed.committed_version == original.version + bool(rows)
+        assert sink.commit(prepared, context) == result
+        if mode == 'merge' and rows:
+            sink._marker(context).unlink()
+            with pytest.raises(UnresolvedCommit, match='reliable receipt'):
+                sink.commit(prepared, context)
+        assert lance.dataset(path).version == parsed.committed_version
+
+
+@pytest.mark.parametrize('unmatched,rows', [('error', [{'id': 1, 'keep': 'new'}]),
+    ('insert', [{'id': 1, 'keep': 'new'}, {'id': 9, 'keep': 'inserted'}]),
+    ('ignore', [{'id': 9, 'keep': 'ignored'}])])
+def test_existing_merge_private_preparation_preserves_original_files(tmp_path, unmatched, rows):
+    import lance
+    from demiflow.execution.outputs.lance_sink import LanceSink
+    from demiflow.execution.contracts.recovery_contract import identity
+    from demiflow.lance.model import LanceWriteReceipt
+    path = tmp_path / 'native.lance'
+    lance.write_dataset(pa.table({'id': [1, 2], 'keep': ['x', 'y'], 'other': ['retained', 'same']}), path)
+    original = lance.write_dataset(pa.table({'id': [3], 'keep': ['z'], 'other': ['old']}), path, mode='append')
+    schema = pa.schema([original.schema.field(name) for name in ('id', 'keep')])
+    if unmatched == 'insert':
+        # Native insert requires the exact full target schema.
+        schema = original.schema
+        rows = [{**row, 'other': 'new'} for row in rows]
+    spec = LanceWriteSpec(str(path), mode='merge', expected_version=original.version,
+                         schema=schema, on=('id',), when_not_matched=unmatched)
+    before = sorted(str(p.relative_to(path)) for p in path.rglob('*') if p.is_file())
+    with _output_store(tmp_path / 'run') as (run, store, port):
+        sink = LanceSink(port._action, spec, exact_merge_source=True)
+        context = SimpleNamespace(commit_id=identity(['fixed native merge', unmatched]))
+        prepared = sink.prepare([pa.Table.from_pylist(rows, schema=schema)], context)
+        assert sorted(str(p.relative_to(path)) for p in path.rglob('*') if p.is_file()) == before
+        assert lance.dataset(path).version == original.version
+        receipt = LanceWriteReceipt.from_dict(sink.commit(prepared, context)['data'])
+        actual = lance.dataset(path)
+        assert actual.count_rows() == receipt.target_rows_after == (4 if unmatched == 'insert' else 3)
+        assert actual.version == original.version + (unmatched != 'ignore')
+        actual_rows = {row['id']: row for row in actual.to_table().to_pylist()}
+        assert actual_rows[2] == {'id': 2, 'keep': 'y', 'other': 'same'}
+        assert actual_rows[1]['keep'] == ('x' if unmatched == 'ignore' else 'new')
+
+
+def test_history_projection_keeps_native_grammar_out_of_journal():
+    from demiflow.execution.outputs.write_history import write_history_target, verify_write_history_receipt
+    from demiflow.execution.seal.program_identity import describe
+    from demiflow.lance.model import LanceWriteReceipt
+    spec = LanceWriteSpec('/target', mode='append')
+    target = write_history_target(dict(kind='write_table', sink=describe(spec)), bounds=bounds())
+    assert target == dict(uri=spec.uri, mode='append', request_hash=spec.content_hash, expected_version=None)
+    old = LanceWriteReceipt(spec.content_hash, spec.uri, None, 2, 3, 3, 'schema', 'committed').to_dict()
+    result = verify_write_history_receipt(old, None, dict(request_hash=spec.content_hash, spec=spec.to_dict()),
+        expected_uri=spec.uri, require_current_head=False, deadline=1,
+        metadata_reader=lambda *args: dict(version=2, schema_hash='schema', schema_identity='s', row_count=9),
+        check_deadline=lambda value: None)
+    assert result['version'] == 2 and old['schema_version'] == 'demiflow_lance_write_receipt_v1'
