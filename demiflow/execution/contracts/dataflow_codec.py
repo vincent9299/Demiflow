@@ -1375,7 +1375,7 @@ def _cross_journalreply(p):
 
 def _cross_native_command(p):
     operation = p['operation']
-    if operation in {'resource_budget', 'optional_document'}:
+    if operation in {'resource_budget', 'optional_document', 'external_content_binding'}:
         if p['request_ref'] is not None or p['value_ref'] is not None or p['reservation'] is not None:
             raise _err(operation + ' carries only its closed options')
     elif operation == 'write':
@@ -1389,6 +1389,10 @@ def _cross_native_command(p):
     elif operation == 'resource_budget':
         from .dataflow import _validate_resource_budget_options
         _validate_resource_budget_options(p['options'], request_key=p['request_key'],
+            operation_id=p['operation_id'], action_id=p['action_id'], node_id=p['node_id'])
+    elif operation == 'external_content_binding':
+        from .dataflow import _validate_external_binding_query
+        _validate_external_binding_query(p['options'], request_key=p['request_key'],
             operation_id=p['operation_id'], action_id=p['action_id'], node_id=p['node_id'])
     elif p['reservation'] is not None:
         from .request_budget import validate_budget_command_fields
