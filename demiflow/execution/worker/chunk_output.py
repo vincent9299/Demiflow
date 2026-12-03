@@ -23,7 +23,8 @@ class ChunkOutput:
                 or epoch != runner.services.assignment_epoch):
             raise DataflowError('FENCED', 'Chunk output lacks its original work and sealed boundary')
         windows = checkpoint_work_windows(runner.e._graph, physical.stages, exchanges=physical.exchanges,
-            splits=physical.splits, sources=physical.sources, policy=physical.policy, bounds=physical.bounds, chunk_policy=policy)
+            splits=physical.splits, sources=physical.sources, policy=physical.policy,
+            bounds=physical.bounds, chunk_policies=physical.chunk_policies)
         if windows is None or work.stage_id not in windows:
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Chunk output has no complete invocation proof')
         window = windows[work.stage_id]

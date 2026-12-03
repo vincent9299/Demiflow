@@ -318,6 +318,64 @@ def checkpoint_capture_cohort(graph, physical, active_partitions):
     return tuple(sorted(members))
 
 
+def _chunk_policies(graph, stages, exchanges, splits, *, bounds, chunk_policy, chunk_policies):
+    """Normalize candidate domains against the complete original graph.
+
+    This checks structural applicability only; the compiler still proves the
+    domain identity and replay independence before sealing the candidate.
+    """
+    from collections.abc import Mapping
+    from demiflow.execution.contracts.dataflow import ChunkPolicy
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    if chunk_policy is not None and chunk_policies is not None:
+        raise DataflowError('INVALID_CONTRACT', 'Supply either chunk_policy or chunk_policies')
+    if chunk_policy is not None:
+        if type(chunk_policy) is not ChunkPolicy:
+            return None
+        chunk_policies = {chunk_policy.domain_id: chunk_policy}
+    if chunk_policies is None:
+        return {}
+    if not isinstance(chunk_policies, Mapping) or len(chunk_policies) > bounds.max_nodes:
+        return None
+    nodes = {node.occurrence_id for node in graph.nodes}
+    owners, split_owners = {}, {}
+    result = {}
+    for domain, candidate in chunk_policies.items():
+        if (type(candidate) is not ChunkPolicy or domain != candidate.domain_id
+                or not set(candidate.occurrences) <= nodes
+                or candidate.max_rows > bounds.max_pending_events):
+            return None
+        for occurrence in candidate.occurrences:
+            if occurrence in owners:
+                return None
+            owners[occurrence] = domain
+        selected = tuple(split.split_id for split in splits if split.source_id in candidate.occurrences)
+        if not selected or selected != candidate.source_split_ids:
+            return None
+        for split in selected:
+            if split in split_owners:
+                return None
+            split_owners[split] = domain
+        result[domain] = candidate
+    for stage in stages:
+        memberships = {owners.get(occurrence) for occurrence in stage.occurrences}
+        if len(memberships) != 1:
+            return None
+    specs = {spec.edge_id: spec for spec in exchanges}
+    for edge in graph.edges:
+        producer, consumer = owners.get(edge.producer), owners.get(edge.consumer)
+        if producer != consumer:
+            return None  # No independent replay proof for a crossing domain.
+        spec = specs.get(edge.edge_id)
+        if spec is not None and producer is not None:
+            if (spec.mode != result[producer].handoff_mode
+                    or spec.chunk_domain_id not in (None, producer)):
+                return None
+        elif spec is not None and spec.chunk_domain_id is not None:
+            return None
+    return result
+
+
 def _chunk_stage_admission_units(graph, stages, chunk_policy, bounds):
     """Propagate complete worst-case input cardinality through a linear domain.
 
@@ -327,13 +385,18 @@ def _chunk_stage_admission_units(graph, stages, chunk_policy, bounds):
     """
     from demiflow.execution.kernels.dataflow import invocation_output_bound
     from demiflow.execution.kernels.operator import pure_fixed_batch_image
-    nodes = {node.occurrence_id: node for node in graph.nodes}
+    nodes = {node.occurrence_id: node for node in graph.nodes
+             if node.occurrence_id in chunk_policy.occurrences}
     owners = {occ: stage.stage_id for stage in stages for occ in stage.occurrences}
-    sources = [node for node in graph.nodes if node.kind == 'source']
-    if len(sources) != 1 or set(owners) != set(nodes):
+    sources = [node for node in nodes.values() if node.kind == 'source']
+    if len(sources) != 1 or not set(nodes) <= owners.keys():
         return None
     incoming, outgoing = {}, {}
     for edge in graph.edges:
+        if edge.producer not in nodes and edge.consumer not in nodes:
+            continue
+        if edge.producer not in nodes or edge.consumer not in nodes:
+            return None
         if edge.consumer in incoming or edge.producer in outgoing:
             return None
         incoming[edge.consumer], outgoing[edge.producer] = edge, edge
@@ -431,7 +494,8 @@ def _finite_entry_counts(graph, *, bounds):
     return inputs
 
 
-def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds, chunk_policy=None, sources=()):
+def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
+                            chunk_policy=None, chunk_policies=None, sources=()):
     """Derive the same hard window from sealed facts for planning and execution.
 
     Every row entry includes its complete bounded generator and fused output
@@ -450,27 +514,28 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
     """
     from demiflow.execution.kernels.dataflow import invocation_output_bound
     from demiflow.execution.kernels.operator import pure_fixed_batch_image
-    if chunk_policy is not None:
-        from demiflow.execution.contracts.dataflow import ChunkPolicy
-        if type(chunk_policy) is not ChunkPolicy:
-            return None
-        if (set(chunk_policy.occurrences) != {node.occurrence_id for node in graph.nodes}
-                or tuple(chunk_policy.source_split_ids) != tuple(split.split_id for split in splits)
-                or chunk_policy.max_rows > bounds.max_pending_events
-                or any(spec.mode != chunk_policy.handoff_mode for spec in exchanges)):
-            return None
+    policies = _chunk_policies(graph, stages, exchanges, splits, bounds=bounds,
+        chunk_policy=chunk_policy, chunk_policies=chunk_policies)
+    if policies is None:
+        return None
+    if policies and (len(sources) != len(graph.sources)
+            or {source.source_id for source in sources} != set(graph.sources)):
+        return None
     if graph.jobs or len(stages) < 2:
         return None
-    dynamic = pending_capture_limits(graph, stages, bounds) if chunk_policy is None else None
+    dynamic = pending_capture_limits(graph, stages, bounds)
     finite_counts = _finite_entry_counts(graph, bounds=bounds) if dynamic is not None else {}
     native_sources = _native_source_formats(graph, sources=sources, splits=splits, bounds=bounds)
     if native_sources is None:
         return None
     nodes = {node.occurrence_id: node for node in graph.nodes}
-    chunk_units = (None if chunk_policy is None else
-                   _chunk_stage_admission_units(graph, stages, chunk_policy, bounds))
-    if chunk_policy is not None and chunk_units is None:
-        return None
+    chunk_units, chunk_occurrences = {}, set()
+    for candidate in policies.values():
+        domain_units = _chunk_stage_admission_units(graph, stages, candidate, bounds)
+        if domain_units is None or chunk_units.keys() & domain_units.keys():
+            return None
+        chunk_units.update(domain_units)
+        chunk_occurrences.update(candidate.occurrences)
     owners = {occ: stage for stage in stages for occ in stage.occurrences}
     if set(owners) != set(nodes):
         return None
@@ -498,7 +563,7 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
                     or spec.configuration.get('shuffle')):
                 return None
         elif pending_image_capability(spec) is not None:
-            if chunk_policy is not None:
+            if node.occurrence_id in chunk_occurrences:
                 return None  # Pending independent calls do not prove chunk replay independence.
         elif (dynamic is not None and invocation_output_bound(spec, bounds=bounds) is not None
                 and all(port.requirement == 'incremental' for port in spec.inputs)):
@@ -593,13 +658,12 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
         # reduce that overlap; they never grow to satisfy this preference.
         # Partition owners divide the stage's original overlap window. Extra
         # logical partitions do not duplicate that window per physical Worker.
-        requested = (2 * policy.checkpoint_rows // len(stage.partitions)
-                     if chunk_policy is None else chunk_units[stage.stage_id])
+        requested = chunk_units.get(stage.stage_id, 2 * policy.checkpoint_rows // len(stage.partitions))
         size = min(requested,
             64 // max(1, deliveries),
             bounds.max_pending_events // max(1, 2 * deliveries),
             bounds.max_pending_events // max(1, per_entry))
-        if dynamic is not None:
+        if dynamic is not None and stage.stage_id not in chunk_units:
             counts = [finite_counts.get(occ) for occ, _ in roots]
             if all(value is not None for value in counts):
                 # Keep one real final-flush entry per batching root. This is
@@ -607,7 +671,7 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
                 finish_entries = sum(checkpoint_batch_rows(nodes[occ].kernel) is not None
                                      for occ, _ in roots)
                 size = min(size, max(1, sum(counts) + finish_entries))
-        if size < 1 or chunk_policy is not None and size != requested:
+        if size < 1 or stage.stage_id in chunk_units and size != requested:
             return None  # A whole candidate chunk cannot be silently truncated.
         entries[stage.stage_id] = MappingProxyType(values)
         units[stage.stage_id], descriptors[stage.stage_id] = size, size * per_entry
@@ -663,7 +727,8 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
         if metadata > bounds.max_control_bytes or sum(v.descriptor_limit for v in incoming.values()) > bounds.max_pending_events:
             return None
         result[stage.stage_id] = WorkCheckpointWindow(stage.stage_id, units[stage.stage_id],
-            entries[stage.stage_id], descriptors[stage.stage_id], metadata, MappingProxyType(incoming), dynamic)
+            entries[stage.stage_id], descriptors[stage.stage_id], metadata, MappingProxyType(incoming),
+            None if stage.stage_id in chunk_units else dynamic)
         # Partial batch membership may retain original peer roots. A batch
         # larger than the proved upstream body window needs ordinary execution;
         # a receipt cannot free those roots or grant extra publication space.
@@ -791,7 +856,8 @@ class WorkSnapshotBound:
     memory: CheckpointMemory
 
 
-def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds, chunk_policy=None, sources=()):
+def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds,
+                         chunk_policy=None, chunk_policies=None, sources=()):
     """Compose original owner formats for the enforced scalar work windows.
 
     Unknown whole-call/image/material shapes return no proof. Every descriptor
@@ -809,7 +875,8 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds, ch
     from demiflow.execution.exchange.gap_capture import checkpoint_gap_template
     from demiflow.execution.storage.block_capture import forest_seal_storage_bound
     windows = checkpoint_work_windows(graph, stages, exchanges=exchanges,
-        splits=splits, policy=policy, bounds=bounds, chunk_policy=chunk_policy, sources=sources)
+        splits=splits, policy=policy, bounds=bounds, chunk_policy=chunk_policy,
+        chunk_policies=chunk_policies, sources=sources)
     if windows is None:
         return None
     nodes = {node.occurrence_id: node for node in graph.nodes}
@@ -1178,7 +1245,7 @@ class ChunkSnapshotOverhead:
 
 
 def chunk_snapshot_overhead(graph, stages, *, exchanges, sources, splits,
-                            policy, bounds, chunk_policy):
+                            policy, bounds, chunk_policy=None, chunk_policies=None):
     """Compose source, transport and v6 W-role formats for a candidate domain.
 
     Unknown shapes return no proof. This query neither admits work nor creates
@@ -1190,6 +1257,15 @@ def chunk_snapshot_overhead(graph, stages, *, exchanges, sources, splits,
     from demiflow.execution.exchange.gap_capture import checkpoint_transfer_metadata_bound
     from demiflow.execution.storage.segments import chunk_storage_bound
     from demiflow.execution.contracts.dataflow_errors import DataflowError
+    policies = _chunk_policies(graph, stages, exchanges, splits, bounds=bounds,
+        chunk_policy=chunk_policy, chunk_policies=chunk_policies)
+    if policies is None or len(policies) != 1:
+        return None
+    chunk_policy = next(iter(policies.values()))
+    if set(chunk_policy.occurrences) != {node.occurrence_id for node in graph.nodes}:
+        # The current 16 format proof combines the fixed global cut shell with
+        # one domain's W. It cannot prove a mixed cut by adding whole results.
+        return None
     windows = checkpoint_work_windows(graph, stages, exchanges=exchanges, splits=splits,
                                       policy=policy, bounds=bounds, chunk_policy=chunk_policy, sources=sources)
     if windows is None or set(windows) != {stage.stage_id for stage in stages}:

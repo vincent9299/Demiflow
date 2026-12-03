@@ -778,7 +778,7 @@ def _capture_snapshot(runner, command, *, deadline, captures):
         physical = e._physical
         proofs = work_snapshot_bounds(e._graph, physical.stages,
             exchanges=physical.exchanges, splits=physical.splits, sources=physical.sources,
-            policy=physical.policy, bounds=physical.bounds)
+            policy=physical.policy, bounds=physical.bounds, chunk_policies=physical.chunk_policies)
         proof = None if proofs is None else proofs.get(work.stage_id)
         if proof is None:
             raise DataflowError('INVALID_CONTRACT', 'Capture lost its sealed complete workspace proof')
