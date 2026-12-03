@@ -484,6 +484,22 @@ class RunResourceState:
                              (scope_id, allocation_id)).fetchone()
         return None if row is None else {'spec_hash': row[0], 'observation': json.loads(row[1])}
 
+    def read_allocation_request(self, scope_id, allocation_id):
+        """Read the original accepted request, never reconstruct it from a phase."""
+        identifier(scope_id)
+        identifier(allocation_id)
+        column = self._document_column('spec', bounded=True)
+        with self.journal._connection() as db:
+            row = db.execute(f'SELECT spec_hash,{column} FROM resource_allocations '
+                             'WHERE scope_id=? AND allocation_id=?', (scope_id, allocation_id)).fetchone()
+        if row is None:
+            return None
+        original = self._read_document(row[1], bounded=True)
+        if (type(original) is not dict or original.get('scope_id') != scope_id
+                or original.get('allocation_id') != allocation_id or original.get('spec_hash') != row[0]):
+            raise ResourceError('ARTIFACT_MISMATCH', 'Original allocation request differs from its recorded identity')
+        return original
+
     def confirmed_work_exit(self, *, run_id, fence, allocation_id, boot_id, registered_boot, _db=None):
         """Read the closed original scope and real exit receipt for this work allocation."""
         scope_doc = self._document_column('s.document', bounded=True)

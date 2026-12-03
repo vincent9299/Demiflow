@@ -106,6 +106,33 @@ def inherited_envelope(*, allow_legacy=False):
     return decode_allocation_envelope(raw, allow_legacy=allow_legacy)
 
 
+def inherited_process_allocation():
+    """Carry the same physical unit and v2 grant through a sanitized child env.
+
+    This neither grants a new allocation nor serializes a thread-local slice as
+    process authority. A real inherited envelope requires its original held FD
+    and unchanged original envelope file.
+    """
+    from .process_observation import UNIT_ENV, inherited_unit, held_unit
+    unit = inherited_unit()
+    if unit and unit != held_unit():
+        raise ResourceError('OUTCOME_UNKNOWN', 'Inherited allocation unit is not actually held')
+    envelope = inherited_envelope()
+    result = {UNIT_ENV: str(unit[0])} if unit else {}
+    path = os.environ.get(ENVELOPE_ENV)
+    if envelope is not None:
+        if not unit or path is None:
+            raise ResourceError('UNSUPPORTED_CAPABILITY', 'Process launch requires the original unit and envelope file')
+        with open(path, 'rb') as stream:
+            original = decode_allocation_envelope(stream.read(4097))
+        if original != envelope:
+            raise ResourceError('ARTIFACT_MISMATCH', 'Inherited process envelope differs from the current allocation')
+        result[ENVELOPE_ENV] = path
+    elif path is not None:
+        raise ResourceError('ARTIFACT_MISMATCH', 'Inherited allocation file has no current grant')
+    return result, unit
+
+
 class AllocationRecords:
     """Per-allocation record files of one ledger root: live ones in `allocations/`,
     released ones kept byte-for-byte in `released/`. The owning ledger holds its
