@@ -9,7 +9,7 @@ from demiflow import data
 from demiflow.data.plan import MapStreamOptions
 from demiflow.execution.executors import dataflow_api
 from demiflow.execution.executors.local import LocalDatasetExecutor
-from demiflow.execution.pipeline.local_kernel import local_execution
+from demiflow.execution.pipeline.execution_config import ExecutionConfig
 from demiflow.execution.pipeline.run_context import RunContext
 
 
@@ -203,7 +203,7 @@ def test_public_iterator_reuses_one_real_action_and_closes_before_metadata(tmp_p
 
     monkeypatch.setattr(dataflow_api, 'execute_action', track)
     monkeypatch.setattr(run_telemetry, 'record_execution_metadata', metadata)
-    with RunContext.start(tmp_path/'run') as run, local_execution(worker_mode='thread'):
+    with RunContext.start(tmp_path/'run', execution=ExecutionConfig(worker_mode='thread')) as run:
         dataset = data.range(5)
         iterator = (dataset.iter_batches(batch_size=2, batch_format='pyarrow')
                     if batches else dataset.iter_rows())
@@ -249,7 +249,7 @@ def test_observer_start_failure_still_closes_real_action(tmp_path, monkeypatch, 
     monkeypatch.setattr(run_telemetry, 'record_execution_metadata', metadata)
     monkeypatch.setattr(ActionObserver, 'start', fail_start)
     with pytest.raises(ValueError, match='observation startup failure'):
-        with RunContext.start(tmp_path/'run') as run, local_execution(worker_mode='thread'):
+        with RunContext.start(tmp_path/'run', execution=ExecutionConfig(worker_mode='thread')) as run:
             iterator = (data.range(5).iter_batches(batch_size=2, batch_format='pyarrow')
                         if batches else data.range(5).iter_rows())
             next(iterator)
@@ -275,7 +275,7 @@ def test_materialize_completion_preserves_known_or_unknown_count(tmp_path, monke
 
     monkeypatch.setattr(dataflow_api, 'run_dataset_action', unknown)
     monkeypatch.setattr(observability, 'log_event', event)
-    with RunContext.start(tmp_path/'run'), local_execution(worker_mode='thread'):
+    with RunContext.start(tmp_path/'run', execution=ExecutionConfig(worker_mode='thread')):
         materialized = data.range(3).materialize()
         try:
             assert materialized._source.row_count == row_count

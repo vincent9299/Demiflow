@@ -142,10 +142,13 @@ class DatasetExecutor:
         from demiflow.planning.dataflow_configuration import _SCHEMA_ONLY
         from demiflow.planning.dataflow_policy import PREFLIGHT_BOUNDS
 
-        local = getattr(self, '_local_kernel', None)
-        defaults = CompileDefaults(batch_rows=getattr(local, 'batch_rows', None),
-            block_size=getattr(self, '_block_size', None), partitions=getattr(local, 'partitions', None))
-        inputs = CompileInputs(defaults=defaults, report=None, source_schema=literal_schema)
+        from .plan_capture import current_capture
+        capture = current_capture()
+        config = _execution_configuration(self, capture.context if capture is not None else None)
+        defaults = CompileDefaults(batch_rows=config.batch_rows,
+            block_size=config.block_size, partitions=config.partitions)
+        inputs = CompileInputs(defaults=defaults, report=None, source_schema=literal_schema,
+                               node_groups=config.node_groups)
         compiled = lower_action(None, source=source, plan=plan, bounds=PREFLIGHT_BOUNDS,
                                 inputs=inputs, _configuration_purpose=_SCHEMA_ONLY)
         return node_schemas(compiled.graph, None, bounds=PREFLIGHT_BOUNDS).get(compiled.schema_result_occurrence)
@@ -163,6 +166,17 @@ class DatasetExecutor:
 
     def close(self) -> None:
         pass
+
+
+def _execution_configuration(executor, context=None):
+    """Select one original context/port configuration, then canonical defaults."""
+    config = getattr(context, 'execution', None)
+    if config is None:
+        config = executor.execution_config
+    if config is None:
+        from demiflow.execution.pipeline.execution_config import ExecutionConfig
+        config = ExecutionConfig()
+    return config
 
 
 def _validate_declaration_scope(executor, source):

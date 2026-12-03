@@ -10,7 +10,7 @@ from demiflow.execution.contracts.recovery_contract import RecoveryContractError
 from demiflow.execution.executors.local import LocalDatasetExecutor
 from demiflow.execution.executors.ray import RayDatasetExecutor
 from demiflow.execution.pipeline.execution_config import ExecutionConfig
-from demiflow.execution.pipeline.local_kernel import LocalKernelOptions, current_dataset_executor
+from demiflow.execution.pipeline.local_kernel import current_dataset_executor
 from demiflow.execution.pipeline.run_context import RunContext
 
 
@@ -20,16 +20,12 @@ def bound_tree():
 
 
 def test_unbound_config_is_frozen_original_local_configuration(tmp_path):
-    options = LocalKernelOptions(workers=2, worker_mode='thread', partitions=3,
-                                 batch_rows=7, memory_bytes=16 * 1024**2,
-                                 native_resources={'max_row_bytes': 65536})
-    executor = LocalDatasetExecutor(workers=2, block_size=5, local_kernel=options,
-                                    resource_root=tmp_path/'unopened')
+    executor = LocalDatasetExecutor(workers=2, block_size=5, resource_root=tmp_path/'unopened')
     config = executor.execution_config
     assert type(config) is ExecutionConfig and executor.execution_config is config
     assert (config.workers, config.partitions, config.batch_rows, config.block_size,
-            config.worker_mode, config.memory_bytes) == (2, 3, 7, 5, 'thread', 16 * 1024**2)
-    assert dict(config.native_resources)['max_row_bytes'] == 65536
+            config.worker_mode, config.memory_bytes) == (2, None, None, 5, None, None)
+    assert config.native_resources is None
     assert config.resource_root == tmp_path/'unopened'
     assert not config.resource_root.exists() and config.worker_host_ref is None
     with pytest.raises(FrozenInstanceError):
@@ -41,8 +37,7 @@ def test_unbound_config_is_frozen_original_local_configuration(tmp_path):
 
 
 def test_implicit_worker_mode_and_ray_do_not_invent_admission():
-    options = LocalKernelOptions(worker_mode_explicit=False)
-    assert LocalDatasetExecutor(local_kernel=options).execution_config.worker_mode is None
+    assert LocalDatasetExecutor().execution_config.worker_mode is None
     executor = RayDatasetExecutor(workers=2, native_resources={'max_row_bytes': 65536})
     assert executor.execution_binding is None
     assert executor.execution_config.workers == 2

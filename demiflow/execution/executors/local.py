@@ -83,7 +83,6 @@ class LocalDatasetExecutor(DatasetExecutor):
         diagnostics_root=None,
         planning_policy=None,
         candidate_execution=None,
-        local_kernel=None,
     ) -> None:
         for name, value in (("workers", workers), ("block_size", block_size)):
             if type(value) is not int or value < 1:
@@ -93,11 +92,8 @@ class LocalDatasetExecutor(DatasetExecutor):
         from ...planning.policy import parse_platform_planning_policy
         self._planning_policy = planning_policy or parse_platform_planning_policy(None)
         self._candidate_execution = candidate_execution
-        self._local_kernel = local_kernel
         self._local_kernel_closed = False
         self._local_kernel_stats = {}
-        if local_kernel is not None and local_kernel.workers > self._planning_policy.max_parallelism:
-            raise ValueError('local kernel workers exceed the platform max_parallelism')
         self._block_size = block_size
         self._last_metadata: ExecutionMetadata | None = None
         self._run_ref = None
@@ -109,12 +105,6 @@ class LocalDatasetExecutor(DatasetExecutor):
                 workers=self._workers, block_size=self._block_size,
                 resource_root=self.resource_root, diagnostics_root=self.diagnostics_root,
                 planning=self._planning_policy.to_dict(),
-                worker_mode=(local_kernel.worker_mode if local_kernel is not None
-                             and local_kernel.worker_mode_explicit else None),
-                partitions=local_kernel.partitions if local_kernel is not None else None,
-                batch_rows=local_kernel.batch_rows if local_kernel is not None else None,
-                memory_bytes=local_kernel.memory_bytes if local_kernel is not None else None,
-                native_resources=local_kernel.native_resources if local_kernel is not None else None,
             )
 
     def plan(
