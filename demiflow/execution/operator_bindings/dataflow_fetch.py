@@ -97,6 +97,10 @@ class FetchCall:
         concurrency = self.declaration.concurrency
         self.io = BlockingIOPool(concurrency, name='demiflow-download')
         self._setup = asyncio.Lock()
+        # Connection maintenance belongs to the operator lifetime. Creating it
+        # in a row callback would make that callback wait for its own transport
+        # to close before it could return the downloaded result.
+        await self._open_transfer()
 
     async def _open_transfer(self):
         from demiflow.collect.raw_transport import Transfer
