@@ -54,35 +54,50 @@ _READABLE_WHOLE_CUT_SCHEMAS = (_WHOLE_CUT_STATE_SCHEMA, "demiflow.dataflow_cut.v
 
 def checkpoint_storage_bound(graph, stages, *, bounds, exchanges=(), residency=None,
                              unconfirmed_window=None, policy=None, splits=(),
-                             sources=(), chunk_policy=None):
+                             sources=(), chunk_policy=None, chunk_policies=None):
     """Additional bytes for a proved local capture, or no optional proof.
 
     Every term belongs to an existing writer and format. Multi-work captures
     use enforced aggregate windows; a completed finite prefix contributes its
     existing material references and bounded new channel wrappers. Neither an
     instantaneous credit nor the checkpoint trigger is an output bound.
+    ``chunk_policies`` contains every domain of this same complete graph. The
+    legacy singular input is one domain; supplying both forms is invalid.
+    Provider queries receive the original sources and full graph unchanged.
     """
     from demiflow.execution.outputs.sinks import publication_storage_bound
     from demiflow.execution.kernels.operator import kernel_image_bound
-    from demiflow.execution.contracts.state_codec import _HEADER_BYTES, _MAGIC
+    from demiflow.execution.contracts.state_codec import packed_member_storage_bound
     from demiflow.execution.contracts.record_codec import line_limit
     from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES
     from demiflow.execution.storage.staging import staging_growth_step
+    from demiflow.execution.contracts.dataflow import ChunkPolicy
+    if chunk_policy is not None and chunk_policies is not None:
+        raise DataflowError('INVALID_CONTRACT', 'Checkpoint bound accepts one domain-policy form')
+    if chunk_policies is None:
+        if chunk_policy is not None and type(chunk_policy) is not ChunkPolicy:
+            raise DataflowError('INVALID_CONTRACT', 'Checkpoint domain requires its original typed policy')
+        chunk_policies = {} if chunk_policy is None else {chunk_policy.domain_id: chunk_policy}
+    if (not isinstance(chunk_policies, Mapping)
+            or any(type(value) is not ChunkPolicy or key != value.domain_id
+                   for key, value in chunk_policies.items())):
+        raise DataflowError('INVALID_CONTRACT', 'Checkpoint domain map changes its original identity')
     chunk = None
-    if chunk_policy is not None:
+    if chunk_policies:
         from demiflow.execution.worker.checkpoint_budget import chunk_snapshot_overhead
         if policy is None:
             return None
         chunk = chunk_snapshot_overhead(graph, stages, exchanges=exchanges,
-            sources=sources, splits=splits, policy=policy, bounds=bounds, chunk_policy=chunk_policy)
+            sources=sources, splits=splits, policy=policy, bounds=bounds, chunk_policies=chunk_policies)
         if chunk is None or chunk.memory.additional_bytes > bounds.max_resident_bytes:
             return None
-    if len(stages) > 1:
+    if len(stages) > 1 or chunk_policies:
         from demiflow.execution.worker.checkpoint_budget import work_snapshot_bounds
         if policy is None:
             return None
         works = work_snapshot_bounds(graph, stages, exchanges=exchanges,
-            splits=splits, policy=policy, bounds=bounds, chunk_policy=chunk_policy)
+            sources=sources, splits=splits, policy=policy, bounds=bounds,
+            **({'chunk_policies': chunk_policies} if chunk_policies else {}))
         publication = publication_storage_bound(graph, stages, bounds=bounds)
         if works is None or publication is None:
             return None
@@ -125,7 +140,7 @@ def checkpoint_storage_bound(graph, stages, *, bounds, exchanges=(), residency=N
             if states + local + chunk.local_bytes + chunk.frontier_bytes > bounds.max_state_bytes:
                 return None
             total += chunk.material_bytes + 2 * (chunk.frontier_bytes + chunk.local_bytes)
-            if chunk_policy.handoff_mode == 'memory_incremental':
+            if any(value.handoff_mode == 'memory_incremental' for value in chunk_policies.values()):
                 # Drained adds one original range forest/manifest before the
                 # ordinary combine. The same 12 writer-format query bounds it;
                 # payload still belongs to the worker/run, never this P reserve.
@@ -155,7 +170,7 @@ def checkpoint_storage_bound(graph, stages, *, bounds, exchanges=(), residency=N
     kernels = [node for node in graph.nodes if node.kind not in ('source', 'terminal')]
     # Packing may add one header/newline per member and a fixed carrier prefix.
     # Count a prefix per member: the real pack has at least one, at most eight.
-    images = sum(kernel_image_bound(node.kernel, bounds=bounds) + _HEADER_BYTES + len(_MAGIC) + 3
+    images = sum(packed_member_storage_bound(kernel_image_bound(node.kernel, bounds=bounds))
                  for node in kernels)
     pending = sum(node.kind == 'source' for node in graph.nodes) * line_limit(bounds)
     # One worker frontier, one durable LocalBoundary, and the original native
@@ -475,7 +490,7 @@ class DataflowCheckpointCoordinator:
             if image is not None:
                 self.confirmed_source_window_usage(image)
 
-    def _material_source_window_usage(self, work, contribution, origin):
+    def _material_source_window_usage(self, work, contribution, origin, *, retained=()):
         if contribution.completion_ref is not None:
             value = self._read_boundary_completion(contribution)
             if (value.run_id, value.attempt, value.fence) != origin:
@@ -485,10 +500,16 @@ class DataflowCheckpointCoordinator:
             return value.source_window_usage
         from demiflow.execution.storage.reading import read_json_artifact
         from demiflow.execution.contracts.worker_frontier import worker_frontier_source_window_usage
+        from demiflow.execution.contracts.control_memory import owned_control_memory
         ref = contribution.operator_states.get(identity(['worker-frontier', work.partition_id]))
         if ref is None or contribution.local_boundary_ref is None:
             raise DataflowError('INCOMPATIBLE_HISTORY', 'Source boundary lacks its original saved worker frontier')
-        value = read_json_artifact(self._store, ref, max_bytes=self._physical.bounds.max_state_bytes)
+        bounds = self._physical.bounds
+        held = owned_control_memory((self._physical, self._last_image, work, contribution, retained,
+            tuple((pending.request, pending.contributions, pending.inherited, pending.captured_events)
+                  for pending in self._pending.values())), maximum=bounds.max_resident_bytes, unique=True)
+        value = read_json_artifact(self._store, ref, max_bytes=bounds.max_state_bytes,
+                                  bounds=bounds, retained=held)
         usage = worker_frontier_source_window_usage(value, bounds=self._physical.bounds)
         cursors = {cursor.split_id: cursor for cursor in contribution.sources}
         # Frontier.splits records finished splits, not every assigned source.
@@ -522,7 +543,8 @@ class DataflowCheckpointCoordinator:
                         # The source remains completed after cold recovery.
                         # Its saved W is current material, not a current grant.
                         continue
-                usage = self._material_source_window_usage(work, contribution, origin)
+                usage = self._material_source_window_usage(work, contribution, origin,
+                    retained=(cut, contributions, events, completed, by_work, result))
             elif events is not None and work_id in events:
                 event = events[work_id]
                 _, capture = self._capture_event(event)

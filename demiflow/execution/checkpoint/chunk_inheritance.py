@@ -14,10 +14,10 @@ def read(coordinator, key, ref, *, maximum, retained):
     if type(ref) is not ArtifactRef or ref.media_type != WORK_COMPLETION_MEDIA or ref.size_bytes > maximum:
         _fail('material exceeds the original bounded completion carrier')
     from demiflow.execution.contracts.control_memory import owned_control_memory
-    from demiflow.execution.contracts.record_codec import _admit
+    from demiflow.execution.contracts.record_codec import admit_workspace
     held = owned_control_memory((coordinator._last_image, retained), maximum=bounds.max_resident_bytes)
     # Existing store fragments and their joined immutable carrier coexist.
-    _admit(held + 2 * ref.size_bytes + 256, bounds.max_resident_bytes, retained=held)
+    admit_workspace(2 * ref.size_bytes + 256, bounds, retained=held)
     raw = b''.join(coordinator._store.read(ref, max_bytes=maximum))
     value = decode_wire(raw, type_name='WorkCompletion', bounds=bounds,
                         resident_bytes=bounds.max_resident_bytes, retained=held)

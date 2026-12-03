@@ -187,6 +187,7 @@ class CommitCoordinator:
             self.artifacts.read(reference)
         # Even confirmed receipts are inspected, so corruption cannot turn into
         # a silently skipped source prefix.
+        verified_receipts = {}
         for sink_id, sink in sinks.items():
             self.run.check_stop()
             guard = getattr(self.journal, 'publication_guard', self.journal.execution_guard)
@@ -227,6 +228,7 @@ class CommitCoordinator:
                         from demiflow.execution.contracts.recovery_contract import UnresolvedCommit
                         raise UnresolvedCommit('Sink publication returned without matching inspect evidence')
                 receipt = validate_receipt(receipt, context, sink_id)
+                verified_receipts[sink_id] = receipt
                 if publication_db is None:
                     with self.journal.execution_guard(self.run.fence) as db:
                         self.journal.publish_receipt(db, context.commit_id, sink_id, receipt)
@@ -235,15 +237,10 @@ class CommitCoordinator:
             fault_point("after_sink_receipt", context.commit_id)
         # Every publication call has returned; only its removed private staging
         # registrations are eligible. Durable receipts and prepared data stay.
-        from demiflow.execution.outputs.object_sink import ObjectRowsSink
-        for sink in sinks.values():
-            participants = ([sink.rows, *sink.object_sinks.values()]
-                            if type(sink) is ObjectRowsSink else [sink])
-            for participant in participants:
-                marker = getattr(participant, '_marker', None)
-                if marker is not None:
-                    path = marker(context)
-                    self.run.release_temporaries([path.with_name(path.name + '.staging')])
+        from demiflow.execution.outputs.sinks import settle_publication_staging
+        for sink_id, sink in sinks.items():
+            settle_publication_staging(sink, prepared['sinks'][sink_id],
+                                       verified_receipts[sink_id], context)
         self.journal.confirm_commit(self.run.fence, context.commit_id,
             expected="prepared", status="data_committed")
         fault_point("after_data_committed", context.commit_id)

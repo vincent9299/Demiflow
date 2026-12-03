@@ -1,5 +1,5 @@
 """Finished work evidence is immutable and cannot impersonate another work/cut."""
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
+from demiflow.execution.contracts.dataflow import ExecutionConfig
 import json
 from dataclasses import replace
 
@@ -568,13 +568,15 @@ def test_live_resume_releases_prepared_candidate_holds_only_after_original_exit(
             raise RuntimeError('lost prepared publication response')
 
     with pytest.raises(RuntimeError, match='lost prepared publication response'):
-        with RunContext.start(tmp_path / 'run') as initial, _local_execution():
+        with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(workers=4,
+                partitions=16, batch_rows=8192, memory_bytes=256 * 1024 * 1024,
+                block_size=256)) as initial:
             ref = initial.ref
             with monkeypatch.context() as fault:
                 fault.setattr(native, 'fault_point', lose_publication_response)
                 collect()
 
-    with RunContext.resume(ref) as resumed, _local_execution():
+    with RunContext.resume(ref) as resumed:
         prior, = resumed.journal.execution_commits('action-1')
         assert prior['status'] == 'prepared'
         carrier = StateArtifacts(resumed).read(prior['prepared']['state']['dataflow-cut-v3'])

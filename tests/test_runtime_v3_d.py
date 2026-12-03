@@ -240,7 +240,7 @@ def runtime_services(action, physical, store, *, partition_ids=("p0", "p1")):
                                   restore_refs=(), bounds=physical.bounds)
     return RuntimeServices(store=store, journal=None, bounds=physical.bounds, assignment=assignment,
                            clock_ms=lambda: 0, check_stop=lambda: None, constants={}, programs={},
-                           host_source_domains=('host',))
+                           host_source_domains=('host',), host_store_domains=('host',))
 
 
 def make_adapter(action, physical, store):
