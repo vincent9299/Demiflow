@@ -2234,20 +2234,34 @@ class TerminalResult:
     write_receipts: Mapping[str, Mapping[str, Json]]
 
     def __post_init__(self):
-        _ident(self.kind, "TerminalResult.kind")
-        if self.rows is not None:
-            _int(self.rows, "TerminalResult.rows", maximum=CONTROL_INT_MAX)
-        object.__setattr__(self, "scalar", _json_scalar(self.scalar, "TerminalResult.scalar"))
-        _opt_ref(self.result_ref, "TerminalResult.result_ref")
-        _write_result(self.write_result, "TerminalResult.write_result")
-        _bool(self.complete, "TerminalResult.complete")
-        _enum(self.completion, "TerminalResult.completion", _COMPLETIONS)
-        if self.complete != (self.completion in {"source_exhausted", "terminal_satisfied"}):
-            raise _err("TerminalResult completion and complete disagree")
-        if self.kind in {"take", "take_all", "iter_rows", "iter_batches", "materialize", "run"}:
-            if self.scalar is not None or self.write_result is not None:
-                raise _err("Consumer actions do not return legacy scalar or write results")
-        object.__setattr__(self, "write_receipts", _result_write_receipts(self.write_receipts))
+        _enum(self.kind, "TerminalResult.kind", _ACTION_KINDS)
+        _terminal_result_facts(self)
+
+
+@dataclass(frozen=True)
+class _HistoricalTerminalResult(TerminalResult):
+    """Original result fields for reading only; absent from the wire whitelist."""
+    write_receipts: Mapping[str, Mapping[str, Json]] = field(default_factory=dict, init=False)
+
+    def __post_init__(self):
+        _terminal_result_facts(self)
+
+
+def _terminal_result_facts(value):
+    """Keep the original read checks without promoting old action kinds."""
+    _ident(value.kind, "TerminalResult.kind")
+    if value.rows is not None:
+        _int(value.rows, "TerminalResult.rows", maximum=CONTROL_INT_MAX)
+    object.__setattr__(value, "scalar", _json_scalar(value.scalar, "TerminalResult.scalar"))
+    _opt_ref(value.result_ref, "TerminalResult.result_ref")
+    _write_result(value.write_result, "TerminalResult.write_result")
+    _bool(value.complete, "TerminalResult.complete")
+    _enum(value.completion, "TerminalResult.completion", _COMPLETIONS)
+    if value.complete != (value.completion in {"source_exhausted", "terminal_satisfied"}):
+        raise _err("TerminalResult completion and complete disagree")
+    if value.kind in _ACTION_KINDS and (value.scalar is not None or value.write_result is not None):
+        raise _err("Consumer actions do not return legacy scalar or write results")
+    object.__setattr__(value, "write_receipts", _result_write_receipts(value.write_receipts))
 
 
 def _validate_result_write_receipts(value):

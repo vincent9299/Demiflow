@@ -1051,3 +1051,60 @@ def test_dependency_stream_rejects_malformed_nonfinite_tokens_and_incomplete_eof
         with pytest.raises(d.DataflowError, match='CORRUPT_ARTIFACT'):
             list(record_codec.iter_record_dependencies((raw[i:i + 1] for i in range(len(raw))),
                 bounds(), max_bytes=len(raw), max_rows=2))
+
+
+@pytest.mark.parametrize('kind', ['take', 'take_all', 'iter_rows', 'iter_batches', 'materialize', 'run'])
+def test_current_terminal_results_only_accept_consumer_facts(kind, monkeypatch):
+    value = make('TerminalResult', kind=kind)
+    raw = wire.encode_wire(value, type_name='TerminalResult', bounds=bounds())
+    assert json.loads(raw)['schema'] == 'demiflow.runtime_wire.v5'
+    assert type(wire.decode_wire(raw, type_name='TerminalResult', bounds=bounds())) is d.TerminalResult
+    payload = json.loads(raw)['payload']
+    for retired in ('count', 'schema', 'columns', 'write', 'unknown'):
+        with pytest.raises(d.DataflowError):
+            replace(value, kind=retired)
+        with pytest.raises(d.DataflowError):
+            wire.validate_dataflow_record(dict(payload, kind=retired), type_name='TerminalResult', bounds=bounds())
+    for field, invalid in (('scalar', 1), ('write_result', d.WriteResult(1, 0, 1, 'target', {}))):
+        with pytest.raises(d.DataflowError):
+            replace(value, **{field: invalid})
+    def forbidden(*args, **kwargs):
+        raise AssertionError('pure result validation constructed a DTO')
+    monkeypatch.setattr(wire, '_construct_payload', forbidden)
+    wire.validate_dataflow_record(payload, type_name='TerminalResult', bounds=bounds())
+
+
+@pytest.mark.parametrize('kind,scalar,write_result,complete,completion', [
+    ('count', 7, None, True, 'source_exhausted'),
+    ('schema', {'fields': ['a', 'b']}, None, True, 'source_exhausted'),
+    ('write', None, dict(written_rows=3, failed_rows=0, blocks_written=1, target='old-target', metadata={}),
+     True, 'source_exhausted'),
+    ('count', None, None, False, 'incomplete'),
+    ('take', None, None, False, 'cancelled'),
+])
+def test_historical_terminal_results_stay_readonly_and_cannot_be_reencoded(kind, scalar, write_result, complete, completion):
+    from dataclasses import FrozenInstanceError
+    payload = dict(kind=kind, rows=None, scalar=scalar, result_ref=None,
+                   write_result=write_result, complete=complete, completion=completion)
+    frame = dict(schema='demiflow.runtime_wire.v3', type='TerminalResult', payload=payload)
+    raw = json.dumps(frame, sort_keys=True, separators=(',', ':')).encode()
+    saved = bytes(raw)
+    old = wire.decode_wire(raw, type_name='TerminalResult', bounds=bounds())
+    assert isinstance(old, d.TerminalResult) and type(old) is not d.TerminalResult
+    assert (old.kind, old.rows, old.complete, old.completion) == (kind, None, complete, completion)
+    assert d.thaw_json(old.scalar) == scalar
+    if write_result is not None:
+        assert old.write_result.target == write_result['target']
+        assert old.write_result.written_rows == write_result['written_rows']
+    assert not old.write_receipts
+    with pytest.raises(FrozenInstanceError):
+        old.completion = 'source_exhausted'
+    with pytest.raises(TypeError):
+        old.write_receipts['new'] = {}
+    for operation in (wire.encode_wire, wire.validate_dataflow_record):
+        with pytest.raises(d.DataflowError, match='exact registered frozen DTO'):
+            operation(old, type_name='TerminalResult', bounds=bounds())
+    with pytest.raises(d.DataflowError, match='requires write_receipts'):
+        wire.validate_dataflow_record(payload, type_name='TerminalResult', bounds=bounds())
+    assert wire.decode_wire_document(frame, type_name='TerminalResult', bounds=bounds()) == old
+    assert raw == saved and json.loads(raw) == frame
