@@ -92,6 +92,7 @@ class ControlMailbox:
 
     def send(self, event):
         # Notifications share the bounded outbox but never wait for a journal RPC.
+        _wire_digest(event, 'WorkerEvent', self._bounds)
         deadline = time.monotonic() + self._bounds.timeout_ms / 1000
         with self._condition:
             while not self._room(event):

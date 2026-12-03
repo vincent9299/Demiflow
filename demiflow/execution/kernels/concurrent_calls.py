@@ -158,6 +158,11 @@ class ConcurrentCalls:
     """
     def __init__(self, count, *, check_stop, byte_limit=None, output_reserve=0,
                  execution_slots=None, occurrence_id=None, ordered=False, snapshot_pending=False):
+        if (type(count) is not int or not 0 < count < 2**63
+                or type(ordered) is not bool or type(snapshot_pending) is not bool
+                or byte_limit is not None and (type(byte_limit) is not int or not 0 < byte_limit < 2**63)
+                or type(output_reserve) is not int or not 0 <= output_reserve < 2**63):
+            raise DataflowError('INVALID_CONTRACT', 'Invalid bounded invocation configuration')
         self.count = count
         self.snapshot_pending = snapshot_pending
         self.check_stop = check_stop
@@ -174,6 +179,7 @@ class ConcurrentCalls:
         self._business_active = set()
         self._restoring = False
         self._deferred_restore = None
+        self._input_closed = False
         self.slots = deque(range(count))
         self.jobs = deque()
         self.stop = threading.Event()
@@ -227,9 +233,23 @@ class ConcurrentCalls:
                         primary.add_note('Business iterator close also failed: ' + str(exc))
 
     def _charge(self, input):
-        return input.encoded_bytes + self.output_reserve if self.byte_limit is not None else 0
+        from ..contracts.dataflow import Record
+        if isinstance(input, Record):
+            records = (input,)
+        elif type(input) is tuple and input and all(isinstance(row, Record) for row in input):
+            records = input
+        else:
+            raise DataflowError('INVALID_CONTRACT', 'Invocation input must be a Record or nonempty Record tuple')
+        if any(type(row.encoded_bytes) is not int or not 0 <= row.encoded_bytes < 2**63 for row in records):
+            raise DataflowError('INVALID_CONTRACT', 'Invocation input has invalid encoded bytes')
+        size = sum(row.encoded_bytes for row in records)
+        if size + self.output_reserve >= 2**63:
+            raise DataflowError('BUDGET_EXCEEDED', 'Invocation input exceeds the bounded byte range')
+        return size + self.output_reserve if self.byte_limit is not None else 0
 
     def submit(self, compute, *, scope, input=None):
+        if self._input_closed or self.stop.is_set():
+            raise DataflowError('INVALID_CONTRACT', 'Invocation input is closed')
         charge = self._charge(input)
         if self.byte_limit is not None and charge > self.byte_limit:
             raise DataflowError('BUDGET_EXCEEDED', 'call input exceeds the sealed worker call window')
@@ -425,12 +445,21 @@ class ConcurrentCalls:
     def snapshot(self):
         # Only the business thread changes membership/delivery counters. Futures
         # may finish concurrently, but their unconsumed results stay in queues.
-        saved = [{'slot': slot, **metadata} for slot, _, _, metadata in self.jobs]
-        return saved + ([] if self._deferred_restore is None else self._deferred_restore[0])
+        def image(slot, metadata):
+            saved = {'slot': slot, 'input': metadata['input'], 'scope': metadata['scope'],
+                     'emitted': metadata['emitted']}
+            if 'ordinal' in metadata:
+                saved['ordinal'] = metadata['ordinal']
+            return saved
+        saved = [image(slot, metadata) for slot, _, _, metadata in self.jobs]
+        if self._deferred_restore is not None:
+            saved.extend(image(item['slot'], item) for item in self._deferred_restore[0])
+        return saved
 
     def restore(self, images, *, slots, compute, defer=False):
         from ..contracts.dataflow import Record
-        if self.jobs or not isinstance(images, list) or not isinstance(slots, list):
+        if (self.pending or self._input_closed or self.stop.is_set()
+                or not isinstance(images, list) or not isinstance(slots, list)):
             raise DataflowError('INCOMPATIBLE_HISTORY', 'Invalid invocation snapshot')
         occupied = []
         for item in images:
@@ -438,7 +467,7 @@ class ConcurrentCalls:
                     {'slot', 'input', 'scope', 'emitted', 'ordinal'}):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Invalid pending invocation')
             slot, scope, emitted, input = (item[k] for k in ('slot', 'scope', 'emitted', 'input'))
-            if (type(slot) is not int or type(emitted) is not int or emitted < 0
+            if (type(slot) is not int or type(emitted) is not int or not 0 <= emitted < 2**63
                     or type(scope) is not str or len(scope) != 64
                     or any(c not in '0123456789abcdef' for c in scope)
                     or not (isinstance(input, Record) or type(input) is tuple
@@ -450,9 +479,12 @@ class ConcurrentCalls:
         if (any(type(slot) is not int for slot in slots)
                 or sorted(slots + occupied) != list(range(self.count))):
             raise DataflowError('INCOMPATIBLE_HISTORY', 'Invocation slot membership differs')
-        if self.byte_limit is not None and (any(not isinstance(item['input'], Record) for item in images)
-                or sum(self._charge(item['input']) for item in images) > self.byte_limit):
-            raise DataflowError('CORRUPT_ARTIFACT', 'pending call inputs exceed their sealed worker window')
+        try:
+            charge = sum(self._charge(item['input']) for item in images)
+        except DataflowError as error:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Invalid pending invocation byte charge') from error
+        if self.byte_limit is not None and charge > self.byte_limit:
+            raise DataflowError('BUDGET_EXCEEDED', 'pending call inputs exceed their sealed worker window')
         self.slots = deque(slots)
         if defer and images:
             self._deferred_restore = (list(images), compute)
@@ -462,6 +494,14 @@ class ConcurrentCalls:
             for item in images:
                 self._launch(item['slot'], lambda slot, input=item['input']: compute(slot, input),
                              input=item['input'], scope=item['scope'], emitted=item['emitted'], ordinal=item.get('ordinal'))
+        except BaseException as error:
+            # Retire only jobs whose real futures have exited. A launched call
+            # that cannot stop immediately remains owned for normal cleanup.
+            try:
+                self.close(timeout=0)
+            except BaseException as cleanup:
+                error.add_note('Invocation restore cleanup remains pending: ' + str(cleanup))
+            raise
         finally:
             self._restoring = False
         self._activate_controlled()
@@ -494,7 +534,7 @@ class ConcurrentCalls:
             self._activate_controlled()
             available = False
             jobs = tuple(self.jobs)
-            if self.execution_slots is not None and self.ordered:
+            if self.ordered:
                 jobs = jobs[:1]
             for job in jobs:
                 slot, output, future, metadata = job
@@ -526,6 +566,8 @@ class ConcurrentCalls:
                         raise DataflowError('BUDGET_EXCEEDED',
                             f'a call returned a {size}-byte row; its window reserved {charge} bytes '
                             f'for its input and declared output')
+                if metadata['emitted'] == 2**63 - 1:
+                    raise DataflowError('BUDGET_EXCEEDED', 'Invocation output frontier exhausted its bounded range')
                 emitted += 1
                 metadata['emitted'] += 1
                 # The job, not whichever input happens to drive poll(), owns
@@ -541,7 +583,16 @@ class ConcurrentCalls:
                 time.sleep(.005)
 
     def finish(self):
-        while self.jobs:
+        self._input_closed = True
+        yield from self.drain()
+
+    def drain(self):
+        """Wait at a task-owner barrier without declaring input EOI."""
+        if self._deferred_restore is not None:
+            # The original runner must reserve restored output growth before
+            # activation. EOF cannot bypass that admission or discard inputs.
+            raise DataflowError('CAPACITY_PENDING', 'Restored invocations await their original admission', retryable=True)
+        while self.pending:
             yield from self.poll(wait_for=True, max_records=1)
 
     def close(self, *, timeout):

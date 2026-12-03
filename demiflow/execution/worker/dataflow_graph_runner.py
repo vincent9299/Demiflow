@@ -724,8 +724,13 @@ class WorkerGraphRunner:
                     or (payload.get('work_id'), payload.get('assignment_epoch')) != (work.work_id, epoch)
                     or not self._step_lock.acquire(blocking=False)):
                 return False
-            self._idle_sent = False
         try:
+            # The input window may have changed after the optimistic check
+            # above. Recheck while owning the same lock as the business step,
+            # before accepting any body or changing activity bookkeeping.
+            if not self.input_ready(edge.consumer, edge.input_port):
+                return False
+            self._idle_sent = False
             # Copy the receiver's original context, including resource and
             # paid-call views. Inheriting the producer context would charge
             # and bind this callback to the wrong physical/work owner.

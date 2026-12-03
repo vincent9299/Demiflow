@@ -354,8 +354,16 @@ class WorkerRuntime:
         executor.receive(dict(receipt, kind='receipt'))
 
     def receive(self, command):
-        if self.assignment is None or self.state != 'ACTIVATED':
+        cleanup = command.get('kind') in {
+            'ack', 'receipt', 'work_completion_accepted', 'source_chunk_accepted',
+            'source_chunk_consumed', 'share_reclaim', 'retire_transport_peer',
+            'finish_transport_probe', 'checkpoint_storage_resume', 'checkpoint_frontier',
+        }
+        if (self.assignment is None
+                or self.state != 'ACTIVATED' and not (self.state == 'DRAINING' and cleanup)):
             raise DataflowError("FENCED", "business command before physical assignment")
+        if self.state == 'DRAINING' and self._v3_executor is None:
+            raise DataflowError('FENCED', 'Cleanup requires its original physical executor')
         if command.get('kind') == 'assign_work':
             self.admit_business_input(now_ms=int(time.time() * 1000))
         return self._v3_ensure_executor().receive(command)

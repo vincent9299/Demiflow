@@ -1255,7 +1255,7 @@ class OperatorKernel:
                     # The old serial task path rotated its owner only after the
                     # previous callback ended. A controlled one-slot queue must
                     # preserve that boundary before advancing task provenance.
-                    yield from self._emit(self._calls.finish())
+                    yield from self._emit(self._calls.drain())
                 record = self._task_record(record)
             if self._calls is None:
                 yield from self._emit(preserve_block(invoke_unary(self._spec, record,

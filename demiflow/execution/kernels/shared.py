@@ -90,10 +90,10 @@ class SharedActor:
         view._stopping = self.base._stopping
         return view
 
-    def release(self, occurrence):
+    def release(self, occurrence, *, deadline=None):
         self.active.discard(occurrence)
         if not self.active and self.base is not None:
-            self.base.close()
+            self.base.close(deadline=deadline)
 
     def restoring(self, occurrence, state):
         if occurrence in self.restored or not isinstance(state, Mapping):
