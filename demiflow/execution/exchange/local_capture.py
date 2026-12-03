@@ -95,10 +95,27 @@ def persist_completed_chunk_boundary(completion, *, cut, work, physical, store, 
             plan_revision=cut.plan_revision, inputs=[], outputs=[], pending_inputs=[],
             state_digests={}, bounds=bounds, prefix=prefix, chunk_progress=saved_progress(state, bounds=bounds))
         raw = encode_local_boundary(local, bounds=bounds)
+        if len(raw) > min(bounds.max_state_bytes, bounds.max_control_bytes):
+            raise DataflowError('BUDGET_EXCEEDED', 'Completed boundary exceeds its original metadata allowance')
         check_stop()
         ref = _put_verified(store, raw, media_type=LOCAL_BOUNDARY_MEDIA_V3)
         check_stop()
         return ref, decode_local_boundary(raw, bounds=bounds), boundary_digest
+    except BaseException as failure:
+        # A Future retains its exception after the saver thread exits. Inactive
+        # codec/callback frames must not retain borrowed native rows through
+        # that traceback. Preserve error chains and source locations while
+        # clearing their finished frame locals; actual cleanup still runs below.
+        import traceback
+        pending, seen = [failure], set()
+        while pending:
+            error = pending.pop()
+            if id(error) in seen:
+                continue
+            seen.add(id(error))
+            traceback.clear_frames(error.__traceback__)
+            pending.extend(value for value in (error.__cause__, error.__context__) if value is not None)
+        raise
     finally:
         if hold is not None:
             hold.close()
@@ -147,6 +164,7 @@ def _save_completed_records(records, *, rows, logical_bytes, store, bounds, part
             if close is not None:
                 close()
         finally:
+            iterator = records = None
             blocks.close()
 
 

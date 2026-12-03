@@ -166,3 +166,24 @@ def test_save_failure_keeps_purpose_and_original_body_until_real_reader_exit(tmp
         assert not args['transport']._borrows
         assert producer.retained_bytes > 0
         assert args['store'].checkpoint_context()['bounds'] == args['bounds']
+
+
+@pytest.mark.parametrize('failure', ['frame_bound', 'frame_callback'])
+def test_failed_future_traceback_does_not_keep_an_extra_borrow_after_saver_exit(tmp_path, failure):
+    from concurrent.futures import ThreadPoolExecutor
+    with original(tmp_path, format='buffer_views') as (done, args, producer, parent, service):
+        if failure == 'frame_bound':
+            args['maximum_frame_bytes'] = 0
+        else:
+            call = args['frame_call']
+            def frame_call(function, *a, **kw):
+                if function.__name__ == 'frame_parts':
+                    raise DataflowError('BUDGET_EXCEEDED', 'actual original physical window')
+                return call(function, *a, **kw)
+            args['frame_call'] = frame_call
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(persist_completed_chunk_boundary, done, **args)
+        assert isinstance(result.exception(), DataflowError)
+        args['transport'].drain_releases()
+        assert not args['transport']._borrows
+        assert producer.retained_bytes > 0
