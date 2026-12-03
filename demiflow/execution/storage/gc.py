@@ -441,7 +441,13 @@ class _Trace:
     def add(self, value, *, role='material'):
         if role not in ('material', 'evidence'):
             raise UnprovenGC('Unknown artifact dependency role')
-        ref = value if type(value) is ArtifactRef else ArtifactRef(**value)
+        if type(value) is ArtifactRef:
+            ref = value
+        else:
+            from collections.abc import Mapping
+            if not isinstance(value, Mapping) or set(value) != _REF_FIELDS:
+                raise UnprovenGC('Artifact dependency requires its original closed reference')
+            ref = ArtifactRef(**value)
         key = (ref.store_id, ref.key, ref.media_type)
         if ref.key != ref.digest:
             raise UnprovenGC('Unrecognized artifact key domain')
@@ -595,6 +601,11 @@ class _Trace:
                       'demiflow.runtime_wire.v5', 'demiflow.runtime_wire.v6'):
             from demiflow.execution.contracts.dataflow_codec import decode_wire_document
             name = value.get('type')
+            if name in ('WorkerAssignment', 'DataflowGraph', 'PhysicalDataflow'):
+                from demiflow.execution.contracts.dataflow_codec import wire_artifact_roots
+                for ref in wire_artifact_roots(value, type_name=name, bounds=self.bounds):
+                    self.add(ref)
+                return
             # The wire decoder validates the full original frame and fields.
             decoded = decode_wire_document(value, type_name=name, bounds=self.bounds)
             if name == 'RecoveryImage':
@@ -611,11 +622,7 @@ class _Trace:
             if name == 'WorkCompletion':
                 self._work_completion_roots(decoded)
                 return
-            # Only the explicitly listed older wire carriers retain the
-            # conservative history reader, after their own complete decoder.
-            if name not in ('WorkerAssignment', 'DataflowGraph', 'PhysicalDataflow'):
-                raise UnprovenGC('Wire carrier has no declared material roots')
-            return self._legacy_value(value['payload'], depth, store_id=store_id)
+            raise UnprovenGC('Wire carrier has no declared material roots')
         if schema in ('demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6'):
             from demiflow.execution.contracts.worker_frontier import worker_frontier_roots
             for ref in worker_frontier_roots(value, bounds=self.bounds):
@@ -851,7 +858,14 @@ class _Trace:
             canonical = False
         if not canonical:
             raise UnprovenGC('Channel evidence is not an original canonical document')
-        for ref in channel_material_refs(carrier, media_type=media_type):
+        if media_type == 'application/vnd.demiflow.completed_boundary.v1':
+            from ..exchange.dataflow_channels import completed_boundary_material_refs
+            refs = completed_boundary_material_refs(carrier, bounds=self.bounds)
+        elif media_type in ('application/vnd.demiflow.segment.v3', 'application/vnd.demiflow.seal.v3'):
+            refs = channel_material_refs(carrier, media_type=media_type, bounds=self.bounds)
+        else:
+            refs = channel_material_refs(carrier, media_type=media_type)
+        for ref in refs:
             self.add(ref)
 
     def output_material(self, raw, *, store, ref):
@@ -1014,7 +1028,9 @@ class _Trace:
                                'application/vnd.demiflow.channel_completion.v4', STATE_MEDIA_TYPE,
                                'application/vnd.demiflow.channel_state.v4',
                                'application/vnd.demiflow.channel_state.v5',
-                               'application/vnd.demiflow.channel_state.v6'):
+                               'application/vnd.demiflow.channel_state.v6',
+                               'application/vnd.demiflow.segment.v3', 'application/vnd.demiflow.seal.v3',
+                               'application/vnd.demiflow.completed_boundary.v1'):
                     self.channel_evidence(self.read_control_material(store, ref), media_type=media)
                 elif media == PACK_MEDIA:
                     self.check(ref.size_bytes)
