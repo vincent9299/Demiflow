@@ -128,8 +128,10 @@ class CaptureRound:
             self.registrations[key] = registration
         self.registered.add(anchor)
         for key, ref in completed.items():
-            if type(ref) is not ArtifactRef:
-                self.inline_completed[key] = ref
+            if type(ref) is not ArtifactRef or self.chunk and members[key].chunk is None:
+                # A durable source EOF descriptor does not save its live W
+                # bodies. The same registered driver saver still owns them.
+                self.inline_completed[key] = e._pending_completions[key]['completion']
                 continue
             value = e._checkpoint.contribute_completion(self.cut.cut_id, ref)
             e._contributions[value.participant_id] = value
@@ -159,7 +161,7 @@ class CaptureRound:
             ref = decode_checkpoint_completed(event, bounds=e._bounds)
             if item['ref'] != ref:
                 raise DataflowError('FENCED', 'Unused capture differs from original adopted work completion')
-            if type(ref) is str:
+            if type(ref) is str or self.chunk and e._works[work_id].chunk is None:
                 if work_id not in self.saver_requests:
                     request = e._checkpoint.bind_completed_capture(event, completion=item['completion'])
                     self.saver_requests[work_id] = request
