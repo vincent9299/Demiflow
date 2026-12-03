@@ -938,6 +938,12 @@ class RunContext:
                 if self.journal.incomplete_execution():
                     raise RecoveryContractError('Run has unconfirmed actions, outputs, state or source ACKs')
 
+            def check_final_state():
+                # Unknown or deferred optional collection does not replace
+                # either mandatory gate, including in an asynchronous drain.
+                cleanup('Run stop check also failed', self.check_stop)
+                cleanup('Run completion check also failed', check_complete)
+
             def finish_material_gc():
                 from demiflow.execution.storage.gc import finish_run_gc
                 finish_run_gc(self)
@@ -968,20 +974,29 @@ class RunContext:
                     if not cleanup('Request share retirement also failed', close_request_shares):
                         return
                 gc_finished = cleanup('Run GC also failed', finish_material_gc)
+                if not gc_finished:
+                    check_final_state()
+                    return
                 result = getattr(self, '_published_gc_result', None)
                 if result and result.get('blocked'):
-                    remember('Run GC remains pending', RecoveryContractError(
-                        'Run GC remains pending: ' + str(result['blocked'])))
+                    try:
+                        deferred = (result.get('deferred') is True
+                                    and not self.journal.pending_dataflow_gc())
+                    except BaseException as error:
+                        remember('Run GC deferral verification also failed', error)
+                        check_final_state()
+                        return
+                    if not deferred:
+                        check_final_state()
+                        remember('Run GC remains pending', RecoveryContractError(
+                            'Run GC remains pending: ' + str(result['blocked'])))
+                        return
+                if not cleanup('Run orphan cleanup also failed',
+                               lambda: self.journal.clean_orphans(self.fence)):
+                    check_final_state()
                     return
-                orphans_finished = False
-                if gc_finished:
-                    orphans_finished = cleanup('Run orphan cleanup also failed',
-                                               lambda: self.journal.clean_orphans(self.fence))
-                # Check both gates even when an earlier error already prevents
-                # success. An asynchronous drain must not skip either check.
-                cleanup('Run stop check also failed', self.check_stop)
-                cleanup('Run completion check also failed', check_complete)
-                if gc_finished and orphans_finished and not cleanup('Run host connection closure also failed',
+                check_final_state()
+                if not cleanup('Run host connection closure also failed',
                         lambda: self._exit_worker_host_scope(confirmed=True)):
                     return
                 if not self.external_control:

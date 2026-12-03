@@ -124,6 +124,55 @@ def test_failed_host_confirmation_never_starts_material_gc(tmp_path, monkeypatch
     assert run.journal.execution_status()['status'] != 'succeeded'
 
 
+@pytest.mark.parametrize('phase', ['collection', 'orphan_cleanup'])
+def test_unknown_material_cleanup_retains_original_owner(tmp_path, monkeypatch, phase):
+    from demiflow.execution.journal.run_reader import read_maintenance_owner
+    from demiflow.execution.storage import gc
+
+    def unknown(*args):
+        raise RuntimeError('original material cleanup unknown')
+
+    with pytest.raises(RuntimeError, match='original material cleanup unknown'):
+        with RunContext.start(tmp_path / 'run') as run:
+            if phase == 'collection':
+                monkeypatch.setattr(gc, 'finish_run_gc', unknown)
+            else:
+                monkeypatch.setattr(run.journal, 'clean_orphans', unknown)
+    assert read_maintenance_owner(run.journal, run.fence)
+    assert run.journal.execution_status()['status'] != 'succeeded'
+    assert run._lease is None and not run.active
+
+
+def test_optional_gc_deferral_does_not_release_an_original_pending_intent(tmp_path):
+    import time
+    from demiflow.execution.journal.run_reader import gc_object_page, read_maintenance_owner
+    from demiflow.execution.storage.gc import defer_run_gc
+    from demiflow.execution.storage.lease import exclusive_access, protocol_identity
+    from test_runtime_v3_artifact_accounting import consumed, store_fixture
+
+    with store_fixture(tmp_path) as (run, store, port):
+        ref = store.put(iter((b'pending original collection',)), max_bytes=64,
+                        media_type='application/octet-stream')
+        before = consumed(run)
+        store.close()
+        candidate, = gc_object_page(run.journal, after=('', ''))
+        path = store._object_path(ref)
+        stat = path.stat()
+        with exclusive_access(store.root, protocol_identity(store.root)):
+            run.journal.prepare_dataflow_gc(run.fence, store_id=ref.store_id,
+                digest=ref.digest, size=ref.size_bytes, charge_id=candidate['charge_id'],
+                inode=(stat.st_dev, stat.st_ino))
+        assert run.journal.pending_dataflow_gc()
+        defer_run_gc(run, port._bounds)
+        run.deadline = time.time() + 3
+    assert run._published_gc_result['deferred'] is True
+    assert run.journal.pending_dataflow_gc()
+    assert read_maintenance_owner(run.journal, run.fence)
+    assert path.read_bytes() == b'pending original collection'
+    assert consumed(run) == before
+    assert run.journal.execution_status()['status'] != 'succeeded'
+
+
 def test_failed_wait_keeps_following_the_actual_live_owner(tmp_path, monkeypatch):
     release = threading.Event()
     waiting_failed = threading.Event()
