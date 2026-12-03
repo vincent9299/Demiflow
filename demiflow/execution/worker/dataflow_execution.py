@@ -219,8 +219,22 @@ class DataflowWorkerExecutor:
 
     def _event(self, kind, *, payload=None, payload_ref=None, operation_id=None, work_binding=None):
         from demiflow.execution.contracts import dataflow as df
+        # A delayed saver/release event belongs to its captured original work.
+        # Absence never means "whatever work is bound at send time".
+        if work_binding is None:
+            work, epoch = None, None
+        elif type(work_binding) is tuple and len(work_binding) == 2:
+            work, epoch = work_binding
+        else:
+            raise _dataflow_error('INVALID_CONTRACT', 'Event requires its original immutable work binding')
+        physical = kind in {'ready', 'closed'}
+        if work is None:
+            if epoch is not None or not (physical or kind == 'failure'):
+                raise _dataflow_error('INVALID_CONTRACT', 'Business event lacks its original work binding')
+        elif (physical or type(work) is not df.PartitionWork
+                or type(epoch) is not int or not 0 < epoch < 2**63):
+            raise _dataflow_error('INVALID_CONTRACT', 'Event has an invalid original work binding')
         ident = self._identity()
-        work, epoch = (self._work_binding if work_binding is None else work_binding) or (None, None)
         chunk_event = (kind == 'chunk_ready' or work is not None and work.chunk is not None
                        and kind in {'work_finished', 'work_released'})
         inline_completion = kind == 'checkpoint_completed' and payload is not None and 'completion_digest' in payload
