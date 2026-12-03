@@ -819,6 +819,7 @@ def _whole_stage(name, count, replicas):
         resident_bytes=1024, profile=SimpleNamespace(requests={'memory_bytes': 1024}))
 
 
+
 def _source_window_driver(authority, action):
     from test_module_07_source_window import assigned
     from demiflow.execution.action_driver.control_residency import DriverControlResidency, _RETAINED_FIELDS
@@ -1747,20 +1748,23 @@ def test_cancel_reconciles_only_exited_driver_cut_and_stops_remaining_owners(wri
 
 
 @pytest.mark.parametrize('notice_first', [False, True])
-def test_natural_inline_capture_waits_for_both_original_facts_before_driver_save(monkeypatch, notice_first):
+@pytest.mark.parametrize('source_ref', [False, True])
+def test_natural_completion_waits_for_both_original_facts_before_driver_save(monkeypatch, notice_first, source_ref):
     from demiflow.execution.action_driver import checkpoint_capture
+    from demiflow.execution.contracts.dataflow import ArtifactRef
     capture = object.__new__(checkpoint_capture.CaptureRound)
     work_id, digest = 'a' * 64, 'b' * 64
+    ref = ArtifactRef(digest, 1, 'store', 'completion', 'application/json') if source_ref else digest
     original = SimpleNamespace(cut_id='cut', handoff_completions={})
     completion = SimpleNamespace(work_id=work_id)
-    derived = SimpleNamespace(cut_id='cut', handoff_completions={work_id: completion})
+    derived = SimpleNamespace(cut_id='cut', handoff_completions={work_id: ref if source_ref else completion})
     registration = SimpleNamespace(capture_id='capture', request=original)
     event = SimpleNamespace(kind='checkpoint_completed', work_id=work_id, allocation_id='allocation',
-        payload={'cut_id': 'cut', 'capture_id': 'capture', 'completion_digest': digest})
+        payload={'cut_id': 'cut', 'capture_id': 'capture'})
     # The new v6 closed codec belongs to16. This focused driver test consumes
     # its agreed decoded identity; the actualwire test lives with that owner.
     monkeypatch.setattr(checkpoint_capture, 'decode_checkpoint_completed',
-                        lambda event, **kwargs: event.payload['completion_digest'])
+                        lambda event, **kwargs: ref)
     calls = []
 
     def bind(notice, *, completion):
@@ -1778,12 +1782,13 @@ def test_natural_inline_capture_waits_for_both_original_facts_before_driver_save
         return True
 
     def acknowledge(notice, *, completion_ref):
-        assert notice is event and completion_ref == digest and work_id in capture.saved
+        assert notice is event and completion_ref == ref and work_id in capture.saved
         assert execution._completed_save is None
         calls.append('ack')
 
     execution = SimpleNamespace(_cancelled=False, _publication_stopping=False, _bounds=None,
         _pending_completions={}, _contributions={}, _completed_save=None,
+        _works={work_id: SimpleNamespace(chunk=None if source_ref else object())},
         _checkpoint=SimpleNamespace(bind_completed_capture=bind), _start_completed_save=save,
         _endpoints={'allocation': SimpleNamespace(acknowledge_completed_capture=acknowledge)},
         _send_completion_accepted=lambda key: calls.append('accepted'))
@@ -1797,10 +1802,10 @@ def test_natural_inline_capture_waits_for_both_original_facts_before_driver_save
     if notice_first:
         capture.observe(event)
     else:
-        execution._pending_completions[work_id] = {'ref': digest, 'completion': completion}
+        execution._pending_completions[work_id] = {'ref': ref, 'completion': completion}
         capture.advance()
     assert calls == [] and not capture.saved
-    execution._pending_completions[work_id] = {'ref': digest, 'completion': completion}
+    execution._pending_completions[work_id] = {'ref': ref, 'completion': completion}
     capture.observe(event)
     capture.advance()
     assert calls == ['bind', 'save'] and not capture.released
@@ -1810,3 +1815,107 @@ def test_natural_inline_capture_waits_for_both_original_facts_before_driver_save
     assert calls == ['bind', 'save', 'ack', 'accepted'] and capture.all_released
     capture.observe(event)
     assert calls == ['bind', 'save', 'ack', 'accepted']
+
+
+@pytest.mark.parametrize('consumption_head', [(0, 0), (0, 1)])
+def test_source_save_demand_keeps_ready_chunks_at_or_after_consumption_head(tmp_path, consumption_head):
+    from dataclasses import replace
+    from demiflow.execution.action_driver.chunk_domains import capture_frontiers
+    from demiflow.execution.exchange.local_capture import completed_source_chunks
+    from test_module_11_source_completion import original_source_bodies
+    with original_source_bodies(tmp_path) as (done, args, chunks, producer, parent, service):
+        original, = args['cut'].chunk_frontiers.values()
+        state = dict(next_delivery=consumption_head, source_cursors={done.sources[0].split_id: done.sources[0]},
+            ready={(w.chunk.split_ordinal, w.chunk.chunk_ordinal): dict(work=w)
+                   for w in original.ready_work}, completed={}, retained={}, finished=False,
+            head_output_rows=0, released_position=(0, 0))
+        frontiers = capture_frontiers(SimpleNamespace(_chunk_domains={original.domain_id: state}))
+        request = replace(args['cut'], chunk_frontiers=frontiers)
+        selected = completed_source_chunks(done, **dict({key: args[key] for key in
+            ('work', 'physical', 'store', 'bounds', 'frame_call', 'deadline_ms')}, cut=request))
+        assert selected == tuple(chunks)
+        assert not args['transport']._borrows
+        assert all(chunk.input_ref.peer['key'] in producer._buffers for chunk in selected)
+
+
+@pytest.mark.parametrize('bind_fails', [False, True])
+def test_original_driver_source_saver_binds_live_w_and_keeps_same_store(tmp_path, bind_fails):
+    from demiflow.execution.action_driver.control_residency import DriverControlResidency
+    from demiflow.execution.scheduler.control_budget import ControlBudget
+    from demiflow.execution.contracts.local_boundary import decode_local_boundary
+    from demiflow.execution.contracts.dataflow import ArtifactRef, thaw_json
+    from demiflow.execution.contracts.dataflow_codec import decode_wire_document
+    from test_module_11_source_completion import original_source_bodies, original_source
+    from test_checkpoint_capture_registration import _amounts
+    with original_source_bodies(tmp_path) as (done, args, chunks, producer, parent, service):
+        execution = object.__new__(driver.DataflowExecution)
+        execution._completed_save = execution._publication_future = None
+        execution._cancelled = execution._publication_stopping = False
+        execution._physical, execution._bounds = args['physical'], args['bounds']
+        execution._graph = original_source()[-1]['graph']
+        execution._cut = args['cut']
+        execution._checkpoint_deadline = time.monotonic() + 5
+        execution._pending_completions = {done.work_id: dict(completion=done, hold_released=False)}
+        execution._controller_transport = args['transport']
+        residency = object.__new__(DriverControlResidency)
+        residency.budget = ControlBudget(capacity_bytes=args['bounds'].max_control_bytes, completion_bytes=1024)
+        residency._serial, residency.action_id, residency._auxiliary = 0, done.action_id, {}
+        execution._control_residency = residency
+        calls, adopted = [], []
+        def original_store(capture_id, *, completion):
+            assert capture_id == 'source-capture' and completion is done
+            return args['store']
+        def bind(publisher, receiver, *, deadline_ms):
+            assert publisher == producer.endpoint and receiver == args['transport'].endpoint
+            assert 0 < deadline_ms <= 5000 and execution._completed_save is None
+            calls.append(publisher)
+            if bind_fails:
+                raise OSError('original source publisher unavailable')
+        def adopt(capture_id, completion, *, boundary_ref):
+            assert capture_id == 'source-capture' and completion is done
+            assert execution._completed_save is None and residency._auxiliary
+            adopted.append(boundary_ref)
+            return boundary_ref
+        execution._bind_transport = bind
+        execution._checkpoint = SimpleNamespace(completed_capture_store=original_store,
+            contribute_completed_boundary=adopt)
+        execution._capture_round = SimpleNamespace(completed_saved=lambda key, value:
+            calls.append((key, value)))
+        registration = SimpleNamespace(capture_id='source-capture', request=args['cut'])
+        charge = _amounts(service._journal)[0]
+        if bind_fails:
+            with pytest.raises(OSError, match='original source publisher unavailable'):
+                execution._start_completed_save(registration, done)
+            assert execution._completed_save is None and not residency._auxiliary and not adopted
+        else:
+            assert execution._start_completed_save(registration, done)
+            slot = execution._completed_save
+            slot['thread'].join(5)
+            assert not slot['thread'].is_alive() and not slot['hold'].released
+            execution._poll_completed_save()
+            assert slot['hold'].released and not residency._auxiliary
+            local = decode_local_boundary(b''.join(args['store'].read(adopted[0],
+                max_bytes=args['bounds'].max_state_bytes)), bounds=args['bounds'])
+            retained = [decode_wire_document(thaw_json(item), type_name='WorkChunk', bounds=args['bounds'])
+                        for item in local['chunk_state']['retained_chunks']]
+            assert len(retained) == len(chunks) == 2
+            assert all(type(chunk.input_ref) is ArtifactRef and parent.inspect(chunk.input_ref) for chunk in retained)
+            assert [(c.start_cursor, c.end_cursor, c.row_count) for c in retained] == [
+                (c.start_cursor, c.end_cursor, c.row_count) for c in chunks]
+            assert local['chunk_state']['completed_digest'] is None
+            assert calls[-1] == (done.work_id, adopted[0])
+        assert _amounts(service._journal)[0] == charge
+        args['transport'].drain_releases()
+        assert not args['transport']._borrows
+        assert all(chunk.input_ref.peer['key'] in producer._buffers for chunk in chunks)
+
+
+def test_builtin_source_registers_original_run_authority_without_object_controls(tmp_path):
+    from test_checkpoint_work_window import prepared
+    with prepared(tmp_path, data.range(3), options={'max_active_workers': 1, 'worker_mode': 'thread'}) as ex:
+        assert ex._graph.sources and not any('control_declaration_id' in node.kernel.configuration
+                                             for node in ex._graph.nodes)
+        authority = ex._action.context.get_execution_shares(bounds=ex._bounds)
+        assert ex.services.execution_shares is authority
+        assert authority._actions[ex._action.action_id][:2] == (ex._graph, ex._physical)
+        assert not authority._source_works and not ex._endpoints

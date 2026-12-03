@@ -1065,7 +1065,7 @@ class DataflowExecution:
         live_policy = replace(physical.policy, native_limits=self._native_limits,
                               max_active_workers=self._active_worker_limit)
         self._services = replace(self._services, bounds=self._bounds, policy=live_policy)
-        if any('control_declaration_id' in node.kernel.configuration for node in graph.nodes):
+        if graph.sources or any('control_declaration_id' in node.kernel.configuration for node in graph.nodes):
             execution_shares = self._action.context.get_execution_shares(bounds=self._bounds)
             execution_shares.register_action(self._action.action_id, graph, physical)
             self._services = replace(self._services, execution_shares=execution_shares)
@@ -3569,18 +3569,18 @@ class DataflowExecution:
         work = cut.work_specs[completion.work_id]
         item = self._pending_completions.get(work.work_id)
         if (item is None or item['completion'] is not completion or item['hold_released']
-                or self._capture_round is None or cut.cut_id != self._cut.cut_id
-                or work.chunk is None):
+                or self._capture_round is None or cut.cut_id != self._cut.cut_id):
             raise DataflowError('FENCED', 'Completed saver lost its original retained completion')
-        policy = self._physical.chunk_policies[work.chunk.domain_id]
-        windows = checkpoint_work_windows(self._graph, self._physical.stages,
-            exchanges=self._physical.exchanges, splits=self._physical.splits,
-            policy=self._physical.policy, bounds=self._physical.bounds, chunk_policy=policy)
-        if policy.handoff_mode != 'memory_incremental' or windows is None or work.stage_id not in windows:
-            raise DataflowError('FENCED', 'Completed saver lacks its sealed complete-work window')
-        window = windows[work.stage_id]
-        rows = window.admission_units * max(sum(value.rows for value in entry.outputs)
-                                           for entry in window.entries.values())
+        if work.chunk is not None:
+            policy = self._physical.chunk_policies[work.chunk.domain_id]
+            windows = checkpoint_work_windows(self._graph, self._physical.stages,
+                exchanges=self._physical.exchanges, splits=self._physical.splits,
+                policy=self._physical.policy, bounds=self._physical.bounds, chunk_policy=policy)
+            if policy.handoff_mode != 'memory_incremental' or windows is None or work.stage_id not in windows:
+                raise DataflowError('FENCED', 'Completed saver lacks its sealed complete-work window')
+            window = windows[work.stage_id]
+            rows = window.admission_units * max(sum(value.rows for value in entry.outputs)
+                                               for entry in window.entries.values())
         frame = _closed_row_sizes(bounds=self._physical.bounds, policy=self._physical.policy,
             **_row_shape_options(self._graph, self._physical.exchanges))[0]
         maximum = self._control_residency.budget.capacities['control']
@@ -3591,6 +3591,30 @@ class DataflowExecution:
         self._control_residency._auxiliary[id(hold)] = hold
         try:
             store = self._checkpoint.completed_capture_store(registration.capture_id, completion=completion)
+            memory = ControlDecode(hold)
+            if work.chunk is None:
+                from ..exchange.local_capture import completed_source_chunks
+
+                def frame_call(function, *args, **kwargs):
+                    _startup_remaining(self._checkpoint_deadline)
+                    result = memory.frame_call(function, *args, **kwargs)
+                    _startup_remaining(self._checkpoint_deadline)
+                    return result
+
+                # The source EOF descriptor proves progress, not custody of W.
+                # Authenticate the frozen original demand before binding its
+                # publishers; only this candidate's original store is available.
+                demand = completed_source_chunks(completion, cut=cut, work=work,
+                    physical=self._physical, store=store, bounds=self._bounds,
+                    frame_call=frame_call, deadline_ms=_startup_remaining(self._checkpoint_deadline))
+                _startup_remaining(self._checkpoint_deadline)
+                rows = sum(chunk.row_count for chunk in demand)
+                for chunk in demand:
+                    if type(chunk.input_ref) is TransferBlock:
+                        self._bind_transport(endpoint_from_document(chunk.input_ref.peer['producer']),
+                            self._controller_transport.endpoint,
+                            deadline_ms=_startup_remaining(self._checkpoint_deadline))
+                del demand
             for output in completion.channels.values():
                 root = output['root_ref']
                 if type(root) is TransferBlock:
@@ -3599,7 +3623,7 @@ class DataflowExecution:
                         deadline_ms=_startup_remaining(self._checkpoint_deadline))
             slot = dict(cut=cut, completion=completion, work=work, store=store,
                 registration=registration, round=self._capture_round, hold=hold,
-                memory=ControlDecode(hold), maximum_frame_bytes=rows * frame,
+                memory=memory, maximum_frame_bytes=rows * frame,
                 deadline=self._checkpoint_deadline, future=Future(), thread=None)
             context = copy_context()
 
