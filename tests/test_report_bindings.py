@@ -85,7 +85,7 @@ def test_plans_the_adapter_does_not_touch_bind_in_node_order(context):
     compiled = corpus.lower_case('report/chain', context)[0]
     assert [binding['occurrence_id'] for binding in compiled.report_bindings] == [
         node.occurrence_id for node in compiled.graph.nodes]
-    assert [binding['mode'] for binding in compiled.report_bindings].count('reuse') >= 1
+    assert {binding['mode'] for binding in compiled.report_bindings} == {'execute'}
 
 
 def test_what_stays_uncovered_and_why(context):
@@ -96,4 +96,4 @@ def test_what_stays_uncovered_and_why(context):
                if node.occurrence_id not in {binding['occurrence_id'] for binding in compiled.report_bindings}]
     assert unbound == ['items']
     compiled = corpus.lower_case('report/chain_terminal_unbound', context)[0]
-    assert len(compiled.report_bindings) == len(compiled.graph.nodes) - 1     # no observation for the action itself
+    assert len(compiled.report_bindings) == len(compiled.graph.nodes) - 1     # no admitted action binding
