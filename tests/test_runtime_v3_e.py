@@ -132,9 +132,18 @@ def make_sealed(physical):
                                _ref('bridge'), (), physical.constants_ref)
 
 
+def make_host(physical, *, name='local', cpu_millis=8000, memory_bytes=1 << 30):
+    stores = {physical.policy.store_id, physical.constants_ref.store_id, 'store-1'}
+    stores.update(ref.store_id for stage in physical.stages for ref in stage.kernel_refs)
+    return dto.HostDescriptor(name, physical.policy.provider, 'test-runtime', tuple(sorted(stores)),
+        {'cpu_millis': cpu_millis, 'memory_bytes': memory_bytes}, ('cpu-map', 'stream'),
+        source_domains=tuple(sorted({split.required_domain for split in physical.splits})))
+
+
 def new_scheduler(**kwargs):
     physical = make_physical()
-    return S.DataflowScheduler(physical, resources=ResourceObservations(**kwargs), sealed=make_sealed(physical))
+    return S.DataflowScheduler(physical, action_id='fixture', resources=ResourceObservations(**kwargs), sealed=make_sealed(physical),
+                               hosts=(make_host(physical),))
 
 
 def make_work(*, stage_id='stage-0', partition_id='p0', resident=16, op=None):
@@ -142,13 +151,14 @@ def make_work(*, stage_id='stage-0', partition_id='p0', resident=16, op=None):
 
 
 def make_logical_work(partition_id='p0', *, stage_id='stage-0', resident=16):
-    work = dto.PartitionWork('demiflow.partition_work.v1', identity((stage_id, partition_id)),
+    from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
+    work = dto.PartitionWork('demiflow.partition_work.v1', compute_whole_work_id('fixture', 0, stage_id, partition_id),
                              stage_id, partition_id, (), ())
     return dto.ReadyWork(work=work, resident_bytes=resident)
 
 
 def place(scheduler, work):
-    return scheduler.place(work, prepare=scheduler._resources.prepare)
+    return scheduler.place(work, prepare=scheduler._resources.prepare, deadline_ms=1000)
 
 
 def test_e001(tmp_path, monkeypatch):
@@ -267,9 +277,9 @@ def test_e008(tmp_path):
 def test_e009():
     scheduler = new_scheduler()
     assert scheduler.scope_id == 'df-'+identity('plan') and not scheduler.leases
-    with pytest.raises(DataflowError): S.DataflowScheduler(object(), resources=ResourceObservations())
-    with pytest.raises(DataflowError): S.DataflowScheduler(make_physical(), resources=None)
-    with pytest.raises(DataflowError): S.DataflowScheduler(make_physical(duplicate=True), resources=ResourceObservations())
+    with pytest.raises(DataflowError): S.DataflowScheduler(object(), action_id='fixture', resources=ResourceObservations())
+    with pytest.raises(DataflowError): S.DataflowScheduler(make_physical(), action_id='fixture', resources=None)
+    with pytest.raises(DataflowError): S.DataflowScheduler(make_physical(duplicate=True), action_id='fixture', resources=ResourceObservations())
 
 
 def test_e010():
@@ -451,13 +461,13 @@ def test_group_placement_reserves_publication_and_checks_each_host():
     physical = make_physical()
     stage = replace(physical.stages[0], replica_target=2, replica_max=2)
     physical = replace(physical, stages=(stage,))
-    hosts = tuple(NS(host_id=name, logical_resources={'cpu_millis': 2000, 'memory_bytes': 512})
+    hosts = tuple(make_host(physical, name=name, cpu_millis=2000, memory_bytes=512)
                   for name in ('one', 'two'))
-    scheduler = S.DataflowScheduler(physical, resources=ResourceObservations(), hosts=hosts,
+    scheduler = S.DataflowScheduler(physical, action_id='fixture', resources=ResourceObservations(), hosts=hosts,
                                     publication_reservation=NS(reserved=lambda stages: 128))
     work = make_work(resident=400)
     too_big = replace(stage, profile=ResourceProfile(requests={'cpu_millis': 3000, 'memory_bytes': 16}))
-    oversized = S.DataflowScheduler(replace(physical, stages=(too_big,)),
+    oversized = S.DataflowScheduler(replace(physical, stages=(too_big,)), action_id='fixture',
         resources=ResourceObservations(), hosts=hosts,
         publication_reservation=NS(reserved=lambda stages: 128))
     with pytest.raises(DataflowError, match='No verified host'):
@@ -475,9 +485,9 @@ def test_two_live_leases_rotate_through_eight_sealed_work_bindings():
     partitions = tuple(f'p{i}' for i in range(8))
     stage = replace(physical.stages[0], partitions=partitions, replica_target=2, replica_max=2)
     physical = replace(physical, stages=(stage,), policy=replace(physical.policy, max_active_workers=2))
-    host = NS(host_id='machine', logical_resources={'cpu_millis': 2000, 'memory_bytes': 512})
+    host = make_host(physical, name='machine', cpu_millis=2000, memory_bytes=512)
     resources = ResourceObservations()
-    scheduler = S.DataflowScheduler(physical, resources=resources, hosts=(host,), sealed=make_sealed(physical))
+    scheduler = S.DataflowScheduler(physical, action_id='fixture', resources=resources, hosts=(host,), sealed=make_sealed(physical))
     works = tuple(make_logical_work(partition) for partition in partitions)
     previous = {}
 

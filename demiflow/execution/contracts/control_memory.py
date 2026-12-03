@@ -195,7 +195,9 @@ def owned_control_memory(value, *, maximum, unique=False, retained_only=False):
     from .dataflow_codec import _WIRE_TYPES
     from demiflow.resources.contracts import ResourceProfile
     from .request_budget import RequestBudgetDeclaration
-    allowed = {entry[0] for entry in _WIRE_TYPES.values()} | {ResourceProfile, RequestBudgetDeclaration}
+    from .dataflow import ExternalContent
+    from demiflow.secrets import Secret
+    allowed = {entry[0] for entry in _WIRE_TYPES.values()} | {ResourceProfile, RequestBudgetDeclaration, ExternalContent, Secret}
     nodes = 0
     if type(unique) is not bool:
         raise ValueError('Control residency mode must be explicit')

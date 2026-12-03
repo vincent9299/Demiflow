@@ -152,7 +152,7 @@ def _source_accept(ex, entry):
         work_id=work_id, assignment_epoch=epoch,
         chunk_ref=asdict(ref) if type(ref) is ArtifactRef else None,
         chunk_wire=(None if type(ref) is ArtifactRef else dict(schema='demiflow.runtime_wire.v6',
-                    type='WorkChunk', payload=_project_payload(chunk, 'WorkChunk'))),
+                    type='WorkChunk', payload=_project_payload(chunk, 'WorkChunk', bounds=ex._bounds))),
         transfer_operation_id=entry['source_transfer'])
     endpoint.send_business(command)
     endpoint.flush_business()
@@ -345,7 +345,7 @@ def advance(ex, domain_id):
         if ex._cut is not None or ex._checkpoint_requested or ex._stopping:
             break
         frontiers = capture_frontiers(ex)
-        choice = ex._scheduler.choose(now_ms=int(time.monotonic() * 1000), chunk_frontiers=frontiers)
+        choice = ex._scheduler.choose(now_ms=ex._services.clock_ms(), chunk_frontiers=frontiers)
         if choice.work is None:
             break
         ready, work = choice.work, choice.work.work
@@ -403,7 +403,7 @@ def advance(ex, domain_id):
             raw = b''.join(ex._store.read(ref, max_bytes=ex._bounds.max_control_bytes))
             manifest = json.loads(raw) if port is None else port.decode(raw)
             ex._terminal.append_publication(dict(work_id=value.work_id,
-                chunk=_project_payload(value.chunk, 'WorkChunk'), manifest=manifest),
+                chunk=_project_payload(value.chunk, 'WorkChunk', bounds=ex._bounds), manifest=manifest),
                 work=entry['work'], action_id=ex._action.action_id, sink_id=sink_id,
                 start_row=state['head_output_rows'])
     state['finished'] = (state['source_closed'] and state['next_delivery'][0] == len(

@@ -731,6 +731,8 @@ def _describe(run_id, value):
     result['observations'] = [dict(item, run_id=run_id,
                                   completeness='incomplete' if state['status'] in TERMINAL and item['state'] in {'pending', 'running'} else 'recorded')
                               for item in value.get('observations', [])]
+    if 'observation_diagnostics' in value:
+        result['observation_diagnostics'] = value['observation_diagnostics']
     if state['status'] in ACTIVE:
         result['supervisor_alive'] = process_matches(state.get('supervisor'))
     return result

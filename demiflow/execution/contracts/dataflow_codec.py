@@ -50,7 +50,8 @@ from .transport import TransportEndpoint, TransferBlock
 from .execution_shares import (ExecutionGrant, ExecutionShareRequest, ExecutionShareReturn,
     ExecutionDemand, ExecutionShareReclaim, ExecutionShareWakeup)
 from .request_shares import (QuotaGrant, ShareWait, RequestIdentity, RequestShareRequest,
-    RequestShareReturn, RequestShareReclaim, RequestShareWakeup)
+    RequestShareReturn, RequestShareReclaim, RequestShareWakeup, RateLimit, QuotaLimit, QuotaRule,
+    RequestResourceDeclaration, RequestPolicyDeclaration, RequestBindings)
 
 WIRE_SCHEMA = "demiflow.runtime_wire.v3"
 
@@ -166,9 +167,29 @@ _SHARE_SEQUENCE = ('share_sequence',)
 _SHARE_HOLDER = ('share_holder',)
 _SHARE_WIRE_TYPES = frozenset(('ExecutionGrant', 'QuotaGrant', 'ShareWait', 'RequestIdentity',
     'ExecutionShareRequest', 'ExecutionShareReturn', 'RequestShareRequest', 'RequestShareReturn',
-    'ExecutionDemand', 'ExecutionShareReclaim', 'ExecutionShareWakeup', 'RequestShareReclaim', 'RequestShareWakeup'))
+    'ExecutionDemand', 'ExecutionShareReclaim', 'ExecutionShareWakeup', 'RequestShareReclaim', 'RequestShareWakeup', 'RateLimit', 'QuotaLimit', 'QuotaRule',
+    'RequestResourceDeclaration', 'RequestPolicyDeclaration', 'RequestBindings'))
 
 _WIRE_TYPES = {
+    'RateLimit': (RateLimit, (('starts', _i(1, maximum=CONTROL_INT_MAX)), ('period_s', ('rate_period',)))),
+    'QuotaLimit': (QuotaLimit, (('concurrency', _oi(1, maximum=CONTROL_INT_MAX)), ('rate', _odto('RateLimit')))),
+    'QuotaRule': (QuotaRule, (('selector', ('share_strmap',)), ('limit', _dto('QuotaLimit')))),
+    'RequestResourceDeclaration': (RequestResourceDeclaration, (
+        ('kind', _e({'account', 'egress', 'target', 'replica', 'pool'})), ('quota_identity', _t(128)),
+        ('limit', _odto('QuotaLimit')), ('credential_ref', ('opt_secret',)),
+        ('credential_header', _t(128)), ('credential_prefix', ('blank_text', 128)),
+        ('proxy', ('request_proxy',)), ('endpoint', _ot(2048)), ('origins', ('request_origins',)),
+        ('egress_identity_kind', _OI), ('members', ('share_idents',)), ('member_kind', _OI),
+        ('allowed_pairs', ('share_pairs',)))),
+    'RequestPolicyDeclaration': (RequestPolicyDeclaration, (
+        ('quotas', ('share_dtomap', 'QuotaRule')), ('accounts', ('share_idents',)),
+        ('egresses', ('share_idents',)), ('services', ('share_idents',)),
+        ('allowed_pairs', ('share_pairs',)), ('adaptive', ('share_adaptive',)),
+        ('scope', ('request_scope',)), ('namespace', _SHARE_IDENT))),
+    'RequestBindings': (RequestBindings, (
+        ('policies', ('share_dtomap', 'RequestPolicyDeclaration')),
+        ('resources', ('share_dtomap', 'RequestResourceDeclaration')),
+        ('member_pools', ('share_membership',)))),
     'ExecutionDemand': (ExecutionDemand, (
         ('quota_epoch', _i(1, maximum=CONTROL_INT_MAX)), ('declaration_id', _SHARE_IDENT),
         ('revision', _i(1, maximum=CONTROL_INT_MAX)),
@@ -562,6 +583,10 @@ def _validate_field(value, spec, label, *, wire_schema=None):
             _check_ident(key, label + ' key')
             _validate_payload(item, spec[1], wire_schema=wire_schema)
         return
+    if kind in ('rate_period', 'opt_secret', 'blank_text', 'request_proxy', 'request_origins',
+                'share_pairs', 'share_adaptive', 'request_scope', 'share_strmap', 'share_dtomap', 'share_membership'):
+        _validate_request_field(value, spec, label, wire_schema=wire_schema)
+        return
     if kind in ('share_ident', 'opt_share_ident', 'share_sequence', 'share_holder',
                 'share_period', 'share_target', 'share_idents', 'share_imap'):
         from .request_shares import _identifier, _period, request_operation_sequence, request_origin
@@ -687,6 +712,57 @@ def _validate_field(value, spec, label, *, wire_schema=None):
             _validate_reservation(value, label)
     else:
         raise _err("unknown wire field kind " + kind)
+
+
+def _validate_request_field(value, spec, label, *, wire_schema=None):
+    from .request_shares import _identifier, _period, _finite_number, _validate_proxy, request_origin
+    kind = spec[0]
+    if kind == 'rate_period':
+        _period(value)
+    elif kind == 'opt_secret':
+        if value is not None and (type(value) is not dict or set(value) != {'secret_env'}
+                or type(value['secret_env']) is not str
+                or re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*', value['secret_env']) is None):
+            raise _err(label + ' requires an explicit environment secret reference')
+    elif kind == 'blank_text':
+        if type(value) is not str or len(value) > spec[1]:
+            raise _err(label + ' requires bounded text')
+    elif kind == 'request_proxy':
+        if value is not None:
+            if type(value) is dict:
+                _validate_request_field(value, ('opt_secret',), label)
+            else:
+                _validate_proxy(value)
+    elif kind == 'request_origins':
+        _validate_list(value, label, lambda item, _: request_origin(item))
+        origins = {request_origin(item) for item in value}
+        if len(origins) != len(value):
+            raise _err(label + ' contains duplicate origins')
+    elif kind == 'share_pairs':
+        if value is not None:
+            _validate_list(value, label, lambda item, name: _validate_field(item, _SHARE_HOLDER, name))
+            if len({tuple(item) for item in value}) != len(value):
+                raise _err(label + ' contains duplicate pairs')
+    elif kind == 'request_scope':
+        if value == 'shared':
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Request quotas support only run authority')
+        if type(value) is not str or value != 'run':
+            raise _err(label + ' requires run scope')
+    elif kind in ('share_adaptive', 'share_strmap', 'share_dtomap', 'share_membership'):
+        if kind == 'share_adaptive' and value is None:
+            return
+        if type(value) is not dict:
+            raise _err(label + ' must be an object')
+        for key, item in value.items():
+            _identifier(key)
+            if kind == 'share_adaptive':
+                _finite_number(item)
+            elif kind == 'share_strmap':
+                _identifier(item)
+            elif kind == 'share_membership':
+                _validate_field(item, ('share_idents',), label)
+            else:
+                _validate_payload(item, spec[1], wire_schema=wire_schema)
 
 
 def _validate_list(value, label, check):
@@ -1021,13 +1097,18 @@ def _cross_record(p):
 
 
 def _cross_transportendpoint(payload):
-    from .transport import endpoint_from_document
-    endpoint_from_document(payload)
+    from .transport import _validate_endpoint_fields
+    _validate_endpoint_fields(payload)
 
 
 def _cross_transferblock(payload):
-    TransferBlock(**dict(payload, artifact=None if payload['artifact'] is None
-                         else ArtifactRef(**payload['artifact'])))
+    if (payload['row_count'] == 0) != (payload['encoded_bytes'] == 0):
+        raise _err('Transfer logical row/byte counts are inconsistent')
+    if (payload['artifact'] is None) == (payload['peer'] is None):
+        raise _err('Transfer requires exactly one artifact or peer')
+    if payload['peer'] is not None:
+        from .transport import _validate_peer_locator_document
+        _validate_peer_locator_document(payload['peer'], row_count=payload['row_count'])
 
 
 def _cross_transport_assignment(payload):
@@ -1323,6 +1404,88 @@ def _cross_request_return(payload):
         raise _err('Request return must release an actual quota dimension')
 
 
+def _cross_quota_limit(payload):
+    if payload['concurrency'] is None and payload['rate'] is None:
+        raise _err('Quota limit needs at least one finite dimension')
+
+
+def _cross_quota_rule(payload):
+    from .request_shares import _RESOURCE_KINDS
+    if not payload['selector'] or not payload['selector'].keys() <= _RESOURCE_KINDS:
+        raise _err('Quota selector has no roles or an unknown role')
+
+
+def _request_resource_identity(payload):
+    from .request_shares import _identifier
+    value = payload['quota_identity']
+    if payload['kind'] != 'egress' or payload['egress_identity_kind'] == 'entry':
+        _identifier(value)
+        return value
+    if payload['egress_identity_kind'] != 'ip' or '%' in value:
+        raise _err('Egress requires a stable IP or entry identity')
+    import ipaddress
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError as exc:
+        raise _err('Egress IP identity is not a valid address') from exc
+    return str(getattr(address, 'ipv4_mapped', None) or address)
+
+
+def _cross_request_resource(p):
+    from .request_shares import _RESERVED_HEADERS, _POOL_MEMBER_KINDS, request_origin
+    kind = p['kind']
+    _request_resource_identity(p)
+    if kind != 'egress' and (p['proxy'] is not None or p['egress_identity_kind'] is not None):
+        raise _err('Only an egress can declare a proxy or identity kind')
+    header, prefix = p['credential_header'], p['credential_prefix']
+    if kind != 'account':
+        if p['credential_ref'] is not None or header != 'Authorization' or prefix != 'Bearer ':
+            raise _err('Only an account can declare credential fields')
+    elif (re.fullmatch(r"[!#$%&'+*.^_0-9a-zA-Z|~\-]{1,128}", header) is None
+            or header.lower() in _RESERVED_HEADERS or any(not 32 <= ord(c) <= 126 for c in prefix)):
+        raise _err('Invalid or reserved request credential header')
+    if p['origins'] and kind not in ('account', 'target'):
+        raise _err('Only account and target declarations accept origins')
+    if (kind == 'target' or p['credential_ref'] is not None) and not p['origins']:
+        raise _err('Request target or credential requires explicit origins')
+    if kind == 'replica':
+        request_origin(p['endpoint'], endpoint=True)
+    elif p['endpoint'] is not None:
+        raise _err('Only a service replica can declare an endpoint')
+    if kind != 'pool':
+        if p['members'] or p['member_kind'] is not None or p['allowed_pairs'] is not None:
+            raise _err('Only a request pool can declare members or pairs')
+    elif not p['members'] or p['member_kind'] not in _POOL_MEMBER_KINDS:
+        raise _err('Request pool requires nonempty same-kind members')
+    elif p['allowed_pairs'] is not None and p['member_kind'] == 'replica':
+        raise _err('A replica pool cannot configure account/egress pairs')
+
+
+def _cross_request_bindings(payload):
+    resources = payload['resources']
+    pools = {}
+    for pool_id, pool in resources.items():
+        if pool['kind'] != 'pool':
+            continue
+        for member_id in pool['members']:
+            member = resources.get(member_id)
+            if member is None or member['kind'] != pool['member_kind']:
+                raise _err('Request pool references an unknown or wrong-kind member')
+            key = member['kind'], _request_resource_identity(member)
+            pools.setdefault(key, set()).add(pool_id)
+    expected = {name: sorted(related) for name, item in resources.items()
+                if (related := pools.get((item['kind'], _request_resource_identity(item))))}
+    if {name: sorted(items) for name, items in payload['member_pools'].items()} != expected:
+        raise _err('Request bindings omit or alter the exact member pool index')
+
+
+def _check_request_declaration_budget(payload, bounds):
+    count = len(payload['policies']) + len(payload['resources'])
+    count += sum(len(policy['quotas']) for policy in payload['policies'].values())
+    if count > bounds.max_nodes:
+        raise _budget_err('Request declarations exceed their control bound')
+
+
 def _cross_share_reclaim(payload):
     dimensions = payload['dimensions']
     if (not dimensions or set(dimensions) - {'concurrency', 'rate'}
@@ -1331,6 +1494,10 @@ def _cross_share_reclaim(payload):
 
 
 _CROSS_VALIDATORS = {
+    'QuotaLimit': _cross_quota_limit,
+    'QuotaRule': _cross_quota_rule,
+    'RequestResourceDeclaration': _cross_request_resource,
+    'RequestBindings': _cross_request_bindings,
     'ExecutionShareReclaim': _cross_share_reclaim,
     'RequestShareReclaim': _cross_share_reclaim,
     'SourceCursor': _cross_sourcecursor,
@@ -1364,6 +1531,17 @@ _CROSS_VALIDATORS = {
 
 def _construct_field(value, spec, label):
     kind = spec[0]
+    if kind in ('opt_secret', 'request_proxy'):
+        if type(value) is dict:
+            from demiflow.secrets import Secret
+            return Secret(value['secret_env'])
+        return value
+    if kind == 'share_dtomap':
+        return {key: _construct_payload(item, spec[1]) for key, item in value.items()}
+    if kind == 'share_pairs':
+        return None if value is None else tuple(tuple(item) for item in value)
+    if kind == 'request_origins':
+        return tuple(value)
     if kind == 'union':
         return _construct_payload(value['payload'], value['type'])
     if kind == 'unions':
@@ -1435,6 +1613,17 @@ def _construct_payload(payload, type_name):
 
 def _project_field(value, spec):
     kind = spec[0]
+    if kind in ('opt_secret', 'request_proxy'):
+        from demiflow.secrets import Secret
+        return {'secret_env': value.env} if type(value) is Secret else value
+    if kind == 'share_dtomap':
+        return {key: _project_payload(item, spec[1]) for key, item in value.items()}
+    if kind == 'share_pairs':
+        return None if value is None else [list(item) for item in value]
+    if kind in ('share_membership', 'share_adaptive', 'share_strmap'):
+        return _thaw_json(value)
+    if kind == 'request_origins':
+        return list(value)
     if kind == 'union':
         name = type(value).__name__
         if name not in spec[1] or type(value) is not _WIRE_TYPES[name][0]:
@@ -1623,6 +1812,8 @@ def validate_dataflow_record(value, *, type_name: str, bounds: Bounds) -> None:
     frame = {"schema": _frame_schema(type_name, payload), "type": type_name, "payload": payload}
     _measure_document(frame, bounds)
     _validate_payload(payload, type_name)
+    if type_name == 'RequestBindings':
+        _check_request_declaration_budget(payload, bounds)
 
 
 def encode_wire(value: object, *, type_name: str, bounds: Bounds) -> bytes:
@@ -1635,6 +1826,8 @@ def encode_wire(value: object, *, type_name: str, bounds: Bounds) -> bytes:
     frame = {"schema": _frame_schema(type_name, payload), "type": type_name, "payload": payload}
     size = _measure_document(frame, bounds)
     _validate_payload(payload, type_name)
+    if type_name == 'RequestBindings':
+        _check_request_declaration_budget(payload, bounds)
     raw = json.dumps(
         frame, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
     ).encode("utf-8")
@@ -1774,6 +1967,8 @@ def decode_wire_document(frame: dict, *, type_name: str, bounds: Bounds) -> obje
         raise DataflowError('INCOMPATIBLE_HISTORY', 'Historical physical plans are read-only projections')
     _measure_document(frame, bounds)
     _validate_payload(payload, type_name)
+    if type_name == 'RequestBindings':
+        _check_request_declaration_budget(payload, bounds)
     return _construct_payload(payload, type_name)
 
 
@@ -1836,6 +2031,8 @@ def decode_wire(raw: bytes, *, type_name: str, bounds: Bounds, resident_bytes=No
     if state[1] > bounds.max_control_bytes:
         raise _budget_err("wire frame exceeds control byte budget")
     _validate_payload(payload, type_name)
+    if type_name == 'RequestBindings':
+        _check_request_declaration_budget(payload, bounds)
     # Every field/cross-field rule has already run on the closed payload;
     # constructors retain all DTO invariants and freeze nested values. Projecting
     # this new DTO merely rebuilds the same validated document a second time.
@@ -2242,6 +2439,35 @@ def encode_artifact_reference(ref):
     if ref is None:
         return None
     return artifact_reference_fields(ref)
+
+def encode_record_material_reference(ref):
+    """Project one already validated material descriptor without inspecting it."""
+    from .dataflow import ExternalContent
+    if type(ref) is ArtifactRef:
+        return artifact_reference_fields(ref)
+    if type(ref) is not ExternalContent:
+        raise _err('Unknown record material reference type')
+    domain = {field.name: _thaw_json(getattr(ref.domain, field.name))
+              for field in dataclasses.fields(DomainProof)}
+    return {'kind': ref.kind, 'provider': ref.provider, 'store_id': ref.store_id,
+            'object_ref': dict(ref.object_ref), 'size_bytes': ref.size_bytes,
+            'domain': domain, 'retention': ref.retention}
+
+
+def decode_record_material_reference(value):
+    """Construct only a closed value; trusted provider checks remain external."""
+    from .dataflow import ExternalContent
+    if type(value) is not dict:
+        raise _err('Record material reference must be a closed object')
+    if set(value) == {'digest', 'size_bytes', 'store_id', 'key', 'media_type'}:
+        return decode_artifact_reference(value)
+    if set(value) != {'kind', 'provider', 'store_id', 'object_ref', 'size_bytes', 'domain', 'retention'}:
+        raise _err('External material fields are not closed')
+    domain = value['domain']
+    if type(domain) is not dict or set(domain) != {field.name for field in dataclasses.fields(DomainProof)}:
+        raise _err('External material requires its complete original DomainProof')
+    return ExternalContent(**dict(value, domain=DomainProof(**domain)))
+
 
 def validate_control_payload(event: WorkerEvent, bounds: "Bounds") -> None:
     """Validate the complete control frame, including references and envelope."""

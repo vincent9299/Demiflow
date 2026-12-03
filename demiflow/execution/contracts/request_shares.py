@@ -6,6 +6,7 @@ import ipaddress
 import math
 import re
 from types import MappingProxyType
+from typing import Protocol
 from urllib.parse import urlsplit
 
 from demiflow.secrets import Secret
@@ -521,6 +522,38 @@ class RequestShareReclaim:
         if not dimensions or set(dimensions) - {'concurrency', 'rate'} or self.control_kind != 'request':
             raise _invalid('Invalid request share reclaim dimensions')
         object.__setattr__(self, 'dimensions', tuple(sorted(dimensions)))
+
+
+class RequestAccess(Protocol):
+    """Original current-work callbacks borrowed by the one physical sender.
+
+    This port carries authentication scope, not a transferable credential.
+    It has no wire or checkpoint representation.
+    """
+
+    def check_active(self) -> None: ...
+    def acquire(self, command: RequestShareRequest) -> tuple[QuotaGrant, ...] | ShareWait: ...
+    def release(self, command: RequestShareReturn) -> None: ...
+
+
+class RequestControl(Protocol):
+    """Local admission backed by the existing run authority and physical sender.
+
+    The route is the original identity plus its exact applicable quota map.
+    Deadlines are process-local monotonic values; permits remain opaque tokens
+    owned by that sender until the actual HTTP operation has closed.
+    """
+
+    async def wait_ready(self, access: RequestAccess,
+                         route: tuple[RequestIdentity, Mapping[str, QuotaLimit]],
+                         deadline: float) -> None: ...
+    def try_start(self, access: RequestAccess,
+                  route: tuple[RequestIdentity, Mapping[str, QuotaLimit]],
+                  deadline: float) -> object | None: ...
+    def local_closed(self, permit: object) -> None: ...
+    def reclaim(self, notice: RequestShareReclaim) -> None: ...
+    def attach(self, *, desired_concurrency: int = 1) -> None: ...
+    async def detach(self) -> None: ...
 
 
 def request_control_value(value):

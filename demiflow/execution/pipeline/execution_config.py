@@ -26,6 +26,14 @@ _DURABLE_FIELDS = frozenset(('schema', 'worker_host_ref', 'workers', 'partitions
 from demiflow.execution.contracts.diagnostics import diagnostic_selection as _diagnostic_selection
 
 
+def host_native_limits(limits):
+    """Native query's unchanged slice of the already admitted host ceilings."""
+    return dict(memory_bytes=limits['memory_bytes'], max_rss_bytes=limits['max_rss_bytes'] // 2,
+                max_scratch_bytes=limits['max_scratch_bytes'], max_row_bytes=limits['max_row_bytes'],
+                batch_rows=limits['batch_rows'], threads=2, partitions=1,
+                timeout_s=min(3600, limits['timeout_s']), admission_timeout_s=limits['admission_timeout_s'])
+
+
 def _positive(name, value):
     if type(value) is not int:
         raise TypeError(f'{name} must be an integer')

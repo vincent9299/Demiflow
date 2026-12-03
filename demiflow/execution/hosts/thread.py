@@ -17,9 +17,10 @@ from demiflow.execution.worker.runtime import validate_worker_launch
 
 class _ThreadUnit:
     def __init__(self, launch, *, spec_hash, envelope, context=None):
+        from demiflow.resources.contracts import decode_allocation_envelope
         self.launch = launch
         self.spec_hash = spec_hash
-        self.envelope = envelope
+        self.envelope = decode_allocation_envelope(envelope)
         self.host = None
         self.ready = Future()
         self.commands = Queue(maxsize=launch['dataflow_v3']['bounds']['max_pending_events'])
@@ -98,13 +99,9 @@ class _ThreadUnit:
         if self._close_future is not None:
             try:
                 self._close_future.result(timeout=max(0, deadline-time.monotonic()))
-            except TimeoutError:
-                if not self._close_future.done():
-                    return False
-                self.cleanup_error = self._close_future.exception()
-                self._close_future = None
-                return False
             except BaseException as exc:
+                if isinstance(exc, TimeoutError) and not self._close_future.done():
+                    return False
                 self.cleanup_error = exc
                 # A failed hook is not an exit proof. Once every original
                 # owned thread really exits, the control shell may also exit;
@@ -115,7 +112,6 @@ class _ThreadUnit:
                     if thread is not threading.current_thread():
                         thread.join(timeout=max(0, deadline-time.monotonic()))
                 if any(thread.is_alive() for thread in owned):
-                    self._close_future = None
                     return False
             else:
                 self.cleanup_error = None
@@ -142,8 +138,10 @@ class DataflowThreadConnector:
 
     def stage(self, allocation_id, launch_spec):
         validate_worker_launch(launch_spec)
-        if allocation_id in self._staged and self._staged[allocation_id] != launch_spec:
-            raise DataflowError('FENCED', 'thread allocation launch changed')
+        if allocation_id in self._staged:
+            if self._staged[allocation_id] != launch_spec:
+                raise DataflowError('FENCED', 'thread allocation launch changed')
+            return
         self._staged[allocation_id] = launch_spec
         context = Context()
         # Preserve business ContextVars without transporting driver authorities.
@@ -157,6 +155,9 @@ class DataflowThreadConnector:
 
     def start(self, allocation_id, *, spec_hash, envelope):
         if allocation_id in self.units:
+            original = self.units[allocation_id]
+            if original.spec_hash != spec_hash or original.envelope != envelope:
+                raise DataflowError('FENCED', 'thread allocation resources changed after start')
             return
         self.units[allocation_id] = _ThreadUnit(self._staged[allocation_id],
                                               spec_hash=spec_hash, envelope=envelope, context=self._contexts[allocation_id])
@@ -172,10 +173,12 @@ class DataflowThreadConnector:
         host = self._host(allocation_id)
         return () if host is None else host.pull_events(limit, admission=admission)
 
-    def deliver_control_reply(self, allocation_id, reply):
+    def deliver_control_reply(self, allocation_id, reply, *, deadline):
+        _startup_remaining(deadline)
         self._host(allocation_id).deliver_control_reply(reply)
 
-    def request_cut(self, allocation_id, request):
+    def request_cut(self, allocation_id, request, *, deadline):
+        _startup_remaining(deadline)
         self._host(allocation_id).request_cut(request)
 
     def abort(self, allocation_id):
@@ -183,8 +186,10 @@ class DataflowThreadConnector:
 
     def retire(self, allocation_id):
         unit = self.units.get(allocation_id)
-        if unit is not None and unit.thread.is_alive():
-            raise DataflowError('FENCED', 'cannot retire a live thread host')
+        if unit is not None:
+            with unit.owned_lock:
+                if unit.thread.is_alive() or any(thread.is_alive() for thread in unit.owned):
+                    raise DataflowError('FENCED', 'cannot retire a live thread host or owned thread')
         self.units.pop(allocation_id, None)
         self._staged.pop(allocation_id, None)
         self._contexts.pop(allocation_id, None)
@@ -214,13 +219,11 @@ class ThreadHostEndpoint(_EndpointBase):
         deadline = _startup_deadline(deadline_ms)
         if self._assignment != assignment:
             raise DataflowError('FENCED', 'thread worker assignment was not staged')
+        self._running_allocation(assignment)
         _, grant, manifest_ref = self._build_launch(assignment, deadline=deadline)
         self._activate_assignment(assignment, grant, manifest_ref, deadline=deadline)
 
-    def _send_k3(self, kind, payload, *, timeout_ms=None, progress=None):
-        timeout_ms = min(self._services.policy.control_timeout_ms,
-            timeout_ms if timeout_ms is not None else payload.get('deadline_ms', self._services.policy.control_timeout_ms))
-        deadline = time.monotonic() + timeout_ms / 1000
+    def _send_k3_until(self, kind, payload, *, deadline, progress=None):
         _startup_remaining(deadline)
         cleanup = kind in ('Drain', 'Quiesce', 'Cancel')
         future = getattr(self, '_cleanup_future', None) if cleanup else None
@@ -295,6 +298,8 @@ class ThreadHostEndpoint(_EndpointBase):
             raise DataflowError('FENCED', 'business command before thread activation')
         # receive enqueues the command; it never invokes user code here.
         command = self._activity_command(command)
+        from demiflow.execution.contracts.transport import validate_transport_business_command
+        validate_transport_business_command(command, bounds=self._services.bounds)
         if command.get('kind') == 'receipt':
             self.preflight_receipt(command)
         if command.get('kind') == 'assign_work':
@@ -318,12 +323,14 @@ class ThreadHostEndpoint(_EndpointBase):
         while self._events and len(events) < max_events:
             events.append(self._events.popleft())
         if len(events) < max_events:
-            events.extend(self._connector.pull(self._allocation_id, limit=max_events-len(events),
-                admission=None if self._control_residency is None else self._control_residency.admit_event))
+            for event in self._connector.pull(self._allocation_id, limit=max_events-len(events),
+                    admission=None if self._control_residency is None else self._control_residency.admit_event):
+                self._check_event_identity(event)
+                events.append(event)
         return tuple(events)
 
     def deliver_reply(self, reply):
-        self._connector.deliver_control_reply(self._allocation_id, reply)
+        self._connector.deliver_control_reply(self._allocation_id, reply, deadline=self._operation_deadline())
 
 
 def live_thread_units(provider):

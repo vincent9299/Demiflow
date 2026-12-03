@@ -19,7 +19,7 @@ import math
 import sys
 import re
 from collections.abc import Mapping
-from demiflow.execution.contracts.dataflow import ArtifactRef, BlockPartition, MAX_RECORD_MATERIAL_REFS, Record, _FrozenRowList, _FrozenRowSet, thaw_record_value, validate_record_material_refs
+from demiflow.execution.contracts.dataflow import ArtifactRef, ExternalContent, DomainProof, BlockPartition, MAX_RECORD_MATERIAL_REFS, Record, _FrozenRowList, _FrozenRowSet, thaw_record_value, validate_record_material_refs
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError, document, identifier
 
@@ -45,6 +45,7 @@ PAYLOAD_SCHEMA = "demiflow.record_payload.v3"
 
 _CODEC_VERSION = 3
 _MATERIAL_CODEC_VERSION = 4
+_EXTERNAL_MATERIAL_CODEC_VERSION = 5
 _REF_FIELDS = {"digest", "size_bytes", "store_id", "key", "media_type"}
 
 _MAX_DEPTH = 32
@@ -417,10 +418,10 @@ def _same_codec_tree(left, right):
     return left == right
 
 def _record_document_materials(doc):
-    if type(doc) is not dict or type(doc.get("v")) is not int or doc["v"] not in (_CODEC_VERSION, _MATERIAL_CODEC_VERSION):
+    if type(doc) is not dict or type(doc.get("v")) is not int or doc["v"] not in (_CODEC_VERSION, _MATERIAL_CODEC_VERSION, _EXTERNAL_MATERIAL_CODEC_VERSION):
         _fail("CORRUPT_ARTIFACT", "record document version is unsupported")
     required = {"v", "sp", "eb", "p", "r"}
-    if doc["v"] == _MATERIAL_CODEC_VERSION:
+    if doc["v"] in (_MATERIAL_CODEC_VERSION, _EXTERNAL_MATERIAL_CODEC_VERSION):
         required.add("mr")
     if set(doc) - {"s", "bp"} != required:
         _fail("CORRUPT_ARTIFACT", "record document key set is unsupported")
@@ -431,7 +432,19 @@ def _record_document_materials(doc):
         _fail("CORRUPT_ARTIFACT", "record material sidecar is malformed")
     if len(refs) > MAX_RECORD_MATERIAL_REFS:
         _fail("BUDGET_EXCEEDED", "record material sidecar exceeds its reference budget")
-    return validate_record_material_refs(tuple(_decode_ref(ref) for ref in refs))
+    try:
+        if doc['v'] == _EXTERNAL_MATERIAL_CODEC_VERSION:
+            from .dataflow_codec import decode_record_material_reference
+            materials = tuple(decode_record_material_reference(ref) for ref in refs)
+            if not any(type(ref) is ExternalContent for ref in materials):
+                _fail('CORRUPT_ARTIFACT', 'external record version requires an external dependency')
+        else:
+            materials = tuple(_decode_ref(ref) for ref in refs)
+        return validate_record_material_refs(materials)
+    except DataflowError as exc:
+        if exc.code in {'BUDGET_EXCEEDED', 'CORRUPT_ARTIFACT'}:
+            raise
+        raise DataflowError('CORRUPT_ARTIFACT', 'Invalid record material descriptor') from exc
 
 
 def _decode_ref(doc):
@@ -935,7 +948,7 @@ def metadata_bytes(value):
     This deliberately does not measure business objects or invoke their hooks.
     References alias immutable strings, so identity de-duplicates those leaves.
     """
-    from demiflow.execution.contracts.dataflow import ArtifactRef, SourceCursor, WorkChunk, TransferBlock
+    from demiflow.execution.contracts.dataflow import ArtifactRef, ExternalContent, DomainProof, SourceCursor, WorkChunk, TransferBlock
     from types import MappingProxyType
     seen = set()
     def visit(item):
@@ -945,7 +958,7 @@ def metadata_bytes(value):
         seen.add(key)
         if len(seen) > 262144:
             _frame_budget_error('finite metadata exceeds its bounded node count')
-        if type(item) in (ArtifactRef, SourceCursor, WorkChunk, TransferBlock):
+        if type(item) in (ArtifactRef, ExternalContent, DomainProof, SourceCursor, WorkChunk, TransferBlock):
             return sys.getsizeof(item) + visit(vars(item))
         if isinstance(item, dict):
             size = dict.__sizeof__(item) + 64
@@ -978,8 +991,11 @@ def _record_metadata(record):
     if record.schema_ref is not None: metadata['s'] = _ref_document(record.schema_ref)
     if record.block_partition is not None: metadata['bp'] = asdict(record.block_partition)
     if record.material_refs:
-        metadata['v'] = _MATERIAL_CODEC_VERSION
-        metadata['mr'] = [_ref_document(ref) for ref in record.material_refs]
+        from .dataflow_codec import encode_record_material_reference
+        metadata['v'] = (_EXTERNAL_MATERIAL_CODEC_VERSION
+                         if any(type(ref) is ExternalContent for ref in record.material_refs)
+                         else _MATERIAL_CODEC_VERSION)
+        metadata['mr'] = [encode_record_material_reference(ref) for ref in record.material_refs]
     return metadata
 
 def record_material_resident_bytes(record):
@@ -1001,54 +1017,73 @@ def retained_record_bytes(record, bounds):
             + (0 if record.block_partition is None else
                _json_shape(asdict(record.block_partition), bounds.max_control_bytes)[1]))
 
-def retained_records_bytes(records, bounds):
-    """Measure a bounded original collection with exact native-block sharing.
+def _retained_block_overlap(block, blocks, spans):
+    """Remove only proven shared layout/body already in this local holding."""
+    from .buffer_layout import buffer_block_resident_charge
+    key = (id(block), id(block.owner))
+    charge = buffer_block_resident_charge(block)
+    if key in blocks:
+        return charge + block._layout_resident_bytes
+    blocks.add(key)
+    if not charge:
+        return 0
+    incoming = block._retained_spans
+    if len(spans) + len(incoming) > _MAX_NODES:
+        _frame_budget_error('retained native parents exceed their structural bound')
+    before = sum(stop - start for start, stop in spans)
+    incoming_size = sum(stop - start for start, stop in incoming)
+    merged = []
+    for start, stop in sorted((*spans, *incoming)):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(stop, merged[-1][1]))
+        else:
+            merged.append((start, stop))
+    spans[:] = merged
+    added = sum(stop - start for start, stop in merged) - before
+    # Any caller-declared resident excess (e.g. another retained owner) remains
+    # charged to its block. Address equality never invents a remote free pin.
+    return min(charge, incoming_size - added)
 
-    Every Record shell, position, field projection and material reference is
-    charged. Only rows of the very same trusted BufferBlock and original owner
-    share its body/layout charge. Ordinary business mappings and arrays retain
-    the single-record conservative measurement; no alias is inferred for them.
-    Removing the last row drops that block from this local holding projection.
-    It does not release a transport, grant, lease or external view.
+
+def retained_records_bytes(records, bounds):
+    """Measure current rows, retaining each proven native parent exactly once.
+
+    Different layouts may retain the same complete native parent. The cached
+    spans come only from validated BufferBlocks and live original buffer owners;
+    ordinary business arrays do not acquire alias-based budget exemptions.
+    Every distinct block layout and every Record shell remains charged.
     """
-    from .buffer_layout import BufferRowRef, buffer_block_resident_charge
+    from .buffer_layout import BufferRowRef
     from .dataflow import Record
     if type(records) not in (list, tuple) or len(records) > bounds.max_pending_events:
         _frame_budget_error('record collection exceeds its original row bound')
-    total, blocks = sys.getsizeof(records), set()
+    total, blocks, spans = sys.getsizeof(records), set(), []
     for record in records:
         if type(record) is not Record:
             _frame_budget_error('record collection requires original Record values')
         total += retained_record_bytes(record, bounds)
         value = record.inline
         if type(value) is BufferRowRef:
-            key = (id(value.block), id(value.block.owner))
-            if key in blocks:
-                total -= buffer_block_resident_charge(value.block) + value.block._layout_resident_bytes
-            else:
-                blocks.add(key)
+            total -= _retained_block_overlap(value.block, blocks, spans)
             if value.field_map is not None:
                 total += metadata_bytes(value.field_map)
     return total
 
-def retained_record_suffix_sizes(records, bounds):
-    """Per-row holding with shared backing kept until its last pending member.
 
-    Summing a suffix keeps every live Record shell and exactly one original
-    BufferBlock backing. This is local measurement, never a transport release.
-    """
-    from .buffer_layout import BufferRowRef, buffer_block_resident_charge
+def retained_record_suffix_sizes(records, bounds):
+    """Keep every full native parent charged until its last pending row exits."""
+    from .buffer_layout import BufferRowRef
+    from .dataflow import Record
     if type(records) not in (list, tuple) or len(records) > bounds.max_pending_events:
         _frame_budget_error('record collection exceeds its original row bound')
-    sizes, blocks = [], set()
+    sizes, blocks, spans = [], set(), []
     for record in reversed(records):
+        if type(record) is not Record:
+            _frame_budget_error('record collection requires original Record values')
         amount = retained_record_bytes(record, bounds)
         value = record.inline
         if type(value) is BufferRowRef:
-            key = (id(value.block), id(value.block.owner))
-            if key in blocks:
-                amount -= buffer_block_resident_charge(value.block) + value.block._layout_resident_bytes
-            blocks.add(key)
+            amount -= _retained_block_overlap(value.block, blocks, spans)
             if value.field_map is not None:
                 amount += metadata_bytes(value.field_map)
         sizes.append(amount)

@@ -120,7 +120,7 @@ def test_scheduler_and_endpoint_keep_physical_owner_after_chunk_logical_release(
         ready = ReadyWork(work=work, resident_bytes=stage.resident_bytes)
         scheduler.enqueue(ready)
         # Admission still uses the original provider observation and grant.
-        lease = scheduler.place(ready, prepare=resources.prepare)
+        lease = scheduler.place(ready, prepare=resources.prepare, deadline_ms=1000)
         frontier = ChunkFrontier('demiflow.chunk_frontier.v1', cp.domain_id, 0, 0,
             (work.chunk.start_cursor,), (work,), {}, False, (), 0, (0, 0), {})
         epoch = scheduler.assign_work(lease, work, chunk_frontiers={cp.domain_id: frontier})

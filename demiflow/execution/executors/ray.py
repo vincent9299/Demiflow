@@ -47,6 +47,12 @@ class RayDatasetExecutor(DatasetExecutor):
         self._last_metadata: ExecutionMetadata | None = None
         self._run_ref = None
         self._closed = False
+        if not self._configuration_from_run:
+            from demiflow.execution.pipeline.execution_config import ExecutionConfig
+            self._execution_config = ExecutionConfig(
+                workers=self._workers, native_resources=self._native_resources,
+                resource_root=self.resource_root, planning=self._planning_policy.to_dict(),
+            )
 
     def plan(
         self, source, plan, action_kind, *, terminal_category="action",

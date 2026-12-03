@@ -24,6 +24,9 @@ from demiflow.execution.storage.objects import RunArtifactStore
 def main(location, expected, phase=None):
     if not inherited_unit():
         raise ValueError("Managed training bootstrap needs a real process unit")
+    from demiflow.resources.capacity import inherited_envelope
+    if inherited_envelope() is None:
+        raise ValueError('Managed training bootstrap needs its original allocation envelope')
     raw = read_metadata(Path(location), 1024 * 1024)
     if hashlib.sha256(raw).hexdigest() != expected:
         raise ValueError("Training launch differs from the resource allocation")

@@ -325,6 +325,7 @@ class Dataset:
         hard_timeout: Optional[float] = None,
         node_concurrency: int | None = None,
         concurrency_group: str | None = None,
+        request_policy: str | None = None,
     ) -> "Dataset":
         """Append a synchronous or asynchronous one-row transformation.
 
@@ -369,6 +370,8 @@ class Dataset:
         See docs/streaming-map.md for lifecycle, resource and replay contracts.
         ``node_concurrency`` caps this declaration across its replicas in the
         run; ``concurrency_group`` shares the run's named execution cap.
+        ``request_policy`` names the run's actual request policy. Ordinary
+        callbacks must explicitly receive a matching controlled RequestClient.
         """
         from .training import managed_transform, validate_model_call_options
         if isinstance(fn, ModelSelection):
@@ -377,11 +380,12 @@ class Dataset:
                 'cache': cache, 'queue_depth': queue_depth, 'execution': execution, 'catch': catch,
                 'label': label, 'callable_scope': callable_scope, 'hard_timeout': hard_timeout,
                 'concurrency': concurrency, 'node_concurrency': node_concurrency,
-                'concurrency_group': concurrency_group}, scalar=True)
+                'concurrency_group': concurrency_group, 'request_policy': request_policy}, scalar=True)
             return managed_transform(self, fn, scalar=True, inputs=inputs, parameters=fn_kwargs,
                 native_options=backend_options, concurrency=1 if concurrency is None else concurrency,
                 node_concurrency=node_concurrency, concurrency_group=concurrency_group,
-                queue_depth=queue_depth, catch=() if catch is None else catch, label=label, hard_timeout=hard_timeout)
+                queue_depth=queue_depth, catch=() if catch is None else catch, label=label,
+                hard_timeout=hard_timeout, request_policy=request_policy)
         from .result_cache import normalize_cache_configuration
         cache = normalize_cache_configuration(cache)
         spec = CallableSpec.create(
@@ -394,7 +398,8 @@ class Dataset:
         native_options = parse_native_options(backend_options, family="row_transform")
         values = dict(concurrency=concurrency, queue_depth=queue_depth, execution=execution,
                       catch=catch, label=label, callable_scope=callable_scope, hard_timeout=hard_timeout,
-                      node_concurrency=node_concurrency, concurrency_group=concurrency_group)
+                      node_concurrency=node_concurrency, concurrency_group=concurrency_group,
+                      request_policy=request_policy)
         # Read passive actor policy only. Descriptors must never execute during
         # plan construction; explicit map arguments always take precedence.
         import inspect
@@ -452,12 +457,14 @@ class Dataset:
         concurrency: int = 1,
         node_concurrency: int | None = None,
         concurrency_group: str | None = None,
+        request_policy: str | None = None,
     ) -> "Dataset":
         """Append a lazy transform emitting zero or more mappings per input.
 
         ``concurrency`` caps one replica; ``node_concurrency`` and the named
         ``concurrency_group`` also constrain calls across the run. A generator
         keeps its execution slot until it is exhausted or actually closed.
+        ``request_policy`` requires an explicitly supplied matching RequestClient.
         """
         operation = FlatMapOp(
             CallableSpec.create(
@@ -467,6 +474,7 @@ class Dataset:
             ),
             parse_native_options(backend_options, family="row_transform"),
             concurrency=concurrency, node_concurrency=node_concurrency, concurrency_group=concurrency_group,
+            request_policy=request_policy,
         )
         return Dataset(
             self._source, self._plan.append(operation), self._executor, self._stages,
@@ -1141,11 +1149,13 @@ class Dataset:
         concurrency: int = 1,
         node_concurrency: int | None = None,
         concurrency_group: str | None = None,
+        request_policy: str | None = None,
     ) -> "Dataset":
         """Append a lazy predicate with bounded callback parallelism.
 
         ``concurrency`` caps one replica; optional ``node_concurrency`` and
         ``concurrency_group`` also constrain actual calls across the run.
+        ``request_policy`` requires an explicitly supplied matching RequestClient.
         """
         spec = CallableSpec.create(
             fn,
@@ -1158,6 +1168,7 @@ class Dataset:
             spec,
             parse_native_options(backend_options, family="row_transform"),
             concurrency=concurrency, node_concurrency=node_concurrency, concurrency_group=concurrency_group,
+            request_policy=request_policy,
         )
         return Dataset(
             self._source, self._plan.append(operation), self._executor, self._stages,
@@ -1521,13 +1532,17 @@ class Dataset:
 
     @_flow_api("write", datasets=("self",), effects=("write_table",),
                callable_ports=({'name': 'when', 'role': 'predicate', 'optional': True},))
-    def write(self, target, *, mode: str, commit_scope: str = "whole",
-              request_policy: str | None = None, when=None, output_ref: str | None = None) -> Dataset:
+    def write(self, target, *, mode: str, request_policy: str | None = None,
+              on: str | Sequence[str] | None = None, when_not_matched: str = "error",
+              backend_options=None, when=None, output_ref: str | None = None) -> Dataset:
         """Declare a write barrier and continue with its original Dataset rows.
 
         Native targets expose their actual create/append/overwrite/merge modes.
-        A custom Datasink uses mode='write' and whole scope: its callback owns
+        A custom Datasink uses mode='append' and whole scope: its callback owns
         destination semantics and does not gain CAS or safe retry by adaptation.
+        The target declares its commit scope. ``merge`` requires distinct ``on``
+        columns; ``when_not_matched`` selects the unmatched-row policy. Values held
+        by the target must agree. Backend options describe execution resources.
         ``when`` selects target rows while every original row continues downstream.
         ``output_ref`` adds the confirmed target reference to selected rows; it
         must not collide with an input field or belong to the target schema.
@@ -1539,19 +1554,21 @@ class Dataset:
         from .plan import WriteOp
 
         _require_graph_write_target(target)
-        if type(mode) is not str or mode not in {"create", "append", "overwrite", "merge", "write"}:
-            raise ValueError("unsupported Dataset.write mode")
-        if type(commit_scope) is not str or commit_scope not in {"batch", "whole"}:
-            raise ValueError("Dataset.write commit_scope must be batch or whole")
-        if request_policy is not None and (type(request_policy) is not str or not request_policy):
-            raise ValueError("Dataset.write request_policy must be a nonempty reference")
-        if when is not None and not callable(when):
-            raise TypeError('Dataset.write when must be a callable predicate')
-        if output_ref is not None and (type(output_ref) is not str or not output_ref):
-            raise ValueError('Dataset.write output_ref must be a nonempty field name')
+        if on is not None:
+            if mode != 'merge':
+                raise ValueError('Dataset.write matching options require mode=merge')
+            if not isinstance(on, (str, Sequence)) or isinstance(on, (bytes, bytearray)):
+                raise TypeError('Dataset.write on must be a column name or sequence of names')
+        operation = WriteOp(target=target, mode=mode,
+            on=(on,) if isinstance(on, str) else tuple(on) if on is not None else (),
+            when_not_matched=when_not_matched,
+            native_options=parse_native_options(backend_options, family='sink'),
+            request_policy=request_policy, when=when, output_ref=output_ref)
+        from demiflow.execution.outputs.sinks import check_write_declaration
+        check_write_declaration(target, mode=operation.mode, on=operation.on,
+                                when_not_matched=operation.when_not_matched)
         if output_ref is not None and output_ref in getattr(getattr(target, 'schema', None), 'names', ()):
             raise ValueError('Dataset.write output_ref must be outside the target schema')
-        operation = WriteOp(target, mode, commit_scope, request_policy, when, output_ref)
         return Dataset(self._source, self._plan.append(operation), self._executor, self._stages)
 
 

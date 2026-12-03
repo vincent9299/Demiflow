@@ -197,7 +197,7 @@ class SQLitePromptJournal:
         self._ready()
         return _references(_invoke(self._history.response, _envelope(request), canonical(record)))
 
-    def failed(self, request, error, elapsed):
+    def failed(self, request, error, elapsed=None):
         """Save failure evidence without inventing a complete response or refund."""
         self._ready()
         return _references(_invoke(self._history.failed, _envelope(request),

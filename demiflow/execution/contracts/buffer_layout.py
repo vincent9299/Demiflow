@@ -17,6 +17,7 @@ from .dataflow_errors import DataflowError
 
 
 _SCHEMA = 'demiflow.buffer_layout.v1'
+_EXTERNAL_SCHEMA = 'demiflow.buffer_layout.v2'
 _RECORD_FIELDS = frozenset({'record_id', 'source_position', 'sequence',
     'encoded_bytes', 'schema_ref', 'block_partition', 'material_refs', 'value_index'})
 _NODE_FIELDS = {
@@ -263,7 +264,7 @@ With buffers present, offsets/null maps and Arrow children are validated too.
 Unbound source layouts are allowed only inside a process, before publication.
 """
     _closed(layout, {'schema', 'records', 'values', 'buffers'}, 'buffer layout')
-    if layout['schema'] != _SCHEMA:
+    if layout['schema'] not in (_SCHEMA, _EXTERNAL_SCHEMA):
         _fail('unsupported native buffer schema')
     _layout_budget(layout, bounds)
     records, values, spans = (_array(layout[name], 'buffer layout.' + name)
@@ -382,7 +383,11 @@ Unbound source layouts are allowed only inside a process, before publication.
         if at >= len(values) or values[at]['kind'] != 'mapping':
             _fail('native row must identify a mapping')
         if not unbound:
-            _record_metadata(record)
+            parsed = _record_metadata(record)
+            if layout['schema'] == _SCHEMA:
+                from .dataflow import ExternalContent
+                if any(type(ref) is ExternalContent for ref in parsed.material_refs):
+                    _fail('External content requires buffer_layout.v2')
     return None
 
 
@@ -431,7 +436,7 @@ def _validate_arrow_ranges(node, kind, values, lengths, buffers):
 
 def _record_metadata(item):
     from .dataflow import Record, BlockPartition, thaw_json
-    from .dataflow_codec import decode_artifact_reference
+    from .dataflow_codec import decode_artifact_reference, decode_record_material_reference
     block = item['block_partition']
     if block is not None:
         from dataclasses import fields
@@ -440,7 +445,7 @@ def _record_metadata(item):
     return Record(record_id=item['record_id'], source_position=thaw_json(item['source_position']),
         inline=False, payload_ref=None, encoded_bytes=item['encoded_bytes'], sequence=item['sequence'],
         schema_ref=decode_artifact_reference(thaw_json(item['schema_ref'])), block_partition=block,
-        material_refs=tuple(decode_artifact_reference(thaw_json(ref))
+        material_refs=tuple(decode_record_material_reference(thaw_json(ref))
                             for ref in _array(item['material_refs'], 'native material refs')))
 
 
@@ -494,8 +499,10 @@ class BufferBlock:
         if self.owner is None:
             _fail('native block requires its backing owner')
         validate_buffer_layout(self.layout, self.buffers, allow_unbound=True)
-        if self.resident_bytes < retained_buffer_bytes(self.buffers):
+        spans = _retained_buffer_spans(self.buffers)
+        if self.resident_bytes < sum(stop - start for start, stop in spans):
             _fail('native resident bytes omit retained buffers')
+        object.__setattr__(self, '_retained_spans', spans)
         object.__setattr__(self, 'layout', _freeze_json(thaw_json(self.layout), 'BufferBlock.layout'))
         # This immutable validated descriptor already has its bounded encoding.
         # Native row measurement must not re-encode it for every row/clone.
@@ -750,7 +757,7 @@ def describe_buffer_block(records: Sequence, *, bounds):
     native layouts and exceeded bounds remain errors, never silent fallbacks.
     """
     from .dataflow import Record, BufferRowRef as _Row, _FrozenRowList, thaw_json
-    from .dataflow_codec import encode_artifact_reference
+    from .dataflow_codec import encode_artifact_reference, encode_record_material_reference
     from .record_codec import _encode_value
     if type(records) not in (tuple, list) or any(type(record) is not Record for record in records):
         _fail('native description requires a bounded sequence of Records')
@@ -845,14 +852,17 @@ def describe_buffer_block(records: Sequence, *, bounds):
                 'sequence': record.sequence, 'encoded_bytes': record.encoded_bytes,
                 'schema_ref': encode_artifact_reference(record.schema_ref),
                 'block_partition': None if partition is None else dict(vars(partition)),
-                'material_refs': [encode_artifact_reference(ref) for ref in record.material_refs], 'value_index': at})
+                'material_refs': [encode_record_material_reference(ref) for ref in record.material_refs], 'value_index': at})
     except _Unsupported:
         return None
     finally:
         copy_node = describe = None
     if not buffers:
         return None
-    layout = {'schema': _SCHEMA, 'records': rows, 'values': values, 'buffers': spans}
+    from .dataflow import ExternalContent
+    schema = (_EXTERNAL_SCHEMA if any(type(ref) is ExternalContent for record in records
+                                      for ref in record.material_refs) else _SCHEMA)
+    layout = {'schema': schema, 'records': rows, 'values': values, 'buffers': spans}
     validate_buffer_layout(layout, tuple(buffers), bounds=bounds)
     resident = (retained_buffer_bytes(tuple(view for index, view in enumerate(buffers) if index not in inherited_backings))
                 + sum(inherited_owners.values()))

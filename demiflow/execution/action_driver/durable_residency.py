@@ -155,7 +155,7 @@ class DurableResidency:
         self.completed.update(self._confirmed_partitions(image))
         if phase_done:
             self.completed.update(self.partition_groups[self.active_index])
-        self._exchange.committed_parked(deliveries=residency['deliveries'], completed_producers=self.completed)
+        self._exchange.committed_parked(image)
         self.epoch = image.cut.sequence
         if keep_current:
             return

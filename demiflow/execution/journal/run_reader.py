@@ -65,6 +65,9 @@ _PREPARATION_EMPTY_TABLES = frozenset({
     'runtime_artifact_scope_producers', 'runtime_artifact_scope_members',
     'runtime_artifact_scope_roots', 'forge_action_reservations', 'control_events',
 })
+_PREPARATION_TABLES = _PREPARATION_EMPTY_TABLES | {
+    'manifest', 'execution_state', 'attempts', 'runtime_summary',
+    'runtime_storage', 'runtime_reservation_count'}
 
 
 # A control document is stored as TEXT. Casting to BLOB makes substr count bytes, so the
@@ -97,6 +100,11 @@ def _compact(value, maximum):
 def _check_attempt(attempt):
     if attempt is not None and (type(attempt) is not int or not 1 <= attempt <= 32):
         raise RunReadError('Invalid attempt', code='invalid_request')
+
+
+def _check_integer(value, minimum, maximum, name):
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise RunReadError('Invalid ' + name, code='invalid_request')
 
 
 def open_journal(directory, *, timeout=1.0, max_bytes=JOURNAL_BYTES, cached_statements=None):
@@ -387,6 +395,7 @@ class RunReader:
 
     # -- shape -------------------------------------------------------------
     def tables(self, limit=33):
+        _check_integer(limit, 1, len(_PREPARATION_TABLES) + 1, 'table limit')
         return {row[0] for row in self.db.execute(
             "SELECT name FROM sqlite_master WHERE type='table' LIMIT ?", (limit,))}
 
@@ -425,17 +434,22 @@ class RunReader:
         if not size or size[0] > _MANIFEST_BYTES:
             raise RunReadError('Run manifest exceeds native budget', code='resource_limit')
         row = self.db.execute(
-            "SELECT json_extract(document,'$.root'),json_extract(document,'$.run_id'),"
+            "SELECT json_type(document,'$.root'),substr(CAST(json_extract(document,'$.root') AS BLOB),1,4097),"
+            "json_type(document,'$.run_id'),substr(CAST(json_extract(document,'$.run_id') AS BLOB),1,65),"
             "json_type(document,'$.digest'),substr(CAST(json_extract(document,'$.digest') AS BLOB),1,65),"
             "json_type(document,'$.format'),substr(CAST(json_extract(document,'$.format') AS BLOB),1,65) "
             'FROM manifest LIMIT 1').fetchone()
 
-        def text(kind, raw):
-            if kind != 'text' or not isinstance(raw, bytes) or len(raw) > 64:
+        def text(kind, raw, maximum=64):
+            if kind != 'text' or not isinstance(raw, bytes) or len(raw) > maximum:
                 return None
             return raw.decode('utf-8', 'replace')
 
-        return dict(root=row[0], run_id=row[1], digest=text(row[2], row[3]), format=text(row[4], row[5]))
+        root, run_id = text(row[0], row[1], 4096), text(row[2], row[3])
+        if ((root is None and row[0] not in (None, 'null'))
+                or (run_id is None and row[2] not in (None, 'null'))):
+            raise RunReadError('Invalid or oversized run identity')
+        return dict(root=root, run_id=run_id, digest=text(row[4], row[5]), format=text(row[6], row[7]))
 
     def state(self, attempt=None):
         """``(state document, current attempt)``; a historical attempt reads ``attempts``."""
@@ -529,9 +543,12 @@ class RunReader:
 
     @staticmethod
     def _selection(attempt, node_id, action_id):
+        _check_integer(attempt, 1, 32, 'attempt')
         clauses, values = ['attempt=?'], [attempt]
         for key, value in (('node_id', node_id), ('action_id', action_id)):
             if value is not None:
+                if type(value) is not str or not 1 <= len(value) <= 64:
+                    raise RunReadError('Invalid ' + key, code='invalid_request')
                 clauses.append(key + '=?')
                 values.append(value)
         return clauses, values
@@ -557,7 +574,14 @@ class RunReader:
         Ask for one more than a page holds to learn whether more rows exist.
         """
         clauses, values = self._selection(attempt, node_id, action_id)
+        _check_integer(limit, 1, OBSERVATION_COUNT + 1, 'observation limit')
         if after is not None:
+            if type(after) not in (tuple, list) or len(after) != 3:
+                raise RunReadError('Invalid observation position', code='invalid_request')
+            try:
+                _node_key(*after)
+            except ValueError as exc:
+                raise RunReadError('Invalid observation position', code='invalid_request') from exc
             clauses.append('(action_id,node_id,occurrence)>(?,?,?)')
             values.extend(after)
         sql = ('SELECT action_id,node_id,occurrence,sequence,length(CAST(document AS BLOB)),'
@@ -565,6 +589,7 @@ class RunReader:
                ' AND '.join(clauses) + ' ORDER BY action_id,node_id,occurrence LIMIT ?')
         values.append(limit)
         for action, node, occurrence, sequence, length, raw in self.db.execute(sql, values):
+            _node_key(action, node, occurrence)
             if raw is None or length > _OBSERVATION_RECORD_BYTES:
                 raise RunReadError('Observation exceeds native record budget', code='resource_limit')
             document = json.loads(raw)
@@ -575,6 +600,8 @@ class RunReader:
 
     def observation_summaries(self, attempt, limit=65):
         """Scalar projection of observations, non-terminal first; no full documents."""
+        _check_integer(attempt, 1, 32, 'attempt')
+        _check_integer(limit, 1, 65, 'summary limit')
         query = 'SELECT action_id,node_id,occurrence,' + ','.join(
             "json_extract(document,'$." + key + "')" for key in _SUMMARY_FIELDS + _SUMMARY_SCOPE)
         query += ' FROM node_observations WHERE attempt=? ORDER BY terminal,action_id,node_id,occurrence LIMIT ?'
@@ -603,7 +630,10 @@ class RunReader:
                  ','.join('?' * len(_OUTPUT_KINDS)) + ') ORDER BY attempt DESC,sequence DESC LIMIT 256')
         candidates = {}
         for found, kind, status, reference in self.db.execute(query, (attempt, action_id, *_OUTPUT_KINDS)):
-            candidates.setdefault(found, {})[kind] = (status, reference)
+            facts = candidates.setdefault(found, {})
+            if kind in facts:
+                raise RunReadError('Ambiguous action history')
+            facts[kind] = (status, reference)
         return candidates
 
     def _modern_events(self):
@@ -758,6 +788,8 @@ class RunReader:
         for event in events:
             actions.setdefault(event['action_id'], {})[event['kind']] = event['value']
         completion, observations = None, []
+        observation_diagnostics = dict(availability='disabled', scope='selected_attempt',
+                                       attempt=selected, reason='not_requested')
         modern = self._modern_events()
         scope, args = (' WHERE attempt=?', (selected,)) if modern else ('', ())
         if detail == 'full':
@@ -767,16 +799,32 @@ class RunReader:
                     if len(row[0]) > MAX_DOCUMENT_BYTES:
                         raise RunReadError('Completion exceeds budget', code='resource_limit')
                     completion = _bounded_object(row[0], _object=False)
-            if self.has_table('node_observations'):
-                node_scope, node_args = scope, args
-                if action_ids is not None:
-                    node_scope += (' AND ' if scope else ' WHERE ') + 'action_id IN (' + ','.join('?' for _ in action_ids) + ')'
-                    node_args += tuple(action_ids)
-                count, size = self.db.execute('SELECT count(*),coalesce(sum(length(CAST(document AS BLOB))),0) FROM node_observations' + node_scope, node_args).fetchone()
-                if count > OBSERVATION_COUNT or size > 8 * 1024**2:
-                    raise RunReadError('Node observation store exceeds budget', code='resource_limit')
-                observations = [dict(action_id=a, node_id=n, occurrence=o, **_bounded_object(raw.encode()))
-                                for a, n, o, raw in self.db.execute('SELECT action_id,node_id,occurrence,document FROM node_observations' + node_scope + ' ORDER BY action_id,node_id,occurrence', node_args)]
+            observation_diagnostics.update(availability='unavailable', reason='not_recorded')
+            try:
+                if self.has_table('node_observations'):
+                    node_scope, node_args = scope, args
+                    if action_ids is not None:
+                        node_scope += (' AND ' if scope else ' WHERE ') + 'action_id IN (' + ','.join('?' for _ in action_ids) + ')'
+                        node_args += tuple(action_ids)
+                    count, size = self.db.execute('SELECT count(*),coalesce(sum(length(CAST(document AS BLOB))),0) FROM node_observations' + node_scope, node_args).fetchone()
+                    if count > OBSERVATION_COUNT or size > 8 * 1024**2:
+                        raise RunReadError('Node observation store exceeds budget', code='resource_limit')
+                    for a, n, o, raw in self.db.execute('SELECT action_id,node_id,occurrence,' + _TEXT_BYTES +
+                            ' FROM node_observations' + node_scope + ' ORDER BY action_id,node_id,occurrence',
+                            (_OBSERVATION_RECORD_BYTES + 1, *node_args)):
+                        _node_key(a, n, o)
+                        if type(raw) is not bytes or len(raw) > _OBSERVATION_RECORD_BYTES:
+                            raise RunReadError('Node observation exceeds record budget')
+                        value = _bounded_object(raw)
+                        _node_document(value)
+                        observations.append(dict(value, action_id=a, node_id=n, occurrence=o))
+                    observation_diagnostics.update(availability='available' if observations else 'unavailable',
+                                                   reason=None if observations else 'not_recorded')
+            except (sqlite3.Error, ValueError, TypeError, RecoveryContractError):
+                # This annex is never an execution or recovery authority. A
+                # damaged optional row cannot hide the original reliable facts.
+                observations = []
+                observation_diagnostics.update(availability='unavailable', reason='invalid_history')
         outputs = {}
         if detail != 'identity':
             for spec in (manifest or {}).get('outputs', {}).values():
@@ -784,6 +832,7 @@ class RunReader:
                 if action_ids is None or aid in action_ids:
                     outputs[aid] = self.output_projection(selected, aid, diagnostics=True)
         return dict(manifest=manifest, state=state, completion=completion, observations=observations,
+                    observation_diagnostics=observation_diagnostics,
                     events=[{k:v for k,v in e.items() if k != 'attempt'} for e in events],
                     actions=actions, current_attempt=current, revision=(self.document('execution_state', _STATE_BYTES) or {}).get('revision', 0),
                     output_projections=outputs)
@@ -901,9 +950,7 @@ class RunReader:
 
     def preparation_evidence(self):
         """Conservative evidence only; directory ownership remains the host's."""
-        allowed = _PREPARATION_EMPTY_TABLES | {
-            'manifest', 'execution_state', 'attempts', 'runtime_summary',
-            'runtime_storage', 'runtime_reservation_count'}
+        allowed = _PREPARATION_TABLES
         tables = self.tables(limit=len(allowed) + 1)
         if tables - allowed:
             raise RunReadError('Preparation contains unknown journal tables')
@@ -962,9 +1009,15 @@ class RunReader:
 
     def control_events(self, attempt, *, after=0, limit=100):
         """``(sequence, raw JSON text)`` in order; the host applies its page byte budget."""
-        return self.db.execute(
-            'SELECT sequence,substr(document,1,122881) FROM control_events WHERE attempt=? AND sequence>? ORDER BY sequence LIMIT ?',
-            (attempt, after, limit))
+        _check_integer(attempt, 1, 32, 'attempt')
+        _check_integer(after, 0, 2**63 - 1, 'control position')
+        _check_integer(limit, 1, 100, 'control limit')
+        for sequence, raw in self.db.execute(
+                'SELECT sequence,' + _TEXT_BYTES + ' FROM control_events WHERE attempt=? AND sequence>? ORDER BY sequence LIMIT ?',
+                (122881, attempt, after, limit)):
+            if type(raw) is not bytes or len(raw) > 122880:
+                raise RunReadError('Control event exceeds byte budget', code='resource_limit')
+            yield sequence, raw.decode('utf-8')
 
 
 def _bounded_object(raw, *, characters=None, _object=True):
@@ -1225,11 +1278,14 @@ class _ReadonlyJournal:
         return iter_execution_commits(action_id, through_sequence=through_sequence,
             connection=self._connection, read_commit=self.execution_commit, error=RunReadError)
 
-    def latest_execution_commit(self, action_id, *, confirmed=False):
+    def latest_execution_commit(self, action_id, *, include_pending: bool = True):
+        """Excluding pending still admits prepared, unconfirmed original facts."""
+        if type(include_pending) is not bool:
+            raise RunReadError('Invalid include_pending', code='invalid_request')
         with self._connection() as db:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_commits'").fetchone():
                 return None
-            row = db.execute('SELECT commit_id FROM runtime_commits WHERE action_id=?' + (" AND status!='pending'" if confirmed else '') + ' ORDER BY sequence DESC LIMIT 1', (action_id,)).fetchone()
+            row = db.execute('SELECT commit_id FROM runtime_commits WHERE action_id=?' + (" AND status!='pending'" if not include_pending else '') + ' ORDER BY sequence DESC LIMIT 1', (action_id,)).fetchone()
             return self._commit(db, row[0]) if row else None
 
     def execution_commits(self, action_id):
@@ -1328,8 +1384,11 @@ class _StorageObservation:
                 self._identity = info.st_dev, info.st_ino
             self._check()
             self.change_token = self._token()
-        except BaseException:
-            self.close()
+        except BaseException as original:
+            try:
+                self.close()
+            except BaseException as cleanup:
+                original.add_note('Storage cleanup also failed: ' + str(cleanup))
             raise
 
     def _watch(self, fd, name):
@@ -1447,13 +1506,22 @@ class _StorageObservation:
 
     def close(self):
         import os
-        if self._main_fd is not None:
-            os.close(self._main_fd); self._main_fd = None
-        if self._watch_fd is not None:
-            os.close(self._watch_fd); self._watch_fd = None
-        for fd in reversed(self._fds):
-            os.close(fd)
+        owned = (self._main_fd, self._watch_fd, *reversed(self._fds))
+        self._main_fd = self._watch_fd = self._directory_fd = None
         self._fds = []
+        failure = None
+        for fd in owned:
+            if fd is None:
+                continue
+            try:
+                os.close(fd)
+            except BaseException as exc:
+                if failure is None:
+                    failure = exc
+                else:
+                    failure.add_note('Storage cleanup also failed: ' + str(exc))
+        if failure is not None:
+            raise failure
 
 
 def _checked_native_roots(value):
@@ -1486,7 +1554,13 @@ def observe_storage(directory=None, *, directory_fd=None, deadline=None):
             raise
         else:
             observation._check()
-    finally:
+    except BaseException as original:
+        try:
+            observation.close()
+        except BaseException as cleanup:
+            original.add_note('Storage cleanup also failed: ' + str(cleanup))
+        raise
+    else:
         observation.close()
 
 
@@ -1516,11 +1590,16 @@ def _latest_stream_lance_scope(journal, parent, node):
     with journal._connection() as db:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_commit_scopes'").fetchone():
             return None
-        return db.execute(
-            "SELECT scope_id,substr(declaration,1,65537) FROM runtime_commit_scopes WHERE parent_action_id=? "
+        row = db.execute(
+            "SELECT scope_id,substr(CAST(declaration AS BLOB),1,65537) FROM runtime_commit_scopes WHERE parent_action_id=? "
             "AND json_extract(declaration,'$.node_id')=? AND json_extract(declaration,'$.schema')=? "
             "ORDER BY CAST(json_extract(declaration,'$.request.ordinal') AS INTEGER) DESC,scope_id DESC LIMIT 1",
             (parent, node, _STREAM_LANCE_SCHEMA)).fetchone()
+        if row is None:
+            return None
+        if type(row[1]) is not bytes or len(row[1]) > 65536:
+            raise RunReadError('Native stream scope exceeds byte budget', code='resource_limit')
+        return row[0], row[1].decode('utf-8')
 
 def action_recovery_facts(directory, action_id, *, attempt=None, deadline=None):
     """Journal-only recovery eligibility; never proof that a target is absent."""

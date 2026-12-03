@@ -109,7 +109,9 @@ def action_execution_inputs(executor, run=None) -> ActionExecutionInputs:
         if config.worker_mode is not None:
             mode, explicit_mode = config.worker_mode, True
         if config.native_resources is not None:
-            native, inherited = config.native_resources, False
+            # The run's attach path authenticates the original host envelope;
+            # a user ExecutionConfig cannot assert inherited admission itself.
+            native, inherited = config.native_resources, run.native_resources_inherited
     return ActionExecutionInputs(
         workers=workers,
         memory_bytes=memory_bytes,
@@ -206,7 +208,6 @@ def run_dataset_action(request: ActionRequest) -> object:
 
 def _run_dataset_action(request: ActionRequest, *, after_prepare=None) -> object:
     from demiflow.execution.action_driver.services import resolve_action_runtime
-    from demiflow.execution.journal.run_telemetry import record_execution_metadata
     policy, bounds = resolve_action_runtime(request)
     try:
         if after_prepare is None:
@@ -221,38 +222,81 @@ def _run_dataset_action(request: ActionRequest, *, after_prepare=None) -> object
         raise restored from None
     from demiflow.execution.outputs.terminals import deliver_action_result
     from demiflow.execution.contracts.dataflow import DELIVERY_LIMIT
-    def observed(iterator):
-        try:
-            yield from iterator
-        finally:
-            record_execution_metadata(request, handle._execution)
-    # P1 retains the existing action until its lazy public result is exhausted or closed.
     native_delivery = request.kind == "take" and DELIVERY_LIMIT in request.arguments
-    if request.kind in ("iter_rows", "iter_batches") or native_delivery:
-        return observed(deliver_action_result(request, handle, bounds=bounds))
-    primary_failure = None
+    delivery = None
     try:
-        return deliver_action_result(request, handle, bounds=bounds)
+        delivery = deliver_action_result(request, handle, bounds=bounds)
+        if request.kind in ("iter_rows", "iter_batches") or native_delivery:
+            # Own the already-open action even before the first next(). A
+            # generator's finally would not run when closed before starting.
+            return _ActionDeliveryIterator(iter(delivery), request, handle)
     except BaseException as exc:
-        primary_failure = exc
+        _close_action_delivery(request, handle, iterator=delivery, primary_failure=exc)
         raise
-    finally:
-        # Drain carries final failed/cancelled counters. Always publish after
-        # close, retaining the original action/cleanup error if publication
-        # itself fails (as in the streaming terminal's cleanup sequence).
-        failure = primary_failure
-        for label, cleanup in (
-                ('Action cleanup also failed: ', handle.close),
-                ('Execution metadata also failed: ', lambda: record_execution_metadata(request, handle._execution))):
-            try:
+    _close_action_delivery(request, handle)
+    return delivery
+
+
+def _close_action_delivery(request, handle, *, iterator=None, primary_failure=None,
+                           completed=None):
+    """Drain the original delivery and action before publishing final counters."""
+    from demiflow.execution.journal.run_telemetry import record_execution_metadata
+    completed = set() if completed is None else completed
+    failure = primary_failure
+    for step, label, cleanup in (
+            ('delivery', 'Delivery cleanup also failed: ', getattr(iterator, 'close', None)),
+            ('action', 'Action cleanup also failed: ', handle.close),
+            ('metadata', 'Execution metadata also failed: ', lambda: record_execution_metadata(request, handle._execution))):
+        if step in completed:
+            continue
+        try:
+            if cleanup is not None:
                 cleanup()
-            except BaseException as exc:
-                if failure is None:
-                    failure = exc
-                elif exc is not failure:
-                    failure.add_note(label + str(exc))
-        if failure is not None and primary_failure is None:
-            raise failure
+        except BaseException as exc:
+            if failure is None:
+                failure = exc
+            elif exc is not failure:
+                failure.add_note(label + str(exc))
+        else:
+            completed.add(step)
+    if failure is not None and primary_failure is None:
+        raise failure
+
+
+class _ActionDeliveryIterator:
+    """One public iterator owns the same action until exhaustion or close."""
+
+    def __init__(self, iterator, request, handle):
+        self._iterator, self._request, self._handle = iterator, request, handle
+        self._closed = False
+        self._cleanup_completed = set()
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._closed:
+            raise StopIteration
+        try:
+            return next(self._iterator)
+        except StopIteration:
+            self.close()
+            raise
+        except BaseException as exc:
+            self._close(primary_failure=exc)
+            raise
+
+    def close(self):
+        self._close()
+
+    def _close(self, *, primary_failure=None):
+        # Stop business reads at the first close, but retain failed cleanup
+        # duties on the original objects. A later close retries only those
+        # duties; it cannot re-open delivery or invoke another action.
+        self._closed = True
+        _close_action_delivery(self._request, self._handle, iterator=self._iterator,
+                               primary_failure=primary_failure,
+                               completed=self._cleanup_completed)
 
 
 class _CompileContext:

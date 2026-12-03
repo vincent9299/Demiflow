@@ -104,6 +104,7 @@ class ExecutionShareState:
         self._stage_cohorts = {}
         self._occurrence_cohorts = {}
         self._reserved = set()
+        self._retiring = False
         self._lock = RLock()
 
     def _check_bytes(self, value):
@@ -177,6 +178,8 @@ class ExecutionShareState:
                 - cohorts.keys()):
             raise _invalid('progress does not identify an original simultaneous cohort')
         with self._lock:
+            if self._retiring:
+                raise _fenced('run execution shares are retiring')
             registered = self._actions.get(action_id)
             if registered is not None:
                 if registered[:2] != (graph, physical):
@@ -223,15 +226,26 @@ class ExecutionShareState:
         """
         key = (_ident(allocation_id), _ident(boot_id))
         with self._lock:
-            if action_id not in self._actions or action_id in self._stopped_actions:
-                raise _fenced('physical holder has no active registered action')
-            original = self._admitted.get(key)
-            if original is not None:
-                if original != action_id:
-                    raise _fenced('physical holder belongs to another action')
-                return
-            if len(self._admitted) >= self._bounds.max_partitions:
-                raise DataflowError('BUDGET_EXCEEDED', 'Execution holder table exceeds the partition bound')
+            self._check_holder_admission(action_id, key)
+            self._admitted[key] = action_id
+
+    def _check_holder_admission(self, action_id, key):
+        if self._retiring or action_id not in self._actions or action_id in self._stopped_actions:
+            raise _fenced('physical holder has no active registered action')
+        original = self._admitted.get(key)
+        if original is not None and original != action_id:
+            raise _fenced('physical holder belongs to another action')
+        if original is None and len(self._admitted) >= self._bounds.max_partitions:
+            raise DataflowError('BUDGET_EXCEEDED', 'Execution holder table exceeds the partition bound')
+
+    def _admit_work(self, action_id, allocation_id, boot_id, cohort_ids):
+        """Commit scheduler birth and full progress reservation after all checks."""
+        key = (_ident(allocation_id), _ident(boot_id))
+        with self._lock:
+            self._check_holder_admission(action_id, key)
+            if not self.reserve_progress(action_id, cohort_ids):
+                raise DataflowError('CAPACITY_PENDING', 'Original execution progress capacity is in use',
+                                    retryable=True)
             self._admitted[key] = action_id
 
     def _current_holder(self, binding):
@@ -508,7 +522,7 @@ class ExecutionShareState:
     def _unblocks_producer(self, waiter):
         graph, physical, _ = self._actions[waiter.binding.action_id]
         stages = {occurrence: stage.stage_id for stage in physical.stages for occurrence in stage.occurrences}
-        memory = {exchange.edge_id for exchange in physical.exchanges if exchange.mode == 'memory'}
+        memory = {exchange.edge_id for exchange in physical.exchanges if exchange.mode == 'memory_incremental'}
         producers = {edge.producer for edge in graph.edges if edge.consumer == waiter.occurrence_id
                      and (edge.edge_id in memory or stages.get(edge.producer) == stages.get(edge.consumer))}
         for holder in self._holders.values():
@@ -699,6 +713,34 @@ class ExecutionShareState:
             for held in self._grants.values():
                 if held.binding.action_id == action_id:
                     self._queue_reclaim(held)
+
+    @property
+    def live_holder_count(self) -> int:
+        """Count admitted boots; zero alone does not prove physical scope exit."""
+        with self._lock:
+            return len(self._admitted)
+
+    def retire(self) -> None:
+        """Finish this run state after its owner proves all real scopes exited.
+
+        Stop new admission, retaining live holders and grants on CAPACITY_PENDING.
+        Original idle returns and confirmed boot exits remain usable for cleanup.
+        An empty local table never substitutes for the caller's physical proofs.
+        """
+        with self._lock:
+            self._retiring = True
+            for action_id in tuple(self._actions):
+                self.stop_action(action_id)
+            if self._admitted or self._holders or self._grants or self._waiters:
+                raise DataflowError('CAPACITY_PENDING', 'Execution shares still have original live holders',
+                                    retryable=True)
+            self._reserved.clear()
+            self._declarations.clear()
+            self._actions.clear()
+            self._cohorts.clear()
+            self._stage_cohorts.clear()
+            self._occurrence_cohorts.clear()
+            self._stopped_actions.clear()
 
 
 def lease_execution_shares(state, *, binding, declaration_id, desired, operation_id):
