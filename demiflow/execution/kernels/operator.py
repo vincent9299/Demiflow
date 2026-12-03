@@ -423,7 +423,7 @@ class _SpoolHolding:
         return spans[:left] + changed + spans[right:], delta
 
     def prepare(self, record, *, remove=False):
-        from demiflow.execution.contracts.buffer_layout import BufferRowRef, buffer_block_resident_charge
+        from demiflow.execution.contracts.buffer_layout import BufferRowRef, buffer_block_holding_facts
         from demiflow.execution.contracts.record_codec import retained_record_bytes, metadata_bytes, record_body_facts
         if type(record) is not Record:
             raise _err('INVALID_CONTRACT', 'Finite input requires an original Record')
@@ -435,9 +435,10 @@ class _SpoolHolding:
         key, block, base, spans, backing = None, None, 0, self.spans, 0
         if type(record.inline) is BufferRowRef:
             value, block = record.inline, record.inline.block
-            key = id(block), id(block.owner)
-            charge = buffer_block_resident_charge(block)
-            amount -= charge + block._layout_resident_bytes
+            facts = buffer_block_holding_facts(block)
+            key = facts.identity
+            charge = facts.body_charge
+            amount -= charge + facts.layout_bytes
             if value.field_map is not None:
                 amount += metadata_bytes(value.field_map)
             original = self.blocks.get(key)
@@ -446,11 +447,11 @@ class _SpoolHolding:
             if original is None or remove and original[1] == 1:
                 # Old validated blocks without a cached parent proof remain
                 # fully charged; no address-based exemption is guessed.
-                incoming = getattr(block, '_retained_spans', ()) if charge else ()
+                incoming = facts.parent_spans if charge else ()
                 parent_bytes = sum(high - low for low, high in incoming)
                 if parent_bytes > charge:
                     raise _err('INVALID_CONTRACT', 'Finite backing proof exceeds its original charge')
-                base = change * (charge - parent_bytes + block._layout_resident_bytes)
+                base = change * (charge - parent_bytes + facts.layout_bytes)
                 for low, high in incoming:
                     spans, added = self._change_span(spans, low, high, change)
                     backing += added

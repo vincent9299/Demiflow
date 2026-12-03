@@ -246,6 +246,7 @@ def test_explicit_spill_preserves_order_and_partial_failure_keeps_original_segme
 def test_native_rows_charge_original_body_once_and_release_only_own_references():
     from test_runtime_v3_k import rec
     from demiflow.execution.contracts.dataflow import BufferRowRef, describe_buffer_block, clone_record
+    from demiflow.execution.contracts.buffer_layout import buffer_block_holding_facts
     port = memory_port(segment_rows=1)
     original = tuple(rec({'body': b'x' * 20000}, sequence=index) for index in range(3))
     block = describe_buffer_block(original, bounds=port._services.bounds)
@@ -254,7 +255,7 @@ def test_native_rows_charge_original_body_once_and_release_only_own_references()
     first = port.retained_resident_bytes
     port.push(values[1]); port.push(values[2])
     assert port.retained_resident_bytes - first < block.resident_bytes
-    assert port._holding.blocks[(id(block), id(block.owner))][1] == 3
+    assert port._holding.blocks[buffer_block_holding_facts(block).identity][1] == 3
     port.release()
     assert not port._holding.blocks and not port._refs
     assert values[1].inline['body'] == b'x' * 20000

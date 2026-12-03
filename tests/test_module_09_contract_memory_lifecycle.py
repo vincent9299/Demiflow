@@ -160,3 +160,24 @@ def test_callback_copied_context_retires_even_before_fixed_deadline():
             saved[0][0].run(current_callback_deadline)
     finally:
         instance.close()
+
+
+def test_deadline_port_rejects_elapsed_original_callback_without_refresh():
+    import time
+    from demiflow.execution.kernels.async_instance import CallbackDeadlineExceeded
+    seen = []
+    async def callback(value):
+        seen.append(current_callback_deadline())
+        # Block the loop briefly so the public port itself observes expiry,
+        # before asyncio can deliver its separate timeout cancellation.
+        time.sleep(.06)
+        return current_callback_deadline()
+    instance = AsyncInstance(callback, services(), timeout=.02)
+    instance.start()
+    try:
+        with pytest.raises(CallbackDeadlineExceeded):
+            instance(1)
+        assert len(seen) == 1 and seen[0] < time.monotonic()
+    finally:
+        instance.close()
+    assert current_callback_deadline() is None

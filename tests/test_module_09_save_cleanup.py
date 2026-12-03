@@ -101,10 +101,17 @@ def test_failed_temporary_close_retains_original_handle_memory_and_real_scratch(
 
 def test_iterator_construction_failure_closes_already_registered_writer(tmp_path, monkeypatch):
     from demiflow.execution.storage.segments import RecordBlocks
-    from test_chunk_snapshot_material import handle_for
     with store_fixture(tmp_path) as (_, store, _):
         bounds = store._bounds
-        handle = handle_for(NS(bounds=bounds, services=NS(work=NS(partition_id='p0'))), store)
+        # This failure precedes input iteration; no chunk/peer fixture or
+        # alternate execution entry point is needed to own its real writer.
+        def frame_call(function, *args, retained=0, _frame_retained=0, **kwargs):
+            return function(*args, resident_bytes=bounds.max_resident_bytes,
+                retained=retained + max(0, _frame_retained) + (1024 if handle.save_roots else 0), **kwargs)
+        handle = NS(work=NS(partition_id='p0'), save_roots=[], workspace=None,
+            services=NS(store=store, bounds=bounds, assignment=None, check_stop=lambda: None),
+            physical=NS(policy=NS(store_id=store.store_id), exchanges=(), sources=(), splits=()),
+            graph=NS(nodes=()), frame_call=frame_call, check_deadline=lambda: None)
         class Records:
             def __iter__(self):
                 raise ValueError('original iterator cannot be created')

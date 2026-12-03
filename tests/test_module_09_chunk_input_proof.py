@@ -14,7 +14,7 @@ def identity_row(row):
 @contextmanager
 def prepared(tmp_path, dataset, *, limits, options):
     from demiflow.execution.pipeline.run_context import RunContext
-    from demiflow.execution.executors.dataflow_api import make_action_request
+    from demiflow.execution.executors.dataflow_api import make_action_request, declare_action_v3
     from demiflow.execution.action_driver.dataflow import DataflowExecution
     from demiflow.execution.action_driver.services import make_driver_services, admitted_worker_host
     from demiflow.planning.dataflow_policy import resolve_runtime_policy
@@ -24,18 +24,22 @@ def prepared(tmp_path, dataset, *, limits, options):
         with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 2,
                 'max_state_bytes': 1024**2, 'max_control_bytes': 1024**2,
                 'max_batch_bytes': 4096, **limits}) as run:
-            request = make_action_request(dataset._executor, dataset._source, dataset._plan,
-                kind='take_all', arguments={'max_rows': 100, 'max_bytes': 1048576})
-            policy, bounds = resolve_runtime_policy({'fusion': False, **options}, run.limits, provider='local')
-            services = make_driver_services(request.action, policy=policy, bounds=bounds,
-                deployment=admitted_worker_host(request).control)
-            execution = DataflowExecution(request, services=services)
-            try:
-                execution.prepare()
-                yield execution
-            finally:
-                execution.close()
-            raise PreparationOnly()
+            arguments = {'max_rows': 100, 'max_bytes': 1048576}
+            declaration = declare_action_v3(dataset._source, dataset._plan,
+                kind='take_all', arguments=arguments, sink_declaration=None)
+            with run.action(declaration):
+                request = make_action_request(dataset._executor, dataset._source, dataset._plan,
+                    kind='take_all', arguments=arguments)
+                policy, bounds = resolve_runtime_policy({'fusion': False, **options}, run.limits, provider='local')
+                services = make_driver_services(request.action, policy=policy, bounds=bounds,
+                    deployment=admitted_worker_host(request).control)
+                execution = DataflowExecution(request, services=services)
+                try:
+                    execution.prepare()
+                    yield execution
+                finally:
+                    execution.close()
+                raise PreparationOnly()
 from demiflow.execution.contracts.dataflow import ChunkPolicy
 from demiflow.execution.contracts.dataflow_codec import compute_chunk_domain_id
 

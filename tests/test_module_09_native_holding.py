@@ -2,6 +2,7 @@
 from dataclasses import replace
 
 from demiflow.execution.contracts.dataflow import BufferRowRef, describe_buffer_block, clone_record
+from demiflow.execution.contracts.buffer_layout import buffer_block_holding_facts
 from demiflow.execution.kernels.operator import _SpoolHolding
 from test_module_09_finite_memory import memory_port
 from test_runtime_v3_k import rec
@@ -14,7 +15,9 @@ def test_distinct_native_layout_owners_share_only_their_proven_complete_parent()
     # The same original trusted buffers retain their actual full parent,
     # despite an additional layout owner. This is not business array aliasing.
     other = replace(block, owner=object())
-    assert block._retained_spans == other._retained_spans
+    first, second = buffer_block_holding_facts(block), buffer_block_holding_facts(other)
+    assert first.parent_spans == second.parent_spans
+    assert first.identity != second.identity and first.block is block and second.block is other
     one = clone_record(source, inline=BufferRowRef(block, 0))
     two = clone_record(source, inline=BufferRowRef(other, 0))
     port.push(one)
@@ -22,10 +25,10 @@ def test_distinct_native_layout_owners_share_only_their_proven_complete_parent()
     port.push(two)
     assert port.retained_resident_bytes - held < block.resident_bytes
     index = port._holding
-    assert index.backing_bytes == sum(high - low for low, high in block._retained_spans)
+    assert index.backing_bytes == sum(high - low for low, high in first.parent_spans)
     _, update = index.prepare(one, remove=True)
     index.commit(update)
-    assert index.backing_bytes == sum(high - low for low, high in other._retained_spans)
+    assert index.backing_bytes == sum(high - low for low, high in second.parent_spans)
     _, update = index.prepare(two, remove=True)
     index.commit(update)
     assert index.backing_bytes == 0 and not index.blocks and not index.spans
