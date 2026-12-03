@@ -13,6 +13,38 @@ from demiflow.execution.pipeline.local_kernel import local_execution
 from demiflow.execution.pipeline.run_context import RunContext
 
 
+def test_source_custody_cleanup_attempts_independent_roots_and_retains_unknown_owners(monkeypatch):
+    from demiflow.execution.action_driver import chunk_domains
+    from demiflow.execution.contracts.dataflow import ArtifactRef
+
+    entries = [dict(source_ref=ArtifactRef(char * 64, 1, 'store', char, 'application/json'),
+                    source_hold='owner-' + char, chunk=char) for char in 'abc']
+    first, second = OSError('first source owner unknown'), OSError('second source owner unknown')
+    failures, calls = {'owner-a': first, 'owner-b': second}, []
+    def release(ref, *, owner):
+        calls.append((ref, owner))
+        if owner in failures:
+            raise failures[owner]
+        return SimpleNamespace(present=None, charged_bytes=0)
+    store = SimpleNamespace(release_closure=release)
+    monkeypatch.setattr(chunk_domains, '_scope_store', lambda ex, chunk: store)
+    def state(entry):
+        return dict(ready={0: entry}, active={}, completed={}, retained={}, last_ready=entry)
+    ex = SimpleNamespace(_chunk_domains={char: state(entry) for char, entry in zip('abc', entries)})
+    with pytest.raises(OSError) as caught:
+        chunk_domains.release_source_custody(ex)
+    assert caught.value is first
+    assert any('second source owner unknown' in note for note in first.__notes__)
+    assert [owner for ref, owner in calls] == ['owner-a', 'owner-b', 'owner-c']
+    assert not entries[0].get('source_hold_released', False)
+    assert not entries[1].get('source_hold_released', False)
+    assert entries[2]['source_hold_released']
+    failures.clear()
+    chunk_domains.release_source_custody(ex)
+    assert [owner for ref, owner in calls] == ['owner-a', 'owner-b', 'owner-c', 'owner-a', 'owner-b']
+    assert all(entry['source_hold_released'] for entry in entries)
+
+
 def test_constructor_failure_closes_both_real_service_owners(tmp_path, monkeypatch):
     acquired, closed = [], []
     make = driver.make_driver_services
