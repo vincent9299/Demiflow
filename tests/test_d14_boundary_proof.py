@@ -155,7 +155,10 @@ def test_true_material_bytes_and_frame_range_are_checked_not_only_ref_shape():
 
 
 def test_terminal_nonzero_requires_the_original_publication_input_not_worker_self_report():
-    items = fixture()
+    items = list(fixture())
+    graph = items[2]
+    items[2] = replace(graph, nodes=(graph.nodes[0], replace(graph.nodes[1], kind='terminal')),
+                       terminals=())  # Actual internal material terminal, not a global output.
     consumer = items[-1][items[-2]['c'].work_id]
     output = consumer['outputs'][0]
     output.update(rows=1, end_output=1)

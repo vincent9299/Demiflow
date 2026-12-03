@@ -182,9 +182,10 @@ def original_source_bodies(tmp_path, *, mode='memory_incremental'):
         receiver.bind_peer(endpoint, shared_allowed=True)
         def put(records, **options):
             return producer.put(records, carriers=('local_channel',), deadline_ms=1000, **options)
-        reader = source.open_source_reader(snapshot, split, cursor=None, services=services,
-                                          chunk_policy=policy, put_peer=put)
+        openings = []
         try:
+            reader = source.open_source_reader(snapshot, split, cursor=None, services=services,
+                chunk_policy=policy, put_peer=put, register_opening=openings.append)
             chunks = []
             while True:
                 status, chunk, _ = reader.next_chunk(max_records=2, deadline_ms=1000)
@@ -194,7 +195,7 @@ def original_source_bodies(tmp_path, *, mode='memory_incremental'):
                 if chunk.last_in_split:
                     break
             cursor = chunks[-1].end_cursor
-            reader.close()  # Only the original physical peer still owns live bodies.
+            openings[0].close()  # Original opening retains both reader and chunk wrapper.
             ref = persist_completed_source_boundary(work=work, domain_id=domain, source_cursor=cursor,
                 store=store, bounds=bounds)
             done = make_completion(schema='demiflow.work_completion.v3', run_id=root['run_id'],
@@ -230,7 +231,8 @@ def original_source_bodies(tmp_path, *, mode='memory_incremental'):
                 args['cut'] = replace(request, chunk_frontiers={domain: frontier})
             yield done, args, chunks, producer, parent, service
         finally:
-            reader.close()
+            for opening in openings:
+                opening.close()
             receiver.close(cancelled=True)
             producer.close(cancelled=True)
             store.close()

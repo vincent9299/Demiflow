@@ -224,16 +224,20 @@ def _completed_boundary_facts(completion, *, work, graph, physical, store, bound
         actual_inputs[key] = thaw_json(item['coverage'])
     expected_ports = {(edge.producer, edge.output_port) for edge in graph.edges
                       if edge.edge_id in specs and edge.producer in stage.occurrences}
-    expected_ports.update((node, 'main') for node in graph.terminals if node in stage.occurrences)
+    terminal_nodes = {node.occurrence_id for node in graph.nodes
+                      if node.kind == 'terminal' and node.occurrence_id in stage.occurrences}
+    expected_ports.update((node, 'main') for node in terminal_nodes)
     if {(item['occurrence_id'], item['output_port']) for item in value['outputs']} != expected_ports:
         raise DataflowError('FENCED', 'Natural boundary omits or adds an original logical output port')
     for output in value['outputs']:
         if output['partition_id'] != work.partition_id or output['occurrence_id'] not in stage.occurrences:
             raise DataflowError('FENCED', 'Natural output changes its original occurrence or partition')
-        if output['occurrence_id'] in graph.terminals and output['rows']:
+        if output['occurrence_id'] in terminal_nodes and (output['rows'] or output['data_ref'] is not None):
             from demiflow.execution.contracts.dataflow_codec import artifact_reference_from_fields
+            node = next(node for node in graph.nodes if node.occurrence_id == output['occurrence_id'])
+            sink_id = node.kernel.configuration.get('sink_id', node.kernel.kind)
             if (output['data_ref'] is None or artifact_reference_from_fields(dict(output['data_ref']))
-                    not in completion.sinks.values()):
+                    != completion.sinks.get(sink_id)):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Natural terminal output lacks its original completed sink material')
         for item in output['blocks']:
             spec = stream_identity(item['stream'], output=True, occurrence=output['occurrence_id'], port=output['output_port'])

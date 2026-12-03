@@ -552,7 +552,10 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
                 if (any(count != output['rows'] for count in counts) if spec.routing == 'broadcast'
                         else sum(counts) != output['rows']):
                     _fail('logical output omits or duplicates original routed members')
-            terminal = output['occurrence_id'] in graph.terminals
+            terminal = any(node.occurrence_id == output['occurrence_id'] and node.kind == 'terminal'
+                           for node in graph.nodes)
+            if terminal and output['output_port'] != 'main':
+                _fail('terminal output changes its original port', 'FENCED')
             if output['rows'] and not outgoing and not terminal:
                 _fail('nonzero boundary output has neither an actual exchange nor terminal')
             if terminal and output['rows']:

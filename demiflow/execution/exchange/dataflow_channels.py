@@ -957,6 +957,167 @@ def read_finite_seal_members(seal_ref, *, spec, store, bounds, frame_call=None):
     return members
 
 
+def _whole_input_specs(work, physical, bounds):
+    """Sealed boundary inputs, in their original physical order."""
+    from dataclasses import fields
+    from ..contracts.dataflow import Bounds, PartitionWork, PhysicalDataflow
+    if (type(work) is not PartitionWork or type(physical) is not PhysicalDataflow
+            or type(bounds) is not Bounds
+            or any(getattr(bounds, field.name) > getattr(physical.bounds, field.name) for field in fields(bounds))):
+        _fail('FENCED', 'Whole inputs require their original work, plan and bounds')
+    stage = next((s for s in physical.stages if s.stage_id == work.stage_id), None)
+    if work.chunk is not None or stage is None or work.partition_id not in stage.partitions:
+        _fail('FENCED', 'Reliable input projection requires its original whole work')
+    return tuple(spec for spec in physical.exchanges if work.partition_id in spec.consumer_partitions
+                 and not set(stage.partitions).intersection(spec.producer_partitions))
+
+
+def project_whole_input_refs(work, *, physical, channel_refs, store, bounds):
+    """Project existing input carriers in sealed input order, without IO writes.
+
+    channel_refs maps each channel to one ArtifactRef or a tuple of original
+    typed refs. A finite input has exactly one complete seal; a durable input
+    may have multiple producer channel images. 13 authenticates these original
+    images and their restore ranges before 03 freezes the refs in PartitionWork.
+    Streaming inputs without saved carriers never delay dispatch.
+    """
+    from dataclasses import replace
+    from ..contracts.record_codec import admit_workspace, metadata_bytes
+    inputs = _whole_input_specs(work, physical, bounds)
+    if not isinstance(channel_refs, Mapping) or not set(channel_refs) <= {s.channel_id for s in inputs}:
+        _fail('FENCED', 'Reliable input projection names another sealed channel')
+    admit_workspace(2 * metadata_bytes(channel_refs) + 512, bounds)
+    refs = []
+    for spec in inputs:
+        values = channel_refs.get(spec.channel_id, ())
+        if type(values) is ArtifactRef:
+            values = (values,)
+        if type(values) is not tuple or any(type(ref) is not ArtifactRef for ref in values):
+            _fail('INVALID_CONTRACT', 'Whole inputs require original reliable references')
+        if spec.mode == 'finite_sealed' and len(values) != 1:
+            _fail('CAPACITY_PENDING', 'Whole work is waiting for one complete finite input seal')
+        if len(refs) + len(values) > bounds.max_pending_events:
+            _fail('BUDGET_EXCEEDED', 'Whole input carriers exceed the bounded input window')
+        refs.extend(values)
+    projected = replace(work, input_refs=tuple(refs))
+    facts = validate_whole_input_refs(projected, physical=physical, store=store, bounds=bounds)
+    expected = tuple(spec.channel_id for spec in inputs for _ in
+                     ((channel_refs[spec.channel_id],) if type(channel_refs.get(spec.channel_id)) is ArtifactRef
+                      else channel_refs.get(spec.channel_id, ())))
+    if tuple(spec.channel_id for spec, _, _, _ in facts) != expected:
+        _fail('FENCED', 'Whole input carrier differs from its declared channel')
+    return projected.input_refs
+
+
+def validate_whole_input_refs(work, *, physical, store, bounds):
+    """Return ordered (ExchangeSpec, ArtifactRef, complete, members) facts.
+
+    Complete finite members are original ProducerCompletions. Partial members
+    are original durable delivery payloads, never EOI or a new credit grant.
+    The caller must authenticate work/cut/epoch and apply 13's original restore
+    cursors; this proof does not authorize replay of processed rows or a second
+    finite_input/redelivery for an already frozen input.
+    """
+    from dataclasses import asdict
+    from ..contracts.record_codec import admit_workspace, metadata_bytes
+    from .finite_boundary import verify_finite_manifest
+    from .streams import exchange_stream_targets
+    inputs = _whole_input_specs(work, physical, bounds)
+    if (len(work.input_refs) > bounds.max_pending_events
+            or any(type(ref) is not ArtifactRef for ref in work.input_refs)):
+        _fail('INVALID_CONTRACT', 'Whole inputs require bounded original reliable references')
+    result, seen_refs, seen_deliveries, finite = [], set(), set(), set()
+    available, last_index = min(bounds.max_control_bytes, bounds.max_state_bytes), -1
+    held = [metadata_bytes(work.input_refs)]
+    def frame_call(fn, *args, retained=0, **kwargs):
+        return fn(*args, retained=held[0] + retained, **kwargs)
+    state_media = (STATE_MEDIA_TYPE, CHANNEL_STATE_MEDIA_V4, CHANNEL_STATE_MEDIA_V5, CHANNEL_STATE_MEDIA_V6)
+    for ref in work.input_refs:
+        if ref in seen_refs:
+            _fail('FENCED', 'Whole input repeats one original carrier')
+        if ref.media_type not in (SEAL_MEDIA_TYPE, *state_media):
+            _fail('FENCED', 'Whole input is not an original typed channel carrier')
+        value = _read_verified_json(ref, store=store, media_type=ref.media_type,
+                                   max_bytes=available, bounds=bounds, frame_call=frame_call)
+        available -= ref.size_bytes
+        current_bytes = metadata_bytes(value)
+        held[0] += current_bytes
+        admit_workspace(held[0], bounds)
+        if ref.media_type == SEAL_MEDIA_TYPE:
+            members = _seal_members(value, bounds=bounds)
+            matches = [(i, s) for i, s in enumerate(inputs) if s.mode == 'finite_sealed'
+                       and s.scope_id == value['scope_id']]
+            if len(matches) != 1:
+                _fail('FENCED', 'Finite seal does not identify one original input')
+            index, spec = matches[0]
+            if (spec.channel_id in finite or value['membership'] != sorted(spec.producer_partitions)
+                    or any(m.generation != spec.route_epoch for m in members)):
+                _fail('FENCED', 'Finite input differs from all original successful producers')
+            held[0] += metadata_bytes(tuple(asdict(m) for m in members))
+            for member in members:
+                total = member.last_sequence + 1
+                verify_finite_manifest(spec=spec, producer_partition=member.partition_id,
+                    manifest_ref=member.manifest_ref, total_frames=total,
+                    selections={target: [[0, total]] if total else []
+                                for target in exchange_stream_targets(spec, member.partition_id)},
+                    store=store, bounds=bounds, frame_call=frame_call)
+            finite.add(spec.channel_id)
+            complete = True
+        else:
+            state = _channel_evidence_state(value, ref.media_type)
+            matches = [(i, s) for i, s in enumerate(inputs) if s.channel_id == state['channel_id']]
+            if len(matches) != 1 or matches[0][1].mode != 'durable_incremental':
+                _fail('FENCED', 'Partial input differs from its original durable channel')
+            index, spec = matches[0]
+            _validate_completion_state(state, spec, bounds)
+            if value['plan_revision'] != physical.plan_revision:
+                _fail('FENCED', 'Partial input belongs to another sealed revision')
+            channel_material_refs(value, media_type=ref.media_type, bounds=bounds)
+            payloads = value.get('durable_deliveries', {})
+            if payloads and any('block' not in p for p in payloads.values()):
+                _fail('UNSUPPORTED_CAPABILITY', 'Whole input requires original typed block coordinates')
+            if 'work_id' in value:
+                _validate_frontier(value, spec, state, bounds, legacy=ref.media_type == STATE_MEDIA_TYPE)
+            elif payloads:
+                _fail('FENCED', 'Partial input lacks its original producer frontier')
+            held[0] += metadata_bytes(state)
+            for producer in spec.producer_partitions:
+                selection_bytes = 256 + 128 * len(payloads)
+                frame_call(admit_workspace, selection_bytes, bounds)
+                selected = {key: payload for key, payload in payloads.items() if payload['producer_partition'] == producer}
+                held[0] += selection_bytes
+                try:
+                    _verify_completion_deliveries(selected, state, spec, store=store, bounds=bounds,
+                                                 partition=producer, frame_call=frame_call)
+                finally:
+                    del selected
+                    held[0] -= selection_bytes
+            members = tuple(sorted((p for p in payloads.values() if p['target_partition'] == work.partition_id),
+                key=lambda p: (spec.producer_partitions.index(p['producer_partition']), p['first_route_sequence'])))
+            for payload in members:
+                key = payload['delivery_id']
+                if key in seen_deliveries:
+                    _fail('FENCED', 'Whole input repeats an original delivery range')
+                seen_deliveries.add(key)
+                if payload['target_partition'] not in exchange_stream_targets(spec, payload['producer_partition']):
+                    _fail('FENCED', 'Partial input changes its original target')
+            held[0] += metadata_bytes(members) - metadata_bytes(state)
+            complete = False
+            del state
+        if index < last_index:
+            _fail('FENCED', 'Whole input carriers reorder the sealed inputs')
+        last_index = index
+        seen_refs.add(ref)
+        held[0] -= current_bytes
+        held[0] += 512  # Original result/set slots retained for this carrier.
+        admit_workspace(held[0], bounds)
+        result.append((spec, ref, complete, members))
+        del value
+    if finite != {spec.channel_id for spec in inputs if spec.mode == 'finite_sealed'}:
+        _fail('CAPACITY_PENDING', 'Whole work is waiting for its complete finite input seals')
+    return tuple(result)
+
+
 def _verify_completion_deliveries(deliveries, state, spec, *, store, bounds, partition, frame_call=None):
     if not deliveries:
         return
@@ -1373,7 +1534,25 @@ def read_cut_finite_outputs(contribution, *, work, physical, store, bounds):
         _fail('CAPACITY_PENDING', 'Finite capture lacks its original saved output frontier')
     if frontier_ref.size_bytes > available:
         _fail('BUDGET_EXCEEDED', 'Finite capture frontier exceeds its original metadata window')
-    frontier = read_json_artifact(store, frontier_ref, max_bytes=available)
+    from ..contracts.control_memory import owned_control_memory
+    from ..contracts.record_codec import admit_workspace, json_copy_workspace
+    def held(value):
+        return owned_control_memory(value, maximum=bounds.max_resident_bytes, unique=True)
+    retained = held((contribution, work))
+    def read(ref, retained):
+        if available <= 0 or ref.size_bytes > available:
+            _fail('BUDGET_EXCEEDED', 'Finite evidence exceeds its remaining metadata budget')
+        value = read_json_artifact(store, ref, max_bytes=available, bounds=bounds,
+            resident_bytes=bounds.max_resident_bytes, retained=retained)
+        # Preserve the existing canonical identity proof after the public
+        # budgeted reader. Encoding workspace coexists with the decoded value.
+        admit_workspace(json_copy_workspace(value) + ref.size_bytes, bounds,
+                        retained=retained + held(value))
+        raw = document(value, available)
+        if len(raw) != ref.size_bytes or hashlib.sha256(raw).hexdigest() != ref.digest:
+            _fail('CORRUPT_ARTIFACT', 'Finite evidence differs from its canonical content identity')
+        return value
+    frontier = read(frontier_ref, retained)
     worker_frontier_roots(frontier, bounds=bounds)
     available -= frontier_ref.size_bytes
     result, pending = [], []
@@ -1385,7 +1564,7 @@ def read_cut_finite_outputs(contribution, *, work, physical, store, bounds):
         if ref.media_type not in (STATE_MEDIA_TYPE, CHANNEL_STATE_MEDIA_V4,
                                   CHANNEL_STATE_MEDIA_V5, CHANNEL_STATE_MEDIA_V6):
             _fail('CORRUPT_ARTIFACT', 'Finite capture requires original channel state material')
-        value = _read_verified_json(ref, store=store, media_type=ref.media_type, max_bytes=available)
+        value = read(ref, retained + held((frontier, result, pending)))
         state = _channel_evidence_state(value, ref.media_type)
         _validate_completion_state(state, spec, bounds)
         if (value['cut_id'], value['plan_revision']) != (contribution.cut_id, physical.plan_revision):
@@ -1401,22 +1580,31 @@ def read_cut_finite_outputs(contribution, *, work, physical, store, bounds):
             spool_ref = contribution.operator_states.get(identity(['finite-spool', spec.channel_id]))
             if spool_ref is None or spool_ref.media_type != 'application/json':
                 _fail('CAPACITY_PENDING', 'Open finite producer lacks its original saved spool')
-            spool = _read_verified_json(spool_ref, store=store, media_type='application/json', max_bytes=available)
+            spool = read(spool_ref, retained + held((frontier, result, pending, value, state)))
             if (set(spool) != {'ref', 'count', 'bytes'}
                     or not _bounded_integer(spool['count']) or spool['count'] > bounds.max_output_rows
                     or not _bounded_integer(spool['bytes']) or spool['bytes'] > spec.storage_bytes):
                 _fail('CORRUPT_ARTIFACT', 'Open finite spool changes its original bounded descriptor')
             pending.append((spec, work.partition_id, _ref_from_doc(spool['ref']), spool['count'], spool['bytes']))
             available -= spool_ref.size_bytes
+            del spool, value, state
             continue
         if not members and state['seal_ref'] is not None:
+            seal_ref = _ref_from_doc(state['seal_ref'])
+            if seal_ref.size_bytes > available:
+                _fail('BUDGET_EXCEEDED', 'Finite seal exceeds its remaining metadata budget')
+            def frame_call(fn, *args, retained=0, **kwargs):
+                return fn(*args, retained=held((contribution, work, frontier, result, pending, value, state))
+                          + retained, **kwargs)
             members = tuple(member for member in read_finite_seal_members(
-                _ref_from_doc(state['seal_ref']), spec=spec, store=store, bounds=bounds)
+                seal_ref, spec=spec, store=store, bounds=bounds, frame_call=frame_call)
                 if member.partition_id == work.partition_id)
+            available -= seal_ref.size_bytes
         if (len(members) != 1 or members[0].partition_id != work.partition_id
                 or members[0].generation != spec.route_epoch):
             _fail('FENCED', 'Finite capture lacks its original successful producer manifest')
         result.append((spec, members[0]))
+        del value, state
     return tuple(result), tuple(pending)
 
 
