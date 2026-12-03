@@ -337,13 +337,11 @@ def test_progress_uses_sealed_counter_shape_and_aggregates_original_chunks(track
     execution._node_metrics = {}
     execution._chunk_metric_origins = {}
     execution._graph_finished = {}
-    reports = []
-    execution._report_keys = {'source': 'source', 'map': 'map'}
-    execution._checked = SimpleNamespace(progress=lambda key, **values: reports.append((key, values)),
-        flush_observations=lambda: None)
+    observations = []
+    execution._checked = object()  # The retired checked observer has no API here.
     execution._unavailable_node_metric_bases = ({(occ, part)
         for occ in stage.occurrences for part in ('p0', 'p1')} if unavailable else set())
-    execution._driver_diagnostics = None
+    execution._driver_diagnostics = SimpleNamespace(submit=lambda event, **kwargs: observations.append(event))
     execution._bounds = SimpleNamespace(max_control_bytes=1 << 20)
     execution._graph = SimpleNamespace(sources=('source',), nodes=tuple(
         SimpleNamespace(occurrence_id=occ, kernel=SimpleNamespace(configuration={'graph_observe': True}))
@@ -371,8 +369,8 @@ def test_progress_uses_sealed_counter_shape_and_aggregates_original_chunks(track
                     observe(partition + str(ordinal), ordinal + 1, partition, occurrence, count)
     assert execution._checkpoint_frontiers() == (34, {'map': 34})
     assert len(execution._graph_finished) == 4
-    assert all(('rows_output' in values) is not unavailable for _, values in reports)
-    assert all(('rows_input' in values) is tracking for _, values in reports)
+    assert len(observations) == 16
+    assert all(('rows_input' in event.payload['metrics']) is tracking for event in observations)
     assert bool(execution._unavailable_node_metric_bases) is unavailable
     assert execution._node_metrics[('map', 'p0')] == {
         'rows_input': 14 if tracking else None, 'rows_output': 10}

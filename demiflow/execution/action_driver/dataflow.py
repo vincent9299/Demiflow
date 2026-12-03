@@ -304,7 +304,6 @@ class DataflowExecution:
         self._worker_detail_bytes = 0
         self._active_worker_allocations = set()
         self._peak_active_workers = 0
-        self._report_keys = {}
         self._last_checkpoint_rows = 0
         self._last_checkpoint_outputs: dict[str, int] = {}
         self._last_edge_acks = {}
@@ -1075,15 +1074,6 @@ class DataflowExecution:
         self._check_stop()
         from demiflow.execution.pipeline.checked import current
         self._checked = current()
-        if self._checked is not None:
-            bridge_doc = json.loads(b"".join(self._store.read(sealed.identity_bridge_ref,
-                max_bytes=self._bounds.max_control_bytes)))
-            self._report_keys = {b['occurrence_id']: (self._action.action_id, b['report_node_id'], b['report_occurrence'])
-                                 for b in bridge_doc.get('entries', ())}
-            for occurrence, report_key in self._report_keys.items():
-                self._checked.bind_observation_scope(
-                    report_key, plan_id=physical.plan_id, dag_id=graph.dag_id,
-                    plan_revision=physical.plan_revision, occurrence_id=occurrence)
         from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
         publication_reservation = PublicationReservation(graph, physical.stages, physical.bounds,
             declared=physical.residency.control_reserved_bytes)
@@ -2432,12 +2422,6 @@ class DataflowExecution:
             self._node_metrics[(occ, partition)] = metrics
             from ..journal.run_telemetry import observe_graph_progress
             observe_graph_progress(self._graph_finished, self._graph, self._bounds, payload)
-            key = self._report_keys.get(occ)
-            if key is not None:
-                self._checked.progress(key, **{k: metrics[k] - (old[k] or 0)
-                    for k in metrics if metrics[k] is not None
-                    and (k != 'rows_output' or (occ, partition) not in self._unavailable_node_metric_bases)})
-                self._checked.flush_observations()
             if self._driver_diagnostics is not None:
                 self._driver_diagnostics.submit(event, occurrences=assigned)
             observer = getattr(self, '_observe_progress', None)
@@ -3921,8 +3905,6 @@ class DataflowExecution:
             self._handle_event(event)
             if self._control_residency is not None:
                 self._control_residency.finish_event(event)
-        if self._checked is not None:
-            self._checked.flush_observations(force=True)
 
     # -- E008 close -------------------------------------------------------
     def close(self) -> None:
