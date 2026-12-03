@@ -279,9 +279,10 @@ def _whole_driver(stages, exchanges=()):
     execution._action = SimpleNamespace(action_id='action')
     execution._graph = SimpleNamespace(sources=())
     execution._physical = SimpleNamespace(stages=tuple(stages), splits=(),
-        exchanges=tuple(exchanges), plan_revision=1)
+        exchanges=tuple(exchanges), plan_revision=1, chunk_policies={})
     execution._restore_image = None
     execution._whole_pending = {part: stage.stage_id for stage in stages for part in stage.partitions}
+    execution._chunk_domains = {}
     execution._exchange = SimpleNamespace(finite_seals={})
     execution._works = {}
     execution._endpoints = {}
@@ -364,3 +365,104 @@ def test_whole_finite_consumer_waits_for_original_complete_seal():
     assert execution._whole_runnable_cohort() == ()
     execution._exchange.finite_seals['channel'] = object()
     assert [work.partition_id for work in execution._whole_runnable_cohort()] == ['target0']
+
+
+def test_capture_registers_actual_completed_owner_only_at_local_admission():
+    from demiflow.execution.action_driver.checkpoint_capture import CaptureRound
+    from demiflow.execution.contracts.dataflow import ArtifactRef
+    stage = _whole_stage('stage', 1, 1)
+    execution = _whole_driver((stage,))
+    execution._graph.edges = ()
+    execution._physical.checkpoint_storage_bytes = None
+    execution._contributions = {}
+    work = execution._initial_work(stage, stage.partitions[0])
+    execution._works[work.work_id] = work
+    owner = ('allocation', 'boot', 1)
+    execution._phase_work_assignments[work.work_id] = owner
+    calls = []
+
+    def begin(**kwargs):
+        return SimpleNamespace(cut_id='cut', **kwargs)
+
+    def register(cut_id, **kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(capture_id='capture', request=None)
+
+    execution._checkpoint = SimpleNamespace(begin=begin, register_capture=register,
+        contribute_completion=lambda cut_id, ref: SimpleNamespace(participant_id='participant', completion_ref=ref))
+    capture = CaptureRound(execution, {work.work_id: work}, {work.work_id: owner})
+    assert calls == []
+    assert not capture.all_released
+    # The original work naturally completes while another unit is fixing its
+    # boundary. Capture must consume this new reliable completion, not ask a
+    # now-idle physical instance to freeze its old business work.
+    ref = ArtifactRef('a' * 64, 1, 'store', 'completion', 'application/json')
+    execution._pending_completions[work.work_id] = {'ref': ref}
+    capture.advance()
+    assert calls[0]['assignments'] == {}
+    assert calls[0]['completed'] == {work.work_id: ref}
+    assert capture.all_released
+    assert not capture.sent
+
+
+def test_stop_broadcasts_before_waiting_and_keeps_original_first_failure():
+    execution = object.__new__(driver.DataflowExecution)
+    calls = []
+    primary = OSError('first-stop-failed')
+
+    class Endpoint:
+        def __init__(self, name):
+            self.name = name
+
+        def closed(self):
+            return False
+
+        def begin_stop(self, *, reason, cancel, deadline):
+            calls.append(('begin', self.name, deadline))
+            if self.name == 'a':
+                raise primary
+
+        def finish_stop(self, *, deadline, progress):
+            calls.append(('finish', self.name, deadline))
+            assert progress.keywords == {'received_only': True}
+            if self.name == 'b':
+                raise OSError('second-stop-failed')
+
+    deadline = time.monotonic() + 1
+    with pytest.raises(OSError) as caught:
+        execution._stop_endpoints((Endpoint('a'), Endpoint('b')),
+            reason='test', cancel=True, deadline=deadline)
+    assert caught.value is primary
+    assert calls == [('begin', 'a', deadline), ('begin', 'b', deadline),
+                     ('finish', 'a', deadline), ('finish', 'b', deadline)]
+    assert any('second-stop-failed' in note for note in primary.__notes__)
+
+
+def test_chunk_initialization_preserves_each_original_source_and_split_order():
+    from demiflow.execution.action_driver.chunk_domains import initialize
+    stages = tuple(SimpleNamespace(stage_id=name, occurrences=(name,))
+                   for name in ('sourceA', 'computeA', 'sourceB', 'computeB'))
+    policies = {domain: SimpleNamespace(domain_id=domain, occurrences=(source, compute), source_split_ids=keys)
+                for domain, source, compute, keys in (
+                    ('domainA', 'sourceA', 'computeA', ('a' * 64, 'b' * 64)),
+                    ('domainB', 'sourceB', 'computeB', ('c' * 64,)))}
+    splits = tuple(SimpleNamespace(split_id=key, source_id=source, start_cursor={'offset': 0})
+                   for key, source in (('a' * 64, 'sourceA'), ('b' * 64, 'sourceA'), ('c' * 64, 'sourceB')))
+    execution = SimpleNamespace(_graph=SimpleNamespace(sources=('sourceA', 'sourceB')),
+        _physical=SimpleNamespace(chunk_policies=policies, stages=stages, splits=splits),
+        _chunk_domains={}, _restore_image=None)
+    initialize(execution)
+    assert tuple(execution._chunk_domains['domainA']['source_cursors']) == ('a' * 64, 'b' * 64)
+    assert tuple(execution._chunk_domains['domainB']['source_cursors']) == ('c' * 64,)
+    assert execution._chunk_domains['domainB']['stages'] == ('sourceB', 'computeB')
+
+
+def test_chunk_publication_owner_uses_work_identity_across_domains():
+    from demiflow.execution.action_driver.chunk_domains import _publication_owner
+    first = {'completed': {(0, 0): {'completion': SimpleNamespace(work_id='a')}}}
+    second = {'completed': {(0, 0): {'completion': SimpleNamespace(work_id='b')}}}
+    execution = SimpleNamespace(_chunk_domains={'a': first, 'b': second})
+    state, entry = _publication_owner(execution, 'b')
+    assert state is second and entry is second['completed'][(0, 0)]
+    with pytest.raises(DataflowError, match='one original domain'):
+        _publication_owner(execution, 'missing')

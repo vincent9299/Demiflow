@@ -36,6 +36,7 @@ class CaptureRound:
         self.completion_frontiers = dict(getattr(execution._restore_image, 'completed_work', {}))
         self.completion_frontiers.update(completed)
         self.sent = set()
+        self.registered = set()
         self.anchor_by_work, self.groups = {}, {}
         self.work_order = self._downstream_first(works)
         from ..exchange.streams import exchange_stream_targets
@@ -76,22 +77,45 @@ class CaptureRound:
             if self.chunk and len(active) > 1:
                 raise DataflowError('FENCED', 'One capture unit has multiple active original works')
             anchor = active[0] if active else work_id
-            registration = execution._checkpoint.register_capture(self.cut.cut_id,
-                logical_unit=(work.stage_id, work.partition_id), works=members,
-                assignments={key: owners[key] for key in members},
-                completed={key: completed[key] for key in members if key in completed})
             self.groups[anchor] = tuple(members)
             for key in members:
                 self.anchor_by_work[key] = anchor
-                self.registrations[key] = registration
-            for key in members:
-                if key in completed and type(completed[key]) is ArtifactRef:
-                    value = execution._checkpoint.contribute_completion(self.cut.cut_id, completed[key])
-                    execution._contributions[value.participant_id] = value
-                    # Reliable output already has an actual producer handoff.
-                    # No saver/receipt is invented for this completed member.
-                    self.saved.add(key)
-                    self.released.add(key)
+
+    def _register(self, anchor):
+        """Freeze this unit only when its downstream boundary is available."""
+        if anchor in self.registered:
+            return
+        e = self.execution
+        members = {key: e._works[key] for key in self.groups[anchor]}
+        completed, assignments = {}, {}
+        for key, work in members.items():
+            item = e._pending_completions.get(key)
+            if item is not None:
+                completed[key] = item['ref'] if type(item['ref']) is ArtifactRef else item['completion']
+                continue
+            owner = e._phase_work_assignments.get(key)
+            if owner is None or not e._owns_current_work(e._current_work_endpoints(), key, owner):
+                raise DataflowError('FENCED', 'Local capture lost its actual original work owner')
+            assignments[key] = owner
+        work = members[anchor]
+        registration = e._checkpoint.register_capture(self.cut.cut_id,
+            logical_unit=(work.stage_id, work.partition_id), works=members,
+            assignments=assignments, completed=completed)
+        # 13 returns the immutable original local request. Its members never
+        # mutate after this admission even if the same physical shell is reused.
+        for key in members:
+            self.registrations[key] = registration
+        self.registered.add(anchor)
+        for key, ref in completed.items():
+            if type(ref) is not ArtifactRef:
+                continue
+            value = e._checkpoint.contribute_completion(self.cut.cut_id, ref)
+            e._contributions[value.participant_id] = value
+            self.completion_frontiers[key] = ref
+            self.saved.add(key)
+            self.released.add(key)
+            for receiver in self.captured:
+                self._forward(receiver, key)
 
     def _downstream_first(self, works):
         graph, physical = self.execution._graph, self.execution._physical
@@ -124,9 +148,12 @@ class CaptureRound:
             if (work_id in self.captured or work_id in self.saved or work_id in self.sent
                     or not dependencies <= self.captured.keys() | self.saved):
                 continue
+            self._register(work_id)
+            if set(members) <= self.saved:
+                continue
             if work_id not in self.sent:
                 registration = self.registrations[work_id]
-                allocation, _, epoch = self.cut.work_assignments[work_id]
+                allocation, _, epoch = registration.request.work_assignments[work_id]
                 deadline = max(1, int((e._checkpoint_deadline - time.monotonic()) * 1000))
                 e._endpoints[allocation].request_capture(checkpoint_capture_command(registration.request,
                     capture_id=registration.capture_id, role='business', work_id=work_id,
@@ -235,4 +262,4 @@ class CaptureRound:
 
     @property
     def all_released(self):
-        return self.released == self.registrations.keys()
+        return self.registered == self.groups.keys() and self.released == self.registrations.keys()

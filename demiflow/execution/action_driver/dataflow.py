@@ -223,6 +223,7 @@ class DataflowExecution:
         self._awaiting_release_image = None
         self._lease_by_operation: dict[str, WorkerLease] = {}
         self._whole_pending = {}
+        self._terminal_stop_progress = {}
         self._sinks = {}
         self._restore_image: RecoveryImage | None = None
         self._verified_completed_image: RecoveryImage | None = None
@@ -310,6 +311,16 @@ class DataflowExecution:
             return
         if completion not in {"terminal_satisfied", "cancelled"}:
             raise DataflowError('INVALID_CONTRACT', 'Invalid terminal stop reason')
+        progress = self._terminal.publication_progress() if self._terminal is not None else None
+        if progress is not None:
+            observed = dict(work_id=progress[0], consumed_rows=progress[1])
+            if self._control_residency is not None:
+                self._control_residency.reserve_retained(observed)
+            self._terminal_stop_progress = observed
+            if self._chunk_domains:
+                from .chunk_domains import _publication_owner
+                state, _ = _publication_owner(self, progress[0])
+                state['head_output_rows'] = progress[1]
         self._terminal_completion = completion
         self._stopping = True
         self._terminal_stop_deadline = (time.monotonic() +
@@ -421,6 +432,9 @@ class DataflowExecution:
         splits = tuple(split.split_id for source in source_ids
                        for index, split in enumerate(s for s in self._physical.splits if s.source_id == source)
                        if stage.partitions[index % len(stage.partitions)] == partition_id)
+        if any(stage.occurrences == (policy.occurrences[0],)
+               for policy in self._physical.chunk_policies.values()) and len(splits) != 1:
+            raise DataflowError('FENCED', 'Chunk source work requires its original single split mapping')
         work = PartitionWork('demiflow.partition_work.v1',
             compute_whole_work_id(self._action.action_id, self._physical.plan_revision,
                                   stage.stage_id, partition_id),
@@ -1374,6 +1388,10 @@ class DataflowExecution:
         fits = phase_fits(tuple(stage.stage_id for stage in stages))
         prior = self._checkpoint.residency
         durable = any(edge.mode == 'durable_incremental' for edge in self._physical.exchanges)
+        if (not durable and prior is not None and prior.get('schema') in (
+                'demiflow.durable_residency.v1', 'demiflow.durable_residency.v2')):
+            raise DataflowError('INCOMPATIBLE_HISTORY',
+                'Original parked partition history has no sealed durable handoff; start a new run')
         if durable and (not fits or prior is not None and
                 prior.get('schema') in ('demiflow.durable_residency.v1', 'demiflow.durable_residency.v2')):
             from demiflow.execution.action_driver.durable_residency import DurableResidency
@@ -1454,9 +1472,10 @@ class DataflowExecution:
         members = (set(self._durable_residency.partition_groups[phase_index])
                    if self._durable_residency is not None else {p for s in stages for p in s.partitions})
         pending = self._instance_demands(stages, members=members)
+        chunk_compute = {sid for state in self._chunk_domains.values() for sid in state['stages'][1:]}
         whole = {partition: stage.stage_id for stage in stages for partition in stage.partitions
                  if partition in members and not self._work_completed(stage, partition)
-                 and (not self._chunk_domains or self._initial_work(stage, partition).source_split_ids)}
+                 and stage.stage_id not in chunk_compute}
         if self._control_residency is not None:
             self._control_residency.reserve_retained(whole)
         self._whole_pending = whole
@@ -1528,7 +1547,10 @@ class DataflowExecution:
         if self._chunk_domains:
             return  # Chunk inputs have their original work/ref, not parked deliveries.
         if self._durable_residency is not None:
-            for target in self._durable_residency.launched(self._endpoints, self._by_partition):
+            active = {key: (self._works[key], owner) for key, owner in self._phase_work_assignments.items()
+                      if key in self._started_works and key not in self._pending_completions}
+            for target in self._durable_residency.launched(self._endpoints, self._by_partition,
+                                                          active_work_assignments=active):
                 self._idle.discard(target._allocation_id)
         else:
             # These are original ACKed producer tails, not a restarted producer.
@@ -1585,6 +1607,16 @@ class DataflowExecution:
                     runnable = self._work_completed(stages[owners[part]], part)
                     continue
                 group.add(part)
+                source_domain = next((domain for domain, state in self._chunk_domains.items()
+                                      if owners[part] == state['stages'][0]), None)
+                if source_domain is not None:
+                    work = self._initial_work(stages[owners[part]], part)
+                    state = self._chunk_domains[source_domain]
+                    split = self._physical.chunk_policies[source_domain].source_split_ids.index(work.source_split_ids[0])
+                    if (split != state['next_source'][0] or state['next_delivery'] < (split, 0)
+                            or any(owners[member] == owners[part] for member in active)):
+                        runnable = False
+                        break
                 for edge in self._physical.exchanges:
                     if (edge.chunk_domain_id is not None
                             or set(edge.producer_partitions).intersection(edge.consumer_partitions)):
@@ -2689,7 +2721,9 @@ class DataflowExecution:
                 endpoint.send_business({'kind': 'pause'})
 
     def _accept_work_completion(self, event):
-        if self._physical.chunk_policies:
+        work = self._works.get(event.work_id)
+        if work is not None and (work.chunk is not None or any(
+                work.stage_id == state['stages'][0] for state in self._chunk_domains.values())):
             from .chunk_domains import accept_completion
             return accept_completion(self, event)
         from demiflow.execution.contracts.dataflow_codec import decode_wire
@@ -3651,18 +3685,36 @@ class DataflowExecution:
             pending_error = _retain_cleanup_error(pending_error, exc)
         # Close reconciles the unpublished cut after its actual saves have
         # stopped. Cancellation alone gives no permission to drop a hold.
-        # K3 Cancel itself closes that endpoint, so it needs the same actual
-        # reader-before-writer order as Drain, including partial batch roots.
-        for endpoint in self._endpoint_drain_order():
-            try:
-                endpoint.cancel(reason, deadline_ms=self._cleanup_grace_ms(),
-                    progress=self._progress_cleanup_controls)
-            except BaseException as exc:
-                pending_error = _retain_cleanup_error(pending_error, exc)
+        try:
+            self._stop_endpoints(self._endpoint_drain_order(), reason=reason, cancel=True,
+                deadline=time.monotonic() + self._cleanup_grace_ms() / 1000)
+        except BaseException as exc:
+            pending_error = _retain_cleanup_error(pending_error, exc)
         if pending_error is not None:
             raise pending_error
         # Unknown model requests are never replayed and committed results are
         # never deleted; physical owners are released only on confirmed exit.
+
+    def _stop_endpoints(self, endpoints, *, reason, cancel, deadline):
+        """Notify all original owners before waiting on any K3 stop result."""
+        from functools import partial
+        endpoints = tuple(endpoints)
+        failure = None
+        for endpoint in endpoints:
+            try:
+                if not endpoint.closed():
+                    endpoint.begin_stop(reason=reason, cancel=cancel, deadline=deadline)
+            except BaseException as exc:
+                failure = _retain_cleanup_error(failure, exc)
+        for endpoint in endpoints:
+            try:
+                if not endpoint.closed():
+                    endpoint.finish_stop(deadline=deadline,
+                        progress=partial(self._progress_cleanup_controls, received_only=True))
+            except BaseException as exc:
+                failure = _retain_cleanup_error(failure, exc)
+        if failure is not None:
+            raise failure
 
     def _progress_cleanup_controls(self, current, deadline, *, received_only=False):
         """Keep original sibling RPCs live while one K3 call owns its response.
@@ -3672,6 +3724,8 @@ class DataflowExecution:
         can close. This path neither dispatches new rows nor reads the current
         endpoint's socket, whose K3 response belongs to the waiting call.
         """
+        if self._terminal is not None:
+            self._terminal.drain_releases()
         self._settle_polled_controls()
         # K3 owns the current connection's next response, but its previously
         # received return events still belong to the ordinary control pump.
@@ -3774,11 +3828,9 @@ class DataflowExecution:
         # Finish actor aclose and reader teardown while the driver journal is
         # still reachable. Physical termination remains the final fallback.
         endpoints = self._endpoint_drain_order()
+        cleanup(lambda: self._stop_endpoints(endpoints, reason='execution_close', cancel=False,
+            deadline=time.monotonic() + deadline_ms / 1000))
         for endpoint in endpoints:
-            def drain():
-                if not endpoint.closed():
-                    endpoint.drain(deadline_ms=deadline_ms, progress=self._progress_cleanup_controls)
-            cleanup(drain)
             cleanup(lambda: self._drain_worker_observations(endpoint))
         for endpoint in endpoints:
             def retire():
@@ -4013,16 +4065,25 @@ class DataflowExecution:
         for endpoint in self._endpoints.values():
             cleanup(lambda: control.discard_exited_worker_replies(endpoint._assignment.lease))
         unconfirmed_cuts_cleared = False
+        material_cleanup_complete = True
         if self._checkpoint is not None:
-            _, unconfirmed_cuts_cleared = cleanup(self._checkpoint.close)
+            material_cleanup_complete, unconfirmed_cuts_cleared = cleanup(self._checkpoint.close)
         for item in self._pending_completions.values():
-            cleanup(lambda: self._release_completed_hold(item))
+            released, _ = cleanup(lambda: self._release_completed_hold(item))
+            material_cleanup_complete &= released
             if unconfirmed_cuts_cleared and not item['hold_released']:
-                cleanup(lambda: self._release_completion_custody(item))
+                released, _ = cleanup(lambda: self._release_completion_custody(item))
+                material_cleanup_complete &= released
         if unconfirmed_cuts_cleared and self._chunk_domains:
             from .chunk_domains import release_source_custody
-            cleanup(lambda: release_source_custody(self))
-        store_closed, _ = cleanup(self._store.close)
+            released, _ = cleanup(lambda: release_source_custody(self))
+            material_cleanup_complete &= released
+        # A durable cleanup retry still needs this original parent to produce
+        # its scope-bound view. Closing it after a failed hold release would
+        # make the same owner's next pure cleanup fail as a closed writer.
+        store_closed = False
+        if material_cleanup_complete:
+            store_closed, _ = cleanup(self._store.close)
         if store_closed:
             from ..storage.gc import collect_published_orphans
             if self._physical is None and self._state == 'succeeded':
