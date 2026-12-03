@@ -46,10 +46,25 @@ def select_replay_batch(records, expected, bounds):
 
 class NativeBatchMembership:
     def __init__(self,services,node,partition):
+        from demiflow.execution.contracts.dataflow import PartitionWork
+        work, epoch = getattr(services, 'work', None), getattr(services, 'assignment_epoch', None)
+        if (type(work) is not PartitionWork or work.partition_id != partition
+                or type(epoch) is not int or not 0 < epoch < 2**63):
+            raise DataflowError('INVALID_CONTRACT', 'Native membership requires its original work and epoch')
         self.services,self.node,self.partition=services,node,partition
+        self._work_binding = (work, epoch)
         self._cached=(-1,None)
 
+    def _check_request(self, ordinal):
+        if type(ordinal) is not int or not 0 <= ordinal < 2**63:
+            raise DataflowError('INVALID_CONTRACT', 'Native membership ordinal must be a nonnegative int63')
+        epoch = getattr(self.services, 'assignment_epoch', None)
+        if (type(epoch) is not int
+                or (getattr(self.services, 'work', None), epoch) != self._work_binding):
+            raise DataflowError('FENCED', 'Native membership lost its original work binding')
+
     def _request(self,ordinal,members=None):
+        self._check_request(ordinal)
         services=self.services
         request={'schema':SCHEMA,'partition':self.partition,'ordinal':ordinal,'members':members}
         raw=document(request,services.bounds.max_control_bytes)
@@ -64,11 +79,13 @@ class NativeBatchMembership:
         return _thaw_json(reply.value)
 
     def expected(self,ordinal):
+        self._check_request(ordinal)
         if self._cached[0]!=ordinal:
             self._cached=(ordinal,self._request(ordinal))
         return self._cached[1]
 
     def bind(self,ordinal,records):
+        self._check_request(ordinal)
         value=[member(record,self.services.bounds) for record in records]
         bound=self._request(ordinal,value)
         if bound!=value:
