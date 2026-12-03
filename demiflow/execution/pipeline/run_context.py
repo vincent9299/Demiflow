@@ -120,9 +120,9 @@ def _maintenance_owner(journal, configuration, *, recover_resources=False, prese
         raise
     finally:
         # Physical scopes alone cannot prove material reconciliation. A failed
-        # recovery or orphan cleanup retains the same durable owner even when
-        # no physical scope remains; the next fenced maintenance must retry it.
-        release = not (recover_resources and failure is not None)
+        # recovery, admitted effect or orphan cleanup retains the same durable
+        # owner even without physical scopes; later maintenance must retry it.
+        release = failure is None
         if release:
             try:
                 journal._check_maintenance_deadline()

@@ -46,9 +46,10 @@ def test_failed_executor_binding_closes_the_original_owned_adapter(
     assert context._worker_host_scope is None
 
 
-@pytest.mark.parametrize('phase', ['recovery', 'orphan'])
+@pytest.mark.parametrize(('phase', 'recover_resources'),
+                         [('recovery', True), ('orphan', True), ('publication', False)])
 def test_failed_maintenance_retains_owner_even_without_physical_scopes(
-        tmp_path, monkeypatch, entry_without_source_proof, phase):
+        tmp_path, monkeypatch, entry_without_source_proof, phase, recover_resources):
     from demiflow.execution.hosts.run_state import RunResourceState
 
     with RunContext.start(tmp_path / 'run') as run:
@@ -68,8 +69,8 @@ def test_failed_maintenance_retains_owner_even_without_physical_scopes(
         patch.setattr(run_context, '_claim_and_recover', recover)
         with pytest.raises(RuntimeError) as raised:
             with run_context._maintenance_owner(journal, configuration,
-                                                 recover_resources=True):
-                assert phase == 'orphan'
+                                                 recover_resources=recover_resources):
+                assert phase in ('orphan', 'publication')
                 raise failure
         assert raised.value is failure
         assert not RunResourceState(journal).unfinished_scopes(configuration['run_id'])
