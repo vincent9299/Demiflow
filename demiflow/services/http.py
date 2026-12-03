@@ -244,10 +244,16 @@ class _HTTPOwner:
                     if self._process.poll() is not None:
                         raise ModelServiceError(f'HTTP service exited ({self._process.returncode}); see {spec.log_path}')
                     try:
-                        response = await asyncio.wait_for(bounded_metadata_get(client,origin+spec.ready_path), max(0.01,deadline-time.monotonic()))
+                        # A failed readiness probe is an expected retry within
+                        # this startup, not a failed supervised service task.
+                        # Keep the timeout on the owner task; wait_for would
+                        # create a separately observed failing child per probe.
+                        async with asyncio.timeout(max(0.01, deadline-time.monotonic())):
+                            response = await bounded_metadata_get(client, origin+spec.ready_path)
                         response.raise_for_status()
                         if spec.expected_model is not None:
-                            response = await asyncio.wait_for(bounded_metadata_get(client,spec.base_url+'/models'),max(0.01,deadline-time.monotonic()))
+                            async with asyncio.timeout(max(0.01, deadline-time.monotonic())):
+                                response = await bounded_metadata_get(client, spec.base_url+'/models')
                             response.raise_for_status()
                             names = served_model_names(response.json())
                             matched = (names == [spec.expected_model] if spec.model_match == 'exact'
