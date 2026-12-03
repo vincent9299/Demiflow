@@ -404,7 +404,8 @@ def minimum_workspace_graph(graph, bounds, *, allow_measured_terminal=False, mea
     return replace(graph, nodes=tuple(nodes))
 
 
-def allocate_workspace_slack(graph, floor_graph, stages, residency, *, hosts, bounds, source_domains=None):
+def allocate_workspace_slack(graph, floor_graph, stages, residency, *, hosts, bounds, source_domains=None,
+                             source_snapshots=()):
     """Expand optional codec capacity inside each selected co-resident group.
 
     A worker in a phased group need not share its slack with unrelated phases.
@@ -445,7 +446,8 @@ def allocate_workspace_slack(graph, floor_graph, stages, residency, *, hosts, bo
                 values[occ] = target - minimum
         extras[stage.stage_id] = values
 
-    from .dataflow_place import _source_hosts, _isolation_tokens
+    from .dataflow_place import _source_hosts, _isolation_tokens, _resident_replicas, _source_widths
+    source_widths = _source_widths(stages, source_snapshots)
     eligible_hosts = {}
     for stage in stages:
         eligible = tuple(host for host in _source_hosts(hosts, stage.occurrences, source_domains)
@@ -463,8 +465,8 @@ def allocate_workspace_slack(graph, floor_graph, stages, residency, *, hosts, bo
     for ids in residency.simultaneous_groups:
         group = [by_id[name] for name in ids]
         def replicas(stage):
-            count = min(len(stage.partitions), stage.replica_target)
-            if len(group) > 1 and count != len(stage.partitions):
+            count = _resident_replicas(stage, group, source_widths=source_widths)
+            if count != min(len(stage.partitions), stage.replica_target):
                 raise _error('INVALID_CONTRACT', 'Whole codec slack requires finalized actual replica targets')
             return count
         footprint = sum(max(s.resident_bytes, s.profile.requests['memory_bytes']) * replicas(s) for s in group)

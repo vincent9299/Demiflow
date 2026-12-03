@@ -23,8 +23,9 @@ A key reaches a node from exactly one of these writers, in the order they run:
 
 ``configuration_findings`` and ``report_configuration`` remain report-only
 diagnostic APIs. New compilation also rejects the explicitly qualified rules
-below, through the same scan. Other findings still warn. Budget probes and the
-two historical declaration rechecks only report; sealed graphs are not checked
+below, through the same scan. Static schema compilation enforces these same
+structural rules. Other findings still warn. The two historical declaration
+rechecks only report; sealed graphs are not checked
 retroactively. Purpose is an internal call-site token, never a DTO/config field.
 
 The key names owned by other modules (``publication_workspace``,
@@ -165,7 +166,6 @@ PREDICTION_KEYS = {key.name: key for key in (
     _key('predict_parameters', 'lowering', _mapping, 'effective predictor parameters'),
     _key('predict_input_schema', 'lowering', _mapping, 'required holdout columns and types'),
     _key('predict_output_schema', 'lowering', _mapping, 'the columns and types emitted by the predictor'),
-    _key('predict_output_cardinality', 'lowering', lambda v: v in ('one_to_one', 'arbitrary'), 'sealed model row correspondence capability'),
     _key('predict_model_format', 'lowering', _text, 'model format accepted by the predictor'),
 )}
 
@@ -323,13 +323,9 @@ HISTORICAL_KEYS: Mapping[str, str] = {
     'initial_program': 'program holding the initial accumulator of a reduce sealed in the earlier form',
     'reducer_kwargs': 'inline reducer keyword arguments of a reduce sealed in the earlier form',
 }
-# The declaration of a kernel that exists and has unit tests, but that no compile
-# stage produces. No compiled plan can reach these kernels:
-# - the kernel-level aggregate (kernels/aggregate.py): the aggregate terminal of a
-#   compiled plan is computed in the worker terminal from its action program;
-UNPRODUCED_KEYS: Mapping[str, str] = {
-    'aggregates': 'aggregate declarations of the kernel-level aggregate',
-}
+# The retired kernel-level aggregate has no execution reader. AggregateOp's
+# callable tuple belongs to its sealed program, never an inline configuration.
+UNPRODUCED_KEYS: Mapping[str, str] = {}
 # A newly compiled graph that carried one of either group would be reported.
 READ_WITHOUT_WRITER: Mapping[str, str] = {**HISTORICAL_KEYS, **UNPRODUCED_KEYS}
 
@@ -343,7 +339,7 @@ def declared_fields(kind: str):
         return None
     keys = frozenset(field.name for field in fields(operation)) - NOT_COPIED
     # The callable tuple is sealed as a program. Only aggregate_names is
-    # emitted by the new lowering. The old inline key has reader-only status.
+    # emitted by the lowering; an inline callable tuple is never admitted.
     return keys - {'aggregates'} if kind == 'AggregateOp' else keys
 
 
@@ -391,7 +387,7 @@ def _admitted(node) -> frozenset | None:
     if kind == 'WriteOp':
         # The same bounded Arrow codec carries the producer's passive input
         # structure here. It is not the write's output_ref-enriched schema.
-        keys |= {SCHEMA_KEY, 'completion_barrier', 'target_kind', 'publication_workspace', 'publication_min_bytes', 'batch_size', 'write_selection', 'fixed_input_batch_rows', 'reference_kind', 'input_carrier', 'output_carrier'}
+        keys |= {SCHEMA_KEY, 'completion_barrier', 'target_kind', 'publication_workspace', 'publication_min_bytes', 'batch_size', 'write_selection', 'fixed_input_batch_rows', 'reference_kind', 'input_carrier', 'output_carrier', 'commit_scope', 'native_options'}
     if kind == 'RandomShuffleOp':
         keys |= {'shuffle_order_version'}
     if kind in TASK_KINDS:
@@ -623,8 +619,9 @@ def report_configuration_stage(nodes, connections, *, action_id, stage, edge_cou
 
     Connections are occurrence pairs, including at stages with private integer
     edge indices. No intermediate public graph, digest or configuration copy is
-    needed. Probes and historical declaration rechecks retain warning semantics.
+    needed. Only historical declaration rechecks retain warning semantics.
     """
     _check_purpose(_purpose)
     _report(_scan(nodes, connections, stage=stage), action_id=action_id, stage=stage,
-            node_count=len(nodes), edge_count=edge_count, collect_all=False, _reject=_purpose is _NEW)
+            node_count=len(nodes), edge_count=edge_count, collect_all=False,
+            _reject=_purpose is _NEW or _purpose is _SCHEMA_ONLY)

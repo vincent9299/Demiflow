@@ -221,14 +221,15 @@ def specialize_graph_stages(graph, stages, *, policy, bounds, hosts=None, source
         if len(stage.occurrences) != 1:
             raise DataflowError('INVALID_CONTRACT', 'graph router may not be fused')
         readers = tuple(routers[names[0]]['reader_ids'])
-        if len(readers) > min(bounds.max_partitions, policy.max_replicas):
-            raise DataflowError('RESOURCE_INFEASIBLE', 'graph readers exceed admitted replica ceiling')
+        if len(readers) > bounds.max_partitions:
+            raise DataflowError('BUDGET_EXCEEDED', 'graph readers exceed the logical partition bound')
         # Replica concurrency is distinct from immutable reader membership.
         # A singleton resident stage may cycle these original partitions under
         # its admitted worker ceiling; memory-connected groups remain strict.
-        concurrency = min(len(readers), policy.max_active_workers or len(readers))
+        concurrency = min(len(readers), policy.max_replicas,
+                          policy.max_active_workers or policy.max_replicas)
         result.append(replace(stage, partitions=readers, replica_min=1,
-                              replica_target=concurrency, replica_max=len(readers)))
+                              replica_target=concurrency, replica_max=concurrency))
     result = _colocate_literal_prefix(graph, tuple(result), policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
     return _colocate_private_tags(graph, result, policy=policy, bounds=bounds, source_domains=source_domains, hosts=hosts)
 
@@ -547,7 +548,8 @@ def tighten_graph_credits(graph, exchanges, *, bounds):
         if explicit or exchange.edge_id in routed else exchange for exchange in exchanges)
 
 
-def pack_graph_residency(graph, stages, exchanges, residency, *, requested, hosts, bounds, policy, source_domains=None):
+def pack_graph_residency(graph, stages, exchanges, residency, *, requested, hosts, bounds, policy,
+                         source_domains=None, source_snapshots=()):
     """Keep affordable original memory edges under the sole native solver.
 
     The fallback first proves a legal durable plan. Deterministic, bounded
@@ -582,7 +584,7 @@ def pack_graph_residency(graph, stages, exchanges, residency, *, requested, host
                 max_active_workers=policy.max_active_workers,
                 max_cpu_millis=sealed_execution_ceilings(graph).get('cpu_millis'),
                 publication_workspace_bytes=publication, publication_reservation=reservation,
-                source_domains=source_domains)
+                source_domains=source_domains, source_snapshots=source_snapshots)
         except DataflowError as error:
             if error.code != 'RESOURCE_INFEASIBLE':
                 raise

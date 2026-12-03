@@ -458,16 +458,29 @@ def test_p002():
 # --- P003 ---
 
 def test_p003():
+    from dataclasses import replace
+    from demiflow.data.plan import SelectColumnsOp
+    from demiflow.execution.contracts.dataflow import thaw_json
+    from demiflow.planning.dataflow_compile import compile_kernel_spec
+
     profile = _profile(memory=8 * MiB)
-    a = _node("a", "map", _kernel("map", "cpu", profile))
-    b = _node("b", "map", _kernel("map", "cpu", profile))
+    kernel = compile_kernel_spec(SelectColumnsOp(('x',)), program_ref=None, bounds=_bounds())
+    kernel = replace(kernel, profile=profile, configuration=thaw_json(kernel.configuration))
+    a = _node("a", "projection", kernel)
+    b = _node("b", "projection", kernel)
     src = _node("s", "source", _kernel("items_source", "cpu", profile, inputs=()), node_kind="source")
-    graph = _graph([src, a, b], [_edge("s", "a"), _edge("a", "b")], ("b",), ("s",))
+    graph = _graph([src, a, b], [_edge("s", "a", input_port='main'),
+                               _edge("a", "b", input_port='main')], ("b",), ("s",))
     stages = place.partition_stages(graph, policy=_policy(), bounds=_bounds())
     fused = place.select_fusion_groups(graph, stages, policy=_policy())
     ab = next(s for s in fused if _id("a") in s.occurrences)
     assert _id("b") in ab.occurrences  # pure same-resource linear chain fused, occurrences kept
     assert ab.resident_bytes == sum(s.resident_bytes for s in stages if s.occurrences[0] in {_id("a"), _id("b")})
+
+    # Historical pure/state-none labels alone do not prove work lifetime or
+    # row independence. Keep the original opaque map as a negative witness.
+    opaque = _node('b', 'map', _kernel('map', 'cpu', profile))
+    assert not place._fusible(stages[1], stages[2], a, opaque)
 
     # Two stages each filling the per-replica budget must not fuse into a double allowance.
     full = _bounds(max_batch_bytes=8 * MiB)
