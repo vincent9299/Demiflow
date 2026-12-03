@@ -1669,7 +1669,18 @@ def _restricted_transport_selection(graph, snapshots, splits, *, policy, hosts, 
             raise
         error.add_note('transport: proved shared candidate is also infeasible: ' + str(second))
         raise error from second
-    exchanges = tuple(replace(edge, transport_requirement=SHARED) if edge.edge_id in edges
+    # A positive copy saving is only a candidate fact. Small native bodies may
+    # save less than their receiver shells, and final slack may restore another
+    # consumer's universal floor. Restrict only inputs whose selected kernel
+    # window actually needs the native proof; unrelated branches retain any.
+    kernels = {node.occurrence_id: node.kernel for node in graph.nodes}
+    native_windows = {occ for stage in physical.stages
+                      for occ, window in (stage.kernel_memory_bytes or {}).items()
+                      if window < kernels[occ].configuration.get(
+                          'codec_min_bytes', kernels[occ].profile.requests['memory_bytes'])}
+    required_edges = {edge.edge_id for edge in graph.edges
+                      if edge.edge_id in edges and edge.consumer in native_windows}
+    exchanges = tuple(replace(edge, transport_requirement=SHARED) if edge.edge_id in required_edges
                       and edge.mode == 'memory_incremental' and edge.distribution is not None
                       and edge.chunk_domain_id is None else edge for edge in physical.exchanges)
     physical = replace(physical, exchanges=exchanges, plan_id='0' * 64)
