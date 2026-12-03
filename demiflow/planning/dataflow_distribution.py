@@ -78,6 +78,27 @@ def routed_distribution(producer, spec, requirement):
     return _plain(partitions)
 
 
+def _validate_input_distribution(requirement, layout, partitions):
+    """A derived route fact must also meet the original consumer requirement.
+
+    One owner can receive every key without a hash exchange. Multiple owners
+    need the exact keys, encoding and bucket ordinals, including on override
+    and final-validation paths; an unknown layout cannot stand in for them.
+    """
+    kind = requirement.get('kind', 'unknown')
+    if kind == 'unknown':
+        return
+    valid = layout.partitions == tuple(partitions)
+    if len(partitions) > 1:
+        valid = valid and layout.kind == kind
+    if kind == 'hash' and layout.kind == 'hash':
+        valid = valid and (layout.keys == tuple(requirement['keys'])
+            and layout.key_encoding_version == requirement['key_encoding_version']
+            and layout.partition_function == requirement['partition_function'])
+    if not valid:
+        raise DataflowError('INVALID_CONTRACT', 'Selected route does not satisfy the sealed input distribution')
+
+
 def infer_layouts(graph, stages, exchanges, *, optimize=False):
     """Recompute every occurrence and channel after the final route selection."""
     from .dataflow_place import _topo_order
@@ -113,6 +134,7 @@ def infer_layouts(graph, stages, exchanges, *, optimize=False):
                                    distribution=replace(producer, partitions=original.consumer_partitions))
                 channels[edge.edge_id] = original
             layout = routed_distribution(producer, original, requirement)
+            _validate_input_distribution(requirement, layout, owners[occ].partitions)
             inputs[edge.input_port] = routed[edge.edge_id] = layout
         outputs[occ] = infer_output_distribution(node, inputs, output_partitions=owners[occ].partitions)
     return outputs, routed, tuple(channels[edge.edge_id] for edge in exchanges)

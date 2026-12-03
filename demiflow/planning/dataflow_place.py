@@ -1097,19 +1097,52 @@ def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow,
     from .dataflow_training import validate_fixed_dataset_sources
     validate_fixed_dataset_sources(graph, physical.sources)
     split_ids: set[str] = set()
+    split_domains = {}
     for split in physical.splits:
         if split.source_id not in snapshot_ids:
             raise _error("SOURCE_CHANGED", "split references an unknown source snapshot", split_id=split.split_id)
         if split.split_id in split_ids:
             raise _error("INVALID_CONTRACT", "duplicate split_id", split_id=split.split_id)
         split_ids.add(split.split_id)
+        if physical.schema == 'demiflow.physical_dataflow.v8':
+            previous = split_domains.setdefault(split.source_id, split.required_domain)
+            if previous != split.required_domain:
+                raise _error('INVALID_CONTRACT', 'Sealed source splits disagree on access domain')
+    if physical.schema == 'demiflow.physical_dataflow.v8' and set(split_domains) != snapshot_ids - refs:
+        raise _error('SOURCE_CHANGED', 'Sealed splits must cover every executable source, including empty sources')
 
     # Re-derive source-only waves from the original sealed source facts. Every
     # other memory consumer still needs all logical targets simultaneously.
     by_id = {stage.stage_id: stage for stage in physical.stages}
     members = [key for group in physical.residency.simultaneous_groups for key in group]
-    if len(members) != len(set(members)) or set(members) != set(by_id):
+    if (len(members) != len(set(members)) or set(members) != set(by_id)
+            or any(not group for group in physical.residency.simultaneous_groups)):
         raise _error('INVALID_CONTRACT', 'Residency must cover each original stage exactly once')
+    reservation = None
+    if physical.schema == 'demiflow.physical_dataflow.v8':
+        # A digest binds the supplied claims, not their consistency. A memory
+        # channel still needs both endpoints in the same runnable cohort even
+        # when a caller supplies a newly digested, otherwise valid plan.
+        cohorts = {key: index for index, group in enumerate(physical.residency.simultaneous_groups)
+                   for key in group}
+        for edge in graph.edges:
+            if (modes[edge.edge_id] == _MEMORY_MODE
+                    and cohorts[owner[edge.producer].stage_id] != cohorts[owner[edge.consumer].stage_id]):
+                raise _error('INVALID_CONTRACT', 'Sealed memory channel crosses its runnable cohort')
+        required = (sum(edge.storage_bytes for edge in physical.exchanges
+                        if edge.chunk_domain_id is None and edge.mode in _DURABLE_MODES)
+                    + sum(chunk.max_pending_chunks * chunk.max_chunk_spill_bytes
+                          for chunk in physical.chunk_policies.values())
+                    + (physical.checkpoint_storage_bytes or 0))
+        if required != physical.residency.required_spill_bytes or required > physical.bounds.max_spill_bytes:
+            raise _error('INVALID_CONTRACT', 'Sealed spill differs from original exchange, domain and checkpoint storage')
+        if not physical.chunk_policies:
+            # Reuse the publication owner's selected-grant interpretation.
+            # Earlier finite phases may reuse its optional publication space;
+            # the original control/driver minimum must remain reserved.
+            from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
+            reservation = PublicationReservation(graph, physical.stages, physical.bounds,
+                                                 declared=physical.residency.control_reserved_bytes)
     source_widths = _source_widths(physical.stages, physical.sources)
     chunk_occurrences = {occ for chunk in physical.chunk_policies.values() for occ in chunk.occurrences}
     chunk_stages = {stage.stage_id for stage in physical.stages
@@ -1124,6 +1157,18 @@ def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow,
         if (physical.policy.max_active_workers is not None
                 and sum(counts.values()) > physical.policy.max_active_workers):
             raise _error('INVALID_CONTRACT', 'Sealed memory cohort exceeds its original active worker ceiling')
+        if physical.schema == 'demiflow.physical_dataflow.v8':
+            reserved = (reservation.reserved(keys) if reservation is not None
+                        else physical.residency.control_reserved_bytes)
+            footprint = sum(max(stage.resident_bytes, stage.profile.requests['memory_bytes'])
+                            * counts[stage.stage_id] for stage in group)
+            if footprint + reserved > physical.bounds.max_resident_bytes:
+                raise _error('INVALID_CONTRACT', 'Sealed cohort exceeds its original resident memory budget')
+            from demiflow.execution.contracts.dataflow import sealed_execution_ceilings
+            ceiling = sealed_execution_ceilings(graph).get('cpu_millis')
+            if ceiling is not None and sum(stage.profile.requests['cpu_millis'] * counts[stage.stage_id]
+                                           for stage in group) > ceiling:
+                raise _error('INVALID_CONTRACT', 'Sealed cohort exceeds its original CPU ceiling')
 
     if _RECOVERY_STRENGTH[physical.recovery] < _RECOVERY_STRENGTH[physical.policy.required_recovery]:
         raise _error("INVALID_CONTRACT", "recovery guarantee weaker than required_recovery")
