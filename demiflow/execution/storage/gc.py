@@ -1416,7 +1416,7 @@ def _collect(journal, fence, *, bounds, max_objects=64, deadline=None, checkpoin
                         break
                     for reference in rows:
                         after = reference['path']
-                        if after in trace.states:
+                        if after in trace.states or after in trace._native_state_roles:
                             continue
                         path = journal.directory / after
                         _no_symlink(path)
