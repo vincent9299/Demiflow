@@ -87,6 +87,12 @@ def _build_v3_executor(config, *, control, peer_bind_host):
     if (shared_store is None or shared_store.store_id != store_id
             or shared_store.reclamation_binding != binding):
         raise DataflowError('FENCED', 'Worker launch changed its authenticated store reclamation binding')
+    if config.get('host_id') != assignment.lease.host_id:
+        raise DataflowError('FENCED', 'Worker launch source domains belong to another host')
+    domains = config.get('source_domains')
+    if type(domains) is not list:
+        raise DataflowError('INVALID_CONTRACT', 'Worker launch requires explicit source domains')
+    domains = _validate_host_source_domains(tuple(domains), bounds=assignment.bounds)
     cache_value = config.get("cache")
     owned_cache = None
     if cache_value is None:
@@ -98,7 +104,7 @@ def _build_v3_executor(config, *, control, peer_bind_host):
     owned_cache = Path(owned_cache) if owned_cache is not None else cache / assignment.lease.allocation_id
     try:
         services = make_runtime_services(assignment, transport=transport, cache=cache,
-                                         peer_bind_host=peer_bind_host)
+                                         peer_bind_host=peer_bind_host, host_source_domains=domains)
     except BaseException:
         import shutil
         shutil.rmtree(owned_cache, ignore_errors=True)
@@ -284,8 +290,7 @@ class WorkerRuntime:
     def _cancel(self, payload):
         self._admit_open = False
         if self._v3_executor is not None:
-            self._v3_executor.cancel(payload.get("reason", "cancel"),
-                                     deadline_ms=int(payload.get("deadline_ms", 1000)))
+            self._v3_executor.cancel(payload['reason'], deadline_ms=payload['deadline_ms'])
         # In-flight converges under the existing cancel_grace; unconfirmed
         # effects are never declared successful.
 
@@ -462,11 +467,24 @@ def _bind_prediction_program(program, binding, configuration):
     return replace(program, value=bind(program.value),
                    load_private=load_private if program.load_private is not None else None)
 
+def _validate_host_source_domains(domains, *, bounds):
+    from demiflow.execution.contracts.dataflow import _ident
+    if type(domains) is not tuple or len(domains) > bounds.max_nodes:
+        raise DataflowError('INVALID_CONTRACT', 'Worker source domains require a bounded tuple')
+    for domain in domains:
+        _ident(domain, 'worker host source domain')
+    if domains != tuple(sorted(set(domains))):
+        raise DataflowError('INVALID_CONTRACT', 'Worker source domains must be unique and sorted')
+    return domains
+
+
 def make_runtime_services(assignment: WorkerAssignment, *, transport: "ControlTransport",
-                          cache: Path, peer_bind_host: str = "127.0.0.1") -> RuntimeServices:
+                          cache: Path, host_source_domains: tuple[str, ...],
+                          peer_bind_host: str = "127.0.0.1") -> RuntimeServices:
     if not isinstance(assignment, WorkerAssignment):
         raise DataflowError("INVALID_CONTRACT", "assignment must be a WorkerAssignment")
     bounds = assignment.bounds
+    host_source_domains = _validate_host_source_domains(host_source_domains, bounds=bounds)
     cache = Path(cache) / assignment.lease.allocation_id
     journal = WorkerJournalClient(transport=transport, lease=assignment.lease, bounds=bounds,
                                   action_id=assignment.action_id)
@@ -512,6 +530,7 @@ def make_runtime_services(assignment: WorkerAssignment, *, transport: "ControlTr
         return RuntimeServices(store=store, journal=journal, bounds=bounds, assignment=assignment,
                                clock_ms=lambda: int(time.time() * 1000), check_stop=check_stop,
                                constants=constants, programs=programs,
+                               host_source_domains=host_source_domains,
                                peer_bind_host=peer_bind_host, diagnostics=diagnostics,
                                request_bindings=assignment.request_bindings,
                                request_control=request_control)

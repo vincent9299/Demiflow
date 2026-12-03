@@ -1894,7 +1894,7 @@ class DataflowWorkerExecutor:
 
     # ---- B009 cancel ----
     def cancel(self, reason: str, *, deadline_ms: int) -> None:
-        if deadline_ms <= 0:
+        if type(deadline_ms) is not int or not 0 < deadline_ms < 2**63:
             raise _dataflow_error("INVALID_CONTRACT", "cancel deadline must be positive")
         with self._control_lock:
             if self._closed:
