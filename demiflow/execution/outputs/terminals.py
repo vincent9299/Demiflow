@@ -24,7 +24,7 @@ import uuid
 from typing import TYPE_CHECKING, Iterator
 
 from demiflow.execution.contracts.dataflow_errors import DataflowError
-from demiflow.execution.outputs.dataflow_handles import RuntimeActionHandle, StoredMaterializedHandle, _error
+from demiflow.execution.outputs.dataflow_handles import RuntimeActionHandle, StoredMaterializedHandle, _error, _PULL_CREDIT_RECORDS
 
 if TYPE_CHECKING:  # runtime-type imports stay deferred (C04); no import cycle
     from demiflow.execution.contracts.dataflow import (
@@ -635,6 +635,12 @@ class TerminalSubscription:
     def receive(self, payload, producer, *, work_id, assignment_epoch):
         if not self.closed and len(self._queue) >= self._bounds.max_pending_events:
             raise DataflowError("CAPACITY_PENDING", "Terminal reader still owns its delivery window", retryable=True)
+        from demiflow.execution.contracts.record_codec import metadata_bytes
+        incoming = metadata_bytes(payload) + 512
+        if incoming > self._bounds.max_resident_bytes:
+            raise DataflowError('BUDGET_EXCEEDED', 'Terminal envelope exceeds its original resident window')
+        if incoming + self.buffered_bytes > self._bounds.max_resident_bytes:
+            raise DataflowError('CAPACITY_PENDING', 'Terminal still retains its admitted envelopes', retryable=True)
         key = payload['delivery_id']
         if self._receiver is None:
             raise DataflowError('FENCED', 'Terminal delivery precedes its controller transport binding')
@@ -671,7 +677,9 @@ class TerminalSubscription:
         block = self._live_block.buffered_bytes if self._live_block is not None else 0
         transport = self._transport.retained_bytes if self._transport is not None else 0
         from .drained import metadata
-        return retained + max(block, transport) + metadata(self)
+        from demiflow.execution.contracts.record_codec import metadata_bytes
+        queued = self._queue.__sizeof__() + sum(metadata_bytes(item) for item in self._queue)
+        return retained + max(block, transport) + metadata(self) + queued
 
     @property
     def buffered_bytes(self):
@@ -688,8 +696,9 @@ class TerminalSubscription:
 
     def _read_admitted(self, *, max_records, deadline_ms, admit=None, admit_workspace=None, batch_values=False):
         import time
-        if type(max_records) is not int or max_records < 1 or type(deadline_ms) is not int or deadline_ms < 0:
-            raise DataflowError('INVALID_CONTRACT', 'Terminal read needs positive row count and nonnegative deadline')
+        if (type(max_records) is not int or not 1 <= max_records <= _PULL_CREDIT_RECORDS
+                or type(deadline_ms) is not int or deadline_ms < 0):
+            raise DataflowError('INVALID_CONTRACT', 'Terminal read exceeds its original pull credit or has an invalid deadline')
         from .confirmed_replay import before_read, after_read
         max_records = before_read(self, max_records)
         if not max_records:

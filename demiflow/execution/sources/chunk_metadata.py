@@ -15,6 +15,33 @@ _CONTROL_FIELDS = {
 }
 
 
+def source_inline_payload_bound(snapshot, *, bounds):
+    """Bound a row of the original fixed range grammar without opening a reader.
+
+    RangeReader emits exactly ``{'id': i}`` for ``0 <= i < count``. The largest
+    nonnegative ID has the widest original tagged encoding. This bounds only
+    that payload, not Record metadata, retained parents, codec workspace or a
+    complete input. Unknown grammars and rows exceeding the original limit
+    have no proof. An empty range uses the same conservative zero-ID bound.
+    """
+    if type(snapshot) is not SourceSnapshot or type(bounds) is not Bounds:
+        raise DataflowError('INVALID_CONTRACT', 'Source payload proof requires original snapshot and Bounds')
+    facts = snapshot.immutable_identity
+    if (snapshot.kind != 'range' or snapshot.replay != 'seek' or not snapshot.finite
+            or set(facts) != {'kind', 'count', 'independent_completion'}
+            or facts['kind'] != 'RangeSource' or facts['independent_completion'] is not True):
+        return None
+    count = source_control_integer(facts['count'], 'Sealed range count')
+    from demiflow.execution.contracts.record_codec import _typed_shape
+    try:
+        return _typed_shape({'id': max(0, count - 1)}, bounds.max_row_bytes,
+                            need='encoded')[0]
+    except DataflowError as error:
+        if error.code != 'BUDGET_EXCEEDED':
+            raise
+        return None
+
+
 def source_control_integer(value, label, *, advance=0, history=False):
     """Check one platform counter 0..C before it is used or advanced.
 

@@ -918,7 +918,9 @@ def _wire_fields(type_name, payload, *, wire_schema=None, _history=False):
             overrides.update(channels=('chunkchannels',), completion_reason=_e({'chunk_exhausted', 'terminal_satisfied'}))
         return tuple((name, overrides.get(name, spec)) for name, spec in original)
     if type_name == "TerminalResult" and "write_receipts" in payload:
-        return (*original, ("write_receipts", _JMM))
+        from .dataflow import _ACTION_KINDS
+        return tuple((name, _e(_ACTION_KINDS) if name == 'kind' else spec)
+                     for name, spec in original) + (("write_receipts", _JMM),)
     if type_name == 'WorkerAssignment' and payload.get('schema') in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'):
         fields = (('schema', ('lit', payload['schema'])), *original[1:],
                 ('model_bindings', _OJM), ('exchange_shared_min_bytes', _i(1, maximum=CONTROL_INT_MAX)), ('chunk_policies', ('dtomap', 'ChunkPolicy') if payload['schema'] in ('demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10') else _OJM))
@@ -1092,9 +1094,12 @@ def _validate_payload(payload, type_name, *, wire_schema=None, _history=False):
 
 
 def _cross_terminalresult(p):
+    from .dataflow import _ACTION_KINDS
+    if 'write_receipts' in p and p['kind'] not in _ACTION_KINDS:
+        raise _err('Current TerminalResult requires an original consumer action')
     if p["complete"] != (p["completion"] in {"source_exhausted", "terminal_satisfied"}):
         raise _err("TerminalResult completion and complete disagree")
-    if p["kind"] in {"take", "take_all", "iter_rows", "iter_batches", "materialize", "run"}:
+    if p["kind"] in _ACTION_KINDS:
         if p["scalar"] is not None or p["write_result"] is not None:
             raise _err("Consumer actions do not return legacy scalar or write results")
     if "write_receipts" in p:
@@ -2164,8 +2169,9 @@ def _construct_payload(payload, type_name, *, wire_schema=None):
     if type_name == 'WorkerAssignment' and 'diagnostics' in kwargs:
         kwargs['diagnostics'] = tuple(tuple(item) for item in kwargs['diagnostics'])
     if type_name == "TerminalResult" and "write_receipts" not in kwargs:
-        # Original v3 result frames remain readable; new v5 frames require it.
-        kwargs["write_receipts"] = {}
+        # Old fields remain readable without becoming a new executable result.
+        from .dataflow import _HistoricalTerminalResult
+        cls = _HistoricalTerminalResult
     return cls(**kwargs)
 
 

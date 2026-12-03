@@ -207,6 +207,20 @@ def _external_content_stores(value):
     return True
 
 
+def _write_native_options(value):
+    """Check the original closed resource declaration projected by WriteOp."""
+    if value is None:
+        return True
+    from ..data.native_options import NativeOptions, resource_only_options
+    if not _mapping(value) or set(value) != {field.name for field in fields(NativeOptions)}:
+        return False
+    try:
+        resource_only_options(NativeOptions(**value), family='sink')
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
 COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
     _key('fixed_dataset_source', 'capture', fixed_dataset_source,
          'passive complete source reference capability; snapshot/version proof is separate'),
@@ -260,8 +274,13 @@ COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
     _key('completion_barrier', 'lowering', lambda value: value in ('authenticated_finite_input', 'ordered_fixed_write'),
          'the effect requires an authenticated complete finite input'),
     _key('target_kind', 'lowering', _text, 'the passive native target carrier'),
+    _key('commit_scope', 'lowering', lambda value: value in ('whole', 'batch'),
+         'publication scope supplied by the original target capability'),
+    _key('native_options', 'lowering', _write_native_options,
+         'closed native resource declaration explicitly projected for WriteOp'),
     _key('fixed_input_batch_rows', 'lowering', _count, 'approved target membership; run batching cannot regroup it'),
-    _key('reference_kind', 'lowering', lambda value: value in ('material', 'lance'), 'approved confirmed reference shape'),
+    _key('reference_kind', 'lowering', lambda value: value in (None, 'material', 'lance'),
+         'approved confirmed reference shape, or None when the target has no output reference'),
     _key('write_selection', 'lowering', _flag, 'the sealed write predicate uses its ordinary semantic state owner'),
     _key('publication_workspace', 'budget', _publication, 'resident window of a native publication; bytes'),
     _key('input_carrier', 'budget', _text, 'the terminal consumes stored row references from its producer'),

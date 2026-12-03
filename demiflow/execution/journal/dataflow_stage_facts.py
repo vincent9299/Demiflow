@@ -107,7 +107,7 @@ def iter_native_stage_commits(journal, directory, *, parents, report_digest):
 
 
 def stream_scopes(journal, fence, action_id, node, *, max_commits, max_control_bytes,
-                  schema=_NATIVE, write_scope=None, readonly=False):
+                  schema='demiflow.write.v1', write_scope=None, readonly=False):
     if (schema not in _WRITE_SCHEMAS or write_scope not in (None, 'batch', 'whole')
             or type(max_commits) is not int or not 1 <= max_commits <= 16384
             or type(max_control_bytes) is not int or max_control_bytes < 1):

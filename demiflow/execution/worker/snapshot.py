@@ -83,12 +83,11 @@ class SnapshotHandle:
     chunk_output: object = None
     chunk_retained: object = None
     chunk_progress: object = None
-    completed_material: object = None
-    completed_handles: tuple = ()
     completion_refs: dict = field(default_factory=dict, compare=False)
     completion_lock: object = field(default_factory=threading.Lock, compare=False)
     saved: dict = field(default_factory=dict, compare=False)  # Single saver-owned persistence progress.
     growth_holds: dict = field(default_factory=dict, compare=False)
+    closed_roots: set = field(default_factory=set, compare=False)
 
     @property
     def work_binding(self):
@@ -156,18 +155,22 @@ class SnapshotHandle:
             raise DataflowError('DEADLINE_EXCEEDED', 'Original checkpoint capture save deadline')
 
     def close_roots(self):
-        for child in self.completed_handles:
-            child.close_roots()
-            child.services.store.close()
-        for capture in (self.chunk_input, self.chunk_output, self.chunk_retained, self.completed_material):
-            if capture is not None:
+        failures = []
+        roots = (self.chunk_input, self.chunk_output, self.chunk_retained,
+                 *self.gaps, self.terminal_blocks, *(frozen for _, frozen in self.finite_blocks))
+        for capture in roots:
+            if capture is None or id(capture) in self.closed_roots:
+                continue
+            try:
                 capture.close()
-        for gap in self.gaps:
-            gap.close()
-        if self.terminal_blocks is not None:
-            self.terminal_blocks.close()
-        for _, frozen in self.finite_blocks:
-            frozen.close()
+            except BaseException as error:
+                failures.append(error)
+            else:
+                self.closed_roots.add(id(capture))
+        if len(failures) == 1:
+            raise failures[0]
+        if failures:
+            raise BaseExceptionGroup('Original checkpoint roots have not all closed', failures)
 
     def frame_call(self, function, *args, retained=0, _frame_retained=0, **kwargs):
         self.check_deadline()
@@ -545,9 +548,6 @@ def persist_snapshot(handle):
     registered capture/P purpose. It remains valid across logical work release.
     The caller sends checkpoint_saved only after collecting this call's result.
     """
-    if handle.completed_material is not None:
-        from .chunk_completed_capture import persist_completed
-        return persist_completed(handle)
     from demiflow.execution.kernels.image_pack import snapshot_kernel_images
     from demiflow.execution.sources.source_readers import persist_source_state
     from demiflow.execution.exchange.dataflow_channels import snapshot_channels
@@ -577,8 +577,14 @@ def persist_snapshot(handle):
             blocks.close()
     sources = handle.saved.get('sources')
     if sources is None:
-        source_states = tuple(persist_source_state(source, store=store, bounds=bounds)
-                              for source in handle.source_captures)
+        from .chunk_snapshot import source_material_limit
+        source_states = []
+        for source in handle.source_captures:
+            options = {}
+            if source.chunk_state is not None and source.chunk_state.policy.handoff_mode == 'memory_incremental':
+                options['maximum_material_bytes'] = source_material_limit(handle)
+            source_states.append(persist_source_state(source, store=store, bounds=bounds, **options))
+        source_states = tuple(source_states)
         sources = tuple(value[0] for value in source_states)
         handle.saved['source_states'] = source_states
         handle.saved['sources'] = sources
@@ -690,8 +696,6 @@ class CheckpointSaver:
             with scope:
                 try:
                     result = persist_snapshot(handle)
-                    if handle.completed_handles:
-                        result = (result, *(persist_snapshot(child) for child in handle.completed_handles))
                 except BaseException as failure:
                     # Clear every error stack before returning the temporary
                     # memory claim. A chained traceback can still own buffers

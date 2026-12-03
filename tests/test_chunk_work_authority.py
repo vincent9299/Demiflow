@@ -149,7 +149,7 @@ def test_same_sealed_work_rejects_source_execution_and_changed_identity(tmp_path
     with actual_memory_plan(tmp_path, monkeypatch) as (ex, cp, stage, work):
         p = ex._physical
         args = dict(action_id=ex._action.action_id, plan_revision=p.plan_revision, stages=p.stages,
-                    splits=p.splits, policies=p.chunk_policies)
+                    splits=p.splits, policies=p.chunk_policies, bounds=ex._bounds)
         assert validate_chunk_work(work, **args) is cp
         for changed in (replace(work, input_refs=()), replace(work, source_split_ids=cp.source_split_ids),
                         replace(work, work_id='f'*64)):

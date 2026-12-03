@@ -101,7 +101,17 @@ class CallbackObservations:
             return {'current': int(self._held is not None), 'encoded_bytes': self._held or 0}
 
 
-def validated_node_counters(metrics, *, allow_missing_input=True):
+def validated_node_counters(metrics, *, track_input_progress: bool = False):
+    """Validate live fields against the original assignment's tracking bit."""
+    fields = {'rows_input', 'rows_output'} if track_input_progress else {'rows_output'}
+    if (type(track_input_progress) is not bool or type(metrics) is not dict or set(metrics) != fields
+            or any(type(value) is not int or not 0 <= value < 2**63 for value in metrics.values())):
+        raise DataflowError('INVALID_CONTRACT', 'node counters must match tracked nonnegative int63 fields')
+    return dict(metrics)
+
+
+def _historical_node_counters(metrics, *, allow_missing_input=True):
+    """Original historical/internal nullable shape, never live wire admission."""
     if (type(metrics) is not dict or set(metrics) != {'rows_input', 'rows_output'}
             or type(metrics.get('rows_output')) is not int or not 0 <= metrics['rows_output'] < 2**63
             or not (allow_missing_input and metrics['rows_input'] is None)
@@ -167,9 +177,9 @@ def restore_node_metrics(execution, image):
         for occurrence in assigned:
             original = metrics.get(occurrence, {'rows_output': 0})
             if frontier['schema'] == 'demiflow.worker-frontier.v3' and occurrence in metrics:
-                validated_node_counters(original, allow_missing_input=False)
+                _historical_node_counters(original, allow_missing_input=False)
             tracking = getattr(execution._action, '_track_input_progress', False)
-            value = validated_node_counters({'rows_input': 0 if tracking else None, 'rows_output': original['rows_output']})
+            value = _historical_node_counters({'rows_input': 0 if tracking else None, 'rows_output': original['rows_output']})
             key = (occurrence, partition)
             if key in restored and restored[key] != value:
                 raise DataflowError('FENCED', 'conflicting restored node counters')

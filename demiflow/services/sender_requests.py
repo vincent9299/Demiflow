@@ -9,7 +9,7 @@ from typing import Callable
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.request_quota_keys import RequestQuotaKeys
 from demiflow.execution.contracts.request_shares import (
-    QuotaGrant, RequestShareRequest, RequestShareReturn, ShareWait,
+    QuotaGrant, RequestShareRequest, RequestShareReturn, RequestShareReclaim, ShareWait,
 )
 
 
@@ -56,7 +56,8 @@ class SenderRequestControl:
         self._shares = {}
         self._waiters = {}
         self._loops = {}
-        self._early_reclaims = set()
+        self._early_reclaims = {}
+        self._acquiring = None
         self._permit_owner = object()
         self._permits = {}
         self._permit_sequence = 0
@@ -123,23 +124,33 @@ class SenderRequestControl:
             raise DataflowError('UNKNOWN_EFFECT', 'Request sender authority was not confirmed') from self._failed
 
     def reclaim(self, notice):
+        if type(notice) is not RequestShareReclaim:
+            raise DataflowError('INVALID_CONTRACT', 'Request reclaim requires the original closed notice')
         if notice.quota_epoch != self._epoch:
             raise DataflowError('FENCED', 'Request reclaim differs from the original sender epoch')
         with self._lock:
             for share in self._shares.values():
                 if share.grant.grant_id == notice.grant_id:
-                    # Stop the entire coupled grant. Rate never depends on an
-                    # HTTP close, while an active concurrent slot still does.
+                    self._check_reclaim_dimensions(share.grant, notice.dimensions)
+                    # The quota key couples its required dimensions. Returning
+                    # unused components never releases a started HTTP slot.
                     share.stopped = True
                     self._queue_returns()
                     self._notify()
                     return
             if int(notice.grant_id) > self._highest_grant_id:
-                if len(self._early_reclaims) >= self._grant_bound:
-                    self._failed = DataflowError('BUDGET_EXCEEDED', 'Too many unmatched request reclaims')
-                    self._notify()
-                else:
-                    self._early_reclaims.add(notice.grant_id)
+                if self._acquiring is None:
+                    raise DataflowError('FENCED', 'Future reclaim has no original in-flight acquisition')
+                if notice.grant_id not in self._early_reclaims and len(self._early_reclaims) >= len(self._acquiring[1]):
+                    raise DataflowError('BUDGET_EXCEEDED', 'Too many unmatched request reclaims')
+                previous = self._early_reclaims.get(notice.grant_id, ())
+                self._early_reclaims[notice.grant_id] = tuple(sorted(set(previous) | set(notice.dimensions)))
+
+    @staticmethod
+    def _check_reclaim_dimensions(grant, dimensions):
+        if (('concurrency' in dimensions and grant.concurrency is None)
+                or ('rate' in dimensions and grant.rate_shares is None)):
+            raise DataflowError('FENCED', 'Reclaim dimension has no original grant')
 
     def wakeup(self, operation_id):
         with self._lock:
@@ -239,7 +250,10 @@ class SenderRequestControl:
             except BaseException:
                 active = False
             with self._lock:
+                self._acquiring = None
                 if isinstance(reply, ShareWait):
+                    if self._early_reclaims:
+                        raise DataflowError('FENCED', 'Early reclaim has no original acquisition grant')
                     if not active:
                         self._demand = None
                         return
@@ -266,16 +280,20 @@ class SenderRequestControl:
                             raise DataflowError('FENCED', 'Request share changed an existing grant')
                         continue
                     self._highest_grant_id = max(self._highest_grant_id, int(grant.grant_id))
-                    stopped = (grant.grant_id in self._early_reclaims or not active
-                               or demand.waiter not in self._waiters)
-                    self._early_reclaims.discard(grant.grant_id)
+                    early = self._early_reclaims.pop(grant.grant_id, ())
+                    self._check_reclaim_dimensions(grant, early)
+                    stopped = (bool(early) or not active or demand.waiter not in self._waiters)
                     share = _Share(grant, access.release, command.desired_concurrency, stopped=stopped)
                     share.stopped |= self._needs_larger_request(share, limit)
                     self._shares[grant.quota_key] = share
+                if self._early_reclaims:
+                    raise DataflowError('FENCED', 'Early reclaim differs from the actual acquired grants')
         except (Exception, asyncio.CancelledError) as exc:
             with self._lock:
                 self._failed = exc
         finally:
+            with self._lock:
+                self._acquiring = None
             self._job_done()
 
     async def wait_ready(self, access, route, deadline):
@@ -308,6 +326,7 @@ class SenderRequestControl:
                                 self._desired_concurrency if any(limit.concurrency is not None for limit in limits.values()) else None,
                                 {key: limit.rate.starts for key, limit in limits.items() if limit.rate is not None})
                             self._demand = _Demand(command.operation_id, event)
+                            self._acquiring = (command, tuple(limits))
                             self._job = asyncio.create_task(self._request_shares(
                                 access, command, limits, self._demand))
                         elif demand.waiter is event and demand.retry_at is not None:

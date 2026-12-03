@@ -36,6 +36,7 @@ class ReservedRecordLeaf:
         self._digest = hashlib.sha256()
         self._ref = None
         self._materials = False
+        self._failed = False
 
     def __enter__(self):
         if self._scratch is not None or self._ref is not None:
@@ -54,6 +55,8 @@ class ReservedRecordLeaf:
 
     def append(self, value, *, material_refs=()):
         """Encode one actual original value, using only the approved Record codec."""
+        if self._failed:
+            raise DataflowError('FENCED', 'Fixed record leaf has an incomplete original append')
         if self._scratch is None or self._ref is not None or self.count >= self.rows:
             raise DataflowError('INVALID_CONTRACT', 'Fixed record leaf has no remaining admitted member')
         if value is None:
@@ -71,16 +74,22 @@ class ReservedRecordLeaf:
         _, parts = frame_parts(record, self.bounds, resident_bytes=self.bounds.max_resident_bytes,
                                retained=self.retained)
         try:
-            for part in parts:
-                self._scratch.append(part)
-                self._digest.update(part)
-        finally:
-            parts.close()
+            try:
+                for part in parts:
+                    self._scratch.append(part)
+                    self._digest.update(part)
+            finally:
+                parts.close()
+        except BaseException:
+            self._failed = True
+            raise
         self.count += 1
         self._materials = self._materials or bool(material_refs)
 
     def seal(self):
         """Promote the same admitted inode only after every fixed member exists."""
+        if self._failed:
+            raise DataflowError('FENCED', 'Fixed record leaf has an incomplete original append')
         if self._scratch is None or self.count != self.rows:
             raise DataflowError('INVALID_CONTRACT', 'Fixed record leaf lacks its complete original members')
         if self._ref is None:

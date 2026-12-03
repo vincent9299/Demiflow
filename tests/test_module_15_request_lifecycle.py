@@ -73,9 +73,16 @@ def test_noquota_projection_uses_original_configuration_and_explicit_empty(tmp_p
         for invalid in (['p'], ('p', 'p'), ('q', 'p')):
             with pytest.raises(DataflowError, match='canonical tuple'):
                 service.request_bindings(invalid)
+        context.execution = None  # Ordinary run has no request configuration.
+        assert service.request_bindings(()) == RequestBindings({}, {}, {})
+        assert context.execution is None and service._request_shares is None
+        with pytest.raises(DataflowError, match='sealed run'):
+            service.request_bindings(('p',))
         context.attempt = 2
         with pytest.raises(DataflowError, match='current owner'):
             service.request_bindings(('p',))
+        with pytest.raises(DataflowError, match='current owner'):
+            service.request_bindings(())
     finally:
         context.attempt = 1
         service.close(deadline_ms=1000)

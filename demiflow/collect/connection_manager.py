@@ -173,11 +173,11 @@ class ConnectionManager:
         # slow closes do not multiply the shutdown deadline by the client count.
         results = await asyncio.gather(*(self.close_client(entry['client'])
             for entry in tuple(self.clients.values())), return_exceptions=True)
-        errors = [error for error in results if isinstance(error, Exception)]
+        errors = [error for error in results if isinstance(error, BaseException)]
         if self.failure is not None:
             errors.append(RuntimeError('connection_maintenance_failed:' + self.failure))
         if errors:
-            raise ExceptionGroup('Connection cleanup failed', errors)
+            raise BaseExceptionGroup('Connection cleanup failed', errors)
 
     async def aclose(self):
         if self.loop is not None and self.loop is not asyncio.get_running_loop():
@@ -187,11 +187,17 @@ class ConnectionManager:
             self.closing = None  # Retry actual failed closes without refunding retained capacity.
         if self.closing is None:
             self.closing = asyncio.create_task(self._close())
-        try:
-            await asyncio.shield(self.closing)
-        except asyncio.CancelledError:
-            await self.closing
-            raise
+        task, cancelled = self.closing, None
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as error:
+                cancelled = error
+            except BaseException:
+                break
+        task.result()
+        if cancelled is not None:
+            raise cancelled
 
 
 class WebOperatorLifecycle:

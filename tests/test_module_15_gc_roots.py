@@ -44,7 +44,7 @@ def test_only_original_seal_slots_supply_artifact_roots(tmp_path):
                        ('business', json.dumps(dict(value=lookalike))))
             db.execute('UPDATE runtime_actions SET result=? WHERE action_id=?',
                        (json.dumps(lookalike), 'action'))
-        assert list(gc_root_documents(journal, max_document_bytes=65536)) == []
+        assert list(gc_root_documents(journal, max_document_bytes=65536, bounds=bounds)) == []
         marker = dict(schema='demiflow.dataflow_seal.v3', run_id='run', action_id='action',
             dag_id='a'*64, plan_id='b'*64, graph_digest='c'*64, physical_digest='d'*64,
             plan_revision=1, programs=[], source_refs=[], observation_labels={'business': lookalike},
@@ -52,16 +52,16 @@ def test_only_original_seal_slots_supply_artifact_roots(tmp_path):
         with journal.execution_guard('fence') as db:
             db.execute('INSERT INTO runtime_sources(action_id,document) VALUES (?,?)',
                        ('action-dataflow-sealed', json.dumps(marker)))
-        assert list(gc_root_documents(journal, max_document_bytes=65536)) == [
+        assert list(gc_root_documents(journal, max_document_bytes=65536, bounds=bounds)) == [
             dict(role='material', reference=ref)] * 5
         with pytest.raises(UnprovenGC, match='decode bound'):
-            list(gc_root_documents(journal, max_document_bytes=16))
+            list(gc_root_documents(journal, max_document_bytes=16, bounds=bounds))
         marker['action_id'] = 'another-action'
         with journal.execution_guard('fence') as db:
             db.execute('UPDATE runtime_sources SET document=? WHERE action_id=?',
                        (json.dumps(marker), 'action-dataflow-sealed'))
         with pytest.raises(UnprovenGC, match='run and action'):
-            list(gc_root_documents(journal, max_document_bytes=65536))
+            list(gc_root_documents(journal, max_document_bytes=65536, bounds=bounds))
 
 
 def test_legacy_state_is_explicit_and_unknown_write_grammar_blocks_gc(tmp_path):
@@ -72,13 +72,13 @@ def test_legacy_state_is_explicit_and_unknown_write_grammar_blocks_gc(tmp_path):
         with journal.execution_guard('fence') as db:
             db.execute('INSERT INTO runtime_commits(commit_id,action_id,sequence,status,intent,prepared) '
                 'VALUES (?,?,?,?,?,?)', ('c'*64, 'action', 1, 'prepared', '{}', json.dumps(prepared)))
-        assert list(gc_root_documents(journal, max_document_bytes=65536)) == [
+        assert list(gc_root_documents(journal, max_document_bytes=65536, bounds=bounds)) == [
             dict(role='prepared_state', reference=state)]
         prepared['sinks']['unknown-target'] = dict(business=asdict(put(store, b'not a root')))
         with journal.execution_guard('fence') as db:
             db.execute('UPDATE runtime_commits SET prepared=?', (json.dumps(prepared),))
-        with pytest.raises(UnprovenGC, match='outputs semantic projection'):
-            list(gc_root_documents(journal, max_document_bytes=65536))
+        with pytest.raises(UnprovenGC, match='original commit identity'):
+            list(gc_root_documents(journal, max_document_bytes=65536, bounds=bounds))
 
 
 def test_direct_owner_requires_bounded_original_settlement(tmp_path):
@@ -90,3 +90,56 @@ def test_direct_owner_requires_bounded_original_settlement(tmp_path):
             db.execute('UPDATE runtime_dataflow_staging SET publication=?', (' ' * 5000 + json.dumps(asdict(ref)),))
         with pytest.raises(UnprovenGC, match='decode bound'):
             list(gc_owner_publications(journal, maximum=1))
+
+
+def test_write_scope_before_commit_retains_material_and_opaque_command(tmp_path):
+    with stored(tmp_path) as (journal, store, bounds):
+        material = put(store, b'actual selected input')
+        unrelated = put(store, b'business value has no material authority')
+        command = put(store, json.dumps({'pretend_ref': asdict(unrelated)}).encode(), 'application/json')
+        declaration = dict(schema='demiflow.write.v1', node_id='sink', sink_id='sink',
+            request=dict(schema='demiflow.write.v1', scope='batch', manifest=asdict(command)),
+            batch=dict(schema='demiflow.write-batch.v1', data_ref=asdict(material)), reference=None)
+        journal.bind_commit_scope('fence', 'scope', 'action', declaration)
+        assert list(gc_root_documents(journal, max_document_bytes=65536, bounds=bounds)) == [
+            dict(role='material', reference=asdict(material)), dict(role='evidence', reference=asdict(command))]
+
+
+def test_original_write_preparation_and_receipt_are_selected_by_participant(tmp_path):
+    with stored(tmp_path) as (journal, store, bounds):
+        material = put(store, b'original whole input')
+        unrelated = put(store, b'callback metadata is not material')
+        declaration = dict(schema='demiflow.write.v1', node_id='node',
+            request=dict(schema='demiflow.write.v1', scope='whole', manifest=asdict(material)))
+        journal.bind_commit_scope('fence', 'scope', 'action', declaration)
+        fact = journal.begin_commit('fence', 'scope', 1,
+            dict(position={}, sinks=['sink'], states=[], requires_ack=False))
+        commit = fact['commit_id']
+        prepared = dict(schema='demiflow.callback-write.v1', run_id='run', action_id='scope',
+            commit_id=commit, sink_id='sink', target={}, scope=declaration)
+        journal.prepare_commit('fence', commit, dict(state={}, sinks={'sink': prepared}))
+        receipt = dict(commit_id=commit, sink_id='sink', status='committed',
+            data=dict(written_rows=1, metadata={'pretend_ref': asdict(unrelated)}))
+        with journal.execution_guard('fence') as db:
+            journal.publish_receipt(db, commit, 'sink', receipt)
+        roots = list(gc_root_documents(journal, max_document_bytes=65536, bounds=bounds))
+        assert roots == [dict(role='material', reference=asdict(material))] * 2
+        with journal.execution_guard('fence') as db:
+            db.execute('UPDATE runtime_receipts SET document=?',
+                (json.dumps({**receipt, 'sink_id': 'another-sink'}),))
+        with pytest.raises(UnprovenGC, match='another original commit or sink'):
+            list(gc_root_documents(journal, max_document_bytes=65536, bounds=bounds))
+        with journal.execution_guard('fence') as db:
+            db.execute('UPDATE runtime_receipts SET document=?', (' ' * 65536 + json.dumps(receipt),))
+        with pytest.raises(UnprovenGC, match='bounded original participants'):
+            list(gc_root_documents(journal, max_document_bytes=65536, bounds=bounds))
+
+
+def test_unknown_original_sink_preparation_still_blocks_gc(tmp_path):
+    with stored(tmp_path) as (journal, store, bounds):
+        fact = journal.begin_commit('fence', 'action', 1,
+            dict(position={}, sinks=['custom'], states=[], requires_ack=False))
+        journal.prepare_commit('fence', fact['commit_id'], dict(state={},
+            sinks={'custom': dict(business=asdict(put(store, b'unknown native material')))}))
+        with pytest.raises(UnprovenGC, match='registered output material grammar'):
+            list(gc_root_documents(journal, max_document_bytes=65536, bounds=bounds))

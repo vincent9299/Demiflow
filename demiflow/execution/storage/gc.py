@@ -19,7 +19,7 @@ from ..contracts.record_codec import STATE_MEDIA_TYPE
 from demiflow.execution.contracts.errors import UnprovenGC
 from .lease import exclusive_access, exclusive_here, journal_identity
 from .objects import RunArtifactStore, readonly_run_store, _no_symlink, _sync_directory
-from .segments import MATERIAL_RECORDS_MEDIA, RECORDS_MEDIA, SEGMENTS_MEDIA
+from .segments import MATERIAL_RECORDS_MEDIA, RECORDS_MEDIA, FINITE_RECORDS_MEDIA, SEGMENTS_MEDIA
 
 
 
@@ -587,16 +587,14 @@ class _Trace:
             for ref in sealed_material_refs(value, media_type=carrier, bounds=self.bounds):
                 self.add(ref)
             return
-        if carrier == 'application/x-demiflow-finite-records-v3':
-            return self._state_value(value, depth, store_id=store_id)
         if type(value) is not dict:
             if carrier == 'legacy-root' or carrier in _STRUCTURED or carrier in _LINES:
                 return self._legacy_value(value, depth, store_id=store_id)
             raise UnprovenGC('Unknown typed root carrier')
         schema = value.get('schema')
-        from demiflow.execution.contracts.dataflow import RECOVERY_IMAGE_SCHEMA
+        from demiflow.execution.contracts.dataflow import RECOVERY_IMAGE_SCHEMA, RECOVERY_IMAGE_SCHEMA_V7
         from demiflow.execution.contracts.chunk_checkpoint import IMAGE_SCHEMA
-        if schema in (RECOVERY_IMAGE_SCHEMA, IMAGE_SCHEMA):
+        if schema in (RECOVERY_IMAGE_SCHEMA, IMAGE_SCHEMA, RECOVERY_IMAGE_SCHEMA_V7):
             from demiflow.execution.contracts.dataflow_codec import recovery_image_roots
             material, evidence = recovery_image_roots(value, bounds=self.bounds)
             for ref in material:
@@ -606,7 +604,7 @@ class _Trace:
             return
         if schema in ('demiflow.runtime_wire.v3', 'demiflow.runtime_wire.v4',
                       'demiflow.runtime_wire.v5', 'demiflow.runtime_wire.v6',
-                      'demiflow.runtime_wire.v7'):
+                      'demiflow.runtime_wire.v7', 'demiflow.runtime_wire.v8'):
             from demiflow.execution.contracts.dataflow_codec import decode_wire_document
             name = value.get('type')
             if name in ('WorkerAssignment', 'DataflowGraph', 'PhysicalDataflow'):
@@ -788,7 +786,7 @@ class _Trace:
     def roots(self):
         from demiflow.execution.journal.run_reader import gc_root_documents, gc_owner_publications, gc_recovery_roots
         limit = min(self.bounds.max_control_bytes, self.bounds.max_resident_bytes // 32)
-        for root in gc_root_documents(self.journal, max_document_bytes=limit):
+        for root in gc_root_documents(self.journal, max_document_bytes=limit, bounds=self.bounds):
             self._journal_root(root)
         # Owners require the original typed publication, not an assumed leaf.
         for root in gc_owner_publications(self.journal, maximum=self.maximum):
@@ -874,6 +872,9 @@ class _Trace:
         self._work_completion_roots(work)
 
     def _work_completion_roots(self, work):
+        from ..contracts.dataflow import WORK_COMPLETION_SCHEMA_V2
+        if work.schema == WORK_COMPLETION_SCHEMA_V2:
+            self.add(work.boundary_ref)
         for cursor in work.sources:
             if cursor.lease_ref is not None:
                 self.add(cursor.lease_ref)
@@ -1030,7 +1031,8 @@ class _Trace:
                 media = ref.media_type
                 from demiflow.execution.contracts.state_codec import PACK_MEDIA
                 from demiflow.execution.contracts.local_boundary import (
-                    LOCAL_BOUNDARY_MEDIA, LOCAL_BOUNDARY_MEDIA_V2, LOCAL_BOUNDARY_MEDIA_V3, local_boundary_roots)
+                    LOCAL_BOUNDARY_MEDIA, LOCAL_BOUNDARY_MEDIA_V2, LOCAL_BOUNDARY_MEDIA_V3,
+                    LOCAL_BOUNDARY_MEDIA_V4, local_boundary_roots)
                 from demiflow.execution.storage.streams import iter_kernel_images
                 from .owned_content import MEDIA as OWNED_CONTENT_MEDIA, inspect_owned_content
                 if role == 'evidence':
@@ -1057,7 +1059,8 @@ class _Trace:
                     value = self.decode(self.read_control_material(store, ref))
                     for member in selection_roots(value, max_rows=self.bounds.max_output_rows):
                         self.add(member)
-                elif media in (LOCAL_BOUNDARY_MEDIA, LOCAL_BOUNDARY_MEDIA_V2, LOCAL_BOUNDARY_MEDIA_V3):
+                elif media in (LOCAL_BOUNDARY_MEDIA, LOCAL_BOUNDARY_MEDIA_V2, LOCAL_BOUNDARY_MEDIA_V3,
+                               LOCAL_BOUNDARY_MEDIA_V4):
                     raw = self.read_control_material(store, ref)
                     for dependency in local_boundary_roots(raw, bounds=self.bounds):
                         self.add(dependency)
@@ -1090,7 +1093,7 @@ class _Trace:
                     # A protected opaque leaf may be large; authenticate incrementally.
                     for chunk in self._read(store, ref, max_bytes=max(1, ref.size_bytes)):
                         self.check(len(chunk))
-                elif media in (RECORD_FRAMES_MEDIA_TYPE, RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA):
+                elif media in (RECORD_FRAMES_MEDIA_TYPE, RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA, FINITE_RECORDS_MEDIA):
                     from ..contracts.record_codec import (iter_record_dependencies, read_chunk_bytes, line_limit,
                                                            metadata_bytes, admit_workspace)
                     resident = self.bounds.max_resident_bytes // 4
@@ -1174,7 +1177,7 @@ class _Trace:
                         schemas = {'demiflow.worker-frontier.v3', 'demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6',
                                    'demiflow.runtime_wire.v3', 'demiflow.runtime_wire.v4',
                                    'demiflow.runtime_wire.v5', 'demiflow.runtime_wire.v6',
-                                   'demiflow.runtime_wire.v7'}
+                                   'demiflow.runtime_wire.v7', 'demiflow.runtime_wire.v8'}
                         if not (type(decoded) is dict and (decoded.get('schema') in schemas
                                 or set(decoded) == {'ref','count','bytes'})):
                             raise UnprovenGC('Unknown generic JSON artifact carrier')
@@ -1416,7 +1419,7 @@ def _collect(journal, fence, *, bounds, max_objects=64, deadline=None, checkpoin
                         break
                     for reference in rows:
                         after = reference['path']
-                        if after in trace.states:
+                        if after in trace.states or after in trace._native_state_roles:
                             continue
                         path = journal.directory / after
                         _no_symlink(path)

@@ -365,12 +365,16 @@ def _staged_file(stage, item):
 def run_schema_merge_preparation(spec, *, source, source_rows, stage, diagnostics,
                                  disk_bytes, max_output_rows, batch_rows,
                                  timeout_s, check_stop=lambda: None,
-                                 scratch_root=None, inherited_fds=()):
+                                 scratch_root=None, inherited_fds=(), existing=False):
     """Run the native specialist inside the caller's reserved disk window."""
     from demiflow.execution.hosts.native_preparation import PreparationLimits, run_preparation
     from .preparation import lance_slots
 
-    validate_schema_merge_declaration(spec)
+    if existing:
+        from .existing_merge import validate_existing_merge
+        validate_existing_merge(spec)
+    else:
+        validate_schema_merge_declaration(spec)
     _supported_lance()
     uri = local_merge_uri(spec.uri)
     stage = Path(stage)
@@ -390,7 +394,7 @@ def run_schema_merge_preparation(spec, *, source, source_rows, stage, diagnostic
         max_row_bytes=128 * 1024, max_output_rows=max_output_rows, max_fragments=128,
         max_control_bytes=SCHEMA_MERGE_CONTROL, scratch_bytes=scratch // 2)
     request = dict(declaration=declaration, schema=spec.schema.serialize().to_pybytes().hex(),
-        limits=limits, stage=str(stage / 'clone'), source=str(source), source_rows=source_rows)
+        limits=limits, stage=str(stage / 'clone'), source=str(source), source_rows=source_rows, existing=existing)
     return run_preparation(worker='demiflow.lance.schema_merge_worker', job='lance_schema_merge',
         request=request, slots=lance_slots(resources), diagnostics=diagnostics,
         environment=dict(LANCE_CPU_THREADS='1', LANCE_MEM_POOL_SIZE=str(resources.memory_bytes),
@@ -400,7 +404,7 @@ def run_schema_merge_preparation(spec, *, source, source_rows, stage, diagnostic
         scratch_root=scratch_root, inherited_fds=inherited_fds)
 
 
-def persist_schema_merge(run, spec, *, source, source_rows, root, disk_limit, batch_rows):
+def persist_schema_merge(run, spec, *, source, source_rows, root, disk_limit, batch_rows, existing=False):
     """Retain original prepared sidecars as ordinary protected run artifacts."""
     import time
     import uuid
@@ -419,8 +423,13 @@ def persist_schema_merge(run, spec, *, source, source_rows, root, disk_limit, ba
         result = run_schema_merge_preparation(spec, source=source, source_rows=source_rows, stage=stage,
             diagnostics=stage / 'diagnostics', disk_bytes=disk, max_output_rows=run.limits['max_output_rows'],
             batch_rows=min(batch_rows, 512), timeout_s=max(.001, run.deadline - time.time()),
-            check_stop=run.check_stop, scratch_root=work, inherited_fds=(lease,))
+            check_stop=run.check_stop, scratch_root=work, inherited_fds=(lease,), existing=existing)
         target_stage = root / ('schema-' + uuid.uuid4().hex)
+        if existing:
+            from .existing_merge import retain_existing_files
+            references = retain_existing_files(run, stage, target_stage, result)
+            _fsync_directory(root)
+            return dict(stage=str(target_stage.relative_to(run.directory)), facts=result, artifacts=references)
         destination = target_stage / 'clone' / 'data'
         destination.mkdir(parents=True)
         references = []

@@ -13,7 +13,7 @@ from demiflow.execution.worker.snapshot import CheckpointSaver
 def test_cleanup_waits_actual_save_exit_without_manufacturing_contribution(monkeypatch, failure):
     from demiflow.execution.worker import snapshot
     entered, release = threading.Event(), threading.Event()
-    handle = SimpleNamespace(workspace=None, completed_handles=())
+    handle = SimpleNamespace(workspace=None)
     contribution = object()
     def persist(original):
         assert original is handle

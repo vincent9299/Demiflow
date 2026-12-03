@@ -990,7 +990,9 @@ def test_h027(monkeypatch):
             values.prediction_bindings = {}
             return values
         monkeypatch.setattr(WORKER_SERVICES, 'load_worker_programs', load_programs)
-        rs = WORKER_SERVICES.make_runtime_services(assignment, transport=transport, cache=cache)
+        host = next(host for host in s1.hosts if host.host_id == lease.host_id)
+        rs = WORKER_SERVICES.make_runtime_services(assignment, transport=transport, cache=cache,
+                                                 host_source_domains=host.source_domains)
         assert rs.store.store_id == 'store-1' and rs.constants == constants
         occ = hashlib.sha256(b'occ').hexdigest()
         assert occ in rs.programs and rs.programs[occ].digest == program_ref.digest

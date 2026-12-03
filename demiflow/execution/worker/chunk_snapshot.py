@@ -226,9 +226,10 @@ def capture_source_retained(executor, *, work, epoch, cut, excluded=()):
             return
         policy = physical.chunk_policies.get(chunk.domain_id)
         if (policy is None or chunk.split_ordinal >= len(policy.source_split_ids)
-                or policy.source_split_ids[chunk.split_ordinal] != chunk.start_cursor.split_id
-                or chunk.row_count > policy.max_rows or chunk.encoded_bytes > policy.max_input_bytes):
+                or policy.source_split_ids[chunk.split_ordinal] != chunk.start_cursor.split_id):
             raise DataflowError('FENCED', 'Source material demand differs from its sealed range')
+        from demiflow.execution.contracts.chunk_work import validate_chunk_representation
+        validate_chunk_representation(chunk, policy=policy, bounds=bounds)
         key = chunk.domain_id, chunk.split_ordinal, chunk.chunk_ordinal
         if key in skipped:
             return
@@ -275,21 +276,33 @@ def capture_source_retained(executor, *, work, epoch, cut, excluded=()):
         raise
 
 
+def source_material_limit(handle):
+    """A representation ceiling inside the original cut's shared P grant.
+
+    Every member still writes through the same registered storage purpose;
+    passing this ceiling to a saver never allocates or replenishes storage.
+    """
+    maximum = handle.physical.checkpoint_storage_bytes
+    if type(maximum) is not int or not 0 < maximum < 2**63:
+        raise DataflowError('FENCED', 'Source material requires the original checkpoint storage grant')
+    return min(maximum, handle.services.bounds.max_spill_bytes)
+
+
 def persist_source_retained(capture, *, handle):
     """Save original held source bodies without modifying source or domain W."""
     from dataclasses import replace
     from demiflow.execution.exchange.gap_capture import borrowed_records
     saved = []
     for chunk, hold in zip(capture.chunks, capture.holds):
-        policy = handle.physical.chunk_policies[chunk.domain_id]
         if type(chunk.input_ref) is ArtifactRef:
             saved.append(chunk)
             continue
         if hold is None:
             raise DataflowError('FENCED', 'Source material lost its original physical holder')
+        maximum = source_material_limit(handle)
         ref, rows, size = save_records(borrowed_records(hold, row_count=chunk.row_count,
             bounds=handle.services.bounds, frame_call=handle.frame_call), rows=chunk.row_count,
-            logical_bytes=chunk.encoded_bytes, handle=handle, maximum_frame_bytes=policy.max_input_bytes)
+            logical_bytes=chunk.encoded_bytes, handle=handle, maximum_frame_bytes=maximum)
         saved.append(replace(chunk, input_ref=ref, row_count=rows, encoded_bytes=size))
     return tuple(saved)
 

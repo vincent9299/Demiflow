@@ -79,7 +79,7 @@ _WIRE_OVERRIDE = {
     'Distribution': {'kind': 'unknown', 'partitions': ('p0',), 'keys': (),
                      'key_encoding_version': None, 'partition_function': None,
                      'order': 'none', 'boundaries_ref': None},
-    "TerminalResult": {"write_receipts": {}},
+    "TerminalResult": {"kind": "take", "scalar": None, "write_receipts": {}},
     "TransportEndpoint": {"allocation_id": "allocation", "carriers": ("tcp",),
                           "formats": ("record_frames",)},
     "TransferBlock": {"artifact": aref()},
