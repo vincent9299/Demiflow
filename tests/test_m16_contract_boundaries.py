@@ -1135,6 +1135,39 @@ def test_current_chunk_metadata_bound_accounts_for_stopped_usage_in_original_w_r
     assert chunk_metadata_bounds(policy(), source_window_grants=b.max_pending_events + 1, **arguments) is None
 
 
+def test_durable_chunk_event_validation_does_not_construct_material_values(monkeypatch):
+    from test_chunk_control import event
+    from demiflow.execution.contracts.chunk_control import validate_chunk_event_shape, decode_source_chunk_command
+    completion_ref = make('ArtifactRef', media_type=d.WORK_COMPLETION_MEDIA)
+    chunk_ref = replace(completion_ref, media_type=d.WORK_CHUNK_MEDIA)
+    finished = event('work_finished', ref=completion_ref)
+    released = replace(finished, kind='work_released', payload_ref=None,
+        payload={'completion_ref': wire.artifact_reference_fields(completion_ref), 'completion_digest': None})
+    captured_completion = replace(finished, schema='demiflow.dataflow_event.v4',
+        kind='checkpoint_completed', payload_ref=None, payload=dict(cut_id='a'*64, capture_id='b'*64,
+            completion_ref=wire.artifact_reference_fields(completion_ref)))
+    frames = [json.loads(wire.encode_wire(value, type_name='WorkerEvent', bounds=bounds()))
+              for value in (captured_completion, event('chunk_ready', ref=chunk_ref), finished, released)]
+    def forbidden(*args, **kwargs):
+        raise AssertionError('shape validation constructed a material reference')
+    monkeypatch.setattr(d.ArtifactRef, '__init__', forbidden)
+    monkeypatch.setattr(wire, '_construct_payload', forbidden)
+    for frame in frames:
+        wire.validate_dataflow_record(frame['payload'], type_name='WorkerEvent', bounds=bounds())
+    payload = dict(frames[-1]['payload'])
+    for change in ({'size_bytes': True}, {'digest': 'unknown'}, {'permission': True}):
+        changed = dict(payload['payload'], completion_ref={**payload['payload']['completion_ref'], **change})
+        with pytest.raises(d.DataflowError):
+            wire.validate_dataflow_record(dict(payload, payload=changed), type_name='WorkerEvent', bounds=bounds())
+    with pytest.raises(d.DataflowError):
+        validate_chunk_event_shape('demiflow.dataflow_event.v5', 'work_released',
+                                   MappingProxyType(HookMapping()), None)
+    with pytest.raises(d.DataflowError):
+        decode_source_chunk_command(MappingProxyType(HookMapping()), bounds=bounds())
+    with pytest.raises(d.DataflowError):
+        replace(captured_completion, payload=MappingProxyType(HookMapping()))
+
+
 def test_completed_local_boundary_digest_binds_original_completion_without_changing_v2():
     from demiflow.execution.contracts import local_boundary as local
     value = dict(schema=local.LOCAL_BOUNDARY_SCHEMA_V4, cut_id='a' * 64, work_id='b' * 64,

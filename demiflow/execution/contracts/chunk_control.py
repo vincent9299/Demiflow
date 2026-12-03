@@ -4,7 +4,7 @@ These codecs prove closed shapes and identities only. Scheduling, original
 custody receipts, actual peer release and checkpoint confirmation retain their
 existing owners.
 """
-from collections.abc import Mapping
+from demiflow.resources.contracts import _plain_mapping
 
 from .dataflow_errors import DataflowError
 
@@ -18,20 +18,24 @@ def _bad(message):
 
 
 def _fields(value, expected):
-    if not isinstance(value, Mapping) or set(value) != set(expected):
+    if _plain_mapping(value) is None or set(value) != set(expected):
         _bad('Chunk control fields are not closed')
 
 
-def _reference(value, media):
+def _reference(value, media, *, construct=True):
     from .dataflow import ArtifactRef
+    from .dataflow_codec import _validate_payload
+    fields = ('digest', 'size_bytes', 'store_id', 'key', 'media_type')
     if type(value) is ArtifactRef:
-        ref = value
+        payload = {name: getattr(value, name) for name in fields}
     else:
-        _fields(value, {'digest', 'size_bytes', 'store_id', 'key', 'media_type'})
-        ref = ArtifactRef(**value)
-    if ref.media_type != media:
+        _fields(value, fields)
+        payload = dict(value)
+    _validate_payload(payload, 'ArtifactRef')
+    if payload['media_type'] != media:
         _bad('Chunk control reference has another material type')
-    return ref
+    if construct:
+        return value if type(value) is ArtifactRef else ArtifactRef(**payload)
 
 
 def _inline(value, name):
@@ -66,14 +70,15 @@ def validate_chunk_event_shape(schema, kind, payload, payload_ref, *, identity=N
         if (payload['completion_ref'] is None) == (payload['completion_digest'] is None):
             _bad('Chunk release requires exactly one original completion identity')
         if payload['completion_ref'] is not None:
-            _reference(payload['completion_ref'], WORK_COMPLETION_MEDIA)
+            _reference(payload['completion_ref'], WORK_COMPLETION_MEDIA, construct=False)
         else:
             _sha256(payload['completion_digest'], 'Chunk completion digest')
         return
     if payload_ref is not None:
         if payload is not None:
             _bad('Chunk event cannot repeat material carriers')
-        _reference(payload_ref, WORK_CHUNK_MEDIA if kind == 'chunk_ready' else WORK_COMPLETION_MEDIA)
+        _reference(payload_ref, WORK_CHUNK_MEDIA if kind == 'chunk_ready' else WORK_COMPLETION_MEDIA,
+                   construct=False)
         return
     name, field = ('WorkChunk', 'chunk_wire') if kind == 'chunk_ready' else ('WorkCompletion', 'completion_wire')
     _fields(payload, {field})
@@ -108,7 +113,7 @@ def decode_source_chunk_command(value, *, bounds, handoff_mode=None):
     from .dataflow import _sha256, _chunk_int, thaw_json, WORK_CHUNK_MEDIA
     from .record_codec import _json_shape
     from .dataflow_codec import decode_wire_document
-    if not isinstance(value, Mapping) or value.get('kind') not in CHUNK_COMMANDS:
+    if _plain_mapping(value) is None or value.get('kind') not in CHUNK_COMMANDS:
         _bad('Unknown source chunk command')
     kind = value['kind']
     common = {'schema', 'kind', 'work_id', 'assignment_epoch'}
