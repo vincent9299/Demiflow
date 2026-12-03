@@ -20,6 +20,8 @@ from test_runtime_v3_x import make_bounds
 class Owner:
     _check_metric = staticmethod(WorkerGraphRunner._check_metric)
     _next_metric = WorkerGraphRunner._next_metric
+    _before_source_read = WorkerGraphRunner._before_source_read
+    _after_source_accept = WorkerGraphRunner._after_source_accept
     def wake(self):
         pass
     def _chunk_input_admitted(self, delivery):
@@ -41,6 +43,11 @@ def original_runner(reader, peer):
     runner._finished_splits = set()
     runner._finished = set()
     runner.events = []
+    runner._flush_metrics = lambda: None
+    from demiflow.execution.worker.source_chunks import SourceWindowUse
+    from demiflow.execution.contracts.execution_shares import SourceWindowGrant
+    runner._source_window = SourceWindowUse(bounds=runner.bounds, admit=lambda size: None)
+    runner._source_window.install(SourceWindowGrant('1', 64, 64 * runner.bounds.max_row_bytes))
     def frame_call(fn, *a, **kw):
         retained = kw.pop('_frame_retained', 0)
         return fn(*a, retained=retained, **kw)

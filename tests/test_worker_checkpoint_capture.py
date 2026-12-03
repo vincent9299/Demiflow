@@ -271,6 +271,20 @@ def test_public_dataset_continues_while_original_capture_store_is_blocked(tmp_pa
         if value.kind == 'checkpoint_saved' and 'saved' not in observed:
             assert resume_write.is_set() and observed['rows_while_saving'] >= 2
             observed['saved'] = decode_checkpoint_saved(value, bounds=execution._bounds)
+            from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_captured
+            from demiflow.execution.contracts.worker_frontier import worker_frontier_source_window_usage
+            from demiflow.execution.contracts.recovery_contract import identity
+            import json
+            early = decode_checkpoint_captured(observed['captured'], bounds=execution._bounds)
+            assert early['source_window_usage']
+            contribution = observed['saved']
+            from demiflow.execution.contracts.dataflow_codec import compute_participant_id
+            partition = next(partition for stage in execution._physical.stages for partition in stage.partitions
+                if compute_participant_id(stage.stage_id, partition) == contribution.participant_id)
+            frontier_ref = contribution.operator_states[identity(['worker-frontier', partition])]
+            frontier = json.loads(b''.join(execution._store.read(frontier_ref,
+                max_bytes=execution._bounds.max_state_bytes)))
+            assert worker_frontier_source_window_usage(frontier, bounds=execution._bounds) == early['source_window_usage']
         result = event(execution, value)
         if value.kind == 'checkpoint_released' and 'released' not in observed:
             assert 'saved' in observed

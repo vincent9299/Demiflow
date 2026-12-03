@@ -620,9 +620,39 @@ def _frozen_size(value):
     return metadata_bytes(value)
 
 
+def _source_usage_proof(graph, stage, *, bounds):
+    """The original single pending cut and its next reading grant, enforced by07."""
+    from demiflow.execution.contracts.execution_shares import source_window_usage_bounds
+    count = 2 if any(node.kind == 'source' and node.occurrence_id in stage.occurrences
+                     for node in graph.nodes) else 0
+    proof = source_window_usage_bounds(count, bounds=bounds)
+    if proof is None:
+        return None
+    # Each immutable usage view has at most two grants. An earlier ACK can
+    # retire live use while a later frozen cut still holds that same prefix;
+    # the capture/live/event views are charged separately by the caller.
+    # Include the original owner and two overlapping cut-map shells as well.
+    maximum = 2**63 - 1
+    control = dict(bounds=None, _admit=None, _current=str(maximum), _last=maximum,
+        _uses={str(maximum - i): None for i in range(count)},
+        _cuts={f'{i:064x}': None for i in range(2)},
+        cut_credit={f'{i:064x}': None for i in range(2)})
+    return dict(encoded_bytes=proof['encoded_bytes'],
+                resident_bytes=proof['resident_bytes'] + metadata_bytes(control))
+
+
+def _source_usage_template(graph, stage):
+    maximum = 2**63 - 1
+    if not any(node.kind == 'source' and node.occurrence_id in stage.occurrences for node in graph.nodes):
+        return []
+    return [dict(grant=dict(grant_id=str(maximum - i), rows=maximum, bytes=maximum),
+                 consumed_rows=maximum, consumed_bytes=maximum) for i in (1, 0)]
+
+
 def _fused_frontier_template(graph, stage, splits):
     maximum = 2**63 - 1
-    return dict(schema='demiflow.worker-frontier.v6', nodes=list(stage.occurrences),
+    return dict(schema='demiflow.worker-frontier.v7',
+        source_window_usage=_source_usage_template(graph, stage), nodes=list(stage.occurrences),
         splits=[split.split_id for split in splits],
         inputs=[[edge.edge_id, stage.partitions[0]] for edge in graph.edges],
         finished_ports=[edge.edge_id for edge in graph.edges],
@@ -637,6 +667,8 @@ def fused_state_storage_bound(graph, stage, *, bounds, splits):
     from demiflow.execution.kernels.operator import kernel_image_bound
     from demiflow.execution.contracts.state_codec import _HEADER_BYTES, _MAGIC
     if len(stage.partitions) != 1 or set(stage.occurrences) != {node.occurrence_id for node in graph.nodes}:
+        return None
+    if _source_usage_proof(graph, stage, bounds=bounds) is None:
         return None
     images = sum(kernel_image_bound(node.kernel, bounds=bounds) + _HEADER_BYTES + len(_MAGIC) + 3
                  for node in graph.nodes if node.kind not in {'source', 'terminal'})
@@ -812,7 +844,11 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds, ch
             for edge in (*incoming, *outgoing):
                 channels.append(checkpoint_channel_template(specs[edge.edge_id], leases=counts.get(edge.edge_id, 0),
                     finite_seal=reference if specs[edge.edge_id].mode == 'finite_sealed' else None))
-            frontier = dict(schema='demiflow.worker-frontier.v6', nodes=list(stage.occurrences),
+            source_usage = _source_usage_proof(graph, stage, bounds=bounds)
+            if source_usage is None:
+                return None
+            frontier = dict(schema='demiflow.worker-frontier.v7',
+                source_window_usage=_source_usage_template(graph, stage), nodes=list(stage.occurrences),
                 splits=[split.split_id for split in splits],
                 inputs=[[edge.edge_id, producer] for edge in graph.edges if edge.consumer in stage.occurrences
                     for producer in (specs[edge.edge_id].producer_partitions if edge.edge_id in cross else (partition,))],
@@ -861,7 +897,8 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds, ch
                 # allocation. Only stable bytes coexist for the whole save.
                 encoding = 0
             captured = (restored_metadata + images + frontier_wire + forest + source_bytes + local_memory
-                        + channel_memory + ingress_memory + gap_metadata + encoding)
+                        + channel_memory + ingress_memory + gap_metadata + encoding
+                        + 3 * source_usage['resident_bytes'])
             index_bytes = min(bounds.max_control_bytes,
                 forest_seal_storage_bound(bounds=replace(bounds, max_partitions=1,
                     max_state_bytes=forest)))
@@ -871,7 +908,7 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds, ch
                 4 * local_memory + refs_memory, 4 * channel_memory + 65536 + refs_memory,
                 codec + 2 * frame + gap_metadata + refs_memory,
                 _IMAGE_WORKSPACE + 4 * _MAX_MEMBERS * _HEADER_BYTES + refs_memory,
-                metadata_bytes(frontier) + 2 * frontier_wire,
+                metadata_bytes(frontier) + 2 * frontier_wire + source_usage['resident_bytes'],
                 # Original finite-manifest verification reads one bounded frame
                 # and one bounded forest index; material bodies are never copied.
                 0)
@@ -972,12 +1009,16 @@ def capture_memory_bound(graph, stage, *, bounds, splits):
     boundary = _frozen_size(local)
     # No actual channel ports exist inside this fused work. Include every
     # possible original completed occurrence/edge/split and int63 metric.
+    source_usage = _source_usage_proof(graph, stage, bounds=bounds)
+    if source_usage is None:
+        return None
     frontier = _fused_frontier_template(graph, stage, splits)
     frontier_raw = len(document(frontier, bounds.max_state_bytes))
     # capture_record_blocks enforces this hard retained ceiling before copying
     # the forest; the current scratch body remains an original FD, not RAM.
     forest = bounds.max_state_bytes
-    captured = images + frontier_raw + forest + source_bytes + boundary
+    captured = (images + frontier_raw + forest + source_bytes + boundary
+                + 3 * source_usage['resident_bytes'])
     # One save call runs at a time. Account its independently restored forest,
     # largest original index encoding, current scratch chunks, small image pack
     # metadata and the closed LocalBoundary copy/encoding. None reads a live
@@ -993,7 +1034,7 @@ def capture_memory_bound(graph, stage, *, bounds, splits):
     saving = max(2 * forest + 2 * index_bytes + scratch + saved_refs,
                  4 * boundary + saved_refs, 65536 + saved_refs,
                  _IMAGE_WORKSPACE + 4 * _MAX_MEMBERS * _HEADER_BYTES + saved_refs,
-                 metadata_bytes(frontier) + 2 * frontier_raw)
+                 metadata_bytes(frontier) + 2 * frontier_raw + source_usage['resident_bytes'])
     return CheckpointMemory(captured, saving)
 
 

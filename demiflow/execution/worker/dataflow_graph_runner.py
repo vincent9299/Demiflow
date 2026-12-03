@@ -72,9 +72,8 @@ class WorkerGraphRunner:
         self._thread = None
         self._direct_context = None
         self._paused = bool(self._source_splits)
-        self._source_credit = None
-        self._unconfirmed_rows = 0
-        self._unconfirmed_bytes = 0
+        from .source_chunks import SourceWindowUse
+        self._source_window = SourceWindowUse(bounds=self.bounds, admit=self._admit_source_window)
         self._cut_credit = {}
         self._publication_overlap = False
         self._async_capture = False
@@ -499,10 +498,16 @@ class WorkerGraphRunner:
             frontier = json.loads(b''.join(self.services.store.read(frontier_ref,
                 max_bytes=self.bounds.max_state_bytes)))
             frontier_schema = frontier.get('schema')
-            if frontier_schema not in ('demiflow.worker-frontier.v3', 'demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6'):
+            if frontier_schema not in ('demiflow.worker-frontier.v3', 'demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6', 'demiflow.worker-frontier.v7'):
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'unknown worker completion frontier')
-            if (frontier_schema in ('demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6')) != ('transport_tails' in frontier):
+            if (frontier_schema in ('demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6', 'demiflow.worker-frontier.v7')) != ('transport_tails' in frontier):
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'Transport frontier differs from its explicit version')
+            if self._source_splits:
+                from demiflow.execution.contracts.worker_frontier import worker_frontier_source_window_usage
+                # The original recovery owner authenticated this saved cut.
+                # Historical stopped use is evidence for that old binding;
+                # it is never fresh permission in this assignment epoch.
+                worker_frontier_source_window_usage(frontier, bounds=self.bounds)
             if bool(frontier.get('fixed_key_batches')) != (self._fixed_key_exclusion is not None):
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'fixed key input strategy differs from the saved cut')
             self._finished = set(frontier['nodes'])
@@ -993,6 +998,22 @@ class WorkerGraphRunner:
         if notice is not None:
             self._send('checkpoint_wait', notice)
 
+    def _admit_source_window(self, size):
+        from demiflow.execution.contracts.record_codec import admit_workspace
+        self._frame_call(admit_workspace, size, self.bounds)
+        self._frame_metadata_bytes = None
+
+    def _before_source_read(self):
+        if self._source_window.can_read():
+            return True
+        self._paused = True
+        self._flush_metrics()
+        return False
+
+    def _after_source_accept(self, record):
+        self._source_window.accept(record)
+        self._frame_metadata_bytes = None
+
     def _resume_business(self, command):
         """Apply original resume facts under the same lock as a business step."""
         with self._condition:
@@ -1014,12 +1035,12 @@ class WorkerGraphRunner:
             if type(observation_rows) is not int or observation_rows < 0:
                 raise DataflowError('INVALID_CONTRACT', 'invalid progress observation interval')
             self._observation_rows = observation_rows
-            credit = command.get('source_credit')
-            if credit is not None:
-                if (type(credit) is not dict or set(credit) != {'rows', 'bytes'}
-                        or any(type(v) is not int or v < 0 for v in credit.values())):
-                    raise DataflowError('INVALID_CONTRACT', 'invalid unconfirmed source credit')
-                self._source_credit = credit
+            from demiflow.execution.contracts.execution_shares import decode_source_window_grant
+            payload = command.get('source_credit')
+            grant = None if payload is None else decode_source_window_grant(payload, bounds=self.bounds)
+            if grant is not None and not self._source_splits:
+                raise DataflowError('FENCED', 'A source-free work cannot receive a source grant')
+            self._source_window.install(grant)
             self._publication_overlap = command.get('publishing', False)
             self._park_requested = False
             self._source_rows_since_cut = 0
@@ -1081,9 +1102,11 @@ class WorkerGraphRunner:
                         self.e._mark_work_finished(self._work_binding)
                         from demiflow.execution.contracts.dataflow import WorkCompletion
                         if type(completion) is WorkCompletion:
-                            from demiflow.execution.contracts.dataflow_codec import _project_payload
-                            self._send('work_finished', {'completion_wire': dict(schema='demiflow.runtime_wire.v6',
-                                type='WorkCompletion', payload=_project_payload(completion, 'WorkCompletion', bounds=self.bounds))})
+                            from demiflow.execution.contracts.dataflow_codec import encode_wire
+                            from demiflow.execution.contracts.record_codec import decode_metadata
+                            raw = self._frame_call(encode_wire, completion, type_name='WorkCompletion', bounds=self.bounds)
+                            payload = self._frame_call(decode_metadata, raw, self.bounds)
+                            self._send('work_finished', {'completion_wire': payload})
                         else:
                             self._send('work_finished', ref=completion)
                         self.e._publish_checkpoint_work_completion(self._work_binding, completion)
@@ -1261,7 +1284,7 @@ class WorkerGraphRunner:
             frames.close()
         return processed
 
-    def _advance_join_probe(self, source, split_id, credit):
+    def _advance_join_probe(self, source, split_id):
         """Only confirmed non-matches may skip the usual finite input port."""
         from demiflow.operators.relational import matching_indices
         _, _, join, scan = self._join_probe
@@ -1273,12 +1296,9 @@ class WorkerGraphRunner:
                 self._join_probe = None
                 return False
         rows = self._source_quantum if self._source_overlap else self._source_quantum - self._source_rows_since_cut
-        size = self.bounds.max_batch_bytes
-        if credit is not None:
-            available = credit['bytes'] - self._unconfirmed_bytes
-            rows = min(rows, credit['rows'] - self._unconfirmed_rows,
-                       max(1, available // self.bounds.max_row_bytes))
-            size = min(size, available)
+        available_rows, available_bytes = self._source_window.available()
+        rows = min(rows, available_rows)
+        size = min(self.bounds.max_batch_bytes, available_bytes)
         step = scan.next_probe(rows, size)
         if step is None:
             self._finish_source_split(split_id, source)
@@ -1287,28 +1307,19 @@ class WorkerGraphRunner:
         if count:
             fragment, offset, batch = item
             matched = matching_indices(batch.column(0), self._join_probe_values)
-            if credit and credit['bytes'] < self.bounds.max_row_bytes and len(matched) < count:
-                # This cut can reject even a legal, nonmatching source record.
-                # Read it normally to preserve the original byte-limit outcome.
-                import pyarrow as pa
-                matched = pa.array(range(count), type=pa.int64())
-            # Only unmatched rows advance as a projection. Matched rows advance
-            # as their original records, charged exactly once against source credit.
-            charged = ((count - len(matched)) * charged + count - 1) // count
+            # 05 measured the entire accepted source slice, including negative
+            # probe rows. Hydrating positives does not accept them a second time.
+            self._source_window.accept_slice(count, charged)
+            self._frame_metadata_bytes = None
             self._next_metric(source, 'rows_output', count)
             if self._track_input_progress:
                 self._next_metric(join, 'rows_input', count)
             for record in scan.matched_records(fragment, offset, batch, matched):
-                charged += record.encoded_bytes
-                if credit and self._unconfirmed_bytes + charged > credit['bytes']:
-                    raise DataflowError('BUDGET_EXCEEDED', 'join probe exceeds unconfirmed source bytes')
                 self._output(source, record)
             self._metrics[source]['rows_output'] = self._next_metric(source, 'rows_output', count-len(matched))
             self._note_input(join, count-len(matched))
             self._dirty_metrics.update((source, join))
             self._source_rows_since_cut += count
-            self._unconfirmed_rows += count
-            self._unconfirmed_bytes += charged
         if not self._source_overlap and self._source_rows_since_cut >= self._source_quantum:
             self._source_checkpoint_paused = True
             self._paused = True
@@ -1597,10 +1608,9 @@ class WorkerGraphRunner:
                         self._restore_output_holds(command)
                         self._checkpoint_window.acknowledge(command['cut_id'])
                 self.e.accept_receipt(command['commit_id'], cut_id=command['cut_id'])
-                confirmed = self._cut_credit.pop(command['cut_id'], None)
-                if confirmed is not None:
-                    self._unconfirmed_rows -= confirmed[0]
-                    self._unconfirmed_bytes -= confirmed[1]
+                self._source_window.acknowledge(command['cut_id'])
+                self._cut_credit.pop(command['cut_id'], None)
+                self._frame_metadata_bytes = None
             else:
                 raise DataflowError('INVALID_CONTRACT', 'unknown business command')
             processed += 1
@@ -1623,13 +1633,7 @@ class WorkerGraphRunner:
                     processed += advance_source_chunk(self, source, split_id, reader,
                         max_records=max_records, deadline_ms=deadline_ms)
                     break
-                credit = self._source_credit
-                if credit is not None and (
-                        self._unconfirmed_rows >= credit['rows'] or not credit['bytes']
-                        or self._unconfirmed_bytes and
-                        self._unconfirmed_bytes + self.bounds.max_row_bytes > credit['bytes']):
-                    self._paused = True
-                    self._flush_metrics()
+                if not self._before_source_read():
                     break
                 source = next(s.source_id for s in self._source_splits if s.split_id == split_id)
                 if self._park_mode and not self._park_can_output(source):
@@ -1638,7 +1642,7 @@ class WorkerGraphRunner:
                 if self._join_probe is not None and split_id == self._join_probe[0]:
                     if self._join_probe[1] not in self._finished_ports:
                         continue
-                    if self._advance_join_probe(source, split_id, credit):
+                    if self._advance_join_probe(source, split_id):
                         processed += 1
                         break
                 from demiflow.execution.pipeline.run_context import source_run_scope
@@ -1652,10 +1656,7 @@ class WorkerGraphRunner:
                     with source_run_scope(self.e._source_run):
                         poll = reader.next_record()
                     if poll.status == 'record':
-                        if credit is not None and self._unconfirmed_bytes + poll.record.encoded_bytes > credit['bytes']:
-                            raise DataflowError('BUDGET_EXCEEDED', 'source row exceeds checkpoint_unconfirmed_bytes')
-                        self._unconfirmed_rows += 1
-                        self._unconfirmed_bytes += poll.record.encoded_bytes
+                        self._after_source_accept(poll.record)
                         source = next(s.source_id for s in self._source_splits if s.split_id == split_id)
                         with growth_scope(reservation):
                             self._output(source, poll.record)
@@ -1932,6 +1933,10 @@ class WorkerGraphRunner:
                 return cached
             retained = 0
             from demiflow.execution.contracts.record_codec import metadata_bytes
+            source_window = getattr(self, '_source_window', None)
+            if source_window is not None:
+                retained += source_window.retained_bytes
+                retained += metadata_bytes(self._cut_credit)
             receipts = getattr(self, '_source_chunk_receipts', None)
             if receipts:
                 retained += metadata_bytes(receipts)
@@ -3500,6 +3505,10 @@ class WorkerGraphRunner:
         if any(type(reader) is SourceChunkReader for reader in self.e._readers.values()):
             from .source_chunks import capture_source_completion
             return capture_source_completion(self, reason=reason)
+        return self._capture_natural_completion(reason=reason)
+
+    def _capture_natural_completion(self, *, reason, source_chunk=False):
+        """Use one natural writer for whole work and independent source work."""
         binding = self._work_binding
         if binding is None or binding[0].chunk is not None or self._thread is not threading.current_thread():
             raise DataflowError('FENCED', 'Completion needs the assigned whole business work')
@@ -3511,10 +3520,14 @@ class WorkerGraphRunner:
             if not self._whole_drained():
                 raise DataflowError('CAPACITY_PENDING', 'Whole work still owns active input, output or callbacks')
             for spec in self.e._input_specs:
+                if source_chunk and spec.chunk_domain_id is not None:
+                    continue
                 if (self.partition in spec.consumer_partitions and spec.edge_id not in self._closed_inputs
                         and self.e._channels.eoi_partitions(spec.channel_id) != tuple(sorted(spec.producer_partitions))):
                     raise DataflowError('CAPACITY_PENDING', 'Whole work is missing original input EOI')
             for spec in self.e._output_specs:
+                if source_chunk and spec.chunk_domain_id is not None:
+                    continue
                 if (self.partition in spec.producer_partitions and spec.edge_id not in self._closed_outputs
                         and spec.edge_id not in self._emitted_eoi):
                     raise DataflowError('CAPACITY_PENDING', 'Whole work is missing original output EOI')
@@ -3532,7 +3545,8 @@ class WorkerGraphRunner:
         from .snapshot import capture_completion_state, persist_work_completion
         with self.e._frame_workspace.business_scope():
             if capture is None:
-                capture = capture_completion_state(self, reason=reason, channels=channels, frontier=frontier)
+                capture = capture_completion_state(self, reason=reason, channels=channels, frontier=frontier,
+                    source_chunk=source_chunk)
                 self._completion_capture = capture
             result = persist_work_completion(self, capture)
         # The reliable closure now owns the saved facts. Drop actual image
