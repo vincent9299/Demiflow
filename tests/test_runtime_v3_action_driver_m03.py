@@ -181,11 +181,14 @@ def test_close_settles_original_driver_io_before_retiring_worker_binding(tmp_pat
 
 def test_pending_terminal_borrower_keeps_original_parents_for_close_retry(tmp_path, monkeypatch):
     from demiflow.execution.seal import thread_programs
+    from demiflow.execution.outputs.terminals import TerminalSubscription
 
     calls = []
     original_error = OSError('original replay reader still owns its mapping')
     with prepared(tmp_path, data.range(1), options={'max_active_workers': 1}) as ex:
-        terminal = ex._terminal
+        terminal = TerminalSubscription(ex._bounds, ex._exchange, batch_commands=lambda: None,
+                                        store=ex._store)
+        ex._terminal = terminal
         attempts = []
 
         def close_reader():
