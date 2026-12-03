@@ -5,6 +5,8 @@ module does not create an execution journal, replay authority or worker pool.
 """
 from dataclasses import asdict, dataclass
 import json
+import math
+from types import MappingProxyType
 
 from demiflow.data.datasink import Datasink
 from demiflow.execution.contracts.dataflow_errors import DataflowError
@@ -12,6 +14,65 @@ from demiflow.execution.contracts.record_codec import json_encoding_shape, raw_w
 from .document_library import DocumentLibrary
 
 TARGET_SCHEMA = 'demiflow.document-library-target.v1'
+
+
+def external_content_declarations(identity):
+    """Project the sealed document destination without constructing or opening it.
+
+    The compiler and common publication adapter pass the original target
+    identity. Only its closed, canonical declaration is accepted. This returns
+    the existing persistent local-store declaration; it grants no access and
+    does not resolve aliases, inspect paths, or execute a destination hook.
+    """
+    from .flow_contract import local_object_location
+    from demiflow.objects import validate_external_content_declaration
+    mappings = (dict, MappingProxyType)
+    keys = {'schema', 'library', 'request', 'batch_rows', 'max_bytes',
+            'max_document_bytes', 'max_receipt_bytes', 'index_cache_mb'}
+    library_keys = {'index_path', 'object_directory', 'policy', 'max_age_s',
+                    'lock_timeout_s', 'parser_versions', 'max_alias_hops'}
+    try:
+        if (type(identity) not in mappings or set(identity) != keys
+                or identity['schema'] != TARGET_SCHEMA):
+            raise ValueError('Unknown sealed document target')
+        library = identity['library']
+        if type(library) not in mappings or set(library) != library_keys:
+            raise ValueError('Unknown sealed document library')
+        for name in ('index_path', 'object_directory'):
+            local_object_location(library[name], (), 'sha256_prefix2')
+        if library['index_path'] == library['object_directory']:
+            raise ValueError('Document index and content directory must differ')
+        if type(library['policy']) is not str or library['policy'] not in ('reuse', 'refresh'):
+            raise ValueError('Unknown document reuse policy')
+        for name in ('max_age_s', 'lock_timeout_s'):
+            value = library[name]
+            if name == 'max_age_s' and value is None:
+                continue
+            if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+                raise ValueError('Document time limits must be positive and finite')
+        versions = library['parser_versions']
+        if (type(versions) not in (tuple, list) or not versions
+                or any(type(value) is not str or not value for value in versions)
+                or tuple(versions) != tuple(sorted(set(versions)))):
+            raise ValueError('Document parser versions are not canonical')
+        if type(library['max_alias_hops']) is not int or library['max_alias_hops'] < 1:
+            raise ValueError('Invalid document alias bound')
+        if type(identity['request']) is not str or not 0 < len(identity['request']) <= 1024:
+            raise ValueError('Invalid document request column')
+        for name in keys - {'schema', 'library', 'request'}:
+            value = identity[name]
+            if type(value) is not int or not 0 < value < 2**31:
+                raise ValueError('Invalid document publication bound')
+        if identity['batch_rows'] > 65536:
+            raise ValueError('Document membership exceeds its fixed format')
+        return (validate_external_content_declaration({
+            'provider': 'local_sha256_v1', 'retention': 'provider_persistent',
+            'store_identity': {'directory': library['object_directory'],
+                'read_domain': 'host', 'domain_id': None, 'store_id': 'raw',
+                'layout': 'sha256_prefix2'}}),)
+    except (KeyError, TypeError, ValueError, OverflowError) as error:
+        raise DataflowError('CORRUPT_ARTIFACT',
+                            'Document content declaration differs from its sealed target') from error
 
 
 @dataclass(frozen=True)
