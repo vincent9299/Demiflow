@@ -1866,6 +1866,21 @@ class WorkerGraphRunner:
             raise DataflowError('INVALID_CONTRACT', 'step budgets must be positive')
         deadline = time.monotonic() + deadline_ms / 1000
         processed = 0
+        if (getattr(self, '_active_kernel', None) is not None
+                or getattr(self, '_active_delivery', None) is not None):
+            # These commands already occupy the original priority head. A
+            # suspended multi-output iterator must not hide downstream stop
+            # until that possibly unbounded iterator reaches EOF.
+            with self._condition:
+                command = (self._queue[0] if self._queue
+                    and self._queue[0]['kind'] in ('close_output', 'satisfy') else None)
+                if command is not None:
+                    self.services.check_stop()
+                    self._remove_queued(command)
+                    self._active_command = command
+            if command is not None:
+                self._apply_output_stop(command)
+                return WorkerStep(1, False, False, ())
         if getattr(self, '_active_kernel', None) is not None:
             processed = self._advance_kernel(max_records=max_records, deadline=deadline)
             return WorkerStep(processed, not bool(processed), False, ())
@@ -1995,13 +2010,8 @@ class WorkerGraphRunner:
                 self._edge_eoi(command['edge_id'], command['producer_partition'])
             elif command['kind'] == 'input_drained':
                 self._input_drained(command['edge_id'], command['producer_partition'])
-            elif command['kind'] == 'close_output':
-                self._close_output(command['edge_id'])
-            elif command['kind'] == 'satisfy':
-                for occ, node in self.e._node_specs.items():
-                    if node.kind == 'terminal':
-                        self._finish_node(occ)
-                        self._close_inputs(occ)
+            elif command['kind'] in ('close_output', 'satisfy'):
+                self._apply_output_stop(command)
             elif command['kind'] == 'receipt':
                 if 'capture_id' in command:
                     self.install_checkpoint_prefix(command['next_prefix'])
@@ -3695,6 +3705,16 @@ class WorkerGraphRunner:
                 self._close_output(edge.edge_id)
             self._send('eoi', {'scope': 'input_satisfied', 'edge_id': edge.edge_id,
                                'consumer_partition': self.partition})
+
+    def _apply_output_stop(self, command):
+        """Apply an already authenticated original stop on the business thread."""
+        if command['kind'] == 'close_output':
+            self._close_output(command['edge_id'])
+        else:
+            for occ, node in self.e._node_specs.items():
+                if node.kind == 'terminal':
+                    self._finish_node(occ)
+                    self._close_inputs(occ)
 
     def _close_output(self, edge_id):
         edge = next(e for e in self.e._graph.edges if e.edge_id == edge_id)

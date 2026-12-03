@@ -195,3 +195,34 @@ def test_early_satisfaction_waits_for_original_poll_iterator_exit(tmp_path, monk
         assert occurrence not in runner._finished and not closed
         assert item.worker.step(max_records=1, deadline_ms=50).processed == 0
         assert visited == [0] and closed == [True] and occurrence in runner._finished
+
+
+def test_original_output_stop_preempts_a_suspended_unbounded_poll(tmp_path, monkeypatch):
+    from test_runtime_v3_b import worker_env, _start, _send
+    with worker_env(tmp_path) as env:
+        item = env.make('transform')
+        _start(item.worker)
+        runner = item.worker._runner
+        (occurrence, _), kernel = next(iter(item.worker._kernels.items()))
+        visited, closed = [], []
+        def poll(**kwargs):
+            try:
+                index = 0
+                while True:
+                    visited.append(index)
+                    yield rec({'v': index})
+                    index += 1
+            finally:
+                closed.append(True)
+        monkeypatch.setattr(kernel, 'poll', poll)
+        monkeypatch.setattr(runner, '_output', lambda occurrence, record: None)
+        assert item.worker.step(max_records=1, deadline_ms=50).processed == 1
+        owner = runner._active_kernel
+        output = item.assignment.outputs[0]
+        _send(item.worker, {'kind': 'close_output', 'edge_id': output.edge_id})
+        assert item.worker.step(max_records=1, deadline_ms=50).processed == 1
+        assert visited == [0] and not closed and runner._active_kernel is owner
+        assert owner.finish_requested and occurrence not in runner._finished
+        assert item.worker.step(max_records=1, deadline_ms=50).processed == 0
+        assert visited == [0] and closed == [True] and owner.closed
+        assert occurrence in runner._finished and runner._active_kernel is None
