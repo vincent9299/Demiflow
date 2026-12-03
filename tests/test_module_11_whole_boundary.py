@@ -28,12 +28,12 @@ def original():
     return bounds, store, graph, physical, cut, work, facts
 
 
-def completion(items, boundary_ref):
+def completion(items, boundary_ref, *, schema='demiflow.work_completion.v2', sources=()):
     bounds, store, graph, physical, cut, work, facts = items
-    return WorkCompletion('demiflow.work_completion.v2', 'run', graph.action_id, 1, 'fence',
+    return WorkCompletion(schema, 'run', graph.action_id, 1, 'fence',
         physical.plan_id, physical.plan_revision, work.stage_id, work.partition_id, work.work_id,
         compute_participant_id(work.stage_id, work.partition_id), *cut.work_assignments[work.work_id],
-        (), {}, {}, (), (), {}, 'source_exhausted', boundary_ref=boundary_ref)
+        sources, {}, {}, (), (), {}, 'source_exhausted', boundary_ref=boundary_ref)
 
 
 def bind(items, done):
@@ -253,11 +253,9 @@ def test_actual_completed_binding_enters_candidate_and_final_recovery_without_wo
             store=store, bounds=bounds, delivery_evidence={}, terminal_evidence={}, completed_evidence={work.work_id: done})
 
 
-def test_actual_source_usage_is_bound_by_original_completion_bytes_without_a_second_usage_ledger():
+def source_original():
     from demiflow.execution.contracts.checkpoint import cursor_json
     from demiflow.execution.contracts.dataflow import SourceSnapshot, SourceSplit, SourceCursor
-    from demiflow.execution.contracts.execution_shares import SourceWindowGrant, SourceWindowUsage
-    from demiflow.execution.exchange.boundary_proof import prove_local_boundaries
     items = list(original())
     bounds, store, graph, physical, cut, work, facts = items
     source = replace(graph.nodes[0], kind='source', kernel=replace(graph.nodes[0].kernel, kind='source'))
@@ -279,6 +277,14 @@ def test_actual_source_usage_is_bound_by_original_completion_bytes_without_a_sec
     output = facts['outputs'][0]
     output['input_slices'] = [dict(input_id=source_input['input_id'], coverage=covered)]
     output['output_id'] = contract.checkpoint_output_id(output, work_id=work.work_id, bounds=bounds)
+    return items, cursor
+
+
+def test_actual_source_usage_is_bound_by_original_completion_bytes_without_a_second_usage_ledger():
+    from demiflow.execution.contracts.execution_shares import SourceWindowGrant, SourceWindowUsage
+    from demiflow.execution.exchange.boundary_proof import prove_local_boundaries
+    items, cursor = source_original()
+    bounds, store, graph, physical, cut, work, facts = items
     usage = SourceWindowUsage(SourceWindowGrant('1', 4, 64), 3, 17)
     done = replace(completion(items, persist_completion_boundary(**facts)),
         schema='demiflow.work_completion.v3', sources=(cursor,), source_window_usage=(usage,))
@@ -296,6 +302,67 @@ def test_actual_source_usage_is_bound_by_original_completion_bytes_without_a_sec
         prove_local_boundaries({work.work_id: boundary}, cut=cut, graph=graph, physical=physical,
             store=store, bounds=bounds, delivery_evidence={}, terminal_evidence={},
             completed_evidence={work.work_id: changed})
+
+
+@pytest.mark.parametrize('mode', ['memory_incremental', 'durable_incremental'])
+@pytest.mark.parametrize('fault', [None, 'ordinary-output', 'input', 'split', 'fused', 'effects'])
+def test_independent_chunk_source_reader_excludes_only_its_original_domain_channels(mode, fault):
+    from test_runtime_v3_c import make
+    from demiflow.execution.contracts.dataflow import ChunkPolicy
+    from demiflow.execution.contracts.dataflow_codec import compute_chunk_domain_id
+    from demiflow.execution.exchange.dataflow_channels import read_completion_frontiers
+    items, cursor = source_original()
+    bounds, store, graph, physical, cut, work, facts = items
+    source, = graph.nodes
+    terminal = make('GraphNode', occurrence_id=sha('domain-terminal'), kind='terminal',
+                    kernel=make('KernelSpec', kind='take_all'))
+    graph = replace(graph, nodes=(source, terminal), terminals=(terminal.occurrence_id,))
+    edge = make('GraphEdge', edge_id=sha('domain-edge'), producer=source.occurrence_id,
+                consumer=terminal.occurrence_id, output_port='main', input_port='main')
+    graph = replace(graph, edges=(edge,))
+    occurrences = (source.occurrence_id, terminal.occurrence_id)
+    domain = compute_chunk_domain_id(graph.action_id, physical.plan_revision, occurrences, work.source_split_ids)
+    policy = ChunkPolicy('demiflow.chunk-policy.v1', domain, occurrences, work.source_split_ids,
+        4, bounds.max_resident_bytes, 2, mode, bounds.max_resident_bytes,
+        0 if mode == 'memory_incremental' else bounds.max_spill_bytes,
+        bounds.max_control_bytes, bounds.max_control_bytes, bounds.max_control_bytes)
+    spec = make('ExchangeSpec', edge_id=edge.edge_id, channel_id='domain-channel', mode=mode,
+        producer_partitions=(work.partition_id,), consumer_partitions=('c',), routing='forward',
+        chunk_domain_id=domain)
+    consumer_stage = make('StageSpec', stage_id='domain-consumer', occurrences=(terminal.occurrence_id,),
+                          partitions=('c',))
+    physical = replace(physical, schema='demiflow.physical_dataflow.v7',
+        stages=(*physical.stages, consumer_stage), exchanges=(spec,), chunk_policies={domain: policy},
+        checkpoint_storage_bytes=1024)
+    items[2:4] = graph, physical
+    facts['outputs'] = []  # Actual source cursor; chunk handoffs stay in the original 13 domain proof.
+    # This is the existing source completion, with no invented boundary or
+    # source usage. The new source-only carrier still needs the original
+    # chunk-domain proof; it cannot bypass the generic whole facts guard.
+    done = completion(items, None, schema='demiflow.work_completion.v1', sources=(cursor,))
+    if fault == 'ordinary-output':
+        extra = replace(spec, edge_id=sha('ordinary-edge'), channel_id='ordinary', chunk_domain_id=None)
+        physical = replace(physical, exchanges=(spec, extra))
+    elif fault == 'input':
+        physical = replace(physical, exchanges=(replace(spec, producer_partitions=('c',),
+                                                        consumer_partitions=(work.partition_id,)),))
+    elif fault == 'split':
+        done = replace(done, sources=(replace(cursor, split_id=sha('foreign')),))
+    elif fault == 'fused':
+        physical = replace(physical, stages=(replace(physical.stages[0], occurrences=occurrences), consumer_stage))
+    elif fault == 'effects':
+        raw = b'not a source kernel'
+        state = store.put(iter((raw,)), max_bytes=len(raw), media_type='application/x-demiflow-state')
+        done = replace(done, effects=(state,))
+    if fault is not None:
+        with pytest.raises(DataflowError, match='independent sealed source'):
+            read_completion_frontiers(done, physical=physical, store=store, bounds=bounds)
+    else:
+        assert read_completion_frontiers(done, physical=physical, store=store, bounds=bounds) == {}
+        writes = store.physical_writes
+        with pytest.raises(DataflowError, match='neither corresponding output nor fixed state'):
+            persist_completion_boundary(**facts)
+        assert store.physical_writes == writes and done.source_window_usage is None
 
 
 def test_whole_completed_producer_and_actual_active_consumer_share_original_gap_proof():
