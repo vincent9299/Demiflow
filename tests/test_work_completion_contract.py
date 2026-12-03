@@ -497,7 +497,10 @@ def test_live_resume_releases_prepared_candidate_holds_only_after_original_exit(
         assert collect() == [{'x': 1}, {'x': 2}]
         recovered, = resumed.journal.execution_commits('action-1')
         assert recovered['status'] == 'acked' and recovered['commit_id'] == prior['commit_id']
-        assert live_members() == ({owner: 0 for owner in owners} if proof_available else before)
+        after = live_members()
+        assert after[cut_owner] == 0  # Original recovery-generation CAS owns the material now.
+        assert {owner: after[owner] for owner in completion_owners} == {
+            owner: 0 if proof_available else before[owner] for owner in completion_owners}
 
 
 @pytest.mark.parametrize('phase_kind', [None, 'finite', 'durable'])

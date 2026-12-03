@@ -853,7 +853,7 @@ def test_d015(env):
 
 @pytest.mark.parametrize("shared", [False, True])
 def test_program_size_is_independent_of_checkpoint_state(env, shared):
-    bounds = replace(make_bounds(), max_state_bytes=9661)
+    bounds = replace(current_program_bounds(env.action), max_state_bytes=9661)
     lookup = b'x' * (128 * 1024)
     def transform(row):
         return {'value': lookup[row['index']]}
