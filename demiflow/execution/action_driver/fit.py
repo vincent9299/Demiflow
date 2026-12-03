@@ -203,19 +203,18 @@ class FitDependencies:
                                       write_occurrence=occurrence)
 
     def cancel(self):
+        from .dataflow import _retain_cleanup_error
         failure = None
         for runtime in self.controls.values():
             try:
                 runtime.cancel()
             except BaseException as exc:
-                if failure is None:
-                    failure = exc
-                elif exc is not failure:
-                    failure.add_note('Fit cancellation also failed: ' + str(exc))
+                failure = _retain_cleanup_error(failure, exc, 'Fit cancellation also failed: ')
         if failure is not None:
             raise failure
 
     def drain_cancel(self, deadline):
+        from .dataflow import _retain_cleanup_error
         pending = list(self.controls.values())
         while pending:
             remaining_controls, failure = [], None
@@ -225,10 +224,7 @@ class FitDependencies:
                         remaining_controls.append(runtime)
                 except BaseException as exc:
                     remaining_controls.append(runtime)
-                    if failure is None:
-                        failure = exc
-                    elif exc is not failure:
-                        failure.add_note('Fit cancellation also failed: ' + str(exc))
+                    failure = _retain_cleanup_error(failure, exc, 'Fit cancellation also failed: ')
             # Provider errors are not permission to replay its request. All
             # siblings got this round; retain every original runtime for close.
             if failure is not None:
@@ -242,15 +238,13 @@ class FitDependencies:
             time.sleep(min(.05, remaining))
 
     def release(self):
+        from .dataflow import _retain_cleanup_error
         failure = None
         for key in self.results:
             try:
                 self.controls[key].release_active()
             except BaseException as exc:
-                if failure is None:
-                    failure = exc
-                elif exc is not failure:
-                    failure.add_note('Fit release also failed: ' + str(exc))
+                failure = _retain_cleanup_error(failure, exc, 'Fit release also failed: ')
         if failure is not None:
             raise failure
 

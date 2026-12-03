@@ -48,15 +48,25 @@ class StoragePauseRound:
             bounds=execution._bounds)
 
     def abort(self, failure=None):
-        self.failure = self.failure or failure
+        from .dataflow import _retain_cleanup_error
+        if failure is not None:
+            self.failure = _retain_cleanup_error(self.failure, failure)
         self.resuming = True
 
     def dispatch_pause(self):
         """Send before another event poll can replace the original work view."""
+        from .dataflow import _retain_cleanup_error
+        failure = None
         for allocation, command in self.commands.items():
             if allocation not in self.sent:
-                self.execution._endpoints[allocation].request_checkpoint_storage(command)
-                self.sent.add(allocation)
+                try:
+                    self.execution._endpoints[allocation].request_checkpoint_storage(command)
+                    self.sent.add(allocation)
+                except BaseException as exc:
+                    failure = _retain_cleanup_error(failure, exc)
+        if failure is not None:
+            self.abort(failure)
+            raise failure
 
     def observe(self, event):
         e = self.execution
@@ -99,12 +109,19 @@ class StoragePauseRound:
     def advance(self):
         if self.complete:
             return
+        from .dataflow import _retain_cleanup_error
         e = self.execution
+        failure = None
         if time.monotonic() >= self.deadline:
             self.abort(DataflowError('DEADLINE_EXCEEDED', 'Original checkpoint storage pause exceeded its deadline'))
         # A participant whose send failed remains explicitly outstanding. It
         # never disappears from the purpose or contributes synthetic evidence.
-        self.dispatch_pause()
+        try:
+            self.dispatch_pause()
+        except BaseException as exc:
+            # Keep the original uncertain participant, but still resume every
+            # sibling and the driver's actual store on this cleanup turn.
+            failure = exc
         if not self.resuming:
             if self.quiesced != self.commands.keys():
                 return
@@ -130,8 +147,24 @@ class StoragePauseRound:
                 for allocation, command in self.commands.items()}
         for allocation, command in self.resume_commands.items():
             if allocation not in self.resume_sent:
-                e._endpoints[allocation].request_checkpoint_storage(command)
-                self.resume_sent.add(allocation)
+                try:
+                    e._endpoints[allocation].request_checkpoint_storage(command)
+                    self.resume_sent.add(allocation)
+                except BaseException as exc:
+                    failure = _retain_cleanup_error(failure, exc)
+        if not self.driver_resumed:
+            try:
+                self._resume_driver()
+            except BaseException as exc:
+                failure = _retain_cleanup_error(failure, exc)
+        self.complete = self.driver_resumed and self.resumed == self.commands.keys()
+        if failure is not None:
+            self.abort(failure)
+            raise failure
+
+    def _resume_driver(self):
+        """Resume this original store independently of other physical owners."""
+        e = self.execution
         if not self.driver_resumed:
             # Even an abort before the driver yields obtains the real pair of
             # 14 observations; an empty caller-created receipt is not accepted.
@@ -151,4 +184,3 @@ class StoragePauseRound:
             e._action.context.journal.end_checkpoint_storage_pause(e._fence(), e._action.action_id,
                 pause_id=self.pause_id, binding=None, facts=facts, bounds=e._bounds)
             self.driver_resumed = True
-        self.complete = self.driver_resumed and self.resumed == self.commands.keys()

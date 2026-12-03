@@ -618,6 +618,135 @@ def test_fit_cleanup_attempts_all_original_controls(operation):
     assert any('second' in note for note in caught.value.__notes__)
 
 
+
+@pytest.mark.parametrize('operation', ['cancel', 'drain_cancel', 'release'])
+@pytest.mark.parametrize('broken_diagnostic', ['format', 'note'])
+def test_fit_cleanup_diagnostics_cannot_skip_original_owner(operation, broken_diagnostic):
+    class Unprintable(OSError):
+        def __str__(self):
+            raise RuntimeError('secondary error formatting failed')
+
+    class Unnotable(OSError):
+        def add_note(self, note):
+            raise RuntimeError('primary error annotation failed')
+
+    first = Unnotable('first') if broken_diagnostic == 'note' else OSError('first')
+    second = Unprintable() if broken_diagnostic == 'format' else OSError('second')
+    visited = []
+    fit = object.__new__(FitDependencies)
+    def stop(key):
+        visited.append(key)
+        if key == 'first':
+            raise first
+        if key == 'second':
+            raise second
+        return True
+    fit.controls = {key: SimpleNamespace(cancel=lambda key=key: stop(key),
+        release_active=lambda key=key: stop(key)) for key in ('first', 'second', 'last')}
+    fit.results = dict.fromkeys(fit.controls)
+    args = (time.monotonic() + 1,) if operation == 'drain_cancel' else ()
+    with pytest.raises(OSError) as caught:
+        getattr(fit, operation)(*args)
+    assert caught.value is first
+    assert visited == ['first', 'second', 'last']
+    assert tuple(fit.controls) == ('first', 'second', 'last')
+
+
+def test_service_assembly_cleanup_keeps_primary_and_closes_store_when_error_cannot_format(tmp_path, monkeypatch):
+    from demiflow.execution.action_driver import services
+
+    class Unprintable(OSError):
+        def __str__(self):
+            raise RuntimeError('cleanup formatting failed')
+
+    primary = ValueError('service assembly failed after acquiring both owners')
+    acquired, closed = [], []
+    factory = services.DriverJournalService
+    def make_journal(*args, **kwargs):
+        control = factory(*args, **kwargs)
+        acquired.append((control, kwargs['store']))
+        close_control, close_store = control.close, kwargs['store'].close
+        def close_journal(**options):
+            close_control(**options)
+            closed.append('journal')
+            raise Unprintable()
+        def close_artifacts():
+            close_store()
+            closed.append('store')
+        monkeypatch.setattr(control, 'close', close_journal)
+        monkeypatch.setattr(kwargs['store'], 'close', close_artifacts)
+        return control
+    def reject_services(**kwargs):
+        raise primary
+    monkeypatch.setattr(services, 'DriverJournalService', make_journal)
+    monkeypatch.setattr(services, 'DriverServices', reject_services)
+    with pytest.raises(ValueError) as caught:
+        with RunContext.start(tmp_path / 'run'), local_execution():
+            data.range(1).take_all(max_rows=1, max_bytes=4096)
+    assert caught.value is primary
+    assert closed == ['journal', 'store']
+    control, store = acquired.pop()
+    assert not acquired and control.physically_stopped() and store._writer_closed
+
+
+@pytest.mark.parametrize('failed_kind', ['checkpoint_storage_pause', 'checkpoint_storage_resume'])
+def test_storage_pause_failure_still_resumes_independent_original_owners(failed_kind):
+    from demiflow.execution.action_driver.checkpoint_storage import StoragePauseRound
+
+    pause = object.__new__(StoragePauseRound)
+    pause.pause_id = 'a' * 64
+    pause.deadline = time.monotonic() + 10
+    pause.generation = {'revision': 1, 'confirmed_commit_id': 'b' * 64}
+    pause.commands = {key: dict(kind='checkpoint_storage_pause', pause_id=pause.pause_id,
+        work_id=None, assignment_epoch=None, expected_revision=1,
+        confirmed_commit_id='b' * 64, deadline_ms=10000) for key in ('first', 'second', 'last')}
+    pause.sent = set() if failed_kind == 'checkpoint_storage_pause' else set(pause.commands)
+    pause.resume_sent, pause.quiesced, pause.resumed = set(), set(), set()
+    pause.resume_commands = None
+    pause.driver_started = pause.driver_quiesced = pause.driver_resumed = False
+    pause.resuming, pause.complete, pause.invalidated = True, False, False
+    pause.failure = pause.result = None
+    first = OSError('original first sender is unknown')
+    second = OSError('original second sender is unknown')
+    failures = {'first': first, 'second': second}
+    calls, driver_facts = [], []
+    def send(key, command):
+        calls.append((key, command))
+        if command['kind'] == failed_kind and key in failures:
+            raise failures[key]
+    def store_pause(pause_id):
+        assert pause_id == pause.pause_id
+        driver_facts.append('paused')
+        return {'original': 'pause'}
+    def store_resume(pause_id):
+        assert pause_id == pause.pause_id
+        driver_facts.append('resumed')
+        return {'original': 'resume'}
+    def record(fence, action, **kwargs):
+        assert kwargs['facts'] == {'original': 'resume'}
+        assert kwargs['pause_id'] == pause.pause_id
+        driver_facts.append('recorded')
+    pause.execution = SimpleNamespace(_endpoints={key: SimpleNamespace(
+        request_checkpoint_storage=lambda command, key=key: send(key, command)) for key in pause.commands},
+        _store=SimpleNamespace(pause_checkpoint_storage=store_pause, resume_checkpoint_storage=store_resume),
+        _action=SimpleNamespace(action_id='action', context=SimpleNamespace(journal=SimpleNamespace(
+            end_checkpoint_storage_pause=record))), _fence=lambda: 'fence', _bounds=object())
+    with pytest.raises(OSError) as caught:
+        pause.advance()
+    assert caught.value is first and pause.failure is first
+    assert [key for key, command in calls if command['kind'] == failed_kind] == ['first', 'second', 'last']
+    assert {key for key, command in calls if command['kind'] == 'checkpoint_storage_resume'} == set(pause.commands)
+    assert driver_facts == ['paused', 'resumed', 'recorded']
+    assert pause.driver_resumed and not pause.complete
+    assert not pause.resumed  # A successful send is not a physical resume receipt.
+    assert set(pause.commands) == {'first', 'second', 'last'}
+    failures.clear()
+    previous = len(calls)
+    pause.advance()
+    assert [key for key, _ in calls[previous:]] == ['first', 'second']
+    assert not pause.complete and pause.failure is first
+    assert driver_facts == ['paused', 'resumed', 'recorded']
+
 def test_cancelled_pump_still_advances_terminal_release_receipts():
     execution = object.__new__(driver.DataflowExecution)
     released = []

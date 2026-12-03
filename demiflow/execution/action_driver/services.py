@@ -100,6 +100,7 @@ def _domain_proof_callbacks(action, store, bounds, *, deadline):
 
 def make_driver_services(action: "RunAction", *, policy: RuntimePolicy, bounds: Bounds,
                          exchange_shared_min_bytes: int = 1 << 20, deadline=None) -> DriverServices:
+    from .dataflow import _retain_cleanup_error
     if not isinstance(policy, RuntimePolicy):
         raise DataflowError("INVALID_CONTRACT", "policy must be a RuntimePolicy")
     if not isinstance(bounds, Bounds):
@@ -141,7 +142,7 @@ def make_driver_services(action: "RunAction", *, policy: RuntimePolicy, bounds: 
                 try:
                     final.close()
                 except BaseException as cleanup:
-                    failure.add_note('Replacement store cleanup also failed: ' + str(cleanup))
+                    _retain_cleanup_error(failure, cleanup, 'Replacement store cleanup also failed: ')
                 raise
             store = final
         from demiflow.execution.hosts.endpoints import _startup_remaining
@@ -169,7 +170,7 @@ def make_driver_services(action: "RunAction", *, policy: RuntimePolicy, bounds: 
             try:
                 close()
             except BaseException as cleanup:
-                failure.add_note('Driver service cleanup also failed: ' + str(cleanup))
+                _retain_cleanup_error(failure, cleanup, 'Driver service cleanup also failed: ')
         raise
 
 
