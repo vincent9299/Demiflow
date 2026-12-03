@@ -607,14 +607,27 @@ def test_global_material_context_does_not_authorize_another_unit_capture(tmp_pat
                   foreign.work_id: ('foreign-allocation', 'foreign-boot', 9)}
         original = coordinator.begin(final=False, work_specs=works, work_assignments=owners,
             completed_work={}, chunk_frontiers={}, handoff_completions={}, checkpoint_storage_bytes=4096)
-        # This component isolates the already-frozen v5 context representation.
-        # It does not add a chunk policy or enable ordinary SDK selection.
+        # This component isolates event authorization after native registration.
+        # Dynamic chunk admission is tested with actual sealed domain members;
+        # a whole plan cannot acquire it just by changing its request schema.
         request = replace(original, schema=CUT_SCHEMA)
         pending = coordinator._pending[request.cut_id]
         pending.request = pending.initial_request = request
-        registration = coordinator.register_capture(request.cut_id,
-            logical_unit=(work.stage_id, work.partition_id), works={work.work_id: work},
-            assignments={work.work_id: owners[work.work_id]}, completed={})
+        from demiflow.execution.checkpoint.coordinator import CaptureRegistration
+        from demiflow.execution.contracts.local_boundary import checkpoint_capture_key, checkpoint_logical_unit_id
+        coordinates = dict(plan_revision=0, stage_id=work.stage_id, partition_id=work.partition_id)
+        capture_id = checkpoint_capture_key(pending.storage_key, **coordinates)
+        service._journal.register_checkpoint_capture(service._fence, cut_key=pending.storage_key,
+            capture_key=capture_id, bounds=service._bounds, binding=dict(
+                schema='demiflow.checkpoint_capture.v1', cut_key=pending.storage_key, cut_id=request.cut_id,
+                unit_id=checkpoint_logical_unit_id(**coordinates), plan_revision=0, role='business',
+                request_digest=wire_digest(request, 'CutRequest', service._bounds), completed=[], gap=None,
+                works=[dict(work_id=work.work_id, work_digest=wire_digest(work, 'PartitionWork', service._bounds),
+                    allocation_id=lease.allocation_id, boot_id=lease.boot_id, assignment_epoch=3,
+                    allocation_scope_id=None)]))
+        registration = CaptureRegistration(capture_id, 'business', request,
+            (work.stage_id, work.partition_id), frozenset((work.work_id,)))
+        pending.captures[capture_id] = registration
         assert registration.request is request and pending.request is request
         assert registration.work_ids == frozenset((work.work_id,))
         binding = service._journal.source_binding(registration.capture_id)
