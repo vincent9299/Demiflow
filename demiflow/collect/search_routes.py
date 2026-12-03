@@ -4,7 +4,7 @@ import copy
 import json
 import re
 import time
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import asynccontextmanager
 
 from demiflow.services.request_limits import RequestGate, ServiceStopped
 from .native_search import SearchConfig
@@ -74,7 +74,6 @@ class _RouteGate:
     def __init__(self,owner,route):
         self.owner,self.route=owner,route
         self.gate=RequestGate(1,interval_s=route['interval_s'])
-        self.reservations={}
     @property
     def peak(self):return self.gate.peak
     @property
@@ -84,36 +83,25 @@ class _RouteGate:
         # worker starts its deadline, without delaying completed cache replay.
         await asyncio.sleep(max(0.,self.route['next_ready']-time.monotonic()))
     @asynccontextmanager
-    async def reserve_first(self):
-        # Pace before the source worker starts its deadline. Keep start order
-        # until its first HTTP so variable worker startup cannot create bursts.
-        task=asyncio.current_task()
-        async with AsyncExitStack() as stack:
-            permit=await stack.enter_async_context(self.owner.http_gate.reserve())
+    async def enter(self):
+        # Both local windows are observed before spending either. Neither
+        # try_enter suspends, so the pair stays one actual-send decision.
+        while True:
+            await self.gate.wait_ready()
+            await self.owner.http_gate.wait_ready()
             self.owner.check_admission()
             self.owner.check_route(self.route)
-            self.reservations[task]=(permit,stack)
-            try:
-                yield
-            finally:
-                self.reservations.pop(task,None)
-    @asynccontextmanager
-    async def enter(self):
-        async with self.gate.enter():
-            reserved=self.reservations.pop(asyncio.current_task(),None)
-            permit,stack=reserved if reserved else (self.owner.http_gate.enter(),None)
-            try:
-                # Further HTTP hops still acquire a distinct, paced permit.
-                self.owner.check_admission()
-                self.owner.check_route(self.route)
-                async with permit:
-                    self.owner.check_admission()
-                    self.owner.check_route(self.route)
-                    self.route['next_ready']=time.monotonic()+self.route['interval_s']
-                    self.gate.next_start=self.route['next_ready']
+            if not self.gate._ready() or not self.owner.http_gate._ready():
+                continue
+            async with self.gate.try_enter() as routed:
+                if not routed:
+                    continue
+                async with self.owner.http_gate.try_enter() as admitted:
+                    if not admitted:
+                        raise RuntimeError('Search request admission changed without yielding')
+                    self.route['next_ready'] = self.gate.next_start
                     yield
-            finally:
-                if stack is not None:await stack.aclose()
+                    return
 
 
 class _RoutedSession(ReceiptReuseSearchSession):
@@ -126,8 +114,10 @@ class _RoutedSession(ReceiptReuseSearchSession):
             # enforce pacing and every actual hop's admission separately.
             async with self.execution_gate:
                 self.check_admission()
-                async with self.http_gate.reserve_first():
-                    return await super().call(context,message)
+                # Observe current pacing before starting a source worker. This
+                # takes no ticket: actual HTTP must still recheck both windows.
+                await self.http_gate.owner.http_gate.wait_ready()
+                return await super().call(context,message)
         return await super().call(context,message)
 
 
