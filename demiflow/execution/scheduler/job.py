@@ -23,6 +23,8 @@ class JobAllocation:
                                self.run.fence, operation + '-' + self.key, revision)
 
     def admit(self, scheduler, occurrence, profile, launch, *, authority, timeout_ms):
+        if type(timeout_ms) is not int or timeout_ms <= 0:
+            raise DataflowError('INVALID_CONTRACT', 'Job admission requires a positive remaining deadline')
         scratch = profile.requests.get('scratch_bytes', 0)
         if scratch:
             capacity = self.manager.provider.pool.capacity.get('scratch_bytes')
@@ -61,10 +63,15 @@ class JobAllocation:
         return observe_job_phase(self.manager.provider, self.scope_id, self.key, status, deadline=deadline)
 
     def retire(self, *, cancelled, timeout_ms):
+        if type(timeout_ms) is not int or timeout_ms <= 0:
+            raise DataflowError('INVALID_CONTRACT', 'Job retirement requires a positive remaining deadline')
+        deadline = time.monotonic() + timeout_ms / 1000
         scope = self.manager.state.scope(self.scope_id)
-        if scope['state'] == 'OPEN':
+        remaining_ms = int((deadline - time.monotonic()) * 1000)
+        if scope['state'] == 'OPEN' and remaining_ms > 0:
             self.manager.close(self._context('release', scope['desired_revision']),
                 dict(mode='ABANDON' if cancelled else 'DRAINED', engine_receipt_ref=self.key,
-                     terminate_deadline_ms=timeout_ms, reason='job_cancelled' if cancelled else 'job_ended'))
-        self.manager.reconcile_once(self.run.fence, time.monotonic() + timeout_ms / 1000, 1)
+                     terminate_deadline_ms=remaining_ms, reason='job_cancelled' if cancelled else 'job_ended'))
+        if time.monotonic() < deadline:
+            self.manager.reconcile_once(self.run.fence, deadline, 1)
         return self.manager.state.cleanup_complete(self.scope_id)

@@ -25,6 +25,142 @@ def prepare(sched, resources):
     return sched.place(make_work(), prepare=resources.prepare, deadline_ms=1000)
 
 
+@pytest.mark.parametrize('capacity', [{'cpu_millis': 99}, {'memory_bytes': 15}])
+def test_explicit_host_capacity_rejects_before_any_launch_mutation(capacity):
+    sched, resources, _ = scheduler()
+    sched._hosts = (make_host(sched._physical, **capacity),)
+    with pytest.raises(DataflowError) as failed:
+        sched.place(make_work(), host_id='local', prepare=resources.prepare, deadline_ms=1000)
+    assert failed.value.code == 'RESOURCE_INFEASIBLE'
+    assert not resources.boots and not resources.applied
+    assert not sched.grants and not sched.leases and sched._resident_used == 0
+
+
+def test_explicit_host_current_capacity_keeps_original_reservations():
+    physical = make_physical()
+    stage = replace(physical.stages[0], replica_target=2, replica_max=2)
+    physical = replace(physical, stages=(stage,))
+    resources = ResourceObservations()
+    sched = DataflowScheduler(physical, action_id='action', resources=resources,
+        sealed=make_sealed(physical), hosts=tuple(make_host(physical, name=name, cpu_millis=100)
+                                                for name in ('first', 'second')))
+    first = sched.place(make_work(), host_id='first', prepare=resources.prepare, deadline_ms=1000)
+    work = make_work()
+    with pytest.raises(DataflowError) as failed:
+        sched.place(work, host_id='first', prepare=resources.prepare, deadline_ms=1000)
+    assert failed.value.code == 'CAPACITY_PENDING'
+    assert len(resources.applied) == 1 and len(resources.boots) == 1
+    assert set(sched.leases) == {first.allocation_id} and sched._resident_used == 16
+    second = sched.place(work, host_id='second', prepare=resources.prepare, deadline_ms=1000)
+    assert second.host_id == 'second' and sched._resident_used == 32
+
+
+@pytest.mark.parametrize('proof', [None, False, True])
+def test_gpu_placement_requires_provider_topology_proof(proof):
+    from demiflow.resources.contracts import ResourceProfile
+    physical = make_physical()
+    profile = ResourceProfile(requests={'cpu_millis': 100, 'memory_bytes': 16,
+                                        'accelerators': [{'type': 'gpu', 'count': 1}]})
+    stage = replace(physical.stages[0], profile=profile)
+    physical = replace(physical, stages=(stage,))
+    host = make_host(physical)
+    host = replace(host, logical_resources={**host.logical_resources, 'gpu': 1})
+    resources = ResourceObservations()
+    checked = []
+    if proof is not None:
+        def verify(host_id, requested):
+            checked.append((host_id, requested))
+            return proof
+        resources.provider.device_host_feasible = verify
+    sched = DataflowScheduler(physical, action_id='action', resources=resources,
+                             sealed=make_sealed(physical), hosts=(host,))
+    work = make_work()
+    if proof is True:
+        assert sched.place_hosts(((stage, work),)) == {work.operation_id: host.host_id}
+    else:
+        with pytest.raises(DataflowError) as failed:
+            sched.place_hosts(((stage, work),))
+        assert failed.value.code == 'RESOURCE_INFEASIBLE'
+    if proof is not None:
+        assert checked == [(host.host_id, profile)]
+    assert not resources.applied and not sched.leases
+
+
+@pytest.mark.parametrize('alien', [{'allocation_id': 'other-allocation'}, {'scope_id': 'other-scope'}])
+def test_foreign_direct_observation_cannot_refund_physical_capacity(alien):
+    sched, resources, _ = scheduler()
+    lease = prepare(sched, resources)
+    resources.state.read_allocation = lambda *args: dict(
+        {'allocation_id': lease.allocation_id, 'scope_id': sched.scope_id,
+         'cleanup': 'CONFIRMED'}, **alien)
+    with pytest.raises(DataflowError) as failed:
+        sched.retire_worker(lease, deadline_ms=1000)
+    assert failed.value.code == 'FENCED'
+    assert sched.leases[lease.allocation_id] == lease and sched._resident_used == 16
+    resources.state.read_allocation = lambda scope, allocation: resources.allocations[allocation]
+    sched.retire_worker(lease, deadline_ms=1000)
+    assert not sched.leases and sched._resident_used == 0
+
+
+def test_direct_retirement_requires_original_logical_release():
+    sched, resources, work = scheduler()
+    lease = prepare(sched, resources)
+    epoch = sched.assign_work(lease, work, chunk_frontiers={})
+    with pytest.raises(DataflowError) as failed:
+        sched.retire_worker(lease, deadline_ms=1000)
+    assert failed.value.code == 'CAPACITY_PENDING'
+    assert len(resources.applied) == 1 and not sched._retirements
+    assert sched._work_assignments[lease.allocation_id] == (work, epoch, None)
+    assert sched._resident_used == 16
+    sched.complete(work.work_id, assignment_epoch=epoch, completion_ref=_ref())
+    sched.retire_worker(lease, deadline_ms=1000)
+    assert not sched.leases and sched._resident_used == 0
+
+
+@pytest.mark.parametrize('elapsed', [0.25, 2.0])
+def test_job_retirement_keeps_one_deadline_across_close_and_observation(monkeypatch, elapsed):
+    from types import SimpleNamespace
+    from demiflow.execution.scheduler import job
+    clock, calls = [10.0], []
+    monkeypatch.setattr(job.time, 'monotonic', lambda: clock[0])
+    def close(*args):
+        calls.append(('close', args))
+        clock[0] += elapsed
+    manager = SimpleNamespace(state=SimpleNamespace(scope=lambda _: None,
+        cleanup_complete=lambda _: False), close=close,
+        reconcile_once=lambda *args: calls.append(('reconcile', args)))
+    run = SimpleNamespace(attempt=1, fence='fence')
+    allocation = job.JobAllocation(run, 'job-key', manager)
+    manager.state.scope = lambda _: {'state': 'OPEN', 'desired_revision': 0}
+    assert not allocation.retire(cancelled=False, timeout_ms=1000)
+    assert calls[0][0] == 'close'
+    assert calls[0][1][1]['terminate_deadline_ms'] <= 1000
+    assert calls[1:] == ([('reconcile', ('fence', 11.0, 1))] if elapsed < 1 else [])
+
+
+@pytest.mark.parametrize('timeout', [0, -1, True])
+@pytest.mark.parametrize('operation', ['admit', 'retire'])
+def test_invalid_job_deadline_rejects_before_any_provider_call(timeout, operation):
+    from types import SimpleNamespace
+    from demiflow.execution.scheduler.job import JobAllocation
+    calls = []
+    manager = SimpleNamespace(state=SimpleNamespace(scope=lambda _: None))
+    allocation = JobAllocation(SimpleNamespace(), 'job-key', manager)
+    def forbidden(*args):
+        calls.append(args)
+        raise AssertionError('No provider lookup or mutation may precede deadline validation')
+    manager.state.scope = forbidden
+    scheduler = SimpleNamespace(place_job=forbidden)
+    with pytest.raises(DataflowError) as failed:
+        if operation == 'admit':
+            allocation.admit(scheduler, 'occurrence', SimpleNamespace(requests={}), None,
+                             authority=None, timeout_ms=timeout)
+        else:
+            allocation.retire(cancelled=False, timeout_ms=timeout)
+    assert failed.value.code == 'INVALID_CONTRACT'
+    assert not calls
+
+
 def test_original_grant_roots_profile_and_identity_survive_uncertain_acceptance():
     import hashlib
     import json

@@ -264,11 +264,12 @@ class DataflowScheduler:
             roots.extend(stage.kernel_refs)
         roots.extend(ref for ref in input_refs if isinstance(ref, ArtifactRef))
         stores = {self._policy.store_id, *(ref.store_id for ref in roots)}
+        device_feasible = getattr(self._resources.provider, 'device_host_feasible', None)
         return (stores <= set(host.store_domains)
                 and set(_isolation_tokens(profile)) <= set(host.isolation_capabilities)
                 and self._source_host_allowed(stage_id, host.host_id)
-                and (not gpu_count(profile) or not hasattr(self._resources.provider, 'device_host_feasible')
-                     or self._resources.provider.device_host_feasible(host.host_id, profile)))
+                and (not gpu_count(profile) or callable(device_feasible)
+                     and device_feasible(host.host_id, profile) is True))
 
     def _lease_host_allowed(self, lease, *, input_refs=()):
         host = next((host for host in self._hosts if host.host_id == lease.host_id), None)
@@ -372,13 +373,16 @@ class DataflowScheduler:
             live.append((stage.stage_id, lease.host_id, capacity))
         return live
 
-    def _place_demands(self, pending, *, hosts=None, include_live=False, work_inputs=None):
+    def _place_demands(self, pending, *, hosts=None, include_live=False, work_inputs=None,
+                       requested_hosts=None):
         pending = tuple(pending)
         work_inputs = {} if work_inputs is None else work_inputs
+        requested_hosts = {} if requested_hosts is None else requested_hosts
         # Prove the demand can fit an empty envelope before classifying a
         # failure caused by current occupation as retryable backpressure.
         if include_live and pending and (self.leases or self._pending_apply is not None):
-            self._place_demands(pending, hosts=hosts, work_inputs=work_inputs)
+            self._place_demands(pending, hosts=hosts, work_inputs=work_inputs,
+                                requested_hosts=requested_hosts)
         live = self._live_demands() if include_live else []
         if include_live and self._pending_apply is not None:
             work, lease, *_ = self._pending_apply
@@ -444,6 +448,8 @@ class DataflowScheduler:
             pinned = {host for stage, host, _ in live if stage in affinity}
             feasible = [host for host, capacity in remaining.items()
                         if (not pinned or pinned == {host})
+                        and all(requested_hosts.get(operation, host) == host
+                                for _, _, operation, _ in demands)
                         and all(need[key] <= capacity.get(key, 0) for key in need)
                         and all(self._host_allowed(stage, profile, descriptors[host],
                                                   input_refs=work_inputs.get(operation, ()))
@@ -750,9 +756,17 @@ class DataflowScheduler:
         return ref
 
     def _observation(self, allocation_id, *, deadline=None):
+        def checked(value):
+            if value is not None:
+                if not isinstance(value, Mapping):
+                    raise DataflowError('INVALID_CONTRACT', 'Allocation observation must be a mapping')
+                if (value.get('allocation_id') != allocation_id
+                        or value.get('scope_id', self.scope_id) != self.scope_id):
+                    raise DataflowError('FENCED', 'Observation differs from the original scope/allocation')
+            return value
         reader = getattr(self._resources.state, 'read_allocation', None)
         if reader is not None:
-            return reader(self.scope_id, allocation_id)
+            return checked(reader(self.scope_id, allocation_id))
         # The public paged view is also usable, but a first-page miss cannot
         # prove absence. Never accumulate history or join different snapshots.
         deadline = min(deadline if deadline is not None else float('inf'),
@@ -772,7 +786,7 @@ class DataflowScheduler:
                 raise DataflowError('CAPACITY_PENDING', 'Original allocation snapshot changed', retryable=True)
             for value in page['allocations']:
                 if value['allocation_id'] == allocation_id:
-                    return value
+                    return checked(value)
             following = page.get('next_page_token')
             if following is None:
                 return None
@@ -916,10 +930,12 @@ class DataflowScheduler:
                 raise DataflowError("CAPACITY_PENDING", "worker/resident admission pending", retryable=True)
             if prepare is None:
                 raise DataflowError("INVALID_CONTRACT", "placement requires a staged worker launch")
-            if host_id is None:
-                host_id = self._place_demands(((stage.stage_id, stage.profile, work.operation_id,
-                                               work.resident_bytes),), include_live=True,
-                                               work_inputs={work.operation_id: work.input_refs})[work.operation_id]
+            # A driver-selected host is a placement constraint, not an
+            # exemption from the current per-host and whole-run envelope.
+            host_id = self._place_demands(((stage.stage_id, stage.profile, work.operation_id,
+                                           work.resident_bytes),), include_live=True,
+                work_inputs={work.operation_id: work.input_refs},
+                requested_hosts={} if host_id is None else {work.operation_id: host_id})[work.operation_id]
             if time.monotonic() >= deadline:
                 raise DataflowError('CAPACITY_PENDING', 'Worker placement exhausted its deadline', retryable=True)
             allocation_id, boot_id = uuid.uuid4().hex, uuid.uuid4().hex
@@ -1287,6 +1303,9 @@ class DataflowScheduler:
         lease = self.leases.get(allocation_id)
         if lease is None or allocation_id not in self._lease_stage:
             raise DataflowError('FENCED', 'Worker exit is outside the original scheduler scope')
+        if allocation_id in self._work_assignments:
+            raise DataflowError('CAPACITY_PENDING', 'Normal worker exit requires its original logical release',
+                                retryable=True, context={'allocation_id': allocation_id})
         grant = json.loads(self.grants[allocation_id])
         if grant['scope_id'] != self.scope_id or grant['boot_id'] != lease.boot_id:
             raise DataflowError('FENCED', 'Worker exit differs from its original physical grant')
