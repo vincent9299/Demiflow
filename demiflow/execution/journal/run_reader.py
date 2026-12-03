@@ -1708,12 +1708,13 @@ def _latest_stream_lance_scope(journal, parent, node):
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_commit_scopes'").fetchone():
             return None
         row = db.execute(
-            "SELECT scope_id,substr(CAST(declaration AS BLOB),1,65537) FROM runtime_commit_scopes WHERE parent_action_id=? "
+            'SELECT ' + _text_column('scope_id', 128) + ",substr(CAST(declaration AS BLOB),1,65537) FROM runtime_commit_scopes WHERE parent_action_id=? "
             "AND json_extract(declaration,'$.node_id')=? AND json_extract(declaration,'$.schema')=? "
             "ORDER BY CAST(json_extract(declaration,'$.request.ordinal') AS INTEGER) DESC,scope_id DESC LIMIT 1",
             (parent, node, _STREAM_LANCE_SCHEMA)).fetchone()
         if row is None:
             return None
+        identifier(row[0])
         if type(row[1]) is not bytes or len(row[1]) > 65536:
             raise RunReadError('Native stream scope exceeds byte budget', code='resource_limit')
         return row[0], row[1].decode('utf-8')

@@ -188,7 +188,7 @@ def test_native_commit_selection_bounds_original_identity_before_fetch(history, 
         getattr(_ReadonlyJournal(tmp_path, connection=history), method)('action')
 
 
-@pytest.mark.parametrize('method', ['native_stage_commit', 'stream_scope', 'stream_scopes', 'iter_graph_write_facts'])
+@pytest.mark.parametrize('method', ['native_stage_commit', 'stream_scope', 'stream_scopes', 'iter_graph_write_facts', 'latest_stream_scope'])
 def test_write_scope_selection_bounds_original_identity_before_fetch(history, tmp_path, method):
     from types import SimpleNamespace
     from demiflow.execution.journal import dataflow_stage_facts as facts
@@ -199,6 +199,8 @@ def test_write_scope_selection_bounds_original_identity_before_fetch(history, tm
     parent = wide if method in ('native_stage_commit', 'stream_scope') else 'action'
     key = 'scope' if parent == wide else wide
     declaration = dict(schema='demiflow.write.v1',node_id='node',request=dict(scope='whole',ordinal=0))
+    if method == 'latest_stream_scope':
+        declaration['schema'] = 'demiflow.stream_lance.v3'
     history.execute('INSERT INTO runtime_commit_scopes VALUES (?,?,?)', (key,parent,json.dumps(declaration)))
     reader = _ReadonlyJournal(tmp_path, connection=history)
     _bounded_fetches(history, 8193)
@@ -209,6 +211,9 @@ def test_write_scope_selection_bounds_original_identity_before_fetch(history, tm
             facts.stream_scope(reader, 'action', key)
         elif method == 'stream_scopes':
             list(facts.stream_scopes(reader, None, 'action', 'node', max_commits=64, max_control_bytes=8192, readonly=True))
+        elif method == 'latest_stream_scope':
+            from demiflow.execution.journal.run_reader import _latest_stream_lance_scope
+            _latest_stream_lance_scope(reader, 'action', 'node')
         else:
             list(facts.iter_graph_write_facts(reader, 'action', {'node': 'whole'},
                                             bounds=SimpleNamespace(max_nodes=64,max_control_bytes=8192)))
