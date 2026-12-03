@@ -234,3 +234,95 @@ def output_material_refs(value):
         yield _ref(value['schema_ref'])
     if value.get('delta_ref') is not None:
         yield _ref(value['delta_ref'])
+
+
+def legacy_output_material_refs(value, *, media_type, bounds):
+    """Project only the original v3 writer's named material slots, without IO.
+
+    Original producers are WorkerGraphRunner before/after bec33989 (single
+    data_ref or logical partitions), and outputs/sinks.py before 56aa4231
+    (combined manifest and its publication envelope). Scalar results are
+    business values even when their dictionaries resemble ArtifactRef.
+    Unknown shapes refuse complete GC; this does not alter confirmed readers.
+    """
+    from demiflow.execution.contracts.errors import UnprovenGC
+    from demiflow.execution.contracts.record_schema import SCHEMA_MEDIA_TYPE
+    try:
+        _bounded(value, bounds)
+        if media_type == 'application/x-demiflow-sink-publication-v3':
+            _fields(value, {'schema', 'sink_id', 'commit_id', 'manifest'})
+            if value['schema'] != 'demiflow.dataflow_sink_publication.v3':
+                _fail('Unknown original publication version')
+            _ident(value['commit_id'], 'historical output commit')
+            _ident(value['sink_id'], 'historical output sink')
+            if (type(value['manifest']) is not dict or value['manifest'].get('sink_id') != value['sink_id']
+                    or value['manifest'].get('schema') != 'demiflow.dataflow_sink_combined.v3'):
+                _fail('Historical publication changed its original combined sink')
+            value = value['manifest']
+        elif media_type != 'application/x-demiflow-sink-manifest-v3':
+            _fail('Unknown historical output material media')
+        if type(value) is not dict:
+            _fail('Historical output material is not a document')
+        combined = value.get('schema') == 'demiflow.dataflow_sink_combined.v3'
+        if combined:
+            required = {'schema', 'sink_id', 'partitions', 'total_rows', 'total_bytes', 'columns'}
+            optional = {'schema_ref'}
+        elif value.get('schema') == 'demiflow.dataflow_sink_manifest.v3':
+            required = {'schema', 'sink_id', 'partition_id', 'rows', 'bytes', 'columns'}
+            required.add('partitions' if 'partitions' in value else 'data_ref')
+            optional = {'schema_ref', 'non_mapping_values', 'scalar'}
+            _ident(value.get('partition_id'), 'historical work partition')
+        else:
+            _fail('Unknown historical output manifest version')
+        if not required <= set(value) or set(value) - required - optional:
+            _fail('Historical output manifest fields are not closed')
+        _ident(value['sink_id'], 'historical output sink')
+        columns = value['columns']
+        if columns is not None and (type(columns) is not list
+                or any(type(name) is not str for name in columns) or len(set(columns)) != len(columns)):
+            _fail('Historical output columns differ from the original declaration')
+        if not combined:
+            from demiflow.execution.contracts.dataflow_codec import sink_non_mapping_values
+            sink_non_mapping_values(value)
+        rows_key, bytes_key = ('total_rows', 'total_bytes') if combined else ('rows', 'bytes')
+        _count(value[rows_key])
+        _count(value[bytes_key])
+        if value[rows_key] > bounds.max_output_rows:
+            _fail('Historical output rows exceed the original trace bound')
+        parts = value.get('partitions')
+        if parts is None:
+            parts = [{key: value[key] for key in ('partition_id', 'rows', 'bytes', 'data_ref')}]
+        if type(parts) is not list or len(parts) > bounds.max_partitions:
+            _fail('Historical output partitions exceed the original trace bound')
+        roots, seen, partitions = [], set(), set()
+        def add(item):
+            ref = _ref(item)
+            if ref not in seen:
+                if len(roots) >= bounds.max_nodes:
+                    _fail('Historical output roots exceed the original trace bound')
+                roots.append(ref)
+                seen.add(ref)
+            return ref
+        for part in parts:
+            required = {'partition_id', 'rows', 'bytes', 'data_ref'} | ({'scalar'} if combined else set())
+            if type(part) is not dict or not required <= set(part) or set(part) - required - {'block_partition'}:
+                _fail('Historical output partition fields are not closed')
+            _ident(part['partition_id'], 'historical logical partition')
+            if part['partition_id'] in partitions:
+                _fail('Historical output repeats an original logical partition')
+            partitions.add(part['partition_id'])
+            _count(part['rows'])
+            _count(part['bytes'])
+            if 'block_partition' in part:
+                _fields(part['block_partition'], {'occurrence_id', 'index', 'count'})
+                if BlockPartition(**part['block_partition']).count > bounds.max_partitions:
+                    _fail('Historical block layout exceeds its original bound')
+            add(part['data_ref'])
+        if (sum(part['rows'] for part in parts), sum(part['bytes'] for part in parts)) != (
+                value[rows_key], value[bytes_key]):
+            _fail('Historical output totals differ from original partitions')
+        if value.get('schema_ref') is not None and add(value['schema_ref']).media_type != SCHEMA_MEDIA_TYPE:
+            _fail('Historical schema has no original schema material')
+        return tuple(roots)
+    except (KeyError, TypeError, ValueError, DataflowError) as error:
+        raise UnprovenGC('Historical output requires a recognized bounded material shape') from error
