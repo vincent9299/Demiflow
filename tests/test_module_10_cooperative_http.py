@@ -9,7 +9,7 @@ from demiflow.operator_llm.call_ref import journal_totals
 from demiflow.operator_llm.client import AsyncOperatorLLMClient
 from demiflow.operator_llm.model import OperatorLLMRequest, PromptModel, TextPart
 from demiflow.services.request_limits import ServiceStopped
-from test_embeddings import server
+from test_module_10_embedding_http import server
 from test_module_10_embedding_deadline import actor
 from test_prompt_http_stream import sse_server
 

@@ -45,15 +45,19 @@ def bind_completed_http_error(error, request, status, attempt):
     refund. It is not reconstructed from an exception message or public metadata.
     """
     from .errors import PromptResponseContractError
-    if (isinstance(error, PromptResponseContractError) and type(status) is int
-            and 400 <= status <= 599 and error.http_status == status
+    import httpx
+    code = (error.response.status_code if isinstance(error, httpx.HTTPStatusError)
+            else getattr(error, 'http_status', None))
+    if (isinstance(error, (PromptResponseContractError, httpx.HTTPStatusError)) and type(status) is int
+            and 400 <= status <= 599 and code == status
             and type(attempt) is int and 1 <= attempt <= 6):
         error._completed_http_error = _CompletedHTTPError(request, status, attempt)
 
 
 def retry_call(request, error, policy):
     from .errors import PromptResponseContractError
-    if policy is None or not isinstance(error, PromptResponseContractError):
+    import httpx
+    if policy is None or not isinstance(error, (PromptResponseContractError, httpx.HTTPStatusError)):
         return None
     proof = getattr(error, '_completed_http_error', None)
     if type(proof) is _CompletedHTTPError:
@@ -63,6 +67,8 @@ def retry_call(request, error, policy):
         proof.consumed = True
         return HTTPRetryCall(request, proof.attempt, proof.status, policy['max_retries'] + 1,
                              policy['backoff_s'][proof.attempt - 1])
+    if isinstance(error, httpx.HTTPStatusError):
+        return None  # Embedding retries require the actual just-closed exchange.
     call = getattr(error, 'call', {})
     ref = call.get('response_ref') or {}
     code = getattr(error, 'http_status', None)

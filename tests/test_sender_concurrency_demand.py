@@ -22,7 +22,7 @@ async def test_larger_attached_demand_reborrows_only_after_original_response_clo
     def release(command):
         returned.append(command)
         return state.dispatch_authenticated(sender,command)
-    access=SenderRequestAccess(lambda:None,acquire,release)
+    access=SenderRequestAccess(lambda:None,acquire,release, lambda command: state.dispatch_authenticated(sender, command))
     identity=RequestIdentity('request-policy',None,None,'target',None)
     route=(identity,state.keys.matching(identity));deadline=asyncio.get_running_loop().time()+5
     control.attach()
@@ -57,7 +57,7 @@ async def test_original_hard_limit_below_local_demand_is_not_retired_as_insuffic
     def dispatch(command):
         commands.append(command)
         return state.dispatch_authenticated(sender,command)
-    access=SenderRequestAccess(lambda:None,dispatch,dispatch)
+    access=SenderRequestAccess(lambda:None,dispatch,dispatch,dispatch)
     identity=RequestIdentity('request-policy',None,None,'target',None)
     route=(identity,state.keys.matching(identity));deadline=asyncio.get_running_loop().time()+5
     control.attach(desired_concurrency=4)
@@ -84,7 +84,7 @@ async def test_reclaimed_multi_slot_grant_stays_owned_until_every_started_respon
     def release(command):
         returns.append(command)
         return state.dispatch_authenticated(sender,command)
-    access=SenderRequestAccess(lambda:None,lambda command:state.dispatch_authenticated(sender,command),release)
+    access=SenderRequestAccess(lambda:None,lambda command:state.dispatch_authenticated(sender,command),release,lambda command:state.dispatch_authenticated(sender,command))
     identity=RequestIdentity('request-policy',None,None,'target',None)
     route=(identity,state.keys.matching(identity));deadline=asyncio.get_running_loop().time()+5
     control.attach(desired_concurrency=3)

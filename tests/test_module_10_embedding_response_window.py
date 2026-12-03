@@ -8,7 +8,7 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.operator_bindings.dataflow_model_journal import bind_embedding_adapter
 from demiflow.execution.operator_bindings.work import bind_tasks
 from demiflow.execution.worker.row_scope import RowScope, set_row_scope
-from test_embeddings import server
+from test_module_10_embedding_http import server
 from test_module_10_embedding_deadline import actor
 from demiflow.execution.contracts.dataflow import RuntimeServices
 from test_runtime_v3_c import make as make_contract
@@ -24,7 +24,7 @@ def make_services():
         assignment=make_contract('WorkerAssignment', action_id='action-1',
                                  fence='fence-1', bounds=bounds),
         clock_ms=lambda: 0, check_stop=lambda: None, constants={}, programs={},
-        host_source_domains=())
+        host_source_domains=(), host_store_domains=('test-store',))
     return services, store, port
 
 
@@ -39,12 +39,11 @@ async def test_actual_native_http_accepts_business_ceiling_larger_than_optional_
     recovery = value._native_recovery
     try:
         assert recovery._response_bound > recovery.journal.max_record_bytes
-        set_row_scope(RowScope('a' * 64, record_ids=('b' * 64,), ordinal=0))
-        assert (await value([{'text': 'allowed business response'}]))[0]['embedding'] is not None
-        assert len(server['bodies']) == 1
-        assert not [c for c in port.commands if c.operation == 'optional_document']
+        with set_row_scope(RowScope('a' * 64, record_ids=('b' * 64,), ordinal=0)):
+            assert (await value([{'text': 'allowed business response'}]))[0]['embedding'] is not None
+            assert len(server['bodies']) == 1
+            assert not [c for c in port.commands if c.operation == 'optional_document']
     finally:
-        set_row_scope(None)
         await value.aclose()
 
 

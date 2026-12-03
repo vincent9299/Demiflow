@@ -125,7 +125,7 @@ class FetchCall:
                 keys = RequestQuotaKeys(self._run_id, self._request_bindings)
                 control = self._request_control
                 access = SenderRequestAccess(check_active, partial(journal.request_quota_shares, occurrence),
-                                             journal.return_quota_shares)
+                                             journal.return_quota_shares, lambda command: journal.cancel_quota_wait(command))
                 route = RequestRoute(control, access, ref, self.declaration.policy, keys=keys)
             transfer = Transfer(self.declaration.policy, self.declaration.concurrency, self.io)
             self.transfer, self.route = transfer, route

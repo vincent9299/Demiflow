@@ -255,6 +255,54 @@ class EmbeddingActor:
         return record, call
 
     async def _fresh_exchange(self, request, encoded, *, deadline):
+        from contextlib import ExitStack
+        from demiflow.operator_llm.http_retry import retry_call
+        attempt = 1
+        with ExitStack() as budgets:
+            while True:
+                try:
+                    return await self._fresh_exchange_once(request, encoded, deadline=deadline, attempt=attempt)
+                except Exception as error:
+                    retry = retry_call(request, error, self.options.get('http_error_retry'))
+                    if retry is None:
+                        raise
+                    if retry.delay_s:
+                        await asyncio.sleep(retry.delay_s)
+                    native, journal = self._native_recovery, self._journal
+                    # The first attempt has its caller's reservation. Every retry
+                    # owns a new original admission; the live proof is consumed once.
+                    budgets.close()
+                    if native is not None:
+                        budgets.enter_context(native_request_budget(native.action.context,
+                            node_id=native.node_id, max_requests=self.max_requests))
+                    if journal is not None:
+                        reserved = await self._io(journal.reserve_http_retry, request,
+                            expected_attempt=retry.expected_attempt, expected_status=retry.expected_status,
+                            max_attempts=retry.max_attempts)
+                        if not reserved:
+                            record = await self._io(journal.lookup, request)
+                            if record is None:
+                                from demiflow.execution.contracts.dataflow_errors import DataflowError
+                                raise DataflowError('UNKNOWN_EFFECT', 'HTTP retry admission has no confirmed response')
+                            return record, None
+                    else:
+                        if self.max_requests is not None and self._calls >= self.max_requests:
+                            raise PromptBudgetExceededError('Embedding request budget exhausted')
+                        self._calls += 1
+                    attempt += 1
+
+    def _response_gate_result(self, status, attempt, elapsed):
+        policy = self.options.get('http_error_retry')
+        selected_retry = (policy is not None and status in policy['statuses']
+                          and attempt <= policy['max_retries'])
+        # An explicit finite HTTP retry overrides the default status-only fatal
+        # classification, never the original gate's consecutive-failure limit.
+        self.request_gate.result(success=200 <= status < 300,
+            transient=selected_retry or status in {408, 429} or status >= 500,
+            fatal=f'embedding_http_{status}' if status in {400, 401, 403, 404} and not selected_retry else '',
+            elapsed_s=elapsed)
+
+    async def _fresh_exchange_once(self, request, encoded, *, deadline, attempt):
         journal = self._journal
         retain = bool(self.call_output)
         from demiflow.services.adaptive_requests import AdaptiveRequestGate
@@ -288,12 +336,28 @@ class EmbeddingActor:
                 record['elapsed_s'] = elapsed
         # Preserve the complete provider response before interpreting vectors.
         references = None
-        if records_enabled(journal):
-            references = await record_response(journal, request, record, self._io)
-        self.request_gate.result(success=200 <= status < 300,
-            transient=status in {408, 429} or status >= 500,
-            fatal=f'embedding_http_{status}' if status in {400, 401, 403, 404} else '',
-            elapsed_s=elapsed)
+        try:
+            if records_enabled(journal):
+                references = await record_response(journal, request, record, self._io)
+        except Exception as error:
+            # _http returned only after its actual response/context closed.
+            from demiflow.operator_llm.http_retry import bind_completed_http_error
+            from demiflow.operator_llm.errors import PromptResponseContractError
+            if isinstance(error, PromptResponseContractError):
+                self._response_gate_result(status, attempt, elapsed)
+            bind_completed_http_error(error, request, status, attempt)
+            raise
+        self._response_gate_result(status, attempt, elapsed)
+        if not 200 <= status < 300:
+            import httpx
+            response = httpx.Response(status,
+                request=httpx.Request('POST', self.model.base_url.rstrip('/') + '/embeddings'))
+            try:
+                response.raise_for_status()
+            except httpx.HTTPStatusError as error:
+                from demiflow.operator_llm.http_retry import bind_completed_http_error
+                bind_completed_http_error(error, request, status, attempt)
+                raise
         return record, references
 
     async def __call__(self, rows):

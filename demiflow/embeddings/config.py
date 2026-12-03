@@ -20,11 +20,14 @@ def embedding_options(options=None):
                     max_response_bytes=8 * 1024**2, timeout_s=300,
                     connect_timeout_s=10, read_timeout_s=120, write_timeout_s=120,
                     pool_timeout_s=10, trust_env=False, sqlite_journal=None)
-    if options is not None and (not isinstance(options, dict) or set(options) - (defaults.keys() | {'object_read', 'response_records'})):
+    if options is not None and (not isinstance(options, dict) or set(options) - (defaults.keys() | {'object_read', 'response_records', 'http_error_retry'})):
         raise ValueError('Unknown embedding runtime options')
     from demiflow.operator_llm.response_records import response_record_policy
     response_record_policy(options)
     result = normalize_call_options({**defaults, **(options or {})})
+    if 'http_error_retry' in result:
+        from demiflow.operator_llm.http_retry import http_error_retry_policy
+        result['http_error_retry'] = http_error_retry_policy(result['http_error_retry'])
     # Add only when explicitly declared: old programs/default identities keep
     # exactly their original option mapping and unrestricted native API path.
     if 'object_read' in result:

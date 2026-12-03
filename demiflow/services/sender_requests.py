@@ -9,7 +9,7 @@ from typing import Callable
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.request_quota_keys import RequestQuotaKeys
 from demiflow.execution.contracts.request_shares import (
-    QuotaGrant, RequestShareRequest, RequestShareReturn, RequestShareReclaim, ShareWait,
+    QuotaGrant, RequestShareRequest, RequestShareReturn, RequestShareReclaim, ShareWait, RequestShareCancel, RequestShareWakeup,
 )
 
 
@@ -18,6 +18,7 @@ class SenderRequestAccess:
     check_active: Callable[[], None]
     acquire: Callable[[RequestShareRequest], tuple[QuotaGrant, ...] | ShareWait]
     release: Callable[[RequestShareReturn], None]
+    cancel_wait: Callable[[RequestShareCancel], None]
 
 
 @dataclass
@@ -34,10 +35,17 @@ class _Share:
 
 @dataclass
 class _Demand:
-    operation_id: str
     waiter: asyncio.Event
+    access: SenderRequestAccess
+    identity: object
+    limits: object
+    wait_id: str | None = None
+    operation_id: str | None = None
     retry_at: float | None = None
-    notified: bool = False
+    notified: bool = True
+    registered: bool = False
+    retired: bool = False
+    control_bytes: int = 0
 
 
 @dataclass(frozen=True, eq=False)
@@ -51,6 +59,7 @@ class SenderRequestControl:
         self.keys = RequestQuotaKeys(run_id, bindings)
         self._sender, self._epoch = journal.request_share_sender()
         self._bound = bounds.max_pending_events
+        self._control_bound = bounds.max_control_bytes
         self._grant_bound = len(self.keys.limits)
         self._lock = threading.Lock()
         self._shares = {}
@@ -62,7 +71,8 @@ class SenderRequestControl:
         self._permits = {}
         self._permit_sequence = 0
         self._highest_grant_id = self._sequence = 0
-        self._demand = self._job = self._failed = None
+        self._demands = {}
+        self._job = self._failed = None
         self._return_scheduled = False
         self._desired_concurrency = 1
         journal.bind_request_share_receiver(self.reclaim)
@@ -101,6 +111,10 @@ class SenderRequestControl:
                     return
                 job = self._job
                 if len(self._loops) == 1:
+                    for demand in self._demands.values():
+                        demand.retired = True
+                    self._pump()
+                    job = self._job
                     for share in self._shares.values():
                         share.stopped = True
                     if job is None and self._failed is None:
@@ -152,11 +166,67 @@ class SenderRequestControl:
                 or ('rate' in dimensions and grant.rate_shares is None)):
             raise DataflowError('FENCED', 'Reclaim dimension has no original grant')
 
-    def wakeup(self, operation_id):
+    def wakeup(self, notice):
+        if (type(notice) is not RequestShareWakeup or notice.quota_epoch != self._epoch
+                or notice.schema != 'demiflow.request_share_wakeup.v2'):
+            raise DataflowError('FENCED', 'Wakeup differs from the original versioned sender wait')
         with self._lock:
-            if self._demand is not None and self._demand.operation_id == operation_id:
-                self._demand.notified = True
-                self._notify()
+            for demand in self._demands.values():
+                if (not demand.retired and demand.wait_id == notice.wait_id
+                        and demand.operation_id == notice.operation_id):
+                    demand.notified = True
+                    self._notify()
+                    return
+
+    def _pump(self):
+        """One original serial RPC, rotating bounded exact identities fairly."""
+        if self._job is not None or self._return_scheduled or self._failed is not None:
+            return
+        now = time.monotonic()
+        for event, demand in tuple(self._demands.items()):
+            if not demand.retired:
+                try:
+                    demand.access.check_active()
+                except BaseException:
+                    demand.retired = True
+                    self._notify()
+            if demand.retired:
+                if not demand.registered:
+                    del self._demands[event]
+                    continue
+                command = RequestShareCancel(self._sender, self._epoch, self._next(), demand.wait_id)
+                self._job = asyncio.create_task(self._cancel_wait(demand, command))
+                return
+            missing, _, _ = self._availability(demand.limits, now)
+            if not missing or not (demand.notified or demand.retry_at is not None and demand.retry_at <= now):
+                continue
+            operation_id = self._next()
+            if demand.wait_id is None:
+                demand.wait_id = operation_id
+            demand.operation_id, demand.notified, demand.retry_at = operation_id, False, None
+            command = RequestShareRequest(self._sender, self._epoch, operation_id, demand.identity,
+                self._desired_concurrency if any(limit.concurrency is not None for limit in demand.limits.values()) else None,
+                {key: limit.rate.starts for key, limit in demand.limits.items() if limit.rate is not None},
+                wait_id=demand.wait_id, schema='demiflow.request_share_request.v2')
+            # Move only the submitted interest to the tail. A blocked identity
+            # never holds the turn while independent keys can make progress.
+            del self._demands[event]
+            self._demands[event] = demand
+            self._acquiring = (command, tuple(demand.limits))
+            self._job = asyncio.create_task(self._request_shares(demand.access, command, demand.limits, demand))
+            return
+
+    async def _cancel_wait(self, demand, command):
+        try:
+            await self._control_call(demand.access.cancel_wait, command)
+            with self._lock:
+                demand.registered = False
+                self._demands.pop(demand.waiter, None)
+        except (Exception, asyncio.CancelledError) as exc:
+            with self._lock:
+                self._failed = exc
+        finally:
+            self._job_done()
 
     def _returnable(self):
         for share in self._shares.values():
@@ -226,6 +296,7 @@ class SenderRequestControl:
         with self._lock:
             self._job = None
             self._queue_returns()
+            self._pump()
             self._notify()
 
     def _availability(self, limits, now):
@@ -254,16 +325,19 @@ class SenderRequestControl:
                 if isinstance(reply, ShareWait):
                     if self._early_reclaims:
                         raise DataflowError('FENCED', 'Early reclaim has no original acquisition grant')
-                    if not active:
-                        self._demand = None
-                        return
+                    demand.registered = True
+                    demand.retired |= not active or demand.waiter not in self._waiters
                     if reply.retry_after_ms is not None:
                         demand.retry_at = time.monotonic() + reply.retry_after_ms / 1000
                     return
                 if (type(reply) is not tuple or any(type(grant) is not QuotaGrant for grant in reply)
                         or len(reply) != len(limits) or set(limits) != {grant.quota_key for grant in reply}):
                     raise DataflowError('FENCED', 'Request share reply differs from its exact quota keys')
-                self._demand = None
+                demand.registered = False
+                # Authority retires a successful wait. If an early reclaim
+                # prevents local use, the next request starts a NEW wait.
+                demand.wait_id = demand.operation_id = None
+                demand.notified = True
                 for grant in reply:
                     limit = limits[grant.quota_key]
                     if (grant.sender_id != self._sender or grant.quota_epoch != self._epoch
@@ -300,10 +374,21 @@ class SenderRequestControl:
         identity, limits = route
         event = asyncio.Event()
         loop = asyncio.get_running_loop()
+        from demiflow.execution.contracts.request_shares import request_control_value
+        from demiflow.execution.contracts.record_codec import json_copy_workspace
+        # Include the complete identity, exact keys, control-envelope maximum
+        # counters, and the bounded local demand/event/bookkeeping objects.
+        control_bytes = 2048 + json_copy_workspace({
+            'identity': request_control_value(identity), 'keys': list(limits)})
         with self._lock:
-            if len(self._waiters) >= self._bound:
+            if sum(d.control_bytes for d in self._demands.values()) + control_bytes > self._control_bound:
+                raise DataflowError('BUDGET_EXCEEDED', 'Sender wait identities exceed original control memory')
+            # Retired in-flight interests still own control memory until their
+            # original reply/cancel settles; do not erase them on cancellation.
+            if max(len(self._waiters), len(self._demands)) >= self._bound:
                 raise DataflowError('BUDGET_EXCEEDED', 'Too many pending local request senders')
             self._waiters[event] = loop
+            demand = self._demands[event] = _Demand(event, access, identity, limits, control_bytes=control_bytes)
         try:
             while True:
                 access.check_active()
@@ -315,31 +400,21 @@ class SenderRequestControl:
                     missing, busy, ready_at = self._availability(limits, now)
                     if not (missing or busy or ready_at > now):
                         return
+                    self._pump()
                     wake_at = min(deadline, ready_at) if not (missing or busy) else deadline
-                    demand = self._demand
-                    if missing and self._job is None and not self._return_scheduled:
-                        if (demand is None or demand.waiter not in self._waiters
-                                or demand.waiter is event and (demand.notified
-                                    or demand.retry_at is not None and demand.retry_at <= now)):
-                            command = RequestShareRequest(
-                                self._sender, self._epoch, self._next(), identity,
-                                self._desired_concurrency if any(limit.concurrency is not None for limit in limits.values()) else None,
-                                {key: limit.rate.starts for key, limit in limits.items() if limit.rate is not None})
-                            self._demand = _Demand(command.operation_id, event)
-                            self._acquiring = (command, tuple(limits))
-                            self._job = asyncio.create_task(self._request_shares(
-                                access, command, limits, self._demand))
-                        elif demand.waiter is event and demand.retry_at is not None:
-                            wake_at = min(wake_at, demand.retry_at)
+                    if demand.retry_at is not None and demand.retry_at > now:
+                        wake_at = min(wake_at, demand.retry_at)
                     event.clear()
                 try:
-                    async with asyncio.timeout_at(wake_at):
+                    async with asyncio.timeout_at(loop.time() + max(0, wake_at - time.monotonic())):
                         await event.wait()
                 except TimeoutError:
                     continue
         finally:
             with self._lock:
-                del self._waiters[event]
+                self._waiters.pop(event, None)
+                demand.retired = True
+                self._pump()
                 self._notify()
 
     def try_start(self, access, route, deadline):
