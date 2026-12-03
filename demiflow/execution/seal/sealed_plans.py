@@ -145,10 +145,16 @@ def load_sealed_plan(directory, action_id, *, version=None, _reader=None, _max_c
     if facts is None:
         raise PlanContractError("missing_plan", "action has no sealed plan facts")
     _validate_f1(facts, journal, action_id)
+    maximum = MAX_SEALED_PLAN_BYTES
+    if _max_carrier_bytes is not None:
+        _require(type(_max_carrier_bytes) is int and _max_carrier_bytes > 0,
+                 'invalid_contract', 'Invalid sealed carrier read budget')
+        maximum = min(maximum, _max_carrier_bytes)
+    check_read = getattr(journal, 'check_read', None)
     logical_dag = read_plan_artifact(directory, facts["logical_dag_ref"],
-                                     max_bytes=MAX_SEALED_PLAN_BYTES)
+        max_bytes=maximum, deadline=_deadline, check_read=check_read)
     physical_plan = read_plan_artifact(directory, facts["physical_plan_ref"],
-                                       max_bytes=MAX_SEALED_PLAN_BYTES)
+        max_bytes=maximum, deadline=_deadline, check_read=check_read)
     try:
         validate_logical_dag(logical_dag)
         validate_physical_execution_plan(physical_plan)

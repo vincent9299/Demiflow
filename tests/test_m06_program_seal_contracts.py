@@ -140,3 +140,205 @@ def test_unpickle_resource_failure_is_not_misreported_as_corruption(tmp_path, mo
         with pytest.raises(MemoryError, match='memory exhausted'):
             load_payload([raw], store=store, payload_ref=ref, bounds=store._bounds)
         assert not list((store.root / store.store_id / 'staging').iterdir())
+
+
+@pytest.fixture
+def business_module(tmp_path, monkeypatch):
+    import importlib
+    import sys
+    import uuid
+    name = 'seal_capture_' + uuid.uuid4().hex
+    package = tmp_path / name
+    package.mkdir()
+    (package / '__init__.py').write_text('')
+    (package / 'asset.bin').write_bytes(b'original declared asset')
+    (package / 'rules.py').write_text(
+        f'import {name}\n'
+        'def transform(row):\n    return row\n'
+        f'transform.__demiflow_package_files__ = {{{name!r}: ("asset.bin",)}}\n'
+        'class Shared:\n'
+        f'    __demiflow_package_files__ = {{{name!r}: ("asset.bin",)}}\n'
+        '    def __call__(self, row):\n        return row\n'
+        'from demiflow.data.aggregate import Count\n'
+        'class Counter(Count):\n'
+        f'    __demiflow_package_files__ = {{{name!r}: ("asset.bin",)}}\n'
+        '    def aggregate_block(self, block):\n        raise AssertionError("must stay passive")\n')
+    monkeypatch.syspath_prepend(str(tmp_path))
+    module = importlib.import_module(name + '.rules')
+    try:
+        yield module
+    finally:
+        for key in tuple(sys.modules):
+            if key == name or key.startswith(name + '.'):
+                sys.modules.pop(key)
+
+
+def test_pin_uses_exact_capture_without_discovery_or_source_reread(business_module, monkeypatch):
+    from pathlib import Path
+    from demiflow.data.plan import CallableSpec
+    from demiflow.execution.seal import business_sources as sources
+    spec = CallableSpec.create(business_module.transform)
+    captured = sources.business_sources('callable', spec)
+    captured_paths = {file.path for file in captured.values()}
+    original = Path.read_bytes
+    def refuse_reread(path):
+        assert path not in captured_paths, 'identity reread captured business bytes'
+        return original(path)
+    monkeypatch.setattr(Path, 'read_bytes', refuse_reread)
+    monkeypatch.setattr(sources, 'business_dependency_modules', lambda *_a, **_k: pytest.fail('second discovery'))
+    pin = seal._code_identity_from_value('callable', spec, sources=captured)
+    assert pin['imports'] == sources.source_identity(captured)
+    assert pin['dependencies'] == {name: {'sha256': file.digest, 'bytes': file.size}
+                                   for name, file in captured.items()}
+
+
+def test_changed_file_after_capture_is_rejected_at_publication(business_module, tmp_path):
+    from pathlib import Path
+    from demiflow.data.plan import CallableSpec
+    from demiflow.execution.seal.business_sources import business_sources, source_identity, stage_sources
+    from test_runtime_v3_artifact_accounting import store_fixture
+    captured = business_sources('callable', CallableSpec.create(business_module.transform))
+    path = Path(business_module.__file__)
+    path.write_text(path.read_text() + '\n# changed after capture\n')
+    pin = seal._code_identity_from_value('callable', CallableSpec.create(business_module.transform), sources=captured)
+    assert pin['imports'] == source_identity(captured)
+    with store_fixture(tmp_path / 'store') as (_, store, _):
+        with pytest.raises(DataflowError, match='changed during sealing'):
+            stage_sources(captured, store=store)
+
+
+def test_new_complete_capture_does_not_claim_legacy_pin_equivalence(business_module):
+    from demiflow.data.plan import CallableSpec
+    from demiflow.execution.seal.business_sources import business_sources, source_identity, PROJECT_IMPORTS
+    spec = CallableSpec.create(business_module.transform)
+    captured = business_sources('callable', spec)
+    original = dict(import_policy=PROJECT_IMPORTS,
+                    **seal._base_code_identity_from_value('callable', spec), imports=source_identity(captured))
+    current = seal._code_identity_from_value('callable', spec, sources=captured)
+    assert current['imports'] == original['imports']
+    assert set(current['dependencies']) > set(original['dependencies'])
+    assert not seal._matches_original_program('callable', spec, original)
+    assert seal._matches_original_program('callable', spec, current)
+
+
+def test_aggregate_methods_use_the_same_complete_capture(business_module, monkeypatch):
+    from demiflow.execution.seal import business_sources as sources
+    value = business_module.Counter()
+    captured = sources.business_sources('aggregate', value)
+    monkeypatch.setattr(sources, 'business_dependency_modules', lambda *_a, **_k: pytest.fail('method recapture'))
+    pin = seal._code_identity_from_value('aggregate', value, sources=captured)
+    expected = {name: {'sha256': file.digest, 'bytes': file.size} for name, file in captured.items()}
+    assert expected
+    assert all(method['dependencies'] == expected for method in pin['aggregates'][0]['methods'])
+
+
+def test_shared_actor_members_are_not_captured_again_after_shared_payload(env, business_module, monkeypatch):
+    from demiflow.data.plan import CallableSpec
+    from demiflow.execution.seal import business_sources as sources
+    shared = business_module.Shared()
+    spec = CallableSpec.create(shared)
+    bounds = current_program_bounds(env.action)
+    compiled = compile_programs(env.action, specs=(spec, spec), bounds=bounds)
+    capture = sources.business_sources
+    calls = []
+    def counted(kind, value, **kwargs):
+        if kind == 'callable' and value.target is shared:
+            calls.append(value)
+        return capture(kind, value, **kwargs)
+    monkeypatch.setattr(sources, 'business_sources', counted)
+    staged = _stage_graph(env.action, compiled, env.store, bounds=bounds)
+    assert len(calls) == 2
+    nodes = [n for n in staged.nodes if n.kind == 'transform']
+    assert len(nodes) == 2
+    cache = {}
+    for node in nodes:
+        manifest = seal._read_json(env.store, node.program_ref, max_bytes=bounds.max_control_bytes,
+                                   media_type=seal.PROGRAM_MEDIA)
+        program = seal.verify_dataflow_program(node.program_ref, expected_pin=manifest['code_identity'],
+            store=env.store, bounds=bounds, shared_cache=cache)
+        assert program.value.instantiate()({'x': 1}) == {'x': 1}
+    assert len(cache) == 1
+
+
+def test_native_program_identity_binds_the_explicit_request_policy():
+    from passive_identity_fixtures import declarations
+    from demiflow.execution.seal.program_identity import operation_identity
+    original = declarations()['map_embeddings:0']
+    baseline = operation_identity(original)
+    assert 'request_policy' not in baseline['policy']
+    first = operation_identity(replace(original, request_policy='original-budget'))
+    second = operation_identity(replace(original, request_policy='another-budget'))
+    assert first['policy']['request_policy'] == 'original-budget'
+    assert first != second
+    first['policy'].pop('request_policy')
+    # Only the new explicit field is added to the native policy projection.
+    assert first['policy'] == baseline['policy']
+
+
+def test_legacy_seal_keeps_original_bytes_and_honors_carrier_budget(tmp_path, legacy_seal_writer):
+    from test_sealed_execution_bindings import _sealed, chain_fixture
+    from demiflow.execution.seal.sealed_plans import load_sealed_plan
+    from demiflow.execution.contracts.errors import PlanContractError
+    original = _sealed(tmp_path, legacy_seal_writer, chain_fixture(), 'history')
+    sealed = load_sealed_plan(original.root, original.action_id, version='v2')
+    assert sealed['logical_dag'] == original.fx.ld
+    assert sealed['physical_plan'] == original.fx.pp
+    with pytest.raises(PlanContractError) as error:
+        load_sealed_plan(original.root, original.action_id, version='v2', _max_carrier_bytes=1)
+    assert error.value.reason == 'artifact_too_large'
+    assert load_sealed_plan(original.root, original.action_id, version='v2') == sealed
+
+
+@pytest.mark.parametrize('failure', ['deadline', 'reader-cancel'])
+def test_legacy_carrier_read_stops_on_original_deadline_or_reader_cancel(
+        tmp_path, legacy_seal_writer, monkeypatch, failure):
+    from pathlib import Path
+    from test_sealed_execution_bindings import _sealed, chain_fixture
+    from demiflow.execution.seal.sealed_plans import load_sealed_plan
+    from demiflow.execution.journal.run_reader import _ReadonlyJournal
+    original = _sealed(tmp_path, legacy_seal_writer, chain_fixture(), 'history')
+    reader = _ReadonlyJournal(original.root)
+    facts = reader.source_binding(original.action_id + '-sealed-plan')
+    logical = original.root / facts['logical_dag_ref']['path']
+    physical = original.root / facts['physical_plan_ref']['path']
+    instant = [time.monotonic()]
+    deadline = instant[0] + 10
+    cancelled = False
+    opened = []
+    open_file = Path.open
+
+    class OriginalRead:
+        def __init__(self, stream):
+            self.stream = stream
+        def __enter__(self):
+            return self
+        def __exit__(self, *_):
+            self.stream.close()
+        def read(self, size):
+            nonlocal cancelled
+            value = self.stream.read(size)
+            assert size <= 65536, 'historical carrier must use bounded chunks'
+            if failure == 'deadline':
+                instant[0] = deadline
+            else:
+                cancelled = True
+            return value
+
+    def open_then_expire(path, *args, **kwargs):
+        stream = open_file(path, *args, **kwargs)
+        if path in (logical, physical):
+            opened.append(path)
+        return OriginalRead(stream) if path == logical else stream
+
+    def check_read():
+        if cancelled:
+            raise DataflowError('CANCELLED', 'original history reader cancelled')
+
+    monkeypatch.setattr(Path, 'open', open_then_expire)
+    monkeypatch.setattr(time, 'monotonic', lambda: instant[0])
+    monkeypatch.setattr(reader, 'check_read', check_read)
+    with pytest.raises(DataflowError) as error:
+        load_sealed_plan(original.root, original.action_id, version='v2',
+                         _reader=reader, _deadline=deadline)
+    assert error.value.code == ('BUDGET_EXCEEDED' if failure == 'deadline' else 'CANCELLED')
+    assert opened == [logical]

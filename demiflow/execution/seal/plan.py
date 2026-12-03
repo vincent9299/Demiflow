@@ -213,13 +213,13 @@ def _verify_node_program_manifest(node, manifest, *, expected_pin=None):
         raise DataflowError('CODE_MISMATCH', 'Program manifest differs from its sealed code pin')
 
 
-def _base_code_identity_from_value(kind: str, value, *, discovery=PROJECT_IMPORTS):
-    """Recompute the historical code-pin from an actually-loaded program value."""
+def _base_code_identity_from_value(kind: str, value, *, discovery=PROJECT_IMPORTS, sources=None):
+    """Describe a program using the caller's capture when one is available."""
     try:
         if kind == "callable":
-            return plan_code_pin(LogicalPlan((MapOp(callable=value),)), discovery=discovery)
+            return plan_code_pin(LogicalPlan((MapOp(callable=value),)), discovery=discovery, sources=sources)
         if kind == "source":
-            return plan_code_pin(LogicalPlan(()), source=value, discovery=discovery)
+            return plan_code_pin(LogicalPlan(()), source=value, discovery=discovery, sources=sources)
         if kind == "aggregate":
             from ...data.aggregate import AggregateFnV2
             aggregates = value if isinstance(value, tuple) else (value,)
@@ -227,7 +227,7 @@ def _base_code_identity_from_value(kind: str, value, *, discovery=PROJECT_IMPORT
                 raise DataflowError("INVALID_CONTRACT", "aggregate program must declare AggregateFnV2")
             return {"aggregates": [
                 {"configuration": describe(vars(a)), "methods": [plan_code_pin(LogicalPlan((MapOp(
-                    callable=CallableSpec.create(getattr(type(a), method))),)), discovery=discovery)
+                    callable=CallableSpec.create(getattr(type(a), method))),)), discovery=discovery, sources=sources)
                     for method in ("aggregate_partial", "aggregate_block", "merge_states", "combine", "finalize_state", "finalize")]}
                 for a in aggregates]}
         if kind == "sink":
@@ -244,8 +244,10 @@ def _code_identity_from_value(kind, value, *, sources=None, discovery=PROJECT_IM
     if sources is None:
         sources = business_sources(kind, value, discovery=discovery)
     policy = {'import_policy': discovery} if discovery in (MODULE_IMPORTS, PROJECT_IMPORTS) else {}
-    return {**policy, **_base_code_identity_from_value(kind, value, discovery=discovery),
-            'imports': source_identity(sources)}
+    from .program_identity import _captured_source_identity
+    with _captured_source_identity(sources):
+        base = _base_code_identity_from_value(kind, value, discovery=discovery, sources=sources)
+    return {**policy, **base, 'imports': source_identity(sources)}
 
 
 def _matches_original_program(kind, value, expected):
@@ -265,7 +267,7 @@ def _matches_original_program(kind, value, expected):
 
 
 def _stage_one_program(declaration: ProgramDeclaration, *, store, bounds: Bounds,
-                       live_binding=None, force_live=False, shared_payload=None) -> ArtifactRef:
+                       live_binding=None, force_live=False, shared_payload=None, sources=None) -> ArtifactRef:
     from demiflow.execution.seal.program_pickle import stage_payload
     kind = _program_kind(declaration)
     value = _program_value(declaration)
@@ -275,7 +277,8 @@ def _stage_one_program(declaration: ProgramDeclaration, *, store, bounds: Bounds
         if literal is not None:
             value = literal
     from .business_sources import business_sources, stage_sources
-    sources = business_sources(kind, value)
+    if sources is None:
+        sources = business_sources(kind, value)
     code_identity = _code_identity_from_value(kind, value, sources=sources)
     manifest = {"schema": PROGRAM_SCHEMA, "occurrence_id": declaration.occurrence_id,
                 "kind": kind, "code_identity": code_identity}
@@ -354,21 +357,26 @@ def stage_dataflow_programs(compiled: CompiledDataflow, *, action: RunAction,
                    for occ in binding['members']):
                 raise DataflowError('INVALID_CONTRACT', 'Shared program declarations require one complete unstaged group')
     shared_payloads = {}
+    captured_members = {}
     for node in graph.nodes:
         binding = shared_binding(node.kernel.configuration, node.occurrence_id)
         if node.program_ref is not None or binding is None or binding['owner'] in shared_payloads:
             continue
         from demiflow.execution.seal.program_pickle import stage_payload
         from .business_sources import business_sources, source_identity, stage_sources, MAX_SOURCES
+        from .business_sources import _source_capture
         sources = {}
-        for occ in binding['members']:
-            member = declarations[occ]
-            for name, source in business_sources(_program_kind(member), _program_value(member)).items():
-                if name in sources and sources[name].digest != source.digest:
-                    raise DataflowError('CODE_MISMATCH', 'Shared actor bindings name different business source bytes')
-                sources[name] = source
-            if len(sources) > MAX_SOURCES:
-                raise DataflowError('BUDGET_EXCEEDED', 'Shared actor business imports exceed original source budget')
+        with _source_capture():
+            for occ in binding['members']:
+                member = declarations[occ]
+                captured = business_sources(_program_kind(member), _program_value(member))
+                captured_members[occ] = captured
+                for name, source in captured.items():
+                    if name in sources and (sources[name].digest, sources[name].size) != (source.digest, source.size):
+                        raise DataflowError('CODE_MISMATCH', 'Shared actor bindings name different business source bytes')
+                    sources[name] = source
+                if len(sources) > MAX_SOURCES:
+                    raise DataflowError('BUDGET_EXCEEDED', 'Shared actor business imports exceed original source budget')
         members = tuple(_program_value(declarations[o]) for o in binding['members'])
         payload_ref = stage_payload(members, store=store, media_type=PAYLOAD_MEDIA, bounds=bounds,
             serialization_error='Shared actor requires a serializable recoverable declaration')
@@ -413,7 +421,8 @@ def stage_dataflow_programs(compiled: CompiledDataflow, *, action: RunAction,
         from demiflow.execution.seal.thread_programs import owner
         ref = _stage_one_program(declaration, store=store, bounds=bounds,
             live_binding=owner(action) if eligible else None, force_live=force_live,
-            shared_payload=shared_payloads.get(config.get("shared_actor", {}).get("owner")))
+            shared_payload=shared_payloads.get(config.get("shared_actor", {}).get("owner")),
+            sources=captured_members.get(node.occurrence_id))
         manifest = _read_json(store, ref, max_bytes=bounds.max_control_bytes, media_type=PROGRAM_MEDIA)
         _verify_node_program_manifest(node, manifest)
         if 'thread_attempt' in manifest:
@@ -552,7 +561,7 @@ def verify_dataflow_program(ref: ArtifactRef, *, expected_pin, store, bounds: Bo
             value = value[binding['members'].index(manifest['occurrence_id'])]
     if not _matches_original_program(kind, value, code_identity):
         raise DataflowError("INVALID_CONTRACT",
-                            "Loaded program code differs from the sealed pin (edited code or wrong module)")
+                            "Loaded program identity differs from the sealed pin; equivalence is unproven. Start a new run")
     return LoadedProgram(kind=kind, value=value, digest=identity(code_identity), load_private=load_private)
 
 
