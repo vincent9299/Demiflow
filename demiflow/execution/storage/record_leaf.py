@@ -103,17 +103,34 @@ class ReservedRecordLeaf:
             scratch.__exit__(kind, value, traceback)
 
 
-def read_record_leaf(store, bounds, ref, *, rows, origin, check_stop, retained=0):
-    """Read/authenticate the same typed leaf, never a parallel receipt encoding."""
+def read_record_leaf(store, bounds, ref, *, rows, origin, check_stop, retained=0, retained_extra=None):
+    """Read and authenticate the original leaf under its existing workspace.
+
+    ``retained_extra`` reports additional bytes kept by the caller between
+    yields, such as selected material references awaiting full authentication.
+    Every reader and codec allocation includes that live amount and the fixed
+    ``retained`` base. Exhaust the iterator before acting on selected members.
+    """
     from .streams import frame_stream
     from demiflow.execution.contracts.record_codec import (
         decode_document, decode_frame, line_limit, read_chunk_bytes,
     )
     identifier(origin)
+    if (type(retained) is not int or retained < 0
+            or retained_extra is not None and not callable(retained_extra)):
+        raise DataflowError('INVALID_CONTRACT', 'Fixed record reader requires bounded retained bytes')
+
+    def retained_now():
+        extra = 0 if retained_extra is None else retained_extra()
+        if type(extra) is not int or extra < 0:
+            raise DataflowError('INVALID_CONTRACT', 'Fixed record reader retained bytes must be a nonnegative integer')
+        return retained + extra
+
     if ref.media_type not in (RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA) or type(rows) is not int or not 0 < rows <= bounds.max_output_rows:
         raise DataflowError('CORRUPT_ARTIFACT', 'Fixed record material has an invalid original extent')
     stream = frame_stream(store.read(ref, max_bytes=max(1, ref.size_bytes),
-                                    chunk_bytes=read_chunk_bytes(bounds)), bounds)
+                                    chunk_bytes=read_chunk_bytes(bounds)), bounds,
+                          check_workspace=lambda size: admit_workspace(size, bounds, retained=retained_now()))
     count = 0
     try:
         while True:
@@ -123,10 +140,10 @@ def read_record_leaf(store, bounds, ref, *, rows, origin, check_stop, retained=0
                 break
             if count >= rows:
                 raise DataflowError('CORRUPT_ARTIFACT', 'Fixed record material has extra members')
-            raw, item = decode_frame(line, bounds, retained=retained + stream.buffered_bytes)
+            raw, item = decode_frame(line, bounds, retained=retained_now() + stream.buffered_bytes)
             del line
             record = decode_document(raw, record_id=item['record_id'], sequence=item['sequence'],
-                                     bounds=bounds, retained=retained + stream.buffered_bytes)
+                                     bounds=bounds, retained=retained_now() + stream.buffered_bytes)
             del raw, item
             if (record.sequence != count or record.source_position != {'scope': origin, 'ordinal': count}
                     or record.record_id != identity([origin, count]) or record.payload_ref is not None or record.inline is None
@@ -135,6 +152,7 @@ def read_record_leaf(store, bounds, ref, *, rows, origin, check_stop, retained=0
                 raise DataflowError('CORRUPT_ARTIFACT', 'Fixed record material changed its original member order')
             count += 1
             yield record
+            del record
         if count != rows:
             raise DataflowError('CORRUPT_ARTIFACT', 'Fixed record material is missing original members')
     finally:
