@@ -32,7 +32,7 @@ def test_empty_original_bindings_have_no_sender_and_never_read_configuration(tmp
         item = env.make(load=False)
         client = client_for(item)
         assignment = assignment_v10(item, RequestBindings({}, {}, {}))
-        monkeypatch.setattr(client, 'read_configuration', lambda: pytest.fail('configuration fallback'))
+        assert not hasattr(client, 'read_configuration')
         assert client.bind_request_control(assignment) is None
         assert client.bind_request_control(assignment) is None
         _, view = bind_work(item, client, 1)

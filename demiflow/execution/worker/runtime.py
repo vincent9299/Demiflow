@@ -724,7 +724,7 @@ class WorkerJournalClient:
                 program_scratch = (kind == 'artifact' and payload.get('kind') in
                                    PROGRAM_SCRATCH_WRITE_KINDS | PROGRAM_SCRATCH_CLEANUP_KINDS)
                 if (self._work_binding is None and not program_scratch
-                        and kind not in {'check_grant', 'read_configuration'}):
+                        and kind != 'check_grant'):
                     raise DataflowError('FENCED', 'Worker journal business needs an original work view')
                 if (self._work_binding is not None and self._work_binding != root._active_work and not capture
                         and kind not in {'request_share_return', 'execution_share_return'}):
@@ -1003,9 +1003,6 @@ class WorkerJournalClient:
         identifier(occurrence_id)
         self._request('restrict_recovery', identity(['restrict-recovery-v3',
             self._lease.boot_id, occurrence_id]), {'occurrence_id': occurrence_id})
-
-    def read_configuration(self) -> Mapping[str, object]:
-        return self._request("read_configuration", identity(["read-configuration-v3", self._lease.boot_id]), {})
 
     def bind_request_control(self, assignment):
         """Install the original v10 stage bindings and one passive physical sender.
