@@ -49,12 +49,13 @@ class _InvocationCompletion:
         self._lock = threading.Lock()
         self._holds = 0
         self._finished = self._retired = False
+        self._retiring = self._permit_returned = False
         self._iterator = None
         self._on_finished = on_finished
 
     def hold(self):
         with self._lock:
-            if self._retired:
+            if self._retired or self._retiring or self._permit_returned:
                 raise DataflowError('FENCED', 'Callback has already returned its execution permit')
             self._holds += 1
         returned = False
@@ -76,21 +77,30 @@ class _InvocationCompletion:
 
     def _retire(self):
         with self._lock:
-            if self._retired or not self._finished or self._holds:
+            if self._retired or self._retiring or not self._finished or self._holds:
                 return
-            self._retired = True
-            # This point proves both iterator closure and actual child exit.
-            # The finished closure retains the call state and its input; an
-            # iterator/completion cycle must not keep that physical input alive
-            # until a later cyclic GC before its transport ACK can complete.
-            finished, self._on_finished = self._on_finished, None
-            iterator, self._iterator = self._iterator, None
-            if iterator is not None:
-                iterator._completion = None
-                iterator._value = None
-        self._slots.finish(self._permit)
-        if finished is not None:
-            finished()
+            self._retiring = True
+        try:
+            if not self._permit_returned:
+                self._slots.finish(self._permit)
+                with self._lock:
+                    self._permit_returned = True
+            if self._on_finished is not None:
+                self._on_finished()
+                with self._lock:
+                    self._on_finished = None
+            with self._lock:
+                # Only actual success retires each original root. The job
+                # retains this owner if a permit or notification must retry.
+                iterator, self._iterator = self._iterator, None
+                if iterator is not None:
+                    iterator._completion = None
+                    iterator._value = None
+                self._slots = self._permit = None
+                self._retired = True
+        finally:
+            with self._lock:
+                self._retiring = False
 
     def returned(self, value):
         if isinstance(value, Iterator):
@@ -120,18 +130,24 @@ class _InvocationIterator:
             raise StopIteration
         try:
             return next(self._value)
-        except BaseException:
-            self.close()
+        except BaseException as primary:
+            try:
+                self.close()
+            except BaseException as cleanup:
+                if isinstance(primary, StopIteration):
+                    raise
+                primary.add_note('Original callback iterator cleanup remains pending: ' + repr(cleanup))
             raise
 
     def close(self):
-        if self._closed:
-            return
-        close = getattr(self._value, 'close', None)
-        if close is not None:
-            close()
-        self._closed = True
-        self._completion.finish()
+        if not self._closed:
+            close = getattr(self._value, 'close', None)
+            if close is not None:
+                close()
+            self._closed = True
+            self._value = None
+        if self._completion is not None:
+            self._completion.finish()
 
 
 def invoke_callback(instance, value):
@@ -139,9 +155,12 @@ def invoke_callback(instance, value):
     completion = _CALL_COMPLETION.get()
     try:
         result = instance(value)
-    except BaseException:
+    except BaseException as primary:
         if completion is not None:
-            completion.finish()
+            try:
+                completion.finish()
+            except BaseException as cleanup:
+                primary.add_note('Original callback completion remains pending: ' + repr(cleanup))
         raise
     return completion.returned(result) if completion is not None else result
 
@@ -190,7 +209,7 @@ class ConcurrentCalls:
 
     @property
     def pending(self):
-        return bool(self.jobs) or self._deferred_restore is not None
+        return bool(self.jobs or self._growth_jobs) or self._deferred_restore is not None
 
     @property
     def business_active(self):
@@ -208,10 +227,11 @@ class ConcurrentCalls:
             with self._call_lock:
                 self._business_active.discard(slot)
 
-    def _business_iterator(self, slot, compute):
+    def _business_iterator(self, slot, compute, *, metadata):
         """Keep only executing factory/next/close in the finite slot observation."""
         with self._business_step(slot):
             iterator = iter(compute(slot))
+            metadata['iterator'] = iterator
         primary = None
         try:
             while True:
@@ -234,6 +254,19 @@ class ConcurrentCalls:
                         if primary is None or isinstance(primary, GeneratorExit):
                             raise
                         primary.add_note('Business iterator close also failed: ' + str(exc))
+                    else:
+                        metadata.pop('iterator', None)
+                else:
+                    metadata.pop('iterator', None)
+
+    def _close_job_iterator(self, slot, metadata):
+        iterator = metadata.get('iterator')
+        if iterator is not None:
+            with self._business_step(slot):
+                close = getattr(iterator, 'close', None)
+                if close is not None:
+                    close()
+                metadata.pop('iterator', None)
 
     def _charge(self, input):
         from ..contracts.dataflow import Record
@@ -261,8 +294,25 @@ class ConcurrentCalls:
             if self.slots and not short:
                 break
             yield from self.poll(wait_for=True, max_records=1)
-        slot = self.slots.popleft()
-        self._launch(slot, compute, input=input, scope=scope(slot), emitted=0)
+        slot = self.slots[0]
+        scope_value = scope(slot)
+        self.slots.popleft()
+        try:
+            self._launch(slot, compute, input=input, scope=scope_value, emitted=0)
+        except BaseException as primary:
+            if not any(job[0] == slot for job in self.jobs):
+                self.slots.appendleft(slot)
+                growth = self._growth_jobs.pop(slot, None)
+                if growth is not None:
+                    try:
+                        growth[1]()
+                    except BaseException as cleanup:
+                        # Keep the actual failed release for the same close
+                        # path; do not lose it while propagating launch failure.
+                        self._growth_jobs[slot] = growth
+                        self._input_closed = True
+                        primary.add_note('Original launch growth cleanup remains pending: ' + repr(cleanup))
+            raise
         yield from self.poll(max_records=1)
 
     def _launch(self, slot, compute, *, input, scope, emitted, ordinal=None):
@@ -277,6 +327,7 @@ class ConcurrentCalls:
         output = queue.Queue(maxsize=1)
         metadata = {'input': input, 'scope': scope, 'emitted': emitted,
                     **({} if ordinal is None else {'ordinal': ordinal})}
+        future = Future()
         def send(value):
             while not self.stop.is_set():
                 try:
@@ -287,12 +338,14 @@ class ConcurrentCalls:
             if isinstance(value, tuple) and value[0] == 'error':
                 self._retain_stop_error(slot, value[1])
         def run():
+            if not future.set_running_or_notify_cancel():
+                return
             token = INVOCATION_SCOPE.set(scope)
             ordinal_token = INVOCATION_ORDINAL.set(ordinal)
             growth_token = GROWTH_RESERVATION.set(growth)
             iterator = None
             try:
-                iterator = self._business_iterator(slot, compute)
+                iterator = self._business_iterator(slot, compute, metadata=metadata)
                 for index, record in enumerate(iterator):
                     if self.stop.is_set():
                         break
@@ -313,14 +366,21 @@ class ConcurrentCalls:
                     INVOCATION_ORDINAL.reset(ordinal_token)
                     GROWTH_RESERVATION.reset(growth_token)
                     send(_END)
-        future = self.pool.submit(copy_context().run, run)
-        from ...resources.capacity import track_owned_thread
-        for thread in tuple(self.pool._threads):
-            track_owned_thread(thread)
+                    future.set_result(None)
+        # Register the original owner before ThreadPoolExecutor may enqueue a
+        # callback and then fail while creating its physical thread.
         self.jobs.append((slot, output, future, metadata))
         if self.byte_limit is not None:
             self._charges[slot] = self._charge(input)
             self.bytes_in_flight += self._charges[slot]
+        try:
+            self.pool.submit(copy_context().run, run)
+        except BaseException:
+            future.cancel()  # A real running callback refuses cancellation.
+            raise
+        from ...resources.capacity import track_owned_thread
+        for thread in tuple(self.pool._threads):
+            track_owned_thread(thread)
 
     def _queue_controlled(self, slot, compute, *, input, scope, emitted, ordinal):
         output, future = queue.Queue(maxsize=1), Future()
@@ -350,7 +410,14 @@ class ConcurrentCalls:
                     continue
                 if not state['scheduled'] and state['generation'] != generation:
                     state['scheduled'] = True
-                    self.pool.submit(copy_context().run, self._run_controlled, job)
+                    try:
+                        self.pool.submit(copy_context().run, self._run_controlled, job)
+                    except BaseException:
+                        # The same short lock excludes entry into compute.
+                        # An enqueued dispatcher will see this cancellation.
+                        state['scheduled'] = False
+                        job[2].cancel()
+                        raise
                     from ...resources.capacity import track_owned_thread
                     for thread in tuple(self.pool._threads):
                         track_owned_thread(thread)
@@ -415,18 +482,38 @@ class ConcurrentCalls:
                 return
             state['started'] = True
             future.set_running_or_notify_cancel()
+        reported = growth_returned = False
         def finished():
+            nonlocal reported, growth_returned
             with self._call_lock:
                 state['callback_finished'] = True
             # The business pump may already be waiting in another kernel.
             # Publish only the latest local fact; the original Worker service
             # owns the coalesced RPC, including reclaim of now-idle grants.
-            self._report_demand()
-            if growth_finished is not None:
-                growth_finished()
+            failures = []
+            if not reported:
+                try:
+                    self._report_demand()
+                except BaseException as error:
+                    failures.append(error)
+                else:
+                    reported = True
+            if growth_finished is not None and not growth_returned:
+                try:
+                    growth_finished()
+                except BaseException as error:
+                    failures.append(error)
+                else:
+                    growth_returned = True
+            if len(failures) == 1:
+                raise failures[0]
+            if failures:
+                raise BaseExceptionGroup('Original invocation completion has pending exits', failures)
         growth = self._growth_jobs.get(slot, (None, None))[0]
-        growth_finished = None if growth is None else growth.hold(snapshot_safe=self.snapshot_pending)
+        growth_finished = None
         completion = _InvocationCompletion(self.execution_slots, permit, on_finished=finished)
+        with self._call_lock:
+            state['completion'] = completion
         scope_token = INVOCATION_SCOPE.set(metadata['scope'])
         ordinal_token = INVOCATION_ORDINAL.set(metadata.get('ordinal'))
         growth_token = GROWTH_RESERVATION.set(growth)
@@ -445,7 +532,9 @@ class ConcurrentCalls:
                 self._retain_stop_error(slot, value[1])
 
         try:
-            iterator = self._business_iterator(slot, state['compute'])
+            if growth is not None:
+                growth_finished = growth.hold(snapshot_safe=self.snapshot_pending)
+            iterator = self._business_iterator(slot, state['compute'], metadata=metadata)
             for index, record in enumerate(iterator):
                 if self.stop.is_set():
                     break
@@ -459,7 +548,8 @@ class ConcurrentCalls:
                 close = getattr(iterator, 'close', None)
                 if close is not None:
                     close()
-                completion.close()
+                if 'iterator' not in metadata:
+                    completion.close()
             except BaseException as exc:
                 send(('error', exc))
             finally:
@@ -575,15 +665,40 @@ class ConcurrentCalls:
                     continue
                 available = True
                 if value is _END:
+                    try:
+                        self._close_job_iterator(slot, metadata)
+                    except BaseException:
+                        output.put_nowait(_END)
+                        raise
+                    with self._call_lock:
+                        completion = self._call_states.get(slot, {}).get('completion')
+                    if completion is not None:
+                        try:
+                            completion.close()
+                        except BaseException:
+                            output.put_nowait(_END)
+                            raise
+                        if not completion._retired:
+                            # A real descendant still owns the same input.
+                            # Keep the original EOF in its existing one-slot
+                            # queue until the completion can actually retire.
+                            output.put_nowait(_END)
+                            available = False
+                            continue
+                    growth = self._growth_jobs.get(slot)
+                    if growth is not None:
+                        try:
+                            growth[1]()
+                        except BaseException:
+                            output.put_nowait(_END)
+                            raise
                     with self._call_lock:
                         self.jobs.remove(job)
                         self._call_states.pop(slot, None)
                         if self.byte_limit is not None:
                             self.bytes_in_flight -= self._charges.pop(slot)
                         self.slots.append(slot)
-                        growth = self._growth_jobs.pop(slot, None)
-                    if growth is not None:
-                        growth[1]()
+                        self._growth_jobs.pop(slot, None)
                     self._report_demand()
                     # Refill released capacity before blocking on another call.
                     return
@@ -645,7 +760,15 @@ class ConcurrentCalls:
         a failure is surfaced before the node can claim successful completion.
         """
         self._input_closed = self._output_stopped = True
-        complete = self._close(timeout=0, nonblocking=True)
+        try:
+            complete = self._close(timeout=0, nonblocking=True)
+        except BaseException as cleanup:
+            if self._stop_errors:
+                primary = next(iter(self._stop_errors.values()))
+                if primary is not cleanup:
+                    primary.add_note('Original stopped invocation cleanup remains pending: ' + repr(cleanup))
+                raise primary
+            raise
         if self._stop_errors:
             raise next(iter(self._stop_errors.values()))
         return complete
@@ -657,11 +780,13 @@ class ConcurrentCalls:
         self._stop_errors.clear()
 
     def _close(self, *, timeout, nonblocking):
+        deadline = time.monotonic() + max(0, timeout)
         self.stop.set()
         with self._call_lock:
-            for slot, _, future, _ in self.jobs:
-                if slot in self._call_states and not self._call_states[slot]['started']:
-                    future.cancel()
+            for _, _, future, _ in self.jobs:
+                # Manual completion futures also cover pool submissions that
+                # never started. Real running callbacks refuse cancellation.
+                future.cancel()
         futures = [future for _, _, future, _ in self.jobs if not future.cancelled()]
         self.pool.shutdown(wait=False, cancel_futures=True)
         _, pending = wait(futures, timeout=timeout) if futures else ((), ())
@@ -682,16 +807,52 @@ class ConcurrentCalls:
                     self._retain_stop_error(slot, value[1])
             if not future.cancelled() and (error := future.exception()) is not None:
                 self._retain_stop_error(slot, error)
-        if (nonblocking and self.execution_slots is not None
-                and not self.execution_slots.callbacks_idle(self.occurrence_id)):
-            return False  # Original async descendants may outlive their waiter.
-        # A returned waiter alone does not retire input held by its actual
-        # descendants. Keep original metadata until the permit owner exits.
+        while True:
+            with self._call_lock:
+                jobs = tuple(self.jobs)
+                completions = tuple((slot, self._call_states.get(slot, {}).get('completion'), metadata)
+                                    for slot, _, _, metadata in jobs)
+            failures = []
+            for slot, completion, metadata in completions:
+                try:
+                    self._close_job_iterator(slot, metadata)
+                    if completion is not None:
+                        completion.close()
+                except BaseException as error:
+                    failures.append(error)
+            if len(failures) == 1:
+                raise failures[0]
+            if failures:
+                raise BaseExceptionGroup('Original callback completions have not all exited', failures)
+            if (all(completion is None or completion._retired for _, completion, _ in completions)
+                    and (self.execution_slots is None
+                         or self.execution_slots.callbacks_idle(self.occurrence_id))):
+                break
+            if nonblocking:
+                return False
+            if time.monotonic() >= deadline:
+                raise DataflowError('DEADLINE_EXCEEDED', 'Original callback descendants have not exited')
+            time.sleep(min(.005, max(0, deadline - time.monotonic())))
+        with self._call_lock:
+            growth = tuple(self._growth_jobs.items())
+        failures = []
+        for slot, value in growth:
+            try:
+                value[1]()
+            except BaseException as error:
+                failures.append(error)
+            else:
+                with self._call_lock:
+                    self._growth_jobs.pop(slot, None)
+        if len(failures) == 1:
+            raise failures[0]
+        if failures:
+            raise BaseExceptionGroup('Original invocation growth exits remain pending', failures)
+        # No real iterator, descendant, permit or growth exit remains. Only
+        # now may the original metadata and its actual input roots retire.
         for _, _, _, metadata in self.jobs:
             metadata.clear()
         with self._call_lock:
-            growth = tuple(self._growth_jobs.values())
-            self._growth_jobs.clear()
             self.jobs.clear()
             self._call_states.clear()
             self._charges.clear()
@@ -700,7 +861,5 @@ class ConcurrentCalls:
                 # The original slots are free only after every actual owner
                 # exited; a final state image retains valid slot membership.
                 self.slots = deque(range(self.count))
-        for _, release in growth:
-            release()
         self.bytes_in_flight = 0
         return True
