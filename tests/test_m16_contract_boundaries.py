@@ -621,3 +621,67 @@ def test_wire_artifact_roots_share_original_history_digest_validation(monkeypatc
     payload['plan_id'] = '0' * 64
     with pytest.raises(d.DataflowError, match='CORRUPT_ARTIFACT'):
         wire.wire_artifact_roots(frame, type_name='PhysicalDataflow', bounds=bounds())
+
+
+@pytest.mark.parametrize('name', sorted(wire._WIRE_TYPES))
+def test_closed_value_validation_never_constructs_wire_dtos(name, monkeypatch):
+    value = make(name)
+    payload = json.loads(wire.encode_wire(value, type_name=name, bounds=bounds()))['payload']
+    def forbidden(*args, **kwargs):
+        raise AssertionError('validation reconstructed a DTO')
+    monkeypatch.setattr(wire, '_construct_payload', forbidden)
+    wire.validate_dataflow_record(payload, type_name=name, bounds=bounds())
+
+
+def test_chunk_cut_and_image_validate_original_coverage_without_dto_construction(monkeypatch):
+    from test_chunk_cut_contract import image
+    value = image()
+    payload = json.loads(wire.encode_wire(value, type_name='RecoveryImage', bounds=bounds()))['payload']
+    def forbidden(*args, **kwargs):
+        raise AssertionError('recovery validation reconstructed a DTO')
+    monkeypatch.setattr(wire, '_construct_payload', forbidden)
+    wire.validate_dataflow_record(payload, type_name='RecoveryImage', bounds=bounds())
+    payload['resume_work_ids'] = []
+    with pytest.raises(d.DataflowError, match='resumable work coverage'):
+        wire.validate_dataflow_record(payload, type_name='RecoveryImage', bounds=bounds())
+
+
+def test_assignment_validate_only_checks_original_chunk_domain_membership():
+    from test_chunk_assignment import assignment
+    value, policy = assignment()
+    payload = json.loads(wire.encode_wire(value, type_name='WorkerAssignment', bounds=bounds()))['payload']
+    payload['chunk_policies'][policy.domain_id]['occurrences'] = ['f' * 64]
+    with pytest.raises(d.DataflowError, match='original assigned stage'):
+        wire.validate_dataflow_record(payload, type_name='WorkerAssignment', bounds=bounds())
+
+
+def test_native_layout_validation_uses_metadata_fields_without_dto_or_encoder(monkeypatch):
+    from test_runtime_v3_c import sha
+    from demiflow.execution.contracts import buffer_layout as native, record_codec
+    row = {'bytes': b'native original bytes'}
+    record = d.Record(sha('pure_layout'), {}, None, row,
+        record_codec.row_bytes(row, max_bytes=bounds().max_row_bytes), 0, material_refs=(_external_material(),))
+    block = native.describe_buffer_block((record,), bounds=bounds())
+    def forbidden(*args, **kwargs):
+        raise AssertionError('native metadata validation constructed or encoded')
+    monkeypatch.setattr(native, '_record_metadata', forbidden)
+    monkeypatch.setattr(wire, '_construct_payload', forbidden)
+    monkeypatch.setattr(json, 'dumps', forbidden)
+    native.validate_buffer_layout(block.layout, block.buffers, bounds=bounds())
+
+
+def test_online_domain_shape_and_original_digest_validate_without_encoding(monkeypatch):
+    from demiflow.execution.contracts.recovery_contract import identity
+    root = {'unicode': '中文😀', 'quote': '\\"\n\x01', 'numbers': [0, -5, 1.25, 1e20, -0.0, None, True]}
+    value = make('DomainProof', durable=True, online_reclamation=True,
+        reclamation_protocol='test_protocol', root_identity=root,
+        capability_digest=identity(['test_protocol', root]))
+    payload = json.loads(wire.encode_wire(value, type_name='DomainProof', bounds=bounds()))['payload']
+    def forbidden(*args, **kwargs):
+        raise AssertionError('domain validation constructed or encoded')
+    monkeypatch.setattr(wire, '_construct_payload', forbidden)
+    monkeypatch.setattr(json, 'dumps', forbidden)
+    wire.validate_dataflow_record(payload, type_name='DomainProof', bounds=bounds())
+    payload['root_identity']['unicode'] = 'changed'
+    with pytest.raises(d.DataflowError, match='capability digest differs'):
+        wire.validate_dataflow_record(payload, type_name='DomainProof', bounds=bounds())
