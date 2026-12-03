@@ -807,6 +807,131 @@ def _whole_stage(name, count, replicas):
         resident_bytes=1024, profile=SimpleNamespace(requests={'memory_bytes': 1024}))
 
 
+def _source_window_driver(authority, action):
+    from test_module_07_source_window import assigned
+    from demiflow.execution.action_driver.control_residency import DriverControlResidency, _RETAINED_FIELDS
+    from demiflow.execution.scheduler.control_budget import ControlBudget
+    scheduler, _, lease, work, binding = assigned(authority, action)
+    execution = object.__new__(driver.DataflowExecution)
+    for field in _RETAINED_FIELDS:
+        setattr(execution, field, {})
+    execution._polled_events = []
+    execution._action = SimpleNamespace(action_id=action,
+        context=SimpleNamespace(ref=SimpleNamespace(run_id='run'), attempt=1, fence='fence'))
+    execution._physical, execution._bounds = scheduler._physical, authority._bounds
+    execution._policy = SimpleNamespace(checkpoint_rows=2)
+    execution._services = SimpleNamespace(execution_shares=authority)
+    execution._control_residency = DriverControlResidency(execution,
+        ControlBudget(capacity_bytes=65536, completion_bytes=8192))
+    sent = []
+    endpoint = SimpleNamespace(_allocation_id=lease.allocation_id, _boot_id=lease.boot_id,
+        _work_binding=(work.work_id, binding[-1]), send_business=sent.append)
+    execution._endpoints = {lease.allocation_id: endpoint}
+    execution._current_work_endpoints = lambda: execution._endpoints
+    execution._completed_allocations = lambda workers: set()
+    execution._has_source_work = lambda current: current is endpoint
+    execution._source_done, execution._idle = set(), {lease.allocation_id}
+    execution._stopping = execution._cancelled = execution._publication_stopping = False
+    execution._storage_pause_round = execution._publication_future = execution._capture_round = None
+    execution._cut, execution._restore_image = None, None
+    execution._checkpoint_requested = execution._publication_resumed = False
+    execution._state = 'running'
+    return execution, endpoint, binding, sent
+
+
+def test_source_windows_share_original_run_and_seal_without_refunding():
+    from dataclasses import replace
+    from test_module_07_source_window import state
+    from demiflow.execution.contracts.execution_shares import SourceWindowUsage
+    authority = state(rows=6, size=60, max_row_bytes=10)
+    a, ae, ab, _ = _source_window_driver(authority, 'a')
+    b, be, bb, _ = _source_window_driver(authority, 'b')
+    try:
+        first = a._source_window_credit(ae, source_count=1)
+        b._source_window_credit(be, source_count=1)
+        ag = a._source_windows[ab]['grant']
+        bg = b._source_windows[bb]['grant']
+        assert first == a._source_window_credit(ae, source_count=1)
+        assert a._source_windows[ab]['grant'] is ag
+        assert (ag.rows, ag.bytes, bg.rows, bg.bytes) == (2, 20, 2, 20)
+        au = SourceWindowUsage(ag, 1, 7)
+        bu = SourceWindowUsage(bg, 2, 14)
+        a._seal_source_windows(((('run', 1, 'fence', *ab), au),))
+        b._seal_source_windows(((('run', 1, 'fence', *bb), bu),))
+        a._source_window_credit(ae, source_count=1)
+        assert b._source_window_credit(be, source_count=1) is None
+        assert sum(g.bytes for w in authority._source_works.values() for g in w.grants.values()) == 60
+        with pytest.raises(DataflowError, match='changed its original grant'):
+            a._seal_source_windows(((('run', 1, 'fence', *ab),
+                replace(au, grant=replace(ag, bytes=21))),), commit_id='actual-cut-ack')
+        # Only an actual ACK projection returns the old original grant.
+        a._seal_source_windows(((('run', 1, 'fence', *ab), au),), commit_id='actual-cut-ack')
+        assert b._source_window_credit(be, source_count=1)['grant_id'] == '2'
+        assert a._source_windows[ab]['grant'].grant_id == '2'
+        assert not a._source_windows[ab]['sealed']
+        assert set(a._source_windows[ab]['grants']) == {'2'}
+    finally:
+        a._control_residency.close()
+        b._control_residency.close()
+
+
+def test_source_window_waiter_retries_after_another_action_ack_but_respects_legacy_pause():
+    from test_module_07_source_window import state
+    from demiflow.execution.contracts.execution_shares import SourceWindowUsage
+    authority = state(rows=2, size=20, max_row_bytes=10)
+    a, ae, ab, _ = _source_window_driver(authority, 'a')
+    b, be, bb, sent = _source_window_driver(authority, 'b')
+    try:
+        a._source_window_credit(ae, source_count=1)
+        assert b._source_window_credit(be, source_count=1) is None
+        grant = a._source_windows[ab]['grant']
+        usage = SourceWindowUsage(grant, 1, 8)
+        a._seal_source_windows(((('run', 1, 'fence', *ab), usage),), commit_id='actual-cut-ack')
+        b._cut = SimpleNamespace(cut_id='legacy-cut')
+        b._checkpoint_requested = b._publication_resumed = True
+        b._retry_source_windows()
+        assert not sent and b._source_windows[bb]['grant'] is None
+        b._cut, b._checkpoint_requested = None, False
+        b._retry_source_windows()
+        assert len(sent) == 1 and be._allocation_id not in b._idle
+        assert sent[0]['source_credit']['schema'] == 'demiflow.source_window_grant.v1'
+        assert sent[0]['source_credit']['grant_id'] == '1'
+        b._retry_source_windows()
+        assert len(sent) == 1
+    finally:
+        a._control_residency.close()
+        b._control_residency.close()
+
+
+def test_unknown_source_send_and_historical_usage_never_create_a_new_grant():
+    from dataclasses import replace
+    from test_module_07_source_window import state
+    from demiflow.execution.contracts.execution_shares import SourceWindowUsage
+    authority = state(rows=2, size=20, max_row_bytes=10)
+    execution, endpoint, binding, sent = _source_window_driver(authority, 'action')
+    try:
+        credit = execution._source_window_credit(endpoint, source_count=1)
+        grant = execution._source_windows[binding]['grant']
+        def unknown(command):
+            sent.append(command)
+            raise OSError('unknown-send')
+        endpoint.send_business = unknown
+        with pytest.raises(OSError, match='unknown-send'):
+            execution._resume_endpoint(endpoint, publishing=False, source_credit=credit)
+        assert execution._source_window_credit(endpoint, source_count=1) == credit
+        assert execution._source_windows[binding]['grant'] is grant
+        usage = SourceWindowUsage(grant, 1, 8)
+        with pytest.raises(DataflowError, match='Historical source use'):
+            execution._seal_source_windows(((('run', 2, 'fence', *binding), usage),), commit_id='unrelated')
+        with pytest.raises(DataflowError, match='changed its original grant'):
+            execution._seal_source_windows(((('run', 1, 'fence', *binding),
+                replace(usage, grant=replace(grant, rows=3))),))
+        assert not execution._source_windows[binding]['sealed']
+        assert authority._source_works[binding].grants[1].usage is None
+    finally:
+        execution._control_residency.close()
+
+
 @pytest.mark.parametrize('commit_fails', [False, True])
 def test_publication_keeps_frozen_ack_identities_until_original_commit_finishes(commit_fails):
     from threading import Event
@@ -829,7 +954,7 @@ def test_publication_keeps_frozen_ack_identities_until_original_commit_finishes(
         assert hold.grow(copies * owned_control_memory(value, maximum=65536))
 
     started, finish = Event(), Event()
-    image = SimpleNamespace(drained_outputs=(), completed_work={})
+    image = SimpleNamespace(drained_outputs=(), completed_work={}, commit_id='original-ack')
 
     def commit(cut_id, **options):
         assert cut_id == 'original-cut'
@@ -841,7 +966,8 @@ def test_publication_keeps_frozen_ack_identities_until_original_commit_finishes(
 
     execution = object.__new__(driver.DataflowExecution)
     execution._exchange = exchange
-    execution._checkpoint = SimpleNamespace(commit=commit)
+    execution._checkpoint = SimpleNamespace(commit=commit,
+        sealed_source_window_usage=lambda cut_id: (), confirmed_source_window_usage=lambda image: ())
     execution._cut = SimpleNamespace(cut_id='original-cut', final=True)
     execution._publication_future = execution._completed_save = execution._capture_round = None
     execution._publication_ack_summaries = {}

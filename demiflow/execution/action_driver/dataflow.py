@@ -291,7 +291,7 @@ class DataflowExecution:
         self._publication_stopping = False
         self._publication_frontiers = None
         self._publication_ack_summaries = {}
-        self._source_credit_rotation = 0
+        self._source_windows = {}
         self._source_done = set()
         self._source_credit_needs_rotation = False
         self._node_metrics = {}
@@ -1922,6 +1922,7 @@ class DataflowExecution:
         self._renew_workers()
         deadline = time.monotonic() + deadline_ms / 1000.0
         events, replies = self._poll_control(deadline)
+        self._retry_source_windows()
         self._dispatch_pending_whole()
         for domain in self._chunk_domains:
             self._advance_chunk_frontier(domain)
@@ -2613,10 +2614,11 @@ class DataflowExecution:
                     # Flow-credit availability only. Finality still requires the
                     # original authenticated cursor in an actual contribution.
                     self._source_done.add(event.allocation_id)
-                    shares = getattr(self, '_source_credit_shares', {})
-                    if shares.get(event.allocation_id, {}).get('rows', 0) and any(
-                            key not in self._source_done and not credit['rows']
-                            for key, credit in shares.items()):
+                    binding = self._source_window_binding(endpoint)
+                    current = self._source_windows.get(binding)
+                    if current is not None and current['grant'] is not None and any(
+                            key[1] not in self._source_done and value['grant'] is None
+                            for key, value in self._source_windows.items()):
                         self._source_credit_needs_rotation = True
         elif event.kind == "cut":
             raise DataflowError('INVALID_CONTRACT', 'Synchronous cut contributions are retired; use registered capture')
@@ -2894,6 +2896,7 @@ class DataflowExecution:
         work = self._works[work_id]
         if work.chunk is not None and not item['domain_advanced']:
             return
+        self._seal_completed_source_window(value)
         self._services.journal_service.register_worker(endpoint._assignment.lease,
             endpoint._assignment.stages[0].occurrences, work=work,
             assignment_epoch=value.assignment_epoch, business_enabled=False)
@@ -2938,6 +2941,11 @@ class DataflowExecution:
         self._checkpoint_pressure_sequences.pop(event.work_id, None)
         item['released'] = True
         self._release_completed_hold(item)
+        binding = (self._action.action_id, event.allocation_id, event.boot_id,
+                   event.work_id, event.assignment_epoch)
+        window = self._source_windows.get(binding)
+        if window is not None and window['acknowledged'] >= window['operation']:
+            del self._source_windows[binding]
 
     def _accept_chunk_ready(self, event):
         from .chunk_domains import accept_ready
@@ -3210,6 +3218,8 @@ class DataflowExecution:
         # ObjectSink.prepare already transfers exactly its generation.
         # Calls finishing during publication append to the next generation.
         self._restore_image = image
+        self._seal_source_windows(self._checkpoint.confirmed_source_window_usage(image),
+            commit_id=image.commit_id)
         for output in image.drained_outputs:
             self._terminal.acknowledge_drained_output(output)
             state = self._chunk_domains[output.domain_id]
@@ -3392,53 +3402,145 @@ class DataflowExecution:
         return {'restored_output_holds': {'restore_cut_id': generation,
             'sequence': image.cut.sequence, 'outputs': outputs}}
 
+    def _source_window_binding(self, endpoint):
+        work_id, epoch = endpoint._work_binding
+        return (self._action.action_id, endpoint._allocation_id, endpoint._boot_id, work_id, epoch)
+
+    def _source_window_authority(self):
+        authority = self._services.execution_shares
+        if authority is None or authority.source_window_capacity is None:
+            raise DataflowError('INVALID_CONTRACT', 'Source reading requires the original run window')
+        return authority
+
+    def _source_window_credit(self, endpoint, *, source_count):
+        """Lease or resend one original grant; an uncertain send never re-leases."""
+        from ..contracts.execution_shares import SourceWindowGrant, ShareWait, encode_source_window_grant
+        authority = self._source_window_authority()
+        binding = self._source_window_binding(endpoint)
+        current = self._source_windows.get(binding)
+        if current is None or current['sealed']:
+            capacity = authority.source_window_capacity
+            # A grant funds one bounded checkpoint quantum. Charging the full
+            # run ceiling to every first grant would prevent the next capture
+            # generation from progressing while the old one saves.
+            count = max(1, source_count)
+            rows = min(self._policy.checkpoint_rows, max(1, capacity['rows'] // count))
+            minimum = min(self._bounds.max_row_bytes, capacity['bytes'])
+            size = min(capacity['bytes'], max(minimum,
+                min(rows * self._bounds.max_row_bytes, capacity['bytes'] // count)))
+            proposed = dict(operation=1 if current is None else current['operation'] + 1,
+                rows=rows, bytes=size, grant=None, sealed=False,
+                acknowledged=0 if current is None else current['acknowledged'],
+                grants={} if current is None else current['grants'])
+            self._control_residency.reserve_retained((binding, proposed))
+            self._source_windows[binding] = current = proposed
+        if current['grant'] is None:
+            grant = authority.lease_source_window(binding, operation_id=current['operation'],
+                desired_rows=current['rows'], desired_bytes=current['bytes'])
+            if type(grant) is ShareWait:
+                return None
+            if type(grant) is not SourceWindowGrant:
+                raise DataflowError('INVALID_CONTRACT', 'Original source authority returned an invalid grant')
+            self._control_residency.reserve_retained((grant.grant_id, grant))
+            current['grants'][grant.grant_id] = grant
+            current['grant'] = grant
+        return encode_source_window_grant(current['grant'], bounds=self._physical.bounds)
+
+    def _seal_source_windows(self, entries, *, commit_id=None):
+        """Consume original stopped-use facts, and refund only verified ACKs."""
+        if not entries:
+            return
+        authority = self._source_window_authority()
+        self._control_residency.reserve_retained(entries)
+        for owner, usage in sorted(entries, key=lambda item: (item[0], int(item[1].grant.grant_id))):
+            if owner[:4] != (self._run_id(), self._attempt(), self._fence(), self._action.action_id):
+                raise DataflowError('INCOMPATIBLE_HISTORY',
+                    'Historical source use cannot authorize the current run window')
+            binding = (owner[3], *owner[4:])
+            current = self._source_windows.get(binding)
+            grant = None if current is None else current['grant']
+            if current is not None and int(usage.grant.grant_id) <= current['acknowledged']:
+                continue  # This original prefix was already confirmed; no second refund.
+            if current is None or current['grants'].get(usage.grant.grant_id) != usage.grant:
+                raise DataflowError('FENCED', 'Stopped source use changed its original grant')
+            authority.seal_source_window(binding, grant_id=usage.grant.grant_id,
+                consumed_rows=usage.consumed_rows, consumed_bytes=usage.consumed_bytes)
+            if grant is not None and grant.grant_id == usage.grant.grant_id:
+                current['sealed'] = True
+            if commit_id is not None:
+                authority.acknowledge_source_window(binding, grant_id=usage.grant.grant_id, commit_id=commit_id)
+                if current is not None:
+                    current['acknowledged'] = max(current['acknowledged'], int(usage.grant.grant_id))
+                    current['grants'].pop(usage.grant.grant_id)
+                    endpoint = self._endpoints.get(owner[4])
+                    if (current['acknowledged'] >= current['operation']
+                            and (endpoint is None or endpoint._work_binding != (owner[6], owner[7]))):
+                        del self._source_windows[binding]
+
+    def _seal_completed_source_window(self, completion):
+        if not completion.sources:
+            return
+        if getattr(completion, 'source_window_usage', None) is None:
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Source completion lacks its original window use')
+        owner = (completion.run_id, completion.attempt, completion.fence, completion.action_id,
+            completion.allocation_id, completion.boot_id, completion.work_id, completion.assignment_epoch)
+        self._seal_source_windows(tuple((owner, usage) for usage in completion.source_window_usage))
+
+    def _seal_captured_source_window(self, event, facts):
+        """Seal this authenticated unit without waiting for another unit's I/O."""
+        if not self._works[event.work_id].source_split_ids:
+            return
+        if 'source_window_usage' not in facts:
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Source capture lacks its original stopped window use')
+        owner = (event.run_id, event.attempt, event.fence, self._action.action_id,
+            event.allocation_id, event.boot_id, event.work_id, event.assignment_epoch)
+        self._seal_source_windows(tuple((owner, usage) for usage in facts['source_window_usage']))
+
+    def _resume_endpoint(self, endpoint, *, publishing, source_credit):
+        endpoint.send_business({'kind': 'resume', 'publishing': publishing,
+            'observation_rows': getattr(self._action, '_observation_rows', 0),
+            **self._restored_output_occupancy(endpoint._work_binding[0], self._restore_image),
+            **({'durable_peers_live': True} if getattr(self, '_durable_peers_live', False) else {}),
+            'source_credit': source_credit})
+
+    def _retry_source_windows(self):
+        """Another action's ACK can fund an original waiter on this control turn."""
+        if (self._stopping or self._cancelled or self._publication_stopping
+                or self._storage_pause_round is not None or self._state != 'running'):
+            return
+        workers = self._current_work_endpoints()
+        finished = self._completed_allocations(workers)
+        sources = {key: endpoint for key, endpoint in workers.items()
+                   if self._has_source_work(endpoint) and key not in finished and key not in self._source_done}
+        for key, endpoint in sources.items():
+            current = self._source_windows.get(self._source_window_binding(endpoint))
+            if current is None or current['grant'] is not None and not current['sealed']:
+                continue
+            if self._cut is not None or self._checkpoint_requested:
+                capture = self._capture_round
+                if (not (self._publication_future is not None and self._publication_resumed) and (capture is None
+                        or endpoint._work_binding[0] not in capture.captured)):
+                    continue  # A legacy whole pause still owns this source.
+            credit = self._source_window_credit(endpoint, source_count=len(sources))
+            if credit is not None:
+                self._idle.discard(key)
+                self._resume_endpoint(endpoint, publishing=self._publication_future is not None,
+                    source_credit=credit)
+
     def _resume_workers(self, *, publishing=False):
         if not publishing and not self._ensure_checkpoint_capacity():
             self._resume_after_storage = True
             return
-        # Shares divide the original run ceilings, never one full allowance per
-        # worker. Extremely small windows rotate the admitted source owners at
-        # ACK boundaries; zero-share owners stay paused and still contribute.
         workers = self._current_work_endpoints()
         finished = self._completed_allocations(workers)
-        sources = sorted(key for key, endpoint in workers.items()
-                         if self._has_source_work(endpoint)
-                         and key not in finished
-                         and (self._publication_resumed or key not in self._source_done))
-        limits = self._action.context.limits
-        rows, size = limits['checkpoint_unconfirmed_rows'], limits['checkpoint_unconfirmed_bytes']
-        shares = ({key: credit for key, credit in getattr(self, '_source_credit_shares', {}).items() if key in sources}
-                  if publishing else {})
-        if sources and not publishing:
-            # An owner reserves max_row_bytes before reading its next record. A
-            # run created with a target default window gives each share that
-            # reservation on top, so an owner reads until its actual bytes pass
-            # the share and any row within max_row_bytes fits. A declared window,
-            # and the window of a run recorded before targets, stay hard bounds.
-            context = self._action.context
-            headroom = (0 if 'checkpoint_unconfirmed_bytes' in context.explicit_limits
-                        or context.unconfirmed_window != 'target' else self._bounds.max_row_bytes)
-            count = min(len(sources), rows, size)
-            offset = self._source_credit_rotation % len(sources)
-            owners = (sources[offset:] + sources[:offset])[:count]
-            for index, owner in enumerate(owners):
-                shares[owner] = {'rows': rows // count + (index < rows % count),
-                                 'bytes': size // count + (index < size % count) + headroom}
-            if not publishing and count < len(sources):
-                self._source_credit_rotation += count
-        for key in sources:
-            shares.setdefault(key, {'rows': 0, 'bytes': 0})
-        self._source_credit_shares = shares
+        sources = {key for key, endpoint in workers.items() if self._has_source_work(endpoint)
+                   and key not in finished and key not in self._source_done}
         self._clear_checkpoint_wait()
         self._idle = finished
         for key, endpoint in workers.items():
-            if key in finished:
-                continue
-            endpoint.send_business({'kind': 'resume', 'publishing': publishing,
-                'observation_rows': getattr(self._action, '_observation_rows', 0),
-                **self._restored_output_occupancy(endpoint._work_binding[0], self._restore_image),
-                **({'durable_peers_live': True} if getattr(self, '_durable_peers_live', False) else {}),
-                'source_credit': shares.get(key, {'rows': 0, 'bytes': 0})})
+            if key not in finished:
+                credit = self._source_window_credit(endpoint, source_count=len(sources)) if key in sources else None
+                self._resume_endpoint(endpoint, publishing=publishing, source_credit=credit)
         self._advance_parked_inputs()
 
     def _advance_parked_inputs(self):
@@ -3573,6 +3675,7 @@ class DataflowExecution:
         from ...resources.capacity import track_owned_thread
         if self._publication_future is not None or self._completed_save is not None:
             raise DataflowError('INVALID_CONTRACT', 'only one checkpoint publication may run')
+        self._seal_source_windows(self._checkpoint.sealed_source_window_usage(self._cut.cut_id))
         if self._publication_ack_summaries:
             raise DataflowError('INVALID_CONTRACT', 'An original publication still owns its ACK summaries')
         self._publication_frontiers = (*self._checkpoint_frontiers(), *self._exchange.snapshot_acks())
@@ -4223,6 +4326,12 @@ class DataflowExecution:
         store_closed = False
         if material_cleanup_complete:
             store_closed, _ = cleanup(self._store.close)
+        if (self._source_windows and cleanup_error is None and material_cleanup_complete
+                and unconfirmed_cuts_cleared and store_closed):
+            abandoned, _ = cleanup(lambda: self._source_window_authority().abandon_source_windows(
+                self._action.action_id))
+            if abandoned:
+                self._source_windows.clear()
         if store_closed:
             from ..storage.gc import collect_published_orphans
             if self._physical is None and self._state == 'succeeded':

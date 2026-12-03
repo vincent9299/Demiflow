@@ -1,7 +1,7 @@
 """One driver cut's bounded control routing on the original Worker endpoints."""
 import time
 
-from ..contracts.checkpoint_control import (checkpoint_capture_command, decode_checkpoint_captured,
+from ..contracts.checkpoint_control import (checkpoint_capture_command,
                                           decode_checkpoint_saved, decode_checkpoint_completed)
 from ..contracts.dataflow import ArtifactRef, thaw_json
 from ..contracts.dataflow_codec import artifact_reference_fields, compute_participant_id
@@ -231,14 +231,16 @@ class CaptureRound:
             raise DataflowError('FENCED', 'Checkpoint event differs from the active original capture')
         if event.kind == 'checkpoint_captured':
             if event.work_id in self.captured:
-                facts = decode_checkpoint_captured(event, bounds=e._bounds)
+                facts = e._checkpoint.observe_captured(event)
                 if (facts['output_frontier'] != self.captured[event.work_id]
                         or facts['boundary_digest'] != self.boundary_digests[event.work_id]):
                     raise DataflowError('FENCED', 'Capture changed after its original fixed frontier')
+                e._seal_captured_source_window(event, facts)
                 return
             facts = e._checkpoint.observe_captured(event)
             self.captured[event.work_id] = facts['output_frontier']
             self.boundary_digests[event.work_id] = facts['boundary_digest']
+            e._seal_captured_source_window(event, facts)
             # Both arrival orders are handled. No frontier is inferred from a
             # mutable endpoint, and zero-output producers are sent too.
             for producer_id in self.captured.keys() | self.completion_frontiers.keys():
