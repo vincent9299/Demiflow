@@ -2,6 +2,7 @@
 
 from types import SimpleNamespace
 import threading
+import tempfile
 
 import pytest
 
@@ -16,6 +17,7 @@ from demiflow.resources.contracts import ResourceError
 def private_resources(tmp_path, monkeypatch):
     monkeypatch.setenv('DEMIFLOW_RESOURCE_ROOT', str(tmp_path / 'capacity'))
     monkeypatch.delenv('DEMIFLOW_RESOURCE_ENVELOPE', raising=False)
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
 
 
 def test_entry_keeps_the_parent_grant_snapshot_without_allocating(tmp_path):
@@ -148,3 +150,109 @@ def test_failed_wait_keeps_following_the_actual_live_owner(tmp_path, monkeypatch
         run._drain_finalizer.join(5)
     assert not run._drain_finalizer.is_alive() and run._lease is None
     assert any('interrupted owner wait' in note for note in failure.value.__notes__)
+
+
+def test_finished_cleanup_thread_still_requires_its_original_result(tmp_path, monkeypatch):
+    from demiflow.execution.storage import gc
+
+    visited = []
+    monkeypatch.setattr(gc, 'finish_run_gc', lambda run: visited.append('gc'))
+    worker = threading.Thread(target=lambda: None)
+    worker.start()
+    worker.join(5)
+    def failed_result():
+        raise RuntimeError('original cleanup IO is unconfirmed')
+    with pytest.raises(RuntimeError, match='original cleanup IO is unconfirmed'):
+        with RunContext.start(tmp_path / 'run') as run:
+            run.quarantine_worker(worker, check_complete=failed_result)
+    assert visited == [] and run._lease is None
+    assert run.journal.execution_status()['status'] != 'succeeded'
+
+
+def test_successful_cleanup_result_does_not_replace_action_completion(tmp_path):
+    worker = threading.Thread(target=lambda: None)
+    worker.start()
+    worker.join(5)
+    with pytest.raises(RecoveryContractError, match='unconfirmed actions'):
+        with RunContext.start(tmp_path / 'run') as run:
+            with run.action({'kind': 'run'}):
+                pass
+            run.quarantine_worker(worker, check_complete=lambda: None)
+    assert run.journal.execution_status()['status'] == 'failed'
+
+
+def test_local_entry_defaults_belong_to_the_implicit_run_ceiling():
+    from demiflow.execution.pipeline.local_kernel import local_execution
+    from demiflow.execution.pipeline.run_context import current_run
+    from demiflow.planning.dataflow_policy import execution_limits
+
+    with local_execution(worker_mode='thread') as session:
+        run = current_run()
+        assert session._executor.execution_config == run.execution
+        assert run.execution.batch_rows == execution_limits()['batch_rows']
+        assert run.limits['batch_rows'] == execution_limits()['batch_rows']
+    with pytest.raises(ValueError, match='batch_rows exceeds'):
+        with local_execution(worker_mode='thread', batch_rows=execution_limits()['batch_rows'] + 1):
+            pytest.fail('Implicit entry enlarged the run ceiling')
+
+
+def test_implicit_scope_borrows_the_selected_canonical_port_without_closing_it(tmp_path, monkeypatch):
+    from demiflow.data.execution_contract import _use_executor
+    from demiflow.execution.executors.local import LocalDatasetExecutor
+    from demiflow.execution.pipeline.run_context import execution_scope
+
+    executor = LocalDatasetExecutor(workers=1, resource_root=tmp_path)
+    closed = []
+    close = executor.close
+    monkeypatch.setattr(executor, 'close', lambda: (closed.append(None), close()))
+    try:
+        with _use_executor(executor), execution_scope() as run:
+            assert run.default_executor is executor
+            assert run.execution == executor.execution_config
+            assert executor.execution_binding == run.execution_binding
+            with execution_scope() as nested:
+                assert nested is run and len(run._executor_borrows) == 1
+        assert executor.execution_binding is None and closed == []
+    finally:
+        close()
+
+
+def test_deferred_exit_retains_the_borrow_until_the_live_owner_finishes(tmp_path):
+    from demiflow.data.execution_contract import _use_executor
+    from demiflow.execution.executors.local import LocalDatasetExecutor
+
+    release = threading.Event()
+    worker = threading.Thread(target=release.wait)
+    executor = LocalDatasetExecutor(workers=1, resource_root=tmp_path)
+    worker.start()
+    try:
+        with _use_executor(executor), pytest.raises(RecoveryContractError, match='isolated while draining'):
+            with RunContext.start(tmp_path / 'run', execution=executor.execution_config) as run:
+                run.quarantine_worker(worker)
+        assert executor.execution_binding == run.execution_binding
+    finally:
+        release.set()
+        worker.join(5)
+        run._drain_finalizer.join(5)
+        executor.close()
+    assert executor.execution_binding is None
+
+
+def test_request_state_is_lazy_shared_and_closed_against_new_borrowing(tmp_path):
+    from dataclasses import replace
+    from demiflow.execution.contracts.request_shares import (
+        QuotaLimit, RequestPolicyDeclaration, RequestResourceDeclaration,
+    )
+    from demiflow.execution.pipeline.execution_config import ExecutionConfig
+
+    config = ExecutionConfig(request_policies={'policy': RequestPolicyDeclaration()},
+        request_resources={'target': RequestResourceDeclaration('target', 'service',
+            limit=QuotaLimit(1), origins=('https://native.example',))})
+    with RunContext.start(tmp_path / 'run', execution=config) as run:
+        assert run._request_shares is None
+        smaller = replace(run._run_control_bounds, max_nodes=1)
+        state = run.get_request_shares(bounds=smaller)
+        assert state is run.get_request_shares(bounds=run._run_control_bounds)
+        assert not hasattr(run, 'request_shares')
+    with pytest.raises(RecoveryContractError):
+        run.get_request_shares(bounds=smaller)

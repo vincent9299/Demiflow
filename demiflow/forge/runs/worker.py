@@ -58,7 +58,7 @@ def _execute(root, run_id, run, attempt=None):
     from demiflow.forge.platform_worker import bind_parent
     from demiflow.execution.host.control import RunJournal
     from demiflow.execution.host.control import NativeExecution
-    from demiflow.execution.host.control import local_execution
+    from demiflow.execution.host.control import ExecutionConfig
     from demiflow.execution.host.control import RunContext
 
     bind_parent()
@@ -126,7 +126,7 @@ def _execute(root, run_id, run, attempt=None):
             filename = getattr(loaded, '__file__', None)
             if filename and (Path(filename).is_relative_to(source) or Path(filename) in shared_paths):
                 cloudpickle.register_pickle_by_value(loaded)
-        limits = runs.remaining_limits(manifest['limits'], value['state'])
+        runs.remaining_limits(manifest['limits'], value['state'])
         work.mkdir(parents=True, exist_ok=True)
         def record(action_id, kind, fact):
             run.action_event(action_id, kind, fact)
@@ -141,13 +141,18 @@ def _execute(root, run_id, run, attempt=None):
             targets=report['binding']['targets'], report_digest=manifest['report_digest'])
         from demiflow.forge.pipeline_policy import native_limits
         from demiflow.forge.runs.storage import _resource_domain
-        # Use the unified bounded host default; the manifest still owns all resource ceilings.
+        # Preserve the full admitted identity across attempts. Remaining time is
+        # still checked by the original run/host lifecycle, never resealed as a
+        # smaller configuration on each resume.
+        execution = ExecutionConfig(
+            worker_mode=(manifest.get('native_execution') or {}).get('worker_mode', 'thread'),
+            workers=4, partitions=1, batch_rows=manifest['limits']['batch_rows'],
+            memory_bytes=manifest['limits']['memory_bytes'],
+            native_resources=native_limits(manifest['limits']), resource_root=source,
+            diagnostics_root=target / 'diagnostics', block_size=manifest['limits']['batch_rows'])
         with _resource_domain(run, manifest), RunContext.attach(run, entry_identity=manifest.get('source_digest'), training_project_root=root,
-                limits=manifest['limits'], explicit_limits=manifest.get('limits_explicit'), check_stop=check_stop), local_execution(
-                worker_mode=(manifest.get('native_execution') or {}).get('worker_mode', 'thread'), partitions=1,
-                batch_rows=limits['batch_rows'], memory_bytes=limits['memory_bytes'],
-                inherited_native_resources=native_limits(limits), resource_root=source,
-                diagnostics_root=target / 'diagnostics', block_size=limits['batch_rows']):
+                limits=manifest['limits'], explicit_limits=manifest.get('limits_explicit'),
+                check_stop=check_stop, execution=execution):
             with context.bind_context():
                 entry(**report['binding']['arguments'])
         errors = runs.register_results(root, run_id, attempt=attempt)

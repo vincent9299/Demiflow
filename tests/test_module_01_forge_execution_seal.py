@@ -48,3 +48,28 @@ def test_required_seal_corruption_is_not_replaced_by_an_intact_report(root):
     with pytest.raises(ForgeError, match='execution seal'):
         runs.verify_seal(target, value['manifest'], environment=False)
     assert runs.show(root, original['run_id'])['status'] == 'prepared'
+
+
+def test_attached_native_limits_inherit_only_the_exact_sealed_host_slice(root):
+    from demiflow.execution.pipeline.execution_config import ExecutionConfig
+    from demiflow.execution.pipeline.run_context import RunContext
+    from demiflow.forge.pipeline_policy import native_limits
+
+    original = prepared(root)
+    journal = runs.journal(root, original['run_id'])
+    admitted = original['limits']
+    native = native_limits(admitted)
+    inherited = RunContext.attach(journal, limits=admitted,
+                                  execution=ExecutionConfig(native_resources=native))
+    assert inherited.native_resources_inherited is True
+    with pytest.raises(AttributeError):
+        inherited.native_resources_inherited = False
+    tightened = RunContext.attach(journal, limits=admitted,
+        execution=ExecutionConfig(native_resources={**native, 'batch_rows': 1}))
+    assert tightened.native_resources_inherited is False
+    changed_ceiling = RunContext.attach(journal, limits={**admitted, 'max_requests': 1},
+                                       execution=ExecutionConfig(native_resources=native))
+    assert changed_ceiling.native_resources_inherited is False
+    ordinary = RunContext.start(root / 'ordinary', limits=admitted,
+                                execution=ExecutionConfig(native_resources=native))
+    assert ordinary.native_resources_inherited is False
