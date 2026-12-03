@@ -157,14 +157,19 @@ def _partitioned_key_work(node):
 
 def _replica_bounds(node, partitions: int, policy: RuntimePolicy) -> tuple[int, int, int]:
     kernel = node.kernel
+    independent = node.kind != 'source' and _independent_row_work(node)
     if node.kind != 'source':
-        if not (_independent_row_work(node) or _partitioned_key_work(node)):
+        if not (independent or _partitioned_key_work(node)):
             return 1, 1, 1
     elif kernel.state != 'none' or kernel.effect != 'pure' or _is_multi_input(node):
         return 1, 1, 1
-    ceiling = max(1, min(partitions, policy.max_replicas,
-                         policy.max_active_workers or policy.max_replicas))
-    return 1, ceiling, ceiling
+    ceiling = max(1, min(policy.max_replicas, policy.max_active_workers or policy.max_replicas))
+    if not independent:
+        ceiling = min(partitions, ceiling)
+    # Independent row work can later admit several chunks of one partition.
+    # This is only a candidate ceiling. Whole work starts at most P instances;
+    # its final binding below removes the unused chunk ceiling.
+    return 1, min(partitions, ceiling), ceiling
 
 
 def partition_stages(
@@ -588,9 +593,13 @@ def _seal_whole_replica_targets(stages, residency, *, source_snapshots=()):
         if len(group) > 1:
             targets.update((stage.stage_id, _resident_replicas(stage, group, source_widths=source_widths))
                            for stage in group)
-    return tuple(replace(stage, replica_target=targets[stage.stage_id])
-                 if stage.stage_id in targets and stage.replica_target != targets[stage.stage_id]
-                 else stage for stage in stages)
+    result = []
+    for stage in stages:
+        target = targets.get(stage.stage_id, stage.replica_target)
+        maximum = min(stage.replica_max, len(stage.partitions))
+        result.append(replace(stage, replica_target=target, replica_max=maximum)
+                      if (stage.replica_target, stage.replica_max) != (target, maximum) else stage)
+    return tuple(result)
 
 
 def _prove_host_groups(ordered_components, *, hosts, source_domains, transport_groups=None, chunk_stages=(),
