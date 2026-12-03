@@ -66,6 +66,30 @@ def execute_probe(request, *, root, store_id, host_id, deadline, limits=None):
             elif kind == 'host_write':
                 from ..storage.staging import execute_host_write_probe
                 result = execute_host_write_probe(store, payload, host_id=host_id, deadline=deadline)
+            elif kind == 'external_read':
+                from demiflow.objects import LocalObjectStore, ObjectRef, inspect_local_content
+                from .store_capabilities import external_content_namespace
+                if (type(payload) is not dict or set(payload) != {'provider', 'store_identity', 'challenge_ref'}
+                        or payload['provider'] != 'local_sha256_v1' or type(payload['challenge_ref']) is not dict
+                        or set(payload['challenge_ref']) != {'uri', 'sha256'}):
+                    raise DataflowError('INVALID_CONTRACT', 'External host probe has no closed original challenge')
+                with store.file_slots(6):
+                    namespace = external_content_namespace(payload['store_identity'], deadline=deadline)
+                    original = payload['store_identity']
+                    external = LocalObjectStore(original['directory'], read_domain=original['read_domain'],
+                        domain_id=original['domain_id'], store_id=original['store_id'])
+                    if LocalObjectStore.recovery_identity(external) != original:
+                        raise DataflowError('FENCED', 'External probe cannot relocate its sealed root')
+                    try:
+                        challenge = ObjectRef(**payload['challenge_ref'])
+                        observed = inspect_local_content(external, challenge, expected_size=32,
+                                                         check_stop=lambda: remaining(deadline))
+                    except (TypeError, ValueError) as error:
+                        raise DataflowError('CORRUPT_ARTIFACT', 'External challenge failed actual full inspection') from error
+                    if (observed['size_bytes'] != 32
+                            or external_content_namespace(original, deadline=deadline) != namespace):
+                        raise DataflowError('FENCED', 'External challenge root changed during inspection')
+                result = dict(namespace_digest=namespace, challenge_digest=challenge.sha256)
             elif kind == 'lock':
                 if type(payload) is not dict or set(payload) != {'artifact', 'exclusive', 'root_v2', 'object_version'}:
                     raise DataflowError('INVALID_CONTRACT', 'Host lock probe shape differs')

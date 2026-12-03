@@ -54,7 +54,7 @@ from .request_shares import (QuotaGrant, ShareWait, RequestIdentity, RequestShar
     RequestResourceDeclaration, RequestPolicyDeclaration, RequestBindings)
 
 WIRE_SCHEMA = "demiflow.runtime_wire.v3"
-_WIRE_VERSIONS = {f"demiflow.runtime_wire.v{version}": version for version in range(3, 8)}
+_WIRE_VERSIONS = {f"demiflow.runtime_wire.v{version}": version for version in range(3, 9)}
 
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _IDENT = re.compile(r"[A-Za-z0-9_.:\-]{1,128}\Z")
@@ -892,6 +892,10 @@ def _wire_fields(type_name, payload, *, wire_schema=None, _history=False):
         return tuple((name, ('lit', 'demiflow.dataflow_event.v5') if name == 'schema'
                       else _e(CHUNK_EVENT_KINDS) if name == 'kind' else spec)
                      for name, spec in original) + (('work_id', _S), ('assignment_epoch', _i(1, maximum=CONTROL_INT_MAX)))
+    if type_name == 'WorkerEvent' and payload.get('schema') == 'demiflow.dataflow_event.v6':
+        return tuple((name, ('lit', 'demiflow.dataflow_event.v6') if name == 'schema'
+                      else ('lit', 'checkpoint_completed') if name == 'kind' else spec)
+                     for name, spec in original) + (('work_id', _S), ('assignment_epoch', _i(1, maximum=CONTROL_INT_MAX)))
     if type_name == 'HostDescriptor':
         domains = ((('source_domains', _STRS), ('online_reclamation_domains', _STRS))
                    if 'source_domains' in payload or 'online_reclamation_domains' in payload else ())
@@ -978,6 +982,8 @@ def _wire_fields(type_name, payload, *, wire_schema=None, _history=False):
 
 
 def _frame_schema(type_name, payload):
+    if type_name == 'WorkerEvent' and payload.get('schema') == 'demiflow.dataflow_event.v6':
+        return 'demiflow.runtime_wire.v8'
     if type_name == 'WorkerAssignment' and payload.get('schema') == 'demiflow.dataflow_assignment.v10':
         return 'demiflow.runtime_wire.v7'
     if type_name in _SHARE_WIRE_TYPES:
@@ -1260,7 +1266,7 @@ def _cross_workerevent(p):
         return
     from .checkpoint_control import validate_checkpoint_event_shape
     validate_checkpoint_event_shape(p['kind'], p['payload'], work_id=p.get('work_id'),
-                                    assignment_epoch=p.get('assignment_epoch'))
+                                    assignment_epoch=p.get('assignment_epoch'), event_schema=p['schema'])
     if (p["payload"] is not None) == (p["payload_ref"] is not None):
         raise _err("WorkerEvent payload must have exactly one of payload/payload_ref")
     from .transport import validate_event_transport
@@ -2475,6 +2481,8 @@ def encode_wire(value: object, *, type_name: str, bounds: Bounds) -> bytes:
 def _frame_payload(frame, type_name):
     if type(frame) is not dict or set(frame) != {"schema", "type", "payload"}:
         raise _err("wire frame must have closed schema/type/payload")
+    if type(frame['payload']) is not dict:
+        raise _err('wire payload must be a closed object')
     if type(frame["schema"]) is not str or frame["schema"] != _frame_schema(type_name, frame["payload"]):
         raise _err("unsupported wire schema")
     if type(frame["type"]) is not str or frame["type"] != type_name:

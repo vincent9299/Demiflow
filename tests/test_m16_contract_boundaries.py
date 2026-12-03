@@ -854,3 +854,69 @@ def test_execution_slots_shape_never_invokes_dynamic_port_hooks():
     for value in (False, object(), Dynamic()):
         with pytest.raises(d.DataflowError, match='declared callable ports'):
             make('RuntimeServices', execution_slots=value)
+
+
+def test_chunk_representation_uses_original_union_and_mode_without_new_byte_authority():
+    from demiflow.execution.contracts.chunk_work import validate_chunk_representation, validate_chunk_work
+    from test_chunk_contract import chunk, policy, work
+    from test_transport_contracts import peer
+    original_bounds = bounds(max_spill_bytes=4096)
+    memory = policy(max_input_bytes=1024)
+    saved = chunk(encoded_bytes=2048)
+    # Saved memory frame bytes have their own original descriptor ceiling;
+    # actual candidate P and decoded logical source totals remain owner checks.
+    validate_chunk_representation(saved, policy=memory, bounds=original_bounds)
+    assert saved.schema == 'demiflow.work_chunk.v1'
+    assert 'source_encoded_bytes' not in saved.__dataclass_fields__
+    with pytest.raises(d.DataflowError, match='descriptor ceiling'):
+        validate_chunk_representation(saved, policy=memory, bounds=bounds(max_spill_bytes=1024))
+    durable = replace(memory, handoff_mode='durable_incremental', max_chunk_spill_bytes=4096)
+    with pytest.raises(d.DataflowError, match='descriptor ceiling'):
+        validate_chunk_representation(saved, policy=durable, bounds=original_bounds)
+    live_ref = d.TransferBlock('demiflow.transfer_block.v1', 'c' * 64, saved.row_count,
+        saved.encoded_bytes, None, peer(None, format='record_frames'))
+    live = replace(saved, input_ref=live_ref)
+    with pytest.raises(d.DataflowError, match='descriptor ceiling'):
+        validate_chunk_representation(live, policy=memory, bounds=original_bounds)
+    with pytest.raises(d.DataflowError, match='handoff mode'):
+        validate_chunk_representation(live, policy=durable, bounds=original_bounds)
+    with pytest.raises(d.DataflowError, match='original Bounds'):
+        validate_chunk_representation(saved, policy=memory, bounds=None)
+    logical_work = replace(work(saved), source_split_ids=())
+    stage = make('StageSpec', stage_id=logical_work.stage_id,
+        partitions=(logical_work.partition_id,), occurrences=memory.occurrences)
+    assert validate_chunk_work(logical_work, action_id='action-1', plan_revision=0,
+        stages=(stage,), splits=(), policies={memory.domain_id: memory}, bounds=original_bounds) is memory
+
+
+def test_memory_completed_capture_has_explicit_version_and_original_digest_only(monkeypatch):
+    from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_completed
+    payload = dict(cut_id='a' * 64, capture_id='b' * 64, completion_digest='c' * 64)
+    event = make('WorkerEvent', schema='demiflow.dataflow_event.v6', kind='checkpoint_completed',
+        work_id='d' * 64, assignment_epoch=2, payload_ref=None, payload=payload)
+    assert decode_checkpoint_completed(event, bounds=bounds()) == payload['completion_digest']
+    raw = wire.encode_wire(event, type_name='WorkerEvent', bounds=bounds())
+    frame = json.loads(raw)
+    assert frame['schema'] == 'demiflow.runtime_wire.v8'
+    assert wire.decode_wire(raw, type_name='WorkerEvent', bounds=bounds()) == event
+    for malformed in (None, False, [], 'payload'):
+        with pytest.raises(d.DataflowError, match='payload must be a closed object'):
+            wire.decode_wire_document(dict(frame, payload=malformed), type_name='WorkerEvent', bounds=bounds())
+    for older in ('demiflow.runtime_wire.v7', 'demiflow.runtime_wire.v6', 'demiflow.runtime_wire.v5'):
+        with pytest.raises(d.DataflowError):
+            wire.decode_wire_document(dict(frame, schema=older), type_name='WorkerEvent', bounds=bounds())
+    for changes in (dict(schema='demiflow.dataflow_event.v4'), dict(kind='checkpoint_saved'),
+                    dict(work_id=None), dict(assignment_epoch=0), dict(payload=dict(payload, completion_ref={})),
+                    dict(payload=dict(payload, completion_digest='not-a-digest'))):
+        with pytest.raises(d.DataflowError):
+            replace(event, **changes)
+    old_ref = make('ArtifactRef', media_type=d.WORK_COMPLETION_MEDIA)
+    old = replace(event, schema='demiflow.dataflow_event.v4',
+        payload=dict(cut_id=payload['cut_id'], capture_id=payload['capture_id'],
+                     completion_ref=wire.artifact_reference_fields(old_ref)))
+    assert decode_checkpoint_completed(old, bounds=bounds()) == old_ref
+    assert json.loads(wire.encode_wire(old, type_name='WorkerEvent', bounds=bounds()))['schema'] == 'demiflow.runtime_wire.v5'
+    def no_construct(*args, **kwargs):
+        raise AssertionError('validation reconstructed a completion or event')
+    monkeypatch.setattr(wire, '_construct_payload', no_construct)
+    wire.validate_dataflow_record(frame['payload'], type_name='WorkerEvent', bounds=bounds())

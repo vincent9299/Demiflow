@@ -261,6 +261,7 @@ def _bind_tree():
 # Fake store / services / record helpers (test domain).
 # ---------------------------------------------------------------------------
 class FakeStore:
+    store_id = 'fake'
     def file_window(self, *, maximum):
         from demiflow.execution.contracts.dataflow import ArtifactFileWindow
         return ArtifactFileWindow(maximum, 0, 0, 0)
@@ -313,7 +314,7 @@ class FakeStore:
         self.objects[key] = data
         return ArtifactRef(digest, len(data), "fake", key, media_type)
 
-    def read(self, ref, *, max_bytes):
+    def read(self, ref, *, max_bytes, chunk_bytes=None):
         data = self.objects[ref.key]
         if hashlib.sha256(data).hexdigest() != ref.digest:
             raise DataflowError("CORRUPT_ARTIFACT", "digest mismatch")
@@ -915,8 +916,13 @@ def test_k022():
     for i in range(50):
         list(jk.push("input", rec({"g": "x", "v": i}, sequence=i)))
     jk._ports["input"]._flush()
-    refs = list(jk._ports["input"]._refs)
+    port = jk._ports['input']
+    held = next(port.records())
+    assert all(type(segment) is tuple for segment in port._refs)
+    assert not svc2.store.objects
     jk.close()
-    assert all(not svc2.store.inspect(r) for r in refs)
+    assert not port._refs and not port._pending and port._holding.rows == 0
+    assert held.inline['v'] == 0  # Closing this port cannot close another view.
+    assert not svc2.store.objects
 # Integrated lanes use the one production error vocabulary.
 from demiflow.execution.contracts.dataflow_errors import DataflowError

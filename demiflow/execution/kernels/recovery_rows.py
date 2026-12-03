@@ -31,12 +31,19 @@ class RecoveryRows:
     def __init__(self, kernel):
         from .operator import _SpoolPort, _segment_rows
         self.kernel = kernel
-        self.inputs = _SpoolPort('actor-recovery-inputs', kernel._services, _segment_rows(kernel._services))
+        self.inputs = _SpoolPort('actor-recovery-inputs', kernel._recovery_services, _segment_rows(kernel._services),
+            memory_bytes=kernel._finite_windows['recovery_input_bytes'], allow_spill=False)
         # A callback's output is staged before publishing its prefix. One-row
         # output segments keep it inside the original input+output windows.
-        self.outputs = _SpoolPort('actor-recovery-outputs', kernel._services, 1)
+        self.outputs = self._new_outputs()
         self.input_cursor = self.output_cursor = 0
         self.prepared = self.finalized = False
+
+    def _new_outputs(self):
+        from .operator import _SpoolPort
+        kernel = self.kernel
+        return _SpoolPort('actor-recovery-outputs', kernel._recovery_services, 1,
+            memory_bytes=kernel._finite_windows['recovery_output_bytes'], allow_spill=False)
 
     def _put_output(self, record):
         bounds = self.kernel._services.bounds
@@ -98,8 +105,7 @@ class RecoveryRows:
                 self.output_cursor += 1
                 yield from kernel._emit(iter((record,)))
             self.outputs.release()
-            from .operator import _SpoolPort
-            self.outputs = _SpoolPort('actor-recovery-outputs', kernel._services, 1)
+            self.outputs = self._new_outputs()
             self.output_cursor = 0
             if self.finalized:
                 return

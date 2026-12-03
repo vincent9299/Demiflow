@@ -144,9 +144,12 @@ def original_job_resources(run, scope_id):
                         ManagedProcessUnit(units), device_pool=devices), state)
 
 def driver_hosts(action: "RunAction", policy: RuntimePolicy, store: RunArtifactStore,
-                  bounds: Bounds, *, provider=None, deadline_ms) -> tuple[HostDescriptor, ...]:
+                  bounds: Bounds, *, provider=None, deadline_ms,
+                  read_domain_proof, record_domain_proof) -> tuple[HostDescriptor, ...]:
     if type(deadline_ms) is not int or deadline_ms <= 0:
         raise DataflowError('DEADLINE_EXCEEDED', 'Host preparation has no remaining deadline')
+    if not callable(read_domain_proof) or not callable(record_domain_proof):
+        raise DataflowError('INVALID_CONTRACT', 'Host preparation requires original domain fact callbacks')
     deadline = time.monotonic() + deadline_ms / 1000
     run = action.context
     from demiflow.execution.seal.program_identity import platform_identity
@@ -173,10 +176,10 @@ def driver_hosts(action: "RunAction", policy: RuntimePolicy, store: RunArtifactS
     else:
         raise DataflowError("INVALID_CONTRACT", "unsupported provider: " + str(policy.provider))
     from dataclasses import replace
-    import secrets
-    challenge_bytes = secrets.token_bytes(32)
-    challenge = store.put(iter([challenge_bytes]), max_bytes=len(challenge_bytes),
-                          media_type="application/octet-stream")
+    if (not hosts or len(hosts) > bounds.max_partitions
+            or any(type(host) is not HostDescriptor for host in hosts)
+            or len({host.host_id for host in hosts}) != len(hosts)):
+        raise DataflowError('INVALID_CONTRACT', 'Prepared hosts exceed original unique membership bounds')
     verified = []
     for host in hosts:
         if host.provider == 'ray_core':
@@ -190,14 +193,65 @@ def driver_hosts(action: "RunAction", policy: RuntimePolicy, store: RunArtifactS
                     or any(char not in '0123456789abcdef' for char in value['runtime_revision'])):
                 raise DataflowError('CODE_MISMATCH', 'Ray host has no observed installed runtime revision')
             host = replace(host, runtime_revision=value['runtime_revision'])
+        remaining(deadline)
+        original = read_domain_proof(host)
+        remaining(deadline)
+        challenge, prior = _original_domain_challenge(host, original, store=store,
+                                                      bounds=bounds, deadline=deadline)
         proof = verify_host_domain(host, store=store, challenge=challenge, bounds=bounds,
                                    deadline=deadline, provider=provider)
         from .shared_capability import observe_host_shared_memory
         shared = observe_host_shared_memory(host, store=store, bounds=bounds,
                                            deadline=deadline, provider=provider)
-        verified.append(replace(host, shared_memory=shared,
-            online_reclamation_domains=(store.store_id,) if proof.online_reclamation else ()))
+        if prior is not None and prior != proof:
+            raise DataflowError('FENCED', 'Observed host domain differs from its immutable original proof')
+        host = replace(host, shared_memory=shared,
+            online_reclamation_domains=(store.store_id,) if proof.online_reclamation else ())
+        remaining(deadline)
+        recorded = record_domain_proof(host, challenge, proof)
+        remaining(deadline)
+        if recorded is not None:
+            raise DataflowError('INVALID_CONTRACT', 'Original domain recorder returned another authority')
+        store._preparing_host_challenges.pop(host.host_id, None)
+        verified.append(host)
     return tuple(verified)
+
+
+def _original_domain_challenge(host, original, *, store, bounds, deadline):
+    """Keep an unrecorded challenge through retries; reuse durable original facts."""
+    import secrets
+    from .domain_probe import remaining
+    from ..storage.lease import protocol_identity
+    from ..contracts.dataflow import ArtifactRef
+    remaining(deadline)
+    pending = getattr(store, '_preparing_host_challenges', None)
+    if pending is None:
+        store._preparing_host_challenges = pending = {}
+    prior = None
+    challenge = pending.get(host.host_id)
+    if original is not None:
+        if (type(original) is not tuple or len(original) != 2
+                or type(original[0]) is not ArtifactRef or type(original[1]) is not DomainProof):
+            raise DataflowError('INVALID_CONTRACT', 'Original host domain fact requires its closed typed pair')
+        saved, prior = original
+        with store.file_slots(1):
+            namespace = identity([store.store_id, list(protocol_identity(store.root) or ())])
+        if (saved.store_id != store.store_id or saved.key != saved.digest or saved.size_bytes != 32
+                or saved.media_type != 'application/octet-stream'
+                or prior.host_id != host.host_id or prior.store_id != store.store_id
+                or prior.challenge_digest != saved.digest or prior.namespace_digest != namespace
+                or not prior.durable or challenge is not None and challenge != saved):
+            raise DataflowError('FENCED', 'Original host domain fact differs from its host, root or challenge')
+        challenge = saved
+    if host.host_id not in pending and len(pending) >= bounds.max_partitions:
+        raise DataflowError('BUDGET_EXCEEDED', 'Original host challenges exceed preparation membership')
+    if challenge is None:
+        remaining(deadline)
+        challenge = store.put(iter([secrets.token_bytes(32)]), max_bytes=32,
+                              media_type='application/octet-stream')
+    pending[host.host_id] = challenge
+    remaining(deadline)
+    return challenge, prior
 
 def _ray_nodes(*, deadline, bounds):
     """Observe Core's node inventory with one bounded original GCS request."""
@@ -442,7 +496,36 @@ def verify_host_domain(host, *, store, challenge, bounds, deadline=None, deadlin
     return proof
 
 
-from .store_capabilities import store_reclamation_binding
+from .store_capabilities import store_reclamation_binding, external_content_namespace
+
+
+def verify_external_content_domain(host, *, declaration, challenge_ref, store, bounds, deadline, provider=None):
+    """Observe the sealed persistent provider using its original immutable nonce."""
+    from dataclasses import asdict
+    from demiflow.objects import ObjectRef, validate_external_content_declaration
+    from .domain_probe import invoke_probe, request, remaining
+    if type(challenge_ref) is not ObjectRef:
+        raise DataflowError('INVALID_CONTRACT', 'External proof requires its original ObjectRef challenge')
+    try:
+        original = validate_external_content_declaration(declaration)
+    except (TypeError, ValueError) as error:
+        raise DataflowError('INVALID_CONTRACT', 'External proof requires its sealed provider declaration') from error
+    remaining(deadline)
+    with store.file_slots(3):
+        namespace = external_content_namespace(original['store_identity'], deadline=deadline)
+    payload = dict(provider=original['provider'], store_identity=dict(original['store_identity']),
+                   challenge_ref=asdict(challenge_ref))
+    observed = invoke_probe(host, request('external_read', payload, bounds), store=store,
+                            bounds=bounds, deadline=deadline, provider=provider)
+    if (observed.get('complete') is not True or observed.get('result') != {
+            'namespace_digest': namespace, 'challenge_digest': challenge_ref.sha256}):
+        raise DataflowError('RESOURCE_INFEASIBLE', 'Host could not prove the original external content domain')
+    with store.file_slots(3):
+        if external_content_namespace(original['store_identity'], deadline=deadline) != namespace:
+            raise DataflowError('FENCED', 'Driver external root changed during its host proof')
+    remaining(deadline)
+    return DomainProof(host_id=host.host_id, store_id=original['store_identity']['store_id'],
+        challenge_digest=challenge_ref.sha256, namespace_digest=namespace, durable=True)
 
 
 def resolve_data_location(ref: "ArtifactRef", *, host: "HostDescriptor", store: "ArtifactStore") -> DataLocation:

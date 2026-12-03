@@ -6,7 +6,7 @@ real compiler. Nothing is executed: no source is read, no actor is started.
 
 Two families:
 
-* ``CASES`` build an ``ActionRequest`` directly, with fixed bounds, a fixed
+* ``CASES`` build a passive ``CompileAction`` directly, with fixed bounds, a fixed
   action identity and, where a case says so, a stand-in executor (the three
   attributes the compiler reads for defaults) or a stand-in report context (the
   three mappings the compiler reads). They do not depend on the machine.
@@ -747,31 +747,31 @@ def _refusal(exc):
 
 def lower_case(name, context):
     """Build and lower one direct case; returns (compiled, bounds, source, plan) or raises the refusal."""
-    from demiflow.execution.pipeline import checked
-    from demiflow.execution.contracts.dataflow import ActionRequest
+    from demiflow.execution.compiler_support.dataflow_compile_inputs import (
+        CompileAction, CompileDefaults, CompileInputs, ReportBindings,
+    )
     from demiflow.execution.executors.dataflow_api import action_execution_inputs
     from demiflow.planning.dataflow_compile import lower_action
-    token = None
-    try:
-        built = CASES[name](context)
-        dataset = built.get('dataset')
-        source = built['source'] if dataset is None else dataset._source
-        plan = built['plan'] if dataset is None else dataset._plan
-        limits = BOUNDS[built.get('bounds', 'default')]()
-        action_id = 'corpus-' + name.replace('/', '-').replace('@', '-')
-        from demiflow.planning.dataflow_policy import execution_limits
-        context_limits = type('ActionContext', (), {'limits': execution_limits({})})()
-        action = type('Action', (), {'action_id': action_id, 'context': context_limits})()
-        executor = EXECUTORS[built['executor']]() if built.get('executor') is not None else None
-        request = ActionRequest(kind=built['kind'], source=source, plan=plan, arguments=built['arguments'],
-                                sink=built.get('sink'), programs=tuple(built.get('programs', ())), provider='local',
-                                action=action, execution=action_execution_inputs(executor))
-        if built.get('report'):
-            token = checked._CURRENT.set(report_for(source, plan, action_id, terminal=built.get('report_terminal', True)))
-        return lower_action(request, bounds=limits), limits, source, plan
-    finally:
-        if token is not None:
-            checked._CURRENT.reset(token)
+    from demiflow.planning.dataflow_policy import DEFAULT_LIMITS
+    built = CASES[name](context)
+    dataset = built.get('dataset')
+    source = built['source'] if dataset is None else dataset._source
+    plan = built['plan'] if dataset is None else dataset._plan
+    limits = BOUNDS[built.get('bounds', 'default')]()
+    action_id = 'corpus-' + name.replace('/', '-').replace('@', '-')
+    executor = EXECUTORS[built['executor']]() if built.get('executor') is not None else None
+    execution = action_execution_inputs(executor)
+    request = CompileAction(kind=built['kind'], source=source, plan=plan,
+                            arguments=built['arguments'], action_id=action_id)
+    report = (ReportBindings(report_for(source, plan, action_id, terminal=built.get('report_terminal', True)))
+              if built.get('report') else None)
+    batch_limit = (execution.limits or DEFAULT_LIMITS)['batch_rows']
+    inputs = CompileInputs(defaults=CompileDefaults(batch_rows=execution.batch_rows,
+        block_size=execution.block_size, partitions=execution.partitions), report=report,
+        explicit_limits=execution.explicit_limits,
+        aggregate_batch_rows=min(batch_limit, execution.batch_rows or batch_limit,
+                                 execution.block_size or batch_limit))
+    return lower_action(request, bounds=limits, inputs=inputs), limits, source, plan
 
 
 def compile_case(name, context, raw=None):

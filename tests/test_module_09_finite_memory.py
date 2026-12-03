@@ -33,3 +33,144 @@ def test_finite_window_rejects_unusable_or_non_original_grant_before_allocation(
             finite_spool_windows(spec, bounds=bounds, memory_bytes=value)
     with pytest.raises(DataflowError, match='RESOURCE_INFEASIBLE'):
         finite_spool_windows(spec, bounds=bounds, memory_bytes=2)
+
+
+def memory_port(*, memory=1024 * 1024, spill=False, segment_rows=2):
+    from test_runtime_v3_k import services
+    from demiflow.execution.kernels.operator import _SpoolPort
+    service = services(bounds=replace(resolve_runtime_policy({}, {}, provider='local')[1],
+                                     max_resident_bytes=8 * 1024 * 1024))
+    return _SpoolPort('main', service, segment_rows, memory_bytes=memory, allow_spill=spill)
+
+
+def test_memory_takeover_and_eoi_keep_original_records_without_encoding_or_io(monkeypatch):
+    from test_runtime_v3_k import rec
+    from demiflow.execution.contracts import state_codec
+    port = memory_port()
+    values = [rec({'value': index}, sequence=index) for index in range(5)]
+    monkeypatch.setattr(state_codec, 'record_fragment', lambda *a, **k: pytest.fail('memory path encoded'))
+    monkeypatch.setattr(port._services.store, 'put', lambda *a, **k: pytest.fail('memory path wrote'))
+    for value in values:
+        port.push(value)
+    assert port.count == 5 and port._bytes == 0 and not port.eoi
+    port.finish()
+    assert port.eoi and not port._pending and len(port._refs) == 3
+    assert all(actual is original for actual, original in zip(port.records(), values))
+    with pytest.raises(DataflowError, match='spill permission'):
+        port._flush(persist=True)
+
+
+def test_memory_snapshot_is_independent_and_invalid_restore_is_transactional(monkeypatch):
+    from test_runtime_v3_k import rec
+    port = memory_port()
+    values = [rec({'value': index}, sequence=index) for index in range(3)]
+    for value in values:
+        port.push(value)
+    before = list(port._refs), list(port._pending), port.retained_resident_bytes
+    monkeypatch.setattr(port._services.store, 'put', lambda *a, **k: pytest.fail('snapshot wrote'))
+    snap = port.snapshot()
+    assert (port._refs, port._pending, port.retained_resident_bytes) == before
+    assert snap['pending'][0] == values[-1] and snap['pending'][0] is not values[-1]
+    restored = memory_port()
+    for broken in ({**snap, 'eoi': 1}, {**snap, 'count': 9}, {**snap, 'bytes': 1},
+                   {**snap, 'foreign': 0}):
+        with pytest.raises(DataflowError):
+            restored.restore(broken)
+        assert restored.count == 0 and not restored._refs and not restored._pending
+    restored.restore(snap)
+    assert list(restored.records()) == values
+    restored.finish()
+    assert list(restored.records()) == values
+
+
+def test_memory_overflow_does_not_take_over_the_rejected_row():
+    from test_runtime_v3_k import rec
+    port = memory_port(memory=10000)
+    admitted = []
+    for index in range(100):
+        value = rec({'body': 'x' * 1000}, sequence=index)
+        try:
+            port.push(value)
+        except DataflowError as error:
+            assert error.code == 'BUDGET_EXCEEDED'
+            break
+        admitted.append(value)
+    else:
+        pytest.fail('finite port admitted beyond its actual memory window')
+    assert port.count == len(admitted) and list(port.records()) == admitted
+    assert not port._services.store.objects
+
+
+def test_explicit_spill_preserves_order_and_partial_failure_keeps_original_segments(monkeypatch):
+    from test_runtime_v3_k import rec
+    from demiflow.execution.contracts.dataflow import ArtifactRef
+    port = memory_port(spill=True, segment_rows=1)
+    values = [rec({'value': index}, sequence=index) for index in range(3)]
+    for value in values:
+        port.push(value)
+    put = port._services.store.put
+    calls = []
+    def failing(chunks, **kwargs):
+        calls.append(None)
+        if len(calls) == 2:
+            raise OSError('storage unavailable')
+        return put(chunks, **kwargs)
+    monkeypatch.setattr(port._services.store, 'put', failing)
+    with pytest.raises(OSError, match='storage unavailable'):
+        port._flush(persist=True)
+    assert type(port._refs[0]) is ArtifactRef and type(port._refs[1]) is tuple
+    assert port._bytes == port._refs[0].size_bytes and port.count == 3
+    assert list(port.records()) == values
+    first = port._refs[0]
+    port._flush(persist=True)
+    assert port._refs[0] is first and len(port._services.store.objects) == 3
+    assert list(port.records()) == values
+
+
+def test_native_rows_charge_original_body_once_and_release_only_own_references():
+    from test_runtime_v3_k import rec
+    from demiflow.execution.contracts.dataflow import BufferRowRef, describe_buffer_block, clone_record
+    port = memory_port(segment_rows=1)
+    original = tuple(rec({'body': b'x' * 20000}, sequence=index) for index in range(3))
+    block = describe_buffer_block(original, bounds=port._services.bounds)
+    values = tuple(clone_record(value, inline=BufferRowRef(block, index)) for index, value in enumerate(original))
+    port.push(values[0])
+    first = port.retained_resident_bytes
+    port.push(values[1]); port.push(values[2])
+    assert port.retained_resident_bytes - first < block.resident_bytes
+    assert port._holding.blocks[(id(block), id(block.owner))][1] == 3
+    port.release()
+    assert not port._holding.blocks and not port._refs
+    assert values[1].inline['body'] == b'x' * 20000
+
+
+def test_native_parent_interval_counts_keep_overlapping_live_owners_until_last_exit():
+    from demiflow.execution.kernels.operator import _SpoolHolding
+    spans, delta = _SpoolHolding._change_span([], 10, 30, 1)
+    assert delta == 20
+    spans, delta = _SpoolHolding._change_span(spans, 20, 40, 1)
+    assert delta == 10
+    spans, delta = _SpoolHolding._change_span(spans, 10, 30, -1)
+    assert delta == -10 and sum(b - a for a, b, _ in spans) == 20
+    spans, delta = _SpoolHolding._change_span(spans, 20, 40, -1)
+    assert delta == -20 and not spans
+
+
+def test_plain_complete_input_projection_covers_all_actual_segment_descriptors():
+    from test_runtime_v3_k import rec
+    from demiflow.execution.kernels.operator import finite_spool_input_bound
+    from demiflow.execution.contracts.record_codec import retained_record_bytes, record_body_facts
+    from demiflow.execution.contracts import state_codec
+    port = memory_port(segment_rows=1)
+    values = tuple(rec({'value': index}, sequence=index) for index in range(20))
+    for value in values:
+        record_body_facts(value, port._services.bounds, need='all')
+    actual = max(retained_record_bytes(value, port._services.bounds) for value in values)
+    frame = max(len(state_codec.record_fragment(value, max_bytes=port._services.bounds.max_batch_bytes))
+                for value in values)
+    maximum = finite_spool_input_bound(rows=len(values), record_bytes=frame,
+        material_bytes=actual, segment_rows=8192, bounds=port._services.bounds)
+    for value in values:
+        port.push(value)
+    port.finish()
+    assert port.retained_resident_bytes <= maximum

@@ -802,3 +802,57 @@ def test_host_proof_callbacks_reuse_original_fenced_fact_and_bound_sql_read(monk
         with pytest.raises(DataflowError) as late:
             record(host, challenge, proof)
         assert late.value.code == 'DEADLINE_EXCEEDED' and len(writes) == 2
+
+
+def test_passive_worker_mode_reuses_original_stream_scan_without_host_admission(monkeypatch):
+    from demiflow.execution.action_driver import services
+    called = []
+
+    def business(row):
+        called.append(row)
+        return row
+
+    def no_admission(request):
+        raise AssertionError('Passive mode selection must not admit a host')
+
+    monkeypatch.setattr(services, 'admitted_worker_host', no_admission)
+    dataset = data.range(1).map(business, execution='thread')
+    execution = SimpleNamespace(worker_mode_explicit=False, worker_mode=None)
+    assert services.select_worker_mode(dataset._source, dataset._plan, execution,
+                                      provider='local', limits={}) == 'thread'
+    assert services.select_worker_mode(dataset._source, dataset._plan, execution,
+                                      provider='native_remote', limits={}) is None
+    execution.worker_mode_explicit, execution.worker_mode = True, 'process'
+    assert services.select_worker_mode(dataset._source, dataset._plan, execution,
+                                      provider='local', limits={}) == 'process'
+    assert called == []
+    with pytest.raises(AssertionError, match='Passive mode'):
+        services.resolve_action_runtime(object())
+
+
+@pytest.mark.parametrize('configs,expected', [(({}, {}), ()),
+    (({'request_policy_refs': ('alpha', 'beta')}, {'request_policy_ref': 'beta'}), ('alpha', 'beta'))])
+def test_assignment_projects_canonical_policy_union_without_outside_occurrences(monkeypatch, configs, expected):
+    stage = _whole_stage('stage', 1, 1)
+    stage.occurrences = ('first', 'second')
+    execution = _whole_driver((stage,))
+    execution._graph.nodes = tuple(SimpleNamespace(occurrence_id=occ,
+        kernel=SimpleNamespace(configuration=config)) for occ, config in (
+            ('first', configs[0]), ('second', configs[1]), ('outside', {'request_policy_ref': 'outside'})))
+    execution._physical.plan_id = 'plan'
+    execution._action.context = SimpleNamespace(ref=SimpleNamespace(run_id='run'), attempt=1, fence='fence')
+    calls, bindings = [], object()
+
+    def project(refs):
+        assert type(refs) is tuple and refs == expected
+        calls.append(refs)
+        return bindings
+
+    execution._services = SimpleNamespace(journal_service=SimpleNamespace(request_bindings=project),
+        diagnostics=(), diagnostic_buffer_bytes=0, exchange_shared_min_bytes=4096)
+    execution._phase_capture_cohort = ('stage',)
+    execution._fit = execution._sealed = execution._native_limits = execution._bounds = None
+    monkeypatch.setattr(driver, 'WorkerAssignment', lambda **kwargs: SimpleNamespace(**kwargs))
+    assignment = execution._assignment(SimpleNamespace(partition_ids=stage.partitions), stage)
+    assert calls == [expected] and assignment.request_bindings is bindings
+    assert assignment.schema == 'demiflow.dataflow_assignment.v10' and assignment.chunk_policies == {}

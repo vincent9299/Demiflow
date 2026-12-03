@@ -156,10 +156,6 @@ def compile_inputs(request, *, control_declarations=None, control_replay=None, n
     from demiflow.execution.pipeline.checked import current
     context = current()
     execution = request.execution
-    from demiflow.planning.dataflow_policy import DEFAULT_LIMITS
-    limits = execution.limits if execution.limits is not None else DEFAULT_LIMITS
-    aggregate_rows = min(limits['batch_rows'], execution.batch_rows or limits['batch_rows'],
-                         execution.block_size or limits['batch_rows'])
     return CompileInputs(
         defaults=CompileDefaults(batch_rows=execution.batch_rows,
                                  block_size=execution.block_size,
@@ -169,5 +165,4 @@ def compile_inputs(request, *, control_declarations=None, control_replay=None, n
         control_declarations={} if control_declarations is None else control_declarations,
         control_replay=control_replay,
         node_groups={} if node_groups is None else node_groups,
-        aggregate_batch_rows=aggregate_rows,
     )
