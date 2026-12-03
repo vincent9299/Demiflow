@@ -18,7 +18,8 @@ def solve(extra):
     return solve_residency((stage,), (), hosts=(host,), bounds=bounds)
 
 
-@pytest.mark.parametrize('extra', [{}, {'accelerators': [{'type': 'gpu', 'count': 1}]}])
+@pytest.mark.parametrize('extra', [{}, {'accelerators': [{'type': 'gpu', 'count': 1}]},
+                                  {'scratch_bytes': 4096}])
 def test_original_proven_resource_types_remain_eligible(extra):
     assert solve(extra).simultaneous_groups == (('stage',),)
 
