@@ -829,18 +829,18 @@ class RunJournal:
                 pass
             yield None
 
-    def claim_execution(self, configuration, fence, *, recover_resources=False, preserve_jobs=False):
+    def claim_execution(self, configuration, fence, *, handoff_cleanup: bool = False) -> int:
+        """Claim original facts; the run-lease owner orchestrates physical recovery.
+
+        ``handoff_cleanup`` transfers only departed-owner cleanup I/O claims in
+        the same fence transaction. It never proves worker absence or refunds
+        capacity; the caller must hold the original exclusive runtime lease.
+        """
+        if type(handoff_cleanup) is not bool:
+            raise ValueError('handoff_cleanup must be a bool')
         with self._publication_lease(configuration['limits'].get('admission_timeout_s', 30)):
             self._check_maintenance_deadline()
-            attempt = self._claim_execution(configuration, fence, recover_resources=recover_resources)
-        if recover_resources:
-            # Only callers holding the original runtime lease opt in. Old
-            # physical workers must retire before their object leases can let
-            # published GC finish, including receipt-only action replay.
-            from demiflow.execution.hosts.execution_recovery import recover_execution_resources
-            recover_execution_resources(self, configuration, fence, preserve_jobs=preserve_jobs)
-        self._reconcile_published_gc(fence)
-        return attempt
+            return self._claim_execution(configuration, fence, handoff_cleanup=handoff_cleanup)
 
     def _reconcile_published_gc(self, fence):
         self._check_maintenance_deadline()
@@ -852,10 +852,12 @@ class RunJournal:
                 raise ExecutionConflict('Published artifact reconciliation is still owned or unknown: ' + result['blocked'])
         self._check_maintenance_deadline()
 
-    def _claim_execution(self, configuration, fence, *, recover_resources=False):
+    def _claim_execution(self, configuration, fence, *, handoff_cleanup=False):
         from demiflow.execution.contracts.recovery_contract import document, identifier, RecoveryContractError
         raw = document(configuration).decode()
         identifier(fence)
+        if type(handoff_cleanup) is not bool:
+            raise ValueError('handoff_cleanup must be a bool')
         with self._transaction() as db:
             old = db.execute('SELECT document FROM runtime_identity').fetchone()
             if old is not None and old[0] != raw:
@@ -868,7 +870,7 @@ class RunJournal:
             attempt = state['attempt']
             previous_owner = db.execute('SELECT attempt,fence FROM runtime_owner').fetchone()
             db.execute('INSERT OR REPLACE INTO runtime_owner VALUES (1,?,?)', (attempt, fence))
-            if recover_resources and previous_owner != (attempt, fence):
+            if handoff_cleanup and previous_owner != (attempt, fence):
                 # The caller already holds the exclusive original run lease.
                 # Maintenance changes the fence without changing the attempt;
                 # the departed owner's I/O claim must not hide pending cleanup
