@@ -1098,13 +1098,14 @@ def test_real_whole_completion_proof_keeps_original_terminal_output_through_fina
     assert image.contributions[0] is contribution and contribution.cut_id == cut.cut_id
 
 
-@pytest.mark.parametrize('storage_bytes', [None, 1 << 20])
-def test_native_whole_v2_completion_uses_original_p_ack_and_recovery(tmp_path, storage_bytes):
+@pytest.mark.parametrize('storage_bytes,register', [(None, False), (1 << 20, False), (1 << 20, True)])
+def test_native_whole_v2_completion_uses_original_p_ack_and_recovery(tmp_path, storage_bytes, register):
     """Actual 13/14/15 candidate custody and original ACK, without a live capture."""
     from demiflow.execution.contracts import local_boundary as local
     from demiflow.execution.contracts.dataflow import WORK_COMPLETION_MEDIA
     from demiflow.execution.contracts.dataflow_codec import artifact_reference_fields, encode_wire, compute_participant_id
     from demiflow.execution.exchange.local_capture import persist_completion_boundary
+    from demiflow.execution.checkpoint.residency import finite_metadata
     from test_release_work_authority import _bound_worker
     from test_checkpoint_capture_registration import _coordinator, _membership
     from test_work_completion_contract import completion
@@ -1133,9 +1134,15 @@ def test_native_whole_v2_completion_uses_original_p_ack_and_recovery(tmp_path, s
             raw = encode_wire(done, type_name='WorkCompletion', bounds=bounds)
             ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=WORK_COMPLETION_MEDIA)
             assert store.retain_closure(ref, owner='original-natural-producer').present is True
-            cut = c.begin(final=False, checkpoint_storage_bytes=storage_bytes, **_membership(work, lease))
+            residency = finite_metadata(active_stages=(work.stage_id,), completed_stages=(),
+                phase_done=True, satisfied_splits=(), finite_seals={}, pending_partitions=())
+            cut = c.begin(final=False, checkpoint_storage_bytes=storage_bytes,
+                          residency=residency, **_membership(work, lease))
             pending = c._pending[cut.cut_id]
-            if storage_bytes is None:
+            if storage_bytes is not None:
+                with pytest.raises(DataflowError, match='scope lacks registered captures'):
+                    c._require_capture_scope(pending)
+            if not register:
                 c.contribute_completion(cut.cut_id, ref)
                 value = pending.completion_contributions[done.participant_id]
             else:
@@ -1148,7 +1155,7 @@ def test_native_whole_v2_completion_uses_original_p_ack_and_recovery(tmp_path, s
             image = c.commit(cut.cut_id, sinks={SINK_ID: sink})
             assert image.schema == 'demiflow.dataflow_recovery_image.v7'
             assert service._journal.execution_commit(image.commit_id)['status'] == 'acked'
-            if storage_bytes is not None:
+            if register:
                 assert service._journal.source_binding(registered.capture_id) is None
             assert ref in image.material_roots and value.local_boundary_ref in image.material_roots
             assert c.recover(sinks={SINK_ID: sink}) == image
@@ -1159,3 +1166,97 @@ def test_native_whole_v2_completion_uses_original_p_ack_and_recovery(tmp_path, s
             assert c.recover(sinks={SINK_ID: sink}) == final_image
         finally:
             c.close()
+
+
+def test_finite_phase_keeps_all_eight_logical_partitions_across_two_instance_waves():
+    from types import SimpleNamespace as NS
+    from demiflow.execution.checkpoint.residency import finite_metadata, participants_for, validate_recovered_residency
+    physical = NS(stages=(NS(stage_id='source', partitions=tuple(f'p{i}' for i in range(8))),),
+                  splits=(), exchanges=())
+    ids = participants_for(physical, ('source',))
+    coordinator = object.__new__(checkpoint.DataflowCheckpointCoordinator)
+    coordinator._physical, coordinator._participants, coordinator._last_image = physical, ids, None
+    previous = ()
+    for wave in range(4):
+        residency = finite_metadata(active_stages=('source',), completed_stages=(),
+            phase_done=False, satisfied_splits=(), finite_seals={},
+            pending_partitions=physical.stages[0].partitions[wave * 2 + 2:])
+        assert residency['schema'] == 'demiflow.finite_residency.v2'
+        assert history._carrier_residency_roots(residency) == ()
+        cut = NS(cut_id=f'cut-{wave}', sequence=wave + 1, final=False,
+                 participants=ids[wave * 2:wave * 2 + 2])
+        if wave < 3:
+            with pytest.raises(DataflowError, match='pending membership'):
+                coordinator._inherit_whole_participants(cut, dict(residency, phase_complete=True))
+            with pytest.raises(DataflowError, match='pending membership'):
+                coordinator._inherit_whole_participants(cut, dict(residency, pending_partitions=[]))
+        inherited = coordinator._inherit_whole_participants(cut, residency)
+        assert inherited == previous
+        fresh = tuple(NS(cut_id=cut.cut_id, participant_id=key, work_id=f'work-{key}')
+                      for key in cut.participants)
+        all_contributions = inherited + fresh
+        image = NS(schema='demiflow.dataflow_recovery_image.v7', cut=cut, commit_id=f'commit-{wave}',
+                   contributions=all_contributions,
+                   completed_work={c.work_id: f'original-{c.work_id}' for c in all_contributions})
+        current = dict(residency, phase_complete=wave == 3)
+        validate_recovered_residency(physical, cut, all_contributions, current,
+                                    current_commit=image.commit_id, image=image)
+        if wave < 3:
+            with pytest.raises(DataflowError, match='pending membership'):
+                validate_recovered_residency(physical, cut, all_contributions,
+                    dict(current, phase_complete=True), current_commit=image.commit_id, image=image)
+            with pytest.raises(DataflowError, match='dispatched and pending work'):
+                validate_recovered_residency(physical, cut, all_contributions,
+                    dict(current, pending_partitions=[]), current_commit=image.commit_id, image=image)
+        coordinator._last_image, previous = image, all_contributions
+    assert len(previous) == 8 and len({c.cut_id for c in previous}) == 4
+    incomplete = NS(**{**vars(image), 'completed_work': {
+        key: value for key, value in image.completed_work.items() if key != previous[-1].work_id}})
+    with pytest.raises(DataflowError, match='natural completion'):
+        validate_recovered_residency(physical, cut, previous, current,
+                                    current_commit=image.commit_id, image=incomplete)
+    cut.final = True
+    validate_recovered_residency(physical, cut, previous, current,
+                                current_commit=image.commit_id, image=image)
+    with pytest.raises(DataflowError, match='cannot join'):
+        coordinator._inherit_whole_participants(cut, current)
+
+
+def test_finite_wave_cannot_omit_or_inherit_a_previously_unfinished_work():
+    from types import SimpleNamespace as NS
+    from demiflow.execution.checkpoint.residency import finite_metadata, participants_for, validate_recovered_residency
+    physical = NS(stages=(NS(stage_id='source', partitions=('p0', 'p1', 'p2')),), splits=(), exchanges=())
+    ids = participants_for(physical, ('source',))
+    unfinished = NS(cut_id='old-cut', participant_id=ids[0], work_id='unfinished')
+    coordinator = object.__new__(checkpoint.DataflowCheckpointCoordinator)
+    coordinator._physical, coordinator._participants = physical, ids
+    coordinator._last_image = NS(schema='demiflow.dataflow_recovery_image.v7',
+                                 contributions=(unfinished,), completed_work={})
+    residency = finite_metadata(active_stages=('source',), completed_stages=(),
+        phase_done=False, satisfied_splits=(), finite_seals={}, pending_partitions=('p0', 'p2'))
+    cut = NS(cut_id='new-cut', sequence=2, final=False, participants=(ids[1],))
+    with pytest.raises(DataflowError, match='omitted unfinished work'):
+        coordinator._inherit_whole_participants(cut, residency)
+    fresh = NS(cut_id=cut.cut_id, participant_id=ids[1], work_id='new-work')
+    image = NS(cut=cut, commit_id='new-commit', contributions=(unfinished, fresh), completed_work={})
+    with pytest.raises(DataflowError, match='dispatched and pending work'):
+        validate_recovered_residency(physical, cut, image.contributions, residency,
+                                    current_commit=image.commit_id, image=image)
+    cut.participants = (ids[0], ids[1])
+    residency['pending_partitions'] = ['p2']
+    assert coordinator._inherit_whole_participants(cut, residency) == ()
+
+
+@pytest.mark.parametrize('pending', [['foreign'], ['p1', 'p1'], ['p1', {'ref': 'invented'}]])
+def test_finite_wave_rejects_foreign_duplicate_or_nonidentity_pending(pending):
+    from types import SimpleNamespace as NS
+    from demiflow.execution.checkpoint.residency import finite_metadata, finite_pending_participants
+    physical = NS(stages=(NS(stage_id='source', partitions=('p0', 'p1')),))
+    residency = finite_metadata(active_stages=('source',), completed_stages=(),
+        phase_done=False, satisfied_splits=(), finite_seals={}, pending_partitions=())
+    residency['pending_partitions'] = pending
+    with pytest.raises(DataflowError, match='pending membership'):
+        finite_pending_participants(physical, residency, error_code='FENCED')
+    if pending != ['foreign']:
+        with pytest.raises(DataflowError, match='pending partitions'):
+            history._carrier_residency_roots(residency)
