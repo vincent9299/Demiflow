@@ -290,6 +290,7 @@ class DataflowExecution:
         self._publication_resumed = False
         self._publication_stopping = False
         self._publication_frontiers = None
+        self._capture_progress_frontiers = None
         self._publication_ack_summaries = {}
         self._source_windows = {}
         self._source_done = set()
@@ -2221,6 +2222,15 @@ class DataflowExecution:
         count += sum(len(state['ready']) for state in self._chunk_domains.values())
         return count
 
+    def _freeze_capture_progress(self):
+        """Keep the pre-capture scheduling baseline while business continues.
+
+        This observation only triggers another cut. Original saved source use
+        and the real ACK remain the sole authority for releasing source credit.
+        """
+        self._control_residency.reserve_retained(self._node_metrics)
+        self._capture_progress_frontiers = self._checkpoint_frontiers()
+
     def _checkpoint_frontiers(self):
         """Aggregate partitions of each original logical occurrence, not depth."""
         sources = set(self._graph.sources)
@@ -3232,6 +3242,7 @@ class DataflowExecution:
         self._checkpoint_deadline = None
         self._clear_checkpoint_wait()
         self._last_checkpoint_rows, self._last_checkpoint_outputs, deliveries, self._last_edge_acks = self._publication_frontiers
+        self._capture_progress_frontiers = None
         self._exchange.published(deliveries,
             captured_summaries=self._publication_ack_summaries[self._cut.cut_id])
         self._publication_ack_summaries.clear()
@@ -3705,7 +3716,11 @@ class DataflowExecution:
         self._seal_source_windows(self._checkpoint.sealed_source_window_usage(self._cut.cut_id))
         if self._publication_ack_summaries:
             raise DataflowError('INVALID_CONTRACT', 'An original publication still owns its ACK summaries')
-        self._publication_frontiers = (*self._checkpoint_frontiers(), *self._exchange.snapshot_acks())
+        progress = (self._capture_progress_frontiers if self._capture_round is not None
+                    else self._checkpoint_frontiers())
+        if progress is None:
+            raise DataflowError('FENCED', 'Publication lost its original capture progress baseline')
+        self._publication_frontiers = (*progress, *self._exchange.snapshot_acks())
         # 11 reserves the original control room before copying or hashing its
         # bounded released identities. A sampled count cannot identify which
         # deliveries this cut covered, particularly for zero-row deliveries.
