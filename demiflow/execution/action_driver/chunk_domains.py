@@ -151,7 +151,7 @@ def _source_accept(ex, entry):
     chunk, ref = entry['chunk'], entry['source_ref']
     work_id, (allocation, boot, epoch) = entry['source_owner']
     endpoint = ex._endpoints[allocation]
-    if endpoint._boot_id != boot:
+    if endpoint.worker_identity[1] != boot:
         raise DataflowError('FENCED', 'Source custody changed its original physical birth')
     command = dict(schema='demiflow.source_chunk_accepted.v1', kind='source_chunk_accepted',
         work_id=work_id, assignment_epoch=epoch,
@@ -244,10 +244,10 @@ def register_input(ex, work, lease, epoch):
         raise DataflowError('FENCED', 'Chunk input lost its original ready work')
     allocation, boot, producer_work, producer_epoch, partition = entry['producer']
     producer, receiver = ex._endpoints[allocation], ex._endpoints[lease.allocation_id]
-    if producer._boot_id != boot:
+    if producer.worker_identity[1] != boot:
         raise DataflowError('FENCED', 'Chunk producer differs from original body owner')
     block, = work.input_refs
-    spec, = (spec for spec in receiver._assignment.inputs if spec.chunk_domain_id == work.chunk.domain_id)
+    spec, = (spec for spec in receiver.execution_view().assignment.inputs if spec.chunk_domain_id == work.chunk.domain_id)
     payload = dict(delivery_id=block.block_id, producer_partition=partition, target_partition=work.partition_id,
         edge_id=spec.edge_id, route_epoch=spec.route_epoch, block=transfer_document(block, bounds=ex._bounds),
         first_route_sequence=0 if block.row_count else None, last_route_sequence=block.row_count - 1 if block.row_count else None)
@@ -271,9 +271,9 @@ def bind_input(ex, work, lease, epoch):
     allocation, boot, producer_work, producer_epoch, partition = entry['producer']
     producer, receiver = ex._endpoints[allocation], ex._endpoints[lease.allocation_id]
     block, = work.input_refs
-    if producer._boot_id != boot or endpoint_from_document(block.peer['producer']) != producer._transport_endpoint:
+    if producer.worker_identity[1] != boot or endpoint_from_document(block.peer['producer']) != producer.binding_snapshot().installed_transport:
         raise DataflowError('FENCED', 'Ready input lost its actual original physical producer')
-    spec, = (spec for spec in receiver._assignment.inputs if spec.chunk_domain_id == work.chunk.domain_id)
+    spec, = (spec for spec in receiver.execution_view().assignment.inputs if spec.chunk_domain_id == work.chunk.domain_id)
     deadline = ex._policy.control_timeout_ms
     source, destination = producer.transport_endpoint(deadline_ms=deadline), receiver.transport_endpoint(deadline_ms=deadline)
     shared = producer.bind_transport_reader(destination, reader_endpoint=receiver, deadline_ms=deadline)
@@ -502,8 +502,8 @@ def next_phase(ex):
                       if work.partition_id in members)
         if target == residency.active_index:
             return target
-        source_live = any(endpoint._work_binding is not None
-            and endpoint._assignment.lease.stage_id == state['stages'][0]
+        source_live = any(endpoint.logical_worker_identity[1] is not None
+            and endpoint.execution_view().assignment.lease.stage_id == state['stages'][0]
             for endpoint in ex._endpoints.values())
         count = sum(len(state[role]) for role in ('ready', 'active', 'completed', 'retained'))
         if source_live and count < ex._physical.chunk_policies[domain].max_pending_chunks and not state['source_closed']:
@@ -618,8 +618,8 @@ def _retire_confirmed_durable(ex, domain_id):
         state['released_position'] = ((chunk.split_ordinal + 1, 0) if chunk.last_in_split
                                       else (chunk.split_ordinal, chunk.chunk_ordinal + 1))
         for endpoint in ex._endpoints.values():
-            binding = endpoint._work_binding
-            if binding is None or endpoint._assignment.lease.stage_id != state['stages'][0]:
+            binding = endpoint.logical_worker_identity[1]
+            if binding is None or endpoint.execution_view().assignment.lease.stage_id != state['stages'][0]:
                 continue
             work_id, epoch = binding
             source = ex._works[work_id]
@@ -678,9 +678,9 @@ def _retire_confirmed_memory(ex, domain_id):
         source, = sources
         allocation, boot, epoch = ex._phase_work_assignments[source.work_id]
         endpoint = ex._endpoints[allocation]
-        if endpoint._boot_id != boot:
+        if endpoint.worker_identity[1] != boot:
             raise DataflowError('FENCED', 'Source consumed notice crossed its original physical birth')
-        if endpoint._work_binding == (source.work_id, epoch):
+        if endpoint.logical_worker_identity[1] == (source.work_id, epoch):
             endpoint.send_business(dict(schema='demiflow.source_chunk_consumed.v1', kind='source_chunk_consumed',
                 work_id=source.work_id, assignment_epoch=epoch, domain_id=domain_id,
                 split_ordinal=chunk.split_ordinal, through_chunk_ordinal=chunk.chunk_ordinal))

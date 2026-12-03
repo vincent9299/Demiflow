@@ -14,6 +14,28 @@ from demiflow.execution.pipeline.local_kernel import local_execution
 from demiflow.execution.pipeline.run_context import RunContext
 
 
+class EndpointDouble(SimpleNamespace):
+    """A test provider of 08's public views; private fields are fixture inputs."""
+
+    @property
+    def worker_identity(self):
+        lease = getattr(self, '_lease', getattr(getattr(self, '_assignment', None), 'lease', None))
+        return (getattr(self, '_allocation_id', getattr(lease, 'allocation_id', None)),
+                getattr(self, '_boot_id', getattr(lease, 'boot_id', None)))
+
+    @property
+    def logical_worker_identity(self):
+        return self.worker_identity, getattr(self, '_work_binding', None)
+
+    def execution_view(self):
+        return SimpleNamespace(assignment=getattr(self, '_assignment', None),
+            lease=getattr(self, '_lease', None), activated=getattr(self, '_activated', False))
+
+    def binding_snapshot(self):
+        return SimpleNamespace(work_started=getattr(self, '_work_started', False),
+            installed_transport=getattr(self, '_transport_endpoint', None))
+
+
 @contextmanager
 def prepared(tmp_path, dataset, *, limits=None, options=None):
     from demiflow.execution.pipeline.run_context import RunContext
@@ -172,7 +194,7 @@ def test_close_settles_original_driver_io_before_retiring_worker_binding(tmp_pat
         monkeypatch.setattr(control, 'close', close)
         monkeypatch.setattr(control, 'discard_exited_worker_replies', discard_replies)
         monkeypatch.setattr(staging, 'recover_staging', recover)
-        ex._endpoints['original'] = SimpleNamespace(_assignment=SimpleNamespace(lease=lease),
+        ex._endpoints['original'] = EndpointDouble(_assignment=SimpleNamespace(lease=lease),
             discard_prepared=discard_prepared, _events=deque())
         ex._close_owned_handles(physical_closed=True, deadline_ms=1000)
         assert ex._control_physically_closed and not ex._endpoints
@@ -281,6 +303,51 @@ def test_renewal_advances_only_after_original_ack_and_stops_unknown_owner(failur
         before = list(calls)
         ex._renew_workers()
         assert calls == before
+
+
+def test_public_observation_snapshot_is_immutable_bounded_and_releases_on_consumer_failure():
+    from demiflow.execution.scheduler.control_budget import ControlBudget
+
+    ex = object.__new__(driver.DataflowExecution)
+    ex._action = SimpleNamespace(action_id='original-action')
+    ex._graph = SimpleNamespace(dag_id='original-dag')
+    ex._physical = SimpleNamespace(plan_id='original-plan')
+    ex._bounds = object()
+    ex._failure, ex._terminal_result = None, None
+    ex._state, ex._confirmed_rows = 'running', 7
+    ex._services = SimpleNamespace(diagnostics=())
+    ex._node_metrics = {('node', 'part'): {'rows_input': None, 'rows_output': 4}}
+    ex._unavailable_node_metric_bases = {('node', 'part')}
+    ex._restored_metric_output_baseline = 4
+    ex._track_input_progress = True
+    budget = ControlBudget(capacity_bytes=16384, completion_bytes=1024)
+    ex._control_residency = SimpleNamespace(budget=budget,
+        acquire=lambda size, lane: budget.acquire(('original-action', 'projection'), size, lane=lane))
+    baseline = budget.usage()
+    error = OSError('observer failed')
+    with pytest.raises(OSError) as caught:
+        with ex.observation_snapshot(labels={'node': 'business'}) as view:
+            assert budget.usage() != baseline
+            assert view['metadata']['confirmed_rows'] == 7
+            assert view['metadata']['completion'] is None
+            assert view['node_metrics'][('node', 'part')]['rows_input'] is None
+            assert view['unavailable_node_metric_bases'] == frozenset({('node', 'part')})
+            assert view['labels']['node'] == 'business'
+            with pytest.raises(TypeError):
+                view['node_metrics'][('node', 'part')]['rows_output'] = 9
+            ex._node_metrics[('node', 'part')]['rows_output'] = 8
+            assert view['node_metrics'][('node', 'part')]['rows_output'] == 4
+            raise error
+    assert caught.value is error and budget.usage() == baseline
+    with ex.observation_snapshot() as view:
+        assert view['labels'] is None
+    assert budget.usage() == baseline
+    occupied = budget.acquire(('other-original-owner',), budget.capacities['control'] - 1, lane='control')
+    with pytest.raises(DataflowError, match='Observation snapshot'):
+        with ex.observation_snapshot():
+            pytest.fail('unfunded projection escaped')
+    occupied.release()
+    assert budget.usage() == baseline
 
 
 def test_compile_inputs_explicit_none_does_not_consult_ambient_binding(monkeypatch):
@@ -513,7 +580,7 @@ def test_progress_uses_sealed_counter_shape_and_aggregates_original_chunks(track
     # The real M15 sealed validator and graph observer consume every event.
     execution = object.__new__(driver.DataflowExecution)
     stage = SimpleNamespace(occurrences=('source', 'map'))
-    endpoint = SimpleNamespace(_assignment=SimpleNamespace(stages=(stage,), track_input_progress=tracking))
+    endpoint = EndpointDouble(_assignment=SimpleNamespace(stages=(stage,), track_input_progress=tracking))
     execution._endpoints = {'allocation': endpoint}
     execution._scheduler = SimpleNamespace(leases={'allocation': SimpleNamespace(stage_id='stage')})
     execution._node_metrics = {}
@@ -705,7 +772,7 @@ def test_whole_completion_can_share_original_pending_map_with_inline_chunk():
     execution._run_id, execution._attempt, execution._fence = lambda: value.run_id, lambda: value.attempt, lambda: value.fence
     execution._action = SimpleNamespace(action_id=value.action_id)
     execution._physical = physical
-    execution._endpoints = {value.allocation_id: SimpleNamespace(_assignment=SimpleNamespace(source_splits=()))}
+    execution._endpoints = {value.allocation_id: EndpointDouble(_assignment=SimpleNamespace(source_splits=()))}
     execution._store = SimpleNamespace(read=lambda original, **kw: iter((raw,)), retain_closure=retain)
     execution._cut = None
     execution._send_completion_accepted = accepted.append
@@ -987,7 +1054,7 @@ def test_terminal_stop_attempts_all_original_owners_without_inventing_completion
         calls.append((key, command['kind']))
         if command['kind'] == failed_kind and key != 'last':
             raise first if key == 'first' else second
-    workers = {key: SimpleNamespace(_work_binding=(key + '-work', 4),
+    workers = {key: EndpointDouble(_work_binding=(key + '-work', 4),
         send_business=lambda command, key=key: send(key, command)) for key in ('first', 'second', 'last')}
     execution._scheduler = SimpleNamespace(leases={key: SimpleNamespace(boot_id=key + '-boot') for key in workers},
         cancel_ready=lambda: stop_admission('ready_stop'))
@@ -1330,7 +1397,7 @@ def _source_window_driver(authority, action):
     execution._control_residency = DriverControlResidency(execution,
         ControlBudget(capacity_bytes=65536, completion_bytes=8192))
     sent = []
-    endpoint = SimpleNamespace(_allocation_id=lease.allocation_id, _boot_id=lease.boot_id,
+    endpoint = EndpointDouble(_allocation_id=lease.allocation_id, _boot_id=lease.boot_id,
         _work_binding=(work.work_id, binding[-1]), send_business=sent.append)
     execution._endpoints = {lease.allocation_id: endpoint}
     execution._current_work_endpoints = lambda: execution._endpoints
@@ -1595,7 +1662,7 @@ def test_whole_capture_registers_busy_actual_work_without_global_pause_or_planne
     owner = ('allocation', 'boot', 1)
     execution._phase_work_assignments[work.work_id] = owner
     calls = []
-    endpoint = SimpleNamespace(_work_binding=(work.work_id, 1), _boot_id='boot',
+    endpoint = EndpointDouble(_work_binding=(work.work_id, 1), _boot_id='boot',
         request_capture=lambda command: calls.append(('capture', command)),
         send_business=lambda command: pytest.fail('Normal capture paused the whole graph'),
         request_cut=lambda cut: pytest.fail('Normal capture used a retired synchronous cut'))
