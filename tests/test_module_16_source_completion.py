@@ -1,0 +1,108 @@
+"""Source EOF is explicit domain evidence, never fictitious ordinary output."""
+from dataclasses import asdict, replace
+import json
+
+import pytest
+
+from demiflow.execution.contracts import dataflow as d, dataflow_codec as wire
+from demiflow.execution.contracts import local_boundary as local
+from demiflow.execution.contracts.checkpoint import cursor_json
+from demiflow.execution.contracts.execution_shares import SourceWindowGrant, SourceWindowUsage
+from test_runtime_v3_c import bounds, make
+from test_work_completion_contract import completion
+
+
+def source_completion():
+    cursor = make('SourceCursor', next_sequence=3, end_of_input=True)
+    return replace(completion(), schema=d.WORK_COMPLETION_SCHEMA_V3,
+        sources=(cursor,), source_window_usage=(SourceWindowUsage(SourceWindowGrant('1', 4, 4096), 3, 64),),
+        boundary_ref=make('ArtifactRef', media_type=local.COMPLETED_SOURCE_BOUNDARY_MEDIA))
+
+
+def source_boundary(value=None):
+    value = source_completion() if value is None else value
+    return dict(schema=local.COMPLETED_SOURCE_BOUNDARY_SCHEMA, work_id=value.work_id,
+                domain_id='c' * 64, source_cursor=cursor_json(value.sources[0]))
+
+
+def test_actual_source_eof_keeps_exact_original_usage_and_wire_without_whole_output(monkeypatch):
+    value = source_completion()
+    raw = wire.encode_wire(value, type_name='WorkCompletion', bounds=bounds())
+    frame = json.loads(raw)
+    assert frame['schema'] == 'demiflow.runtime_wire.v9'
+    assert wire.decode_wire(raw, type_name='WorkCompletion', bounds=bounds()) == value
+    assert value.sources[0].next_sequence == 3
+    assert value.source_window_usage[0].consumed_rows == 3
+    frozen = local.decode_completed_source_boundary(source_boundary(value), bounds=bounds())
+    assert frozen['source_cursor']['next_sequence'] == 3
+    assert frozen['work_id'] == value.work_id
+    assert not {'inputs', 'outputs', 'state_ids', 'cut_id'} & set(frozen)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('validation must not construct a completion or grant')
+    monkeypatch.setattr(wire, '_construct_payload', forbidden)
+    monkeypatch.setattr(d.WorkCompletion, '__init__', forbidden)
+    monkeypatch.setattr(SourceWindowGrant, '__init__', forbidden)
+    wire.validate_dataflow_record(frame['payload'], type_name='WorkCompletion', bounds=bounds())
+
+
+@pytest.mark.parametrize('kind', ['missing_source', 'two_sources', 'not_eof', 'early_stop',
+                                  'state', 'channels', 'buffers', 'effects', 'sinks'])
+def test_source_media_cannot_disguise_ordinary_or_unfinished_work(kind):
+    value = source_completion()
+    ref = make('ArtifactRef')
+    changes = {
+        'missing_source': dict(sources=()),
+        'two_sources': dict(sources=(value.sources[0], replace(value.sources[0], split_id='e' * 64))),
+        'not_eof': dict(sources=(replace(value.sources[0], end_of_input=False),)),
+        'early_stop': dict(completion_reason='terminal_satisfied'),
+        'state': dict(operator_states={'op': ref}),
+        'channels': dict(channels={'channel': {'kind': 'whole_frontier', 'state_ref': asdict(ref)}}),
+        'buffers': dict(buffers=(ref,)), 'effects': dict(effects=(ref,)), 'sinks': dict(sinks={'sink': ref}),
+    }[kind]
+    with pytest.raises(d.DataflowError):
+        replace(value, **changes)
+    payload = json.loads(wire.encode_wire(value, type_name='WorkCompletion', bounds=bounds()))['payload']
+    # Construct malformed wire independently, avoiding constructor-only coverage.
+    for key, changed in changes.items():
+        if key == 'sources': changed = [cursor_json(cursor) for cursor in changed]
+        elif key in ('buffers', 'effects'): changed = [asdict(item) for item in changed]
+        elif key in ('operator_states', 'sinks'): changed = {name: asdict(item) for name, item in changed.items()}
+        payload[key] = changed
+    with pytest.raises(d.DataflowError):
+        wire.validate_dataflow_record(payload, type_name='WorkCompletion', bounds=bounds())
+
+
+@pytest.mark.parametrize('version', ['demiflow.work_completion.v1', d.WORK_COMPLETION_SCHEMA_V2])
+def test_old_completion_versions_cannot_infer_new_source_role(version):
+    value = source_completion()
+    with pytest.raises(d.DataflowError):
+        replace(value, schema=version, source_window_usage=None)
+
+
+def test_source_boundary_is_closed_bounded_and_projects_exact_cursor_materials():
+    lease, pending = make('ArtifactRef', key='lease'), make('ArtifactRef', key='pending')
+    value = source_completion()
+    value = replace(value, sources=(replace(value.sources[0], lease_ref=lease, pending_refs=(pending, lease)),))
+    document = source_boundary(value)
+    frozen = local.decode_completed_source_boundary(json.dumps(document).encode(), bounds=bounds())
+    assert set(local.completed_source_boundary_roots(frozen, bounds=bounds())) == {lease, pending}
+    for changes in ({'cut_id': 'd' * 64}, {'schema': local.COMPLETED_BOUNDARY_SCHEMA},
+                    {'domain_id': 'not-a-domain'}, {'work_id': True},
+                    {'source_cursor': dict(document['source_cursor'], end_of_input=False)}):
+        with pytest.raises(d.DataflowError):
+            local.decode_completed_source_boundary(dict(document, **changes), bounds=bounds())
+    with pytest.raises(d.DataflowError, match='BUDGET_EXCEEDED'):
+        local.decode_completed_source_boundary(document, bounds=bounds(max_state_bytes=2))
+    with pytest.raises(d.DataflowError):
+        local.decode_completed_boundary(document, bounds=bounds())
+    with pytest.raises(d.DataflowError):
+        local.decode_local_boundary(document, bounds=bounds())
+
+
+def test_new_source_media_does_not_weaken_compute_completed_identity():
+    from demiflow.execution.contracts.chunk_boundary import completed_identity
+    value = source_completion()
+    work = d.PartitionWork('demiflow.partition_work.v1', value.work_id, value.stage_id,
+                          value.partition_id, (value.sources[0].split_id,), ())
+    with pytest.raises(d.DataflowError, match='independent work'):
+        completed_identity(work, value, bounds=bounds())
