@@ -22,6 +22,21 @@ def store_reclamation_binding(store, *, provider):
     from .capacity import store_capabilities_path
     from ..contracts.dataflow_codec import _no_duplicate_keys, _reject_constant
     from ..contracts.record_codec import raw_workspace
+    from demiflow.resources.local import LocalResourceProvider
+    from demiflow.resources.thread import ThreadResourceProvider
+    from .native_provider import NativeWorkerProvider
+    if type(provider) in (LocalResourceProvider, ThreadResourceProvider):
+        provider_id = 'local'
+    elif type(provider) is NativeWorkerProvider:
+        provider_id = 'native_remote'
+    elif type(provider).__module__ == 'demiflow.resources.ray':
+        # Only the already selected Ray carrier may cause this optional import.
+        from demiflow.resources.ray import RayResourceProvider
+        if type(provider) is not RayResourceProvider:
+            raise DataflowError('INVALID_CONTRACT', 'Store binding requires the original installed provider')
+        provider_id = 'ray_core'
+    else:
+        raise DataflowError('INVALID_CONTRACT', 'Store binding requires the original installed provider')
     selected = store_capabilities_path()
     if selected is None:
         return None
@@ -48,7 +63,7 @@ def store_reclamation_binding(store, *, provider):
         if type(value) is not dict or set(value) != {'schema', 'provider_id', 'store_id', 'authorized_root',
                                                    'filesystem_id', 'host_ids', 'semantics'}:
             raise ValueError('declaration fields')
-        if (value['schema'] != 'demiflow.store_capabilities.v1' or value['provider_id'] != provider
+        if (value['schema'] != 'demiflow.store_capabilities.v1' or value['provider_id'] != provider_id
                 or value['store_id'] != store.store_id or type(value['filesystem_id']) is not int):
             raise ValueError('provider/store identity')
         authorized = Path(value['authorized_root'])
@@ -61,7 +76,7 @@ def store_reclamation_binding(store, *, provider):
             original = protocol_identity(store.root)
         if original is None or len(original) != 5 or original[1] != value['filesystem_id']:
             raise ValueError('actual versioned root')
-        root = dict(schema='demiflow.shared_posix_reclamation.v1', provider_id=provider,
+        root = dict(schema='demiflow.shared_posix_reclamation.v1', provider_id=provider_id,
                     store_id=store.store_id, host_ids=value['host_ids'], root_v2=list(original),
                     object_identity='root_nonce_inode_digest_v1', semantics=value['semantics'])
         protocol = 'shared-posix-object-lease-v1'

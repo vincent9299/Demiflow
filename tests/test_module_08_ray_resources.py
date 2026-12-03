@@ -124,3 +124,135 @@ def test_name_lookup_timeout_retains_one_original_operation(monkeypatch):
     assert observed['phase'] == 'RUNNING' and len(calls) == 1 and provider._pending_lookup is None
     assert provider.ensure_absent({'scope_id': 'scope', 'allocation_id': allocation,
         'boot_id': boot, 'provider_uid': observed['provider_uid']}, 10000)['cleanup'] == 'CONFIRMED'
+
+
+def test_ray_stop_timeout_retains_reply_and_original_mailbox_pull():
+    from types import SimpleNamespace
+    from test_module_08_host_resources import _stop_endpoint
+    from demiflow.execution.hosts.ray_endpoints import RayHostEndpoint
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+
+    @ray.remote(num_cpus=.1, max_restarts=0, max_task_retries=0)
+    class StopShell:
+        def __init__(self):
+            self.calls = []
+        def count(self):
+            return len(self.calls)
+        def handle(self, message, **kwargs):
+            self.calls.append(message['operation_id'])
+            time.sleep(.15)
+            return {'receipt': {'kind': 'DrainProof'}}
+        def pull_events(self, limit, **kwargs):
+            return []
+
+    actor = StopShell.remote()
+    assert ray.get(actor.count.remote(), timeout=5) == 0
+    endpoint = _stop_endpoint(RayHostEndpoint, 'allocation', SimpleNamespace(_actor=lambda _: actor))
+    try:
+        endpoint.begin_stop(reason='close', cancel=False, deadline=time.monotonic() + 1)
+        pending = endpoint._stop_pending
+        with pytest.raises(DataflowError, match='deadline'):
+            endpoint.finish_stop(deadline=time.monotonic() + .02)
+        pull = endpoint._pending_pull
+        assert pending['future'] is not None and pull is not None and not endpoint._cleanup_completed
+        endpoint.begin_stop(reason='close', cancel=False, deadline=time.monotonic() + 1)
+        assert endpoint._stop_pending is pending and endpoint._pending_pull is pull
+        endpoint.finish_stop(deadline=time.monotonic() + 2)
+        assert endpoint._cleanup_completed and endpoint._pending_pull is None
+        assert ray.get(actor.count.remote(), timeout=2) == 1
+    finally:
+        ray.kill(actor, no_restart=True)
+
+
+def test_ray_connection_borrows_original_job_and_refuses_import_only_intent(monkeypatch):
+    from dataclasses import replace
+    from demiflow.execution.hosts.ray_connection import (
+        observe_ray_connection, validate_ray_connection, connect_ray_core)
+    from demiflow.execution.hosts.pipeline_deployment import PipelineWorkerDeployment
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    binding = PipelineWorkerDeployment('installed', 'v3', 'ray_core', ray.get_runtime_context().namespace)
+    with connect_ray_core(namespace=binding.namespace, deployment=binding) as connection:
+        assert connection.deployment is binding
+        assert validate_ray_connection(connection) is connection
+        assert connection.node is ray._private.worker.global_worker.node
+        with pytest.raises(DataflowError, match='differs'):
+            validate_ray_connection(replace(connection, job_id='another'))
+    assert ray.is_initialized() and ray.get_runtime_context().get_job_id() == connection.job_id
+    with monkeypatch.context() as patch:
+        patch.setattr(ray, 'is_initialized', lambda: False)
+        patch.setattr(ray, 'init', lambda **kwargs: pytest.fail('legacy observation must not connect'))
+        with pytest.raises(DataflowError, match='original connected driver'):
+            observe_ray_connection()
+
+
+def test_ray_inventory_uses_bounded_original_core_request():
+    from test_module_08_host_resources import _stop_endpoint
+    from demiflow.execution.hosts.endpoints import _EndpointBase
+    from demiflow.execution.hosts.configuration import _ray_nodes
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    bounds = _stop_endpoint(_EndpointBase, 'allocation', None)._services.bounds
+    rows = _ray_nodes(deadline=time.monotonic() + 3, bounds=bounds)
+    node = next(row for row in rows if row['NodeID'] == ray.get_runtime_context().get_node_id())
+    assert node['Alive'] and node['Resources']['CPU'] == 2 and node['Resources']['memory'] > 0
+    with pytest.raises(DataflowError, match='deadline'):
+        _ray_nodes(deadline=time.monotonic() - 1, bounds=bounds)
+
+
+def test_ray_runtime_probe_observes_target_installed_code(tmp_path):
+    from contextlib import closing
+    from types import SimpleNamespace
+    from test_module_08_host_resources import _stop_endpoint
+    from demiflow.execution.hosts.endpoints import _EndpointBase
+    from demiflow.execution.hosts.domain_probe import invoke_probe, request
+    from demiflow.execution.storage.objects import RunArtifactStore
+    from demiflow.execution.storage.lease import ObjectLease, record_protocol
+    from demiflow.execution.seal.program_identity import platform_identity
+    bounds = _stop_endpoint(_EndpointBase, 'allocation', None)._services.bounds
+    with closing(ObjectLease(tmp_path, create=True, exclusive=True)) as lease:
+        record_protocol(tmp_path, lease.identity)
+    host = SimpleNamespace(provider='ray_core', host_id='ray-' + ray.get_runtime_context().get_node_id())
+    with closing(RunArtifactStore(root=tmp_path, store_id='store', journal=None, bounds=bounds)) as store:
+        observed = invoke_probe(host, request('runtime', {}, bounds), store=store,
+                                bounds=bounds, deadline=time.monotonic() + 5)
+        assert observed['complete'] and observed['host_id'] == host.host_id
+        assert observed['result'] == {'runtime_revision': platform_identity()}
+
+
+def test_ray_stop_settles_original_late_k3_without_reissuing():
+    from types import SimpleNamespace
+    from test_module_08_host_resources import _stop_endpoint
+    from demiflow.execution.hosts.ray_endpoints import RayHostEndpoint
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+
+    @ray.remote(num_cpus=.1, max_restarts=0, max_task_retries=0)
+    class SlowShell:
+        def __init__(self):
+            self.calls = []
+        def commands(self):
+            return self.calls
+        def handle(self, message, **kwargs):
+            self.calls.append(message['operation_id'])
+            time.sleep(.1)
+            return {'receipt': {'kind': 'DrainProof'}}
+        def pull_events(self, limit, **kwargs):
+            return []
+
+    actor = SlowShell.remote()
+    assert ray.get(actor.commands.remote(), timeout=5) == []
+    endpoint = _stop_endpoint(RayHostEndpoint, 'allocation', SimpleNamespace(_actor=lambda _: actor))
+    try:
+        with pytest.raises(DataflowError, match='timed out'):
+            endpoint._send_k3_until('Quiesce', {'operation_id': 'quiesce', 'deadline_ms': 20},
+                                    deadline=time.monotonic() + .02)
+        original = endpoint._pending_k3_command
+        assert original['future'] is not None
+        with pytest.raises(DataflowError, match='still owns'):
+            endpoint._send_k3_until('Quiesce', {'operation_id': 'quiesce', 'deadline_ms': 20},
+                                    deadline=time.monotonic() + .02)
+        endpoint.begin_stop(reason='close', cancel=False, deadline=time.monotonic() + 2)
+        endpoint.finish_stop(deadline=time.monotonic() + 2)
+        assert endpoint._cleanup_completed and endpoint._pending_k3_command is None
+        commands = ray.get(actor.commands.remote(), timeout=2)
+        assert len(commands) == 2 and commands[0] == original['envelope']['operation_id']
+    finally:
+        ray.kill(actor, no_restart=True)

@@ -173,13 +173,59 @@ def test_discard_after_confirmed_activation_releases_staging():
 
 @pytest.mark.parametrize('resources', [{'CPU': 1}, {'memory': 1024}, {'CPU': float('nan'), 'memory': 1024}])
 def test_ray_hosts_refuse_missing_or_invalid_observed_capacity(monkeypatch, resources):
-    from demiflow.execution.hosts import ray_endpoints
+    from demiflow.execution.hosts import configuration
     from demiflow.execution.hosts.configuration import _ray_hosts
-    ray = SimpleNamespace(is_initialized=lambda: True,
-                          nodes=lambda: [{'Alive': True, 'NodeID': 'node', 'Resources': resources}])
-    monkeypatch.setattr(ray_endpoints, 'require_ray_core', lambda: ray)
+    monkeypatch.setattr(configuration, '_ray_nodes', lambda **kwargs:
+                        [{'Alive': True, 'NodeID': 'node', 'Resources': resources}])
     with pytest.raises(DataflowError, match='observed CPU or memory'):
-        _ray_hosts(SimpleNamespace(store_id='store'), 'revision')
+        _ray_hosts(SimpleNamespace(store_id='store'), 'revision', deadline=time.monotonic() + 1, bounds=None)
+
+
+def test_resolved_deployments_keep_original_version_namespace_and_native_object(tmp_path):
+    from demiflow.execution.hosts.pipeline_deployment import (
+        PipelineWorkerDeployment, pipeline_worker_binding, resolve_run_worker, _LOCAL)
+    from demiflow.execution.hosts.native_deployment import (
+        NativeWorkerDeployment, NativeWorkerHost, native_worker_deployments)
+    from demiflow.execution.hosts.remote_session import RemoteHostRef
+    assert resolve_run_worker(None) is _LOCAL
+    binding = PipelineWorkerDeployment('ray-installed', 'v17', 'ray_core', namespace='original')
+    with pipeline_worker_binding(binding):
+        assert resolve_run_worker(binding.reference) is binding
+        with pytest.raises(DataflowError, match='admitted Driver binding'):
+            resolve_run_worker(None)
+    host = NativeWorkerHost(RemoteHostRef('native', 'a' * 64, 'b' * 64,
+        'example.invalid', 'test', '/tmp/known-hosts', '/tmp/key'), '/usr/bin/python3')
+    native = NativeWorkerDeployment('native', tmp_path, tmp_path / 'bindings', (host,))
+    with native_worker_deployments((native,)):
+        assert resolve_run_worker('native') is native
+    binding = PipelineWorkerDeployment('native', 'v9', 'native_remote', native=native)
+    with pipeline_worker_binding(binding):
+        assert resolve_run_worker('native') is binding and binding.native is native
+
+
+def test_launch_requires_explicit_canonical_host_source_evidence():
+    from dataclasses import asdict
+    from demiflow.execution.hosts.worker_bootstrap import _validate_v3_launch
+    endpoint = _stop_endpoint(_EndpointBase, 'allocation', None)
+    config = dict(entrypoint='dataflow_worker_v3', code_pin='a' * 64, assignment={},
+        store_id='store', reclamation_binding=None, host_id='local', source_domains=['domain'],
+        bounds=asdict(endpoint._services.bounds))
+    _validate_v3_launch({'dataflow_v3': config})
+    for domains in (None, ['domain', 'domain'], ['z', 'a'], [True]):
+        with pytest.raises(DataflowError, match='source domains'):
+            _validate_v3_launch({'dataflow_v3': {**config, 'source_domains': domains}})
+
+
+def test_explicit_zero_scratch_does_not_invent_or_require_a_positive_domain(tmp_path):
+    from demiflow.resources.capacity import LocalCapacityPool
+    from demiflow.resources.contracts import ResourceError
+    pool = LocalCapacityPool(tmp_path, capacity={'cpu_millis': 1000, 'memory_bytes': 2048})
+    profile = {'cpu_millis': 100, 'memory_bytes': 1024, 'scratch_bytes': 0}
+    pool.reserve('allocation', 'a' * 64, profile, deadline_ms=1000, deadline=time.monotonic() + 1)
+    assert pool.record('allocation')['effective'] == profile
+    with pytest.raises(ResourceError, match='no scratch capacity'):
+        pool.reserve('positive', 'b' * 64, {**profile, 'scratch_bytes': 1},
+                     deadline_ms=1000, deadline=time.monotonic() + 1)
 
 
 def test_leaf_cannot_regrant_parent_and_control_slice_keeps_zero_scratch(tmp_path):
@@ -448,3 +494,125 @@ def test_poll_rejects_other_original_scope_before_exposing_event():
     endpoint._connector = SimpleNamespace(pull=lambda *args, **kwargs: (event,))
     with pytest.raises(DataflowError, match='allocation/attempt'):
         endpoint.poll(max_events=1, deadline_ms=100)
+
+
+def _stop_endpoint(endpoint_type, allocation, connector):
+    from demiflow.execution.contracts.dataflow import Bounds
+    bounds = Bounds(max_nodes=8, max_edges=8, max_partitions=8, max_depth=8,
+        max_control_bytes=1024**2, max_row_bytes=4096, max_batch_bytes=4096,
+        max_resident_bytes=4*1024**2, max_spill_bytes=1024**2, max_state_bytes=4096,
+        max_pending_events=16, max_open_files=8, max_output_rows=100, timeout_ms=3000)
+    services = SimpleNamespace(bounds=bounds, policy=SimpleNamespace(control_timeout_ms=3000),
+        journal_service=SimpleNamespace(control_account_bound=lambda: False,
+            poll_worker_replies=lambda **kwargs: ()),
+        action=SimpleNamespace(context=SimpleNamespace(ref=SimpleNamespace(run_id='run'), attempt=1)),
+        resources=SimpleNamespace(state=None, provider=SimpleNamespace(_control=connector)))
+    endpoint = endpoint_type(SimpleNamespace(allocation_id=allocation, boot_id='boot'), services=services)
+    endpoint._scope_id, endpoint._grant, endpoint._activated = 'scope', {'grant_id': 'grant'}, True
+    endpoint._assignment = SimpleNamespace(run_id='run', attempt=1, fence='fence', plan_revision=1)
+    return endpoint
+
+
+def test_stop_broadcast_precedes_wait_and_sibling_pump_preserves_receipt():
+    import socket
+    import json
+    from demiflow.execution.contracts.dataflow import WorkerEvent
+    from demiflow.execution.hosts.endpoints import LocalHostEndpoint
+    from demiflow.execution.hosts.worker_bootstrap import ControlFrameReader, recv_message, send_message
+    sockets, endpoints, workers = [], [], []
+    both_sent = threading.Barrier(2)
+    consumed = threading.Event()
+    commands, failures = [], []
+    for allocation in ('first', 'second'):
+        driver, worker = socket.socketpair()
+        sockets.extend((driver, worker))
+        driver.settimeout(3); worker.settimeout(3)
+        endpoint = _stop_endpoint(LocalHostEndpoint, allocation, SimpleNamespace(driver_socks={allocation: driver}))
+        endpoint._sock = driver
+        endpoint._control_reader = ControlFrameReader(driver, timeout_s=3)
+        endpoints.append(endpoint)
+
+        def serve(sock=worker, original=allocation):
+            try:
+                command = recv_message(sock, deadline=time.monotonic() + 3)
+                commands.append(command)
+                both_sent.wait(3)
+                if original == 'second':
+                    event = WorkerEvent(schema='demiflow.dataflow_event.v3', kind='ready', operation_id='0' * 64,
+                        run_id='run', attempt=1, fence='fence', allocation_id=original, boot_id='boot',
+                        plan_revision=1, scope_id='scope', controller_epoch=1, payload_ref=None, payload={})
+                    from demiflow.execution.contracts.dataflow_codec import encode_wire
+                    send_message(sock, {'type': 'worker_event', 'event': json.loads(encode_wire(
+                        event, type_name='WorkerEvent', bounds=endpoints[1]._services.bounds))['payload']})
+                assert consumed.wait(3)
+                send_message(sock, {'response_to': command['operation_id'], 'receipt': {'kind': 'DrainProof'}})
+            except BaseException as error:
+                failures.append(error)
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start(); workers.append(thread)
+    deadline = time.monotonic() + 3
+    try:
+        for endpoint in endpoints:
+            endpoint.begin_stop(reason='close', cancel=False, deadline=deadline)
+        original = [endpoint._stop_pending for endpoint in endpoints]
+        for endpoint in endpoints:
+            endpoint.begin_stop(reason='close', cancel=False, deadline=deadline)
+
+        def progress(current, deadline):
+            for other in endpoints:
+                if other is current:
+                    continue
+                for event in other.poll_received(max_events=4, deadline_ms=20):
+                    assert event.allocation_id == 'second' and event.kind == 'ready'
+                    consumed.set()
+
+        for endpoint in endpoints:
+            endpoint.finish_stop(deadline=deadline, progress=progress)
+        assert all(endpoint._cleanup_completed for endpoint in endpoints)
+        assert [endpoint._stop_pending for endpoint in endpoints] == original
+        assert len(commands) == 2 and consumed.is_set()
+    finally:
+        consumed.set()
+        for worker in workers:
+            worker.join(3)
+        for sock in sockets:
+            sock.close()
+    assert not failures
+
+
+def test_thread_stop_timeout_consumes_original_future_without_resubmission(tmp_path, monkeypatch):
+    from demiflow.execution.hosts import dataflow_worker_host
+    from demiflow.execution.hosts.thread import ThreadHostEndpoint
+    release = threading.Event()
+    calls = []
+    class Shell:
+        def __init__(self, *args):
+            pass
+        def handle(self, envelope):
+            calls.append(envelope)
+            assert release.wait(3)
+            return {'receipt': {'kind': 'DrainProof'}}
+        def pull_events(self, limit, *, admission=None):
+            return ()
+        def close(self):
+            pass
+    monkeypatch.setattr(dataflow_worker_host, 'HostedDataflowWorker', Shell)
+    unit = _ThreadUnit({'boot_id': 'boot', 'dataflow_v3': {'bounds': {'max_pending_events': 2}}},
+                       spec_hash='0' * 64, envelope=_envelope(tmp_path))
+    unit.ready.result(timeout=2)
+    connector = DataflowThreadConnector()
+    connector.units['allocation'] = unit
+    endpoint = _stop_endpoint(ThreadHostEndpoint, 'allocation', connector)
+    try:
+        endpoint.begin_stop(reason='close', cancel=False, deadline=time.monotonic() + .02)
+        original = endpoint._stop_pending['future']
+        with pytest.raises(DataflowError, match='deadline'):
+            endpoint.finish_stop(deadline=time.monotonic() + .02)
+        endpoint.begin_stop(reason='close', cancel=False, deadline=time.monotonic() + 1)
+        assert endpoint._stop_pending['future'] is original and len(calls) == 1
+        release.set()
+        endpoint.finish_stop(deadline=time.monotonic() + 1)
+        assert endpoint._cleanup_completed and len(calls) == 1
+    finally:
+        release.set()
+        assert unit.shutdown(timeout_ms=2000)

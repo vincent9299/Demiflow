@@ -43,7 +43,12 @@ def execute_probe(request, *, root, store_id, host_id, deadline, limits=None):
     with closing(RunArtifactStore(root=root, store_id=store_id, journal=None, bounds=bounds, readonly=True)) as store:
         try:
             kind, payload = request['kind'], request['payload']
-            if kind == 'shared_memory':
+            if kind == 'runtime':
+                if type(payload) is not dict or payload:
+                    raise DataflowError('INVALID_CONTRACT', 'Runtime probe accepts no claimed revision')
+                from ..seal.program_identity import platform_identity
+                result = dict(runtime_revision=platform_identity())
+            elif kind == 'shared_memory':
                 if type(payload) is not dict or payload:
                     raise DataflowError('INVALID_CONTRACT', 'Host shared-memory probe accepts no declarations')
                 from .shared_capability import probe_shared_memory

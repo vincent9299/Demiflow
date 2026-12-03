@@ -172,12 +172,41 @@ def resolve_pipeline_worker(reference):
 
 
 def resolve_run_worker(reference):
-    """Project an admitted Pipeline binding or the original native SDK binding."""
+    """Return the original installed object, preserving version and namespace."""
     binding = _BINDINGS.get()
     if binding is not None and binding.reference == reference:
-        return binding.provider, binding.native
+        return binding
+    if reference is None:
+        return resolve_pipeline_worker(None)
+    identifier(reference)
     from .native_deployment import resolve_native_deployment
-    return 'native_remote', resolve_native_deployment(reference)
+    return resolve_native_deployment(reference)
+
+
+@contextmanager
+def admitted_worker_host(*, execution_binding, deployment_ref, provider_hint=None):
+    """Bind the run's one host reference to original installed/connected facts."""
+    from demiflow.execution.contracts.dataflow import WorkerHostRef
+    from .ray_connection import connect_ray_core, observe_ray_connection
+    if provider_hint not in (None, 'local', 'ray_core', 'native_remote'):
+        raise DataflowError('INVALID_CONTRACT', 'Unsupported Worker host intent')
+    if deployment_ref is None and provider_hint == 'ray_core':
+        # The selected adapter is only an intent. This path must already have
+        # an actual Core driver; importing Ray is not admission to a cluster.
+        control = observe_ray_connection()
+        yield WorkerHostRef('ray_core', None, execution_binding, control)
+        return
+    deployment = resolve_run_worker(deployment_ref)
+    provider = ('native_remote' if type(deployment) is NativeWorkerDeployment
+                else deployment.provider)
+    if provider_hint is not None and provider_hint != provider:
+        raise DataflowError('FENCED', 'Worker intent differs from the installed deployment')
+    with ExitStack() as stack:
+        control = deployment
+        if provider == 'ray_core':
+            control = stack.enter_context(connect_ray_core(
+                namespace=deployment.namespace, deployment=deployment))
+        yield WorkerHostRef(provider, deployment_ref, execution_binding, control)
 
 
 def admitted_pipeline_worker(request):

@@ -288,7 +288,8 @@ def _run_v3_worker(launch_spec, sock):
     # The initial store only reads the authenticated grant; RuntimeServices
     # replaces it with the worker journal port before any write is admitted.
     mailbox.store = RunArtifactStore(root=Path(config["store_root"]),
-        store_id=config["store_id"], journal=None, bounds=bounds)
+        store_id=config["store_id"], journal=None, bounds=bounds,
+        reclamation_binding=config['reclamation_binding'])
     config.update(transport=mailbox, mailbox=mailbox)
     launch_spec = dict(launch_spec, dataflow_v3=config)
     runtime = WorkerRuntime(launch_spec, control=send,
@@ -378,6 +379,21 @@ def _validate_v3_launch(launch_spec):
         raise DataflowError("CODE_MISMATCH", "v3 code pin must be a 64-hex digest")
     if "assignment" not in v3:
         raise DataflowError("INVALID_CONTRACT", "v3 assignment artifact is missing")
+    if 'reclamation_binding' not in v3:
+        raise DataflowError('INVALID_CONTRACT', 'v3 launch is missing its original reclamation binding')
+    from demiflow.execution.storage.lease import validate_reclamation_binding
+    validate_reclamation_binding(v3['reclamation_binding'], store_id=v3['store_id'])
+    from demiflow.execution.contracts.dataflow import Bounds
+    from demiflow.execution.contracts.recovery_contract import identifier
+    domains = v3.get('source_domains')
+    bounds = Bounds(**v3['bounds'])
+    if (type(domains) is not list or len(domains) > bounds.max_nodes
+            or any(type(domain) is not str for domain in domains)
+            or domains != sorted(set(domains))):
+        raise DataflowError('INVALID_CONTRACT', 'v3 launch lacks canonical original source domains')
+    identifier(v3['host_id'])
+    for domain in domains:
+        identifier(domain)
 
 
 def main():
