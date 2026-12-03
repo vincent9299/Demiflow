@@ -1919,10 +1919,6 @@ class OperatorKernel:
                     return  # Remaining groups and their expired timer stay owned.
             self._timer_deadline = None
 
-    def _flush_oldest_group(self) -> Iterator[Record]:
-        key = next(iter(self._groups))
-        yield from self._emit_group(key, last=False)
-
     def _emit_group(self, key: str, *, last: bool) -> Iterator[Record]:
         from demiflow.execution.kernels.dataflow import _output_record, _OutputBudget
 
