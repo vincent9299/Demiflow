@@ -149,7 +149,7 @@ def advance_source_chunk(runner, source, split_id, reader, *, max_records, deadl
             deadline_ms=reader.services.clock_ms() + deadline_ms)
     count = reader.reader._next_sequence - before
     if count:
-        runner._metrics[source]['rows_output'] += count
+        runner._metrics[source]['rows_output'] = runner._next_metric(source, 'rows_output', count)
         runner._dirty_metrics.add(source)
     if status == 'chunk':
         source_chunk_ready(runner, reader, chunk)
