@@ -129,6 +129,11 @@ class AsyncInstance:
             if any(not callable(getattr(resources, method, None)) for method in methods):
                 raise DataflowError('INVALID_CONTRACT', 'Explicit resources lack their instance lifecycle contract')
         self._work_open = True
+        self._work_detached = False
+        self._adapter_detached = False
+        self._resources_detached = False
+        self._work_tasks = set()
+        self._callback_work = set()
         self.timeout = services.bounds.timeout_ms / 1000
         self.callback_timeout = timeout
         self.loop = None
@@ -160,10 +165,12 @@ class AsyncInstance:
     def __getattr__(self, name):
         return getattr(self.target, name)
 
-    def resolve(self, value, *, closing=False, timeout=None, callback_timeout=None, business_call=False):
+    def resolve(self, value, *, closing=False, timeout=None, callback_timeout=None, business_call=False,
+                work_owner=None):
+        work_owner = self if work_owner is None else work_owner
         if self._shared is not None:
             return self._shared.base.resolve(value, closing=closing, timeout=timeout,
-                                             callback_timeout=callback_timeout, business_call=business_call)
+                callback_timeout=callback_timeout, business_call=business_call, work_owner=work_owner)
         if not closing:
             try:
                 self.check_lifecycle()
@@ -193,6 +200,8 @@ class AsyncInstance:
             task = asyncio.current_task()
             if not closing:
                 self._tasks.add(task)
+            if business_call and not closing:
+                work_owner._work_tasks.add(task)
             try:
                 if not closing and self._stopping.is_set():
                     if inspect.iscoroutine(value):
@@ -200,7 +209,7 @@ class AsyncInstance:
                     raise DataflowError("CANCELLED", "operator is stopping")
                 if not closing and business_call:
                     return await self._timed_callback(value, callback_timeout, completion=completion,
-                                                      deadline=deadline)
+                                                      deadline=deadline, work_owner=work_owner)
                 return await value
             except asyncio.CancelledError as exc:
                 # asyncio's Future bridge otherwise replaces this with an empty
@@ -209,6 +218,7 @@ class AsyncInstance:
                 return _CancelledCall(exc)
             finally:
                 self._tasks.discard(task)
+                work_owner._work_tasks.discard(task)
         # The real Task, not the cancellable concurrent Future, owns this hold.
         # The task factory takes it before scheduling any user coroutine.
         token = _CALLBACK_WORK.set(_CallbackWork(completion) if business_call and not closing else None)
@@ -245,10 +255,12 @@ class AsyncInstance:
                 future.cancel()
             raise
 
-    async def _timed_callback(self, value, timeout, *, completion=None, deadline=None):
+    async def _timed_callback(self, value, timeout, *, completion=None, deadline=None, work_owner=None):
         # A shared actor can be serving another occurrence concurrently. Own
         # only this invocation's tasks/to_thread work; never cancel all calls.
         owner = _CallbackWork(completion)
+        work_owner = self if work_owner is None else work_owner
+        work_owner._callback_work.add(owner)
         token = _CALLBACK_WORK.set(owner)
         if deadline is None:
             deadline = time.monotonic() + self.timeout
@@ -311,6 +323,8 @@ class AsyncInstance:
                         else:
                             await asyncio.sleep(.01)
             finally:
+                if not any(not task.done() for task in owner.tasks) and not self._async_work.pending_for(owner):
+                    work_owner._callback_work.discard(owner)
                 CALLBACK_DEADLINE.reset(deadline_token)
                 _CALLBACK_WORK.reset(token)
 
@@ -412,20 +426,34 @@ class AsyncInstance:
                 self._lifecycle_failure = error
 
     def detach_work(self, detach, *, deadline):
-        """Close admission and retain the base only after actual work has drained."""
-        if not self.resident or not self._work_open or self._stopping.is_set():
-            raise DataflowError('FENCED', 'No healthy resident work to detach')
+        """Retire this binding on its original loop, including failed/private work."""
+        if self._work_detached:
+            return
+        if self._closed:
+            raise DataflowError('FENCED', 'Cannot detach an owner that has physically closed')
         self._work_open = False
+        base = self if self._shared is None else self._shared.base
+        if self._shared is None and self._stopping.is_set():
+            self._drain(background=True, deadline=deadline)
 
         async def drain_and_detach():
             current = asyncio.current_task()
-            async def drain_tasks(*, include_services):
+            async def drain_tasks():
                 while True:
-                    pending = asyncio.all_tasks() - {current, self._owner_task}
-                    if not include_services:
+                    if self._shared is None:
+                        pending = asyncio.all_tasks() - {current, self._owner_task}
                         pending.difference_update(self._service_tasks)
-                    if not pending and not self._async_work.pending(
-                            exclude_service=None if include_services else self):
+                        threads = base._async_work.pending(exclude_service=base)
+                    else:
+                        # A view cannot drain or cancel another occurrence's
+                        # callbacks on their common actor loop.
+                        pending = set(self._work_tasks)
+                        for owner in self._callback_work:
+                            pending.update(owner.tasks)
+                        pending = {task for task in pending if not task.done()}
+                        threads = any(base._async_work.pending_for(owner) for owner in self._callback_work)
+                    if not pending and not threads:
+                        self._callback_work.clear()
                         return
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
@@ -434,22 +462,27 @@ class AsyncInstance:
                         await asyncio.wait(pending, timeout=min(.01, remaining))
                     else:
                         await asyncio.sleep(min(.01, remaining))
-            # A resource's original service task can live until detach closes
-            # its HTTP owner. First drain business, then trigger that actual
-            # cleanup and finally require the service task's physical exit.
-            await drain_tasks(include_services=False)
-            self.check_lifecycle()
-            await detach(self.target, deadline=deadline)
-            if self.resources is not None:
-                await self.resources.detach_work(deadline=deadline)
+            await drain_tasks()
+            if not self._adapter_detached:
+                await detach(self.target, deadline=deadline)
+                self._adapter_detached = True
+            if not self._resources_detached:
+                hook = getattr(self.resources, 'detach_work', None)
+                if hook is not None:
+                    await hook(deadline=deadline)
+                self._resources_detached = True
             # Instance service owners can intentionally survive a work rebind.
             # Their provider's detach proves old work IO/authority has retired;
             # generic cleanup must not wait for the whole service lifetime.
-            await drain_tasks(include_services=False)
+            await drain_tasks()
 
         timeout = self._remaining(deadline)
         self.resolve(drain_and_detach(), closing=True, timeout=timeout)
-        self.services = None
+        self._work_detached = True
+        # Private final-close hooks may still need their original cleanup
+        # capabilities. Only a reusable owner clears them before a new bind.
+        if self.resident:
+            self.services = None
         self.native_scope = None
         self.native_call_ordinal = 0
 
@@ -472,6 +505,9 @@ class AsyncInstance:
         self.services = services
         self.timeout = services.bounds.timeout_ms / 1000
         self._work_open = True
+        self._work_detached = False
+        self._adapter_detached = False
+        self._resources_detached = False
 
     def _remaining(self, deadline):
         if deadline is None:

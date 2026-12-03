@@ -117,3 +117,30 @@ def test_direct_input_readiness_rechecked_under_business_lock():
     finally:
         import time
         runner.close(deadline=time.monotonic() + 1)
+
+
+def test_failed_output_flush_does_not_mark_node_finished():
+    from types import SimpleNamespace
+    from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
+    runner = WorkerGraphRunner.__new__(WorkerGraphRunner)
+    runner._finished, runner._dirty_metrics = set(), set()
+    runner.e = SimpleNamespace(_node_specs={'node': SimpleNamespace(kernel=SimpleNamespace(configuration={}))})
+    runner._work_binding = None
+    edge = SimpleNamespace(edge_id='edge', consumer='outside')
+    runner._outgoing, runner._closed_outputs = {'node': [edge]}, set()
+    runner._exchange = {'edge': SimpleNamespace(mode='memory_incremental', consumer_partitions=('p1',), route_epoch=1)}
+    runner.partition, runner._transport_tails, runner._emitted_eoi = 'p0', {}, set()
+    runner._flush_metrics = lambda: None
+    calls = []
+    def flush(**kwargs):
+        calls.append('flush')
+        if len(calls) == 1:
+            raise DataflowError('UNKNOWN_EFFECT', 'original output still pending')
+    runner._flush_delivery_blocks = flush
+    runner._send = lambda *args: calls.append('eoi')
+    with pytest.raises(DataflowError, match='UNKNOWN_EFFECT'):
+        runner._finish_node('node')
+    assert runner._finished == set() and runner._emitted_eoi == set()
+    runner._finish_node('node')
+    assert runner._finished == {'node'} and runner._emitted_eoi == {'edge'}
+    assert calls == ['flush', 'flush', 'eoi']
