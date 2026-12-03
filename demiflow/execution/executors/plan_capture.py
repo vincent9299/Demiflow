@@ -63,18 +63,55 @@ class _Capture:
         self.action_id = action_id
         self.submission = submission
 
-    def intercept(self, request, *, policy, bounds):
+    def intercept(self, request, *, execution, provider):
         from demiflow.planning.dataflow_compile import lower_action
         from demiflow.execution.contracts.dataflow_errors import DataflowError
         if self.result is not None:
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'construction caught the planning boundary; later actions cannot be guessed')
-        compiled = lower_action(request, bounds=bounds, on_compiled=self.on_compiled)
+        policy, bounds, inputs = _compile_environment(request, execution, provider=provider)
+        compiled = lower_action(request, bounds=bounds, inputs=inputs, on_compiled=self.on_compiled)
         contract = None
         if self.submission:
             from demiflow.execution.pipeline.managed_native import submission_contract
-            contract = submission_contract(request, compiled, bounds=bounds)
-        self.result = CapturedAction(compiled, request.kind, request.provider, policy, bounds, submission=contract)
+            contract = submission_contract(request, compiled, bounds=bounds, provider=policy.provider)
+        self.result = CapturedAction(compiled, request.kind, policy.provider, policy, bounds, submission=contract)
         raise _Captured()
+
+
+def _compile_environment(request, execution, *, provider):
+    """Resolve the original declared limits without a Run, host or admission."""
+    from demiflow.execution.action_driver.services import select_worker_mode
+    from demiflow.execution.compiler_support.dataflow_compile_inputs import (
+        CompileDefaults, CompileInputs, ReportBindings,
+    )
+    from demiflow.execution.contracts.dataflow import EXECUTION_LIMITS, execution_ceilings
+    from demiflow.execution.pipeline.checked import current
+    from demiflow.execution.scheduler.native_limits import resolve_action_limits
+
+    limits, explicit = dict(execution.limits), set(execution.explicit_limits)
+    options = {}
+    for field, option in (('workers', 'max_active_workers'), ('memory_bytes', 'memory_bytes'),
+                          ('default_partitions', 'default_partitions')):
+        value = getattr(execution, field)
+        if value is not None:
+            options[option] = value
+    mode = select_worker_mode(request.source, request.plan, execution,
+                              provider=provider, limits=limits)
+    if mode is not None:
+        options['worker_mode'] = mode
+    policy, bounds = resolve_action_limits(options=options, limits=limits, explicit=explicit,
+        ceilings=execution_ceilings(request.arguments.get(EXECUTION_LIMITS)),
+        declared=dict(execution.native_resources) if execution.native_resources is not None else None,
+        native_inherited=execution.native_resources_inherited, provider=provider)
+    report = current()
+    inputs = CompileInputs(defaults=CompileDefaults(batch_rows=execution.batch_rows,
+        block_size=execution.block_size, partitions=execution.partitions),
+        report=ReportBindings(report) if report is not None else None,
+        explicit_limits=execution.explicit_limits,
+        aggregate_batch_rows=min(execution.limits['batch_rows'],
+                                 execution.batch_rows or execution.limits['batch_rows'],
+                                 execution.block_size or execution.limits['batch_rows']))
+    return policy, bounds, inputs
 
 
 @contextmanager
