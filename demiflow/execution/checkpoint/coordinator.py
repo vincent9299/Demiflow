@@ -1495,7 +1495,8 @@ class DataflowCheckpointCoordinator:
         return prove_local_boundaries(active_boundaries, cut=pending.request, physical=self._physical,
             graph=graph, store=self._store, bounds=self._physical.bounds,
             delivery_evidence=pending.captured_events, terminal_evidence=terminals, completed_evidence=completed,
-            prior_proof=self._last_boundary_proof)
+            prior_proof=self._last_boundary_proof,
+            active_contributions={value.work_id: value for value in contributions if value.completion_ref is None})
 
     def _read_boundary_completion(self, contribution):
         """Read material already authenticated by contribute_completion or the prior ACK."""

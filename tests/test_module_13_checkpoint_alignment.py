@@ -1681,3 +1681,28 @@ def test_source_eof_projection_retains_actual_emitted_bodies_and_rejects_a_missi
             project_candidate(c, pending, store=args['store'])
         for held in pending.owned_refs:
             parent.release_closure(held, owner=request.cut_id)
+
+
+@pytest.mark.parametrize('rows', [0, 4])
+def test_active_finite_candidate_proves_actual_saved_seal_without_natural_completion(tmp_path, monkeypatch, rows):
+    from test_module_11_finite_waves import active_sealed
+    from test_runtime_v3_artifact_accounting import store_fixture
+    with store_fixture(tmp_path) as (_, store, _):
+        boundaries, contribution, _, args = active_sealed(store, total=rows, include_consumer=False)
+        c = object.__new__(checkpoint.DataflowCheckpointCoordinator)
+        c._physical, c._store, c._last_boundary_proof = args['physical'], store, None
+        monkeypatch.setattr(type(c), '_boundary_graph', lambda self: args['graph'])
+        # These values enter at 13's authenticated saved-capture boundary;
+        # the actual 11 reader verifies original channel/frontier bytes.
+        pending = checkpoint._PendingCut(args['cut'])
+        pending.contributions[contribution.participant_id] = contribution
+        pending.local_boundaries.update(boundaries)
+        pending.captured_events.update(args['delivery_evidence'])
+        proof = c._prove_local_candidate(pending)
+        assert not proof.completed_digests and contribution.completion_ref is None
+        assert set(proof.boundary_digests) == {contribution.work_id}
+        original = contribution.operator_states
+        pending.contributions[contribution.participant_id] = replace(contribution, operator_states={})
+        with pytest.raises(DataflowError, match='frontier|EOI'):
+            c._prove_local_candidate(pending)
+        assert contribution.operator_states == original
