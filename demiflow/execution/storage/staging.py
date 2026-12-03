@@ -8,6 +8,7 @@ The shared artifact filesystem must support coherent POSIX flock/hardlink/fsync.
 from __future__ import annotations
 
 from typing import Mapping
+from contextlib import contextmanager
 from demiflow.execution.contracts.dataflow import ArtifactReply
 
 from demiflow.execution.contracts.dataflow import ArtifactCommand
@@ -404,32 +405,44 @@ def finish_host_write_probe(owner, actual_result, *, deadline):
             lease.close()
 
 
-def inspect_chunk_staging_owner(action, *, store_id, reservation_id):
-    """Observe the actual held writer in the original authenticated lock domain.
+def _command_deadline(action, bounds):
+    """Use the original run clocks and sealed command bound, without renewal."""
+    import time
+    run = action.context
+    run.check_stop()
+    now = time.monotonic()
+    remaining = min(run.deadline - time.time(), run.limits['timeout_s'] - (now - run.started),
+                    bounds.timeout_ms / 1000)
+    if remaining <= 0:
+        raise DataflowError('DEADLINE_EXCEEDED', 'Staging registration exhausted its original deadline')
+    return now + remaining
 
-    This local provider path does not borrow an arbitrary worker's host name.
-    Additional providers must bind their actual driver verification host first.
-    The returned proof stays inside 14→15 and is never accepted from wire.
+
+@contextmanager
+def inspect_chunk_staging_owner(action, *, store_id, reservation_id, bounds, deadline):
+    """Keep the actual original host/root observation through registration.
+
+    The driver observes the existing writer's locked owner. It does not borrow
+    that worker's host identity or create a new physical owner on its behalf.
     """
-    from .lease import validate_reclamation_binding, shared_access
-    binding = action.context.journal.source_binding(identity(['artifact-reclamation-binding-v1', store_id]))
-    binding = validate_reclamation_binding(binding, store_id=store_id)
-    if (binding is None or binding['root_identity']['provider_id'] != 'local'
-            or tuple(binding['root_identity']['host_ids']) != ('local',)):
-        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Chunk staging lacks an actual verified local registration host')
-    root = action.context.directory / '.dataflow-store'
-    original = binding['root_identity']['root_v2']
-    with shared_access(root, expected=original, require_protocol=True) as lease:
-        owner, _ = staging_paths(root, store_id, reservation_id)
-        inode = inspect_held_owner(owner)
-        if os.statvfs(owner).f_fsid != original[1]:
-            raise DataflowError('FENCED', 'Chunk owner is outside its original lock filesystem')
-        lease.check()
-        lock_domain = identity(['artifact-lock-domain-v1', binding['reclamation_protocol'], list(original)])
-        proof = dict(schema='demiflow.staging_owner_proof.v1', capability_digest=binding['capability_digest'],
-                     lock_domain=lock_domain, owner_inode=inode[1], creator_host='local',
-                     owner_version=identity(['staging-owner-v1', lock_domain, store_id, reservation_id, inode[1]]))
-        return inode, proof
+    from .lease import collector_domain
+    from ..contracts.errors import UnprovenGC
+    try:
+        with collector_domain(action.context.journal, store_id=store_id, bounds=bounds,
+                              deadline=deadline, action_id=action.action_id) as (store, binding, host):
+            original = binding['root_identity']['root_v2']
+            with store.file_slots(1):
+                owner, _ = staging_paths(store.root, store_id, reservation_id)
+                inode = inspect_held_owner(owner)
+                if os.statvfs(owner).f_fsid != original[1]:
+                    raise DataflowError('FENCED', 'Chunk owner is outside its original lock filesystem')
+                lock_domain = identity(['artifact-lock-domain-v1', binding['reclamation_protocol'], list(original)])
+                proof = dict(schema='demiflow.staging_owner_proof.v1', capability_digest=binding['capability_digest'],
+                             lock_domain=lock_domain, owner_inode=inode[1], creator_host=host,
+                             owner_version=identity(['staging-owner-v1', lock_domain, store_id, reservation_id, inode[1]]))
+                yield inode, proof
+    except UnprovenGC as exc:
+        raise DataflowError('FENCED', 'Staging registration lacks an original verified host domain') from exc
 
 
 def recover_staging(action, *, bounds, max_items=1024, released_work=None, deadline=None):
@@ -673,16 +686,18 @@ def apply_artifact_command(action: "RunAction", command: ArtifactCommand, *, bou
         owner, _ = staging_paths(action.context.directory / '.dataflow-store', command.owner, command.operation_id)
         original = ((action.context.ref.run_id, action.action_id, *binding[:2])
                     if binding is not None and binding[2] is None else None)
-        proof = None
-        if command.allocation_scope_id is not None and command.checkpoint_id is None:
-            inode, proof = inspect_chunk_staging_owner(action, store_id=command.owner, reservation_id=command.operation_id)
-        else:
-            inode = inspect_held_owner(owner, original_program_owner=original)
-        charged = journal.begin_dataflow_staging(fence, command.operation_id, command.owner,
-            inode, command.size_bytes, ceiling=bounds.max_spill_bytes, binding=binding, checkpoint=checkpoint,
-            driver_action_id=action.action_id if binding is None else None,
-            allocation_scope_id=command.allocation_scope_id if proof is not None else None,
-            scope_proposal=command.scope_proposal, physical_proof=proof)
+        from contextlib import nullcontext
+        scoped = command.allocation_scope_id is not None and command.checkpoint_id is None
+        observation = (inspect_chunk_staging_owner(action, store_id=command.owner,
+                           reservation_id=command.operation_id, bounds=bounds,
+                           deadline=_command_deadline(action, bounds)) if scoped else
+                       nullcontext((inspect_held_owner(owner, original_program_owner=original), None)))
+        with observation as (inode, proof):
+            charged = journal.begin_dataflow_staging(fence, command.operation_id, command.owner,
+                inode, command.size_bytes, ceiling=bounds.max_spill_bytes, binding=binding, checkpoint=checkpoint,
+                driver_action_id=action.action_id if binding is None else None,
+                allocation_scope_id=command.allocation_scope_id if scoped else None,
+                scope_proposal=command.scope_proposal, physical_proof=proof)
         return ArtifactReply(command.operation_id, None, charged)
     original_scope = command.allocation_scope_id if command.checkpoint_id is None else None
     if command.kind == 'prepare_staging':
