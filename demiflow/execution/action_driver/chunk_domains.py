@@ -690,7 +690,9 @@ def _retire_confirmed_memory(ex, domain_id):
 
 def release_source_custody(ex):
     """After real physical exit/unconfirmed cut cleanup, drop driver roots only."""
+    from .dataflow import _retain_cleanup_error
     seen = set()
+    failure = None
     for state in ex._chunk_domains.values():
         entries = [entry for name in ('ready', 'active', 'completed', 'retained')
                    for entry in state[name].values()]
@@ -698,12 +700,19 @@ def release_source_custody(ex):
             entries.append(state['last_ready'])
         for entry in entries:
             ref, owner = entry['source_ref'], entry['source_hold']
-            if type(ref) is not ArtifactRef or (ref, owner) in seen:
+            if (type(ref) is not ArtifactRef or (ref, owner) in seen
+                    or entry.get('source_hold_released', False)):
                 continue
-            reply = _scope_store(ex, entry['chunk']).release_closure(ref, owner=owner)
-            if reply.present is not None or reply.charged_bytes:
-                raise DataflowError('UNKNOWN_EFFECT', 'Driver source root cleanup is not confirmed')
             seen.add((ref, owner))
+            try:
+                reply = _scope_store(ex, entry['chunk']).release_closure(ref, owner=owner)
+                if reply.present is not None or reply.charged_bytes:
+                    raise DataflowError('UNKNOWN_EFFECT', 'Driver source root cleanup is not confirmed')
+                entry['source_hold_released'] = True
+            except BaseException as exc:
+                failure = _retain_cleanup_error(failure, exc, 'Source root cleanup also failed: ')
+    if failure is not None:
+        raise failure
 
 
 def accept_completion(ex, event):
