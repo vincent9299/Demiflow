@@ -80,6 +80,7 @@ class MaterialBatchSink(Datasink):
         self.scope, self.declaration = scope, declaration
         self.store, self.bounds, self.parent_action_id = store, bounds, parent_action_id
         self.sink_id = declaration['sink_id']
+        self._inspection_sinks = []
         self.target = approved_material_target(declaration['target'])
         batch = declaration['batch']
         rows = batch['rows'] if batch.get('selected') is None else len(batch['selected'])
@@ -128,6 +129,8 @@ class MaterialBatchSink(Datasink):
         return native
 
     def _inspect_original(self, native):
+        if self._inspection_sinks:
+            raise DataflowError('CAPACITY_PENDING', 'Original material inspection still owns its close obligation')
         from demiflow.execution.pipeline.run_context import RunAction
         from demiflow.execution.checkpoint.commit import commit_write_context
         from demiflow.execution.journal.dataflow_stage_facts import stream_scope
@@ -150,19 +153,36 @@ class MaterialBatchSink(Datasink):
             parent = RunAction(self.scope.context, self.parent_action_id, parent['declaration'])
             rows = MaterialBatchSink(action, declaration, store=self.store, bounds=self.bounds,
                                      parent_action_id=self.parent_action_id)
-            composite = object_rows_for_write_scope(parent, action, rows,
-                prepared=prepared, status=original['status'])
+            self._inspection_sinks.append(rows)
             try:
+                composite = object_rows_for_write_scope(parent, action, rows,
+                    prepared=prepared, status=original['status'])
                 composite.inspect_recorded(prepared, commit_write_context(action, native['commit_id']),
                                            original['receipts'][self.sink_id])
             finally:
-                rows.close()
+                self._close_inspection(rows)
             return
         sink = material_sink(self.target, action, self.store, self.bounds,
                              sink_id=self.sink_id, rows=native['data']['rows'],
                              write_options=declaration['write_options'])
-        sink.inspect_recorded(prepared['native'],
-                              commit_write_context(action, native['commit_id']), native)
+        self._inspection_sinks.append(sink)
+        try:
+            sink.inspect_recorded(prepared['native'],
+                                  commit_write_context(action, native['commit_id']), native)
+        finally:
+            self._close_inspection(sink)
+
+    def _close_inspection(self, sink):
+        import sys
+        original = sys.exception()
+        try:
+            sink.close()
+        except BaseException as error:
+            if original is None:
+                raise
+            original.add_note('Original material inspection close is still pending: ' + str(error))
+        else:
+            self._inspection_sinks.remove(sink)
 
     def inspect(self, prepared, context):
         """Only no-effect has deterministic lookup; target uncertainty stays unknown."""
@@ -195,9 +215,21 @@ class MaterialBatchSink(Datasink):
         self.close()
 
     def close(self):
-        """Physically close the approved native target's original phase resources."""
-        if self.native is not None:
-            self.native.close()
+        """Close actual native and historical inspection owners, retaining failures."""
+        errors = []
+        sinks = ([self.native] if self.native is not None else []) + self._inspection_sinks[:]
+        for sink in sinks:
+            try:
+                sink.close()
+            except BaseException as error:
+                errors.append(error)
+            else:
+                if any(held is sink for held in self._inspection_sinks):
+                    self._inspection_sinks.remove(sink)
+        if errors:
+            for error in errors[1:]:
+                errors[0].add_note('Another original material close is still pending: ' + str(error))
+            raise errors[0]
 
 
 def selected_material_rows(batch, *, sink, partition):
