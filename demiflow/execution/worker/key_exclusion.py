@@ -55,6 +55,9 @@ class FixedKeyExclusion:
                 return 1
             step = self.scans[source].advance(rows, size)
             if step is None:
+                # EOF does not close the scan's original native cursor.
+                # Keep it in this owner until its actual close succeeds.
+                self.scans[source].close()
                 del self.scans[source]
                 runner._finish_source_split(self.splits[source], source)
                 if source == self.right:
@@ -63,14 +66,22 @@ class FixedKeyExclusion:
             new, count, charged = step
             runner._source_window.accept_slice(count, charged)
             runner._frame_metadata_bytes = None
+            outputs = runner._next_metric(source, 'rows_output', count)
+            if runner._track_input_progress:
+                runner._next_metric(self.exclude, 'rows_input', count)
+            projected = None
+            if source == self.right:
+                projected = runner._next_metric(self.project, 'rows_output', count)
+                if runner._track_input_progress:
+                    runner._next_metric(self.project, 'rows_input', count)
             if new is not None:
                 self.algorithm.push('left' if source == self.left else 'right', *new)
-            runner._metrics[source]['rows_output'] += count
+            runner._metrics[source]['rows_output'] = outputs
             runner._note_input(self.exclude, count)
             runner._dirty_metrics.update((source, self.exclude))
             if source == self.right:
                 runner._note_input(self.project, count)
-                runner._metrics[self.project]['rows_output'] += count
+                runner._metrics[self.project]['rows_output'] = projected
                 runner._dirty_metrics.add(self.project)
             runner._source_rows_since_cut += count
             if not runner._source_overlap and runner._source_rows_since_cut >= runner._source_quantum:
@@ -86,6 +97,7 @@ class FixedKeyExclusion:
             self.finish_node(runner, self.terminal)
             return 1
         positions, table, version = selected
+        outputs = runner._next_metric(self.exclude, 'rows_output', table.num_rows)
         start = 0
         source_split = next(s for s in runner._source_splits
                             if s.split_id == self.splits[self.left])
@@ -94,7 +106,7 @@ class FixedKeyExclusion:
             runner._accept_arrow_result(self.terminal, batch, positions=positions.slice(start,batch.num_rows),
                 producer=producer, source_split=source_split, version=version)
             start += batch.num_rows
-        runner._metrics[self.exclude]['rows_output'] += start
+        runner._metrics[self.exclude]['rows_output'] = outputs
         runner._dirty_metrics.add(self.exclude)
         return 1
 
