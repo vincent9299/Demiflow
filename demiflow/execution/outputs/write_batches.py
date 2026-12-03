@@ -210,11 +210,8 @@ class GraphWriteBatches:
         from demiflow.execution.pipeline.run_context import RunAction
 
         scope = RunAction(self.run, scope_id, declaration)
-        if self.material is not None:
-            from .material_batches import MaterialBatchSink
-            return scope, MaterialBatchSink(scope, declaration, store=self.store, bounds=self.bounds,
-                                             parent_action_id=self.action.action_id)
-        return scope, _BatchSink(scope, declaration)
+        return scope, _BatchSink(scope, declaration, store=self.store, bounds=self.bounds,
+                                parent_action_id=self.action.action_id)
 
     def request(self, command, body, ref):
         from .sinks import publication_blocks

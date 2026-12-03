@@ -223,16 +223,29 @@ class LanceSink(Datasink):
             for raw in iter(lambda: stream.read(1024**2), b""):
                 digest.update(raw)
         result = dict(path=str(path.relative_to(self.run.directory)), bytes=path.stat().st_size,
-                      sha256=digest.hexdigest(), rows=rows, schema_hash=schema_hash(schema), base_version=base)
+                      sha256=digest.hexdigest(), rows=rows, schema_hash=schema_hash(schema), base_version=base,
+                      input_schema_hash=schema_hash(schema), effect='publish', target_rows_after=None)
+        if self.spec.mode == 'merge':
+            if base is None:
+                raise LanceResourceNotFound('Merge requires its original existing target')
+            result['schema_hash'] = schema_hash(current.schema)
+        else:
+            result['target_rows_after'] = (open_lance_dataset(self.spec.uri, base, self.spec.storage_options).count_rows()
+                + rows if self.spec.mode == 'append' and base is not None else rows)
         if inference_changed:
             from demiflow.execution.contracts.record_schema import encode
             from .write_schema import schema_bounds
             result['inferred_schema'] = encode(schema, bounds=schema_bounds(self.run.limits))
-        if schema_additions:
+        if self.spec.mode == 'merge':
             from demiflow.lance.schema_merge import persist_schema_merge
-            result['schema_merge'] = persist_schema_merge(self.run, self.spec,
-                source=path, source_rows=rows, root=self.root, disk_limit=self.schema_merge_disk_bytes,
-                batch_rows=self.run.limits['batch_rows'])
+            result['schema_merge'] = persist_schema_merge(self.run,
+                replace(self.spec, expected_version=base, schema=schema), source=path, source_rows=rows,
+                root=self.root, disk_limit=self.schema_merge_disk_bytes or self.run.limits['max_scratch_bytes'],
+                batch_rows=self.run.limits['batch_rows'], existing=not schema_additions)
+            facts = result['schema_merge']['facts']
+            result.update(schema_hash=facts['schema_hash'], target_rows_after=facts['target_rows'])
+            if not schema_additions and not facts['updated'] and not facts['inserted']:
+                result['effect'] = 'none'
         return result
 
 
@@ -265,6 +278,27 @@ class LanceSink(Datasink):
         import json
         if 'publication' not in prepared:
             self._path(prepared)
+        if prepared.get('effect') == 'none':
+            # An authenticated empty input with unchanged schema has no target
+            # transaction. Keep the fixed base; do not fabricate a successor.
+            facts = prepared.get('schema_merge', {}).get('facts', {})
+            if (self.spec.mode != 'merge' or facts.get('kind') != 'existing_update.v1'
+                    or facts['updated'] or facts['inserted']
+                    or facts['rows'] != prepared['rows'] or facts['ignored'] != prepared['rows']
+                    or facts['base'] != prepared['base_version'] or facts['schema_hash'] != prepared['schema_hash']
+                    or facts['target_rows'] != prepared.get('target_rows_after')
+                    or prepared.get('target_rows_after') is None or prepared['base_version'] is None):
+                raise RecoveryContractError('Invalid no-effect Lance preparation')
+            dataset = open_lance_dataset(self.spec.uri, prepared['base_version'], self.spec.storage_options)
+            if (schema_hash(dataset.schema) != prepared['schema_hash']
+                    or dataset.count_rows() != prepared['target_rows_after']):
+                raise RecoveryContractError('No-effect merge differs from its original fixed target')
+            native = LanceWriteReceipt(self.spec.content_hash, self.spec.uri, self.spec.expected_version,
+                prepared['base_version'], prepared['rows'], 0, prepared['schema_hash'], 'committed',
+                merge_stats=dict(updated_rows=0, inserted_rows=0, ignored_rows=facts['ignored']),
+                input_schema_hash=prepared['input_schema_hash'], target_rows_after=prepared['target_rows_after'],
+                effect='none')
+            return self._receipt(native, context)
         marker = self._marker(context)
         if marker.exists():
             if marker.is_symlink() or marker.stat().st_size > 65536:
@@ -276,12 +310,18 @@ class LanceSink(Datasink):
                     or native.input_rows != prepared['rows']):
                 raise RecoveryContractError('Native Lance receipt identity differs')
             dataset = open_lance_dataset(self.spec.uri, native.committed_version, self.spec.storage_options)
+            if native.effect is not None and (
+                    native.input_schema_hash != prepared.get('input_schema_hash')
+                    or native.effect != prepared.get('effect')
+                    or dataset.count_rows() != native.target_rows_after
+                    or prepared.get('target_rows_after') not in (None, native.target_rows_after)):
+                raise RecoveryContractError('Native Lance receipt differs from its original prepared facts')
             if schema_hash(dataset.schema) != native.schema_hash:
                 raise RecoveryContractError("Committed Lance schema differs")
             if 'schema_merge' in prepared:
                 original = prepared['schema_merge']['facts']
-                counts = dict(updated_rows=original['updated'], inserted_rows=0,
-                              ignored_rows=original['rows'] - original['updated'])
+                counts = dict(updated_rows=original['updated'], inserted_rows=original.get('inserted', 0),
+                              ignored_rows=original['rows'] - original['updated'] - original.get('inserted', 0))
                 if (native.committed_version != original['base'] + 1
                         or native.schema_hash != original['schema_hash'] or native.merge_stats != counts
                         or dataset.count_rows() != original['target_rows']):
@@ -302,6 +342,8 @@ class LanceSink(Datasink):
             raise UnresolvedCommit("Previously bound Lance target disappeared")
         if dataset.version == base:
             return None
+        if self.spec.mode == 'merge':
+            raise UnresolvedCommit('Lance merge advanced without its original reliable receipt')
         try:
             committed = open_lance_dataset(self.spec.uri, expected, self.spec.storage_options)
         except LanceResourceNotFound as exc:
@@ -316,6 +358,11 @@ class LanceSink(Datasink):
             expected_version=self.spec.expected_version, committed_version=expected,
             input_rows=prepared["rows"], written_rows=prepared["rows"],
             schema_hash=prepared["schema_hash"], status="committed")
+        if prepared.get('input_schema_hash') is not None:
+            native = replace(native, input_schema_hash=prepared['input_schema_hash'],
+                target_rows_after=committed.count_rows(), effect=prepared['effect'])
+            if prepared.get('target_rows_after') != native.target_rows_after:
+                raise RecoveryContractError('Lance successor row count differs from its prepared total')
         return self._receipt(native, context)
 
     def commit(self, prepared, context):
@@ -323,6 +370,9 @@ class LanceSink(Datasink):
         from demiflow.lance.write import write_lance
         if 'publication' in prepared:
             raise RecoveryContractError('Retired terminal publication is inspection-only')
+        known = self.inspect(prepared, context)
+        if known is not None:
+            return known
         path = self._path(prepared)
         effective = self.spec
         inferred_schema = None
@@ -347,11 +397,15 @@ class LanceSink(Datasink):
             schema = prepared['schema_merge']
             relative = Path(schema['stage'])
             stage = self.run.directory / relative
-            if (self.schema_merge_disk_bytes is None or relative.is_absolute() or '..' in relative.parts
+            if (relative.is_absolute() or '..' in relative.parts
                     or stage.parent != self.root or any(p.is_symlink() for p in (stage, *stage.parents))):
                 raise RecoveryContractError('Lance schema merge stage escapes its original owner')
             timeout = timedelta(seconds=max(.001, self.run.deadline - time.time()))
-            receipt = publish_schema_merge(effective, schema['facts'], stage=stage,
+            publish = publish_schema_merge
+            if schema['facts'].get('kind') == 'existing_update.v1':
+                from demiflow.lance.existing_merge import publish_existing_merge
+                publish = publish_existing_merge
+            receipt = publish(effective, schema['facts'], stage=stage,
                 check_stop=self.run.check_stop, commit_timeout=timeout)
             if receipt.status != 'committed':
                 raise UnresolvedCommit('Native Lance schema merge returned an indeterminate effect')
@@ -396,6 +450,15 @@ class LanceSink(Datasink):
                     _merge_key_storage=partial(_merge_key_storage, self.run))
         if receipt.status != "committed":
             raise LanceWriteError(receipt)
+        if prepared.get('input_schema_hash') is not None:
+            fixed = open_lance_dataset(self.spec.uri, receipt.committed_version, self.spec.storage_options)
+            if schema_hash(fixed.schema) != prepared['schema_hash']:
+                raise RecoveryContractError('Committed Lance schema differs from its prepared target')
+            total = fixed.count_rows()
+            if prepared.get('target_rows_after') not in (None, total):
+                raise RecoveryContractError('Committed Lance total differs from its prepared target')
+            receipt = replace(receipt, input_schema_hash=prepared['input_schema_hash'],
+                target_rows_after=total, effect=prepared['effect'])
         result = self._receipt(receipt, context)
         raw = document(result, 65536)
         self.run.allocate_artifact(self._marker(context), commit_id=context.commit_id, size=len(raw))
@@ -468,7 +531,10 @@ def verify_target_write_receipt(parsed, declaration, intent, *, expected_uri,
     check_deadline(deadline)
     if actual['schema_hash'] != parsed.schema_hash:
         raise PublicationMismatch('Committed table differs from receipt')
-    if mode in ('append', 'merge'):
+    if parsed.target_rows_after is not None:
+        if actual['row_count'] != parsed.target_rows_after:
+            raise PublicationMismatch('Committed table differs from the original exact target total')
+    elif mode in ('append', 'merge'):
         # written_rows counts this write only; the table also holds its earlier
         # rows. Without the original target total the receipt can prove only
         # that the fixed version holds at least the rows this write added.
@@ -518,17 +584,28 @@ def inspect_prepared_write(native_action, spec, prepared, *, make_context):
 class _BatchSink:
     """Native prepared table publication, or verified reference-only receipt."""
     sink_id='lance'
-    def __init__(self, scope, declaration):
+    def __init__(self, scope, declaration, *, store=None, bounds=None, parent_action_id=None):
         self.scope,self.declaration=scope,declaration
+        self._material = None
         from demiflow.execution.outputs.write_operator import WRITE_SCHEMA
         self.graph_write = declaration.get('schema') == WRITE_SCHEMA
         if self.graph_write:
             from demiflow.execution.outputs.sinks import resolve_native_target
             self.sink_id = declaration['sink_id']
+            from .material_batches import MaterialBatchSink
+            from demiflow.collect.document_library_target import TARGET_SCHEMA
+            if declaration['target'].get('schema') == TARGET_SCHEMA:
+                if store is None or bounds is None or parent_action_id is None:
+                    raise DataflowError('FENCED', 'Material batch lacks its original owner and store binding')
+                self._material = MaterialBatchSink(scope, declaration, store=store, bounds=bounds,
+                                                   parent_action_id=parent_action_id)
+                self.native = self._material.native
+                self.store, self.bounds = store, bounds
+                return
             self.spec = spec_from_identity(declaration['target'])
             self.native = (resolve_native_target(scope, self.spec, write_options=declaration['write_options'])
                            if declaration['no_effect'] is None else None)
-            if self.native is not None:
+            if self.native is not None and hasattr(self.native, '_marker'):
                 self._marker = self.native._marker
             return
         spec=declaration['spec']
@@ -537,7 +614,26 @@ class _BatchSink:
             self._marker=self.native._marker  # Original coordinator releases its atomic marker staging grant.
         else:self.native=None
 
+    def _check_context(self, context, *, preparing=False):
+        run = self.scope.context
+        if (context.run_id != run.ref.run_id or context.action_id != self.scope.action_id
+                or context.attempt != run.attempt or context.fence != run.fence):
+            raise DataflowError('FENCED', 'Batch context differs from its original scope owner')
+        fact = run.journal.execution_commit(context.commit_id)
+        if (fact is None or fact['action_id'] != self.scope.action_id
+                or context.commit_id != identity([run.ref.run_id, self.scope.action_id, fact['sequence']])
+                or self.sink_id not in fact['intent']['sinks']):
+            raise DataflowError('FENCED', 'Batch context lacks its original commit intent')
+        if self.graph_write and self.scope.declaration != self.declaration:
+            raise DataflowError('FENCED', 'Batch declaration differs from its sealed scope')
+        if preparing:
+            with run.journal.execution_guard(context.fence):
+                pass
+
     def prepare(self, blocks, context):
+        self._check_context(context, preparing=True)
+        if self._material is not None:
+            return self._material.prepare(blocks, context)
         result = {'native':self.native.prepare(blocks,context) if self.native else None,
                   'reference':self.declaration['reference'],'request_key':self.declaration['request_key']}
         if self.graph_write:
@@ -545,6 +641,9 @@ class _BatchSink:
         return result
 
     def inspect(self, prepared, context):
+        self._check_context(context)
+        if self._material is not None:
+            return self._material.inspect(prepared, context)
         if self.graph_write:
             return self._inspect_graph_batch(prepared, context)
         if prepared['request_key']!=self.declaration['request_key']:
@@ -630,12 +729,35 @@ class _BatchSink:
             raise DataflowError('CORRUPT_ARTIFACT', 'No-effect scope differs from its preceding confirmed reference')
         return native
 
+    def inspect_recorded(self, prepared, context, receipt):
+        self._check_context(context)
+        if self._material is not None:
+            return self._material.inspect_recorded(prepared, context, receipt)
+        if self.inspect(prepared, context) != receipt:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Recorded batch differs from its original native result')
+        return receipt
+
     def commit(self, prepared, context):
-        if self.native:self.native.commit(prepared['native'],context)
-        return self.inspect(prepared,context)
+        self._check_context(context)
+        if self._material is not None:
+            return self._material.commit(prepared, context)
+        known = self.inspect(prepared, context)
+        if known is not None:
+            return known
+        # inspect validated the original envelope before any external effect.
+        self.native.commit(prepared['native'], context)
+        return self.inspect(prepared, context)
 
     def abort(self, prepared, context):
-        if self.native:self.native.abort(prepared['native'],context)
+        if self._material is not None:
+            return self._material.abort(prepared, context)
+        if self.native:
+            self.inspect(prepared, context)
+            self.native.abort(prepared['native'], context)
+
+    def close(self):
+        if self._material is not None:
+            self._material.close()
 
 
 def create_target_absent_binding(run_id, action_id, declaration, intent):

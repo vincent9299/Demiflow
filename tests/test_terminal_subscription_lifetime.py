@@ -183,7 +183,8 @@ def test_rows_already_held_count_against_the_grant_for_the_next_row():
             terminal.deliver('block-%d' % index, [item], native=False)
         peaks = []
         def admit(size, rows, held):
-            peaks.append((rows, held + size + terminal.subscription.buffered_bytes))
+            queued = sum(codec.metadata_bytes(item) for item in terminal.subscription._queue)
+            peaks.append((rows, held + size + terminal.subscription.buffered_bytes, queued))
         try:
             return terminal, terminal.subscription.read_admitted(max_records=3, deadline_ms=500, admit=admit), peaks
         except DataflowError as error:
@@ -192,10 +193,12 @@ def test_rows_already_held_count_against_the_grant_for_the_next_row():
     terminal, rows, peaks = read(_bounds())
     assert len(rows) == 3
     held = codec.retained_record_bytes(rows[0], terminal.bounds)
-    first = max(peak for count, peak in peaks if count == 0)
-    last = max(peak for count, peak in peaks if count == 2)
-    # The third admission really carried two retained rows on top.
-    assert last >= first + 2 * held - 4096
+    first = max(peak for count, peak, queued in peaks if count == 0)
+    first_body = max(peak - queued for count, peak, queued in peaks if count == 0)
+    last_body = max(peak - queued for count, peak, queued in peaks if count == 2)
+    # Two retained rows coexist at the third admission. Earlier queue
+    # envelopes were physically retired and must not be counted again.
+    assert last_body >= first_body + 2 * held - 4096
     del rows
     gc.collect()
     terminal.subscription.close()

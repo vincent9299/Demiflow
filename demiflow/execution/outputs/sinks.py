@@ -130,6 +130,9 @@ def publication_has_no_lookup(sink, prepared):
         return publication_has_no_lookup(sink.rows, body['rows'])
     from demiflow.collect.document_publication import DocumentPublicationSink
     from .material_batches import MaterialBatchSink
+    from .lance_sink import _BatchSink
+    if type(sink) is _BatchSink and sink._material is not None:
+        return publication_has_no_lookup(sink._material, prepared)
     return (type(sink) in (_CallbackSink, DocumentPublicationSink)
             or type(sink) is MaterialBatchSink and sink.native is not None)
 
@@ -150,6 +153,8 @@ def publication_absence_is_verified(sink, prepared):
     from .block_sink import BlockSink
     from .file_sink import FileSink
     from .lance_sink import LanceSink, _BatchSink
+    if type(sink) is _BatchSink and sink._material is not None:
+        return publication_absence_is_verified(sink._material, prepared)
     from .write_projection import NoEffectSink
     from .training_publication import ModelManifestSink
     return type(sink) in (BlockSink, FileSink, LanceSink, _BatchSink, ObjectSink,
@@ -168,7 +173,8 @@ def inspect_recorded_publication(sink, prepared, context, receipt):
         return sink.inspect_recorded(prepared, context, receipt)
     from demiflow.collect.document_publication import DocumentPublicationSink
     from .material_batches import MaterialBatchSink
-    if type(sink) in (DocumentPublicationSink, MaterialBatchSink):
+    from .lance_sink import _BatchSink
+    if type(sink) in (DocumentPublicationSink, MaterialBatchSink, _BatchSink):
         return sink.inspect_recorded(prepared, context, receipt)
     if type(sink) is _CallbackSink:
         return sink.inspect_recorded(prepared, context, receipt)

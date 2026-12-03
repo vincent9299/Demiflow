@@ -920,3 +920,191 @@ def test_memory_completed_capture_has_explicit_version_and_original_digest_only(
         raise AssertionError('validation reconstructed a completion or event')
     monkeypatch.setattr(wire, '_construct_payload', no_construct)
     wire.validate_dataflow_record(frame['payload'], type_name='WorkerEvent', bounds=bounds())
+
+
+def test_natural_whole_completion_versions_keep_original_history_and_material_roles(monkeypatch):
+    from test_work_completion_contract import completion, cut_for
+    from test_runtime_v3_c import sha
+    from demiflow.execution.contracts import local_boundary as local
+    def ref(name, media='application/json'):
+        return d.ArtifactRef(sha(name), 1, 'store', sha(name), media)
+    old = completion()
+    old_wire = wire.encode_wire(old, type_name='WorkCompletion', bounds=bounds())
+    assert json.loads(old_wire)['schema'] == 'demiflow.runtime_wire.v5'
+    assert 'boundary_ref' not in json.loads(old_wire)['payload']
+    original_boundary = ref('natural', local.COMPLETED_BOUNDARY_MEDIA)
+    state = ref('kernel')
+    value = replace(old, schema=d.WORK_COMPLETION_SCHEMA_V2, boundary_ref=original_boundary,
+                    operator_states={'kernel': state})
+    cut = cut_for(value)
+    completion_ref = ref('completion', d.WORK_COMPLETION_MEDIA)
+    local_ref = ref('local', local.LOCAL_BOUNDARY_MEDIA_V4)
+    contribution = d.CutContribution(cut.cut_id, value.participant_id, value.boot_id,
+        (), {'kernel': state}, {}, (), (), {}, True, schema=d.CUT_CONTRIBUTION_SCHEMA_V7,
+        work_id=value.work_id, allocation_id=value.allocation_id, assignment_epoch=value.assignment_epoch,
+        completion_ref=completion_ref, local_boundary_ref=local_ref)
+    image_value = d.RecoveryImage(sha('commit'), cut, (contribution,), {}, (),
+        schema=d.RECOVERY_IMAGE_SCHEMA_V7, completed_work={value.work_id: completion_ref},
+        material_roots=(local_ref, state), evidence_refs=(completion_ref,))
+    frames = []
+    for obj in (value, contribution, image_value):
+        name = type(obj).__name__
+        raw = wire.encode_wire(obj, type_name=name, bounds=bounds())
+        frame = json.loads(raw)
+        assert frame['schema'] == 'demiflow.runtime_wire.v8'
+        assert wire.decode_wire(raw, type_name=name, bounds=bounds()) == obj
+        with pytest.raises(d.DataflowError):
+            wire.decode_wire_document(dict(frame, schema='demiflow.runtime_wire.v7'), type_name=name, bounds=bounds())
+        frames.append((name, frame['payload']))
+    assert wire.recovery_image_roots(image_value, bounds=bounds()) == (image_value.material_roots, image_value.evidence_refs)
+    # An active neighbour retains its own v5 boundary and remains resumable.
+    active_id = wire.compute_whole_work_id(value.action_id, 0, value.stage_id, 'partition-2')
+    active = replace(cut.work_specs[value.work_id], work_id=active_id, partition_id='partition-2')
+    participant = wire.compute_participant_id(active.stage_id, active.partition_id)
+    mixed_cut = replace(cut, participants=tuple(sorted((*cut.participants, participant))),
+        work_specs={**cut.work_specs, active_id: active},
+        work_assignments={**cut.work_assignments, active_id: ('allocation-2', 'boot-2', 1)})
+    active_ref = ref('active-local', local.LOCAL_BOUNDARY_MEDIA_V2)
+    active_contribution = replace(contribution, schema='demiflow.dataflow_cut_contribution.v5',
+        participant_id=participant, work_id=active_id, allocation_id='allocation-2', boot_id='boot-2',
+        assignment_epoch=1, operator_states={}, completion_ref=None, local_boundary_ref=active_ref)
+    mixed = replace(image_value, cut=mixed_cut, contributions=(contribution, active_contribution),
+        resume_work_ids=(active_id,), material_roots=(local_ref, state, active_ref))
+    mixed_raw = wire.encode_wire(mixed, type_name='RecoveryImage', bounds=bounds())
+    assert wire.decode_wire(mixed_raw, type_name='RecoveryImage', bounds=bounds()) == mixed
+    frames.append(('RecoveryImage', json.loads(mixed_raw)['payload']))
+    with pytest.raises(d.DataflowError, match='coverage'):
+        replace(mixed, resume_work_ids=())
+    for operation in (
+        lambda: replace(value, schema='demiflow.work_completion.v1'),
+        lambda: replace(value, boundary_ref=None),
+        lambda: replace(contribution, schema='demiflow.dataflow_cut_contribution.v5'),
+        lambda: replace(contribution, completion_ref=None),
+        lambda: replace(image_value, schema=d.RECOVERY_IMAGE_SCHEMA),
+        lambda: replace(image_value, material_roots=(local_ref,)),
+    ):
+        with pytest.raises(d.DataflowError):
+            operation()
+    # Original v1 can still be read and retains its exact original frame bytes.
+    assert wire.encode_wire(wire.decode_wire(old_wire, type_name='WorkCompletion', bounds=bounds()),
+                            type_name='WorkCompletion', bounds=bounds()) == old_wire
+    def forbidden(*args, **kwargs):
+        raise AssertionError('pure completion validation constructed DTOs')
+    monkeypatch.setattr(wire, '_construct_payload', forbidden)
+    for name, payload in frames:
+        wire.validate_dataflow_record(payload, type_name=name, bounds=bounds())
+
+
+def test_completed_local_boundary_digest_binds_original_completion_without_changing_v2():
+    from demiflow.execution.contracts import local_boundary as local
+    value = dict(schema=local.LOCAL_BOUNDARY_SCHEMA_V4, cut_id='a' * 64, work_id='b' * 64,
+        plan_revision=1, inputs=[], outputs=[], pending_inputs=[], gaps=[], state_ids=[],
+        prefix=dict(inputs=[], outputs=[], output_positions=[]), completed_digest='c' * 64)
+    raw = local.encode_local_boundary(value, bounds=bounds())
+    assert d.thaw_json(local.decode_local_boundary(raw, bounds=bounds())) == value
+    args = {key: value[key] for key in ('cut_id', 'work_id', 'plan_revision', 'inputs', 'outputs', 'pending_inputs', 'prefix')}
+    args.update(state_digests={}, bounds=bounds())
+    legacy = local.local_boundary_digest(**args)
+    current = local.local_boundary_digest(**args, completed_digest=value['completed_digest'])
+    assert current != legacy
+    assert current != local.local_boundary_digest(**args, completed_digest='d' * 64)
+    assert local.local_boundary_digest(**args) == legacy
+    with pytest.raises(d.DataflowError, match='unexpected or missing'):
+        local.encode_local_boundary(dict(value, schema=local.LOCAL_BOUNDARY_SCHEMA_V2), bounds=bounds())
+
+
+@pytest.mark.parametrize('chunk_bytes', [1, 7, 1024])
+def test_dependency_stream_accepts_original_nonfinite_business_numbers_without_decoding(chunk_bytes, monkeypatch):
+    from test_runtime_v3_c import sha
+    from demiflow.execution.contracts import record_codec
+    material = _external_material()
+    row = {'values': [float('nan'), float('inf'), -float('inf'), -1, 1.25e-4],
+           'opaque_business_ref': wire.artifact_reference_fields(make('ArtifactRef'))}
+    value = d.Record(sha('nonfinite-business'), {}, None, row,
+        record_codec.row_bytes(row, max_bytes=bounds().max_row_bytes), 0, material_refs=(material,))
+    frame = record_codec.encode_frame(value, bounds())
+    assert b'NaN' in frame and b'Infinity' in frame and b'-Infinity' in frame
+    ended = []
+    def chunks():
+        yield from (frame[i:i + chunk_bytes] for i in range(0, len(frame), chunk_bytes))
+        ended.append(True)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('dependency scanning reconstructed the business payload')
+    monkeypatch.setattr(record_codec, '_decode_value', forbidden)
+    assert list(record_codec.iter_record_dependencies(chunks(), bounds(), max_bytes=len(frame), max_rows=1)) == [
+        ((), (material,), None, True)]
+    assert ended == [True]
+    # The control/config grammar has its separate finite-number rule.
+    with pytest.raises(d.DataflowError):
+        wire._json_config({'control': float('nan')})
+
+
+@pytest.mark.parametrize('replacement', [b'Na', b'NaN0', b'NaNx', b'-NaN', b'+Infinity', b'Infinityx'])
+def test_dependency_stream_rejects_malformed_nonfinite_tokens_and_incomplete_eof(replacement):
+    from test_runtime_v3_c import sha
+    from demiflow.execution.contracts import record_codec
+    row = [float('nan')]
+    value = d.Record(sha('malformed-number'), {}, None, row,
+        record_codec.row_bytes(row, max_bytes=bounds().max_row_bytes), 0)
+    frame = record_codec.encode_frame(value, bounds())
+    for raw in (frame.replace(b'NaN', replacement), frame[:-1], frame + b'NaN\n'):
+        with pytest.raises(d.DataflowError, match='CORRUPT_ARTIFACT'):
+            list(record_codec.iter_record_dependencies((raw[i:i + 1] for i in range(len(raw))),
+                bounds(), max_bytes=len(raw), max_rows=2))
+
+
+@pytest.mark.parametrize('kind', ['take', 'take_all', 'iter_rows', 'iter_batches', 'materialize', 'run'])
+def test_current_terminal_results_only_accept_consumer_facts(kind, monkeypatch):
+    value = make('TerminalResult', kind=kind)
+    raw = wire.encode_wire(value, type_name='TerminalResult', bounds=bounds())
+    assert json.loads(raw)['schema'] == 'demiflow.runtime_wire.v5'
+    assert type(wire.decode_wire(raw, type_name='TerminalResult', bounds=bounds())) is d.TerminalResult
+    payload = json.loads(raw)['payload']
+    for retired in ('count', 'schema', 'columns', 'write', 'unknown'):
+        with pytest.raises(d.DataflowError):
+            replace(value, kind=retired)
+        with pytest.raises(d.DataflowError):
+            wire.validate_dataflow_record(dict(payload, kind=retired), type_name='TerminalResult', bounds=bounds())
+    for field, invalid in (('scalar', 1), ('write_result', d.WriteResult(1, 0, 1, 'target', {}))):
+        with pytest.raises(d.DataflowError):
+            replace(value, **{field: invalid})
+    def forbidden(*args, **kwargs):
+        raise AssertionError('pure result validation constructed a DTO')
+    monkeypatch.setattr(wire, '_construct_payload', forbidden)
+    wire.validate_dataflow_record(payload, type_name='TerminalResult', bounds=bounds())
+
+
+@pytest.mark.parametrize('kind,scalar,write_result,complete,completion', [
+    ('count', 7, None, True, 'source_exhausted'),
+    ('schema', {'fields': ['a', 'b']}, None, True, 'source_exhausted'),
+    ('write', None, dict(written_rows=3, failed_rows=0, blocks_written=1, target='old-target', metadata={}),
+     True, 'source_exhausted'),
+    ('count', None, None, False, 'incomplete'),
+    ('take', None, None, False, 'cancelled'),
+])
+def test_historical_terminal_results_stay_readonly_and_cannot_be_reencoded(kind, scalar, write_result, complete, completion):
+    from dataclasses import FrozenInstanceError
+    payload = dict(kind=kind, rows=None, scalar=scalar, result_ref=None,
+                   write_result=write_result, complete=complete, completion=completion)
+    frame = dict(schema='demiflow.runtime_wire.v3', type='TerminalResult', payload=payload)
+    raw = json.dumps(frame, sort_keys=True, separators=(',', ':')).encode()
+    saved = bytes(raw)
+    old = wire.decode_wire(raw, type_name='TerminalResult', bounds=bounds())
+    assert isinstance(old, d.TerminalResult) and type(old) is not d.TerminalResult
+    assert (old.kind, old.rows, old.complete, old.completion) == (kind, None, complete, completion)
+    assert d.thaw_json(old.scalar) == scalar
+    if write_result is not None:
+        assert old.write_result.target == write_result['target']
+        assert old.write_result.written_rows == write_result['written_rows']
+    assert not old.write_receipts
+    with pytest.raises(FrozenInstanceError):
+        old.completion = 'source_exhausted'
+    with pytest.raises(TypeError):
+        old.write_receipts['new'] = {}
+    for operation in (wire.encode_wire, wire.validate_dataflow_record):
+        with pytest.raises(d.DataflowError, match='exact registered frozen DTO'):
+            operation(old, type_name='TerminalResult', bounds=bounds())
+    with pytest.raises(d.DataflowError, match='requires write_receipts'):
+        wire.validate_dataflow_record(payload, type_name='TerminalResult', bounds=bounds())
+    assert wire.decode_wire_document(frame, type_name='TerminalResult', bounds=bounds()) == old
+    assert raw == saved and json.loads(raw) == frame

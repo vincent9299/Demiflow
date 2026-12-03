@@ -1634,3 +1634,13 @@ def finite_scope_members(ref, spec, *, target, store, bounds, frame_call=None):
             raise DataflowError('CORRUPT_ARTIFACT', 'finite producer membership or completion differs from seal')
         members.append(member)
     return members
+
+
+def completed_boundary_material_refs(value, *, bounds):
+    """Project original natural-boundary typed children for the storage owner.
+
+    The canonical neutral grammar validates field roles; this never grants
+    recovery authority or discovers references inside business JSON.
+    """
+    from ..contracts.local_boundary import completed_boundary_roots
+    return completed_boundary_roots(value, bounds=bounds)
