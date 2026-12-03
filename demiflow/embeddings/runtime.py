@@ -13,7 +13,7 @@ from demiflow.operator_llm.sqlite_journal import SQLitePromptJournal
 from demiflow.operator_llm.stream_recovery import native_request_budget
 from demiflow.services.contracts import validate_service, service_request_slot
 from .model import EmbeddingModel
-from .payload import EmbeddingProtocolError, prepare, prepare_batches, response_record, vectors
+from .payload import EmbeddingProtocolError, _prepared_range, prepare, prepare_batches, response_record, vectors
 
 
 # Compatibility for callers that imported the former internal validator.
@@ -145,9 +145,9 @@ class EmbeddingActor:
         async with self._http_stream(encoded) as response:
             content = bytearray()
             async for chunk in response.aiter_bytes(chunk_size=65536):
-                content.extend(chunk)
-                if len(content) > self.options['max_response_bytes']:
+                if len(chunk) > self.options['max_response_bytes'] - len(content):
                     raise EmbeddingProtocolError('Embedding response exceeds max_response_bytes')
+                content.extend(chunk)
             return response.status_code, bytes(content).decode('utf-8')
 
     async def _exchange(self, request, encoded, *, request_part=0):
@@ -214,10 +214,12 @@ class EmbeddingActor:
                     self._calls += 1
                     record, references = await drain_on_service_stop(
                         self._fresh_exchange(request, encoded), enabled=False)
-        call = {key: record[key] for key in ('computed_at', 'elapsed_s')}
-        call.update(request_id=request.request_key, reused=reused)
-        if records_enabled(journal):
-            call.update(references if references is not None else await io(journal.references, request))
+        call = None
+        if self.call_output:
+            call = {key: record[key] for key in ('computed_at', 'elapsed_s')}
+            call.update(request_id=request.request_key, reused=reused)
+            if records_enabled(journal):
+                call.update(references if references is not None else await io(journal.references, request))
         if not 200 <= record['status_code'] < 300:
             import httpx
             response = httpx.Response(record['status_code'],
@@ -227,7 +229,11 @@ class EmbeddingActor:
 
     async def _fresh_exchange(self, request, encoded):
         journal = self._journal
-        started = time.monotonic()
+        retain = bool(self.call_output or records_enabled(journal))
+        from demiflow.services.adaptive_requests import AdaptiveRequestGate
+        # Adaptive latency is control state. Optional timings must not create
+        # another default diagnostic clock or populate ordinary response rows.
+        started = time.monotonic() if retain or isinstance(self.request_gate, AdaptiveRequestGate) else None
         try:
             if self._request_sender is None and self._owner is not None:
                 async with service_request_slot(self._owner):
@@ -238,7 +244,7 @@ class EmbeddingActor:
                                     _response=True)
         except BaseException as error:
             import httpx
-            elapsed = time.monotonic() - started
+            elapsed = None if started is None else time.monotonic() - started
             if records_enabled(journal):
                 await record_failure(journal, request, error, elapsed, self._io)
             status = getattr(getattr(error, 'response', None), 'status_code', None)
@@ -248,8 +254,9 @@ class EmbeddingActor:
                 fatal=f'embedding_http_{status}' if status in {400, 401, 403, 404} else '',
                 elapsed_s=elapsed)
             raise
-        record.update(elapsed_s=time.monotonic() - started,
-                      computed_at=datetime.now(timezone.utc).isoformat())
+        elapsed = None if started is None else time.monotonic() - started
+        if retain:
+            record.update(elapsed_s=elapsed, computed_at=datetime.now(timezone.utc).isoformat())
         # Preserve the complete provider response before interpreting vectors.
         references = None
         if records_enabled(journal):
@@ -257,7 +264,7 @@ class EmbeddingActor:
         self.request_gate.result(success=200 <= status < 300,
             transient=status in {408, 429} or status >= 500,
             fatal=f'embedding_http_{status}' if status in {400, 401, 403, 404} else '',
-            elapsed_s=record['elapsed_s'])
+            elapsed_s=elapsed)
         return record, references
 
     async def __call__(self, rows):
@@ -276,6 +283,8 @@ class EmbeddingActor:
             prepared = await self._io(
                 prepare, rows, model=self.model, inputs=self.inputs, options=self.options,
                 error_output=self.error_output, document_reader=self._document_reader, _prepare=True)
+            if _prepared_range(*prepared[:3]) != (0, len(rows)):
+                raise EmbeddingProtocolError('Prepared group differs from the original input batch')
             return await self._encode_prepared(prepared)
         batches = prepare_batches(rows, model=self.model, inputs=self.inputs, options=self.options,
                                   error_output=self.error_output, document_reader=self._document_reader)
@@ -286,21 +295,27 @@ class EmbeddingActor:
                 prepared = await self._io(next, batches, None, _prepare=True)
                 if prepared is None:
                     break
+                first, count = _prepared_range(*prepared[:3])
+                if first != len(output) or first + count > len(rows):
+                    raise EmbeddingProtocolError('Prepared groups differ from the original input batch')
                 output.extend(await self._encode_prepared(prepared, request_part=request_part))
                 request_part += 1
                 del prepared  # Release encoded request before preparing its successor.
         finally:
             await self._io(batches.close, _prepare=True)
+        if len(output) != len(rows):
+            raise EmbeddingProtocolError('Prepared groups did not cover the original input batch')
         return output
 
     async def _encode_prepared(self, prepared, *, request_part=0):
         valid, invalid, metadata, encoded, request = prepared
-        output = []
-        for row, error in invalid:
+        first, count = _prepared_range(valid, invalid, metadata)
+        output = [None] * count
+        for ordinal, row, error in invalid:
             item = {**row, self.output: None, self.error_output: error}
             if self.call_output:
                 item[self.call_output] = None
-            output.append(item)
+            output[ordinal - first] = item
         if not valid:
             return output
         # Single-flight identical batches inside this action; entries live only while in use.
@@ -319,14 +334,16 @@ class EmbeddingActor:
                     if 'raw_response' in record else record['body'])
         embeddings = await self._io(vectors, response, len(valid), self.model,
                                      _response=True)
-        call['usage'] = response.get('usage') or {}
+        if self.call_output:
+            call = {**call, 'usage': response.get('usage') or {}}
         for index, (row, vector, meta) in enumerate(zip(valid, embeddings, metadata)):
             item = {**row, self.output: vector}
             if self.call_output:
-                item[self.call_output] = {**call, **meta, 'index': index}
+                item[self.call_output] = {**call,
+                    **{key: value for key, value in meta.items() if key != '_input_ordinal'}, 'index': index}
             if self.error_output:
                 item[self.error_output] = None
-            output.append(item)
+            output[meta['_input_ordinal'] - first] = item
         return output
 
     async def aclose(self):

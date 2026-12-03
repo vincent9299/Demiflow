@@ -127,6 +127,12 @@ class OperatorLLMRuntime:
             # The synchronous worker uses the same option-aware transport,
             # including offline responses and journals, and closes it per call.
             import asyncio
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                pass
+            else:
+                raise RuntimeError('Synchronous model call cannot run on an active event loop; use the async runtime')
             async def execute():
                 runtime = AsyncOperatorLLMRuntime(self.config, self.coordinator, self.options)
                 runtime._diagnostics = self._diagnostics
@@ -539,7 +545,12 @@ class PromptActor(BoundOperatorLLMMap):
     @property
     def cancel_drain_timeout_s(self):
         options = self._runtime.options or {}
-        return options.get('timeout_s',120)+1
+        from .http_retry import http_error_retry_policy
+        retry = http_error_retry_policy(options.get('http_error_retry'))
+        attempts = 1 if retry is None else 1 + retry['max_retries']
+        backoff = 0 if retry is None else sum(retry['backoff_s'])
+        prompt = resolve_prompt(self._runtime.config, self._operation.prompt_name)
+        return (prompt.schema_retries + 1) * (attempts * options.get('timeout_s', 120) + backoff) + 1
 
     def __init__(self, operation, config, coordinator, options=None, *, service=None):
         model = validate_prompt_binding(operation, config).model
@@ -598,7 +609,8 @@ class PromptActor(BoundOperatorLLMMap):
             from demiflow.services.request_limits import ServiceStopped
             import sqlite3
             from ..data.runtime_contract import RuntimeContractError
-            if isinstance(exc, RuntimeContractError) or isinstance(exc, (ModelServiceError, ServiceStopped, OSError, sqlite3.Error)) and not isinstance(exc, TimeoutError):
+            from demiflow.execution.contracts.dataflow_errors import DataflowError
+            if isinstance(exc, (RuntimeContractError, DataflowError)) or isinstance(exc, (ModelServiceError, ServiceStopped, OSError, sqlite3.Error)) and not isinstance(exc, TimeoutError):
                 raise
             from .journal import UncertainPromptCall
             if isinstance(exc, UncertainPromptCall):

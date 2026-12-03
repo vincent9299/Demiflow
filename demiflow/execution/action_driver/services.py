@@ -35,7 +35,7 @@ def make_driver_services(action: "RunAction", *, policy: RuntimePolicy, bounds: 
             policy = replace(policy, worker_mode=physical.policy.worker_mode)
         resources, job_resources, job_gpu = driver_resources(action, policy, store=store, bounds=bounds,
                                                             deadline=deadline)
-        binding = store_reclamation_binding(store, provider=policy.provider)
+        binding = store_reclamation_binding(store, provider=resources.provider)
         binding_key = identity(['artifact-reclamation-binding-v1', store.store_id])
         original_binding = run.journal.source_binding(binding_key)
         plain_binding = None if binding is None else thaw_json(binding)

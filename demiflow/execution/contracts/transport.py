@@ -226,12 +226,12 @@ class TransferBlock:
             object.__setattr__(self, 'peer', _json_map(thaw_json(self.peer), 'TransferBlock.peer'))
 
 
-def transfer_document(block):
+def transfer_document(block, *, bounds):
     """Project the one registered transfer DTO for a business control payload."""
     from .dataflow_codec import _project_payload
     if type(block) is not TransferBlock:
         _fail('block must be an exact TransferBlock')
-    return _project_payload(block, 'TransferBlock')
+    return _project_payload(block, 'TransferBlock', bounds=bounds)
 
 
 def transfer_from_document(value):

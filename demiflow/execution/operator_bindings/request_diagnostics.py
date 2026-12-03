@@ -13,6 +13,9 @@ class _NoSample:
     def status(self, code):
         pass
 
+    def bind_stream(self, response):
+        pass
+
     def __exit__(self, *exc):
         return False
 
@@ -31,6 +34,11 @@ class _RequestSample:
 
     def status(self, code):
         self.error = int(code >= 400)
+
+    def bind_stream(self, response):
+        # Local response metadata only: reuse this exact actual-send sampling
+        # decision without retaining a callback or business body in the parser.
+        response.extensions['_demiflow_request_sample_start_ns'] = self.started
 
     def __exit__(self, kind, value, traceback):
         try:

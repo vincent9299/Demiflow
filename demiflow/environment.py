@@ -320,6 +320,7 @@ class RowEnvironment:
         self._started_actors = set()
         self._actor_lock = asyncio.Lock()
         self._closed = False
+        self._close_task = None
         for name in declaration.operators:
             check_resources(declaration._definitions[name], self.resources, declaration)
 
@@ -328,8 +329,23 @@ class RowEnvironment:
         return self.declaration._definitions[name]['replay'] if name in self.declaration.operators else 'verify'
 
     async def aclose(self):
-        if self._closed:
-            return
+        import asyncio
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._close_resources())
+        cancelled = None
+        while not self._close_task.done():
+            try:
+                await asyncio.shield(self._close_task)
+            except asyncio.CancelledError as error:
+                cancelled = cancelled or error
+        errors = self._close_task.result()
+        if cancelled is not None:
+            errors = [cancelled, *errors]
+        if errors:
+            raise BaseExceptionGroup('Operator actor cleanup failed', errors)
+
+    async def _close_resources(self):
+        """Close every original tool on this row's loop before relinquishing it."""
         self._closed = True
         errors = []
         for actor, lifecycle in reversed(list(self._actors.values())):
@@ -341,19 +357,18 @@ class RowEnvironment:
                         result = stop()
                         if inspect.isawaitable(result):
                             await result
-            except Exception as error:
+            except BaseException as error:
                 errors.append(error)
             try:
                 await lifecycle.close()
-            except Exception as error:
+            except BaseException as error:
                 errors.append(error)
         self._actors.clear()
         try:
             await self._clients.close()
-        except Exception as error:
+        except BaseException as error:
             errors.append(error)
-        if errors:
-            raise ExceptionGroup('Operator actor cleanup failed', errors)
+        return errors
 
     async def _actor(self, api, factory):
         async with self._actor_lock:

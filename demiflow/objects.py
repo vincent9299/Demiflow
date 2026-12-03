@@ -345,6 +345,93 @@ class LocalObjectStore:
                 temporary.unlink(missing_ok=True)
 
 
+def inspect_local_content(store, object_ref, *, expected_size, check_stop):
+    """Inspect an authenticated persistent provider's exact immutable object.
+
+    This supplies observations, not permission to open a business URI. The
+    caller must bind this exact store to its original sealed namespace first.
+    No bytes are retained, and engine dependency retirement never deletes them.
+    """
+    from contextlib import ExitStack
+    from types import MappingProxyType
+    if type(store) is not LocalObjectStore or type(object_ref) is not ObjectRef:
+        raise ValueError('Local content inspection requires the exact trusted provider and reference')
+    if type(expected_size) is not int or not 0 <= expected_size < 2**63 or not callable(check_stop):
+        raise ValueError('Local content inspection requires a finite size and original stop check')
+    root = Path(store.directory)
+    if not root.is_absolute() or '..' in root.parts or len(root.parts) > 64:
+        raise ValueError('Local content root is not a bounded absolute physical path')
+    name = _hash(object_ref.sha256)
+    if object_ref.uri != (root / name[:2] / name).as_uri():
+        raise ValueError('Local content reference differs from its original hash-shard path')
+
+    def open_root():
+        check_stop()
+        parent = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            for part in root.parts[1:]:
+                check_stop()
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                os.close(parent)
+                parent = child
+            return parent
+        except BaseException:
+            os.close(parent)
+            raise
+
+    def version(value):
+        return dict(dev=value.st_dev, ino=value.st_ino, size=value.st_size,
+                    mtime_ns=value.st_mtime_ns, ctime_ns=value.st_ctime_ns)
+
+    def same_directory(first, second):
+        return (first.st_dev, first.st_ino) == (second.st_dev, second.st_ino)
+
+    with ExitStack() as stack:
+        root_fd = open_root()
+        stack.callback(os.close, root_fd)
+        root_stat = os.fstat(root_fd)
+        check_stop()
+        shard_fd = os.open(name[:2], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+        stack.callback(os.close, shard_fd)
+        shard_stat = os.fstat(shard_fd)
+        check_stop()
+        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=shard_fd)
+        stack.callback(os.close, descriptor)
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode) or before.st_size != expected_size:
+            raise ValueError('Local content is not the exact bounded regular file')
+        digest, size = hashlib.sha256(), 0
+        while True:
+            check_stop()
+            chunk = os.read(descriptor, min(64 * 1024, expected_size - size + 1))
+            check_stop()
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > expected_size:
+                raise ValueError('Local content grew during inspection')
+            digest.update(chunk)
+        original_version = version(before)
+        if size != expected_size or digest.hexdigest() != name or version(os.fstat(descriptor)) != original_version:
+            raise ValueError('Local content changed or failed its exact size/SHA256 check')
+        # Held FDs alone could still describe an unlinked old inode. Reopen the
+        # original root without following links, then verify the live shard and
+        # entry still name those same objects before publishing the observation.
+        live_root = open_root()
+        stack.callback(os.close, live_root)
+        if not same_directory(root_stat, os.fstat(live_root)):
+            raise ValueError('Local content root was replaced during inspection')
+        check_stop()
+        live_shard = os.stat(name[:2], dir_fd=live_root, follow_symlinks=False)
+        if not stat.S_ISDIR(live_shard.st_mode) or not same_directory(shard_stat, live_shard):
+            raise ValueError('Local content shard was replaced during inspection')
+        live_file = os.stat(name, dir_fd=shard_fd, follow_symlinks=False)
+        if not stat.S_ISREG(live_file.st_mode) or version(live_file) != original_version:
+            raise ValueError('Local content path was replaced during inspection')
+        check_stop()
+        return MappingProxyType(dict(size_bytes=size, physical_version=MappingProxyType(original_version)))
+
+
 def externalize_data_uris(value, store):
     """Replace inline binary data URLs in JSON values with independent objects.
 

@@ -619,10 +619,8 @@ def decode_request_share_payload(kind, payload, *, bounds):
 
 def check_request_bindings_bounds(bindings, bounds):
     _typed(bindings, RequestBindings)
-    count = len(bindings.policies) + len(bindings.resources) + sum(len(item.quotas) for item in bindings.policies.values())
-    if count > bounds.max_nodes:
-        raise DataflowError('BUDGET_EXCEEDED', 'Run request declarations exceed the control bound')
-    _bounded_document(request_control_value(bindings), bounds)
+    from .dataflow_codec import validate_dataflow_record
+    validate_dataflow_record(bindings, type_name='RequestBindings', bounds=bounds)
 
 
 def encode_request_share_reply(reply, *, bounds):

@@ -45,6 +45,8 @@ def _rpc_operation_id(action_id, node_id, key, operation, *, reservation_id=None
         if reservation_id is None:
             raise DataflowError('INVALID_CONTRACT', 'Native budget command requires its original reservation identity')
         fields.append(reservation_id)
+    elif reservation_id is not None:
+        raise DataflowError('INVALID_CONTRACT', 'Non-budget journal operation cannot carry a reservation identity')
     return identity(fields)
 
 
@@ -694,6 +696,72 @@ def bind_embedding_adapter(actor, *, services: RuntimeServices, node_id: str) ->
     # The original astart binds actor._journal via recovery.bind_actor(); the
     # per-batch budget flows through native_request_budget -> journal.reserve in
     # one savepoint. Embedding has no Prompt coordinator.
+
+
+async def detach_embedding_work(actor, *, deadline):
+    """Drain the old work while retaining only healthy instance resources."""
+    from time import monotonic
+    from demiflow.embeddings.runtime import EmbeddingActor
+    from demiflow.embeddings.flow_contract import actor_declaration
+    from demiflow.execution.contracts.recovery_contract import document
+    from demiflow.operator_llm.response_records import drain_records
+    from .dataflow_managed_http import validate_idle_worker_service
+
+    if (type(actor) is not EmbeddingActor or not actor._started
+            or type(actor._native_recovery) is not RemoteEmbeddingRecovery
+            or actor._journal_binding is not None
+            or getattr(actor, '_resident_declaration', None) != document(actor_declaration(actor))):
+        raise DataflowError('FENCED', 'Embedding differs from its proved resident declaration')
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise DataflowError('DEADLINE_EXCEEDED', 'No time to detach Embedding work')
+    recovery = actor._native_recovery
+    # Failure leaves the original journal, authorization and owner reachable;
+    # the instance must not enter the healthy resident pool in that case.
+    async with asyncio.timeout(remaining):
+        await recovery.drain(timeout_s=remaining)
+        for pool in (actor._prepare_pool, actor._response_pool, actor._pool):
+            await pool.drain()
+        failure = await drain_records(actor._journal)
+        if failure is not None:
+            raise failure
+        validate_idle_worker_service(actor._owner)
+        if actor._client is None or actor._client.is_closed:
+            raise DataflowError('FENCED', 'Resident Embedding HTTP owner is not healthy')
+        if actor._request_sender is not None:
+            await actor._request_sender.detach_idle()
+        recovery.journal.close()
+    actor._request_sender = actor._native_recovery = actor._journal = actor._diagnostics = None
+    actor.request_gate = None
+    actor._locks.clear()
+    actor._calls = 0
+    if actor._document_reader is not None:
+        actor._document_reader.clear()
+
+
+async def rebind_embedding_work(actor, *, spec, services, node_id):
+    """Install a new work on the same loop without restarting the native owner."""
+    from demiflow.embeddings.runtime import EmbeddingActor
+    from demiflow.services.request_limits import RequestGate
+    from .dataflow_managed_http import bind_worker_service, rebind_idle_worker_service
+    from .model_request_sender import bind_model_request_sender
+    from .request_diagnostics import bind_model_diagnostics
+
+    if (type(actor) is not EmbeddingActor or not actor._started
+            or any(value is not None for value in (actor._native_recovery, actor._journal,
+                actor._request_sender, actor.request_gate, actor._journal_binding))
+            or actor._client is None or actor._client.is_closed):
+        raise DataflowError('FENCED', 'Resident Embedding still has a previous work binding')
+    bind_worker_service(actor, spec, services=services, node_id=node_id)
+    rebind_idle_worker_service(actor._owner, actor.service)
+    bind_embedding_adapter(actor, services=services, node_id=node_id)
+    actor._native_recovery.bind_actor()
+    bind_model_diagnostics(actor, services=services, node_id=node_id)
+    actor.request_gate = RequestGate(actor.concurrency)
+    bind_model_request_sender(actor, spec, services=services, node_id=node_id)
+    if actor._request_sender is not None:
+        await actor._request_sender.start()
+        actor.request_gate = actor._request_sender.adaptive_gate() or actor.request_gate
 
 
 def bind_agent_adapter(actor, *, services: RuntimeServices, node_id: str) -> None:

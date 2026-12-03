@@ -26,11 +26,11 @@ def test_capture_is_read_write_free_and_saved_forest_ignores_later_business_muta
             patch.setattr(store, 'read', no_io)
             capture = capture_record_blocks(live, bounds=limits)
             saved = restore_record_blocks(capture, services=services, frame_call=None, blocks_type=TerminalBlocks)
-        live.columns.append('later')
+        live.retain_columns([*live.columns, 'later'])
         live.append(make('Record'), b'{"n":2}\n')
         live.flush()
         live.close()
-        assert capture.rows == saved.rows == 1 and saved.columns == ['n']
+        assert capture.rows == saved.rows == 1 and saved.columns == ('n',)
         assert live.rows == 2
         manifest = saved.manifest_partitions()
         assert manifest[0]['rows'] == 1

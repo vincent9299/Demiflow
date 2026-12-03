@@ -52,6 +52,21 @@ def _capacity(db, key):
     return row[0]
 
 
+def remaining(db):
+    """Unused P on original plan/cut purposes, excluding their real allocations."""
+    columns = {r[1] for r in db.execute('PRAGMA table_info(runtime_sources)')}
+    kinds = [name for name in ('checkpoint_plan_key', 'checkpoint_cut_key') if name in columns]
+    if not kinds:
+        return 0  # Old reservations remain occupied U; no inferred P purpose.
+    predicate = ' OR '.join('s.action_id=s.' + name for name in kinds)
+    value = db.execute('SELECT COALESCE(sum(r.amount),0) FROM runtime_reservations r '
+        'JOIN runtime_sources s ON s.action_id=r.reservation_id '
+        "WHERE r.name='artifact_staging_bytes' AND (" + predicate + ')').fetchone()[0]
+    if type(value) is not int or not 0 <= value < 2**63:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Original checkpoint remaining storage is invalid')
+    return value
+
+
 def reserve(journal, fence, action_id, *, physical_digest):
     """Reserve the sealed P before business dispatch, once on the original ledger."""
     key, raw, facts, bounds = _sealed(journal, action_id, physical_digest)

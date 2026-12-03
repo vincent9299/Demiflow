@@ -22,6 +22,8 @@ class ModelRequestSender:
         self.pending_close = set()
         self.failed_send = False
         self.select_resources = select_resources
+        self._close_task = None
+        self._control_detached = False
 
     async def start(self):
         if self.route is not None:
@@ -31,32 +33,37 @@ class ModelRequestSender:
             self.services.check_stop()
             journal.check_request_share_work(self.occurrence, self.reference)
         check_active()
+        from demiflow.execution.contracts.request_quota_keys import RequestQuotaKeys
+        keys = RequestQuotaKeys(self.services.assignment.run_id, self.services.request_bindings)
+        control = self.services.request_control
         pool = BlockingIOPool(1, name='demiflow-model-request-control')
         try:
-            control = await pool.run(journal.sender_request_control)
             if self.select_resources:
                 # Explicit callable resources reserve fixed per-instance route
                 # workspace. Check its finite selected graph before resolving
                 # credentials or constructing any transport owner.
-                policy = control.keys.bindings.policies.get(self.reference)
+                policy = keys.bindings.policies.get(self.reference)
                 if policy is None:
                     raise DataflowError('FENCED', 'Request resource has no sealed policy')
                 selected = set()
                 for name in (*policy.accounts, *policy.egresses, *policy.services):
-                    resource = control.keys.bindings.resources[name]
+                    resource = keys.bindings.resources[name]
                     for member in resource.members if resource.kind == 'pool' else (name,):
                         selected.add(member)
                         if len(selected) > 32:
                             raise DataflowError('BUDGET_EXCEEDED', 'Explicit HTTP route exceeds 32 selected resources')
             access = SenderRequestAccess(check_active,
                 partial(journal.request_quota_shares, self.occurrence), journal.return_quota_shares)
-            route = HttpRequestRoute(control, access, self.reference, adaptive=True,
+            route = HttpRequestRoute(control, access, self.reference, keys=keys, adaptive=True,
                                      select_resources=self.select_resources)
-            control.attach(desired_concurrency=self.concurrency)
+            if control is not None:
+                control.attach(desired_concurrency=self.concurrency)
         except BaseException:
             await pool.aclose()
             raise
         self.route, self.pool = route, pool
+        self._close_task = None
+        self._control_detached = False
 
     def adaptive_gate(self):
         policy = self.route.policy.adaptive
@@ -69,7 +76,7 @@ class ModelRequestSender:
         from demiflow.services.contracts import ServiceRequestContext
         if self.route is None:
             raise DataflowError('FENCED', 'Request sender has no current work binding')
-        return ServiceRequestContext(self.reference, self.route.control.keys.bindings,
+        return ServiceRequestContext(self.reference, self.route.keys.bindings,
                                      gate, deadline, self.route.access.check_active)
 
     def _identity(self, request, selection=None, *, proxy=None):
@@ -94,6 +101,8 @@ class ModelRequestSender:
         select is the original model service context. rewrite receives its actual
         endpoint, so every retry matches the actual account/egress/replica again.
         Detached media requests deliberately inherit no model authorization.
+        before_send is a synchronous dispatch marker; all awaited preparation
+        and necessary accounting must finish before entering this method.
         """
         import asyncio
         import httpx
@@ -106,7 +115,7 @@ class ModelRequestSender:
             from demiflow.services.contracts import ServiceRequestContext
             context = request_context or self.request_context(gate=gate, deadline=deadline)
             if (type(context) is not ServiceRequestContext or context.policy_ref != self.reference
-                    or context.bindings is not route.control.keys.bindings or context.gate is not gate):
+                    or context.bindings is not route.keys.bindings or context.gate is not gate):
                 raise DataflowError('FENCED', 'Request context differs from the original bound sender')
             if context.deadline is not None:
                 deadline = min(deadline, context.deadline)
@@ -132,9 +141,11 @@ class ModelRequestSender:
                     # this slot before observing local readiness again.
                     if gate is not None and not gate._ready(deadline=deadline):
                         continue
-                    permit = route.control.try_start(route.access, selected, deadline)
-                    if permit is not None:
-                        self.pending_close.add(permit)
+                    route.access.check_active()
+                    permit = None if route.control is None else route.control.try_start(route.access, selected, deadline)
+                    if route.control is None or permit is not None:
+                        if permit is not None:
+                            self.pending_close.add(permit)
                         response = None
                         try:
                             # Both checks and try_start above are synchronous.
@@ -149,17 +160,21 @@ class ModelRequestSender:
                                 import inspect
                                 admitted = before_send()
                                 if inspect.isawaitable(admitted):
-                                    await admitted
+                                    if inspect.iscoroutine(admitted):
+                                        admitted.close()
+                                    raise DataflowError('INVALID_CONTRACT',
+                                        'The actual-send marker must not suspend request admission')
                                 route.access.check_active()
                             from .request_diagnostics import request_sample
                             count = sample_rows() if callable(sample_rows) else sample_rows
                             sample = stack.enter_context(request_sample(observations, count)) if count is not None else None
-                            # Internal necessary accounting, when present, has
-                            # completed under both original admission controls.
+                            # All necessary accounting completed before shared
+                            # admission; transport immediately consumes it.
                             request_started = True
                             response = await client.send(request, stream=True, auth=None, follow_redirects=False)
                             if sample is not None:
                                 sample.status(response.status_code)
+                                sample.bind_stream(response)
                             yield response
                         finally:
                             if response is not None:
@@ -169,8 +184,9 @@ class ModelRequestSender:
                                     self.failed_send = True
                                     raise
                                 else:
-                                    route.control.local_closed(permit)
-                                    self.pending_close.remove(permit)
+                                    if permit is not None:
+                                        route.control.local_closed(permit)
+                                        self.pending_close.remove(permit)
                             else:
                                 self.failed_send = True
                             # A failed send without a response retains its permit
@@ -182,18 +198,47 @@ class ModelRequestSender:
             error.call = {**(getattr(error, 'call', None) or {}), 'request_sent': request_started}
             raise
 
+    async def detach_idle(self):
+        """Drop work authorization only after every admitted HTTP has closed."""
+        if self.pending_close or self.failed_send:
+            raise DataflowError('UNKNOWN_EFFECT', 'Cannot detach a sender with unconfirmed HTTP exit')
+        await self.close()
+
     async def close(self):
         """Called only after all original HTTP clients have actually closed."""
+        import asyncio
         if self.route is None:
             return
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._close_owned())
+        task = self._close_task
+        cancelled = None
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as error:
+                cancelled = cancelled or error
+            except BaseException:
+                break
+        try:
+            task.result()
+        except BaseException:
+            if self._close_task is task:
+                self._close_task = None
+            raise
+        if cancelled is not None:
+            raise cancelled
+
+    async def _close_owned(self):
         for permit in tuple(self.pending_close):
             self.route.control.local_closed(permit)
             self.pending_close.remove(permit)
-        try:
-            await self.route.control.detach()
-        finally:
-            await self.pool.aclose()
-            self.route = self.pool = None
+        if not self._control_detached:
+            if self.route.control is not None:
+                await self.route.control.detach()
+            self._control_detached = True
+        await self.pool.aclose()
+        self.route = self.pool = None
 
 
 def bind_model_request_sender(actor, spec, *, services, node_id):

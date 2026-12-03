@@ -272,3 +272,197 @@ def test_business_error_keeps_nested_cleanup_failures():
     driver._retain_cleanup_error(business, cleanup)
     assert any('first-owner' in note for note in business.__notes__)
     assert any('second-owner' in note for note in business.__notes__)
+
+
+def _whole_driver(stages, exchanges=()):
+    execution = object.__new__(driver.DataflowExecution)
+    execution._action = SimpleNamespace(action_id='action')
+    execution._graph = SimpleNamespace(sources=())
+    execution._physical = SimpleNamespace(stages=tuple(stages), splits=(),
+        exchanges=tuple(exchanges), plan_revision=1, chunk_policies={})
+    execution._restore_image = None
+    execution._whole_pending = {part: stage.stage_id for stage in stages for part in stage.partitions}
+    execution._chunk_domains = {}
+    execution._exchange = SimpleNamespace(finite_seals={})
+    execution._works = {}
+    execution._endpoints = {}
+    execution._stopping = False
+    execution._phase_work_assignments = {}
+    execution._pending_completions = {}
+    for stage in stages:
+        for ordinal in range(stage.replica_target):
+            execution._endpoints[(stage.stage_id, ordinal)] = SimpleNamespace(
+                _activated=True, _work_binding=None, _lease=SimpleNamespace(stage_id=stage.stage_id))
+    return execution
+
+
+def _whole_stage(name, count, replicas):
+    return SimpleNamespace(stage_id=name, partitions=tuple(name + str(i) for i in range(count)),
+        occurrences=(name,), replica_target=replicas, replica_max=count,
+        resident_bytes=1024, profile=SimpleNamespace(requests={'memory_bytes': 1024}))
+
+
+def test_eight_whole_partitions_use_two_physical_demands_and_keep_pending_members():
+    from demiflow.execution.contracts.dataflow import PartitionWork
+    stage = _whole_stage('stage', 8, 2)
+    execution = _whole_driver((stage,))
+    demands = execution._instance_demands((stage,))
+    assert len(demands) == 2
+    assert all(demand.work is None for _, demand in demands)
+    assert len({demand.operation_id for _, demand in demands}) == 2
+    seen = []
+    for _ in range(4):
+        cohort = execution._whole_runnable_cohort()
+        assert len(cohort) == 2
+        assert all(type(work) is PartitionWork for work in cohort)
+        seen.extend(work.partition_id for work in cohort)
+        for work in cohort:
+            del execution._whole_pending[work.partition_id]
+        assert execution._phase_drained({}) is (len(seen) == 8)
+    assert tuple(seen) == stage.partitions
+    with pytest.raises(DataflowError, match='sealed logical partition'):
+        execution._initial_work(stage, 'unknown')
+
+
+def test_forward_cohort_needs_both_matching_slots_before_source_dispatch():
+    source, target = _whole_stage('source', 4, 1), _whole_stage('target', 4, 1)
+    edge = SimpleNamespace(mode='memory_incremental', routing='forward', chunk_domain_id=None,
+        producer_partitions=source.partitions, consumer_partitions=target.partitions)
+    execution = _whole_driver((target, source), (edge,))
+    cohort = execution._whole_runnable_cohort()
+    assert {work.partition_id for work in cohort} == {'source0', 'target0'}
+    target_endpoint = execution._endpoints[('target', 0)]
+    target_work = next(work for work in cohort if work.stage_id == 'target')
+    target_endpoint._work_binding = (target_work.work_id, 1)
+    execution._works[target_work.work_id] = target_work
+    del execution._whole_pending['target0']
+    assert [work.partition_id for work in execution._whole_runnable_cohort()] == ['source0']
+    del execution._whole_pending['source0']
+    execution._work_completed = lambda stage, part: part == 'source0'
+    assert execution._whole_runnable_cohort() == ()
+
+
+def test_hash_targets_require_original_concurrent_reader_capacity():
+    source, target = _whole_stage('source', 4, 1), _whole_stage('target', 4, 1)
+    edge = SimpleNamespace(mode='memory_incremental', routing='hash', chunk_domain_id=None,
+        producer_partitions=source.partitions, consumer_partitions=target.partitions)
+    execution = _whole_driver((target, source), (edge,))
+    demands = execution._instance_demands((target, source))
+    assert sum(stage.stage_id == 'target' for stage, _ in demands) == 4
+    # One existing target slot cannot admit a producer whose other targets
+    # would be absent. No optimistic producer start creates a deadlock.
+    assert all(work.stage_id == 'target' for work in execution._whole_runnable_cohort())
+    target.replica_max = 2
+    with pytest.raises(DataflowError, match='concurrent readers'):
+        execution._instance_demands((target, source))
+
+
+def test_whole_finite_consumer_waits_for_original_complete_seal():
+    target = _whole_stage('target', 2, 1)
+    edge = SimpleNamespace(mode='finite_sealed', routing='hash', chunk_domain_id=None,
+        producer_partitions=('producer',), consumer_partitions=target.partitions, channel_id='channel')
+    execution = _whole_driver((target,), (edge,))
+    assert execution._whole_runnable_cohort() == ()
+    execution._exchange.finite_seals['channel'] = object()
+    assert [work.partition_id for work in execution._whole_runnable_cohort()] == ['target0']
+
+
+def test_capture_registers_actual_completed_owner_only_at_local_admission():
+    from demiflow.execution.action_driver.checkpoint_capture import CaptureRound
+    from demiflow.execution.contracts.dataflow import ArtifactRef
+    stage = _whole_stage('stage', 1, 1)
+    execution = _whole_driver((stage,))
+    execution._graph.edges = ()
+    execution._physical.checkpoint_storage_bytes = None
+    execution._contributions = {}
+    work = execution._initial_work(stage, stage.partitions[0])
+    execution._works[work.work_id] = work
+    owner = ('allocation', 'boot', 1)
+    execution._phase_work_assignments[work.work_id] = owner
+    calls = []
+
+    def begin(**kwargs):
+        return SimpleNamespace(cut_id='cut', **kwargs)
+
+    def register(cut_id, **kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(capture_id='capture', request=None)
+
+    execution._checkpoint = SimpleNamespace(begin=begin, register_capture=register,
+        contribute_completion=lambda cut_id, ref: SimpleNamespace(participant_id='participant', completion_ref=ref))
+    capture = CaptureRound(execution, {work.work_id: work}, {work.work_id: owner})
+    assert calls == []
+    assert not capture.all_released
+    # The original work naturally completes while another unit is fixing its
+    # boundary. Capture must consume this new reliable completion, not ask a
+    # now-idle physical instance to freeze its old business work.
+    ref = ArtifactRef('a' * 64, 1, 'store', 'completion', 'application/json')
+    execution._pending_completions[work.work_id] = {'ref': ref}
+    capture.advance()
+    assert calls[0]['assignments'] == {}
+    assert calls[0]['completed'] == {work.work_id: ref}
+    assert capture.all_released
+    assert not capture.sent
+
+
+def test_stop_broadcasts_before_waiting_and_keeps_original_first_failure():
+    execution = object.__new__(driver.DataflowExecution)
+    calls = []
+    primary = OSError('first-stop-failed')
+
+    class Endpoint:
+        def __init__(self, name):
+            self.name = name
+
+        def closed(self):
+            return False
+
+        def begin_stop(self, *, reason, cancel, deadline):
+            calls.append(('begin', self.name, deadline))
+            if self.name == 'a':
+                raise primary
+
+        def finish_stop(self, *, deadline, progress):
+            calls.append(('finish', self.name, deadline))
+            assert progress.keywords == {'received_only': True}
+            if self.name == 'b':
+                raise OSError('second-stop-failed')
+
+    deadline = time.monotonic() + 1
+    with pytest.raises(OSError) as caught:
+        execution._stop_endpoints((Endpoint('a'), Endpoint('b')),
+            reason='test', cancel=True, deadline=deadline)
+    assert caught.value is primary
+    assert calls == [('begin', 'a', deadline), ('begin', 'b', deadline),
+                     ('finish', 'a', deadline), ('finish', 'b', deadline)]
+    assert any('second-stop-failed' in note for note in primary.__notes__)
+
+
+def test_chunk_initialization_preserves_each_original_source_and_split_order():
+    from demiflow.execution.action_driver.chunk_domains import initialize
+    stages = tuple(SimpleNamespace(stage_id=name, occurrences=(name,))
+                   for name in ('sourceA', 'computeA', 'sourceB', 'computeB'))
+    policies = {domain: SimpleNamespace(domain_id=domain, occurrences=(source, compute), source_split_ids=keys)
+                for domain, source, compute, keys in (
+                    ('domainA', 'sourceA', 'computeA', ('a' * 64, 'b' * 64)),
+                    ('domainB', 'sourceB', 'computeB', ('c' * 64,)))}
+    splits = tuple(SimpleNamespace(split_id=key, source_id=source, start_cursor={'offset': 0})
+                   for key, source in (('a' * 64, 'sourceA'), ('b' * 64, 'sourceA'), ('c' * 64, 'sourceB')))
+    execution = SimpleNamespace(_graph=SimpleNamespace(sources=('sourceA', 'sourceB')),
+        _physical=SimpleNamespace(chunk_policies=policies, stages=stages, splits=splits),
+        _chunk_domains={}, _restore_image=None)
+    initialize(execution)
+    assert tuple(execution._chunk_domains['domainA']['source_cursors']) == ('a' * 64, 'b' * 64)
+    assert tuple(execution._chunk_domains['domainB']['source_cursors']) == ('c' * 64,)
+    assert execution._chunk_domains['domainB']['stages'] == ('sourceB', 'computeB')
+
+
+def test_chunk_publication_owner_uses_work_identity_across_domains():
+    from demiflow.execution.action_driver.chunk_domains import _publication_owner
+    first = {'completed': {(0, 0): {'completion': SimpleNamespace(work_id='a')}}}
+    second = {'completed': {(0, 0): {'completion': SimpleNamespace(work_id='b')}}}
+    execution = SimpleNamespace(_chunk_domains={'a': first, 'b': second})
+    state, entry = _publication_owner(execution, 'b')
+    assert state is second and entry is second['completed'][(0, 0)]
+    with pytest.raises(DataflowError, match='one original domain'):
+        _publication_owner(execution, 'missing')

@@ -125,6 +125,8 @@ def _release_exited_closures(journal, fence, scope_id, origin):
 
 
 def retire(journal, fence, scope_id, *, owner, transfer_operation_id, binding):
+    from .artifact_closures import drain
+    drain(journal, fence=fence)
     identifier(scope_id)
     identifier(owner)
     if transfer_operation_id is not None:
@@ -151,8 +153,10 @@ def retire(journal, fence, scope_id, *, owner, transfer_operation_id, binding):
                               (scope_id, owner)).fetchone()
             receipt = db.execute('SELECT root_document,owner,status,allocation_scope_id FROM runtime_artifact_closures '
                                  'WHERE operation_id=?', (transfer_operation_id,)).fetchone()
+            from .artifact_closures import complete as complete_closure
             if (root is None or receipt is None or receipt[0] != root[0] or receipt[1] == owner
-                    or receipt[2] != 'complete' or receipt[3] != scope_id):
+                    or receipt[2] != 'complete' or receipt[3] != scope_id
+                    or not complete_closure(db, transfer_operation_id)):
                 raise DataflowError('FENCED', 'Producer lacks complete original final-root takeover')
         previous = producer[3]
         if producer[2] == 'retiring' and previous != transfer_operation_id:

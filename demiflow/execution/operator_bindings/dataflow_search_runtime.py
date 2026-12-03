@@ -76,6 +76,8 @@ class SearchEffects:
         self.max_row_bytes = min(1024**2, services.bounds.max_row_bytes)
         self.io = BlockingIOPool(1, name='demiflow-search-budget')
         self.journal = services.journal
+        self.request_bindings, self.request_control = services.request_bindings, services.request_control
+        self.run_id = services.assignment.run_id
         self.request_policy_ref, self.route = request_policy_ref, None
 
     async def start(self):
@@ -88,11 +90,14 @@ class SearchEffects:
             self.check_stop()
             self.journal.check_request_share_work(self.occurrence, reference)
         check_active()
-        control = await self.io.run(self.journal.sender_request_control)
+        from demiflow.execution.contracts.request_quota_keys import RequestQuotaKeys
+        keys = RequestQuotaKeys(self.run_id, self.request_bindings)
+        control = self.request_control
         access = SenderRequestAccess(check_active, partial(self.journal.request_quota_shares, self.occurrence),
                                      self.journal.return_quota_shares)
-        self.route = HttpRequestRoute(control, access, reference)
-        control.attach()
+        self.route = HttpRequestRoute(control, access, reference, keys=keys)
+        if control is not None:
+            control.attach()
 
     def child_policy(self):
         if self.route is None:
@@ -119,19 +124,19 @@ class SearchEffects:
         exchange['ordinal'] += 1
         record = identity(['search-http-v1', exchange['scope'].occurrence, exchange['ordinal']])
         attempt = _HTTPAttempt(self, record)
+        deadline = time.monotonic() + self.projection['total_timeout_s']
         if self.route is not None:
+            self.route.access.check_active()
             selected, attempt.route_grant = self.route.for_request(request)
-            deadline = time.monotonic() + self.projection['total_timeout_s']
-            while attempt.permit is None:
+        # Necessary cumulative accounting can await the original authority;
+        # complete it before consuming a nonrefundable local start interval.
+        async with asyncio.timeout_at(deadline):
+            await self.io.run(attempt.admit)
+        if self.route is not None:
+            self.route.access.check_active()
+            while self.route.control is not None and attempt.permit is None:
                 await self.route.control.wait_ready(self.route.access, selected, deadline)
                 attempt.permit = self.route.control.try_start(self.route.access, selected, deadline)
-        try:
-            await self.io.run(attempt.admit)
-        except BaseException:
-            # No child grant was sent: this permit cannot have started HTTP.
-            if attempt.permit is not None:
-                self._closed(attempt)
-            raise
         return attempt
 
     async def finish_http(self, attempt, receipt):
@@ -178,7 +183,7 @@ class SearchEffects:
 
     async def close(self):
         try:
-            if self.route is not None:
+            if self.route is not None and self.route.control is not None:
                 await self.route.control.detach()
         finally:
             await self.io.aclose()

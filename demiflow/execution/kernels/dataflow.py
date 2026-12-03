@@ -115,9 +115,16 @@ def _output_record(
     services: RuntimeServices,
     *, schema_ref=None, retained=None, material_refs=(),
 ) -> Record:
+    from demiflow.execution.contracts.buffer_layout import BufferRowRef
     if retained is not None:
-        from demiflow.execution.contracts.record_codec import admit_row_copies
-        admit_row_copies(row, services.bounds, resident_bytes=stage_resident_bytes(getattr(services, 'assignment', None)), retained=retained)
+        from demiflow.execution.contracts.record_codec import admit_row_copies, admit_workspace, metadata_bytes
+        if type(row) is BufferRowRef:
+            # The unchanged backing is already held by this invocation. Admit
+            # only the new Record/projection shells, never a fictitious body copy.
+            admit_workspace(1024 + metadata_bytes(row.field_map), services.bounds,
+                resident_bytes=stage_resident_bytes(getattr(services, 'assignment', None)), retained=retained)
+        else:
+            admit_row_copies(row, services.bounds, resident_bytes=stage_resident_bytes(getattr(services, 'assignment', None)), retained=retained)
     from demiflow.execution.contracts.record_codec import _typed_shape
     from demiflow.execution.contracts.dataflow_codec import _thaw_json
     # Construct and freeze through the original validating constructor first.
@@ -131,12 +138,21 @@ def _output_record(
         sequence=sequence,
         schema_ref=schema_ref,
         material_refs=material_refs,
+        _transport_hold=row.block.owner if type(row) is BufferRowRef else None,
     )
     size = _typed_shape(output.inline, services.bounds.max_row_bytes, need='encoded')[0]
     object.__setattr__(output, 'encoded_bytes', size)
     output._body_facts.typed_bytes = size
     return output
 
+
+
+def logical_work_record_id(services, *parts):
+    """Bind synthesized finite outputs to logical work, never its retry epoch."""
+    work = getattr(services, 'work', None)
+    if work is None:
+        raise _err('FENCED', 'Finite output identity requires its original logical work')
+    return _hash_id([RECORD_DOMAIN, 'logical-work-v1', work.work_id, *parts])
 
 
 def invocation_output_bound(spec: KernelSpec, *, bounds, input_rows=1):
@@ -354,6 +370,30 @@ def invoke_unary(
     if kind == 'LimitOp':
         yield record
         return
+    from demiflow.execution.contracts.buffer_layout import BufferRowRef
+    if kind in ('SelectColumnsOp', 'DropColumnsOp', 'RenameColumnsOp') and type(record.inline) is BufferRowRef:
+        from demiflow.operators.relational import select_columns, drop_columns, rename_columns
+        from demiflow.execution.contracts.record_codec import retained_record_bytes
+        if kind == 'SelectColumnsOp':
+            row = select_columns(record.inline, tuple(_cfg(spec, 'columns')))
+        elif kind == 'DropColumnsOp':
+            row = drop_columns(record.inline, set(_cfg(spec, 'columns')))
+        else:
+            row = rename_columns(record.inline, _cfg(spec, 'names'))
+        if schemas is None:
+            from demiflow.execution.storage.record_schema import RecordSchemas
+            schemas = RecordSchemas(services)
+        # project() composes onto the original backing; schema projection uses
+        # current input names so repeated renames retain the same typed fields.
+        current = dict(record.inline.field_map or ((key, key) for key in record.inline))
+        by_source = {value: key for key, value in current.items()}
+        fields = row.field_map or tuple((key, key) for key in row)
+        schema_ref = schemas.project(record.schema_ref,
+            columns=[by_source[source] for _, source in fields], names=[name for name, _ in fields])
+        retained = retained_record_bytes(record, services.bounds) + (state_bytes() if state_bytes else 0)
+        yield _output_record(record.record_id, record.source_position, row, record.sequence, services,
+            schema_ref=schema_ref, retained=retained, material_refs=record.material_refs)
+        return
     if kind in ('SelectColumnsOp', 'DropColumnsOp', 'RenameColumnsOp') and record.payload_ref is not None:
         from demiflow.execution.contracts.record_codec import ARROW_MEDIA_TYPES
         from demiflow.execution.storage.arrow_payload import batch_cache
@@ -486,10 +526,13 @@ def invoke_unary(
         raise _err("INVALID_CONTRACT", "kind is not a unary kernel", kind=kind)
 
 
-def _callback_table(records, services, *, zero_copy):
+def _callback_table(records, services, *, zero_copy, schema=None):
     """Reassemble the original business batch from validated, consecutive IPC slices."""
     import pyarrow as pa
     from demiflow.execution.contracts.record_codec import _resident_budget
+    from demiflow.execution.contracts.buffer_layout import BufferRowRef
+    if all(type(record.inline) is BufferRowRef for record in records):
+        return _native_callback_table(records, services, schema=schema)
     from demiflow.execution.storage.arrow_payload import batch_cache
     cache = batch_cache(services.store, services.bounds, assignment=getattr(services, 'assignment', None))
     limit = min(services.bounds.max_batch_bytes,
@@ -524,6 +567,43 @@ def _callback_table(records, services, *, zero_copy):
     if not zero_copy and len(pieces) > 1 and 3 * retained + 256 * len(table.schema) <= limit:
         table = table.combine_chunks()
     return table
+
+
+def _native_callback_table(records, services, *, schema):
+    """Borrow consecutive Arrow scalars from one validated native owner."""
+    import pyarrow as pa
+    from demiflow.execution.contracts.buffer_layout import _value
+    from demiflow.execution.contracts.record_codec import admit_workspace, retained_records_bytes
+    first = records[0].inline
+    fields = first.field_map if first.field_map is not None else tuple((key, key) for key in first)
+    original = dict(first._fields())
+    columns = []
+    for name, source in fields:
+        node = first.block.layout['values'][original[source]]
+        if node['kind'] != 'arrow_element':
+            return None
+        columns.append((name, source, node['array_index'], node['row_index']))
+    for offset, record in enumerate(records):
+        services.check_stop()
+        row = record.inline
+        if (row.block is not first.block or row.field_map != first.field_map
+                or row.row_index != first.row_index + offset):
+            return None
+        actual = dict(row._fields())
+        for _, source, array_index, start in columns:
+            node = row.block.layout['values'][actual[source]]
+            if (node['kind'] != 'arrow_element' or node['array_index'] != array_index
+                    or node['row_index'] != start + offset):
+                return None
+    if not columns:
+        return None  # Arrow's empty table cannot represent this row membership.
+    admit_workspace(1024 + 256 * len(columns), services.bounds,
+        resident_bytes=stage_resident_bytes(getattr(services, 'assignment', None)),
+        retained=retained_records_bytes(records, services.bounds))
+    arrays = [_value(first.block, array_index).slice(start, len(records))
+              for _, _, array_index, start in columns]
+    return (pa.Table.from_arrays(arrays, schema=schema) if schema is not None else
+            pa.Table.from_arrays(arrays, names=[name for name, *_ in columns]))
 
 
 def _mapped_arrow_output(result, *, binding, schemas, services, budget, retained_bytes):
@@ -643,12 +723,12 @@ def invoke_batch(
         raise _err('INVALID_CONTRACT', 'one business batch cannot mix declared schemas')
     output_ref = [None]
     expected = cfg.get("predict_output_schema")
-    # Legacy sealed prediction images used the original strict correspondence.
-    # New declarations explicitly state arbitrary or one_to_one; a small batch
-    # never constitutes a proof that the algorithm preserves input cardinality.
-    one_to_one = expected is not None and cfg.get('predict_output_cardinality', 'one_to_one') == 'one_to_one'
+    # Only the sealed common capability proves member correspondence; batch
+    # size and an old parallel configuration field provide no such proof.
+    cardinality = cfg['execution_contract']['output_cardinality']
+    one_to_one = expected is not None and cardinality == 'one'
     preserves_members = one_to_one or kind in ("embedding", "EmbeddingMapOp")
-    keyed = one_to_one and cfg.get('batch_size', 1) > 1
+    keyed = one_to_one
     occurrence = spec.configuration.get("occurrence_id")
 
     from demiflow.execution.contracts.record_codec import admit_workspace, metadata_bytes
@@ -669,8 +749,10 @@ def invoke_batch(
     if (kind == 'MapBatchesOp' and cfg.get('batch_format') == 'pyarrow' and records
             and expected is None and not inherited_materials):
         from demiflow.execution.contracts.record_codec import is_arrow_record
-        if all(is_arrow_record(record) for record in records):
-            table = _callback_table(records, services, zero_copy=cfg.get('zero_copy_batch', False))
+        from demiflow.execution.contracts.buffer_layout import BufferRowRef
+        if (all(is_arrow_record(record) for record in records)
+                or all(type(record.inline) is BufferRowRef for record in records)):
+            table = _callback_table(records, services, zero_copy=cfg.get('zero_copy_batch', False), schema=schema)
             if table is not None:
                 result = _invoke_batch_value(instance, table, records, spec, scope=call_scope, observe=observe)
                 if result is None or result is _MISSING:
@@ -700,7 +782,8 @@ def invoke_batch(
             # Union can deliver the same source record through two branches.
             # Include its position in this call so both results have to echo
             # their own occurrence even when their source identities match.
-            prediction_ids = tuple(_hash_id([rec.record_id, i]) for i, rec in enumerate(records))
+            prediction_ids = tuple(_hash_id([call_scope.occurrence, rec.record_id, i])
+                                   for i, rec in enumerate(records))
             rows, schema = correlate_prediction_input(rows, schema, prediction_ids)
 
     def output_schema(value):
@@ -765,12 +848,96 @@ def invoke_batch(
             close()
 
 
+def restore_finish_cursor(spec: KernelSpec, *, services: RuntimeServices,
+                          finite_input, cursor: dict, retain) -> None:
+    """Validate the original write frontier without replaying its selector."""
+    fields = {'port', 'emitted'}
+    selected = bool(spec.configuration.get('write_selection'))
+    if selected:
+        fields.add('selection')
+    if (spec.kind != 'WriteOp' or type(cursor) is not dict or set(cursor) != fields
+            or finite_input is None or finite_input.eoi is not True or not callable(retain)):
+        raise _err('INCOMPATIBLE_HISTORY', 'Invalid original write finish frontier')
+    if not selected:
+        return
+    from contextlib import closing
+    from demiflow.execution.outputs.write_projection import read_selection, selection_bits
+    selection, original, bits = read_selection(cursor['selection'],
+        store=services.store, bounds=services.bounds)
+    if original != finite_input.whole_seal() or selection['rows'] != finite_input.count:
+        raise _err('INCOMPATIBLE_HISTORY', 'Restored selection changed the original input')
+    with closing(selection_bits(selection, store=services.store, bounds=services.bounds)) as choices:
+        for _ in choices:
+            _check_stop(services)
+    for ref in (cursor['selection'], bits):
+        retain(ref)
+
+
 def finish_kernel(
-    kernel: Kernel, *, port: str, services: RuntimeServices
+    spec: KernelSpec, *, services: RuntimeServices, mode: str, ordinal: int,
+    finite_input=None, instance=None, cursor=None, schemas=None, retain=None,
 ) -> Iterator[Record]:
-    """K004: forward input EOI; the owning kernel flushes only when ports align."""
+    """Finish a registered write adapter after its owner's complete input EOI.
+
+    The worker retains its cursor, input and material owners. This adapter
+    borrows those original values and delegates publication to the write owner;
+    only a successful publication can produce the original downstream rows.
+    """
     _check_stop(services)
-    yield from kernel.finish(port)
+    if (spec.kind != 'WriteOp' or mode not in ('whole', 'fixed_batch')
+            or type(ordinal) is not int or not 0 <= ordinal < 2**63):
+        raise _err('INVALID_CONTRACT', 'Invalid registered finish mode or ordinal')
+    fixed = spec.configuration.get('completion_barrier') == 'ordered_fixed_write'
+    if mode == 'fixed_batch':
+        if not fixed or any(value is not None for value in (finite_input, instance, cursor, schemas, retain)):
+            raise _err('INVALID_CONTRACT', 'Fixed-batch finish accepts only its original ordinal')
+        from demiflow.execution.outputs.write_operator import submit_write_batch
+        submit_write_batch(spec, (), services=services, ordinal=ordinal, finish=True)
+        return
+    if (fixed or ordinal != 0 or finite_input is None or finite_input.eoi is not True
+            or type(cursor) is not dict or not callable(retain)):
+        raise _err('INVALID_CONTRACT', 'Whole finish requires complete original input, cursor and retention')
+    from contextlib import closing
+    from demiflow.execution.outputs.write_operator import submit_write
+    from demiflow.execution.outputs.write_projection import (
+        choose_record, output_reference, project_record, read_selection, seal_selection, selection_bits,
+    )
+    manifest = finite_input.whole_seal()
+    selection = None
+    if spec.configuration.get('write_selection'):
+        manifest = cursor.get('selection')
+        if manifest is None:
+            manifest = seal_selection(finite_input, spec=spec, instance=instance, services=services)
+            cursor['selection'] = manifest
+        selection, original, bits = read_selection(manifest, store=services.store, bounds=services.bounds)
+        if original != finite_input.whole_seal() or selection['rows'] != finite_input.count:
+            raise _err('INCOMPATIBLE_HISTORY', 'Write selection changed its original finite input')
+        for ref in (manifest, bits):
+            retain(ref)
+    elif spec.configuration.get('output_ref'):
+        with closing(finite_input.records()) as records:
+            for record in records:
+                choose_record(record, spec=spec, instance=None, services=services)
+    reply = submit_write(spec, manifest, services=services, ordinal=ordinal)
+    reference = output_reference(reply, spec) if spec.configuration.get('output_ref') else None
+    choices = selection_bits(selection, store=services.store, bounds=services.bounds) if selection else None
+    selected_ordinal = 0
+    try:
+        with closing(finite_input.records()) as records:
+            for record in records:
+                _check_stop(services)
+                choice = True if choices is None else next(choices, None)
+                if choice is None:
+                    raise _err('CORRUPT_ARTIFACT', 'Write selection does not cover original finite output')
+                yield project_record(record, selected=choice, reference=reference,
+                    spec=spec, services=services, schemas=schemas,
+                    selected_ordinal=selected_ordinal if choice else None)
+                selected_ordinal += bool(choice)
+            if choices is not None and next(choices, None) is not None:
+                raise _err('CORRUPT_ARTIFACT', 'Write selection exceeds original finite output')
+    finally:
+        if choices is not None:
+            choices.close()
 
 
 # Kinds assembled by the single factory. Relational kinds come from KeyedSource

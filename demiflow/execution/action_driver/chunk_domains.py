@@ -22,12 +22,16 @@ def initialize(ex):
         stages = tuple(sorted((stage for stage in ex._physical.stages
             if set(stage.occurrences).intersection(policy.occurrences)),
             key=lambda stage: policy.occurrences.index(stage.occurrences[0])))
-        if (not stages or stages[0].occurrences != (ex._graph.sources[0],)
-                or len(policy.source_split_ids) != 1):
+        source = policy.occurrences[0]
+        if not stages or source not in ex._graph.sources or stages[0].occurrences != (source,):
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Chunk launch needs its proved independent source work')
-        split = next(split for split in ex._physical.splits if split.split_id == policy.source_split_ids[0])
+        available = {split.split_id: split for split in ex._physical.splits if split.source_id == source}
+        if not policy.source_split_ids or any(key not in available for key in policy.source_split_ids):
+            raise DataflowError('FENCED', 'Chunk domain lost its original source split membership')
+        cursors = {key: SourceCursor(key, available[key].start_cursor, 0, False, None, ())
+                   for key in policy.source_split_ids}
         ex._chunk_domains[policy.domain_id] = dict(stages=tuple(s.stage_id for s in stages),
-            next_source=(0, 0), source_cursors={split.split_id: SourceCursor(split.split_id, split.start_cursor, 0, False, None, ())},
+            next_source=(0, 0), source_cursors=cursors,
             next_delivery=(0, 0), released_position=(0, 0), ready={}, active={}, completed={},
             retained={}, source_closed=False, head_output_rows=0, finished=False, last_ready=None)
     image = ex._restore_image
@@ -317,6 +321,15 @@ def observe_completion(ex, item):
     del state['active'][position]
 
 
+def _publication_owner(ex, work_id):
+    matches = [(state, entry) for state in ex._chunk_domains.values()
+               for entry in state['completed'].values()
+               if entry['completion'].work_id == work_id]
+    if len(matches) != 1:
+        raise DataflowError('FENCED', 'Terminal consumption lacks one original domain work')
+    return matches[0]
+
+
 def advance(ex, domain_id):
     """Advance only original vacant slots and the true terminal consumed prefix."""
     state = ex._chunk_domains[domain_id]
@@ -379,19 +392,20 @@ def advance(ex, domain_id):
         endpoint.flush_business()
     progress = ex._terminal.publication_progress()
     if progress is not None:
-        state['head_output_rows'] = progress[1]
+        publication_state, _ = _publication_owner(ex, progress[0])
+        publication_state['head_output_rows'] = progress[1]
     drained = ex._terminal.poll_drained_work()
     if drained is not None:
-        position = state['next_delivery']
-        entry = state['completed'].get(position)
-        if entry is None or entry['completion'].work_id != drained:
+        publication_state, entry = _publication_owner(ex, drained)
+        position = publication_state['next_delivery']
+        if publication_state['completed'].get(position) is not entry:
             raise DataflowError('FENCED', 'Terminal consumption crossed an original source hole')
-        entry['terminal_rows'] = state['head_output_rows']
-        state['retained'][position] = state['completed'].pop(position)
+        entry['terminal_rows'] = publication_state['head_output_rows']
+        publication_state['retained'][position] = publication_state['completed'].pop(position)
         chunk = entry['chunk']
-        state['next_delivery'] = ((chunk.split_ordinal + 1, 0) if chunk.last_in_split
+        publication_state['next_delivery'] = ((chunk.split_ordinal + 1, 0) if chunk.last_in_split
                                   else (chunk.split_ordinal, chunk.chunk_ordinal + 1))
-        state['head_output_rows'] = 0
+        publication_state['head_output_rows'] = 0
     if (ex._terminal.publication_progress() is None or ex._terminal.continuation_pending()) and not ex._terminal.replay_pending:
         entry = state['completed'].get(state['next_delivery'])
         if entry is not None:
@@ -700,9 +714,12 @@ def accept_completion(ex, event):
         raise DataflowError('FENCED', 'Chunk completion differs from its original independent work')
     policy, state = ex._physical.chunk_policies[domain], ex._chunk_domains[domain]
     if work.chunk is None:
+        split_ordinals = {policy.source_split_ids.index(key) for key in work.source_split_ids
+                          if key in policy.source_split_ids}
         if (value.completion_reason != 'source_exhausted' or value.channels or value.sinks
                 or {c.split_id for c in value.sources} != set(work.source_split_ids)
-                or state['next_source'][0] != len(policy.source_split_ids)):
+                or len(work.source_split_ids) != 1 or len(split_ordinals) != 1
+                or state['next_source'] < (next(iter(split_ordinals)) + 1, 0)):
             raise DataflowError('FENCED', 'Source completion lacks its exact accepted end of input')
         for cursor in value.sources:
             end = state['source_cursors'][cursor.split_id]
@@ -734,7 +751,7 @@ def accept_completion(ex, event):
             item['transfer_operation_id'] = reply.operation_id
     ex._pending_completions[work.work_id] = item
     if work.chunk is None:
-        state['source_closed'] = True
+        state['source_closed'] = all(cursor.end_of_input for cursor in state['source_cursors'].values())
         ex._checkpoint.observe_source_eoi(value.sources)
     elif ex._cut is None:
         observe_completion(ex, item)
