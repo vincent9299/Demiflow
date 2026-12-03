@@ -451,7 +451,7 @@ def _read_registered_completion(value, *, expected_work_id, completion, store, b
     return value
 
 
-def completed_source_chunks(completion, *, cut, work, physical, store, bounds, frame_call):
+def completed_source_chunks(completion, *, cut, work, physical, store, bounds, frame_call, deadline_ms):
     """Project the original source W demand before binding any body publisher.
 
     The original registered driver store may read completion metadata already
@@ -464,6 +464,10 @@ def completed_source_chunks(completion, *, cut, work, physical, store, bounds, f
     from demiflow.execution.contracts.chunk_work import validate_chunk_representation
     from demiflow.execution.contracts.record_codec import admit_workspace, metadata_bytes
     from demiflow.execution.contracts.transport import endpoint_from_document
+    from .dataflow_transport import _deadline, _remaining
+    deadline = _deadline(deadline_ms)
+    check_stop = lambda: _remaining(deadline)
+    check_stop()
     if (type(cut) is not CutRequest or type(work) is not PartitionWork
             or type(completion) is not WorkCompletion or not _source_completion(completion)
             or not callable(frame_call) or physical.bounds != bounds
@@ -483,17 +487,20 @@ def completed_source_chunks(completion, *, cut, work, physical, store, bounds, f
         raise DataflowError('FENCED', 'Source demand requires its original candidate storage purpose')
     registered = _read_registered_completion(cut.handoff_completions.get(work.work_id),
         expected_work_id=work.work_id, completion=completion, store=store, bounds=bounds, frame_call=frame_call)
+    check_stop()
     if registered != completion:
         raise DataflowError('FENCED', 'Source save differs from its original registered completion')
     frame_call(admit_workspace, 4 * completion.boundary_ref.size_bytes + 4096, bounds)
     _, policy = _completed_source_boundary_facts(completion, work=work,
         physical=physical, store=store, bounds=bounds)
+    check_stop()
     frontier = cut.chunk_frontiers.get(policy.domain_id)
     if frontier is None:
         raise DataflowError('FENCED', 'Source material lacks its frozen original domain frontier')
     cursor, = completion.sources
     demand = {}
     def require(chunk):
+        check_stop()
         if chunk is None or chunk.start_cursor.split_id != cursor.split_id:
             return
         validate_chunk_representation(chunk, policy=policy, bounds=bounds)
@@ -505,8 +512,8 @@ def completed_source_chunks(completion, *, cut, work, physical, store, bounds, f
             raise DataflowError('FENCED', 'Source demand changes its original split or EOF')
         if position < frontier.released_position:
             return
-        if position >= (frontier.next_split_ordinal, frontier.next_chunk_ordinal):
-            raise DataflowError('FENCED', 'Source demand exceeds its frozen original domain head')
+        # The frontier's next position is the original consumer head, not an
+        # admitted-source upper bound. Ready/active W can be ahead of it.
         old = demand.get(position)
         if old is not None and old != chunk:
             raise DataflowError('FENCED', 'One source position changes its original material')
@@ -525,8 +532,10 @@ def completed_source_chunks(completion, *, cut, work, physical, store, bounds, f
         for key, value in entries.items():
             if key == work.work_id and entries is cut.handoff_completions:
                 continue  # Exact source EOF reference was authenticated above.
+            check_stop()
             original = _read_registered_completion(value, expected_work_id=key, completion=completion,
                 store=store, bounds=bounds, frame_call=frame_call)
+            check_stop()
             require(original.chunk)
     for chunk in demand.values():
         if type(chunk.input_ref) is TransferBlock:
@@ -534,6 +543,7 @@ def completed_source_chunks(completion, *, cut, work, physical, store, bounds, f
             if (publisher.allocation_id, publisher.boot_id) != (completion.allocation_id, completion.boot_id):
                 raise DataflowError('FENCED', 'Source material belongs to another original physical publisher')
     frame_call(admit_workspace, metadata_bytes(demand) + 64 * len(demand), bounds)
+    check_stop()
     return tuple(demand[key] for key in sorted(demand))
 
 
@@ -553,7 +563,7 @@ def _persist_completed_source_chunks(completion, *, cut, work, physical, store, 
     from .gap_capture import borrowed_records
     from .dataflow_channels import _put_verified
     demand = completed_source_chunks(completion, cut=cut, work=work, physical=physical,
-        store=store, bounds=bounds, frame_call=frame_call)
+        store=store, bounds=bounds, frame_call=frame_call, deadline_ms=max(1, int(check_stop() * 1000)))
     _, policy = _completed_source_boundary_facts(completion, work=work,
         physical=physical, store=store, bounds=bounds)
     cursor, = completion.sources
