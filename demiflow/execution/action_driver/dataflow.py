@@ -2394,9 +2394,9 @@ class DataflowExecution:
         from ..scheduler.placement import lease_ttl_ms
         if self._cancelled:
             return
-        now = self._services.clock_ms()
         ttl = lease_ttl_ms(self._policy)
         for allocation_id, lease in tuple(self._scheduler.leases.items()):
+            now = self._services.clock_ms()
             if lease.expires_at_ms - now > ttl // 2:
                 continue
             try:

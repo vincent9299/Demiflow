@@ -399,6 +399,29 @@ def test_chunk_gc_cursor_and_deferred_request_never_substitute_for_settlement(mo
     assert phases == [dict(commit_id='original-ack', completed_work_ids=())]
 
 
+def test_event_json_arrays_use_public_codec_and_preserve_original_owner(monkeypatch):
+    from types import MappingProxyType
+    from demiflow.execution.contracts import dataflow_codec
+
+    monkeypatch.setattr(dataflow_codec, '_thaw_json',
+        lambda value: pytest.fail('private codec export was consumed'), raising=False)
+    original = MappingProxyType({'phase': 'queue_accepted', 'values': (('original',),)})
+    endpoint = object()
+    calls = []
+    def admission(payload, sender, *, work_id, assignment_epoch):
+        assert payload['values'] == [['original']]
+        assert sender is endpoint and (work_id, assignment_epoch) == ('original-work', 3)
+        calls.append(payload)
+        return ()
+    ex = object.__new__(driver.DataflowExecution)
+    ex._endpoints = {'original-allocation': endpoint}
+    ex._scheduler = SimpleNamespace(leases={'original-allocation': object()})
+    ex._exchange = SimpleNamespace(receive_admission=admission)
+    ex._handle_event(SimpleNamespace(kind='ack', allocation_id='original-allocation',
+        payload=original, work_id='original-work', assignment_epoch=3))
+    assert len(calls) == 1 and original['values'] == (('original',),)
+
+
 def test_compile_inputs_explicit_none_does_not_consult_ambient_binding(monkeypatch):
     from demiflow.execution.compiler_support.dataflow_compile_inputs import compile_inputs
     from demiflow.execution.pipeline import checked
