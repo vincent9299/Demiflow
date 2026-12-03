@@ -577,8 +577,14 @@ def persist_snapshot(handle):
             blocks.close()
     sources = handle.saved.get('sources')
     if sources is None:
-        source_states = tuple(persist_source_state(source, store=store, bounds=bounds)
-                              for source in handle.source_captures)
+        from .chunk_snapshot import source_material_limit
+        source_states = []
+        for source in handle.source_captures:
+            options = {}
+            if source.chunk_state is not None and source.chunk_state.policy.handoff_mode == 'memory_incremental':
+                options['maximum_material_bytes'] = source_material_limit(handle)
+            source_states.append(persist_source_state(source, store=store, bounds=bounds, **options))
+        source_states = tuple(source_states)
         sources = tuple(value[0] for value in source_states)
         handle.saved['source_states'] = source_states
         handle.saved['sources'] = sources

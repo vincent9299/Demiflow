@@ -97,3 +97,38 @@ def test_capture_cleanup_retries_failed_root_without_releasing_aliases_twice():
     SnapshotHandle.close_roots(handle)
     SnapshotHandle.close_roots(handle)
     assert calls == ['failed', 'success', 'failed']
+
+
+def test_source_material_keeps_original_logical_facts_and_shared_cut_ceiling(monkeypatch):
+    from test_chunk_contract import chunk
+    from test_transport_contracts import peer
+    from test_runtime_v3_x import make_bounds
+    from demiflow.execution.contracts.dataflow import ArtifactRef, TransferBlock
+    from demiflow.execution.worker import chunk_snapshot
+    from demiflow.execution.exchange import gap_capture
+    block = TransferBlock('demiflow.transfer_block.v1', 'e' * 64, 2, 64,
+                          None, peer(None, format='record_frames'))
+    original = chunk(input_ref=block, encoded_bytes=64)
+    root = ArtifactRef('f' * 64, 128, 'run', 'f' * 64, 'application/octet-stream')
+    handle = NS(physical=NS(checkpoint_storage_bytes=512), services=NS(bounds=make_bounds()), frame_call=object())
+    held, records, seen = object(), object(), []
+    def borrowed(value, **kw):
+        assert value is held and kw['row_count'] == original.row_count
+        return records
+    def save(value, **kw):
+        assert value is records
+        seen.append(kw)
+        return root, 2, 128
+    monkeypatch.setattr(gap_capture, 'borrowed_records', borrowed)
+    monkeypatch.setattr(chunk_snapshot, 'save_records', save)
+    capture = chunk_snapshot.CapturedSourceRetained((original,), (held,), 64)
+    result, = chunk_snapshot.persist_source_retained(capture, handle=handle)
+    assert seen == [dict(rows=2, logical_bytes=64, handle=handle, maximum_frame_bytes=512)]
+    assert result.encoded_bytes == 128 and original.encoded_bytes == 64
+    assert result.start_cursor == original.start_cursor and result.end_cursor == original.end_cursor
+    assert result.input_ref is root and original.input_ref is block
+    for invalid in (None, True, 0, -1, 2**63):
+        handle.physical.checkpoint_storage_bytes = invalid
+        with pytest.raises(DataflowError, match='original checkpoint storage grant'):
+            chunk_snapshot.persist_source_retained(capture, handle=handle)
+    assert len(seen) == 1
