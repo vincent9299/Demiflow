@@ -1117,9 +1117,8 @@ class OperatorKernel:
                 port.limit_order_segments(input_bytes)
         self._port_order = tuple(port.name for port in spec.inputs)
         self._batch: list[Record] = []
+        self._batch_holding = _SpoolHolding(services.bounds)
         self._batch_retained_bytes = 0
-        self._track_batch_retained = (pure_fixed_batch_image(spec)
-                                      or getattr(services, 'measured_workspace', False))
         self._batch_deadline = None
         self._batch_ordinal = 0
         self._batch_membership = None
@@ -1766,24 +1765,34 @@ class OperatorKernel:
         return record
 
     def _append_batch(self, record):
-        from demiflow.execution.contracts.record_codec import retained_record_bytes
-        size = retained_record_bytes(record, self._services.bounds) if self._track_batch_retained else 0
+        size, update = self._batch_holding.prepare(record)
+        self._admit_batch_holding(size)
         self._batch.append(record)
-        self._batch_retained_bytes += size
+        self._batch_holding.commit(update)
+        self._batch_retained_bytes = size
+
+    def _admit_batch_holding(self, size):
+        from demiflow.execution.contracts.record_codec import admit_workspace
+        admit_workspace(size, self._services.bounds, resident_bytes=kernel_working_bytes(self._spec))
+
+    def _batch_holding_for(self, records):
+        # Build only the changed batch's immutable facts. The frame query is
+        # constant-time and never re-walks all business bodies or old batches.
+        holding = _SpoolHolding(self._services.bounds)
+        for record in records:
+            size, update = holding.prepare(record)
+            self._admit_batch_holding(size)
+            holding.commit(update)
+        return holding
 
     def _replace_batch(self, records):
-        from demiflow.execution.contracts.record_codec import retained_record_bytes
         batch = list(records)
-        size = (sum(retained_record_bytes(record, self._services.bounds) for record in batch)
-                if self._track_batch_retained else 0)
-        self._batch, self._batch_retained_bytes = batch, size
+        holding = self._batch_holding_for(batch)
+        self._batch, self._batch_holding = batch, holding
+        self._batch_retained_bytes = holding.size if batch else 0
 
     def _push_batch(self, record: Record) -> Iterator[Record]:
         bounds = self._services.bounds
-        if getattr(self._services, 'measured_workspace', False):
-            from demiflow.execution.contracts.record_codec import admit_workspace, retained_record_bytes
-            held = self._batch_retained_bytes
-            admit_workspace(held + retained_record_bytes(record, bounds), bounds, resident_bytes=stage_resident_bytes(getattr(self._services, 'assignment', None)))
         if self._batch_membership is not None and self._batch:
             yield from self._drain_replay_batches()
         expected = self._batch_membership.expected(self._batch_ordinal) if self._batch_membership else None
@@ -2044,11 +2053,11 @@ class OperatorKernel:
         Reducer initial/current state and live merge/next-group windows are
         measured under the original grant. This is not a budget authority or
         checkpoint field; the frame codec adds it to its own output allocation.
-        Private pending Records are immutable; their sum changes only with the
-        batch. Private groups are measured once per mutation, preserving exact
+        Private pending Records are immutable; their parent/layout index changes
+        only with the batch. Private groups are measured once per mutation, preserving exact
         alias accounting. Arbitrary task state remains measured on every read.
         """
-        batch_bytes = self._batch_retained_bytes if pure_fixed_batch_image(self._spec) else 0
+        batch_bytes = self._batch_retained_bytes
         group_bytes = 0
         if self._groups:
             if self._group_retained_bytes is None:
@@ -2622,13 +2631,10 @@ class OperatorKernel:
                 raise _err('INCOMPATIBLE_HISTORY', 'invalid finite output recovery frontier')
             if self._adapter.restore_finish is None and set(cursor) != {'port', 'emitted'}:
                 raise _err('INCOMPATIBLE_HISTORY', 'Unknown finite output recovery fields')
-        from demiflow.execution.contracts.record_codec import retained_record_bytes
-        batch_bytes = (sum(retained_record_bytes(record, self._services.bounds) for record in image['batch'])
-                       if self._track_batch_retained else 0)
-        return batch_bytes, group_bytes
+        return self._batch_holding_for(image['batch']), group_bytes
 
     def _prepare_image(self, image):
-        batch_bytes, group_bytes = self._validate_image_containers(image)
+        batch_holding, group_bytes = self._validate_image_containers(image)
         pending = image.get('inflight_calls', [])
         if pending and not self.can_snapshot_pending:
             raise _err('INCOMPATIBLE_HISTORY', 'Pending calls need row-local native recovery')
@@ -2647,10 +2653,10 @@ class OperatorKernel:
         # acquire store/peer roots, so failure must not release image-owned refs.
         # All ports still use their portions of the one original finite grant.
         ports = {name: self._ports[name]._prepare_restore(snap) for name, snap in image['ports'].items()}
-        return ports, recovery, batch_bytes, group_bytes
+        return ports, recovery, batch_holding, group_bytes
 
     def _apply_image(self, image: Mapping[str, Any], *, prepared=None) -> None:
-        ports, recovery, batch_bytes, group_bytes = self._prepare_image(image) if prepared is None else prepared
+        ports, recovery, batch_holding, group_bytes = self._prepare_image(image) if prepared is None else prepared
         pending = image.get('inflight_calls', [])
         call_ordinal = image['call_ordinal']
         if recovery is not None:
@@ -2663,7 +2669,8 @@ class OperatorKernel:
         for name, candidate in ports.items():
             self._ports[name]._install_restore(candidate)
         self._batch = list(image['batch'])
-        self._batch_retained_bytes = batch_bytes
+        self._batch_holding = batch_holding
+        self._batch_retained_bytes = batch_holding.size if self._batch else 0
         self._batch_scan = None
         self._batch_ordinal = image.get('batch_ordinal', call_ordinal)
         remaining = image.get('batch_remaining_ms')
@@ -2833,6 +2840,7 @@ class OperatorKernel:
         self._instance = None
         # Only actual exit discharges this kernel's original retained roots.
         self._batch.clear()
+        self._batch_holding = _SpoolHolding(self._services.bounds)
         self._batch_retained_bytes = 0
         self._groups.clear()
         self._group_retained_bytes = 0
