@@ -1230,7 +1230,10 @@ class DataflowCheckpointCoordinator:
                 raise DataflowError('UNSUPPORTED_CAPABILITY', 'Mixed candidate lacks an original local boundary or natural completion')
             terminals.update(terminal_boundary_evidence(pending.local_boundaries[value.work_id], value,
                 work=pending.request.work_specs[value.work_id], graph=graph, store=self._store, bounds=self._physical.bounds))
-        return prove_local_boundaries(pending.local_boundaries, cut=pending.request, physical=self._physical,
+        # Completed work proves its full original boundary through the original
+        # WorkCompletion. It must not also impersonate a live captured event.
+        active_boundaries = {key: value for key, value in pending.local_boundaries.items() if key not in completed}
+        return prove_local_boundaries(active_boundaries, cut=pending.request, physical=self._physical,
             graph=graph, store=self._store, bounds=self._physical.bounds,
             delivery_evidence=pending.captured_events, terminal_evidence=terminals, completed_evidence=completed,
             prior_proof=self._last_boundary_proof)
@@ -1249,8 +1252,11 @@ class DataflowCheckpointCoordinator:
                 or (value.work_id, value.participant_id, value.allocation_id, value.boot_id, value.assignment_epoch)
                 != (contribution.work_id, contribution.participant_id, contribution.allocation_id,
                     contribution.boot_id, contribution.assignment_epoch)
-                or (value.sources, value.buffers, value.effects, value.sinks)
-                != (contribution.sources, contribution.buffers, contribution.effects, contribution.sinks)):
+                or (value.sources, value.operator_states, value.buffers, value.effects, value.sinks)
+                != (contribution.sources, contribution.operator_states, contribution.buffers,
+                    contribution.effects, contribution.sinks)
+                or (value.schema == 'demiflow.work_completion.v2')
+                != (contribution.schema == 'demiflow.dataflow_cut_contribution.v7')):
             raise DataflowError('CORRUPT_ARTIFACT', 'Completed boundary differs from its original authenticated contribution')
         return value
 
@@ -1267,7 +1273,17 @@ class DataflowCheckpointCoordinator:
         graph, boundaries, digests, terminals = self._boundary_graph(), {}, {}, {}
         for value in image.contributions:
             if value.completion_ref is not None:
-                terminals.update(completed_terminal_evidence(self._read_boundary_completion(value), graph=graph,
+                completion = self._read_boundary_completion(value)
+                if value.schema == 'demiflow.dataflow_cut_contribution.v7':
+                    from demiflow.execution.contracts.dataflow import PartitionWork
+                    # Inherited completed work is absent from current active
+                    # membership; its exact original identity remains evidence.
+                    work = PartitionWork('demiflow.partition_work.v1', completion.work_id,
+                        completion.stage_id, completion.partition_id,
+                        tuple(cursor.split_id for cursor in completion.sources), ())
+                    read_saved_boundary(value, work=work, graph=graph, physical=self._physical,
+                        store=self._store, bounds=self._physical.bounds, completion=completion)
+                terminals.update(completed_terminal_evidence(completion, graph=graph,
                     physical=self._physical, store=self._store, bounds=self._physical.bounds))
                 continue
             work = image.cut.work_specs.get(value.work_id)
@@ -1287,7 +1303,7 @@ class DataflowCheckpointCoordinator:
 
         prior = self._last_image
         previous, completed_work = (), {}
-        if prior is not None and prior.schema == RECOVERY_IMAGE_SCHEMA:
+        if prior is not None and prior.schema in (RECOVERY_IMAGE_SCHEMA, 'demiflow.dataflow_recovery_image.v7'):
             previous, completed_work = prior.contributions, prior.completed_work
         confirmed = {c.participant_id for c in previous if c.work_id in completed_work}
         active = set(request.participants)
@@ -1395,7 +1411,8 @@ class DataflowCheckpointCoordinator:
         work = request.work_specs.get(contribution.work_id)
         owner = request.work_assignments.get(contribution.work_id)
         if (contribution.schema not in ((CONTRIBUTION_SCHEMA,) if request.schema == CUT_SCHEMA else
-                ('demiflow.dataflow_cut_contribution.v4', 'demiflow.dataflow_cut_contribution.v5'))
+                ('demiflow.dataflow_cut_contribution.v4', 'demiflow.dataflow_cut_contribution.v5',
+                 'demiflow.dataflow_cut_contribution.v7'))
                 or work is None or owner != (contribution.allocation_id,
                     contribution.boot_id, contribution.assignment_epoch)
                 or contribution.participant_id != participant(work) or contribution.chunk != work.chunk):
@@ -1455,6 +1472,8 @@ class DataflowCheckpointCoordinator:
             value = self._read_completion(pending.request, completion_ref)
             prior = pending.contributions.get(value.participant_id)
             if prior is not None:
+                if prior.completion_ref is not None and prior.completion_ref != completion_ref:
+                    raise DataflowError('FENCED', 'Completion changed its already adopted original evidence')
                 return prior
             if value.chunk is not None:
                 from .chunk_completion import contribute
@@ -1463,17 +1482,36 @@ class DataflowCheckpointCoordinator:
             if contribution is not None and contribution.completion_ref != completion_ref:
                 raise DataflowError('INVALID_CONTRACT', 'Whole work completion changed while its cut was adopting it')
             if contribution is None:
-                channels = bind_completion_channels(value, cut=pending.request,
-                    physical=self._physical, store=self._store, bounds=self._physical.bounds)
+                complete_boundary = value.schema == 'demiflow.work_completion.v2'
+                local_ref = None
+                if complete_boundary:
+                    from demiflow.execution.exchange.local_capture import bind_completed_boundary
+                    if pending.storage_key is None:
+                        raise DataflowError('FENCED', 'Completed boundary requires the original candidate storage purpose')
+                    if pending.publication_store is None:
+                        pending.publication_store = self._store.for_checkpoint(pending.storage_key)
+                    local_ref, local, digest = bind_completed_boundary(value, cut=pending.request,
+                        work=pending.request.work_specs[value.work_id], graph=self._boundary_graph(),
+                        physical=self._physical, store=pending.publication_store, bounds=self._physical.bounds)
+                    document({**{key: thaw_json(item) for key, item in pending.local_boundaries.items()},
+                              value.work_id: thaw_json(local)}, self._physical.bounds.max_state_bytes)
+                    old = pending.local_boundaries.get(value.work_id)
+                    if old is not None and (old != local or pending.boundary_digests[value.work_id] != digest):
+                        raise DataflowError('FENCED', 'Completed boundary changed its original saved facts')
+                    pending.local_boundaries[value.work_id], pending.boundary_digests[value.work_id] = local, digest
+                channels = bind_completion_channels(value, cut=pending.request, physical=self._physical,
+                    store=pending.publication_store if complete_boundary else self._store, bounds=self._physical.bounds)
                 contribution = CutContribution(cut_id=cut_id, participant_id=value.participant_id,
-                    boot_id=value.boot_id, sources=value.sources, operator_states={},
+                    boot_id=value.boot_id, sources=value.sources, operator_states=value.operator_states,
                     channels={key: artifact_json(ref) for key, ref in channels.items()},
                     buffers=value.buffers, effects=value.effects, sinks=value.sinks,
-                    final=pending.request.final, schema='demiflow.dataflow_cut_contribution.v4',
+                    final=pending.request.final, schema=('demiflow.dataflow_cut_contribution.v7'
+                        if complete_boundary else 'demiflow.dataflow_cut_contribution.v4'),
                     work_id=value.work_id, allocation_id=value.allocation_id,
-                    assignment_epoch=value.assignment_epoch, chunk=value.chunk, completion_ref=completion_ref)
+                    assignment_epoch=value.assignment_epoch, chunk=value.chunk, completion_ref=completion_ref,
+                    local_boundary_ref=local_ref)
                 pending.completion_contributions[value.participant_id] = contribution
-            self.contribute(contribution)
+            self._contribute(contribution)
             return contribution
 
     def _contribution_roots(self, contribution):
@@ -1954,7 +1992,7 @@ class DataflowCheckpointCoordinator:
             raise DataflowError('INVALID_CONTRACT', 'Cut contains an unauthenticated whole completion')
         inherited = {c.participant_id: c for c in pending.inherited}
         if inherited:
-            if prior is None or prior.schema != RECOVERY_IMAGE_SCHEMA:
+            if prior is None or prior.schema not in (RECOVERY_IMAGE_SCHEMA, 'demiflow.dataflow_recovery_image.v7'):
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'Inherited work lacks a prior whole recovery image')
             original = {c.participant_id: c for c in prior.contributions}
             if any(original.get(key) != value for key, value in inherited.items()):
@@ -1976,8 +2014,15 @@ class DataflowCheckpointCoordinator:
         # Without a committed retirement/consumption proof, the original whole
         # completion and every typed child remain material.
         required.update(completed.values())
+        schema = RECOVERY_IMAGE_SCHEMA
+        if any(value.schema == 'demiflow.dataflow_cut_contribution.v7' for value in contributions):
+            if any(value.schema not in ('demiflow.dataflow_cut_contribution.v5',
+                                         'demiflow.dataflow_cut_contribution.v7') for value in contributions):
+                raise DataflowError('INCOMPATIBLE_HISTORY',
+                    'Original completion lacks its full saved boundary; start a new run')
+            schema = 'demiflow.dataflow_recovery_image.v7'
         return RecoveryImage(commit_id, cut, contributions, confirmed, vector, model_bindings,
-            schema=RECOVERY_IMAGE_SCHEMA, completed_work=completed, resume_work_ids=resume,
+            schema=schema, completed_work=completed, resume_work_ids=resume,
             material_roots=tuple(required), evidence_refs=(), chunk_frontiers={}, drained_outputs=())
 
     def _read_carrier(self, fact):
@@ -2010,7 +2055,7 @@ class DataflowCheckpointCoordinator:
             raise DataflowError('CORRUPT_ARTIFACT', 'ACKed carrier contains an invalid recovery image') from exc
         cut = image.cut
         from demiflow.execution.contracts.chunk_checkpoint import IMAGE_SCHEMA, CUT_SCHEMA
-        if (image.schema not in (RECOVERY_IMAGE_SCHEMA, IMAGE_SCHEMA)
+        if (image.schema not in (RECOVERY_IMAGE_SCHEMA, 'demiflow.dataflow_recovery_image.v7', IMAGE_SCHEMA)
                 or (image.schema == IMAGE_SCHEMA) != (cut.schema == CUT_SCHEMA)
                 or image.commit_id != fact['commit_id']
                 or cut.sequence != fact['sequence'] or cut.plan_revision != self._physical.plan_revision
@@ -2052,8 +2097,10 @@ class DataflowCheckpointCoordinator:
                     or stage is None or value.partition_id not in stage.partitions or value.work_id != work_id
                     or (value.participant_id, value.allocation_id, value.boot_id, value.assignment_epoch)
                     != (c.participant_id, c.allocation_id, c.boot_id, c.assignment_epoch)
-                    or (value.sources, value.buffers, value.effects, value.sinks)
-                    != (c.sources, c.buffers, c.effects, c.sinks)):
+                    or (value.sources, value.operator_states, value.buffers, value.effects, value.sinks)
+                    != (c.sources, c.operator_states, c.buffers, c.effects, c.sinks)
+                    or (value.schema == 'demiflow.work_completion.v2')
+                    != (c.schema == 'demiflow.dataflow_cut_contribution.v7')):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Whole completion differs from its ACKed work origin')
 
     def _validate_whole_residency(self, image, residency, *, recovering):

@@ -907,3 +907,108 @@ def test_reliable_source_proof_checks_actual_records_beyond_forest_statistics(fa
         with pytest.raises(DataflowError, match='logical bytes|range or identity|ordered range'):
             proof.source(chunk, physical=physical, retained=())
         assert not proof.verified_sources
+
+
+def test_whole_completed_boundary_projects_and_inherits_v7_without_rewriting_history():
+    from demiflow.execution.contracts.dataflow import ArtifactRef, CutContribution, WORK_COMPLETION_MEDIA
+    from demiflow.execution.contracts.dataflow_codec import compute_participant_id, compute_whole_work_id
+    from test_work_completion_contract import completion, cut_for
+    def ref(key, media='application/json'):
+        return ArtifactRef(key * 64, 1, 'store', key * 64, media)
+    original = ref('a', 'application/vnd.demiflow.completed_boundary.v1')
+    state, saved = ref('b'), ref('c', 'application/x-demiflow-local-boundary-v4')
+    completed_ref = ref('d', WORK_COMPLETION_MEDIA)
+    value = completion(schema='demiflow.work_completion.v2', boundary_ref=original, operator_states={'kernel': state})
+    cut = cut_for(value)
+    contribution = CutContribution(cut.cut_id, value.participant_id, value.boot_id,
+        (), value.operator_states, {}, (), (), {}, True, schema='demiflow.dataflow_cut_contribution.v7',
+        work_id=value.work_id, allocation_id=value.allocation_id, assignment_epoch=value.assignment_epoch,
+        completion_ref=completed_ref, local_boundary_ref=saved)
+    coordinator = object.__new__(checkpoint.DataflowCheckpointCoordinator)
+    image = coordinator._project_whole_image('e' * 64, cut, (contribution,), (), {}, None, None)
+    assert image.schema == 'demiflow.dataflow_recovery_image.v7'
+    assert set(image.material_roots) == {state, saved, completed_ref}
+    coordinator._last_image, coordinator._participants = image, (value.participant_id,)
+    final = replace(cut, cut_id='f' * 64, sequence=cut.sequence + 1, participants=(),
+                    work_specs={}, work_assignments={})
+    inherited = coordinator._inherit_whole_participants(final, None)
+    assert inherited == (contribution,)
+    again = coordinator._project_whole_image('0' * 64, final, inherited, (), {}, None, None)
+    assert again.schema == image.schema and again.contributions[0] is contribution
+    assert again.contributions[0].cut_id == cut.cut_id  # Exact prior ACK, no fake new capture.
+    legacy_value = completion(partition_id='partition-2',
+        work_id=compute_whole_work_id(value.action_id, 0, value.stage_id, 'partition-2'),
+        participant_id=compute_participant_id(value.stage_id, 'partition-2'))
+    legacy_cut = cut_for(legacy_value)
+    legacy = replace(contribution, schema='demiflow.dataflow_cut_contribution.v4',
+        cut_id=legacy_cut.cut_id, participant_id=legacy_value.participant_id, work_id=legacy_value.work_id,
+        operator_states={}, local_boundary_ref=None, completion_ref=ref('1', WORK_COMPLETION_MEDIA))
+    old = coordinator._project_whole_image('2' * 64, legacy_cut, (legacy,), (), {}, None, None)
+    assert old.schema == 'demiflow.dataflow_recovery_image.v5'
+    with pytest.raises(DataflowError, match='INCOMPATIBLE_HISTORY'):
+        coordinator._project_whole_image('3' * 64, cut, (contribution, legacy), (), {}, None, None)
+
+
+def test_whole_completion_consumer_keeps_verified_boundary_and_same_p_across_retain_retry(monkeypatch):
+    """13 orchestration at 11's verified return and 14's receipt boundaries."""
+    import threading
+    from types import SimpleNamespace as NS
+    from demiflow.execution.contracts import local_boundary as local
+    from demiflow.execution.contracts.dataflow import WORK_COMPLETION_MEDIA
+    from demiflow.execution.contracts.dataflow_codec import encode_wire, wire_digest, compute_whole_work_id, compute_participant_id
+    from demiflow.execution.exchange import local_capture
+    from test_runtime_v3_s import FakeStore, make_bounds
+    from test_runtime_v3_d import make_graph, make_physical
+    from test_work_completion_contract import completion, cut_for
+    bounds, store = make_bounds(), FakeStore()
+    graph = make_graph('action-1', kinds=('terminal',))
+    physical = make_physical('action-1', graph, store, partitions=('p0',), plan_revision=0, bounds=bounds)
+    state = store.put(iter((b'{}',)), max_bytes=2, media_type='application/json')
+    original = store.put(iter((b'{}',)), max_bytes=2, media_type='application/vnd.demiflow.completed_boundary.v1')
+    value = completion(schema='demiflow.work_completion.v2', boundary_ref=original,
+        operator_states={'kernel': state}, plan_id=physical.plan_id, stage_id='stage-0', partition_id='p0',
+        work_id=compute_whole_work_id('action-1', 0, 'stage-0', 'p0'),
+        participant_id=compute_participant_id('stage-0', 'p0'))
+    request = cut_for(value)
+    pending = checkpoint._PendingCut(request)
+    pending.storage_key = 'f' * 64
+    raw = encode_wire(value, type_name='WorkCompletion', bounds=bounds)
+    ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=WORK_COMPLETION_MEDIA)
+    borrowed, calls, held = NS(put=store.put, read=store.read, inspect=store.inspect), [], set()
+    store.for_checkpoint = lambda key: borrowed
+    def verified(completed, *, cut, work, graph, physical, store, bounds):
+        assert completed == value and store is borrowed and work.work_id == value.work_id
+        calls.append(completed)
+        boundary = dict(schema='demiflow.local_boundary.v4', cut_id=cut.cut_id, work_id=value.work_id,
+            plan_revision=0, inputs=[], outputs=[], pending_inputs=[], gaps=[], state_ids=['kernel'],
+            prefix=dict(inputs=[], outputs=[], output_positions=[]),
+            completed_digest=wire_digest(value, 'WorkCompletion', bounds))
+        raw = local.encode_local_boundary(boundary, bounds=bounds)
+        saved = store.put(iter((raw,)), max_bytes=len(raw), media_type='application/x-demiflow-local-boundary-v4')
+        digest = local.local_boundary_digest(**{key: boundary[key] for key in
+            ('cut_id', 'work_id', 'plan_revision', 'inputs', 'outputs', 'pending_inputs', 'prefix', 'completed_digest')},
+            state_digests={'kernel': state.digest}, bounds=bounds)
+        return saved, local.decode_local_boundary(raw, bounds=bounds), digest
+    monkeypatch.setattr(local_capture, 'bind_completed_boundary', verified, raising=False)
+    c = object.__new__(checkpoint.DataflowCheckpointCoordinator)
+    c._closed, c._fence, c._lock = False, value.fence, threading.RLock()
+    c._action = NS(action_id=value.action_id, context=NS(ref=NS(run_id=value.run_id), attempt=1, fence=value.fence))
+    c._physical, c._store, c._pending = physical, store, {request.cut_id: pending}
+    monkeypatch.setattr(type(c), '_boundary_graph', lambda self: graph)
+    failures = [True]
+    def retain(self, candidate, root):
+        if failures:
+            failures.pop()
+            raise OSError('original retain interrupted')
+        held.add(root)
+    monkeypatch.setattr(type(c), '_retain_pending_root', retain)
+    with pytest.raises(OSError, match='retain interrupted'):
+        c.contribute_completion(request.cut_id, ref)
+    assert not pending.contributions and len(calls) == 1
+    saved = pending.completion_contributions[value.participant_id]
+    assert saved.schema == 'demiflow.dataflow_cut_contribution.v7'
+    assert saved.operator_states == value.operator_states and saved.local_boundary_ref is not None
+    assert value.work_id in pending.local_boundaries
+    assert c.contribute_completion(request.cut_id, ref) is saved
+    assert len(calls) == 1 and held == {ref, saved.local_boundary_ref, state}
+    assert not pending.captured_events and not pending.driver_completed
