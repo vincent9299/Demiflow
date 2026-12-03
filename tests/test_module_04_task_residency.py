@@ -1,0 +1,27 @@
+"""Task grouping must retain the selected kernel's original instance grant."""
+import pytest
+
+from demiflow import RequestClient
+from demiflow.data.plan import CallableSpec, LogicalPlan, MapBatchesOp, MapOp
+from demiflow.data.sources import ItemsSource
+from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction, CompileInputs
+from demiflow.planning.dataflow_compile import compile_kernel_spec, lower_action
+from demiflow.planning.dataflow_policy import resolve_runtime_policy
+
+
+async def fetch(row, *, client):
+    raise AssertionError('Compilation must never execute this callable')
+
+
+@pytest.mark.parametrize('operation_type', [MapOp, MapBatchesOp])
+def test_task_capture_retains_explicit_request_instance_memory(operation_type):
+    operation = operation_type(CallableSpec(fetch, call_kwargs={'client': RequestClient('policy')}))
+    _, bounds = resolve_runtime_policy({}, {}, provider='local')
+    selected = compile_kernel_spec(operation, program_ref=None, bounds=bounds)
+    assert selected.configuration['instance_resident_bytes'] > 0
+    request = CompileAction(kind='run', source=ItemsSource(({'url': 'unused'},)),
+                            plan=LogicalPlan((operation,)), arguments={}, action_id='task-residency')
+    graph = lower_action(request, bounds=bounds, inputs=CompileInputs()).graph
+    captured = next(node.kernel for node in graph.nodes if node.kernel.kind == operation_type.__name__)
+    assert ('task_group' in captured.configuration) is (operation_type is MapOp)
+    assert captured.profile == selected.profile

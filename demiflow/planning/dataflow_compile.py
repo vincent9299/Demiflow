@@ -790,10 +790,11 @@ class _Capture:
     def capture_chain(self, source: SourcePlan, plan: LogicalPlan, path: tuple[str, ...]) -> int:
         if len(path) > self.bounds.max_depth:
             raise _error("BUDGET_EXCEEDED", "plan path exceeds depth budget")
-        root = id(source)
         index = self.capture_source(source, path)
         for operation in plan.operations:
-            op_key = (root, id(operation))
+            # A declaration is shared only on the same captured prefix. The
+            # same immutable operation can also be applied again downstream.
+            op_key = (index, id(operation))
             if op_key in self.alias_op:
                 index = self.alias_op[op_key]
                 continue
@@ -874,8 +875,7 @@ class _Capture:
                     group = _hash(['dataflow-task-group-v3', self.action_id, len(self.nodes)])
                 kernel = replace(kernel, configuration={**_plain(kernel.configuration),
                     'task_batch_rows': int(task_rows), 'task_group': group, 'task_origin': origin}, state=state,
-                    mergeable=kernel.mergeable and state == 'none',
-                    profile=default_profile(operation, bounds=self.bounds, state=state))
+                    mergeable=kernel.mergeable and state == 'none')
             elif kernel.kind in {'SelectColumnsOp', 'DropColumnsOp', 'RenameColumnsOp', 'RandomSampleOp'}:
                 group = self.nodes[index].kernel.configuration.get('task_group')
                 if group is not None:

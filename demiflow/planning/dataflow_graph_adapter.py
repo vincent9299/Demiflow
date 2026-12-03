@@ -146,10 +146,18 @@ def decorate_graph_capture(capture, request, *, terminal):
         return terminal
     from demiflow.execution.contracts.recovery_contract import identity
     from .dataflow_compile import _plain
-    def node_index(op):
-        return capture.alias_op[(id(source.shared_source), id(op))]
-    router = node_index(source.router)
-    ancestor = (node_index(source.ancestor.operations[-1]) if source.ancestor.operations
+    def chain_indices(plan):
+        index = capture.alias_source[id(source.shared_source)]
+        result = []
+        for op in plan.operations:
+            index = capture.alias_op[(index, id(op))]
+            result.append(index)
+        return result
+    ancestor_indices = chain_indices(source.ancestor)
+    first_branch = source.inputs[0]
+    router = next(index for op, index in zip(first_branch.plan.operations, chain_indices(first_branch.plan))
+                  if op is source.router)
+    ancestor = (ancestor_indices[-1] if ancestor_indices
                 else capture.alias_source[id(source.shared_source)])
     targets = {}
     def mark(index, marker):
@@ -169,9 +177,12 @@ def decorate_graph_capture(capture, request, *, terminal):
             and all(_synchronous_target(op) and op.native_options is None for op in operations)):
         ancestor_marker['graph_literal_prefix'] = [
             capture.nodes[capture.alias_source[id(source.shared_source)]].occurrence_id,
-            *(capture.nodes[node_index(op)].occurrence_id for op in operations)]
+            *(capture.nodes[index].occurrence_id for index in ancestor_indices)]
     mark(ancestor, ancestor_marker)
     for (reader, first, last), branch in zip(source.target_ends, source.inputs):
+        indices = {id(op): index for op, index in zip(branch.plan.operations, chain_indices(branch.plan))}
+        def node_index(op):
+            return indices[id(op)]
         first_index, end_index = node_index(first), node_index(last)
         mark(first_index, {'graph_reader': reader})
         mark(end_index, {'graph_observe': True})

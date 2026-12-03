@@ -354,11 +354,13 @@ def normalize_native_options(
         elif key in _RESOURCE_KEYS:
             if not isinstance(value, Mapping):
                 raise DataflowError("UNSUPPORTED_CAPABILITY", f"{key} must be a mapping", context={"field": key})
-            custom: dict[str, object] = {}
+            custom: dict[str, object] = dict(profile.get('custom_resources', {}))
             for name in sorted(value):
                 amount = _finite_number(value[name], f"{key}.{name}")
                 if type(name) is not str or not _SAFE_RESOURCE_NAME.fullmatch(name) or amount <= 0:
                     raise DataflowError("UNSUPPORTED_CAPABILITY", f"invalid custom resource '{name}'", context={"field": key})
+                if name in custom and custom[name] != amount:
+                    raise _reject('conflicting custom resource declarations', field=name)
                 custom[name] = amount
             if custom:
                 profile["custom_resources"] = custom

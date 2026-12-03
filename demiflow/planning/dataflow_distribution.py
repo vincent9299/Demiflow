@@ -120,11 +120,22 @@ def infer_layouts(graph, stages, exchanges, *, optimize=False):
             if edge.edge_id not in channels or edge.producer not in outputs or edge.input_port in inputs:
                 raise DataflowError('INVALID_CONTRACT', 'Distribution graph lacks one original routed input')
             original = channels[edge.edge_id]
-            if (original.producer_partitions != owners[edge.producer].partitions
+            producer_partitions = owners[edge.producer].partitions
+            route = nodes[edge.producer].kernel.configuration.get('graph_route')
+            reader = node.kernel.configuration.get('graph_reader')
+            # The explicit graph adapter gives each reader exactly its named
+            # router bucket. All ordinary edges still cover the entire stage.
+            projected = (route is not None and reader in route['reader_ids']
+                and producer_partitions == tuple(route['reader_ids'])
+                and original.producer_partitions == (reader,)
+                and original.routing == 'forward' and not original.keys)
+            if ((original.producer_partitions != producer_partitions and not projected)
                     or original.consumer_partitions != owners[occ].partitions):
                 raise DataflowError('INVALID_CONTRACT',
                     'Selected route does not cover the original producer and consumer partitions in order')
             producer = outputs[edge.producer]
+            if projected:
+                producer = replace(producer, partitions=original.producer_partitions)
             requirement = requirements.get(edge.input_port, {})
             if requirement.get('kind') == 'range':
                 raise DataflowError('UNSUPPORTED_CAPABILITY', 'Range partition execution is not implemented')
