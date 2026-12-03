@@ -790,7 +790,8 @@ class AsyncOperatorLLMClient:
         context = BatchCallContext(scope, work_key, policy, bindings, deadline, check_active, settle)
         if self._batch_transport is None:
             self._batch_transport = BatchTransport(self.options['systemone_batch'], self._send_batch,
-                create_task=self._create_service_task, controlled_send=True)
+                create_task=self._create_service_task, controlled_send=True,
+                managed=self._batch_binding is not None)
         try:
             encoded = await self._prepare_pool.run(encode_payload, source['payload'],
                 self.options['systemone_batch']['max_batch_bytes']-1024)

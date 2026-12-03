@@ -97,12 +97,19 @@ async def test_reclaimed_multi_slot_grant_stays_owned_until_every_started_respon
     assert owner==sender
     control.reclaim(notice)
     assert control.try_start(access,route,deadline) is None
+    async def returned_slots(count):
+        async with asyncio.timeout(2):
+            while sum(item.idle_concurrency for item in returns) != count:
+                await asyncio.sleep(.001)
+        assert sum(held.concurrency for held in state._senders[sender.sender_id].grants.values()) == 3 - count
+    await returned_slots(1)  # The idle slot can return while two responses live.
+    assert len(control._permits) == 2
     control.local_closed(first)
-    await asyncio.sleep(0)
-    assert not returns and any(held.concurrency==3 for held in state._senders[sender.sender_id].grants.values())
+    await returned_slots(2)
+    assert len(control._permits) == 1
     control.local_closed(second)
     await control.detach()
-    assert len(returns)==1 and returns[0].idle_concurrency==3
+    assert [item.idle_concurrency for item in returns] == [1, 1, 1]
     request=RequestShareRequest(other.sender_id,state.quota_epoch,'2',identity,2,{})
     grant,=state.dispatch_authenticated(other,request)
     assert grant.concurrency==2

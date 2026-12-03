@@ -41,7 +41,7 @@ def wire(answer='中文', *, done=True, finish='stop'):
 
 
 def test_utf8_crlf_bom_cross_byte_boundaries_and_usage_snapshot():
-    parser=ChatCompletionStream({})
+    parser=ChatCompletionStream({}, sampled=True, retain_call_output=True)
     for i, byte in enumerate(wire()):parser.feed(bytes([byte]), i/100)
     body=parser.complete()
     assert json.loads(body['choices'][0]['message']['content'])=={'result':'中文'}

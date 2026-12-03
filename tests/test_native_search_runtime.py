@@ -295,16 +295,15 @@ def test_public_dataset_entry_and_schema(server, engines, tmp_path):
         {'request_id': 'b', 'query': 'tree', 'language': 'en', 'bindings': ['opaque']}]}])
         .map_search_web(requests='requests', output='found', session=s, query_concurrency=2, concurrency=2, queue_depth=2))
     # Managed workers do not mutate the driver's captured Python containers.
-    # Inspect the actual committed public result and observed native metrics.
+    # Inspect the committed business receipts and actual HTTP at the source.
     rows = dataset.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(rows) == 1 and len(rows[0]['found']) == 2
     assert all(r['status'] == 'ok' for r in rows[0]['found'])
     assert pa.array(rows[0]['found'], type=SEARCH_RESULT)[0].as_py()['engine_receipts']
-    observed, = dataset.execution_metadata().diagnostics['operators']
-    assert observed['scope'] == 'attempt'
-    metrics = observed['counters']
-    assert metrics['search.source_attempts'] == 4 and metrics['search.search_requests'] == 2
-    assert metrics['search.http_requests'] == 4
+    assert len(server[1]) == 4
+    assert Counter(call['source'] for call in server[1]) == {'alpha': 2, 'beta': 2}
+    assert all(len(result['engine_receipts']) == 2 for result in rows[0]['found'])
+    assert not hasattr(dataset, 'execution_metadata')  # Retired diagnostic authority.
     assert s.native is None  # Dataset owns cleanup
 
 
