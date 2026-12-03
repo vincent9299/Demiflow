@@ -448,6 +448,15 @@ def describe_operator(operation, *, bounds=None, projection='execution', describ
     model = model_variant(declaration)
     variant = native_variant(operation, declaration, bounds=bounds)
     callable_spec = getattr(operation, 'callable', None)
+    external_stores = ()
+    if type(callable_spec) is CallableSpec:
+        from demiflow.execution.operator_bindings.passive_facts import external_content_declarations
+        external_stores = external_content_declarations(callable_spec)
+        if external_stores:
+            from demiflow.data.plan import MapOp
+            if type(operation) is not MapOp:
+                raise DataflowError('UNSUPPORTED_CAPABILITY',
+                                   'External reader requires the registered MapOp material adapter')
     state = None
     ownership = 'none'
     if isinstance(callable_spec, CallableSpec):
@@ -504,6 +513,7 @@ def describe_operator(operation, *, bounds=None, projection='execution', describ
     return dict(declaration=declaration, model=model, variant=variant, state=state, ownership=ownership,
                 prompt_residency=prompt_residency_declared(declaration),
                 embedding_residency=embedding_residency,
+                external_content_stores=external_stores,
                 request_budgets=declaration_budgets(declaration),
                 driver_model_configuration=offline_driver_configuration(declaration),
                 driver_workspace_bytes=declaration_driver_workspace(declaration, bounds),
@@ -579,11 +589,16 @@ def operator_execution_fields(spec, *, operation=None, facts=None):
     kind = spec.kind
     variant = facts.get('variant')
     fetch = variant is not None and variant.name == 'resource_material_output'
+    external_stores = facts.get('external_content_stores', ())
+    if external_stores and kind != 'MapOp':
+        raise DataflowError('UNSUPPORTED_CAPABILITY',
+                           'External reader requires the registered MapOp material adapter')
     from demiflow.execution.contracts.dataflow_kinds import PROMPT_WORK_ADAPTER
 
     resident_prompt = (kind == 'prompt' and spec.state == 'none' and facts.get('prompt_residency')
                        and not spec.configuration.get('catch'))
-    effect = _effect(spec, operation, fetch, variant is not None and variant.name == 'verified_read')
+    effect = _effect(spec, operation, fetch, bool(external_stores)
+                     or variant is not None and variant.name == 'verified_read')
     if facts.get('explicit_request_resources'):
         effect = 'unknown_replay_forbidden'
     resident_embedding = (kind == 'embedding' and spec.state == 'none'
@@ -594,7 +609,8 @@ def operator_execution_fields(spec, *, operation=None, facts=None):
         from demiflow.execution.contracts.dataflow_kinds import EMBEDDING_WORK_ADAPTER
         adapter_variant = EMBEDDING_WORK_ADAPTER
     else:
-        adapter_variant = PROMPT_WORK_ADAPTER if resident_prompt else 'material_output' if fetch else ''
+        adapter_variant = (PROMPT_WORK_ADAPTER if resident_prompt else
+                           'material_output' if fetch or external_stores else '')
     adapter = binding_adapter_for(kind, adapter_variant)
     if adapter is None:
         raise DataflowError('INVALID_CONTRACT', 'No trusted adapter for kernel ' + kind)
@@ -628,6 +644,9 @@ def operator_execution_fields(spec, *, operation=None, facts=None):
         contract['business_wait'] = business_wait
     ordered = kind in {'SortOp', 'WriteOp'} or kind == 'union' and spec.configuration.get('ordered', False)
     fields = dict(execution_contract=contract, ordered_output=ordered, binding_adapter=adapter)
+    if external_stores:
+        from demiflow.execution.contracts.dataflow import thaw_json
+        fields.update(external_content_stores=thaw_json(external_stores), material_output=True)
     resources = facts.get('explicit_request_resources')
     if resources is not None:
         from demiflow.execution.contracts.request_shares import request_policy_ref_set
