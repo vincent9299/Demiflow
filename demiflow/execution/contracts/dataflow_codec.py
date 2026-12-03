@@ -1593,8 +1593,12 @@ def _payload_participant(work):
 
 def _cross_workcompletion(p):
     chunk = p.get('chunk')
+    from .local_boundary import COMPLETED_SOURCE_BOUNDARY_MEDIA
+    source_boundary = (p['schema'] == WORK_COMPLETION_SCHEMA_V3
+                       and p.get('boundary_ref') is not None
+                       and p['boundary_ref']['media_type'] == COMPLETED_SOURCE_BOUNDARY_MEDIA)
     whole_boundary = (p['schema'] == WORK_COMPLETION_SCHEMA_V2
-                      or p['schema'] == WORK_COMPLETION_SCHEMA_V3 and chunk is None)
+                      or p['schema'] == WORK_COMPLETION_SCHEMA_V3 and chunk is None and not source_boundary)
     if whole_boundary:
         from .local_boundary import COMPLETED_BOUNDARY_MEDIA
         if chunk is not None or p['boundary_ref']['media_type'] != COMPLETED_BOUNDARY_MEDIA:
@@ -1611,6 +1615,10 @@ def _cross_workcompletion(p):
         raise _err('Whole source exhaustion requires actual source EOF cursors')
     if p['operator_states'] and not whole_boundary:
         raise _err('Finished work cannot carry resumable operator state')
+    if source_boundary and (chunk is not None or p['completion_reason'] != 'source_exhausted'
+            or len(sources) != 1 or not sources[0]['end_of_input'] or p['operator_states']
+            or p['channels'] or p['buffers'] or p['effects'] or p['sinks']):
+        raise _err('Completed source boundary requires one actual EOF source and no ordinary work output/state')
     for value in p['channels'].values():
         if chunk is None:
             if set(value) != {'kind', 'state_ref'} or value['kind'] != 'whole_frontier':

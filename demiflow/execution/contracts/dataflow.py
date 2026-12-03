@@ -1480,14 +1480,19 @@ class WorkCompletion:
             object.__setattr__(self, 'source_window_usage', freeze_source_window_usage(self.source_window_usage))
         elif self.source_window_usage is not None:
             raise _err('Historical completion cannot infer source window usage')
+        from .local_boundary import COMPLETED_SOURCE_BOUNDARY_MEDIA
+        source_boundary = (self.schema == WORK_COMPLETION_SCHEMA_V3
+                           and type(self.boundary_ref) is ArtifactRef
+                           and self.boundary_ref.media_type == COMPLETED_SOURCE_BOUNDARY_MEDIA)
         whole_boundary = (self.schema == WORK_COMPLETION_SCHEMA_V2
-                          or self.schema == WORK_COMPLETION_SCHEMA_V3 and self.chunk is None)
+                          or self.schema == WORK_COMPLETION_SCHEMA_V3 and self.chunk is None
+                          and not source_boundary)
         if whole_boundary:
             from .local_boundary import COMPLETED_BOUNDARY_MEDIA
             if (self.chunk is not None or type(self.boundary_ref) is not ArtifactRef
                     or self.boundary_ref.media_type != COMPLETED_BOUNDARY_MEDIA):
                 raise _err('Whole completion v2 requires its original completed boundary')
-        elif self.boundary_ref is not None:
+        elif self.boundary_ref is not None and not source_boundary:
             raise _err('Historical completion cannot infer a completed boundary')
         for name in ('run_id', 'action_id', 'fence', 'stage_id', 'partition_id',
                      'allocation_id', 'boot_id', 'participant_id'):
@@ -1536,6 +1541,10 @@ class WorkCompletion:
         object.__setattr__(self, 'buffers', _ref_tuple(self.buffers, 'WorkCompletion.buffers'))
         object.__setattr__(self, 'effects', _ref_tuple(self.effects, 'WorkCompletion.effects'))
         object.__setattr__(self, 'sinks', _ref_map(self.sinks, 'WorkCompletion.sinks'))
+        if source_boundary and (self.chunk is not None or self.completion_reason != 'source_exhausted'
+                or len(self.sources) != 1 or not self.sources[0].end_of_input
+                or self.operator_states or self.channels or self.buffers or self.effects or self.sinks):
+            raise _err('Completed source boundary requires one actual EOF source and no ordinary work output/state')
 
 
 def _chunk_output(value, chunk):
