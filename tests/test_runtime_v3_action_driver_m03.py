@@ -794,6 +794,8 @@ def _whole_driver(stages, exchanges=()):
     execution = object.__new__(driver.DataflowExecution)
     execution._action = SimpleNamespace(action_id='action')
     execution._graph = SimpleNamespace(sources=())
+    execution._node_metrics = {}
+    execution._control_residency = SimpleNamespace(reserve_retained=lambda value: None)
     execution._physical = SimpleNamespace(stages=tuple(stages), splits=(),
         exchanges=tuple(exchanges), plan_revision=1, chunk_policies={})
     execution._restore_image = None
@@ -982,11 +984,14 @@ def test_publication_keeps_frozen_ack_identities_until_original_commit_finishes(
     execution._checkpoint = SimpleNamespace(commit=commit,
         sealed_source_window_usage=lambda cut_id: (), confirmed_source_window_usage=lambda image: ())
     execution._cut = SimpleNamespace(cut_id='original-cut', final=True)
-    execution._publication_future = execution._completed_save = execution._capture_round = None
+    execution._publication_future = execution._completed_save = None
+    execution._capture_round = SimpleNamespace(all_released=True)
+    execution._capture_progress_frontiers = (2, {'downstream': 2})
+    execution._stopping = False
     execution._publication_ack_summaries = {}
     execution._publication_stopping = False
     execution._control_residency = SimpleNamespace(reserve_retained=reserve)
-    execution._checkpoint_frontiers = lambda: (0, {})
+    execution._checkpoint_frontiers = lambda: (4, {'downstream': 4})
     execution._publication_receipts = lambda: ()
     execution._fit = execution._durable_residency = None
     execution._chunk_domains, execution._pending_completions, execution._sinks = {}, {}, {}
@@ -995,6 +1000,7 @@ def test_publication_keeps_frozen_ack_identities_until_original_commit_finishes(
     execution._finish_publication_release = lambda actual: continued.append(actual)
     try:
         execution._start_publication()
+        assert execution._publication_frontiers[:2] == (2, {'downstream': 2})
         assert started.wait(5)
         frozen = execution._publication_ack_summaries['original-cut']
         assert frozen == ((first, identity(summary)),)
@@ -1015,6 +1021,8 @@ def test_publication_keeps_frozen_ack_identities_until_original_commit_finishes(
             assert not execution._publication_ack_summaries
             assert set(exchange._released_peers) == {late}
             assert continued == [image] and execution._restore_image is image
+            assert (execution._last_checkpoint_rows, execution._last_checkpoint_outputs) == (2, {'downstream': 2})
+            assert execution._capture_progress_frontiers is None
     finally:
         finish.set()
         if execution._publication_thread is not None:
@@ -1501,7 +1509,9 @@ def test_local_capture_uses_actual_domain_at_admission_without_replacing_prior_c
     # Actual delivery progresses before this source unit can fix its boundary.
     execution._chunk_domains[first]['head_output_rows'] = 2
     ref = ArtifactRef('c' * 64, 1, 'store', 'completion', 'application/json')
-    execution._pending_completions[work.work_id] = {'ref': ref}
+    completion = SimpleNamespace(work_id=work.work_id)
+    execution._pending_completions[work.work_id] = {'ref': ref, 'completion': completion}
+    execution._start_completed_save = lambda *args, **kwargs: False
     capture.advance()
     local = calls[0]
     assert set(local['chunk_frontiers']) == {first}
@@ -1919,3 +1929,46 @@ def test_builtin_source_registers_original_run_authority_without_object_controls
         assert ex.services.execution_shares is authority
         assert authority._actions[ex._action.action_id][:2] == (ex._graph, ex._physical)
         assert not authority._source_works and not ex._endpoints
+
+
+def test_public_actions_reuse_one_run_source_window_across_real_captures(tmp_path, monkeypatch):
+    from demiflow.execution.scheduler.execution_shares import ExecutionShareState
+    from demiflow.execution.contracts.execution_shares import SourceWindowGrant
+    from demiflow.execution.pipeline.execution_config import ExecutionConfig
+
+    issued, confirmed, authorities = [], [], []
+    lease = ExecutionShareState.lease_source_window
+    acknowledge = ExecutionShareState.acknowledge_source_window
+    def observe_lease(authority, binding, **kwargs):
+        grant = lease(authority, binding, **kwargs)
+        if type(grant) is SourceWindowGrant:
+            with authority._lock:
+                held = tuple(item for work in authority._source_works.values() for item in work.grants.values())
+                assert sum(item.rows for item in held) <= 4
+                assert sum(item.bytes for item in held) <= 16384
+            issued.append((binding, grant.grant_id))
+            if not any(original is authority for original in authorities):
+                authorities.append(authority)
+        return grant
+    def observe_ack(authority, binding, **kwargs):
+        acknowledge(authority, binding, **kwargs)
+        confirmed.append((binding, kwargs['grant_id'], kwargs['commit_id']))
+    monkeypatch.setattr(ExecutionShareState, 'lease_source_window', observe_lease)
+    monkeypatch.setattr(ExecutionShareState, 'acknowledge_source_window', observe_ack)
+    with RunContext.start(tmp_path / 'run',
+            execution=ExecutionConfig(workers=1, partitions=1, worker_mode='thread'),
+            limits={'timeout_s': 20, 'checkpoint_rows': 2, 'checkpoint_interval_ms': 60000,
+                    'checkpoint_unconfirmed_rows': 4, 'checkpoint_unconfirmed_bytes': 16384,
+                    'max_row_bytes': 4096, 'max_batch_bytes': 4096,
+                    'max_state_bytes': 1024**2, 'max_control_bytes': 4 * 1024**2,
+                    'max_scratch_bytes': 64 * 1024**2}):
+        for count in (7, 5):
+            assert data.range(count).take_all(max_rows=count, max_bytes=65536) == [
+                {'id': index} for index in range(count)]
+            assert len(authorities) == 1
+            assert not any(work.grants for work in authorities[0]._source_works.values())
+    actions = {binding[0] for binding, grant_id in issued}
+    assert len(actions) == 2 and confirmed
+    for action in actions:
+        assert any(binding[0] == action and int(grant_id) > 1 for binding, grant_id in issued)
+        assert any(binding[0] == action for binding, grant_id, commit in confirmed)

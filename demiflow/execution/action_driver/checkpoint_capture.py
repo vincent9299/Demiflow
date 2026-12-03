@@ -28,6 +28,7 @@ class CaptureRound:
     """Only volatile orchestration; 13/15 still own registration and publication."""
     def __init__(self, execution, works, owners, *, completed=None, residency=None, chunk_frontiers=None, final=False):
         self.execution = execution
+        execution._freeze_capture_progress()
         self.chunk = chunk_frontiers is not None
         completed = completed or {}
         self.registrations, self.captured, self.saved, self.released = {}, {}, set(), set()
