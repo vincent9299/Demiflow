@@ -4191,10 +4191,6 @@ class DataflowExecution:
         finish = getattr(control, 'finish_worker_request_scopes', None)
         if finish is not None:
             cleanup(finish)
-        for endpoint in self._endpoints.values():
-            cleanup(endpoint.discard_prepared)
-        from ..storage.staging import recover_staging
-        cleanup(lambda: recover_staging(self._request.action, bounds=self._bounds))
         cleanup(lambda: control.close(deadline_ms=deadline_ms))
         physically_stopped = getattr(control, 'physically_stopped', lambda: False)
         if wait_for_service:
@@ -4218,6 +4214,13 @@ class DataflowExecution:
                 raise _retain_cleanup_error(cleanup_error, pending)
         for endpoint in self._endpoints.values():
             cleanup(lambda: control.discard_exited_worker_replies(endpoint._assignment.lease))
+        # The actual driver dispatch can outlive the worker that sent it.
+        # Its settled reply still needs the original birth binding to retire;
+        # only then may that binding and the stopped writer's staging leave.
+        for endpoint in self._endpoints.values():
+            cleanup(endpoint.discard_prepared)
+        from ..storage.staging import recover_staging
+        cleanup(lambda: recover_staging(self._request.action, bounds=self._bounds))
         unconfirmed_cuts_cleared = False
         material_cleanup_complete = True
         if self._checkpoint is not None:
