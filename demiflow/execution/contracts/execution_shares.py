@@ -192,6 +192,44 @@ def _construct_source_window_usage(payload):
                  item['consumed_rows'], item['consumed_bytes']) for item in payload)
 
 
+def source_window_usage_bounds(grant_count, *, bounds):
+    """Bound the closed usage array from an original owner's maximum count.
+
+    This is neither a lease count nor a default overlap policy. The caller
+    proves how many stopped grants its original capture may retain and adds
+    its enclosing frontier/event/completion fields and simultaneous copies.
+    No array proportional to that count is built while testing the candidate.
+    """
+    from .dataflow_codec import _check_bounds, _WIRE_MAX_NODES
+    from .record_codec import _json_shape
+    from .control_memory import json_memory
+    _check_bounds(bounds)
+    _integer(grant_count, minimum=0)
+    if grant_count > min(_MAX_MEMBERS, bounds.max_pending_events):
+        return None
+    maximum = _MAX_INT
+    item = dict(grant=dict(grant_id=str(maximum), rows=maximum, bytes=maximum),
+                consumed_rows=maximum, consumed_bytes=maximum)
+    nodes = [0]
+    try:
+        item_bytes = _json_shape(item, bounds.max_control_bytes, count=nodes)[0] if grant_count else 0
+    except DataflowError as exc:
+        if exc.code == 'BUDGET_EXCEEDED':
+            return None
+        raise
+    if 1 + grant_count * nodes[0] > _WIRE_MAX_NODES or grant_count and bounds.max_depth < 3:
+        return None
+    encoded_bytes = 2 + grant_count * item_bytes + max(0, grant_count - 1)
+    if encoded_bytes > min(bounds.max_control_bytes, bounds.max_state_bytes):
+        return None
+    # The original control bound includes parsed map keys, covering both the
+    # JSON tree and typed DTO fields. Charge all leaves without alias discounts
+    # and use its actual sequence shell/slot costs, not encoded byte expansion.
+    resident_bytes = json_memory([], maximum=_MAX_INT) + grant_count * (
+        json_memory([item], maximum=_MAX_INT) - json_memory([], maximum=_MAX_INT))
+    return MappingProxyType(dict(encoded_bytes=encoded_bytes, resident_bytes=resident_bytes))
+
+
 @dataclass(frozen=True)
 class WorkerBinding:
     """Original authority's current-work identity projection, not a credential.
