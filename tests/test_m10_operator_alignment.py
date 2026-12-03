@@ -215,8 +215,10 @@ def test_native_projection_composes_without_thawing_or_changing_owner(monkeypatc
     owner = object()
     native, = restore_buffer_block(block.layout, block.buffers, owner=owner, bounds=svc.bounds)
     monkeypatch.setattr(dataflow, '_materialize_row', lambda *a, **k: pytest.fail('thawed native input'))
+    dropped, = dataflow.invoke_unary(SimpleNamespace(kind='DropColumnsOp', configuration={
+        'columns': ['absent', 'drop']}), native, instance=None, services=svc)
     renamed, = dataflow.invoke_unary(SimpleNamespace(kind='RenameColumnsOp', configuration={
-        'names': {'array': 'a'}}), native, instance=None, services=svc)
+        'names': {'array': 'a'}}), dropped, instance=None, services=svc)
     selected, = dataflow.invoke_unary(SimpleNamespace(kind='SelectColumnsOp', configuration={
         'columns': ['a']}), renamed, instance=None, services=svc)
     assert selected.inline.block is native.inline.block
@@ -224,6 +226,14 @@ def test_native_projection_composes_without_thawing_or_changing_owner(monkeypatc
     assert list(selected.inline) == ['a']
     assert np.array_equal(selected.inline['a'], np.arange(32))
     assert selected.record_id == native.record_id
+    from demiflow.operators.relational import drop_columns
+    from demiflow.operators.arrow_batches import _apply
+    from demiflow.data.plan import DropColumnsOp
+    plain = {'first': 1, 'drop': 2, 'last': 3}
+    expected = {'first': 1, 'last': 3}
+    assert list(drop_columns(plain, ['absent', 'drop']).items()) == list(expected.items())
+    assert list(_apply([plain], [DropColumnsOp(('absent', 'drop'))])) == [expected]
+    assert plain == {'first': 1, 'drop': 2, 'last': 3}
 
 
 def test_native_arrow_batch_borrows_contiguous_original_arrays():

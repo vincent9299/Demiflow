@@ -101,12 +101,10 @@ def _apply(rows, operations):
         elif isinstance(op, ops.SelectColumnsOp):
             rows = _select(rows, op.columns)
         elif isinstance(op, ops.DropColumnsOp):
+            from .relational import drop_columns
             def drop(source=rows, columns=op.columns):
                 for row in source:
-                    missing = set(columns) - row.keys()
-                    if missing:
-                        raise KeyError(f"columns not found: {sorted(missing)}")
-                    yield {k: v for k, v in row.items() if k not in columns}
+                    yield drop_columns(row, columns)
             rows = drop()
         elif isinstance(op, ops.RenameColumnsOp):
             def rename(source=rows, names=op.names):
