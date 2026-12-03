@@ -13,7 +13,6 @@ from pathlib import Path
 from demiflow.execution.contracts.errors import PlanContractError, require_plan_contract as _require
 from demiflow.execution.contracts.artifact import validate_plan_artifact_ref as _validate_artifact_ref
 from demiflow.execution.contracts.dataflow_errors import DataflowError as _err
-_MAX_SEALED_PLAN_BYTES = 4 * 1024 ** 2
 
 
 def read_plan_artifact(directory, ref, *, max_bytes: int, deadline: float | None = None,
@@ -80,9 +79,8 @@ def read_plan_artifact(directory, ref, *, max_bytes: int, deadline: float | None
 
 def read_history_carrier(directory, ref, *, max_bytes):
     """Bounded, run-relative, digest-gated read of one v1/v2 carrier."""
-    ceiling = min(max_bytes, _MAX_SEALED_PLAN_BYTES)
     try:
-        return read_plan_artifact(directory, ref, max_bytes=ceiling)
+        return read_plan_artifact(directory, ref, max_bytes=max_bytes)
     except PlanContractError as exc:
         if exc.reason in ("artifact_too_large",):
             raise _err("BUDGET_EXCEEDED", str(exc.detail))

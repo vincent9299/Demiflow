@@ -145,6 +145,20 @@ def test_historical_read_uses_same_deadline_between_chunks(tmp_path, monkeypatch
     assert raised.value is problem
 
 
+def test_history_reader_honors_original_caller_budget_above_plan_limit(tmp_path):
+    import hashlib
+    import json
+    from demiflow.execution.storage.reading import read_history_carrier
+    value = {'state': 'x' * (4 * 1024**2)}
+    raw = json.dumps(value).encode()
+    (tmp_path / 'state.json').write_bytes(raw)
+    ref = dict(path='state.json', bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+    assert read_history_carrier(tmp_path, ref, max_bytes=len(raw)) == value
+    with pytest.raises(DataflowError) as raised:
+        read_history_carrier(tmp_path, ref, max_bytes=len(raw) - 1)
+    assert raised.value.code == 'BUDGET_EXCEEDED'
+
+
 def test_metadata_cache_observes_borrowed_mutation_and_freezes_columns(tmp_path, monkeypatch):
     with store_fixture(tmp_path) as (_, store, _):
         blocks = RecordBlocks(store, bounds(), 'p', check_stop=None)

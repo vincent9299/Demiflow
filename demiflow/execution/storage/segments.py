@@ -477,7 +477,8 @@ class RecordBlocks:
 
     def retain_columns(self, columns):
         if columns is not None and (not isinstance(columns, (list, tuple))
-                                    or any(type(name) is not str for name in columns)):
+                                    or any(type(name) is not str for name in columns)
+                                    or len(set(columns)) != len(columns)):
             raise DataflowError('INVALID_CONTRACT', 'Columns must be a sequence of string names')
         if self._workspace_limit is not None:
             self._check_workspace(metadata=self._retained_metadata((columns,)))
@@ -799,7 +800,8 @@ class RecordBlocks:
                 _fail('terminal manifest counters exceed their original bounds')
         columns = manifest.get('columns', self.columns)
         if columns is not None and (type(columns) not in (tuple, list)
-                                    or any(type(name) is not str for name in columns)):
+                                    or any(type(name) is not str for name in columns)
+                                    or len(set(columns)) != len(columns)):
             _fail('terminal manifest columns are invalid')
         blocks, layouts, held = {}, set(), [columns]
         with self.hold_metadata(manifest), self.hold_metadata(held):

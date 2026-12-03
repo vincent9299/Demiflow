@@ -86,3 +86,31 @@ def test_verified_versions_hold_actual_object_lock_through_registration(tmp_path
         lease = ObjectFileLease(path=store._objects / ref.key, expected_size=ref.size_bytes, exclusive=True)
         lease.close()
         store.close()
+
+
+def test_original_state_tags_preserve_refs_and_ignore_business_lookalikes(tmp_path):
+    from demiflow.execution.contracts import state_codec
+    with store_fixture(tmp_path) as (run, store, _):
+        actual = put(store, b'actual typed material')
+        business = put(store, b'only mentioned by a user value')
+        state = {'material': actual, 'business': asdict(business),
+                 'text': json.dumps(asdict(business)), 'data_b64': 'not-a-reference'}
+        raw = state_codec.dumps(state, max_bytes=store._bounds.max_state_bytes)
+        root = put(store, raw, 'application/x-demiflow-kernel-image-v3')
+        trace = _Trace(run.journal, store._bounds, typed_roots=True)
+        assert trace.walk(roots=(root,)) == {(root.store_id, root.digest), (actual.store_id, actual.digest)}
+        assert trace.max_depth == 1
+        store.close()
+
+
+def test_original_aggregate_state_projection_keeps_its_material(tmp_path):
+    from demiflow.execution.contracts import state_codec
+    from demiflow.execution.contracts.dataflow import AggregateState
+    with store_fixture(tmp_path) as (run, store, _):
+        actual = put(store, b'original aggregate material')
+        raw = state_codec.dumps(AggregateState('count', '1', actual, 7),
+                                max_bytes=store._bounds.max_state_bytes)
+        root = put(store, raw, 'application/x-demiflow-kernel-image-v3')
+        trace = _Trace(run.journal, store._bounds, typed_roots=True)
+        assert trace.walk(roots=(root,)) == {(root.store_id, root.digest), (actual.store_id, actual.digest)}
+        store.close()

@@ -572,6 +572,10 @@ class _Trace:
         self.check()
         if depth > min(64, self.bounds.max_depth):
             raise UnprovenGC('Root nesting exceeds trace budget')
+        if type(value) is list and len(value) == 2 and value[0] == 'demiflow.kernel-state.v3':
+            return self._state_value(value[1], depth + 1, store_id=store_id)
+        if carrier == 'application/x-demiflow-finite-records-v3':
+            return self._state_value(value, depth, store_id=store_id)
         if type(value) is not dict:
             if carrier == 'legacy-root' or carrier in _STRUCTURED or carrier in _LINES:
                 return self._legacy_value(value, depth, store_id=store_id)
@@ -589,12 +593,10 @@ class _Trace:
             return
         if schema in ('demiflow.runtime_wire.v3', 'demiflow.runtime_wire.v4',
                       'demiflow.runtime_wire.v5', 'demiflow.runtime_wire.v6'):
-            from demiflow.execution.contracts.dataflow_codec import decode_wire
-            from demiflow.execution.contracts.recovery_contract import document
+            from demiflow.execution.contracts.dataflow_codec import decode_wire_document
             name = value.get('type')
             # The wire decoder validates the full original frame and fields.
-            decoded = decode_wire(document(value, maximum=self.bounds.max_control_bytes),
-                                  type_name=name, bounds=self.bounds)
+            decoded = decode_wire_document(value, type_name=name, bounds=self.bounds)
             if name == 'RecoveryImage':
                 from demiflow.execution.contracts.dataflow_codec import recovery_image_roots
                 material, evidence = recovery_image_roots(decoded, bounds=self.bounds)
@@ -607,7 +609,7 @@ class _Trace:
                 self.work_chunk(decoded)
                 return
             if name == 'WorkCompletion':
-                self.work_completion(document(value, maximum=self.bounds.max_control_bytes))
+                self._work_completion_roots(decoded)
                 return
             # Only the explicitly listed older wire carriers retain the
             # conservative history reader, after their own complete decoder.
@@ -622,6 +624,70 @@ class _Trace:
         if carrier == 'legacy-root' or carrier in _STRUCTURED or carrier in _LINES:
             return self._legacy_value(value, depth, store_id=store_id)
         raise UnprovenGC('Unknown typed root carrier')
+
+    def _state_value(self, value, depth=0, *, store_id):
+        """Follow only the original state codec's explicit material tags."""
+        self.check()
+        if depth > min(64, self.bounds.max_depth):
+            raise _TraceBudget('Typed state dependencies exceed original depth')
+        if type(value) is not list or not value or type(value[0]) is not str:
+            raise UnprovenGC('Typed state dependency has an unknown shape')
+        kind = value[0]
+        if kind == 'record':
+            if (len(value) != 4 or type(value[1]) is not str or len(value[1]) != 64
+                    or any(c not in '0123456789abcdef' for c in value[1])
+                    or type(value[2]) is not int or not 0 <= value[2] < 2**63
+                    or type(value[3]) is not str):
+                raise UnprovenGC('Typed state Record identity is invalid')
+            from demiflow.execution.contracts.record_codec import metadata_bytes
+            if metadata_bytes(value) + 4 * len(value[3]) > self.bounds.max_resident_bytes // 4:
+                raise _TraceBudget('Typed state Record encoding exceeds decode workspace')
+            self.record(self.decode(value[3].encode()), store_id)
+            return
+        if len(value) != 2:
+            raise UnprovenGC('Typed state value has unknown fields')
+        if kind == 'ref':
+            if type(value[1]) is not dict or set(value[1]) != _REF_FIELDS:
+                raise UnprovenGC('Typed state reference has unknown fields')
+            self.add(value[1])
+        elif kind in ('tuple', 'list'):
+            if type(value[1]) is not list:
+                raise UnprovenGC('Typed state sequence is invalid')
+            for child in value[1]:
+                self._state_value(child, depth + 1, store_id=store_id)
+        elif kind == 'dict':
+            if type(value[1]) is not list:
+                raise UnprovenGC('Typed state mapping is invalid')
+            for pair in value[1]:
+                if type(pair) is not list or len(pair) != 2:
+                    raise UnprovenGC('Typed state mapping entry is invalid')
+                for child in pair:
+                    self._state_value(child, depth + 1, store_id=store_id)
+        elif kind == 'aggregate':
+            # AggregateState has a small closed DTO, including its declared
+            # state_ref. Its asdict representation uses the original dict tag.
+            from demiflow.execution.contracts import state_codec
+            from demiflow.execution.contracts.record_codec import _json_shape
+            size, held = _json_shape(value, self.bounds.max_control_bytes)
+            if held + 10 * size > self.bounds.max_resident_bytes // 4:
+                raise _TraceBudget('Aggregate state descriptor exceeds decode workspace')
+            # The original producer packs asdict(AggregateState), so state_ref
+            # is its exact five-field projection, not a second state 'ref' tag.
+            raw = json.dumps(['demiflow.kernel-state.v3', value[1]], separators=(',', ':')).encode()
+            fields = state_codec.loads(raw, max_bytes=self.bounds.max_control_bytes)
+            if (type(fields) is not dict or set(fields) != {'kind', 'schema_version', 'state_ref', 'count'}
+                    or type(fields['state_ref']) is not dict or set(fields['state_ref']) != _REF_FIELDS):
+                raise UnprovenGC('Aggregate state descriptor has unknown fields')
+            from demiflow.execution.contracts.dataflow import AggregateState
+            state = AggregateState(**{**fields, 'state_ref': ArtifactRef(**fields['state_ref'])})
+            self.add(state.state_ref)
+        elif kind == 'value':
+            # The closed business codec owns this payload. Text, base64 and
+            # dictionaries inside it never acquire material-reference meaning.
+            if type(value[1]) is not dict or type(value[1].get('t')) is not str:
+                raise UnprovenGC('Typed business value has an invalid envelope')
+        else:
+            raise UnprovenGC('Unknown typed state dependency tag')
 
     def _legacy_value(self, value, depth=0, *, store_id=None):
         """Explicit older carriers retain their conservative reachability."""
@@ -754,6 +820,9 @@ class _Trace:
         from ..contracts.dataflow_codec import decode_wire
         self._admit_decode(raw)
         work = decode_wire(raw, type_name='WorkCompletion', bounds=self.bounds)
+        self._work_completion_roots(work)
+
+    def _work_completion_roots(self, work):
         for cursor in work.sources:
             if cursor.lease_ref is not None:
                 self.add(cursor.lease_ref)
