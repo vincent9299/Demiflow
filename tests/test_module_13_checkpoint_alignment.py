@@ -1012,3 +1012,85 @@ def test_whole_completion_consumer_keeps_verified_boundary_and_same_p_across_ret
     assert c.contribute_completion(request.cut_id, ref) is saved
     assert len(calls) == 1 and held == {ref, saved.local_boundary_ref, state}
     assert not pending.captured_events and not pending.driver_completed
+
+
+@pytest.mark.parametrize('changed', [False, True])
+def test_absent_terminal_inherits_only_unchanged_original_ack_delivery(changed):
+    from test_chunk_cut_contract import image
+    c, pending, _, _, source, before, admit, bindings, _, _ = _dynamic_chunk_capture_case()
+    # _last_image is 13's authenticated ACK trust boundary. This component
+    # checks that admission cannot change that delivery fact or invent an owner.
+    c._last_image = image()
+    pending.logical_units = {key: value for key, value in pending.logical_units.items()
+                             if value['stage_id'] == source.stage_id}
+    observed = replace(before, next_chunk_ordinal=1) if changed else before
+    if changed:
+        with pytest.raises(DataflowError, match='terminal delivery boundary'):
+            admit(source, observed)
+        assert not pending.captures and not bindings
+    else:
+        registration = admit(source, observed)
+        assert registration.work_ids == {source.work_id}
+        assert set(registration.request.work_specs) == {source.work_id}
+        delivery = registration.request.chunk_frontiers[before.domain_id]
+        original = c._last_image.chunk_frontiers[before.domain_id]
+        assert (delivery.next_chunk_ordinal, delivery.head_output_rows, delivery.released_position) == (
+            original.next_chunk_ordinal, original.head_output_rows, original.released_position)
+        c._require_capture_scope(pending)
+        assert len(bindings) == 1  # No invented terminal capture or WorkerEvent.
+
+
+@pytest.mark.parametrize('rows', [0, 2])
+def test_real_whole_completion_proof_keeps_original_terminal_output_through_final_inheritance(monkeypatch, rows):
+    """Real 11/12/16 readers verify 13's proof inputs, including nonempty output."""
+    from dataclasses import asdict
+    from types import SimpleNamespace as NS
+    from demiflow.execution.contracts import local_boundary as local
+    from demiflow.execution.contracts.dataflow import CutContribution, WORK_COMPLETION_MEDIA
+    from demiflow.execution.contracts.dataflow_codec import encode_wire, wire_digest
+    from demiflow.execution.exchange.local_capture import persist_completion_boundary, bind_completed_boundary
+    from test_module_11_whole_boundary import original, completion
+    from output_v4_fixtures import write_rows
+    from test_runtime_v3_k import FakeStore
+    items = list(original())
+    # This component store supplies the real bounded writer's scratch API.
+    items[1] = FakeStore()
+    bounds, store, graph, physical, cut, work, facts = items
+    facts['store'] = store
+    sink_id = graph.nodes[0].kernel.configuration.get('sink_id', graph.nodes[0].kernel.kind)
+    manifest = write_rows([{'v': value} for value in range(rows)], action_id=graph.action_id,
+        sink_id=sink_id, work=work, store=store, bounds=bounds)
+    output = facts['outputs'][0]
+    output.update(rows=rows, end_output=rows, data_ref=asdict(manifest) if rows else None)
+    output['output_id'] = local.checkpoint_output_id(output, work_id=work.work_id, bounds=bounds)
+    done = replace(completion(items, persist_completion_boundary(**facts)), sinks={sink_id: manifest})
+    local_ref, boundary, digest = bind_completed_boundary(done, cut=cut, work=work, graph=graph,
+        physical=physical, store=store, bounds=bounds)
+    raw = encode_wire(done, type_name='WorkCompletion', bounds=bounds)
+    ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=WORK_COMPLETION_MEDIA)
+    contribution = CutContribution(cut.cut_id, done.participant_id, done.boot_id, (), {}, {}, (), (),
+        done.sinks, False, schema='demiflow.dataflow_cut_contribution.v7', work_id=work.work_id,
+        allocation_id=done.allocation_id, assignment_epoch=done.assignment_epoch,
+        completion_ref=ref, local_boundary_ref=local_ref)
+    c = object.__new__(checkpoint.DataflowCheckpointCoordinator)
+    c._physical, c._store, c._last_boundary_proof = physical, store, None
+    c._action = NS(action_id=graph.action_id, context=NS(ref=NS(run_id=done.run_id), attempt=done.attempt))
+    monkeypatch.setattr(type(c), '_boundary_graph', lambda self: graph)
+    pending = checkpoint._PendingCut(cut)
+    pending.contributions[done.participant_id] = contribution
+    pending.local_boundaries[work.work_id] = boundary
+    pending.boundary_digests[work.work_id] = digest
+    proof = c._prove_local_candidate(pending)
+    assert proof.completed_digests[work.work_id] == wire_digest(done, 'WorkCompletion', bounds)
+    assert not pending.captured_events
+    image = c._project_whole_image('1' * 64, cut, (contribution,), (), {}, None, None)
+    assert c._verify_confirmed_boundaries(image).completed_digests == proof.completed_digests
+    c._last_boundary_proof = proof
+    final = replace(cut, cut_id='2' * 64, sequence=cut.sequence + 1, final=True,
+                    participants=(), work_specs={}, work_assignments={})
+    inherited = checkpoint._PendingCut(final)
+    inherited.inherited = (contribution,)
+    assert c._prove_local_candidate(inherited).completed_digests == proof.completed_digests
+    image = c._project_whole_image('3' * 64, final, (contribution,), (), {}, None, None)
+    assert c._verify_confirmed_boundaries(image).completed_digests == proof.completed_digests
+    assert image.contributions[0] is contribution and contribution.cut_id == cut.cut_id
