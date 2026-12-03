@@ -487,6 +487,7 @@ def test_material_batch_close_keeps_original_adapter_until_physical_retry(primar
     handle = OriginalHandle()
     material = MaterialBatchSink.__new__(MaterialBatchSink)
     material.native = handle
+    material._inspection_sinks = []
     adapter = _BatchSink.__new__(_BatchSink)
     adapter._material = material
     service = GraphWriteService.__new__(GraphWriteService)
@@ -507,3 +508,65 @@ def test_material_batch_close_keeps_original_adapter_until_physical_retry(primar
     assert not handle.closed
     service.close_unclosed_sinks()
     assert not service.close_pending and handle.closed and handle.attempts == 2
+
+
+@pytest.mark.parametrize('inspection_error', [False, True])
+def test_no_effect_material_history_keeps_original_inspection_close_owner(tmp_path, monkeypatch, inspection_error):
+    """Actual native ACK/leaf inspection; close fault keeps its one cold adapter."""
+    from demiflow.collect.document_library import DocumentLibrary
+    from demiflow.collect.document_library_target import DocumentLibraryTarget
+    from demiflow.collect.document_publication import DocumentPublicationSink
+    from demiflow.execution.checkpoint.commit import CommitCoordinator
+    from demiflow.execution.contracts.recovery_contract import SourcePosition, identity
+    from demiflow.execution.outputs.lance_sink import _BatchSink
+    from demiflow.execution.outputs.material_batches import MaterialBatchSink
+    from demiflow.execution.outputs.write_operator import GraphWriteService, WRITE_SCHEMA
+    from demiflow.execution.pipeline.run_context import RunAction
+    target = DocumentLibraryTarget(DocumentLibrary(tmp_path / 'index.sqlite', tmp_path / 'objects'), 'request')
+    with _output_store(tmp_path / 'run') as (run, store, port):
+        declaration = dict(schema=WRITE_SCHEMA, node_id='writer', sink_id='writer',
+            target=target.recovery_identity(), write_options=dict(mode='append', commit_scope='batch'),
+            reference=None, request_key=identity('request'), no_effect=None,
+            batch=dict(finish=False, rows=1, selected=None), previous_scope=None)
+        run.journal.bind_commit_scope(run.fence, 'original-material-scope', port._action.action_id, declaration)
+        scope = RunAction(run, 'original-material-scope', declaration)
+        adapter = _BatchSink(scope, declaration, store=store, bounds=store._bounds,
+                             parent_action_id=port._action.action_id)
+        try:
+            fact = CommitCoordinator(scope).commit(1, outputs={'writer': (adapter, iter([{}]))},
+                                                  position=SourcePosition('members', 1))
+        finally:
+            adapter.close()
+        native = fact['receipts']['writer']['data']['native']
+        # A finish/empty-selection adapter checks the preceding ACK's material.
+        current = MaterialBatchSink(scope, {**declaration, 'no_effect': dict(reason='finish'),
+            'batch': dict(finish=True, rows=0, selected=None)}, store=store, bounds=store._bounds,
+            parent_action_id=port._action.action_id)
+        seen = []
+        actual_inspect = DocumentPublicationSink.inspect_recorded
+        actual_close = DocumentPublicationSink.close
+        def inspect(sink, *args):
+            seen.append(sink)
+            actual_inspect(sink, *args)
+            if inspection_error:
+                raise ValueError('original material inspection failed')
+        def close(sink):
+            if sink in seen and not getattr(sink, '_original_close_retried', False):
+                sink._original_close_retried = True
+                raise OSError('original inspection close pending')
+            return actual_close(sink)
+        monkeypatch.setattr(DocumentPublicationSink, 'inspect_recorded', inspect)
+        monkeypatch.setattr(DocumentPublicationSink, 'close', close)
+        with pytest.raises(ValueError if inspection_error else OSError) as error:
+            current._inspect_original(native)
+        assert len(seen) == 1 and current._inspection_sinks == seen
+        if inspection_error:
+            assert any('close is still pending' in note for note in error.value.__notes__)
+        with pytest.raises(DataflowError, match='CAPACITY_PENDING'):
+            current._inspect_original(native)
+        # Original service cleanup reaches the retained same nested adapter.
+        service = GraphWriteService.__new__(GraphWriteService)
+        service._unclosed_sinks = [current]
+        service.close_unclosed_sinks()
+        assert not service.close_pending and current._inspection_sinks == []
+        assert run.journal.execution_commit(fact['commit_id']) == fact

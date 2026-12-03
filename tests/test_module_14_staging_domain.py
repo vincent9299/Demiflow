@@ -63,3 +63,29 @@ def test_expired_original_staging_deadline_cannot_observe_an_owner(tmp_path, mon
                 pytest.fail('Expired staging observation opened')
         assert amounts(ex, scope) == (before, None, [])
         assert store.open_file_slots == slots
+
+
+@pytest.mark.parametrize('clock', ('wall', 'monotonic', 'caller'))
+def test_staging_recovery_keeps_occupation_when_any_original_clock_expires(tmp_path, monkeypatch, clock):
+    from demiflow.execution.storage.staging import recover_staging
+    with original_source(tmp_path, monkeypatch) as (ex, binding, scope, proposal, _):
+        run, store = ex._action.context, ex.services.store
+        with held_source_staging(ex, binding, scope, proposal):
+            before, slots = run.journal.storage_usage(), store.open_file_slots
+            saved = run.deadline, run.started
+            options = {}
+            try:
+                if clock == 'wall':
+                    run.deadline = time.time() - 1
+                elif clock == 'monotonic':
+                    run.started = time.monotonic() - run.limits['timeout_s'] - 1
+                else:
+                    options['deadline'] = time.monotonic() - 1
+                result = recover_staging(ex._action, bounds=ex._bounds, **options)
+                assert result == dict(scanned=0, reconciled=0, unknown=0,
+                                      inspected_bytes=0, limit_reached=True)
+                assert run.journal.storage_usage() == before
+                assert len(run.journal.pending_dataflow_staging(run.fence)) == 1
+                assert store.open_file_slots == slots
+            finally:
+                run.deadline, run.started = saved

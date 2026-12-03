@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from threading import RLock
 from types import MappingProxyType
 
-from demiflow.execution.contracts.dataflow import Bounds, DataflowGraph, PhysicalDataflow
+from demiflow.execution.contracts.dataflow import Bounds, DataflowGraph, PartitionWork, PhysicalDataflow
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.execution_shares import (
     ExecutionDemand, ExecutionGrant, ExecutionLimits, ExecutionShareReclaim,
@@ -73,15 +73,34 @@ class _Waiter:
     notice_pending: bool = False
 
 
+@dataclass
+class _SourceHeld:
+    rows: int
+    bytes: int
+    usage: tuple[int, int] | None = None
+
+
+@dataclass
+class _SourceWork:
+    active: bool = True
+    sequence: int = 0
+    request: tuple[int, int] | None = None
+    reply: object = None
+    acknowledged: int = 0
+    grants: dict = field(default_factory=dict)
+
+
 class ExecutionShareState:
-    """One run-attempt authority for all action node and group execution caps.
+    """One run-attempt authority for execution caps and unconfirmed source reads.
 
     The run owner supplies its actual identity and already admitted attempt.
-    ``node_groups`` is the run's frozen group table, not request quotas. No
-    holder, grant or clock is persisted. Construction does not admit work.
+    ``node_groups`` is the run's frozen group table, not request quotas. The
+    optional ``source_window`` contains the original row/byte limits and only
+    actually admitted headroom; it creates no physical resource reservation.
+    No live holder, grant or clock is persisted. Construction admits no work.
     """
 
-    def __init__(self, *, run_id, fence, quota_epoch, node_groups, bounds):
+    def __init__(self, *, run_id, fence, quota_epoch, node_groups, bounds, source_window=None):
         self.run_id, self.fence = _ident(run_id), _ident(fence)
         self.quota_epoch = _positive(quota_epoch)
         if type(bounds) is not Bounds or not isinstance(node_groups, Mapping):
@@ -92,6 +111,20 @@ class ExecutionShareState:
         self._bounds = bounds
         self._check_bytes(groups)
         self.node_groups = MappingProxyType(groups)
+        self._source_window = None
+        if source_window is not None:
+            if (not isinstance(source_window, Mapping)
+                    or set(source_window) != {'rows', 'bytes', 'byte_mode', 'headroom_bytes'}
+                    or source_window['byte_mode'] not in ('hard', 'target')):
+                raise _invalid('source window requires the original complete run limits')
+            rows, size = _positive(source_window['rows']), _positive(source_window['bytes'])
+            extra = source_window['headroom_bytes']
+            if (type(extra) is not int or not 0 <= extra < 2**63
+                    or source_window['byte_mode'] == 'hard' and extra != 0):
+                raise _invalid('hard source window cannot add headroom')
+            self._source_window = MappingProxyType({'rows': rows, 'bytes': _positive(size + extra)})
+        self._source_works = {}
+        self._source_waiters = OrderedDict()
         self._declarations = {}
         self._actions = {}
         self._holders = {}
@@ -141,7 +174,7 @@ class ExecutionShareState:
             if prior != limits:
                 raise _invalid('one declaration has conflicting execution limits')
             occurrences[node.occurrence_id] = declaration
-        if not declarations:
+        if not declarations and self._source_window is None:
             raise _invalid('action has no shared execution declarations')
         cohorts, stage_cohorts, occurrence_cohorts = {}, {}, {}
         stages = {stage.stage_id: stage for stage in physical.stages}
@@ -238,15 +271,191 @@ class ExecutionShareState:
         if original is None and len(self._admitted) >= self._bounds.max_partitions:
             raise DataflowError('BUDGET_EXCEEDED', 'Execution holder table exceeds the partition bound')
 
-    def _admit_work(self, action_id, allocation_id, boot_id, cohort_ids):
+    def _admit_work(self, action_id, allocation_id, boot_id, cohort_ids, *, work=None, assignment_epoch=None):
         """Commit scheduler birth and full progress reservation after all checks."""
         key = (_ident(allocation_id), _ident(boot_id))
         with self._lock:
             self._check_holder_admission(action_id, key)
+            source_binding = None
+            if self._source_window is not None:
+                if type(work) is not PartitionWork:
+                    raise _invalid('source admission requires the scheduler original work')
+                _positive(assignment_epoch)
+                graph, physical, _ = self._actions[action_id]
+                stage = next((item for item in physical.stages if item.stage_id == work.stage_id), None)
+                if stage is None or work.partition_id not in stage.partitions:
+                    raise _fenced('source work is outside the original physical stage')
+                if set(stage.occurrences).intersection(graph.sources):
+                    source_binding = (action_id, *key, work.work_id, assignment_epoch)
+                    if source_binding in self._source_works:
+                        raise _fenced('source work was already assigned')
+                    # Inactive, fully ACKed predecessors need no per-work history.
+                    retained = {binding: value for binding, value in self._source_works.items()
+                                if value.active or value.grants or binding[1:3] != key}
+                    if len(retained) >= self._bounds.max_pending_events:
+                        raise DataflowError('BUDGET_EXCEEDED', 'Source work table exceeds the pending bound')
+                    self._check_source_bytes(retained, addition=(source_binding, _SourceWork()))
+                    if any(binding[1:3] == key and value.active for binding, value in retained.items()):
+                        raise _fenced('source assignment would replace active original work')
             if not self.reserve_progress(action_id, cohort_ids):
                 raise DataflowError('CAPACITY_PENDING', 'Original execution progress capacity is in use',
                                     retryable=True)
             self._admitted[key] = action_id
+            if source_binding is not None:
+                self._source_works = retained
+                self._source_works[source_binding] = _SourceWork()
+
+    @property
+    def source_window_capacity(self):
+        """Original run row/byte capacity, including admitted headroom only once.
+
+        This immutable limit is not a remaining-balance observation or a grant.
+        Only ``lease_source_window`` can authorize additional source reading.
+        """
+        return self._source_window
+
+    def _source_key(self, binding):
+        if type(binding) is not tuple or len(binding) != 5:
+            raise _invalid('source binding needs action/allocation/boot/work/epoch')
+        for part in binding[:4]:
+            _ident(part)
+        _positive(binding[4])
+        if (len(binding[3]) != 64 or any(c not in '0123456789abcdef' for c in binding[3])
+                or binding[0] not in self._actions or self._source_window is None):
+            raise _fenced('source binding is outside the original registered action')
+        return binding
+
+    def _check_source_bytes(self, works, *, addition=None):
+        entries = []
+        for binding, work in (*works.items(), *((addition,) if addition is not None else ())):
+            entries.append([list(binding), work.active, work.sequence, work.request, work.acknowledged,
+                            [[key, held.rows, held.bytes, held.usage] for key, held in work.grants.items()],
+                            None if work.reply is None else
+                            [work.reply.grant_id, work.reply.rows, work.reply.bytes], list(binding)])
+        self._check_bytes(entries)
+
+    def lease_source_window(self, source_binding, *, operation_id, desired_rows, desired_bytes):
+        """Subdivide this run's unconfirmed source capacity for assigned work.
+
+        The binding is registered by the original scheduler, not authenticated
+        by its shape. Retrying an uncertain delivery returns the same immutable
+        grant. An older sealed grant remains charged while a next generation
+        reads. ``ShareWait`` never authorizes reading or reserves extra bytes.
+        """
+        from demiflow.execution.contracts.execution_shares import SourceWindowGrant
+        operation = _positive(operation_id)
+        desired = (_positive(desired_rows), _positive(desired_bytes))
+        with self._lock:
+            binding = self._source_key(source_binding)
+            work = self._source_works.get(binding)
+            if (work is None or not work.active or self._retiring
+                    or binding[0] in self._stopped_actions
+                    or self._admitted.get(binding[1:3]) != binding[0]):
+                raise _fenced('source work is not the current scheduler assignment')
+            if operation <= work.acknowledged:
+                raise _fenced('source operation was already confirmed')
+            if operation == work.sequence:
+                if desired != work.request:
+                    raise _invalid('source operation changed its payload')
+                if work.reply is not None:
+                    return work.reply
+            elif operation != work.sequence + 1 or work.sequence and work.reply is None:
+                raise _fenced('source operation is not the next original sequence')
+            if any(held.usage is None for held in work.grants.values()):
+                raise DataflowError('CAPACITY_PENDING', 'Previous source grant still permits reading', retryable=True)
+            used_rows = sum(held.rows for item in self._source_works.values() for held in item.grants.values())
+            used_bytes = sum(held.bytes for item in self._source_works.values() for held in item.grants.values())
+            rows = min(desired[0], self._source_window['rows'] - used_rows)
+            size = min(desired[1], self._source_window['bytes'] - used_bytes)
+            first = next(iter(self._source_waiters), binding)
+            reply = SourceWindowGrant(str(operation), rows, size) if rows > 0 and size > 0 and first == binding else None
+            grants = dict(work.grants)
+            if reply is not None:
+                if sum(len(item.grants) for item in self._source_works.values()) >= self._bounds.max_pending_events:
+                    raise DataflowError('BUDGET_EXCEEDED', 'Source grants exceed the pending event bound')
+                grants[operation] = _SourceHeld(rows, size)
+            proposed = _SourceWork(work.active, operation, desired, reply, work.acknowledged, grants)
+            self._check_source_bytes({key: item for key, item in self._source_works.items() if key != binding},
+                                     addition=(binding, proposed))
+            self._source_works[binding] = proposed
+            if reply is None:
+                self._source_waiters[binding] = None
+                return ShareWait('capacity')
+            self._source_waiters.pop(binding, None)
+            return reply
+
+    def seal_source_window(self, source_binding, *, grant_id, consumed_rows, consumed_bytes):
+        """Freeze exact per-grant use after the worker has stopped using it.
+
+        Natural completion does not need an invented cut identity. Capture and
+        completion carry this same closure to the original checkpoint owner.
+        Neither consumed capacity nor unused reservation is refunded here.
+        """
+        operation = self._source_sequence(grant_id)
+        for amount in (consumed_rows, consumed_bytes):
+            if type(amount) is not int or not 0 <= amount < 2**63:
+                raise _invalid('source consumption must be a nonnegative finite integer')
+        with self._lock:
+            binding = self._source_key(source_binding)
+            work = self._source_works.get(binding)
+            if work is None:
+                raise _fenced('source closure has no original work')
+            if operation <= work.acknowledged:
+                return  # A duplicate closed prefix cannot debit or refund again.
+            held = work.grants.get(operation)
+            if held is None:
+                raise _fenced('source closure has no original grant')
+            usage = (consumed_rows, consumed_bytes)
+            if consumed_rows > held.rows or consumed_bytes > held.bytes:
+                raise _invalid('source usage exceeds its original grant')
+            if held.usage is not None and held.usage != usage:
+                raise _invalid('source grant changed its frozen use')
+            grants = dict(work.grants)
+            grants[operation] = _SourceHeld(held.rows, held.bytes, usage)
+            proposed = _SourceWork(work.active, work.sequence, work.request, work.reply,
+                                   work.acknowledged, grants)
+            self._check_source_bytes({key: item for key, item in self._source_works.items() if key != binding},
+                                     addition=(binding, proposed))
+            self._source_works[binding] = proposed
+
+    def acknowledge_source_window(self, source_binding, *, grant_id, commit_id):
+        """Return a closed grant covered by 13's actual authenticated cut ACK.
+
+        The driver must supply coverage verified from the original frontier or
+        completion material, including naturally completed work. The commit ID
+        is an identity, not proof by itself. Logical work release and physical
+        exit never call this method. Repeated already retired coverage has no
+        effect; there is no unbounded history of old cut receipts.
+        """
+        operation = self._source_sequence(grant_id)
+        _ident(commit_id)
+        with self._lock:
+            binding = self._source_key(source_binding)
+            work = self._source_works.get(binding)
+            if work is None:
+                # Fully ACKed inactive work may have been compacted. No live
+                # authority is created and no capacity is returned by replay.
+                return
+            if operation <= work.acknowledged:
+                return
+            held = work.grants.get(operation)
+            if held is None:
+                raise _fenced('source ACK has no original grant')
+            if held.usage is None:
+                raise _fenced('source ACK cannot cover a still-readable grant')
+            if operation != min(work.grants):
+                raise _fenced('source ACK skipped an unconfirmed original grant')
+            del work.grants[operation]
+            work.acknowledged = operation
+            if not work.active and not work.grants and binding[1:3] not in self._admitted:
+                del self._source_works[binding]
+
+    @staticmethod
+    def _source_sequence(value):
+        if (type(value) is not str or not value.isascii() or not value.isdigit()
+                or len(value) > 19 or value.startswith('0')):
+            raise _invalid('source grant identity must be a canonical sequence')
+        return _positive(int(value))
 
     def _current_holder(self, binding):
         key, holder = self._binding(binding)
@@ -459,6 +668,14 @@ class ExecutionShareState:
     def complete_work(self, holder_key, *, work_id, assignment_epoch):
         """Forget demand after 03 accepted the original work release receipt."""
         with self._lock:
+            for binding, source in self._source_works.items():
+                if binding[1:3] != holder_key or binding[4] > assignment_epoch:
+                    continue
+                if binding[4] == assignment_epoch:
+                    if binding[3] != work_id:
+                        raise _fenced('source release changed its original work')
+                    source.active = False
+                    self._source_waiters.pop(binding, None)
             holder = self._holders.get(holder_key)
             if holder is None:
                 return
@@ -674,6 +891,13 @@ class ExecutionShareState:
             _ident(part)
         with self._lock:
             registered = self._holders.get(holder)
+            # Physical exit stops new reads; unACKed source grants remain charged.
+            for binding, source in tuple(self._source_works.items()):
+                if binding[1:3] == holder:
+                    source.active = False
+                    self._source_waiters.pop(binding, None)
+                    if not source.grants:
+                        del self._source_works[binding]
             self._admitted.pop(holder, None)
             if registered is None or registered.exited:
                 return
@@ -699,6 +923,9 @@ class ExecutionShareState:
             if action_id not in self._actions:
                 raise _fenced('unknown execution action')
             self._stopped_actions.add(action_id)
+            for binding in tuple(self._source_waiters):
+                if binding[0] == action_id:
+                    del self._source_waiters[binding]
             for key, holder in tuple(self._holders.items()):
                 if holder.binding.action_id != action_id:
                     continue
@@ -731,10 +958,13 @@ class ExecutionShareState:
             self._retiring = True
             for action_id in tuple(self._actions):
                 self.stop_action(action_id)
-            if self._admitted or self._holders or self._grants or self._waiters:
+            if (self._admitted or self._holders or self._grants or self._waiters
+                    or any(work.grants for work in self._source_works.values())):
                 raise DataflowError('CAPACITY_PENDING', 'Execution shares still have original live holders',
                                     retryable=True)
             self._reserved.clear()
+            self._source_works.clear()
+            self._source_waiters.clear()
             self._declarations.clear()
             self._actions.clear()
             self._cohorts.clear()

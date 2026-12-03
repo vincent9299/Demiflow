@@ -50,11 +50,6 @@ def write_input_schema(node, *, target, bounds, selection, graph, physical):
     return getattr(target, 'schema', None) if not selection else None
 
 
-def submit_write_batch(spec, records, *, services, ordinal, finish=False, selected=None):
-    """Temporary consumer migration shim; all dispatch belongs to submit_write."""
-    return submit_write(spec, records, services=services, ordinal=ordinal, finish=finish, selected=selected)
-
-
 def submit_write(spec, source, *, services, ordinal, finish=False, selected=None):
     """Publish exactly the sealed whole input or original fixed batch and ordinal."""
     if type(ordinal) is not int or not 0 <= ordinal < 2 ** 63 or type(finish) is not bool:
