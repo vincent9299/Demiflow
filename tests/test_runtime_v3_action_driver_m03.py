@@ -1241,8 +1241,11 @@ def test_capture_registers_actual_completed_owner_only_at_local_admission():
         calls.append(kwargs)
         return SimpleNamespace(capture_id='capture', request=None)
 
+    def contribute(cut_id, ref):
+        assert calls and calls[0]['completed'] == {work.work_id: ref}
+        return SimpleNamespace(participant_id='participant', completion_ref=ref)
     execution._checkpoint = SimpleNamespace(begin=begin, register_capture=register,
-        contribute_completion=lambda cut_id, ref: SimpleNamespace(participant_id='participant', completion_ref=ref))
+        contribute_completion=contribute)
     capture = CaptureRound(execution, {work.work_id: work}, {work.work_id: owner})
     assert calls == []
     assert not capture.all_released
@@ -1250,7 +1253,17 @@ def test_capture_registers_actual_completed_owner_only_at_local_admission():
     # boundary. Capture must consume this new reliable completion, not ask a
     # now-idle physical instance to freeze its old business work.
     ref = ArtifactRef('a' * 64, 1, 'store', 'completion', 'application/json')
-    execution._pending_completions[work.work_id] = {'ref': ref}
+    execution._capture_round, execution._cut = capture, capture.cut
+    execution._done = {owner[0]}
+    accepted = []
+    execution._send_completion_accepted = accepted.append
+    execution._pending_completions[work.work_id] = dict(ref=ref, released=False,
+        completion=SimpleNamespace(participant_id='participant'))
+    event = SimpleNamespace(schema='demiflow.dataflow_event.v4', payload_ref=ref,
+        work_id=work.work_id, allocation_id=owner[0], boot_id=owner[1], assignment_epoch=owner[2])
+    assert work.work_id not in capture.registrations and execution._capture_owns(work.work_id)
+    execution._accept_work_completion(event)
+    assert accepted == [work.work_id] and calls == [] and not execution._contributions
     capture.advance()
     assert calls[0]['assignments'] == {}
     assert calls[0]['completed'] == {work.work_id: ref}

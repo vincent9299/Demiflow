@@ -3378,7 +3378,10 @@ class DataflowExecution:
         self._resume_workers()
 
     def _capture_owns(self, work_id):
-        return self._capture_round is not None and work_id in self._capture_round.registrations
+        # Downstream-first registration may not have reached this member yet.
+        # Its natural completion must still enter through that original unit's
+        # register_capture, never a direct global-cut contribution.
+        return self._capture_round is not None and work_id in self._capture_round.anchor_by_work
 
     def _ensure_checkpoint_capacity(self):
         if self._physical.checkpoint_storage_bytes is None:
