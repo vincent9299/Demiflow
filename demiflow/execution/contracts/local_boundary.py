@@ -26,6 +26,8 @@ LOCAL_BOUNDARY_SCHEMA_V4 = 'demiflow.local_boundary.v4'
 LOCAL_BOUNDARY_MEDIA_V4 = 'application/x-demiflow-local-boundary-v4'
 COMPLETED_BOUNDARY_SCHEMA = 'demiflow.completed_boundary.v1'
 COMPLETED_BOUNDARY_MEDIA = 'application/vnd.demiflow.completed_boundary.v1'
+COMPLETED_SOURCE_BOUNDARY_SCHEMA = 'demiflow.completed_source_boundary.v1'
+COMPLETED_SOURCE_BOUNDARY_MEDIA = 'application/vnd.demiflow.completed_source_boundary.v1'
 LOGICAL_FRONTIER_SCHEMA_V2 = 'demiflow.logical_output_frontier.v2'
 _MAX_INT = 2**63 - 1
 _REF_KEYS = {'store_id', 'key', 'digest', 'size_bytes', 'media_type'}
@@ -1001,6 +1003,40 @@ def decode_completed_boundary(value, *, bounds):
 def completed_boundary_roots(value, *, bounds):
     """Project only declared container field roles; this grants no authenticity."""
     return _boundary_material_roots(decode_completed_boundary(value, bounds=bounds), bounds=bounds)
+
+
+def decode_completed_source_boundary(value, *, bounds):
+    """Freeze independently emitted source progress, not ordinary input coverage.
+
+    The original 09/11/13 owners must authenticate the sealed source-only stage,
+    domain, split and complete chunk custody. Neither EOF nor this value proves
+    that its already emitted chunks were saved, consumed or released.
+    """
+    budget = _Budget(bounds)
+    original = budget.copy(value)
+    _fields(original, {'schema', 'work_id', 'domain_id', 'source_cursor'})
+    if original['schema'] != COMPLETED_SOURCE_BOUNDARY_SCHEMA:
+        _fail('unsupported completed source boundary schema')
+    _digest(original['work_id'])
+    _digest(original['domain_id'])
+    cursor = _cursor(original['source_cursor'], budget)
+    if not cursor['end_of_input']:
+        _fail('completed source boundary requires its actual EOF cursor')
+    result = dict(original, source_cursor=cursor)
+    if result != original:
+        _fail('completed source boundary is not in its unique canonical form')
+    return _freeze(result)
+
+
+def completed_source_boundary_roots(value, *, bounds):
+    """Project only the original source cursor's declared material roots."""
+    from .dataflow import ArtifactRef
+    cursor = decode_completed_source_boundary(value, bounds=bounds)['source_cursor']
+    roots = {ArtifactRef(**ref) for ref in cursor['pending_refs']}
+    if cursor['lease_ref'] is not None:
+        roots.add(ArtifactRef(**cursor['lease_ref']))
+    return tuple(sorted(roots, key=lambda ref: (ref.store_id, ref.key, ref.digest,
+                                             ref.size_bytes, ref.media_type)))
 
 
 def encode_local_boundary(value, *, bounds) -> bytes:
