@@ -1,5 +1,6 @@
 """Bounded original host domain facts; physical permission stays with 08/14."""
 import json
+from contextlib import contextmanager
 
 from demiflow.execution.contracts.dataflow import ArtifactRef
 from demiflow.execution.contracts.dataflow_errors import DataflowError
@@ -241,6 +242,10 @@ def _external_observation(journal, intent, maximum):
     from demiflow.execution.storage.owned_content import external_challenge_here
     from demiflow.execution.contracts.dataflow import thaw_json
     observed = thaw_json(external_challenge_here(journal.directory, operation_id=intent['operation_id']))
+    return _validate_external_observation(observed, intent, maximum)
+
+
+def _validate_external_observation(observed, intent, maximum):
     if (type(observed) is not dict or set(observed) != {'declaration', 'challenge_ref', 'namespace_digest',
             'physical_version', 'pending_absent'} or observed['declaration'] != intent['declaration']
             or observed['challenge_ref'] != intent['challenge_ref'] or observed['pending_absent'] is not True):
@@ -252,6 +257,20 @@ def _external_observation(journal, intent, maximum):
         raise DataflowError('FENCED', 'External challenge lacks a bounded actual namespace and version')
     document(observed, maximum)
     return observed
+
+
+def _external_publication(db, intent, maximum):
+    value = _source(db, _publication_key(intent['operation_id']), maximum)
+    if value is None:
+        _challenge_charge(db, intent['operation_id'], 64)
+        return None
+    if (type(value) is not dict or set(value) != {'schema', 'operation_id', 'declaration', 'challenge_ref',
+            'namespace_digest', 'physical_version', 'pending_absent'}
+            or value['schema'] != EXTERNAL_PUBLICATION or value['operation_id'] != intent['operation_id']):
+        raise DataflowError('FENCED', 'Original external publication has invalid metadata')
+    _validate_external_observation({k: v for k, v in value.items() if k not in ('schema', 'operation_id')}, intent, maximum)
+    _challenge_charge(db, intent['operation_id'], 32)
+    return value
 
 
 def _challenge_charge(db, operation_id, expected):
@@ -275,8 +294,7 @@ def prepare_external_challenge(journal, fence, *, action_id, occurrence_id, decl
         prior = _source(db, operation_id, maximum)
         if prior is not None:
             value = _challenge_intent(prior, operation_id, maximum)
-            published = _source(db, _publication_key(operation_id), maximum)
-            _challenge_charge(db, operation_id, 64 if published is None else 32)
+            _external_publication(db, value, maximum)
             _immutable_source(db, _challenge_reference_key(action_id, declared, value['challenge_ref']),
                               dict(operation_id=operation_id), maximum)
             return _freeze_json(value, 'Original external challenge')
@@ -308,25 +326,49 @@ def settle_external_challenge(journal, fence, *, operation_id, bounds):
         _external_current(db, intent['action_id'], facts, bounds.max_control_bytes)
         if _source(db, operation_id, maximum) != intent:
             raise DataflowError('FENCED', 'External challenge intent changed before settlement')
-        observed = _external_observation(journal, intent, maximum)
-        value = dict(schema=EXTERNAL_PUBLICATION, operation_id=operation_id, **observed)
-        source_key = _publication_key(operation_id)
-        prior = _source(db, source_key, maximum)
-        if prior is not None:
-            if prior != value:
-                raise DataflowError('FENCED', 'External challenge publication changed its original physical version')
-            _challenge_charge(db, operation_id, 32)
-            return
-        _challenge_charge(db, operation_id, 64)
-        db.execute("UPDATE runtime_reservations SET amount=32 WHERE name='artifact_staging_bytes' AND reservation_id=?",
-                   (operation_id,))
-        changed = db.execute("UPDATE runtime_budgets SET consumed=consumed-32 "
-                             "WHERE name='artifact_staging_bytes' AND consumed>=64").rowcount
-        if changed != 1:
-            raise DataflowError('FENCED', 'External challenge has no original aggregate charge')
-        journal._storage_usage(db)
-        db.execute('INSERT INTO runtime_sources(action_id,document) VALUES (?,?)',
-                   (source_key, document(value, maximum).decode()))
+        _settle_external_challenge(journal, db, intent, maximum)
+
+
+def _settle_external_challenge(journal, db, intent, maximum):
+    operation_id = intent['operation_id']
+    prior = _external_publication(db, intent, maximum)
+    observed = _external_observation(journal, intent, maximum)
+    value = dict(schema=EXTERNAL_PUBLICATION, operation_id=operation_id, **observed)
+    if prior is not None:
+        if prior != value:
+            raise DataflowError('FENCED', 'External challenge publication changed its original physical version')
+        return
+    db.execute("UPDATE runtime_reservations SET amount=32 WHERE name='artifact_staging_bytes' AND reservation_id=?",
+               (operation_id,))
+    changed = db.execute("UPDATE runtime_budgets SET consumed=consumed-32 "
+                         "WHERE name='artifact_staging_bytes' AND consumed>=64").rowcount
+    if changed != 1:
+        raise DataflowError('FENCED', 'External challenge has no original aggregate charge')
+    journal._storage_usage(db)
+    db.execute('INSERT INTO runtime_sources(action_id,document) VALUES (?,?)',
+               (_publication_key(operation_id), document(value, maximum).decode()))
+
+
+@contextmanager
+def external_challenge_publication(journal, fence, *, operation_id, bounds):
+    """Keep original writer custody from permission through physical publication.
+
+    None permits the original 64-byte intent. A published fact permits only
+    reinspection, never recreation of missing final or temporary bytes. The
+    caller keeps 14's actual read handles and observation alive through exit.
+    """
+    from demiflow.execution.contracts.dataflow import _freeze_json
+    maximum = _external_maximum(bounds)
+    with journal._connection() as db:
+        intent = _challenge_intent(_source(db, operation_id, maximum), operation_id, maximum)
+    _, facts, _ = _external_sealed(journal, intent['action_id'], intent['occurrence_id'], intent['declaration'], bounds)
+    with journal.execution_guard(fence) as db:
+        _external_current(db, intent['action_id'], facts, bounds.max_control_bytes)
+        if _source(db, operation_id, maximum) != intent:
+            raise DataflowError('FENCED', 'External challenge intent changed before physical publication')
+        prior = _external_publication(db, intent, maximum)
+        yield None if prior is None else _freeze_json(prior, 'Original external publication')
+        _settle_external_challenge(journal, db, intent, maximum)
 
 
 def _external_proof(value):

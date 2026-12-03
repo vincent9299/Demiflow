@@ -1636,6 +1636,13 @@ class RunJournal:
         from .artifact_domains import settle_external_challenge
         return settle_external_challenge(self, fence, operation_id=operation_id, bounds=bounds)
 
+    @contextmanager
+    def external_challenge_publication(self, fence, *, operation_id, bounds):
+        """Hold the original publication fence until actual physical settlement."""
+        from .artifact_domains import external_challenge_publication
+        with external_challenge_publication(self, fence, operation_id=operation_id, bounds=bounds) as prior:
+            yield prior
+
     def register_external_content_binding(self, fence, *, action_id, occurrence_id,
                                           declaration, proof, challenge_ref, bounds):
         """Bind a sealed occurrence to its actually verified persistent domain."""

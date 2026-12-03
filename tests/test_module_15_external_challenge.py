@@ -71,3 +71,25 @@ def test_external_intent_and_charge_roll_back_when_original_combined_capacity_is
         assert journal.source_binding(key) is None
         assert journal.storage_usage() == before
         assert not root.exists()
+
+
+def test_original_writer_custody_spans_physical_permission_and_keeps_unknown_charge(tmp_path):
+    import sqlite3
+    root = tmp_path / 'provider'
+    with prepared(tmp_path, data.range(1).map(external_reader(root)),
+                  options={'max_active_workers': 1}) as execution:
+        journal, fence = execution._action.context.journal, execution._action.context.fence
+        arguments = original(execution)
+        intent = journal.prepare_external_challenge(fence, **arguments)
+        before = journal.storage_usage()
+        with pytest.raises(RuntimeError, match='physical outcome unknown'):
+            with journal.external_challenge_publication(fence,
+                    operation_id=intent['operation_id'], bounds=execution._bounds) as prior:
+                assert prior is None
+                with sqlite3.connect(journal.path, timeout=0) as other:
+                    with pytest.raises(sqlite3.OperationalError, match='locked'):
+                        other.execute('BEGIN IMMEDIATE')
+                raise RuntimeError('physical outcome unknown')
+        assert journal.storage_usage() == before
+        assert journal.prepare_external_challenge(fence, **arguments) == intent
+        assert not root.exists()
