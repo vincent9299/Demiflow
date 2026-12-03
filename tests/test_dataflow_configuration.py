@@ -48,8 +48,10 @@ def test_every_compiled_graph_of_the_corpus_fits_the_schema(graphs):
     # The prior 316 graph floor already excluded retired business queues.
     # D06/D09 remove three metadata-only terminal declarations plus their
     # three action captures; schema/columns/size are passive SDK queries.
-    # Ordered union preserves the two former prepend graphs.
-    assert len(graphs) >= 310
+    # Ordered union preserves the two former prepend graphs. Six 64/80-KiB
+    # sort cases cannot hold the original finite spool plus algorithm minimum
+    # and are now refused at compilation, before producing an unusable graph.
+    assert len(graphs) >= 304
     assert {'case map_fetch', 'case map_fetch_bytes', 'case map_search_web',
             'captured map_fetch', 'captured map_search_web'} <= set(graphs)
     found = {name: configuration_findings(graph) for name, graph in graphs.items()}

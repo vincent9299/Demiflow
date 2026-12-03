@@ -105,6 +105,10 @@ def complete_input_residency(graph, occurrence, stage, snapshots, splits, *, bou
         return None
     kernel = next(node.kernel for node in graph.nodes if node.occurrence_id == occurrence)
     selected = (stage.kernel_memory_bytes or {}).get(occurrence, kernel.profile.requests['memory_bytes'])
+    return _finite_input_kernel_proof(kernel, inputs, selected, bounds=bounds, policy=policy)
+
+
+def _finite_input_kernel_proof(kernel, inputs, selected, *, bounds, policy):
     kernel = kernel.with_memory_bytes(selected, sealed_bounds=bounds)
     costs = tuple(kernel.configuration.get(name, 0) for name in ('task_load_bytes', 'instance_resident_bytes'))
     if (any(type(cost) is not int or not 0 <= cost < 2**63 for cost in costs)
@@ -123,6 +127,87 @@ def complete_input_residency(graph, occurrence, stage, snapshots, splits, *, bou
     # No independent kernel-spool storage grant exists on the first candidate.
     # Original durable producer quotas cannot be spent a second time here.
     return proof if proof['storage_bytes'] == 0 else None
+
+
+def complete_input_floor_graph(graph, floor_graph, snapshots, splits, *, bounds, policy):
+    """Find a proved finite-input floor within each original preferred grant.
+
+    Each bounded trial asks the real kernel owner. The existing physical
+    solver and slack allocator then place the whole cohort using these floors.
+    A larger complete input never increases an explicit/preferred ceiling.
+    """
+    declared = {node.occurrence_id: node.kernel for node in graph.nodes}
+    nodes, eligible = [], set()
+    for node in floor_graph.nodes:
+        kernel = declared[node.occurrence_id]
+        inputs = complete_input_bounds(graph, node.occurrence_id, snapshots, splits,
+                                       bounds=bounds, policy=policy)
+        if inputs is not None:
+            selected = node.kernel.profile.requests['memory_bytes']
+            maximum = kernel.profile.requests['memory_bytes']
+            while selected <= maximum:
+                try:
+                    proof = _finite_input_kernel_proof(kernel, inputs, selected, bounds=bounds, policy=policy)
+                except DataflowError as error:
+                    if error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
+                        raise
+                    proof = None
+                if proof is not None:
+                    node = replace(node, kernel=kernel.with_memory_bytes(selected, sealed_bounds=bounds))
+                    eligible.add(node.occurrence_id)
+                    break
+                if selected == maximum:
+                    break
+                selected = min(maximum, 2 * selected)
+        nodes.append(node)
+    return replace(floor_graph, nodes=tuple(nodes)), frozenset(eligible)
+
+
+def bind_finite_algorithm_floor(kernel, *, bounds):
+    """Keep the original sort algorithm minimum inside its real E window.
+
+    This necessary startup floor proves neither complete input residency nor
+    arbitrary row decoding. The original algorithm and spool owners supply
+    both rules; the compiler only finds their compatible total request.
+    """
+    if kernel.kind != 'SortOp' or not kernel.configuration.get('wide_body_refs'):
+        return kernel
+    from demiflow.operators.ordering import sort_workspace_floor
+    from demiflow.execution.kernels.operator import finite_spool_windows
+    floor = sort_workspace_floor(bounds)
+    costs = tuple(kernel.configuration.get(name, 0) for name in ('task_load_bytes', 'instance_resident_bytes'))
+    if any(type(cost) is not int or not 0 <= cost < 2**63 for cost in costs):
+        raise _error('INVALID_CONTRACT', 'Finite algorithm has invalid fixed memory costs')
+    fixed = sum(costs)
+
+    def fits(total):
+        if total <= fixed:
+            return False
+        try:
+            windows = finite_spool_windows(kernel, bounds=bounds, memory_bytes=total - fixed)
+        except DataflowError as error:
+            if error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
+                raise
+            return False
+        return windows['execution_bytes'] >= floor
+
+    preferred = kernel.profile.requests['memory_bytes']
+    low, high = fixed + 1, bounds.max_resident_bytes
+    if not fits(high):
+        raise _error('RESOURCE_INFEASIBLE', 'Sort finite windows cannot fit the original memory bound')
+    while low < high:
+        middle = (low + high) // 2
+        if fits(middle):
+            high = middle
+        else:
+            low = middle + 1
+    # A necessary default request can exceed the old codec preference. Actual
+    # host/run admission still happens in the same physical residency solver.
+    profile = replace(kernel.profile, requests={**kernel.profile.requests,
+                                               'memory_bytes': max(preferred, low)})
+    from demiflow.execution.contracts.dataflow import thaw_json
+    return replace(kernel, profile=profile, configuration={**thaw_json(kernel.configuration),
+        'codec_min_bytes': max(kernel.configuration.get('codec_min_bytes', 0), low)})
 
 
 class CodecWindow(NamedTuple):
@@ -428,6 +513,7 @@ def codec_window(kernel, operation, bounds, *, explicit_limits=frozenset()):
         call_output = bounds.max_row_bytes if growth is None else min(bounds.max_row_bytes, growth)
         minimum -= calls * (bounds.max_batch_bytes + bounds.max_row_bytes) - (
             call_input + call_output + bounds.max_batch_bytes)
+    minimum = max(minimum, kernel.configuration.get('codec_min_bytes', minimum))
     if not matches:
         return None  # Native models, reducers and other specialized grants retain their authority.
     target = kernel.profile.requests['memory_bytes']

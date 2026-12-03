@@ -389,7 +389,9 @@ def compile_kernel_spec(
         output_bound_bytes=bounds.max_row_bytes,
         mergeable=mergeable,
     )
-    return _with_operator_facts(kernel, operation=operation, facts=facts)
+    kernel = _with_operator_facts(kernel, operation=operation, facts=facts)
+    from .dataflow_budget import bind_finite_algorithm_floor
+    return bind_finite_algorithm_floor(kernel, bounds=bounds)
 
 
 def expand_relational_inputs(
