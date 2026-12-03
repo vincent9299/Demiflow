@@ -641,23 +641,50 @@ def bind_prompt_adapter(actor, *, services: RuntimeServices, node_id: str) -> No
     coordinator._native_group_journal = True
 
 
+def _resident_prompt_owners(actor):
+    from demiflow.operator_llm.runtime import PromptActor, AsyncOperatorLLMRuntime
+    from .dataflow_managed_http import validate_idle_worker_service
+    if (type(actor) is not PromptActor or type(actor._runtime) is not AsyncOperatorLLMRuntime
+            or getattr(actor, '_resident_prompt_declared', False) is not True
+            or actor.when is not None or actor.environment is not None):
+        raise DataflowError('FENCED', 'Prompt differs from its proved resident declaration')
+    runtime = actor._runtime
+    owners = tuple(runtime._service_owners.values())
+    if (len(owners) > 1 or runtime._service_owners and set(runtime._service_owners) != {actor._prompt.model}
+            or runtime._service_owner is not None and not any(runtime._service_owner is owner for owner in owners)
+            or owners and runtime._service is None):
+        raise DataflowError('FENCED', 'Resident Prompt has a different service owner')
+    for owner in owners:
+        validate_idle_worker_service(owner)
+    return owners
+
+
 async def detach_prompt_work(actor, *, deadline):
     from time import monotonic
 
     runtime = actor._runtime
-    if monotonic() >= deadline:
+    remaining = deadline - monotonic()
+    if remaining <= 0:
         raise DataflowError('DEADLINE_EXCEEDED', 'No time to detach Prompt work')
     # The client closes its real transport and drains its blocking I/O pools
     # before its recovery closures and borrowed journal may be dropped.
-    if runtime._service_owner is not None or runtime._service_owners:
-        raise DataflowError('FENCED', 'Resident Prompt has an unproved managed service owner')
-    for client in runtime._clients.values():
-        await client.aclose()
-    runtime._clients.clear()
-    # A work's named sender cannot travel with a resident Python instance.
-    # Only actual HTTP client exit permits returning its original shares.
-    if runtime._request_sender is not None:
-        await runtime._request_sender.close()
+    _resident_prompt_owners(actor)
+    recovery = runtime.native_recovery
+    if type(recovery) is not RemotePromptRecovery or not recovery.row_local:
+        raise DataflowError('FENCED', 'Resident Prompt lacks its original row-local recovery binding')
+    from demiflow.operator_llm.response_records import drain_records
+    async with asyncio.timeout(remaining):
+        for model, client in tuple(runtime._clients.items()):
+            await client.aclose()
+            del runtime._clients[model]
+        failure = await drain_records(recovery.journal)
+        if failure is not None:
+            raise failure
+        _resident_prompt_owners(actor)
+        # Only actual HTTP client exit permits returning its original shares.
+        if runtime._request_sender is not None:
+            await runtime._request_sender.close()
+        recovery.journal.close()
     runtime._request_sender = None
     runtime.request_gate = None
     runtime._batch_binding = None
@@ -671,10 +698,15 @@ async def rebind_prompt_work(actor, *, spec, services, node_id):
     from demiflow.operator_llm.runtime import InProcessOperatorLLMCoordinator
 
     runtime = actor._runtime
-    if (runtime.native_recovery is not None or runtime._clients or runtime._service_owners
-            or runtime._service_owner is not None or runtime._request_sender is not None
+    owners = _resident_prompt_owners(actor)
+    if (runtime.native_recovery is not None or runtime._clients or runtime._request_sender is not None
             or runtime._batch_binding is not None or runtime.request_gate is not None):
         raise DataflowError('FENCED', 'Resident Prompt still has a previous work binding')
+    from .dataflow_prompt_service import bind_prompt_service
+    from .dataflow_managed_http import rebind_idle_worker_service
+    bind_prompt_service(actor, spec, services=services, node_id=node_id)
+    for owner in owners:
+        rebind_idle_worker_service(owner, runtime._service)
     # The original action/node
     # budget and all request facts still belong to the same journal authority.
     runtime.coordinator = InProcessOperatorLLMCoordinator(runtime.coordinator.max_requests)
