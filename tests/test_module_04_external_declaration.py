@@ -56,3 +56,20 @@ def test_new_configuration_rejects_malformed_store_or_wrong_material_binding(tmp
     with pytest.raises(DataflowError, match='external_content'):
         report_configuration_stage((bad,), (), action_id='preview', stage='final', edge_count=0)
 
+
+
+def test_document_receipt_uses_material_adapter_without_declaring_external_authority():
+    from demiflow.collect.document_receipts import ReadDocumentReceipt
+    from demiflow.execution.contracts.recovery_contract import RunRef
+    _, bounds = resolve_runtime_policy({}, {}, provider='local')
+    for run_ref in (None, RunRef(directory='/original/run', run_id='original-run')):
+        actor = ReadDocumentReceipt(column='receipt', output='document', run_ref=run_ref)
+        spec = compile_kernel_spec(MapOp(CallableSpec(actor)), program_ref=None, bounds=bounds)
+        config = spec.configuration
+        assert config['material_output'] is True
+        assert config['binding_adapter'] == binding_adapter_for('MapOp', 'material_output')
+        assert spec.effect == 'replayable_external' and spec.state == 'adapter'
+        assert config['execution_contract']['state_ownership'] == 'semantic_owner'
+        assert not config['execution_contract']['row_local']
+        assert 'external_content_stores' not in config and 'resource_budget' not in config
+        assert config.get('local_read_roots', ()) == (() if run_ref is None else (run_ref.directory,))

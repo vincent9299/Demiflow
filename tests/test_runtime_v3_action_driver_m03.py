@@ -80,6 +80,61 @@ def test_prepare_failure_still_closes_independent_owners(tmp_path, monkeypatch):
     assert any('fit-drain-failed' in note for note in caught.value.__notes__)
 
 
+@pytest.mark.parametrize('reject', [False, True])
+def test_real_write_replay_preflights_before_startup_and_parent_recovery(tmp_path, monkeypatch, reject):
+    from demiflow.data.datasink import FileWriteTarget
+    from demiflow.execution.outputs.write_operator import GraphWriteService
+    from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
+
+    target = FileWriteTarget('json', str(tmp_path / 'result.json'))
+    def execute():
+        return data.range(2).write(target, mode='create').run()
+
+    class InterruptedAfterWrite(Exception):
+        pass
+
+    with pytest.raises(InterruptedAfterWrite):
+        with RunContext.start(tmp_path / 'run') as run, local_execution():
+            ref = run.ref
+            execute()
+            original = run.journal.execution_commits('action-1')
+            raise InterruptedAfterWrite()
+    written = (tmp_path / 'result.json').read_bytes()
+    observed = []
+    preflight, start = GraphWriteService.preflight_recovery, GraphWriteService.start
+    recover = DataflowCheckpointCoordinator.recover
+
+    def check(service):
+        assert service.action.replaying
+        observed.append('preflight')
+        preflight(service)
+        if reject:
+            raise DataflowError('UNKNOWN_EFFECT', 'original write still unresolved')
+
+    def startup(service):
+        observed.append('startup')
+        return start(service)
+
+    def parent(coordinator, **kwargs):
+        observed.append('parent-recovery')
+        return recover(coordinator, **kwargs)
+
+    monkeypatch.setattr(GraphWriteService, 'preflight_recovery', check)
+    monkeypatch.setattr(GraphWriteService, 'start', startup)
+    monkeypatch.setattr(DataflowCheckpointCoordinator, 'recover', parent)
+    if reject:
+        with pytest.raises(DataflowError, match='original write still unresolved'):
+            with RunContext.resume(ref) as run, local_execution():
+                execute()
+        assert observed == ['preflight']
+    else:
+        with RunContext.resume(ref) as run, local_execution():
+            execute()
+        assert observed == ['preflight', 'startup', 'parent-recovery']
+    assert (tmp_path / 'result.json').read_bytes() == written
+    assert run.journal.execution_commits('action-1') == original
+
+
 def test_control_poll_budget_is_global_and_rotates_between_workers():
     execution = object.__new__(driver.DataflowExecution)
     execution._bounds = SimpleNamespace(max_pending_events=3)
@@ -107,23 +162,9 @@ def test_control_poll_budget_is_global_and_rotates_between_workers():
 
 
 @pytest.mark.parametrize('tracking', [False, True])
-def test_progress_uses_sealed_counter_shape_and_aggregates_original_chunks(monkeypatch, tracking):
-    from demiflow.execution.journal import dataflow_operator_observations as observations
-
-    # The exact M15 provider is not merged in this component tree. This strict
-    # boundary spy checks the agreed signature; the real driver performs all
-    # work/epoch checks, aggregation and original telemetry calls below.
-    calls = []
-
-    def counters(metrics, *, track_input_progress=False):
-        calls.append(track_input_progress)
-        expected = {'rows_output', 'rows_input'} if track_input_progress else {'rows_output'}
-        if set(metrics) != expected or any(type(v) is not int or not 0 <= v < 2**63
-                                          for v in metrics.values()):
-            raise DataflowError('INVALID_CONTRACT', 'sealed counter shape')
-        return dict(metrics)
-
-    monkeypatch.setattr(observations, 'validated_node_counters', counters)
+@pytest.mark.parametrize('unavailable', [False, True])
+def test_progress_uses_sealed_counter_shape_and_aggregates_original_chunks(tracking, unavailable):
+    # The real M15 sealed validator and graph observer consume every event.
     execution = object.__new__(driver.DataflowExecution)
     stage = SimpleNamespace(occurrences=('source', 'map'))
     endpoint = SimpleNamespace(_assignment=SimpleNamespace(stages=(stage,), track_input_progress=tracking))
@@ -132,7 +173,12 @@ def test_progress_uses_sealed_counter_shape_and_aggregates_original_chunks(monke
     execution._node_metrics = {}
     execution._chunk_metric_origins = {}
     execution._graph_finished = {}
-    execution._report_keys = {}
+    reports = []
+    execution._report_keys = {'source': 'source', 'map': 'map'}
+    execution._checked = SimpleNamespace(progress=lambda key, **values: reports.append((key, values)),
+        flush_observations=lambda: None)
+    execution._unavailable_node_metric_bases = ({(occ, part)
+        for occ in stage.occurrences for part in ('p0', 'p1')} if unavailable else set())
     execution._driver_diagnostics = None
     execution._bounds = SimpleNamespace(max_control_bytes=1 << 20)
     execution._graph = SimpleNamespace(sources=('source',), nodes=tuple(
@@ -161,15 +207,18 @@ def test_progress_uses_sealed_counter_shape_and_aggregates_original_chunks(monke
                     observe(partition + str(ordinal), ordinal + 1, partition, occurrence, count)
     assert execution._checkpoint_frontiers() == (34, {'map': 34})
     assert len(execution._graph_finished) == 4
-    assert all(value is tracking for value in calls)
+    assert all(('rows_output' in values) is not unavailable for _, values in reports)
+    assert all(('rows_input' in values) is tracking for _, values in reports)
+    assert bool(execution._unavailable_node_metric_bases) is unavailable
     assert execution._node_metrics[('map', 'p0')] == {
         'rows_input': 14 if tracking else None, 'rows_output': 10}
 
     # The old permissive rows_input=None wire shape cannot enter a deployment
     # that declared output-only counters; missing input fails a tracking one.
     bad = {'rows_output': 1} if tracking else {'rows_input': None, 'rows_output': 1}
-    with pytest.raises(DataflowError, match='sealed counter shape'):
+    with pytest.raises(DataflowError) as malformed:
         observe('bad', 1, 'p0', 'map', 1, override=bad)
+    assert malformed.value.code == 'INVALID_CONTRACT'
     with pytest.raises(DataflowError, match='backwards'):
         observe('p01', 2, 'p0', 'map', 6)
     with pytest.raises(DataflowError, match='int63'):
@@ -188,14 +237,43 @@ def test_restored_metric_and_credit_frontiers_stay_on_original_control_hold():
     before = residency.retained_bytes()
     rows = {'work': {('occurrence', 'partition'): 19}}
     window = {'work': ('original-cut', {'channel': 2})}
-    residency.reserve_retained((rows, window))
+    unavailable = {('occurrence', 'partition')}
+    residency.reserve_retained((rows, window, unavailable))
     execution._restored_chunk_metric_rows = rows
     execution._restored_window_frontiers = window
+    execution._unavailable_node_metric_bases = unavailable
     assert residency.retained_bytes() > before
     assert residency._retained.size >= residency._base + residency.retained_bytes()
     residency.close()
-    assert not rows and not window
+    assert not rows and not window and not unavailable
     assert budget.usage()['control'] == 0
+
+
+def test_graph_result_keeps_missing_and_unknown_historical_counts_unavailable():
+    """The original 15/12 projections receive only a proved complete live base."""
+    from demiflow.execution.contracts.dataflow_codec import compute_participant_id
+
+    execution = object.__new__(driver.DataflowExecution)
+    stage = SimpleNamespace(stage_id='stage', occurrences=('node',), partitions=('p0', 'p1', 'p2'))
+    execution._physical = SimpleNamespace(stages=(stage,), plan_id='plan')
+    config = {'graph_observe': True, 'graph_result': {'ancestor': 'node', 'targets': {
+        part: {'occurrence_id': 'node', 'partition_id': part} for part in stage.partitions}}}
+    execution._graph = SimpleNamespace(dag_id='dag', nodes=(SimpleNamespace(
+        occurrence_id='node', kernel=SimpleNamespace(configuration=config)),))
+    execution._node_metrics = {('node', 'p0'): {'rows_output': 5}, ('node', 'p1'): {'rows_output': 8}}
+    execution._unavailable_node_metric_bases = {('node', 'p0')}
+    execution._graph_finished = {('node', part): 1 for part in stage.partitions}
+    execution._restore_image = SimpleNamespace(schema='demiflow.dataflow_recovery_image.v7',
+        cut=SimpleNamespace(final=True), completed_work={part: part for part in stage.partitions},
+        contributions=tuple(SimpleNamespace(participant_id=compute_participant_id('stage', part),
+            work_id=part, chunk=None, completion_ref=part) for part in stage.partitions))
+    execution._request = SimpleNamespace(action=SimpleNamespace(replaying=False, action_id='action',
+        context=SimpleNamespace(journal=SimpleNamespace(execution_commits=lambda action: ()))))
+    execution._store, execution._bounds = None, None
+    execution._observed_worker_count = 1
+    result = execution.graph_result(SimpleNamespace(result_ref=None))
+    assert result['egress_rows'] is None
+    assert result['target_rows'] == {'p0': None, 'p1': 8, 'p2': None}
 
 
 def _completed_whole_fixture():
@@ -463,6 +541,42 @@ def test_business_error_keeps_nested_cleanup_failures():
     driver._retain_cleanup_error(business, cleanup)
     assert any('first-owner' in note for note in business.__notes__)
     assert any('second-owner' in note for note in business.__notes__)
+
+
+def test_worker_failure_survives_model_stop_and_publication_cleanup():
+    from demiflow.execution.contracts.dataflow_failures import failure_payload
+    from demiflow.execution.contracts.control_errors import COOPERATIVE_FAILURE_STOP_REASON
+
+    execution = object.__new__(driver.DataflowExecution)
+    execution._endpoints = {'allocation': object()}
+    execution._scheduler = SimpleNamespace(leases={'allocation': object()})
+    execution._publication_future, execution._completed_save = object(), None
+    attempts = []
+
+    def stop(reason):
+        attempts.append(('stop', reason))
+        raise OSError('model-stop-failed')
+
+    def drain():
+        attempts.append(('publication', None))
+        execution._publication_future = None
+        failure = RuntimeError('publication-cleanup-failed')
+        failure.add_note('original writer cleanup retained')
+        raise failure
+
+    execution._services = SimpleNamespace(journal_service=SimpleNamespace(stop_model_admission=stop))
+    execution._drain_publication = drain
+    event = SimpleNamespace(kind='failure', allocation_id='allocation',
+        payload=failure_payload(ValueError('original worker failure')))
+    execution._pump_once = lambda **kwargs: execution._handle_event(event)
+    with pytest.raises(ValueError, match='original worker failure') as caught:
+        execution.pump(deadline_ms=1)
+    assert execution._failure is caught.value and execution._state == 'failed'
+    assert attempts == [('stop', COOPERATIVE_FAILURE_STOP_REASON), ('publication', None)]
+    assert execution._publication_future is None
+    assert any('model-stop-failed' in note for note in caught.value.__notes__)
+    assert any('publication-cleanup-failed' in note for note in caught.value.__notes__)
+    assert 'original writer cleanup retained' in caught.value.__notes__
 
 
 def _whole_driver(stages, exchanges=()):

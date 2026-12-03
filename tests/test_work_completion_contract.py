@@ -409,6 +409,7 @@ def test_whole_final_requires_authenticated_work_completion_and_prepared_fault_r
             driver._bounds, driver._physical, driver._state = physical.bounds, physical, 'failed'
             driver._store, driver._checkpoint = env.store, coord
             driver._channels = driver._acquisition = driver._publication_future = None
+            driver._completed_save = None
             driver._graph_write = None
             driver._chunk_domains = {}
             driver._endpoints, driver._current_worker_observations = {}, {}

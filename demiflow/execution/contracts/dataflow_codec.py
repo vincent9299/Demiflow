@@ -1315,11 +1315,15 @@ def _cross_workerevent(p):
             _validate_field(occurrence, _OS if p['kind'] == 'execution_share_return' else _S,
                             'WorkerEvent.control_occurrence')
     elif p['kind'] in JOURNAL_EVENT_KINDS:
-        if type(p['payload']) is not dict or 'operation_id' not in p['payload']:
-            raise _err('Worker journal RPC requires an inline inner operation ID')
-        _validate_field(p['payload']['operation_id'], _I, 'WorkerEvent.inner_operation_id')
+        if p['schema'] == 'demiflow.dataflow_event.v4':
+            if type(p['payload']) is not dict or 'operation_id' not in p['payload']:
+                raise _err('Worker journal RPC requires an inline inner operation ID')
+            _validate_field(p['payload']['operation_id'], _I, 'WorkerEvent.inner_operation_id')
         if p['kind'] == 'artifact':
-            _validate_payload(p['payload'], 'ArtifactCommand')
+            if p['schema'] == 'demiflow.dataflow_event.v4':
+                _validate_payload(p['payload'], 'ArtifactCommand')
+            else:
+                decode_artifact_command(p['payload'])
     if p["kind"] == "work_started":
         payload = p["payload"]
         if (p["schema"] != "demiflow.dataflow_event.v4" or type(payload) is not dict

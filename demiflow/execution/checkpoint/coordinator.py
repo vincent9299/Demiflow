@@ -107,12 +107,14 @@ def checkpoint_storage_bound(graph, stages, *, bounds, exchanges=(), residency=N
         # publication follows those savers, but using their sum is safe for
         # both phases and includes atomic RecoveryImage/native-carrier copies.
         staging = len(members) * staging_growth_step(bounds.max_spill_bytes)
-        # Prefix completions already own their durable bodies. Adoption only
-        # writes the original bind_completion_channels wrappers, whose total
-        # per work is enforced by one shared metadata limit, plus a staging
-        # extent while that synchronous original writer is active.
+        # Prefix completions already own their durable bodies. Adoption writes
+        # both the cut-bound channel wrappers and the local v4 wrapper of the
+        # original natural boundary. The two writers enforce separate limits;
+        # their simultaneous durable bytes must both fit the same original P.
         prefix = [stage for stage in stages if stage.stage_id not in works]
-        completion_wrappers = sum(len(stage.partitions) for stage in prefix) * min(bounds.max_control_bytes, bounds.max_state_bytes)
+        channel_wrapper = min(bounds.max_control_bytes, bounds.max_state_bytes)
+        local_wrapper = min(channel_wrapper, MAX_DOCUMENT_BYTES)
+        completion_wrappers = sum(len(stage.partitions) for stage in prefix) * (channel_wrapper + local_wrapper)
         if prefix:
             staging += staging_growth_step(bounds.max_spill_bytes)
         total = (states + local + channels + gaps + publication + completion_wrappers
@@ -1535,13 +1537,15 @@ class DataflowCheckpointCoordinator:
                 local_ref = None
                 if complete_boundary:
                     from demiflow.execution.exchange.local_capture import bind_completed_boundary
-                    if pending.storage_key is None:
-                        raise DataflowError('FENCED', 'Completed boundary requires the original candidate storage purpose')
-                    if pending.publication_store is None:
+                    if pending.storage_key is not None and pending.publication_store is None:
                         pending.publication_store = self._store.for_checkpoint(pending.storage_key)
+                    # Ordinary synchronous whole cuts already write through
+                    # the original driver store and its run admission. A local
+                    # capture candidate instead spends only its registered P.
+                    completion_store = pending.publication_store or self._store
                     local_ref, local, digest = bind_completed_boundary(value, cut=pending.request,
                         work=pending.request.work_specs[value.work_id], graph=self._boundary_graph(),
-                        physical=self._physical, store=pending.publication_store, bounds=self._physical.bounds)
+                        physical=self._physical, store=completion_store, bounds=self._physical.bounds)
                     document({**{key: thaw_json(item) for key, item in pending.local_boundaries.items()},
                               value.work_id: thaw_json(local)}, self._physical.bounds.max_state_bytes)
                     old = pending.local_boundaries.get(value.work_id)
@@ -1549,7 +1553,7 @@ class DataflowCheckpointCoordinator:
                         raise DataflowError('FENCED', 'Completed boundary changed its original saved facts')
                     pending.local_boundaries[value.work_id], pending.boundary_digests[value.work_id] = local, digest
                 channels = bind_completion_channels(value, cut=pending.request, physical=self._physical,
-                    store=pending.publication_store if complete_boundary else self._store, bounds=self._physical.bounds)
+                    store=completion_store if complete_boundary else self._store, bounds=self._physical.bounds)
                 contribution = CutContribution(cut_id=cut_id, participant_id=value.participant_id,
                     boot_id=value.boot_id, sources=value.sources, operator_states=value.operator_states,
                     channels={key: artifact_json(ref) for key, ref in channels.items()},
@@ -1861,8 +1865,10 @@ class DataflowCheckpointCoordinator:
                             source_vector, confirmed, model_bindings, pending.residency))
                     self._validate_whole_residency(image, pending.residency, recovering=False)
                     self._verify_whole_material(image)
-                    if (boundary_proof is not None
-                            and any(c.role == 'business' for c in pending.captures.values())):
+                    # Already completed members own no live Worker capture
+                    # handle. Only an authenticated captured event requires a
+                    # Worker receipt; driver save completion is a separate fact.
+                    if boundary_proof is not None and pending.captured_events:
                         if preflight_receipts is None:
                             raise DataflowError('INVALID_CONTRACT',
                                 'Live capture publication requires original full receipt preflight')
@@ -2320,9 +2326,11 @@ class DataflowCheckpointCoordinator:
         if carrier['attempt'] >= context.attempt or not cut.work_assignments:
             return
         resources = RunResourceState(context.journal)
+        # The verified ACK preserves the original work/boot assignment even
+        # after normal worker-binding cleanup. This immutable birth is checked
+        # against the separate physical exit receipt, never substituted for it.
         if not all(resources.confirmed_work_exit(run_id=carrier['run_id'], fence=carrier['fence'],
-                allocation_id=allocation, boot_id=boot, registered_boot=context.journal.prior_worker_boot(
-                    allocation_id=allocation, fence=carrier['fence']))
+                allocation_id=allocation, boot_id=boot, registered_boot=boot)
                 for allocation, boot, _ in set(cut.work_assignments.values())):
             return
         for ref in (*image.material_roots, *image.evidence_refs):
