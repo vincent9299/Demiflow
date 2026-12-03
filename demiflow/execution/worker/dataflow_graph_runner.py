@@ -181,6 +181,77 @@ class _DeliveryContinuation:
         self.closed = True
 
 
+class _KernelContinuation:
+    """One original poll/finish iterator, context and reservation until exit."""
+    def __init__(self, runner, occurrence, kernel, *, port=None, edge_id=None, allow_batch=True, reservation=None):
+        self.runner, self.occurrence, self.kernel = runner, occurrence, kernel
+        self.binding, self.context = runner._work_binding, copy_context()
+        self.port, self.allow_batch, self.reservation = port, allow_batch, reservation
+        self.edge_id = edge_id
+        self.ordinal = kernel._batch_ordinal
+        self.results = self.record = None
+        self.record_bytes = 0
+        # This is the original list, not a copy or a replacement input queue.
+        # A synchronous batch invocation removes it from kernel._batch while
+        # its suspended invocation still owns those same Records.
+        self.inputs = kernel._batch
+        self.input_bytes = runner._peer.pending_record_bytes(self.inputs) if self.inputs else 0
+        self.done = self.closed = False
+        self.finish_requested = self.inputs_requested = False
+        self.iterator = self._iterate()
+
+    @property
+    def retained_bytes(self):
+        if self.closed:
+            return 0
+        transferred = self.input_bytes if self.kernel._batch is not self.inputs else 0
+        return 4096 + transferred + self.record_bytes
+
+    def _iterate(self):
+        from .checkpoint_window import growth_scope
+        with growth_scope(self.reservation):
+            self.results = (self.kernel.poll(allow_batch=self.allow_batch) if self.port is None
+                else self.runner._business_results(self.occurrence, self.kernel,
+                    self.kernel.finish(self.port, wait_for_calls=False)))
+            for record in self.results:
+                self.record = record
+                self.record_bytes = self.runner._peer.pending_record_bytes((record,))
+                self.runner._output(self.occurrence, record)
+                yield 1
+                self.record = None
+                self.record_bytes = 0
+                if self.finish_requested or self.inputs_requested:
+                    return
+
+    def close(self):
+        if self.closed:
+            return
+        failures = []
+        for name in ('iterator', 'results'):
+            root = getattr(self, name)
+            if root is not None:
+                try:
+                    close = getattr(root, 'close', None)
+                    if close is not None:
+                        self.context.run(close)
+                except BaseException as error:
+                    failures.append(error)
+                else:
+                    setattr(self, name, None)
+        if len(failures) == 1:
+            raise failures[0]
+        if failures:
+            raise BaseExceptionGroup('Original kernel iteration has not closed', failures)
+        if self.reservation is not None:
+            if self.port is None and self.kernel._batch_ordinal == self.ordinal:
+                self.runner._checkpoint_window.undo_empty(self.reservation)
+            else:
+                self.reservation.release()
+        self.reservation = self.context = self.runner = self.kernel = self.inputs = self.record = None
+        self.record_bytes = self.input_bytes = 0
+        self.closed = True
+
+
 class WorkerGraphRunner:
     _fixed_key_exclusion = None
     _join_probe = None
@@ -385,6 +456,7 @@ class WorkerGraphRunner:
         self._peer = executor._peer
         self._read_batch = None
         self._active_delivery = None
+        self._active_kernel = None
         self._frame_metadata_bytes = None
         self._terminal_rows = 0
         self._terminal_bytes = 0
@@ -975,6 +1047,7 @@ class WorkerGraphRunner:
                     or self._sealed_cut is not None or self._inputs_sealed or self._cut_controls
                     or self.e._cancel_event.is_set() or self._queue or self._replaying_checkpoint
                     or getattr(self, '_active_delivery', None) is not None
+                    or getattr(self, '_active_kernel', None) is not None
                     or self._direct_context is None
                     or (payload.get('work_id'), payload.get('assignment_epoch')) != (work.work_id, epoch)
                     or not self._step_lock.acquire(blocking=False)):
@@ -1451,6 +1524,7 @@ class WorkerGraphRunner:
         try:
             if (self._active_finishes or getattr(self, '_delivery_blocks', None)
                     or getattr(self, '_active_delivery', None) is not None
+                    or getattr(self, '_active_kernel', None) is not None
                     or any(kernel.physical_calls_pending for kernel in self.e._kernels.values())):
                 return False
             self._suspend_storage_readers()
@@ -1475,13 +1549,10 @@ class WorkerGraphRunner:
                 continue
             if processed >= max_records or time.monotonic() >= deadline:
                 break
-            previous = self._enter_node(occurrence)
-            try:
-                for record in kernel.poll(allow_batch=False):
-                    self._output(occurrence, record)
-                    processed += 1
-            finally:
-                self._leave_node(previous)
+            self._start_kernel(occurrence, kernel, allow_batch=False)
+            processed += self._advance_kernel(max_records=max_records-processed, deadline=deadline)
+            if self._active_kernel is not None:
+                return WorkerStep(processed, not bool(processed), False, ())
         # Existing finite folds may own a read stream across yields. Continue
         # only these admitted iterators; do not start another fold/input read.
         if self._active_finishes and processed < max_records and time.monotonic() < deadline:
@@ -1490,6 +1561,7 @@ class WorkerGraphRunner:
         self._flush_delivery_blocks(reason='pause')
         if (not self._active_finishes and self._read_batch is None
                 and getattr(self, '_active_delivery', None) is None
+                and getattr(self, '_active_kernel', None) is None
                 and not any(kernel.physical_calls_pending for kernel in self.e._kernels.values())):
             self._suspend_storage_readers()
             self._storage_pause_candidate = True
@@ -1561,7 +1633,8 @@ class WorkerGraphRunner:
         return result
 
     def _step_ready(self):
-        if getattr(self, '_active_delivery', None) is not None:
+        if (getattr(self, '_active_delivery', None) is not None
+                or getattr(self, '_active_kernel', None) is not None):
             return self.step(max_records=1, deadline_ms=50).processed
         commands = self._ready_peer_commands()
         if len(commands) < 2:
@@ -1584,8 +1657,12 @@ class WorkerGraphRunner:
                     if not self._queue or self._queue[0] is not command:
                         break  # A priority close/satisfy command must run first.
                 before = self._read_batch[2]
-                processed += self.step(max_records=1, deadline_ms=50).processed
-                if getattr(self, '_active_delivery', None) is not None:
+                remaining_ms = int((deadline - time.monotonic()) * 1000)
+                if remaining_ms <= 0:
+                    break
+                processed += self.step(max_records=1, deadline_ms=remaining_ms).processed
+                if (getattr(self, '_active_delivery', None) is not None
+                        or getattr(self, '_active_kernel', None) is not None):
                     break
                 if self._read_batch is None or self._read_batch[2] == before:
                     break  # Control arrived between the head check and dequeue.
@@ -1789,6 +1866,9 @@ class WorkerGraphRunner:
             raise DataflowError('INVALID_CONTRACT', 'step budgets must be positive')
         deadline = time.monotonic() + deadline_ms / 1000
         processed = 0
+        if getattr(self, '_active_kernel', None) is not None:
+            processed = self._advance_kernel(max_records=max_records, deadline=deadline)
+            return WorkerStep(processed, not bool(processed), False, ())
         if getattr(self, '_active_delivery', None) is not None:
             processed = self._advance_delivery(max_records=max_records, deadline=deadline)
             return WorkerStep(processed, not bool(processed), False, ())
@@ -1846,9 +1926,7 @@ class WorkerGraphRunner:
                 if occurrence in self._finished or occurrence in getattr(self, '_stopping_nodes', ()):
                     continue
                 from demiflow.execution.operator_bindings.checkpoint import checkpoint_batch_rows
-                from demiflow.execution.worker.checkpoint_window import growth_scope
                 reservation, allow_batch = None, True
-                ordinal = kernel._batch_ordinal
                 if (self._checkpoint_window is not None and kernel._batch
                         and checkpoint_batch_rows(kernel.spec) is not None):
                     # Timer/replay flushes enter between input callbacks. They
@@ -1858,19 +1936,10 @@ class WorkerGraphRunner:
                         reservation = self._reserve_checkpoint_entry(
                             (occurrence, kernel.spec.inputs[0].name), finishing=True)
                     allow_batch = reservation is not None
-                previous = self._enter_node(occurrence)
-                try:
-                    with growth_scope(reservation):
-                        for record in kernel.poll(allow_batch=allow_batch):
-                            self._output(occurrence, record)
-                            processed += 1
-                finally:
-                    self._leave_node(previous)
-                    if reservation is not None:
-                        if kernel._batch_ordinal == ordinal:
-                            self._checkpoint_window.undo_empty(reservation)
-                        else:
-                            reservation.release()
+                self._start_kernel(occurrence, kernel, allow_batch=allow_batch, reservation=reservation)
+                processed += self._advance_kernel(max_records=max_records-processed, deadline=deadline)
+                if self._active_kernel is not None:
+                    return WorkerStep(processed, not bool(processed), False, ())
         # Material admission is independent of business admission. At most one
         # original queued block is adopted per step, with no callback/frontier
         # advancement. This lets a fixed gap save complete while UDF admission
@@ -2092,7 +2161,8 @@ class WorkerGraphRunner:
         return WorkerStep(processed=processed, blocked=not bool(processed), end_of_input=done, events=())
 
     def _whole_drained(self):
-        if getattr(self, '_delivery_blocks', None) or getattr(self, '_active_delivery', None) is not None:
+        if (getattr(self, '_delivery_blocks', None) or getattr(self, '_active_delivery', None) is not None
+                or getattr(self, '_active_kernel', None) is not None):
             return False
         if self._work_binding is not None and self._work_binding[0].chunk is not None:
             return (not self.e._cancel_event.is_set() and self._finite_input.chunk_eof
@@ -2413,6 +2483,11 @@ class WorkerGraphRunner:
                 retained += delivery.retained_bytes
                 if delivery.record is not None and any(value is delivery.record for value in args):
                     retained -= delivery.record_bytes
+            continuation = getattr(self, '_active_kernel', None)
+            if continuation is not None:
+                retained += continuation.retained_bytes
+                if continuation.record is not None and any(value is continuation.record for value in args):
+                    retained -= continuation.record_bytes
             retained += getattr(self, '_arrow_output_metadata_bytes', 0)
             arrow_records = getattr(self, '_arrow_output_records', ())
             if arrow_records:
@@ -3026,6 +3101,55 @@ class WorkerGraphRunner:
         self._active_input_values = (command,)
         self._frame_metadata_bytes = None
 
+    def _start_kernel(self, occurrence, kernel, *, port=None, edge_id=None, allow_batch=True, reservation=None):
+        if getattr(self, '_active_kernel', None) is not None:
+            raise DataflowError('CAPACITY_PENDING', 'Original kernel iterator is still active')
+        from demiflow.execution.contracts.record_codec import admit_workspace
+        try:
+            self._frame_call(admit_workspace, 4096, self.bounds)
+            self._active_kernel = _KernelContinuation(self, occurrence, kernel, port=port,
+                edge_id=edge_id, allow_batch=allow_batch, reservation=reservation)
+        except BaseException:
+            if reservation is not None:
+                self._checkpoint_window.undo_empty(reservation)
+            raise
+
+    def _advance_kernel(self, *, max_records, deadline):
+        owner = self._active_kernel
+        if self._work_binding != owner.binding or self.e._work_binding != owner.binding:
+            raise DataflowError('FENCED', 'Kernel continuation lost its original work binding')
+        previous = self._enter_node(owner.occurrence)
+        processed = 0
+        try:
+            while not owner.done and processed < max_records and time.monotonic() < deadline:
+                self.services.check_stop()
+                try:
+                    processed += owner.context.run(next, owner.iterator)
+                except StopIteration:
+                    owner.done = True
+                    if owner.edge_id is not None:
+                        processed += 1  # The original port EOI also uses this quantum.
+            if owner.done:
+                owner.close()
+                self._active_kernel = None
+                if owner.edge_id is not None:
+                    self._finished_ports.add(owner.edge_id)
+                if owner.finish_requested:
+                    self._finish_node(owner.occurrence)
+                if owner.inputs_requested:
+                    self._close_inputs(owner.occurrence)
+            return processed
+        except BaseException as primary:
+            try:
+                owner.close()
+            except BaseException as cleanup:
+                primary.add_note(f'Original kernel iteration cleanup remains pending: {cleanup!r}')
+            else:
+                self._active_kernel = None
+            raise
+        finally:
+            self._leave_node(previous)
+
     def _advance_delivery(self, *, max_records, deadline):
         owner = self._active_delivery
         if self._work_binding != owner.binding or self.e._work_binding != owner.binding:
@@ -3543,6 +3667,10 @@ class WorkerGraphRunner:
             active[1] = True
             self._frame_metadata_bytes = None
             return
+        continuation = getattr(self, '_active_kernel', None)
+        if continuation is not None and continuation.occurrence == occurrence:
+            continuation.inputs_requested = True
+            return
         # Satisfied downstream demand can stop a finite result iterator just
         # after its yield. The finished node will never be stepped again, but
         # its suspended generator still owns the real fold/native resources.
@@ -3808,17 +3936,15 @@ class WorkerGraphRunner:
                             reservation = self._reserve_checkpoint_entry((occurrence, edge.input_port), finishing=True)
                             if reservation is None:
                                 continue
-                        from demiflow.execution.worker.checkpoint_window import growth_scope
-                        previous = self._enter_node(occurrence)
-                        try:
-                            with growth_scope(reservation):
-                                for out in self._business_results(occurrence, kernel,
-                                        kernel.finish(edge.input_port, wait_for_calls=False)):
-                                    self._output(occurrence, out)
-                        finally:
-                            self._leave_node(previous)
-                            if reservation is not None:
-                                reservation.release()
+                        self._start_kernel(occurrence, kernel, port=edge.input_port,
+                            edge_id=edge.edge_id, reservation=reservation)
+                        processed += self._advance_kernel(max_records=max_records-processed, deadline=deadline)
+                        advanced = True
+                        if self._active_kernel is not None or processed >= max_records or time.monotonic() >= deadline:
+                            return processed
+                        if kernel.pending_calls:
+                            break
+                        continue
                     self._finished_ports.add(edge.edge_id)
                     processed += 1
                     advanced = True
@@ -3857,6 +3983,10 @@ class WorkerGraphRunner:
         if active is not None:
             active[0] = True
             self._frame_metadata_bytes = None
+            return
+        continuation = getattr(self, '_active_kernel', None)
+        if continuation is not None and continuation.occurrence == occurrence:
+            continuation.finish_requested = True
             return
         if occurrence in self._finished:
             return
@@ -4178,6 +4308,10 @@ class WorkerGraphRunner:
                 return False
             return True
 
+        continuation = getattr(self, '_active_kernel', None)
+        if continuation is not None and close(continuation):
+            self._active_kernel = None
+
         delivery = getattr(self, '_active_delivery', None)
         if delivery is not None and close(delivery):
             self._active_delivery = None
@@ -4197,7 +4331,8 @@ class WorkerGraphRunner:
                 setattr(self, name, None)
         if self._join_probe is not None and close(self._join_probe[3]):
             self._join_probe_values = self._join_probe = None
-        if not self._active_finishes and getattr(self, '_active_delivery', None) is None:
+        if (not self._active_finishes and getattr(self, '_active_delivery', None) is None
+                and getattr(self, '_active_kernel', None) is None):
             for name in ('_chunk_output', '_delivery_blocks'):
                 owner = getattr(self, name, None)
                 if owner is not None and close(owner):
@@ -4220,6 +4355,7 @@ class WorkerGraphRunner:
             failures.append(error)
         terminal = getattr(self, '_terminal_blocks', None)
         if (not self._active_finishes and getattr(self, '_active_delivery', None) is None
+                and getattr(self, '_active_kernel', None) is None
                 and not getattr(self, '_terminal_cleanup_closed', False)
                 and terminal is not None and close(terminal)):
             # Finite stream cleanup may still query this original terminal's
