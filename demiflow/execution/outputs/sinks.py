@@ -15,6 +15,21 @@ from demiflow.execution.contracts.dataflow_codec import _COMBINED_SCHEMA, _PUBLI
 _DURABLE_METHODS = ("prepare", "commit", "inspect", "abort")
 
 
+def write_external_content_declarations(spec: KernelSpec):
+    """Project sealed material-target stores without constructing a target.
+
+    14 uses this during ordinary preparation; 15 uses the same projection when
+    authenticating the original scope. Domain paths and provider declarations
+    belong to the approved target adapter, not the common write machinery.
+    """
+    if type(spec) is not KernelSpec:
+        raise DataflowError('INVALID_CONTRACT', 'Write declaration requires its sealed KernelSpec')
+    if spec.kind != 'WriteOp' or spec.configuration.get('target_kind') != 'material_batch':
+        return ()
+    from demiflow.collect.document_library_target import external_content_declarations
+    return external_content_declarations(spec.configuration.get('target'))
+
+
 def describe_sink_program(target, *, describe_code):
     """Project the existing seal identity without constructing a target adapter.
 
