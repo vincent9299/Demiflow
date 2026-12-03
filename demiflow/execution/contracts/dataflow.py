@@ -2147,7 +2147,7 @@ class WorkerEvent:
     assignment_epoch: int | None = None
 
     def __post_init__(self):
-        if self.schema in ("demiflow.dataflow_event.v4", "demiflow.dataflow_event.v5"):
+        if self.schema in ("demiflow.dataflow_event.v4", "demiflow.dataflow_event.v5", "demiflow.dataflow_event.v6"):
             _sha256(self.work_id, "WorkerEvent.work_id")
             _int(self.assignment_epoch, "WorkerEvent.assignment_epoch", minimum=1, maximum=CONTROL_INT_MAX)
         elif (self.schema != "demiflow.dataflow_event.v3" or self.work_id is not None
@@ -2155,7 +2155,8 @@ class WorkerEvent:
             raise _err("WorkerEvent work identity differs from its schema")
         from .chunk_control import CHUNK_EVENT_SCHEMA, CHUNK_EVENT_KINDS, validate_chunk_event_shape
         _enum(self.kind, "WorkerEvent.kind",
-              CHUNK_EVENT_KINDS if self.schema == CHUNK_EVENT_SCHEMA else _EVENT_KINDS)
+              {'checkpoint_completed'} if self.schema == 'demiflow.dataflow_event.v6'
+              else CHUNK_EVENT_KINDS if self.schema == CHUNK_EVENT_SCHEMA else _EVENT_KINDS)
         _sha256(self.operation_id, "WorkerEvent.operation_id")
         _ident(self.run_id, "WorkerEvent.run_id")
         _int(self.attempt, "WorkerEvent.attempt", maximum=CONTROL_INT_MAX)
@@ -2169,7 +2170,7 @@ class WorkerEvent:
         _exactly_one(self.payload_ref, self.payload, "WorkerEvent payload")
         from .checkpoint_control import validate_checkpoint_event_shape
         validate_checkpoint_event_shape(self.kind, self.payload, work_id=self.work_id,
-                                        assignment_epoch=self.assignment_epoch)
+                                        assignment_epoch=self.assignment_epoch, event_schema=self.schema)
         from .checkpoint_storage_control import validate_checkpoint_storage_event_shape
         validate_checkpoint_storage_event_shape(self.kind, self.payload)
         if self.payload is not None:

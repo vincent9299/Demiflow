@@ -887,3 +887,36 @@ def test_chunk_representation_uses_original_union_and_mode_without_new_byte_auth
         partitions=(logical_work.partition_id,), occurrences=memory.occurrences)
     assert validate_chunk_work(logical_work, action_id='action-1', plan_revision=0,
         stages=(stage,), splits=(), policies={memory.domain_id: memory}, bounds=original_bounds) is memory
+
+
+def test_memory_completed_capture_has_explicit_version_and_original_digest_only(monkeypatch):
+    from demiflow.execution.contracts.checkpoint_control import decode_checkpoint_completed
+    payload = dict(cut_id='a' * 64, capture_id='b' * 64, completion_digest='c' * 64)
+    event = make('WorkerEvent', schema='demiflow.dataflow_event.v6', kind='checkpoint_completed',
+        work_id='d' * 64, assignment_epoch=2, payload_ref=None, payload=payload)
+    assert decode_checkpoint_completed(event, bounds=bounds()) == payload['completion_digest']
+    raw = wire.encode_wire(event, type_name='WorkerEvent', bounds=bounds())
+    frame = json.loads(raw)
+    assert frame['schema'] == 'demiflow.runtime_wire.v8'
+    assert wire.decode_wire(raw, type_name='WorkerEvent', bounds=bounds()) == event
+    for malformed in (None, False, [], 'payload'):
+        with pytest.raises(d.DataflowError, match='payload must be a closed object'):
+            wire.decode_wire_document(dict(frame, payload=malformed), type_name='WorkerEvent', bounds=bounds())
+    for older in ('demiflow.runtime_wire.v7', 'demiflow.runtime_wire.v6', 'demiflow.runtime_wire.v5'):
+        with pytest.raises(d.DataflowError):
+            wire.decode_wire_document(dict(frame, schema=older), type_name='WorkerEvent', bounds=bounds())
+    for changes in (dict(schema='demiflow.dataflow_event.v4'), dict(kind='checkpoint_saved'),
+                    dict(work_id=None), dict(assignment_epoch=0), dict(payload=dict(payload, completion_ref={})),
+                    dict(payload=dict(payload, completion_digest='not-a-digest'))):
+        with pytest.raises(d.DataflowError):
+            replace(event, **changes)
+    old_ref = make('ArtifactRef', media_type=d.WORK_COMPLETION_MEDIA)
+    old = replace(event, schema='demiflow.dataflow_event.v4',
+        payload=dict(cut_id=payload['cut_id'], capture_id=payload['capture_id'],
+                     completion_ref=wire.artifact_reference_fields(old_ref)))
+    assert decode_checkpoint_completed(old, bounds=bounds()) == old_ref
+    assert json.loads(wire.encode_wire(old, type_name='WorkerEvent', bounds=bounds()))['schema'] == 'demiflow.runtime_wire.v5'
+    def no_construct(*args, **kwargs):
+        raise AssertionError('validation reconstructed a completion or event')
+    monkeypatch.setattr(wire, '_construct_payload', no_construct)
+    wire.validate_dataflow_record(frame['payload'], type_name='WorkerEvent', bounds=bounds())

@@ -17,12 +17,16 @@ from .local_boundary import (
 
 from .checkpoint_kinds import CHECKPOINT_EVENTS
 
+MEMORY_COMPLETED_EVENT_SCHEMA = 'demiflow.dataflow_event.v6'
 
-def validate_checkpoint_event_shape(kind, payload, *, work_id, assignment_epoch):
+
+def validate_checkpoint_event_shape(kind, payload, *, work_id, assignment_epoch, event_schema=None):
     """Cheap closed-shape validation shared by the DTO and its wire codec.
 
     Full nested validation additionally needs the original runtime bounds.
     """
+    if event_schema == MEMORY_COMPLETED_EVENT_SCHEMA and kind != 'checkpoint_completed':
+        raise DataflowError('INVALID_CONTRACT', 'Memory completion schema only carries its completion outcome')
     if kind == 'checkpoint_pressure':
         _digest(work_id)
         _uint(assignment_epoch, positive=True)
@@ -36,6 +40,12 @@ def validate_checkpoint_event_shape(kind, payload, *, work_id, assignment_epoch)
     _digest(work_id)
     _uint(assignment_epoch, positive=True)
     if kind == 'checkpoint_completed':
+        if event_schema == MEMORY_COMPLETED_EVENT_SCHEMA:
+            if not isinstance(payload, Mapping) or set(payload) != {'cut_id', 'capture_id', 'completion_digest'}:
+                raise DataflowError('INVALID_CONTRACT', 'Memory completed capture requires its original completion digest')
+            for name in ('cut_id', 'capture_id', 'completion_digest'):
+                _digest(payload[name])
+            return
         if not isinstance(payload, Mapping) or set(payload) != {'cut_id', 'capture_id', 'completion_ref'}:
             raise DataflowError('INVALID_CONTRACT', 'Completed capture requires its original completion reference')
         _digest(payload['cut_id'])
@@ -93,12 +103,14 @@ def decode_checkpoint_captured(event, *, bounds):
 
 def _saved_payload(event, kind, bounds):
     from .dataflow import WorkerEvent
-    if (type(event) is not WorkerEvent or event.schema != 'demiflow.dataflow_event.v4'
+    allowed = (('demiflow.dataflow_event.v4', MEMORY_COMPLETED_EVENT_SCHEMA)
+               if kind == 'checkpoint_completed' else ('demiflow.dataflow_event.v4',))
+    if (type(event) is not WorkerEvent or event.schema not in allowed
             or event.kind != kind or event.payload_ref is not None):
         raise DataflowError('INVALID_CONTRACT', 'Saved capture requires its original inline work event')
     value = _Budget(bounds, durable=False).copy(event.payload)
     validate_checkpoint_event_shape(event.kind, value, work_id=event.work_id,
-                                    assignment_epoch=event.assignment_epoch)
+                                    assignment_epoch=event.assignment_epoch, event_schema=event.schema)
     return value
 
 
@@ -139,6 +151,8 @@ def decode_checkpoint_completed(event, *, bounds):
     """
     from .dataflow_codec import artifact_reference_from_fields
     value = _saved_payload(event, 'checkpoint_completed', bounds)
+    if event.schema == MEMORY_COMPLETED_EVENT_SCHEMA:
+        return value['completion_digest']
     ref = artifact_reference_from_fields(value['completion_ref'])
     if ref.size_bytes > min(bounds.max_control_bytes, bounds.max_state_bytes):
         raise DataflowError('BUDGET_EXCEEDED', 'Completed capture reference exceeds original material bound')
