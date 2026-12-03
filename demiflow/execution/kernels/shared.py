@@ -1,5 +1,5 @@
 """Worker-local shared actor ownership authenticated by the original graph."""
-from demiflow.execution.contracts.dataflow import shared_binding
+from demiflow.execution.contracts.dataflow import PartitionWork, shared_binding
 from demiflow.execution.operator_bindings.dataflow_model_factory import operator_owner_facts, shared_operator_state
 
 
@@ -115,16 +115,22 @@ class SharedActor:
         return occurrence == self.binding['state_owner']
 
 
-def shared_actors(specs, programs, assignment, *, graph=None, work=None):
-    groups = {}
+def shared_actors(specs, programs, assignment, *, graph=None, work: PartitionWork):
+    """Bind only the explicit current work's sealed shared actor group."""
     allowed = assignment.lease.partition_ids
-    current_partition = work.partition_id if work is not None else allowed[0] if len(allowed) == 1 else None
+    if (type(work) is not PartitionWork or work.partition_id not in allowed
+            or work.stage_id != assignment.lease.stage_id):
+        raise DataflowError('INVALID_CONTRACT', 'Shared actors require their original work and lease')
+    stage = next((stage for stage in assignment.stages if stage.stage_id == work.stage_id), None)
+    if (stage is None or work.partition_id not in stage.partitions
+            or not set(specs) <= set(stage.occurrences)):
+        raise DataflowError('INVALID_CONTRACT', 'Shared actor specs differ from their sealed work stage')
+    groups = {}
     for occ, spec in specs.items():
         binding = shared_binding(spec.configuration, occ)
         if binding is None:
             continue
-        if (not set(binding['members']) <= set(specs) or current_partition not in allowed
-                or work is not None and work.stage_id != assignment.lease.stage_id):
+        if not set(binding['members']) <= set(specs):
             raise DataflowError('INVALID_CONTRACT', 'Shared actor group is split between worker owners')
         owner, auxiliary = operator_owner_facts(programs[occ].value)
         if spec.configuration.get('shared_auxiliary_state', False) != auxiliary:

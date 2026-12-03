@@ -11,7 +11,8 @@ from demiflow.execution.operator_bindings.work import OperatorAdapter
 
 
 def kernel_for(actor):
-    from test_runtime_v3_k import services, spec, program, InputPort, OperatorKernel
+    from test_runtime_v3_k import spec, program, InputPort, OperatorKernel
+    from test_module_09_kernel_work_binding import bound_services as services
     from dataclasses import replace
     from demiflow.execution.compiler_support.dataflow_native import operator_execution_fields
     svc = services(programs={'fn': program(actor)})

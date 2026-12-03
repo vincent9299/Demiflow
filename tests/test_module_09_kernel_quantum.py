@@ -13,7 +13,8 @@ from demiflow.execution.kernels.operator import OperatorKernel
 from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
 from demiflow.execution.worker import snapshot
 from demiflow.execution.worker.checkpoint_window import GROWTH_RESERVATION
-from test_runtime_v3_k import InputPort, program, rec, services, spec
+from test_runtime_v3_k import InputPort, program, rec, spec
+from test_module_09_kernel_work_binding import bound_services as services
 
 
 def runner_for(kernel, svc):

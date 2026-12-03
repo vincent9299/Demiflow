@@ -10,7 +10,8 @@ from demiflow.execution.contracts.recovery_contract import identity
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.kernels.operator import OperatorKernel
 from demiflow.execution.worker.dataflow_execution import DataflowWorkerExecutor
-from test_runtime_v3_k import InputPort, services, spec
+from test_runtime_v3_k import InputPort, spec
+from test_module_09_kernel_work_binding import bound_services as services
 
 
 def authenticated_contribution(kernel, ref):

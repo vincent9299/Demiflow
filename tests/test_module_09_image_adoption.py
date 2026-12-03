@@ -5,7 +5,8 @@ from demiflow.execution.contracts import state_codec
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.kernels.operator import IMAGE_MEDIA_TYPE, OperatorKernel
 from test_module_09_image_positions import full_image_kernel
-from test_runtime_v3_k import InputPort, rec, services, spec
+from test_runtime_v3_k import InputPort, rec, spec
+from test_module_09_kernel_work_binding import bound_services as services
 from test_module_09_restore_authorization import bind_original
 
 

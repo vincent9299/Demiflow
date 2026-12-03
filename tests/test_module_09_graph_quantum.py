@@ -17,7 +17,8 @@ def test_two_real_synchronous_kernels_keep_the_original_recursive_call_stack():
     from demiflow.execution.kernels.operator import OperatorKernel
     from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
     from demiflow.execution.contracts.record_codec import retained_records_bytes
-    from test_runtime_v3_k import services, spec, program
+    from test_runtime_v3_k import spec, program
+    from test_module_09_kernel_work_binding import bound_services as services
     svc = services(programs={
         'first': program(lambda row: ({'v': row['v'] + n} for n in range(3))),
         'second': program(lambda row: ({'v': row['v'] * 10 + n} for n in range(2)))})

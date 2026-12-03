@@ -1035,6 +1035,14 @@ class OperatorKernel:
                  instance_pool: OperatorInstancePool | None = None) -> None:
         if spec.kind not in KERNEL_KINDS:
             raise _err("INVALID_CONTRACT", "unknown kernel kind", kind=spec.kind)
+        from demiflow.execution.contracts.dataflow import PartitionWork
+        work = getattr(services, 'work', None)
+        if type(work) is not PartitionWork or partition_id != work.partition_id:
+            raise _err('INVALID_CONTRACT', 'Kernel requires its original bound work and partition')
+        if finite_services is not None and (
+                getattr(finite_services, 'work', None) != work
+                or getattr(finite_services, 'assignment_epoch', None) != getattr(services, 'assignment_epoch', None)):
+            raise _err('FENCED', 'Finite services differ from the kernel original work binding')
         self._spec = spec
         from demiflow.execution.operator_bindings.work import resolve_operator_adapter
         self._adapter = resolve_operator_adapter(spec)

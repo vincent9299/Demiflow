@@ -9,7 +9,8 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.kernels.operator import OperatorKernel, kernel_working_bytes
 from demiflow.execution.worker.dataflow_execution import DataflowWorkerExecutor
 from demiflow.resources.contracts import ResourceProfile
-from test_runtime_v3_k import InputPort, services, spec
+from test_runtime_v3_k import InputPort, spec
+from test_module_09_kernel_work_binding import bound_services as services
 
 
 def declaration(**config):

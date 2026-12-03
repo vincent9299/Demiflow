@@ -38,7 +38,8 @@ def test_real_input_read_cannot_grant_another_deadline_to_regions(monkeypatch):
 
 def test_original_region_generator_survives_expired_quantum_without_lost_rows(monkeypatch):
     from demiflow.execution.kernels.operator import OperatorKernel
-    from test_runtime_v3_k import InputPort, services, spec, rec
+    from test_runtime_v3_k import InputPort, spec, rec
+    from test_module_09_kernel_work_binding import bound_services as services
     now = clock(monkeypatch)
     kernel = OperatorKernel(spec('RepartitionOp', {'occurrence_id': 'c'*64},
         inputs=[InputPort('main', 'finite_complete')]),
@@ -111,7 +112,8 @@ def test_port_and_node_eoi_each_consume_the_same_record_quantum(monkeypatch):
 def test_finite_port_eoi_waits_for_every_original_output_handoff():
     import time
     from demiflow.execution.kernels.operator import OperatorKernel
-    from test_runtime_v3_k import InputPort, services, spec, rec
+    from test_runtime_v3_k import InputPort, spec, rec
+    from test_module_09_kernel_work_binding import bound_services as services
     from test_module_09_input_quantum import bind_original_handoff
     kernel = OperatorKernel(spec('RepartitionOp', {'occurrence_id': 'c'*64},
         inputs=[InputPort('main', 'finite_complete')]), services=services(), partition_id='p0')

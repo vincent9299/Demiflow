@@ -2,7 +2,8 @@
 from demiflow.execution.contracts.dataflow import PartitionWork
 
 from demiflow.execution.kernels.operator import OperatorKernel
-from test_runtime_v3_k import InputPort, rec, services, spec
+from test_runtime_v3_k import InputPort, rec, spec
+from test_module_09_kernel_work_binding import bound_services as services
 from test_module_09_image_adoption import image_of, store_image
 
 
