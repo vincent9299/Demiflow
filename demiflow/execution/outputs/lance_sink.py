@@ -614,7 +614,24 @@ class _BatchSink:
             self._marker=self.native._marker  # Original coordinator releases its atomic marker staging grant.
         else:self.native=None
 
+    def _check_context(self, context, *, preparing=False):
+        run = self.scope.context
+        if (context.run_id != run.ref.run_id or context.action_id != self.scope.action_id
+                or context.attempt != run.attempt or context.fence != run.fence):
+            raise DataflowError('FENCED', 'Batch context differs from its original scope owner')
+        fact = run.journal.execution_commit(context.commit_id)
+        if (fact is None or fact['action_id'] != self.scope.action_id
+                or context.commit_id != identity([run.ref.run_id, self.scope.action_id, fact['sequence']])
+                or self.sink_id not in fact['intent']['sinks']):
+            raise DataflowError('FENCED', 'Batch context lacks its original commit intent')
+        if self.graph_write and self.scope.declaration != self.declaration:
+            raise DataflowError('FENCED', 'Batch declaration differs from its sealed scope')
+        if preparing:
+            with run.journal.execution_guard(context.fence):
+                pass
+
     def prepare(self, blocks, context):
+        self._check_context(context, preparing=True)
         if self._material is not None:
             return self._material.prepare(blocks, context)
         result = {'native':self.native.prepare(blocks,context) if self.native else None,
@@ -624,6 +641,7 @@ class _BatchSink:
         return result
 
     def inspect(self, prepared, context):
+        self._check_context(context)
         if self._material is not None:
             return self._material.inspect(prepared, context)
         if self.graph_write:
@@ -712,6 +730,7 @@ class _BatchSink:
         return native
 
     def inspect_recorded(self, prepared, context, receipt):
+        self._check_context(context)
         if self._material is not None:
             return self._material.inspect_recorded(prepared, context, receipt)
         if self.inspect(prepared, context) != receipt:
@@ -719,6 +738,7 @@ class _BatchSink:
         return receipt
 
     def commit(self, prepared, context):
+        self._check_context(context)
         if self._material is not None:
             return self._material.commit(prepared, context)
         known = self.inspect(prepared, context)

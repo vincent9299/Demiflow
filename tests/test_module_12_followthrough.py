@@ -288,3 +288,41 @@ def test_history_projection_keeps_native_grammar_out_of_journal():
         metadata_reader=lambda *args: dict(version=2, schema_hash='schema', schema_identity='s', row_count=9),
         check_deadline=lambda value: None)
     assert result['version'] == 2 and old['schema_version'] == 'demiflow_lance_write_receipt_v1'
+
+
+def test_original_pickle_row_media_remains_readable_and_unknown_is_not_guessed():
+    import json
+    from dataclasses import asdict, replace
+    from test_runtime_v3_t import FakeStore, build_materialized
+    from demiflow.execution.outputs.dataflow_handles import StoredMaterializedHandle
+    store = FakeStore()
+    result, _, blocks = build_materialized(store, [{'id': 3}])
+    handle = StoredMaterializedHandle(result, store=store, owner='historical', bounds=bounds())
+    assert list(handle.rows()) == [{'id': 3}]
+    handle.release()
+    result, _, blocks = build_materialized(store, [{'id': 3}])
+    bad = replace(blocks[0], media_type='application/business-unknown')
+    original = json.loads(b''.join(store.read(result.result_ref, max_bytes=result.result_ref.size_bytes)))
+    original['blocks'] = [asdict(bad)]
+    raw = json.dumps(original).encode()
+    ref = store.put(iter((raw,)), max_bytes=len(raw), media_type='application/json')
+    handle = StoredMaterializedHandle(replace(result, result_ref=ref), store=store, owner='unknown', bounds=bounds())
+    with pytest.raises(DataflowError, match='Unknown historical'):
+        list(handle.rows())
+    handle.release()
+
+
+def test_batch_preparation_authenticates_original_journal_scope_before_reading(tmp_path):
+    from dataclasses import replace
+    from demiflow.execution.outputs.lance_sink import _BatchSink
+    from demiflow.execution.checkpoint.commit import commit_write_context
+    from demiflow.execution.contracts.recovery_contract import SourcePosition, identity
+    with _output_store(tmp_path) as (run, store, port):
+        action = port._action
+        fact = run.journal.begin_commit(run.fence, action.action_id, 1,
+            dict(position=SourcePosition('original-batch', 0).to_dict(), sinks=['lance'], states=[], requires_ack=False))
+        context = commit_write_context(action, fact['commit_id'])
+        sink = _BatchSink(action, dict(spec=None, reference=None, request_key=identity('original request')))
+        with pytest.raises(DataflowError, match='scope owner'):
+            sink.prepare((), replace(context, attempt=context.attempt + 1))
+        assert sink.prepare((), context)['native'] is None

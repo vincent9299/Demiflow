@@ -696,7 +696,7 @@ class StoredMaterializedHandle:
             if self._manifest_ref.media_type != PUBLICATION_MEDIA:
                 raise _error('CORRUPT_ARTIFACT', 'Materialized v4 output has a different media type')
         if isinstance(manifest, dict) and manifest.get("schema") in ("demiflow.dataflow_sink_publication.v3", PUBLICATION_SCHEMA):
-            current = manifest['manifest'] if manifest['schema'] == PUBLICATION_SCHEMA else None
+            current = manifest['manifest']
             manifest = {"schema": MANIFEST_SCHEMA,
                         "blocks": [p["data_ref"] for p in manifest["manifest"]["partitions"]],
                         "rows": manifest["manifest"]["total_rows"],
@@ -890,6 +890,13 @@ class StoredMaterializedHandle:
         try:
             for ref in (leaf for block in self._blocks
                         for leaf in segment_refs(self._store, block, self._bounds)):
+                # The original materialized.v3 writer used this exact pickle
+                # row-stream media. Unknown material is never guessed to be
+                # executable pickle; typed publication generations use their
+                # own PublishedRecordReader above, including native Arrow.
+                if ref.media_type not in (RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA,
+                                          'application/x-pickle-row-stream'):
+                    raise _error('CORRUPT_ARTIFACT', 'Unknown historical materialized row format')
                 stream = (frame_stream(self._store.read(ref, max_bytes=max(1, ref.size_bytes),
                     chunk_bytes=read_chunk_bytes(self._bounds)), self._bounds)
                     if ref.media_type in (RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA) else

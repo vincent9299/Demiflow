@@ -635,6 +635,12 @@ class TerminalSubscription:
     def receive(self, payload, producer, *, work_id, assignment_epoch):
         if not self.closed and len(self._queue) >= self._bounds.max_pending_events:
             raise DataflowError("CAPACITY_PENDING", "Terminal reader still owns its delivery window", retryable=True)
+        from demiflow.execution.contracts.record_codec import metadata_bytes
+        incoming = metadata_bytes(payload) + 512
+        if incoming > self._bounds.max_resident_bytes:
+            raise DataflowError('BUDGET_EXCEEDED', 'Terminal envelope exceeds its original resident window')
+        if incoming + self.buffered_bytes > self._bounds.max_resident_bytes:
+            raise DataflowError('CAPACITY_PENDING', 'Terminal still retains its admitted envelopes', retryable=True)
         key = payload['delivery_id']
         if self._receiver is None:
             raise DataflowError('FENCED', 'Terminal delivery precedes its controller transport binding')
@@ -671,7 +677,9 @@ class TerminalSubscription:
         block = self._live_block.buffered_bytes if self._live_block is not None else 0
         transport = self._transport.retained_bytes if self._transport is not None else 0
         from .drained import metadata
-        return retained + max(block, transport) + metadata(self)
+        from demiflow.execution.contracts.record_codec import metadata_bytes
+        queued = self._queue.__sizeof__() + sum(metadata_bytes(item) for item in self._queue)
+        return retained + max(block, transport) + metadata(self) + queued
 
     @property
     def buffered_bytes(self):
