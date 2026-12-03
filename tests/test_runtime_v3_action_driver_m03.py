@@ -272,3 +272,95 @@ def test_business_error_keeps_nested_cleanup_failures():
     driver._retain_cleanup_error(business, cleanup)
     assert any('first-owner' in note for note in business.__notes__)
     assert any('second-owner' in note for note in business.__notes__)
+
+
+def _whole_driver(stages, exchanges=()):
+    execution = object.__new__(driver.DataflowExecution)
+    execution._action = SimpleNamespace(action_id='action')
+    execution._graph = SimpleNamespace(sources=())
+    execution._physical = SimpleNamespace(stages=tuple(stages), splits=(),
+        exchanges=tuple(exchanges), plan_revision=1)
+    execution._restore_image = None
+    execution._whole_pending = {part: stage.stage_id for stage in stages for part in stage.partitions}
+    execution._exchange = SimpleNamespace(finite_seals={})
+    execution._works = {}
+    execution._endpoints = {}
+    execution._stopping = False
+    execution._phase_work_assignments = {}
+    execution._pending_completions = {}
+    for stage in stages:
+        for ordinal in range(stage.replica_target):
+            execution._endpoints[(stage.stage_id, ordinal)] = SimpleNamespace(
+                _activated=True, _work_binding=None, _lease=SimpleNamespace(stage_id=stage.stage_id))
+    return execution
+
+
+def _whole_stage(name, count, replicas):
+    return SimpleNamespace(stage_id=name, partitions=tuple(name + str(i) for i in range(count)),
+        occurrences=(name,), replica_target=replicas, replica_max=count,
+        resident_bytes=1024, profile=SimpleNamespace(requests={'memory_bytes': 1024}))
+
+
+def test_eight_whole_partitions_use_two_physical_demands_and_keep_pending_members():
+    from demiflow.execution.contracts.dataflow import PartitionWork
+    stage = _whole_stage('stage', 8, 2)
+    execution = _whole_driver((stage,))
+    demands = execution._instance_demands((stage,))
+    assert len(demands) == 2
+    assert all(demand.work is None for _, demand in demands)
+    assert len({demand.operation_id for _, demand in demands}) == 2
+    seen = []
+    for _ in range(4):
+        cohort = execution._whole_runnable_cohort()
+        assert len(cohort) == 2
+        assert all(type(work) is PartitionWork for work in cohort)
+        seen.extend(work.partition_id for work in cohort)
+        for work in cohort:
+            del execution._whole_pending[work.partition_id]
+        assert execution._phase_drained({}) is (len(seen) == 8)
+    assert tuple(seen) == stage.partitions
+    with pytest.raises(DataflowError, match='sealed logical partition'):
+        execution._initial_work(stage, 'unknown')
+
+
+def test_forward_cohort_needs_both_matching_slots_before_source_dispatch():
+    source, target = _whole_stage('source', 4, 1), _whole_stage('target', 4, 1)
+    edge = SimpleNamespace(mode='memory_incremental', routing='forward', chunk_domain_id=None,
+        producer_partitions=source.partitions, consumer_partitions=target.partitions)
+    execution = _whole_driver((target, source), (edge,))
+    cohort = execution._whole_runnable_cohort()
+    assert {work.partition_id for work in cohort} == {'source0', 'target0'}
+    target_endpoint = execution._endpoints[('target', 0)]
+    target_work = next(work for work in cohort if work.stage_id == 'target')
+    target_endpoint._work_binding = (target_work.work_id, 1)
+    execution._works[target_work.work_id] = target_work
+    del execution._whole_pending['target0']
+    assert [work.partition_id for work in execution._whole_runnable_cohort()] == ['source0']
+    del execution._whole_pending['source0']
+    execution._work_completed = lambda stage, part: part == 'source0'
+    assert execution._whole_runnable_cohort() == ()
+
+
+def test_hash_targets_require_original_concurrent_reader_capacity():
+    source, target = _whole_stage('source', 4, 1), _whole_stage('target', 4, 1)
+    edge = SimpleNamespace(mode='memory_incremental', routing='hash', chunk_domain_id=None,
+        producer_partitions=source.partitions, consumer_partitions=target.partitions)
+    execution = _whole_driver((target, source), (edge,))
+    demands = execution._instance_demands((target, source))
+    assert sum(stage.stage_id == 'target' for stage, _ in demands) == 4
+    # One existing target slot cannot admit a producer whose other targets
+    # would be absent. No optimistic producer start creates a deadlock.
+    assert all(work.stage_id == 'target' for work in execution._whole_runnable_cohort())
+    target.replica_max = 2
+    with pytest.raises(DataflowError, match='concurrent readers'):
+        execution._instance_demands((target, source))
+
+
+def test_whole_finite_consumer_waits_for_original_complete_seal():
+    target = _whole_stage('target', 2, 1)
+    edge = SimpleNamespace(mode='finite_sealed', routing='hash', chunk_domain_id=None,
+        producer_partitions=('producer',), consumer_partitions=target.partitions, channel_id='channel')
+    execution = _whole_driver((target,), (edge,))
+    assert execution._whole_runnable_cohort() == ()
+    execution._exchange.finite_seals['channel'] = object()
+    assert [work.partition_id for work in execution._whole_runnable_cohort()] == ['target0']

@@ -222,6 +222,7 @@ class DataflowExecution:
         self._last_released_work = {}
         self._awaiting_release_image = None
         self._lease_by_operation: dict[str, WorkerLease] = {}
+        self._whole_pending = {}
         self._sinks = {}
         self._restore_image: RecoveryImage | None = None
         self._verified_completed_image: RecoveryImage | None = None
@@ -411,9 +412,11 @@ class DataflowExecution:
 
         return sorted(stages, key=consumer_first)
 
-    def _initial_work(self, stage, partition_id: str) -> ReadyWork:
+    def _initial_work(self, stage, partition_id: str) -> PartitionWork:
         from ..contracts.dataflow_codec import compute_whole_work_id
 
+        if partition_id not in stage.partitions:
+            raise DataflowError('INVALID_CONTRACT', 'Whole work requires its sealed logical partition')
         source_ids = (occ for occ in stage.occurrences if occ in self._graph.sources)
         splits = tuple(split.split_id for source in source_ids
                        for index, split in enumerate(s for s in self._physical.splits if s.source_id == source)
@@ -422,8 +425,42 @@ class DataflowExecution:
             compute_whole_work_id(self._action.action_id, self._physical.plan_revision,
                                   stage.stage_id, partition_id),
             stage.stage_id, partition_id, splits, ())
-        resident = max(1, stage.resident_bytes, stage.profile.requests['memory_bytes'])
-        return ReadyWork(work=work, resident_bytes=resident)
+        return work
+
+    def _instance_demands(self, stages, *, members=None):
+        """Prepare a bounded number of shells, independently of logical work IDs."""
+        from ..contracts.recovery_contract import identity
+        counts, remaining = {}, {}
+        for stage in stages:
+            parts = tuple(p for p in stage.partitions
+                          if (members is None or p in members) and not self._work_completed(stage, p))
+            remaining[stage.stage_id] = parts
+            counts[stage.stage_id] = min(stage.replica_target, len(parts))
+        # A hash/broadcast producer can address every live target. All of those
+        # readers must have slots before that producer starts. Forward routes
+        # instead advance complete matching chains through reusable slots.
+        for edge in self._physical.exchanges:
+            if edge.mode != 'memory_incremental' or edge.routing == 'forward' or edge.chunk_domain_id is not None:
+                continue
+            for stage in stages:
+                targets = set(remaining[stage.stage_id]).intersection(edge.consumer_partitions)
+                if targets and not set(stage.partitions).intersection(edge.producer_partitions):
+                    counts[stage.stage_id] = max(counts[stage.stage_id], len(targets))
+        demands = []
+        for stage in stages:
+            count = counts[stage.stage_id]
+            if count > stage.replica_max:
+                raise DataflowError('RESOURCE_INFEASIBLE',
+                    'Sealed memory routes require more concurrent readers than this stage allows')
+            for ordinal in range(count):
+                operation = identity(['driver-instance-preparation-v1', self._action.action_id,
+                    self._physical.plan_revision, stage.stage_id, ordinal, tuple(remaining[stage.stage_id])])
+                demand = ReadyWork(stage_id=stage.stage_id,
+                    partition_id=remaining[stage.stage_id][ordinal], input_refs=(),
+                    resident_bytes=max(1, stage.resident_bytes, stage.profile.requests['memory_bytes']),
+                    operation_id=operation)
+                demands.append((stage, demand))
+        return demands
 
     def _assignment(self, lease: WorkerLease, stage, *, restore_refs=()) -> WorkerAssignment:
         partitions = set(stage.partitions)
@@ -447,10 +484,12 @@ class DataflowExecution:
             required = {domains[split.source_id] for split in splits}
             if host is None or not required <= set(host.source_domains):
                 raise DataflowError('FENCED', 'Source assignment lacks its actual host access proof')
+        from ..contracts.request_shares import sealed_request_policy_refs
+        request_bindings = self._services.journal_service.request_bindings(
+            sealed_request_policy_refs(self._graph, stage.occurrences))
         return WorkerAssignment(
-            schema=("demiflow.dataflow_assignment.v9" if self._physical.chunk_policies else
-                    "demiflow.dataflow_assignment.v8"), capture_cohort=self._phase_capture_cohort,
-            chunk_policies=self._physical.chunk_policies if self._physical.chunk_policies else None,
+            schema="demiflow.dataflow_assignment.v10", capture_cohort=self._phase_capture_cohort,
+            chunk_policies=self._physical.chunk_policies, request_bindings=request_bindings,
             track_input_progress=getattr(self._action, '_track_input_progress', False),
             diagnostics=self.services.diagnostics, diagnostic_buffer_bytes=self.services.diagnostic_buffer_bytes,
             model_bindings=({o: self._fit.bindings[o] for o in stage.occurrences if o in self._fit.bindings}
@@ -839,19 +878,11 @@ class DataflowExecution:
         original = self._action.context.journal.source_binding(key)
         if original is not None and original != (None if declared is None else thaw_json(declared)):
             raise DataflowError('INCOMPATIBLE_HISTORY', 'Original source deployment access binding changed')
-        try:
-            hosts, domains = source_access_domains(self._services.hosts, snapshots,
-                store=self._store, bounds=self._bounds,
-                deadline_ms=min(self._bounds.timeout_ms, self._policy.control_timeout_ms),
-                provider=self._services.resources.provider,
-                access_bindings=declared)
-        except DataflowError as error:
-            if error.code != 'UNSUPPORTED_CAPABILITY':
-                raise
-            # Unsupported probes preserve the established whole path. There
-            # is no new source-domain fact and therefore no chunk eligibility.
-            self._source_access_domains = None
-            return
+        hosts, domains = source_access_domains(self._services.hosts, snapshots,
+            store=self._store, bounds=self._bounds,
+            deadline_ms=min(self._bounds.timeout_ms, self._policy.control_timeout_ms),
+            provider=self._services.resources.provider,
+            access_bindings=declared)
         if historical_splits is not None:
             for split in historical_splits:
                 # Old plans used the literal local placeholder for every
@@ -924,8 +955,7 @@ class DataflowExecution:
             for snapshot, declaration in zip(snapshots, source_declarations):
                 source_splits = plan_source_splits(snapshot, declaration.source_spec,
                     target_partitions=self._policy.default_partitions, bounds=self._bounds,
-                    required_domain=(None if self._source_access_domains is None
-                                     else self._source_access_domains[snapshot.source_id]))
+                    required_domain=self._source_access_domains[snapshot.source_id])
                 splits.extend(source_splits)
             from ...planning.dataflow_relational_regions import exclusion_read_bindings
             from demiflow.execution.contracts.record_schema import KEY, decode
@@ -1333,9 +1363,10 @@ class DataflowExecution:
         def phase_fits(phase):
             group = [s for s in stages if s.stage_id in phase]
             try:
-                self._scheduler.place_hosts([(s, self._initial_work(s, p)) for s in group for p in s.partitions
-                                             if not self._work_completed(s, p)])
+                self._scheduler.place_hosts(self._instance_demands(group))
             except DataflowError as exc:
+                if exc.code == 'CAPACITY_PENDING' and exc.retryable:
+                    return True  # Static layout is legal; launch waits on actual capacity.
                 if exc.code != 'RESOURCE_INFEASIBLE':
                     raise
                 return False
@@ -1343,8 +1374,7 @@ class DataflowExecution:
         fits = phase_fits(tuple(stage.stage_id for stage in stages))
         prior = self._checkpoint.residency
         durable = any(edge.mode == 'durable_incremental' for edge in self._physical.exchanges)
-        waves = any(len(s.partitions) > s.replica_target for s in stages)
-        if (durable or waves) and (not fits or waves or prior is not None and
+        if durable and (not fits or prior is not None and
                 prior.get('schema') in ('demiflow.durable_residency.v1', 'demiflow.durable_residency.v2')):
             from demiflow.execution.action_driver.durable_residency import DurableResidency
             if any(source.replay == 'attempt_only' for source in self._physical.sources):
@@ -1380,8 +1410,11 @@ class DataflowExecution:
             group = [s for s in stages if s.stage_id in phase]
             members = (set(self._durable_residency.partition_groups[index])
                        if self._durable_residency is not None else {p for s in group for p in s.partitions})
-            self._scheduler.place_hosts([(s, self._initial_work(s, p)) for s in group for p in s.partitions
-                                         if p in members and not self._work_completed(s, p)])
+            try:
+                self._scheduler.place_hosts(self._instance_demands(group, members=members))
+            except DataflowError as exc:
+                if exc.code != 'CAPACITY_PENDING' or not exc.retryable:
+                    raise
         if prior is not None and self._durable_residency is None:
             self._completed_stages = set(prior['completed_stages'])
             if prior['phase_complete']:
@@ -1420,19 +1453,23 @@ class DataflowExecution:
         stages = [s for s in self._stage_order() if s.stage_id in phase]
         members = (set(self._durable_residency.partition_groups[phase_index])
                    if self._durable_residency is not None else {p for s in stages for p in s.partitions})
-        pending = [(stage, self._initial_work(stage, partition))
-                   for stage in stages for partition in stage.partitions
-                   if partition in members and not self._work_completed(stage, partition)]
-        hosts = self._scheduler.place_hosts(pending)
+        pending = self._instance_demands(stages, members=members)
+        whole = {partition: stage.stage_id for stage in stages for partition in stage.partitions
+                 if partition in members and not self._work_completed(stage, partition)
+                 and (not self._chunk_domains or self._initial_work(stage, partition).source_split_ids)}
+        if self._control_residency is not None:
+            self._control_residency.reserve_retained(whole)
+        self._whole_pending = whole
+        from demiflow.execution.scheduler.native_limits import admission_timeout_ms
+        started = time.monotonic()
+        deadline = started + admission_timeout_ms(self._policy) / 1000
+        hosts = self._place_hosts_before_deadline(pending, deadline=deadline)
         from ..worker.checkpoint_budget import checkpoint_capture_cohort
         # Placement is still the original scheduler's decision. This bounded
         # descriptor cannot turn a planned-but-absent peer into a live owner;
         # capture starts only after _await_work_starts confirms this phase.
         self._phase_capture_cohort = checkpoint_capture_cohort(self._graph, self._physical, members)
         ready = []
-        from demiflow.execution.scheduler.native_limits import admission_timeout_ms
-        started = time.monotonic()
-        deadline = started + admission_timeout_ms(self._policy) / 1000
         waiting = DataflowError('CAPACITY_PENDING', 'Original worker resources are pending', retryable=True)
         while pending:
             self._check_stop()
@@ -1485,27 +1522,9 @@ class DataflowExecution:
         for lease, stage, demand in ready:
             self._activate(lease, stage, deadline_ms=_startup_remaining(deadline))
         self._probe_restricted_transports(ready, deadline=deadline)
-        source_ready = []
-        for lease, stage, demand in ready:
-            if self._physical.chunk_policies and not demand.work.source_split_ids:
-                continue  # The same actual physical slot awaits a real ready chunk.
-            self._dispatch_work(lease, stage, demand.work, startup_deadline=deadline)
-            source_ready.append(demand.work.work_id)
+        for lease, _, demand in ready:
             self._lease_by_operation[demand.operation_id] = lease
-        self._await_work_starts(source_ready, deadline=deadline)
-        self._bind_live_transport(deadline=deadline)
-        if self._durable_residency is not None and not self._chunk_domains:
-            # 03 chose this finite resident cohort through the original 07/08
-            # admission. A Worker's smaller codec window cannot decide whether
-            # the whole graph fits. Bind the existing parking protocol only
-            # after its exact work starts and before any resume permits input.
-            for lease, stage, demand in ready:
-                endpoint = self._endpoints[lease.allocation_id]
-                binding = endpoint._work_binding
-                if binding is None or binding[0] != demand.work.work_id:
-                    raise DataflowError('FENCED', 'Parking policy lost its original started work')
-                self._exchange.bind_parked_consumer(endpoint, (demand.partition_id,))
-        self._resume_workers()
+        self._dispatch_pending_whole(startup_deadline=deadline)
         if self._chunk_domains:
             return  # Chunk inputs have their original work/ref, not parked deliveries.
         if self._durable_residency is not None:
@@ -1522,6 +1541,139 @@ class DataflowExecution:
             seal = self._exchange.finite_seals.get(spec.channel_id)
             if seal is not None:
                 self._deliver_finite(spec, seal)
+
+    def _place_hosts_before_deadline(self, pending, *, deadline):
+        while True:
+            self._check_stop()
+            _startup_remaining(deadline)
+            try:
+                result = self._scheduler.place_hosts(pending)
+            except DataflowError as exc:
+                if exc.code != 'CAPACITY_PENDING' or not exc.retryable:
+                    raise
+                if time.monotonic() >= deadline:
+                    raise
+                self._poll_control(min(deadline, time.monotonic() + .01))
+                time.sleep(min(.01, max(0, deadline - time.monotonic())))
+            else:
+                _startup_remaining(deadline)
+                return result
+
+    def _whole_runnable_cohort(self):
+        """Select logical work only when its live memory routes can progress."""
+        from ..exchange.streams import exchange_stream_targets
+        stages = {stage.stage_id: stage for stage in self._physical.stages}
+        owners = {part: stage.stage_id for stage in stages.values() for part in stage.partitions}
+        free = {key: 0 for key in stages}
+        active = set()
+        for endpoint in self._endpoints.values():
+            if not endpoint._activated:
+                continue
+            if endpoint._work_binding is None:
+                free[endpoint._lease.stage_id] += 1
+            else:
+                active.add(self._works[endpoint._work_binding[0]].partition_id)
+        selected = set()
+        for candidate in self._whole_pending:
+            pending, group = [candidate], set()
+            runnable = True
+            while pending and runnable:
+                part = pending.pop()
+                if part in active or part in selected or part in group:
+                    continue
+                if part not in self._whole_pending:
+                    runnable = self._work_completed(stages[owners[part]], part)
+                    continue
+                group.add(part)
+                for edge in self._physical.exchanges:
+                    if (edge.chunk_domain_id is not None
+                            or set(edge.producer_partitions).intersection(edge.consumer_partitions)):
+                        continue
+                    if (part in edge.consumer_partitions and edge.mode == 'finite_sealed'
+                            and edge.channel_id not in self._exchange.finite_seals):
+                        runnable = False
+                        break
+                    if edge.mode != 'memory_incremental':
+                        continue
+                    if part in edge.producer_partitions:
+                        pending.extend(exchange_stream_targets(edge, part))
+                    if part in edge.consumer_partitions and edge.routing == 'forward':
+                        pending.extend(producer for producer in edge.producer_partitions
+                            if part in exchange_stream_targets(edge, producer))
+            demand = {stage: sum(owners[p] == stage for p in group) for stage in free}
+            if runnable and all(count <= free[stage] for stage, count in demand.items()):
+                selected.update(group)
+                for stage, count in demand.items():
+                    free[stage] -= count
+        return tuple(self._initial_work(stages[self._whole_pending[part]], part)
+                     for part in self._whole_pending if part in selected)
+
+    def _dispatch_pending_whole(self, *, startup_deadline=None):
+        """Reuse released physical slots; unscheduled partitions remain pending."""
+        if (not self._whole_pending or self._cut is not None or self._checkpoint_requested
+                or self._stopping or self._cancelled or self._publication_future is not None):
+            return
+        pending = {work.work_id: work for work in self._whole_runnable_cohort()}
+        if not pending:
+            return
+        if (any(work.source_split_ids for work in pending.values())
+                and any(item['completion'].sources and not item['committed']
+                        for item in self._pending_completions.values())):
+            # Whole completion retains the consumed source prefix but does not
+            # return its unconfirmed byte allowance. Until the original cut
+            # acknowledges that prefix, a new runner cannot receive that same
+            # allowance as if the previous source had consumed nothing.
+            self.request_checkpoint()
+            return
+        stages = {stage.stage_id: stage for stage in self._physical.stages}
+        deadline = (startup_deadline if startup_deadline is not None
+                    else _startup_deadline(self._policy.control_timeout_ms))
+        started = []
+        from .chunk_domains import capture_frontiers
+        frontiers = capture_frontiers(self) if self._chunk_domains else {}
+        while pending:
+            self._check_stop()
+            _startup_remaining(deadline)
+            for work in pending.values():
+                stage = stages[work.stage_id]
+                try:
+                    self._scheduler.enqueue(ReadyWork(work=work,
+                        resident_bytes=max(1, stage.resident_bytes, stage.profile.requests['memory_bytes'])))
+                except DataflowError as exc:
+                    if exc.code != 'CAPACITY_PENDING':
+                        raise
+                    break
+            choice = self._scheduler.choose(now_ms=self._services.clock_ms(), chunk_frontiers=frontiers)
+            if choice.work is None:
+                self._poll_control(min(deadline, time.monotonic() + .01))
+                continue
+            ready, work = choice.work, choice.work.work
+            if work is None or pending.get(work.work_id) != work:
+                raise DataflowError('FENCED', 'Whole dispatch received a different original scheduling demand')
+            stage = stages[work.stage_id]
+            host = self._place_hosts_before_deadline([(stage, ready)], deadline=deadline)[ready.operation_id]
+            lease = self._scheduler.place(ready, prepare=self._prepare_launch,
+                host_id=host, deadline_ms=_startup_remaining(deadline))
+            # Every necessary physical shell was prepared and probed together.
+            # A logical queue turn cannot silently grow that admitted cohort.
+            if not self._endpoints[lease.allocation_id]._activated:
+                raise DataflowError('FENCED', 'Whole dispatch lost its original prepared instance')
+            self._dispatch_work(lease, stage, work, chunk_frontiers=frontiers, startup_deadline=deadline)
+            del pending[work.work_id]
+            del self._whole_pending[work.partition_id]
+            started.append(work.work_id)
+        self._await_work_starts(started, deadline=deadline)
+        self._bind_live_transport(deadline=deadline)
+        if self._durable_residency is not None and not self._chunk_domains:
+            for work_id in started:
+                allocation, _, _ = self._phase_work_assignments[work_id]
+                self._exchange.bind_parked_consumer(self._endpoints[allocation],
+                    (self._works[work_id].partition_id,))
+        for spec in self._physical.exchanges:
+            seal = self._exchange.finite_seals.get(spec.channel_id)
+            if seal is not None:
+                self._deliver_finite(spec, seal)
+        self._resume_workers()
 
     def _deliver_finite(self, spec, seal):
         for target in self._exchange.deliver_finite(spec, seal, self._by_partition):
@@ -1618,6 +1770,7 @@ class DataflowExecution:
         self._started_works.clear()
         self._last_released_work = {key: value for key, value in self._last_released_work.items() if key in keep}
         self._by_partition.clear()
+        self._whole_pending.clear()
         self._lease_by_operation.clear()
         self._idle.clear()
         self._done.clear()
@@ -1682,6 +1835,7 @@ class DataflowExecution:
         self._renew_workers()
         deadline = time.monotonic() + deadline_ms / 1000.0
         events, replies = self._poll_control(deadline)
+        self._dispatch_pending_whole()
         for domain in self._chunk_domains:
             self._advance_chunk_frontier(domain)
         progress = self._checkpoint_progress()
@@ -2418,6 +2572,8 @@ class DataflowExecution:
     def _phase_drained(self, workers):
         # A released Work can still be a completed participant. An idle shell
         # has no bearing on whether a planned Work has drained.
+        if self._whole_pending and not self._stopping:
+            return False
         return all(work_id in self._pending_completions
                    or (owner[0] in self._done and self._owns_current_work(workers, work_id, owner))
                    for work_id, owner in self._phase_work_assignments.items())
@@ -2662,6 +2818,9 @@ class DataflowExecution:
         self._endpoints[event.allocation_id].release_work(event.work_id,
             assignment_epoch=event.assignment_epoch, completion_ref=ref)
         self._last_released_work[event.allocation_id] = released
+        partition = self._works[event.work_id].partition_id
+        if self._by_partition.get(partition) is self._endpoints[event.allocation_id]:
+            del self._by_partition[partition]
         self._idle.discard(event.allocation_id)
         self._done.discard(event.allocation_id)
         self._source_done.discard(event.allocation_id)
@@ -2908,7 +3067,7 @@ class DataflowExecution:
                         for key, owner in owners.items())):
             self._start_checkpoint_deadline()
             self._source_exhausted = self._checkpoint.sources_exhausted()
-            phase_done = self._phase_work_assignments.keys() <= self._pending_completions.keys()
+            phase_done = not self._whole_pending and self._phase_work_assignments.keys() <= self._pending_completions.keys()
             membership = dict(work_specs={key: self._works[key] for key in owners},
                 work_assignments=owners, completed_work={},
                 chunk_frontiers={}, handoff_completions={})
