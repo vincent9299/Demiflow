@@ -854,3 +854,36 @@ def test_execution_slots_shape_never_invokes_dynamic_port_hooks():
     for value in (False, object(), Dynamic()):
         with pytest.raises(d.DataflowError, match='declared callable ports'):
             make('RuntimeServices', execution_slots=value)
+
+
+def test_chunk_representation_uses_original_union_and_mode_without_new_byte_authority():
+    from demiflow.execution.contracts.chunk_work import validate_chunk_representation, validate_chunk_work
+    from test_chunk_contract import chunk, policy, work
+    from test_transport_contracts import peer
+    original_bounds = bounds(max_spill_bytes=4096)
+    memory = policy(max_input_bytes=1024)
+    saved = chunk(encoded_bytes=2048)
+    # Saved memory frame bytes have their own original descriptor ceiling;
+    # actual candidate P and decoded logical source totals remain owner checks.
+    validate_chunk_representation(saved, policy=memory, bounds=original_bounds)
+    assert saved.schema == 'demiflow.work_chunk.v1'
+    assert 'source_encoded_bytes' not in saved.__dataclass_fields__
+    with pytest.raises(d.DataflowError, match='descriptor ceiling'):
+        validate_chunk_representation(saved, policy=memory, bounds=bounds(max_spill_bytes=1024))
+    durable = replace(memory, handoff_mode='durable_incremental', max_chunk_spill_bytes=4096)
+    with pytest.raises(d.DataflowError, match='descriptor ceiling'):
+        validate_chunk_representation(saved, policy=durable, bounds=original_bounds)
+    live_ref = d.TransferBlock('demiflow.transfer_block.v1', 'c' * 64, saved.row_count,
+        saved.encoded_bytes, None, peer(None, format='records'))
+    live = replace(saved, input_ref=live_ref)
+    with pytest.raises(d.DataflowError, match='descriptor ceiling'):
+        validate_chunk_representation(live, policy=memory, bounds=original_bounds)
+    with pytest.raises(d.DataflowError, match='handoff mode'):
+        validate_chunk_representation(live, policy=durable, bounds=original_bounds)
+    with pytest.raises(d.DataflowError, match='original Bounds'):
+        validate_chunk_representation(saved, policy=memory, bounds=None)
+    logical_work = replace(work(saved), source_split_ids=())
+    stage = make('StageSpec', stage_id=logical_work.stage_id,
+        partitions=(logical_work.partition_id,), occurrences=memory.occurrences)
+    assert validate_chunk_work(logical_work, action_id='action-1', plan_revision=0,
+        stages=(stage,), splits=(), policies={memory.domain_id: memory}, bounds=original_bounds) is memory
