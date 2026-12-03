@@ -811,6 +811,10 @@ class _SpoolPort:
         return self._stable_image(image)
 
     def restore(self, snap: Mapping[str, Any]) -> None:
+        self._install_restore(self._prepare_restore(snap))
+
+    def _prepare_restore(self, snap):
+        """Read and prove an image without acquiring or releasing its owners."""
         fields = {'refs', 'pending', 'eoi', 'count', 'bytes'}
         if (type(snap) is not dict or set(snap) not in (fields, fields | {'borrowed'})
                 or type(snap['refs']) is not list or type(snap['pending']) is not list
@@ -894,10 +898,16 @@ class _SpoolPort:
         candidate._pending_bytes = sum(512 + 6 * (_input_row_bytes(record)
             + _json_shape(_record_metadata(record), self._services.bounds.max_control_bytes)[0])
             for record in candidate._pending)
+        candidate._eoi, candidate._count, candidate._bytes = snap['eoi'], count, size
+        return candidate
+
+    def _install_restore(self, candidate):
+        # Preparation has completed for every port before the kernel adopts
+        # any of them. This handoff cannot read artifacts or run user code.
         for name in ('_refs', '_pending', '_pending_bytes', '_holding', '_borrowed',
-                     '_borrowed_proofs', '_borrowed_metadata_bytes', '_ref_metadata_bytes'):
+                     '_borrowed_proofs', '_borrowed_metadata_bytes', '_ref_metadata_bytes',
+                     '_eoi', '_count', '_bytes'):
             setattr(self, name, getattr(candidate, name))
-        self._eoi, self._count, self._bytes = snap['eoi'], count, size
 
 
 class _SpoolRecords:
@@ -2315,6 +2325,8 @@ class OperatorKernel:
             self._admit_task_workspace(self._task_state_bytes() + raw_workspace(data))
         image = state_codec.loads(data, max_bytes=limit, occurrence=self._occurrence)
         del data
+        if type(image) is not dict:
+            raise _err('CORRUPT_ARTIFACT', 'Invalid original kernel image container')
         if image.get('schema_version') == PURE_IMAGE_VERSION:
             expected = {'schema_version', 'kind', 'occurrence_id', 'partition_id', 'config_digest',
                         'output_cursor', 'batch_ordinal', 'call_ordinal'} | ({'task'} if self._task_rows else set())
@@ -2335,11 +2347,15 @@ class OperatorKernel:
             raise _err("INCOMPATIBLE_HISTORY", "partition/route changed on restore")
         if image.get("config_digest") != _hash_id([_canonical(self._spec.configuration)]):
             raise _err("INCOMPATIBLE_HISTORY", "kernel configuration changed on restore")
-        self._validate_image_positions(image)
+        if self._started:
+            prepared = self._prepare_image(image)
+        else:
+            self._validate_image_containers(image)
+            prepared = None
         self._image = image
         self._restored = True
         if self._started:
-            self._apply_image(image)
+            self._apply_image(image, prepared=prepared)
 
     def _restore_workspace_bytes(self):
         from demiflow.execution.contracts.record_codec import metadata_bytes
@@ -2370,96 +2386,147 @@ class OperatorKernel:
                     or (self._task_origin and frontier > 0 and ordinal != (frontier - 1) // self._task_rows)):
                 raise _err(code, 'Invalid logical task frontier')
 
-    def _apply_image(self, image: Mapping[str, Any]) -> None:
+    def _validate_image_containers(self, image):
+        """Validate kernel-owned containers before publishing any restored state."""
         self._validate_image_positions(image)
-        # Validate original call positions before constructing/restoring an
-        # owner. A digest cannot reconstruct a missing invocation ordinal.
-        pending = image.get('inflight_calls', ())
-        if any(isinstance(item, Mapping) and 'ordinal' not in item for item in pending):
+        required = {'state', 'ports', 'batch', 'groups', 'group_base', 'timer_deadline'}
+        if (not required <= set(image) or type(image['ports']) is not dict
+                or set(image['ports']) != set(self._ports)
+                or type(image['batch']) is not list
+                or any(type(record) is not Record for record in image['batch'])
+                or type(image['groups']) is not dict or type(image['group_base']) is not dict
+                or any(type(key) is not str or type(rows) is not list
+                       or any(type(row) is not dict for row in rows)
+                       for key, rows in image['groups'].items())
+                or any(type(key) is not str or type(base) is not dict
+                       for key, base in image['group_base'].items())):
+            raise _err('CORRUPT_ARTIFACT', 'Invalid original kernel image containers or port membership')
+        pending = image.get('inflight_calls', [])
+        if type(pending) is not list or any(type(item) is not dict for item in pending):
+            raise _err('CORRUPT_ARTIFACT', 'Invalid original pending invocation container')
+        if any('ordinal' not in item for item in pending):
             raise _err('INCOMPATIBLE_HISTORY', 'Pending calls lack their original invocation ordinal')
-        call_ordinal = image.get('call_ordinal', 0)
-        if type(call_ordinal) is not int or not 0 <= call_ordinal < 2**63:
-            raise _err('CORRUPT_ARTIFACT', 'Invalid native invocation cursor')
-        if image.get("aggregate_state") is not None:
-            raise _err("INCOMPATIBLE_HISTORY", "Retired partial aggregate state cannot resume computation")
+        if any(type(item['ordinal']) is not int or not 0 <= item['ordinal'] <= CONTROL_INT_MAX for item in pending):
+            raise _err('CORRUPT_ARTIFACT', 'Invalid original invocation ordinal')
+        if image.get('aggregate_state') is not None:
+            raise _err('INCOMPATIBLE_HISTORY', 'Retired partial aggregate state cannot resume computation')
+        if self._worker_scope:
+            states = image.get('worker_states')
+            if type(states) is not list or len(states) != self._concurrency:
+                raise _err('INCOMPATIBLE_HISTORY', 'Worker callable slots differ from checkpoint')
+        if self._spec.kind == 'union':
+            if any(type(value) is not dict
+                    or set(value) != {'refs', 'pending', 'eoi', 'count', 'bytes'}
+                    or value['refs'] or value['pending'] or value['count'] or value['bytes']
+                    or type(value['eoi']) is not bool for value in image['ports'].values()):
+                raise _err('INCOMPATIBLE_HISTORY', 'Union image differs from its original empty port state')
+        if (len(image['batch']) > self._max_batch + self._services.bounds.max_pending_events
+                or _exceeds_record_batch(image['batch'], self._services)):
+            raise _err('BUDGET_EXCEEDED', 'restored native batch exceeds the original batch window')
+        remaining = image.get('batch_remaining_ms')
+        interval = self._spec.configuration.get('flush_interval')
+        maximum = max(1, int(float(interval) * 1000)) if interval else None
+        if image['batch'] and maximum is not None and remaining is None:
+            raise _err('INCOMPATIBLE_HISTORY', 'Pending timed batch has no original relative timer evidence')
+        if remaining is not None and (type(remaining) is not int or maximum is None or not 0 <= remaining <= maximum):
+            raise _err('CORRUPT_ARTIFACT', 'Invalid relative batch timer')
+        group_bytes = {}
+        if self._spec.kind in _STREAM_GROUP_KINDS:
+            remaining = image.get('group_remaining_ms')
+            maximum = max(1, int(float(_cfg(self._spec, 'flush_interval')) * 1000))
+            if image['groups'] and remaining is None:
+                raise _err('INCOMPATIBLE_HISTORY', 'Pending stream groups have no portable timer evidence')
+            if (image['timer_deadline'] is not None
+                    or remaining is not None and (type(remaining) is not int or not image['groups']
+                                                  or not 0 <= remaining <= maximum)):
+                raise _err('CORRUPT_ARTIFACT', 'Invalid relative stream group timer')
+            if set(image['groups']) != set(image['group_base']):
+                raise _err('CORRUPT_ARTIFACT', 'Stream group base differs from pending groups')
+            from demiflow.execution.kernels.materials import collect_material_dependencies
+            materials = image.get('group_materials')
+            if materials is None and image['groups']:
+                raise _err('INCOMPATIBLE_HISTORY', 'Pending stream groups lack original material dependency evidence')
+            materials = {} if materials is None else materials
+            if (type(materials) is not dict or set(materials) != set(image['groups'])
+                    or any(type(members) is not list or len(members) != len(image['groups'][key])
+                           for key, members in materials.items())):
+                raise _err('CORRUPT_ARTIFACT', 'Stream group materials differ from original members')
+            for members in materials.values():
+                collect_material_dependencies(members)
+            group_bytes = {key: sum(self._group_row_bytes(row, refs)
+                for row, refs in zip(rows, materials[key])) for key, rows in image['groups'].items()}
+            chunk, buffer = self._group_limits()
+            if (sum(group_bytes.values()) > buffer or any(value > chunk for value in group_bytes.values())
+                    or len(image['groups']) > int(_cfg(self._spec, 'max_groups'))):
+                raise _err('CORRUPT_ARTIFACT', 'Recovered stream groups exceed original buffer grants')
+        elif image['groups'] or image['group_base'] or image['timer_deadline'] is not None:
+            raise _err('CORRUPT_ARTIFACT', 'Kernel has no original streaming group state')
+        cursor = image.get('finish_cursor')
+        if cursor is not None:
+            if (not self.finish_replayable or type(cursor) is not dict
+                    or not {'port', 'emitted'} <= set(cursor) or type(cursor['port']) is not str
+                    or cursor['port'] not in self._ports
+                    or type(cursor['emitted']) is not int or not 0 <= cursor['emitted'] <= image['output_cursor']
+                    or any(type(port) is not dict or port.get('eoi') is not True for port in image['ports'].values())):
+                raise _err('INCOMPATIBLE_HISTORY', 'invalid finite output recovery frontier')
+            if self._adapter.restore_finish is None and set(cursor) != {'port', 'emitted'}:
+                raise _err('INCOMPATIBLE_HISTORY', 'Unknown finite output recovery fields')
+        from demiflow.execution.contracts.record_codec import retained_record_bytes
+        batch_bytes = (sum(retained_record_bytes(record, self._services.bounds) for record in image['batch'])
+                       if self._track_batch_retained else 0)
+        return batch_bytes, group_bytes
+
+    def _prepare_image(self, image):
+        batch_bytes, group_bytes = self._validate_image_containers(image)
+        pending = image.get('inflight_calls', [])
+        if pending and not self.can_snapshot_pending:
+            raise _err('INCOMPATIBLE_HISTORY', 'Pending calls need row-local native recovery')
+        if self._calls is not None:
+            self._calls._validate_restore(pending, slots=image.get('call_slots'))
+        elif pending:
+            raise _err('INCOMPATIBLE_HISTORY', 'Pending calls have no invocation slots')
+        recovery = None
         if 'recovery_rows' in image:
+            if self._recovery_rows is not None:
+                raise _err('INVALID_CONTRACT', 'Kernel already owns original recovery rows')
             from demiflow.execution.kernels.recovery_rows import RecoveryRows
-            self._recovery_rows = RecoveryRows(self)
-            self._recovery_rows.restore(image['recovery_rows'])
+            recovery = RecoveryRows(self)
+            recovery.restore(image['recovery_rows'])
+        # These candidates only read the image and its artifacts. They do not
+        # acquire store/peer roots, so failure must not release image-owned refs.
+        # All ports still use their portions of the one original finite grant.
+        ports = {name: self._ports[name]._prepare_restore(snap) for name, snap in image['ports'].items()}
+        return ports, recovery, batch_bytes, group_bytes
+
+    def _apply_image(self, image: Mapping[str, Any], *, prepared=None) -> None:
+        ports, recovery, batch_bytes, group_bytes = self._prepare_image(image) if prepared is None else prepared
+        pending = image.get('inflight_calls', [])
+        call_ordinal = image['call_ordinal']
+        if recovery is not None:
+            self._recovery_rows = recovery
         if self._task_rows:
-            task = image.get('task')
-            if not isinstance(task, Mapping) or set(task) != {'batch_rows', 'input_frontier', 'ordinal', 'origin'}:
-                raise _err('INCOMPATIBLE_HISTORY', 'logical task frontier is absent')
-            frontier = task['input_frontier']
-            ordinal = task['ordinal']
-            if (type(frontier) is not int or frontier < 0 or type(task['batch_rows']) is not int or task['batch_rows'] != self._task_rows
-                    or type(task['origin']) is not bool or task['origin'] != self._task_origin
-                    or (frontier == 0 and ordinal is not None)
-                    or (frontier > 0 and (type(ordinal) is not int or ordinal < 0))
-                    or (self._task_origin and frontier > 0 and ordinal != (frontier - 1) // self._task_rows)):
-                raise _err('CORRUPT_ARTIFACT', 'invalid logical task frontier')
-            self._task_frontier = frontier
-            self._task_ordinal = ordinal
+            self._task_frontier = image['task']['input_frontier']
+            self._task_ordinal = image['task']['ordinal']
             if self._shared_actor is None and not self._worker_scope:
                 self._task_call_ordinal = call_ordinal
-        if self._spec.kind == 'union':
-            if (set(image['ports']) != set(self._ports) or any(
-                    set(value) != {'refs', 'pending', 'eoi', 'count', 'bytes'}
-                    or value['refs'] or value['pending'] or value['count'] or value['bytes']
-                    or type(value['eoi']) is not bool for value in image['ports'].values())):
-                raise _err('INCOMPATIBLE_HISTORY', 'Union image differs from its original empty port state')
-        for name, snap in image["ports"].items():
-            if name in self._ports:
-                self._ports[name].restore(snap)
-        self._replace_batch(image["batch"])
+        for name, candidate in ports.items():
+            self._ports[name]._install_restore(candidate)
+        self._batch = list(image['batch'])
+        self._batch_retained_bytes = batch_bytes
         self._batch_scan = None
-        if (len(self._batch) > self._max_batch + self._services.bounds.max_pending_events
-                or _exceeds_record_batch(self._batch, self._services)):
-            raise _err('BUDGET_EXCEEDED', 'restored native batch exceeds the original batch window')
-        self._batch_ordinal = image.get('batch_ordinal',image.get('call_ordinal',0))
-        if type(self._batch_ordinal) is not int or self._batch_ordinal < 0:
-            raise _err('CORRUPT_ARTIFACT','Invalid native batch cursor')
-        remaining=image.get('batch_remaining_ms')
-        interval=self._spec.configuration.get('flush_interval')
-        maximum=max(1,int(float(interval)*1000)) if interval else None
-        if self._batch and maximum is not None and remaining is None:
-            raise _err('INCOMPATIBLE_HISTORY','Pending timed batch has no original relative timer evidence')
-        if remaining is not None and (type(remaining) is not int or maximum is None or not 0<=remaining<=maximum):
-            raise _err('CORRUPT_ARTIFACT','Invalid relative batch timer')
-        self._batch_deadline=(self._services.clock_ms()+remaining) if remaining is not None else None
-        self._groups = {key: list(value) for key, value in image["groups"].items()}
+        self._batch_ordinal = image.get('batch_ordinal', call_ordinal)
+        remaining = image.get('batch_remaining_ms')
+        self._batch_deadline = self._services.clock_ms() + remaining if remaining is not None else None
+        self._groups = {key: list(value) for key, value in image['groups'].items()}
         self._group_retained_bytes = None
-        self._group_base = {key: dict(value) for key, value in image["group_base"].items()}
-        self._timer_deadline = image["timer_deadline"]
+        self._group_base = {key: dict(value) for key, value in image['group_base'].items()}
+        self._timer_deadline = None
         if self._spec.kind in _STREAM_GROUP_KINDS:
-            remaining=image.get('group_remaining_ms')
-            maximum=max(1,int(float(_cfg(self._spec,'flush_interval'))*1000))
-            if self._groups and remaining is None:
-                raise _err('INCOMPATIBLE_HISTORY','Pending stream groups have no portable timer evidence')
-            if remaining is not None and (type(remaining) is not int or not self._groups or not 0<=remaining<=maximum):
-                raise _err('CORRUPT_ARTIFACT','Invalid relative stream group timer')
-            if set(self._groups)!=set(self._group_base):
-                raise _err('CORRUPT_ARTIFACT','Stream group base differs from pending groups')
-            self._timer_deadline=self._services.clock_ms()+remaining if remaining is not None else None
-            from demiflow.execution.kernels.materials import collect_material_dependencies
-            material_groups = image.get('group_materials')
-            if material_groups is None and self._groups:
-                raise _err('INCOMPATIBLE_HISTORY', 'Pending stream groups lack original material dependency evidence')
-            material_groups = {} if material_groups is None else material_groups
-            if (type(material_groups) is not dict or set(material_groups) != set(self._groups)
-                    or any(type(members) is not list or len(members) != len(self._groups[key])
-                           for key, members in material_groups.items())):
-                raise _err('CORRUPT_ARTIFACT', 'Stream group materials differ from original members')
-            for members in material_groups.values():
-                collect_material_dependencies(members)
-            self._group_materials = {key: list(members) for key, members in material_groups.items()}
-            self._group_bytes = {key: sum(self._group_row_bytes(row, refs)
-                for row, refs in zip(rows, self._group_materials[key])) for key, rows in self._groups.items()}
-            self._group_buffer_bytes=sum(self._group_bytes.values())
-            chunk,buffer=self._group_limits()
-            if (self._group_buffer_bytes>buffer or any(v>chunk for v in self._group_bytes.values())
-                    or len(self._groups)>int(_cfg(self._spec,'max_groups'))):
-                raise _err('CORRUPT_ARTIFACT','Recovered stream groups exceed original buffer grants')
+            remaining = image.get('group_remaining_ms')
+            self._timer_deadline = self._services.clock_ms() + remaining if remaining is not None else None
+            self._group_materials = {key: list(members) for key, members in (image.get('group_materials') or {}).items()}
+            self._group_bytes = group_bytes
+            self._group_buffer_bytes = sum(group_bytes.values())
         self._emitted = image["output_cursor"]
         completed_task = (self._task_rows and self._task_origin and self._shared_actor is None
                           and self._task_frontier > 0 and self._task_frontier % self._task_rows == 0
@@ -2472,17 +2539,9 @@ class OperatorKernel:
         self._finish_cursor = None
         cursor = image.get('finish_cursor')
         if cursor is not None:
-            if (not self.finish_replayable or type(cursor) is not dict
-                    or not {'port', 'emitted'} <= set(cursor) or cursor['port'] not in self._ports
-                    or type(cursor['emitted']) is not int or not 0 <= cursor['emitted'] <= self._emitted
-                    or cursor['emitted'] >= 2**63
-                    or not all(port.eoi for port in self._ports.values())):
-                raise _err('INCOMPATIBLE_HISTORY', 'invalid finite output recovery frontier')
             if self._adapter.restore_finish is not None:
                 self._adapter.restore_finish(self._spec, services=self._services,
                     finite_input=self._ports[cursor['port']], cursor=cursor, retain=self._retain_finish_ref)
-            elif set(cursor) != {'port', 'emitted'}:
-                raise _err('INCOMPATIBLE_HISTORY', 'Unknown finite output recovery fields')
             self._finish_cursor = dict(cursor)
             self._skip = cursor['emitted']
         from demiflow.execution.operator_bindings.state import validate_state_image

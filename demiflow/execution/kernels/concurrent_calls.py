@@ -456,7 +456,8 @@ class ConcurrentCalls:
             saved.extend(image(item['slot'], item) for item in self._deferred_restore[0])
         return saved
 
-    def restore(self, images, *, slots, compute, defer=False):
+    def _validate_restore(self, images, *, slots):
+        """Prove slot membership and retained input bounds before adoption."""
         from ..contracts.dataflow import Record
         if (self.pending or self._input_closed or self.stop.is_set()
                 or not isinstance(images, list) or not isinstance(slots, list)):
@@ -485,6 +486,8 @@ class ConcurrentCalls:
             raise DataflowError('CORRUPT_ARTIFACT', 'Invalid pending invocation byte charge') from error
         if self.byte_limit is not None and charge > self.byte_limit:
             raise DataflowError('BUDGET_EXCEEDED', 'pending call inputs exceed their sealed worker window')
+    def restore(self, images, *, slots, compute, defer=False):
+        self._validate_restore(images, slots=slots)
         self.slots = deque(slots)
         if defer and images:
             self._deferred_restore = (list(images), compute)
