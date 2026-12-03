@@ -708,3 +708,45 @@ def test_training_value_inputs_require_whole_work_or_entire_acknowledged_domain(
     with pytest.raises(DataflowError) as caught:
         execution._confirmed_stage_ids()
     assert caught.value.code == 'FENCED'
+
+
+def test_result_uses_its_original_sealed_sink_and_keeps_historical_identity(monkeypatch):
+    from demiflow.execution.outputs import sinks
+    execution = object.__new__(driver.DataflowExecution)
+    execution._request = SimpleNamespace(kind='collect')
+    execution._sinks, execution._services = {}, object()
+    prepared = []
+
+    def make(spec, *, services):
+        assert services is execution._services
+        prepared.append(spec)
+        return spec
+
+    monkeypatch.setattr(sinks, 'make_sink_adapter', make)
+
+    def node(kind, config):
+        return SimpleNamespace(kind='terminal', kernel=SimpleNamespace(kind=kind, configuration=config))
+
+    final = node('collect', {'sink_id': 'result-occurrence'})
+    intermediate = node('fixed_dataset', {'sink_id': 'training-input'})
+    graph = SimpleNamespace(nodes=(intermediate, final))
+    execution._prepare_sinks(graph)
+    assert set(execution._sinks) == {'result-occurrence', 'training-input'}
+    assert execution._terminal_sink_id == 'result-occurrence'
+    ref = object()
+    observed = []
+    execution._bounds = SimpleNamespace(max_control_bytes=1024)
+    execution._store = SimpleNamespace(read=lambda actual, **kwargs: (
+        observed.append(actual) or [b'{"manifest":{"total_rows":3}}']))
+    assert execution._publication(SimpleNamespace(confirmed_sinks={'result-occurrence': ref})) == {
+        'manifest': {'total_rows': 3}}
+    assert observed == [ref]
+    execution._sinks = {}
+    execution._prepare_sinks(SimpleNamespace(nodes=(node('collect', {}),)))
+    assert execution._terminal_sink_id == 'collect' and set(execution._sinks) == {'collect'}
+    for invalid in ((final, node('fixed_dataset', {'sink_id': 'result-occurrence'})),
+                    (final, node('collect', {'sink_id': 'other-result'}))):
+        prepared.clear()
+        with pytest.raises(DataflowError) as caught:
+            execution._prepare_sinks(SimpleNamespace(nodes=invalid))
+        assert caught.value.code == 'INVALID_CONTRACT' and prepared == []

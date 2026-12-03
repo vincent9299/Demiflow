@@ -232,6 +232,7 @@ class DataflowExecution:
         self._whole_pending = {}
         self._terminal_stop_progress = {}
         self._sinks = {}
+        self._terminal_sink_id = None
         self._restore_image: RecoveryImage | None = None
         self._verified_completed_image: RecoveryImage | None = None
         self._unverified_business_import: str | None = None
@@ -1082,14 +1083,7 @@ class DataflowExecution:
             # The original target instance spans start, publication and ACK.
             # Its publication grant therefore coexists with every worker phase.
             publication_reservation.scoped = False
-        from demiflow.execution.outputs.sinks import make_sink_adapter
-        for node in graph.nodes:
-            if node.kind == "terminal":
-                if node.kernel.kind == "fixed_dataset":
-                    self._sinks[node.kernel.configuration['sink_id']] = make_sink_adapter(
-                        node.kernel, services=self._services)
-                else:
-                    self._sinks[node.kernel.kind] = make_sink_adapter(node.kernel, services=self._services)
+        self._prepare_sinks(graph)
         self._graph = graph
         # The legacy graph declaration measures cut_rows in source ordinals.
         # Its broadcast/router/tag rows are transport copies of those inputs,
@@ -1200,6 +1194,26 @@ class DataflowExecution:
         self._prepared = True
         return sealed
 
+    def _prepare_sinks(self, graph):
+        """Use each original sealed sink identity, including the action result."""
+        from demiflow.execution.outputs.sinks import make_sink_adapter
+        specs, terminals = {}, []
+        for node in graph.nodes:
+            if node.kind != 'terminal':
+                continue
+            spec = node.kernel
+            sink_id = spec.configuration.get('sink_id', spec.kind)
+            if type(sink_id) is not str or not sink_id or sink_id in specs:
+                raise DataflowError('INVALID_CONTRACT', 'Sealed terminal sinks need unique original identities')
+            specs[sink_id] = spec
+            if spec.kind == self._request.kind:
+                terminals.append(sink_id)
+        if len(terminals) != 1:
+            raise DataflowError('INVALID_CONTRACT', 'Action result requires its unique sealed terminal')
+        self._terminal_sink_id, = terminals
+        for sink_id, spec in specs.items():
+            self._sinks[sink_id] = make_sink_adapter(spec, services=self._services)
+
     def _verify_initial_replay(self):
         """Compose existing domain proofs without replacing a missing row cut."""
         writes = self._graph_write.verify_recovery(None) if self._graph_write is not None else False
@@ -1282,11 +1296,11 @@ class DataflowExecution:
         if self._restore_image is not None:
             from demiflow.execution.journal.dataflow_operator_observations import restore_node_metrics
             pub = (self._publication(self._restore_image)
-                   if self._request.kind in self._restore_image.confirmed_sinks else None)
+                   if self._terminal_sink_id in self._restore_image.confirmed_sinks else None)
             if pub is not None:
                 self._terminal_seen = pub["manifest"]["total_rows"]
                 self._terminal.restore(pub, store=self._store,
-                    work_outputs=self._checkpoint.confirmed_terminal_work(self._restore_image, self._request.kind))
+                    work_outputs=self._checkpoint.confirmed_terminal_work(self._restore_image, self._terminal_sink_id))
             elif self._restore_image.cut.final:
                 raise DataflowError('CORRUPT_ARTIFACT', 'Final recovery lacks the actual terminal publication')
             if (self._restore_image.cut.final or
@@ -3799,7 +3813,7 @@ class DataflowExecution:
                 endpoint.send_business({"kind": "pause"})
 
     def _publication(self, image):
-        result_ref = image.confirmed_sinks[self._request.kind]
+        result_ref = image.confirmed_sinks[self._terminal_sink_id]
         return json.loads(b"".join(self._store.read(result_ref, max_bytes=self._bounds.max_control_bytes)))
 
     def _set_result(self, image):
@@ -3828,7 +3842,7 @@ class DataflowExecution:
             else:
                 raise DataflowError('INVALID_CONTRACT', 'Result has no original terminal completion evidence')
         self._terminal_result = published_result(self._request.kind, publication,
-            result_ref=image.confirmed_sinks[self._request.kind],
+            result_ref=image.confirmed_sinks[self._terminal_sink_id],
             write_receipts=write_receipts, completion=completion)
         self._state = "succeeded"
 
