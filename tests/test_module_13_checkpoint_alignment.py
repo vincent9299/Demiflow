@@ -1098,8 +1098,11 @@ def test_real_whole_completion_proof_keeps_original_terminal_output_through_fina
     assert image.contributions[0] is contribution and contribution.cut_id == cut.cut_id
 
 
-@pytest.mark.parametrize('storage_bytes,register', [(None, False), (1 << 20, False), (1 << 20, True)])
-def test_native_whole_v2_completion_uses_original_p_ack_and_recovery(tmp_path, storage_bytes, register):
+@pytest.mark.parametrize('storage_bytes,register,residency_kind', [
+    (None, False, 'finite'), (1 << 20, False, 'finite'), (1 << 20, True, 'finite'),
+    (None, False, 'durable'),
+])
+def test_native_whole_v2_completion_uses_original_p_ack_and_recovery(tmp_path, storage_bytes, register, residency_kind):
     """Actual 13/14/15 candidate custody and original ACK, without a live capture."""
     from demiflow.execution.contracts import local_boundary as local
     from demiflow.execution.contracts.dataflow import WORK_COMPLETION_MEDIA
@@ -1136,6 +1139,12 @@ def test_native_whole_v2_completion_uses_original_p_ack_and_recovery(tmp_path, s
             assert store.retain_closure(ref, owner='original-natural-producer').present is True
             residency = finite_metadata(active_stages=(work.stage_id,), completed_stages=(),
                 phase_done=True, satisfied_splits=(), finite_seals={}, pending_partitions=())
+            if residency_kind == 'durable':
+                from demiflow.execution.checkpoint.residency import durable_metadata, DURABLE_SCHEMA
+                residency = durable_metadata(physical, schema=DURABLE_SCHEMA, epoch=0,
+                    active_stages=(work.stage_id,), active_partitions=(work.partition_id,),
+                    visited=set(), completed=set(), phase_done=True, finite_seals={},
+                    satisfied_splits=(), deliveries={}, edge_eoi=(), satisfied_inputs=(), bounds=bounds)
             cut = c.begin(final=False, checkpoint_storage_bytes=storage_bytes,
                           residency=residency, **_membership(work, lease))
             pending = c._pending[cut.cut_id]
@@ -1160,15 +1169,73 @@ def test_native_whole_v2_completion_uses_original_p_ack_and_recovery(tmp_path, s
                 assert service._journal.source_binding(registered.capture_id) is None
             assert ref in image.material_roots and value.local_boundary_ref in image.material_roots
             assert c.recover(sinks={SINK_ID: sink}) == image
-            final = c.begin(final=True, participants=(), work_specs={}, work_assignments={},
-                completed_work={}, chunk_frontiers={}, handoff_completions={}, checkpoint_storage_bytes=storage_bytes)
-            final_image = c.commit(final.cut_id, sinks={SINK_ID: sink})
-            assert final_image.contributions == image.contributions
-            with pytest.raises(DataflowError, match='exact latest verified ACK'):
-                c.confirmed_source_window_usage(image)
-            assert c.recover(sinks={SINK_ID: sink}) == final_image
+            if residency_kind == 'durable':
+                with pytest.raises(DataflowError, match='prior-attempt ACK'):
+                    c.assert_recovered_parked_custody(c._last_image, c.residency)
+                recovered_run_ref, store_id = run.ref, store.store_id
+                # Keep this actual durable ACK for the following real new
+                # run entry. No perproducer exit or credit fact is invented.
+            else:
+                final = c.begin(final=True, participants=(), work_specs={}, work_assignments={},
+                    completed_work={}, chunk_frontiers={}, handoff_completions={}, checkpoint_storage_bytes=storage_bytes)
+                final_image = c.commit(final.cut_id, sinks={SINK_ID: sink})
+                assert final_image.contributions == image.contributions
+                with pytest.raises(DataflowError, match='exact latest verified ACK'):
+                    c.confirmed_source_window_usage(image)
+                assert c.recover(sinks={SINK_ID: sink}) == final_image
         finally:
             c.close()
+    if residency_kind == 'durable':
+        _resume_parked_custody_after_original_entry(recovered_run_ref, physical, store_id, image)
+
+
+def _resume_parked_custody_after_original_entry(run_ref, physical, store_id, old_image):
+    from demiflow import data
+    from demiflow.execution.pipeline.run_context import RunContext
+    from demiflow.execution.executors.dataflow_api import make_action_request
+    from demiflow.execution.storage.staging import DriverArtifactPort
+    from demiflow.execution.storage.objects import RunArtifactStore
+    from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+    from test_runtime_v3_real_seams import PreparationOnly
+    # The original entry and actual ACK are real. This fixture has an empty
+    # parked delivery window; nonempty producer/consumer custody remains an
+    # exchange integration check, not simulated here by a made-up receipt.
+    with pytest.raises(PreparationOnly):
+        with RunContext.resume(run_ref) as run:
+            dataset = data.from_items([])
+            request = make_action_request(dataset._executor, dataset._source, dataset._plan,
+                                          kind='take', arguments={'limit': 1})
+            port = DriverArtifactPort(request.action, bounds=physical.bounds)
+            store = RunArtifactStore(root=run.directory / '.dataflow-store', store_id=store_id,
+                                     journal=port, bounds=physical.bounds)
+            c = checkpoint.DataflowCheckpointCoordinator(request.action, physical, store=store)
+            try:
+                sink = make_adapter(request.action, physical, store)
+                image = c.recover(sinks={SINK_ID: sink})
+                prior = c.residency
+                assert image == old_image and image is not old_image
+                assert c._last_image_origin[1] < run.attempt
+                assert c.assert_recovered_parked_custody(image, prior) is None
+                with pytest.raises(DataflowError, match='exact recovered image'):
+                    c.assert_recovered_parked_custody(old_image, prior)
+                with pytest.raises(DataflowError, match='exact recovered image'):
+                    c.assert_recovered_parked_custody(image, dict(prior))
+                prior['epoch'] += 1
+                with pytest.raises(DataflowError, match='changed after verification'):
+                    c.assert_recovered_parked_custody(image, prior)
+                prior['epoch'] -= 1
+                ready = run._execution_control_ready
+                try:
+                    run._execution_control_ready = False
+                    with pytest.raises(RecoveryContractError, match='recovered original resources'):
+                        c.assert_recovered_parked_custody(image, prior)
+                finally:
+                    run._execution_control_ready = ready
+                assert c.assert_recovered_parked_custody(image, prior) is None
+            finally:
+                c.close()
+                store.close()
+            raise PreparationOnly()
 
 
 def test_finite_phase_keeps_all_eight_logical_partitions_across_two_instance_waves():

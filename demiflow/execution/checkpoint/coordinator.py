@@ -28,6 +28,7 @@ from demiflow.execution.contracts.checkpoint import (
 
 import threading
 import weakref
+import hashlib
 from dataclasses import dataclass
 
 from demiflow.execution.checkpoint.commit import CommitCoordinator
@@ -259,7 +260,7 @@ class DataflowCheckpointCoordinator:
     __slots__ = ("_action", "_physical", "_store", "_commit", "_artifacts",
                  "_participants", "_route_epoch", "_lock", "_eoi_lock", "_sequence",
                  "_pending", "_last_acked_sequence", "_source_eoi", "_operator_complete", "_closed",
-                 "_fence", "_owner_key", "residency", "_last_image", "_last_image_origin",
+                 "_fence", "_owner_key", "residency", "_last_image", "_last_image_origin", "_recovered_residency_digest",
                  "_last_boundary_proof", "__weakref__")
 
     def __init__(self, action: RunAction, physical: PhysicalDataflow, *, store) -> None:
@@ -302,6 +303,7 @@ class DataflowCheckpointCoordinator:
         self.residency = None
         self._last_image = None
         self._last_image_origin = None
+        self._recovered_residency_digest = None
         self._last_boundary_proof = None
         # Publish ownership only after initialization succeeds. A failed state
         # adapter must not leave a partially initialized coordinator discoverable.
@@ -387,6 +389,38 @@ class DataflowCheckpointCoordinator:
             if self._last_image_origin is None:
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'Source usage lacks its original ACK authority')
             return self._source_window_usage_rows(self._last_image_origin, image.cut, image.contributions)
+
+    def assert_recovered_parked_custody(self, image: RecoveryImage, prior: dict) -> None:
+        """Require an unchanged old ACK and independently recovered row owners.
+
+        ``image`` and ``prior`` must be the exact image and residency returned
+        by this coordinator's completed recovery. This assertion authorizes
+        only their material custody; it neither restores producer credit nor
+        manufactures a consumer ACK or releases a parked body.
+        """
+        from demiflow.execution.checkpoint.residency import SCHEMAS
+        with self._lock:
+            self._check_open()
+            context = self._action.context
+            if (image is None or image is not self._last_image
+                    or prior is not self.residency or type(prior) is not dict
+                    or prior.get('schema') not in SCHEMAS):
+                raise DataflowError('FENCED', 'Parked custody requires the exact recovered image and residency')
+            origin = self._last_image_origin
+            if (origin is None or origin[0] != context.ref.run_id
+                    or not 1 <= origin[1] < context.attempt
+                    or self._recovered_residency_digest is None):
+                raise DataflowError('FENCED', 'Parked custody requires an authenticated prior-attempt ACK')
+            if self._residency_digest(prior) != self._recovered_residency_digest:
+                raise DataflowError('FENCED', 'Recovered parked residency changed after verification')
+            # 01 opens this gate only after 08 has confirmed cleanup of every
+            # previous row scope. The old ACK alone says nothing about exit.
+            # Superseded producers in that ACK's lawful history also precede
+            # this entry; no current assignment is used as their birth proof.
+            context.assert_execution_control_ready()
+
+    def _residency_digest(self, residency):
+        return hashlib.sha256(document(residency, maximum=self._physical.bounds.max_state_bytes)).digest()
 
     def sealed_source_window_usage(self, cut_id):
         """Expose original stop-use facts without proving publication or refund.
@@ -2079,6 +2113,7 @@ class DataflowCheckpointCoordinator:
             context = self._action.context
             self._last_image_origin = ((context.ref.run_id, context.attempt, self._fence)
                                        if current_work else None)
+            self._recovered_residency_digest = None
             self._last_boundary_proof = boundary_proof
             return image
 
@@ -2516,6 +2551,9 @@ class DataflowCheckpointCoordinator:
                 raise DataflowError('UNKNOWN_EFFECT', 'Original recovered cut hold cleanup is not confirmed')
 
     def _accept_recovered_image(self, image, residency, *, boundary_proof=None, origin=None):
+        from demiflow.execution.checkpoint.residency import SCHEMAS
+        residency_digest = (self._residency_digest(residency) if origin is not None
+            and type(residency) is dict and residency.get('schema') in SCHEMAS else None)
         ack_source_claims(image, action=self._action)
         self.residency = residency
         if residency is not None:
@@ -2527,6 +2565,7 @@ class DataflowCheckpointCoordinator:
         # Derived only from the already verified original ACK carrier. A
         # recovery attempt cannot relabel an old source grant as its own.
         self._last_image_origin = origin
+        self._recovered_residency_digest = residency_digest
         self._last_boundary_proof = boundary_proof
         return image
 
