@@ -527,9 +527,18 @@ class DataflowWorkerExecutor:
     @staticmethod
     def _measured_services(spec, services):
         from dataclasses import replace
-        working = (spec.profile.requests['memory_bytes'] - spec.configuration.get('task_load_bytes', 0)
-                   - spec.configuration.get('instance_resident_bytes', 0))
-        bounded = replace(services.bounds, max_resident_bytes=min(working, services.bounds.max_resident_bytes))
+        from demiflow.execution.kernels.operator import kernel_working_bytes
+        working = kernel_working_bytes(spec)
+        work = getattr(services, 'work', None)
+        assignment = getattr(services, 'assignment', None)
+        stage = next((stage for stage in getattr(assignment, 'stages', ())
+                      if work is not None and stage.stage_id == work.stage_id), None)
+        if stage is None:
+            raise _dataflow_error('INVALID_CONTRACT', 'Measured kernel requires its original work stage')
+        available = min(working, services.bounds.max_resident_bytes)
+        if available <= 0:
+            raise _dataflow_error('RESOURCE_INFEASIBLE', 'Kernel has no remaining working memory')
+        bounded = replace(services.bounds, max_resident_bytes=available)
         return _KernelServices(services, services.check_stop, bounded)
 
     def _cleanup_cache(self):

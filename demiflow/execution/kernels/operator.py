@@ -157,6 +157,24 @@ def _segment_rows(services: RuntimeServices) -> int:
     return 8192
 
 
+def kernel_working_bytes(spec: KernelSpec) -> int:
+    """Project the kernel's original grant after its fixed resident owners.
+
+    This validates the sealed quantities, not an authorization to increase a
+    grant or a claim that the remaining window meets an algorithm's minimum.
+    """
+    granted = spec.profile.requests.get('memory_bytes')
+    costs = tuple(spec.configuration.get(name, 0) for name in
+                  ('task_load_bytes', 'instance_resident_bytes'))
+    if (type(granted) is not int or not 0 < granted <= CONTROL_INT_MAX
+            or any(type(value) is not int or not 0 <= value <= CONTROL_INT_MAX for value in costs)):
+        raise _err('INVALID_CONTRACT', 'Kernel requires its original memory grant and fixed resource quantities')
+    working = granted - sum(costs)
+    if working <= 0:
+        raise _err('RESOURCE_INFEASIBLE', 'Fixed kernel owners exhaust the original memory grant')
+    return working
+
+
 def finite_spool_windows(spec: KernelSpec, *, bounds, memory_bytes: int):
     """Partition one original working grant across finite inputs and execution.
 
@@ -1024,13 +1042,8 @@ class OperatorKernel:
             occurrence=_occurrence(spec), assignment_epoch=getattr(services, 'assignment_epoch', None))
         self._services = services
         self._finite_services = services if finite_services is None else finite_services
-        working = spec.profile.requests.get('memory_bytes')
-        costs = tuple(spec.configuration.get(name, 0) for name in ('task_load_bytes', 'instance_resident_bytes'))
-        if (type(working) is not int or not 0 < working <= CONTROL_INT_MAX
-                or any(type(value) is not int or not 0 <= value <= CONTROL_INT_MAX for value in costs)
-                or sum(costs) >= working):
-            raise _err('INVALID_CONTRACT', 'Finite execution requires its original positive working grant')
-        self._finite_windows = finite_spool_windows(spec, bounds=services.bounds, memory_bytes=working-sum(costs))
+        working = kernel_working_bytes(spec)
+        self._finite_windows = finite_spool_windows(spec, bounds=services.bounds, memory_bytes=working)
         self._spool_services = _FiniteWindowServices(self._finite_services,
             self._finite_windows['port_bytes'] + self._finite_windows['codec_bytes'])
         self._recovery_services = _FiniteWindowServices(services,
