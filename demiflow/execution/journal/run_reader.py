@@ -1876,6 +1876,52 @@ def gc_recovery_roots(journal, *, max_document_bytes):
         yield from values
 
 
+def native_recovery_ids(journal, fence, *, bounds, parent_action_id=None):
+    """Enumerate original actions or their native commit scopes, never just ACKs.
+
+    This is a passive identity projection for the original recovery owners.
+    Each commit still needs its original coordinator and material inspection;
+    enumeration cannot grant a source window or declare a run reconciled.
+    """
+    from demiflow.execution.contracts.dataflow import Bounds
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.execution.contracts.record_codec import admit_workspace
+    from demiflow.execution.contracts.recovery_contract import identifier
+    if type(bounds) is not Bounds:
+        raise DataflowError('INVALID_CONTRACT', 'Recovery enumeration requires original bounds')
+    if parent_action_id is not None:
+        identifier(parent_action_id)
+    with journal._execution_read(fence) as db:
+        if parent_action_id is None:
+            table, column, where, arguments, maximum = 'runtime_actions', 'action_id', '', (), 1024
+        else:
+            if not db.execute('SELECT 1 FROM runtime_actions WHERE action_id=?', (parent_action_id,)).fetchone():
+                raise DataflowError('FENCED', 'Recovery scope enumeration has no original native action')
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_commit_scopes'").fetchone():
+                return (parent_action_id,)
+            table, column = 'runtime_commit_scopes', 'scope_id'
+            where, arguments = ' WHERE parent_action_id=?', (parent_action_id,)
+            maximum = db.execute("SELECT json_extract(document,'$.limits.max_commits') FROM runtime_identity").fetchone()[0]
+        count, size, widest, bad = db.execute('SELECT count(*),COALESCE(sum(length(CAST(' + column +
+            ' AS BLOB))),0),COALESCE(max(length(CAST(' + column + " AS BLOB))),0),"
+            "COALESCE(sum(typeof(" + column + ")!='text'),0) FROM " + table + where, arguments).fetchone()
+        byte_limit = min(bounds.max_control_bytes, bounds.max_state_bytes)
+        if bad or widest > 128:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Original recovery identity is malformed or too wide')
+        if count > maximum or size + 256 * (count + 1) > byte_limit:
+            raise DataflowError('BUDGET_EXCEEDED', 'Recovery identity projection exceeds its original metadata bound')
+        admit_workspace(4096 + size * 8 + 512 * (count + 1), bounds,
+                        resident_bytes=bounds.max_resident_bytes // 16)
+        rows = db.execute('SELECT ' + column + ' FROM ' + table + where +
+                          ' ORDER BY ' + column + ' LIMIT ?', (*arguments, maximum + 1)).fetchall()
+        result = tuple(identifier(row[0]) for row in rows)
+        if parent_action_id is not None:
+            if parent_action_id in result:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Native child scope aliases its original action')
+            result = (parent_action_id, *result)
+        return result
+
+
 def read_confirmed_write_material(run_ref, reference, *, max_bytes, memory_admission, deadline=None):
     """Authenticate one exact original graph-write ACK for a read-only material.
 
