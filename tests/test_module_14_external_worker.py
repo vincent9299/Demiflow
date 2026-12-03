@@ -12,14 +12,15 @@ from test_checkpoint_work_window import prepared
 from test_module_15_external_challenge import external_reader
 
 
-def test_actual_worker_authenticates_sealed_external_reader_before_material_output(tmp_path):
+@pytest.mark.parametrize('worker_mode', ('thread', 'process'))
+def test_actual_worker_authenticates_sealed_external_reader_before_material_output(tmp_path, worker_mode):
     root = tmp_path / 'external'
     body = b'original external worker material'
     reference = LocalObjectStore(root, store_id='external').put(body)
     dataset = data.from_items([{'ref': asdict(reference)}]).map(external_reader(root))
     with prepared(tmp_path, dataset, limits={'max_control_bytes': 8 << 20,
             'checkpoint_rows': 1000, 'checkpoint_interval_ms': 60000},
-            options={'max_active_workers': 3, 'default_partitions': 1, 'worker_mode': 'thread'}) as ex:
+            options={'max_active_workers': 3, 'default_partitions': 1, 'worker_mode': worker_mode}) as ex:
         ex.start()
         records = ()
         deadline = time.monotonic() + 15
