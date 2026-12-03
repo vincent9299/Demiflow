@@ -15,8 +15,8 @@ from demiflow.execution.contracts.errors import require_plan_contract as _requir
 from demiflow.execution.storage.reading import read_plan_artifact
 from demiflow.execution.seal.plan_interpreter import EXECUTION_BINDINGS_SCHEMA, EXECUTION_BINDINGS_SCHEMA_V2, _validate_bindings, _validate_manifest_ref
 from demiflow.execution.contracts.errors import PlanContractError
+from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.artifact import validate_plan_artifact_ref as _validate_artifact_ref
-from demiflow.execution.journal.run_journal import RunJournal
 from demiflow.planning.dag import validate_logical_dag, validate_physical_execution_plan
 
 SEALED_PLAN_FACTS_SCHEMA = "demiflow.sealed_plan_facts.v1"
@@ -81,9 +81,10 @@ def sealed_read_bounds():
 
 def _load_sealed_v3(directory, action_id, marker, *, _reader=None, _max_carrier_bytes=None, _deadline=None):
     """The native query bundle contains only a read-only physical projection."""
-    from demiflow.execution.seal.plan import read_sealed_projection
+    from demiflow.execution.seal.plan import read_sealed_projection, _validate_seal_marker
     from demiflow.execution.contracts.dataflow_codec import decode_history_reference
     from demiflow.execution.storage.objects import readonly_run_store
+    _validate_seal_marker(marker)
     ref = decode_history_reference(marker["physical_ref"], "physical_ref")
     bounds = sealed_read_bounds()
     store = readonly_run_store(directory, store_id=ref.store_id, bounds=bounds)
@@ -102,6 +103,8 @@ def load_execution_plan(directory, action_id, *, _max_carrier_bytes=None):
     from demiflow.execution.storage.objects import readonly_run_store
     from demiflow.execution.journal.run_reader import _ReadonlyJournal
     _check_action_id(action_id)
+    if _max_carrier_bytes is not None and (type(_max_carrier_bytes) is not int or _max_carrier_bytes <= 0):
+        raise DataflowError('INVALID_CONTRACT', 'Invalid carrier read budget')
     reader = _ReadonlyJournal(directory)
     facts = reader.source_binding(action_id + _SEAL_KEY)
     _validate_seal_marker(facts)
@@ -128,29 +131,52 @@ def load_sealed_plan(directory, action_id, *, version=None, _reader=None, _max_c
     _check_action_id(action_id)
     if version not in (None, 'v2', 'v3', 'v4'):
         raise PlanContractError('invalid_contract', 'Unknown sealed plan version')
+    from math import isfinite
+    from time import monotonic
     from demiflow.execution.journal.run_reader import _ReadonlyJournal
+    _require(_max_carrier_bytes is None or
+             (type(_max_carrier_bytes) is int and _max_carrier_bytes > 0),
+             'invalid_contract', 'Invalid sealed carrier read budget')
+    _require(_deadline is None or
+             (type(_deadline) in (int, float) and isfinite(_deadline)),
+             'invalid_contract', 'Invalid historical read deadline')
     journal = _ReadonlyJournal(directory, deadline=_deadline) if _reader is None else _reader
+
+    def check_read():
+        if _deadline is not None and monotonic() >= _deadline:
+            raise DataflowError('BUDGET_EXCEEDED', 'Historical read deadline exceeded')
+        check = getattr(journal, 'check_read', None)
+        if check is not None:
+            check()
+
+    def read_fact(method, *args):
+        check_read()
+        result = method(*args)
+        check_read()
+        return result
+
+    check_read()
     if not journal.path.is_file():
         raise PlanContractError("missing_plan", "run journal is absent")
-    v3_marker = journal.source_binding(action_id + "-dataflow-sealed")
+    v3_marker = read_fact(journal.source_binding, action_id + "-dataflow-sealed")
     if version != 'v2' and v3_marker is not None:
+        _require(type(v3_marker) is dict, 'invalid_contract', 'Native seal must be an object')
         generation = {'demiflow.dataflow_seal.v3': 'v3', 'demiflow.dataflow_seal.v4': 'v4'}.get(v3_marker.get('schema'))
         if generation is None or version is not None and version != generation:
             raise PlanContractError('invalid_contract', 'Requested native seal generation differs')
-        return _load_sealed_v3(directory, action_id, v3_marker, _reader=_reader,
+        return _load_sealed_v3(directory, action_id, v3_marker, _reader=journal,
                                _max_carrier_bytes=_max_carrier_bytes, _deadline=_deadline)
     if version in ('v3','v4'):
         raise PlanContractError('missing_plan', 'action has no native sealed plan')
-    facts = journal.source_binding(action_id + _SEALED_PLAN_KEY)
+    facts = read_fact(journal.source_binding, action_id + _SEALED_PLAN_KEY)
     if facts is None:
         raise PlanContractError("missing_plan", "action has no sealed plan facts")
+    check_read()
     _validate_f1(facts, journal, action_id)
+    check_read()
     maximum = MAX_SEALED_PLAN_BYTES
     if _max_carrier_bytes is not None:
-        _require(type(_max_carrier_bytes) is int and _max_carrier_bytes > 0,
-                 'invalid_contract', 'Invalid sealed carrier read budget')
         maximum = min(maximum, _max_carrier_bytes)
-    check_read = getattr(journal, 'check_read', None)
     logical_dag = read_plan_artifact(directory, facts["logical_dag_ref"],
         max_bytes=maximum, deadline=_deadline, check_read=check_read)
     physical_plan = read_plan_artifact(directory, facts["physical_plan_ref"],
@@ -171,6 +197,7 @@ def load_sealed_plan(directory, action_id, *, version=None, _reader=None, _max_c
         "identity_mismatch", "physical logical_dag_ref does not bind the sealed dag")
     _require(physical_plan["artifact_manifest_ref"] == facts["artifact_manifest_ref"],
              "identity_mismatch", "physical manifest reference differs from F1")
+    check_read()
     return {"facts": facts, "logical_dag": logical_dag, "physical_plan": physical_plan}
 
 
@@ -213,14 +240,18 @@ def load_execution_bindings(directory, action_id, *, sealed_plan) -> dict:
     _require(type(sealed_plan) is dict and set(sealed_plan) == {"facts", "logical_dag", "physical_plan"},
              "invalid_contract", "sealed_plan must be the {facts, logical_dag, physical_plan} bundle")
     facts = sealed_plan["facts"]
-    journal = RunJournal(directory)
+    # Historical layout inspection has no authority to recover a hot writer
+    # journal. Use the same bounded read-only port as native history queries.
+    from demiflow.execution.journal.run_reader import _ReadonlyJournal
+    journal = _ReadonlyJournal(directory)
     if not journal.path.is_file():
         raise PlanContractError("missing_bindings", "run journal is absent")
     ref = journal.source_binding(action_id + _BINDINGS_KEY)
     if ref is None:
         raise PlanContractError("missing_bindings", "action has no execution bindings")
     _validate_artifact_ref(ref, "execution bindings")
-    doc = read_plan_artifact(directory, ref, max_bytes=MAX_BINDINGS_BYTES)
+    doc = read_plan_artifact(directory, ref, max_bytes=MAX_BINDINGS_BYTES,
+                             check_read=journal.check_read)
     _require(doc.get("schema") in (EXECUTION_BINDINGS_SCHEMA, EXECUTION_BINDINGS_SCHEMA_V2),
              "invalid_contract", "unsupported execution bindings schema")
     _require(doc.get("run_id") == facts["run_id"],

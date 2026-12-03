@@ -93,7 +93,9 @@ def load_payload(chunks, *, store, payload_ref, bounds):
                 stream.seek(0)
                 yield stream
         else:
-            store.require_file_slots(store.SCRATCH_FILES + store.READ_FILES)
+            files = store.file_window(maximum=bounds.max_open_files)
+            store.require_file_slots(files.scratch_files + files.read_files,
+                                     maximum=bounds.max_open_files)
             with store.scratch(max_bytes=maximum, max_io_bytes=window) as scratch:
                 position = 0
                 for raw in chunks:
