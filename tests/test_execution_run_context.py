@@ -56,6 +56,36 @@ def test_parallel_actions_borrow_same_frozen_run_group_authority(tmp_path):
         assert dict(states[0].node_groups) == {'models': 2}
 
 
+@pytest.mark.parametrize('limits,mode', [
+    (None, 'target'),
+    ({'checkpoint_unconfirmed_rows': 7, 'checkpoint_unconfirmed_bytes': 4096}, 'hard'),
+])
+def test_source_window_uses_frozen_original_run_limits_before_any_action_borrows(tmp_path, limits, mode):
+    with RunContext.start(tmp_path / 'run', limits=limits) as run:
+        original = run.journal.recovery_identity()['limits']
+        capacity = {'rows': original['checkpoint_unconfirmed_rows'],
+                    'bytes': original['checkpoint_unconfirmed_bytes']}
+        bounds = _bounds(run)
+        assert run._execution_shares is None
+        assert run._source_window_limits['byte_mode'] == mode
+        assert run._source_window_limits['headroom_bytes'] == 0
+        with pytest.raises(TypeError):
+            run._source_window_limits['bytes'] = 2 * capacity['bytes']
+        # Neither a later mutable limits view nor the first caller's graph or
+        # row budget can replace the original run's single shared window.
+        run.limits = {**run.limits, 'checkpoint_unconfirmed_rows': 1,
+                      'checkpoint_unconfirmed_bytes': 1}
+        state = run.get_execution_shares(bounds=replace(bounds, max_nodes=1))
+        assert state.source_window_capacity == capacity
+        with pytest.raises(TypeError):
+            state.source_window_capacity['bytes'] = capacity['bytes'] + bounds.max_row_bytes
+        assert run.get_execution_shares(bounds=bounds) is state
+        assert state.source_window_capacity == capacity
+        assert state.node_groups == {}
+        assert (state.run_id, state.fence, state.quota_epoch) == (run.ref.run_id, run.fence, run.attempt)
+        assert run.journal.recovery_identity()['limits'] == original
+
+
 def test_control_binding_snapshot_and_conflicts_are_atomic_and_never_persisted(tmp_path):
     with RunContext.start(tmp_path / 'run') as run:
         bounds = _bounds(run)
