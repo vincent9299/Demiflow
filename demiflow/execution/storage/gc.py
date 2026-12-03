@@ -350,6 +350,7 @@ class _Trace:
         if not typed_roots:
             self.maximum = min(self.maximum, max(1, self._metadata_limit // 2048))
         self.refs, self.pending, self.states = {}, [], set()
+        self._native_state_roles = {}
         self.ref_roles = {}
         self.reused_closures = ()
         self._reused_members = 0
@@ -479,7 +480,7 @@ class _Trace:
     def _container_bytes(self):
         return tuple(map(getsizeof, (self.refs, self.sizes, self.pending, self.states, self._strings,
                                      self.ref_roles, self._processed_roles, self.object_versions,
-                                     self._edges, self._reuse_depth)))
+                                     self._edges, self._reuse_depth, self._native_state_roles)))
 
     def _metadata_bytes(self, containers, overhead, *, new_entries=0):
         output = _TUPLE_HEADER + (len(self.refs) + new_entries) * _REFERENCE_SLOT_BYTES
@@ -772,36 +773,64 @@ class _Trace:
     def roots(self):
         from demiflow.execution.journal.run_reader import gc_root_documents, gc_owner_publications, gc_recovery_roots
         limit = min(self.bounds.max_control_bytes, self.bounds.max_resident_bytes // 32)
-        for raw in gc_root_documents(self.journal, max_document_bytes=limit):
-            if len(raw.encode()) > self.bounds.max_control_bytes:
-                raise UnprovenGC('Journal root exceeds control bound')
-            self.check(len(raw.encode()))
-            self.value(self.decode(raw.encode()), carrier='legacy-root')
+        for root in gc_root_documents(self.journal, max_document_bytes=limit):
+            self._journal_root(root)
         # Owners require the original typed publication, not an assumed leaf.
-        for raw in gc_owner_publications(self.journal, maximum=self.maximum):
-            self.value(self.decode(raw.encode()), carrier='legacy-root')
-
+        for root in gc_owner_publications(self.journal, maximum=self.maximum):
+            self._journal_root(root)
         for root in gc_recovery_roots(self.journal, max_document_bytes=limit):
-            role, reference = root['role'], root['reference']
-            if role == 'material':
-                self.add(reference)
-            elif role == 'evidence':
-                if len(self.recovery_evidence) >= self.maximum:
-                    raise _TraceBudget('Recovery evidence exceeds the original root budget')
-                self.recovery_evidence.append(ArtifactRef(**reference))
-            elif role == 'state':
-                if (set(reference) != {'state_id', 'path', 'bytes', 'sha256'}
-                        or reference['path'] != 'state/' + reference['sha256'] + '.json'):
-                    raise UnprovenGC('Invalid native recovery state reference')
-                from demiflow.execution.storage.artifact_manifest import _read
-                raw = _read(self.journal.directory / reference['path'],
-                    min(self.bounds.max_state_bytes, self.bounds.max_resident_bytes // 32),
-                    size=reference['bytes'], digest=reference['sha256'])
-                self.check(len(raw))
-                # The original positive generation already supplies typed
-                # material/evidence roles. Audit fields are not new roots.
-            else:
-                raise UnprovenGC('Unknown recovery root role')
+            self._journal_root(root, recovery=True)
+
+    def _journal_root(self, root, *, recovery=False):
+        from collections.abc import Mapping
+        self.check()
+        if not isinstance(root, Mapping) or set(root) != {'role', 'reference'}:
+            raise UnprovenGC('Journal root requires its original semantic projection')
+        role, reference = root['role'], root['reference']
+        if role in ('material', 'evidence'):
+            self.add(reference, role=role)
+        elif role == ('state' if recovery else 'prepared_state'):
+            self._native_state(reference, follow=not recovery)
+        else:
+            raise UnprovenGC('Unknown journal root role')
+
+    def _native_state(self, reference, *, follow):
+        from collections.abc import Mapping
+        from demiflow.execution.contracts.recovery_contract import identifier
+        if (not isinstance(reference, Mapping) or set(reference) != {'state_id', 'path', 'bytes', 'sha256'}
+                or type(reference['sha256']) is not str or len(reference['sha256']) != 64
+                or any(c not in '0123456789abcdef' for c in reference['sha256'])
+                or type(reference['bytes']) is not int or not 0 <= reference['bytes'] < 2**63
+                or reference['path'] != 'state/' + reference['sha256'] + '.json'):
+            raise UnprovenGC('Invalid native recovery state reference')
+        identifier(reference['state_id'])
+        path = reference['path']
+        previous = self._native_state_roles.get(path)
+        if previous is not None:
+            if previous[0] != reference['bytes']:
+                raise UnprovenGC('Native state references disagree on content size')
+            if previous[1] or not follow:
+                return
+        else:
+            if len(self._native_state_roles) >= self.maximum:
+                raise _TraceBudget('Native state carriers exceed original artifact budget')
+            entry_bytes = getsizeof(path) + getsizeof(reference['bytes']) + getsizeof((0, False))
+            self._reserve_metadata(self._native_state_roles, entry_bytes)
+        from demiflow.execution.storage.artifact_manifest import _read
+        raw = _read(self.journal.directory / path,
+            min(self.bounds.max_state_bytes, self.bounds.max_resident_bytes // 32),
+            size=reference['bytes'], digest=reference['sha256'])
+        self.check(len(raw))
+        if previous is None:
+            before = self._container_bytes()
+            self._native_state_roles[path] = (reference['bytes'], False)
+            self._entry_bytes += entry_bytes
+            self._check_metadata(before)
+        if follow:
+            # Only declared recovery/state schemas can supply children. A
+            # confirmed generation's state bytes are audit evidence only.
+            self.value(self.decode(raw), carrier='prepared_state')
+        self._native_state_roles[path] = (reference['bytes'], follow)
 
     def read_control_material(self, store, ref):
         maximum = min(self.bounds.max_control_bytes, self.bounds.max_resident_bytes // 32)
