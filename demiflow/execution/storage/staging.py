@@ -908,11 +908,9 @@ class DriverArtifactPort:
         """Fix a trusted driver publication to its original action's existing P."""
         from copy import copy
         identifier(cut_key)
-        with self._action.context.journal.execution_guard(self._action.context.fence) as db:
-            root, _ = self._action.context.journal._checkpoint_root(db, self._action.context.fence,
-                                                                  cut_key, self._bounds, open_only=True)
-            if root['action_id'] != self._action.action_id:
-                raise DataflowError('FENCED', 'Driver publication belongs to another action')
+        self._action.context.journal.validate_checkpoint_publication(
+            self._action.context.fence, action_id=self._action.action_id,
+            cut_key=cut_key, bounds=self._bounds)
         view = copy(self)
         view._checkpoint_cut_key = cut_key
         return view

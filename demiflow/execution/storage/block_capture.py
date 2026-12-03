@@ -48,10 +48,15 @@ class FrozenRecordBlocks:
     size: int
     retained_bytes: int
     tail: FrozenTail | None = None
+    native: tuple = ()  # Original immutable batch holders, each with its own close.
 
     def close(self):
-        if self.tail is not None:
-            self.tail.prefix.close()
+        try:
+            if self.tail is not None:
+                self.tail.prefix.close()
+        finally:
+            for hold in self.native:
+                hold.close()
 
 
 def forest_seal_storage_bound(*, bounds):
@@ -98,7 +103,8 @@ def capture_record_blocks(blocks, *, bounds, capture_limit=None):
         raise DataflowError('BUDGET_EXCEEDED', 'Captured forest exceeds its original depth bound')
     retained = (metadata_bytes([blocks.columns, tuple(blocks._layouts)])
                 + _CAPTURE_FOREST_BYTES * len(blocks.blocks) + _CAPTURE_ROOT_BYTES * roots + _CAPTURE_BASE_BYTES
-                + (512 if blocks._tail is not None else 0))
+                + (512 if blocks._tail is not None else 0)
+                + sum(hold.state.retained + 128 for hold in blocks._native_pending))
     if retained > bounds.max_state_bytes:
         raise DataflowError('BUDGET_EXCEEDED', 'Block capture exceeds its original state window')
     if capture_limit is not None:
@@ -111,18 +117,29 @@ def capture_record_blocks(blocks, *, bounds, capture_limit=None):
         tuple((ArtifactRef(**entry['ref']), entry['rows'], entry['bytes'], entry['height'])
               for entry in forest.roots), forest.rows, forest.bytes, forest._sealed)
         for tag, forest in blocks.blocks.values())
-    if (sum(f.rows for f in forests) + blocks._tail_rows != blocks.rows
-            or sum(f.size for f in forests) + blocks._tail_bytes != blocks.bytes):
+    if (sum(f.rows for f in forests) + blocks._tail_rows + sum(h.state.rows for h in blocks._native_pending) != blocks.rows
+            or sum(f.size for f in forests) + blocks._tail_bytes + sum(h.state.size for h in blocks._native_pending) != blocks.bytes):
         raise DataflowError('INVALID_CONTRACT', 'Captured forest totals differ from their original blocks')
     tail = None
     if blocks._tail is not None:
         tag = blocks.blocks[blocks._tail_key][0]
         tail = FrozenTail(tag, blocks._tail_rows, blocks._tail_bytes, blocks._tail_materials,
                           blocks._tail.retain_prefix(blocks._tail_bytes))
-    return FrozenRecordBlocks(blocks.partition_id, blocks.partitioned,
-        None if blocks._capture_budget is None else tuple(sorted(blocks._capture_budget.items())),
-        None if blocks.columns is None else tuple(blocks.columns), tuple(sorted(blocks._layouts)),
-        forests, blocks.rows, blocks.bytes, retained, tail)
+    native = []
+    try:
+        for hold in blocks._native_pending:
+            native.append(hold.fork())
+        return FrozenRecordBlocks(blocks.partition_id, blocks.partitioned,
+            None if blocks._capture_budget is None else tuple(sorted(blocks._capture_budget.items())),
+            None if blocks.columns is None else tuple(blocks.columns), tuple(sorted(blocks._layouts)),
+            forests, blocks.rows, blocks.bytes, retained, tail, tuple(native))
+    except BaseException:
+        for hold in native:
+            hold.close()
+        if tail is not None:
+            tail.prefix.close()
+        raise
+
 
 
 def restore_record_blocks(capture, *, services, frame_call, blocks_type):
@@ -142,21 +159,29 @@ def restore_record_blocks(capture, *, services, frame_call, blocks_type):
     else:
         result = blocks_type(services, capture.partition_id, partitioned=capture.partitioned,
                             budget=budget, frame_call=frame_call)
-    for source in capture.forests:
-        key = result._block(source.tag)
-        forest = result.blocks[key][1]
-        forest.roots = [dict(ref=asdict(ref), rows=rows, bytes=size, height=height)
-                        for ref, rows, size, height in source.roots]
-        forest.rows, forest.bytes, forest._sealed = source.rows, source.size, source.sealed
-    result._layouts = set(capture.layouts)
-    result.retain_columns(capture.columns)
-    result._metadata_revision += 1
-    result.rows, result.bytes = capture.rows, capture.size
-    result._admit_metadata()
-    if capture.tail is not None:
-        tail = capture.tail
-        result._tail_key = result._block(tail.tag)
-        result._tail = tail.prefix.fork()
-        result._tail_rows, result._tail_bytes = tail.rows, tail.size
-        result._tail_materials = tail.materials
-    return result
+    try:
+        for source in capture.forests:
+            key = result._block(source.tag)
+            forest = result.blocks[key][1]
+            forest.roots = [dict(ref=asdict(ref), rows=rows, bytes=size, height=height)
+                            for ref, rows, size, height in source.roots]
+            forest.rows, forest.bytes, forest._sealed = source.rows, source.size, source.sealed
+        result._layouts = set(capture.layouts)
+        result.retain_columns(capture.columns)
+        result._metadata_revision += 1
+        result.rows, result.bytes = capture.rows, capture.size
+        result._check_workspace(sum(h.state.retained for h in capture.native))
+        for hold in capture.native:
+            result._native_pending.append(hold.fork())
+        result._metadata_revision += 1
+        result._admit_metadata()
+        if capture.tail is not None:
+            tail = capture.tail
+            result._tail_key = result._block(tail.tag)
+            result._tail = tail.prefix.fork()
+            result._tail_rows, result._tail_bytes = tail.rows, tail.size
+            result._tail_materials = tail.materials
+        return result
+    except BaseException:
+        result.close()
+        raise

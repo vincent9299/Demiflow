@@ -115,31 +115,52 @@ def read_history_carrier(directory, ref, *, max_bytes):
             raise _err("INVALID_CONTRACT", str(exc.detail))
         raise _err("CORRUPT_ARTIFACT", str(exc.detail))
 
-def read_json_artifact(store, ref, *, max_bytes):
-    """Bounded read of one store artifact into a JSON object."""
+def read_json_artifact(store, ref, *, max_bytes, bounds, resident_bytes=None, retained=0):
+    """Authenticate a JSON object under explicit caller read/resident budgets.
+
+    Only the public store.read protocol is used. Its next chunk may be the whole
+    encoded object, so that coexistence is admitted before the first read. The
+    caller keeps the decoded value charged for its actual retained lifetime.
+    """
     from demiflow.execution.contracts.record_codec import admit_workspace, decode_metadata
     from demiflow.execution.contracts.dataflow import Bounds
-    bounds = getattr(store, '_bounds', None)
+    _validate_ref(ref, what='JSON artifact')
     if type(bounds) is not Bounds:
-        raise DataflowError('INVALID_CONTRACT', 'JSON artifact reader requires original store bounds')
-    if type(max_bytes) is not int or max_bytes <= 0:
-        raise DataflowError('INVALID_CONTRACT', 'JSON artifact read budget must be a positive int')
+        raise DataflowError('INVALID_CONTRACT', 'JSON artifact reader requires explicit original bounds')
+    if type(max_bytes) is not int or not 0 < max_bytes < 2**63:
+        raise DataflowError('INVALID_CONTRACT', 'JSON artifact read budget must be a positive int63')
     if ref.size_bytes > max_bytes:
         raise DataflowError('BUDGET_EXCEEDED', 'JSON artifact exceeds read budget')
-    admit_workspace(2 * ref.size_bytes + 2 * min(ref.size_bytes, bounds.max_row_bytes) + 512, bounds)
+    admit_workspace(4 * ref.size_bytes + 512, bounds, resident_bytes=resident_bytes, retained=retained)
     raw = bytearray()
-    chunks = read_sealed_chunks(store, ref, media_type=ref.media_type, max_bytes=max_bytes)
+    chunks = store.read(ref, max_bytes=max_bytes)
+    failure = None
     try:
         for chunk in chunks:
+            if type(chunk) is not bytes or len(raw) + len(chunk) > ref.size_bytes:
+                raise DataflowError('CORRUPT_ARTIFACT', 'JSON artifact chunks exceed the original body')
             raw.extend(chunk)
+            del chunk
+        if len(raw) != ref.size_bytes:
+            raise DataflowError('CORRUPT_ARTIFACT', 'JSON artifact length differs')
+    except BaseException as exc:
+        failure = exc
+        raise
     finally:
-        chunks.close()
+        try:
+            close = getattr(chunks, 'close', None)
+            if close is not None:
+                close()
+        except BaseException as cleanup:
+            if failure is None:
+                raise
+            failure.add_note('JSON artifact cleanup also failed: ' + str(cleanup))
     try:
-        value = decode_metadata(raw, bounds)
+        value = decode_metadata(raw, bounds, resident_bytes=resident_bytes, retained=retained)
     except ValueError:
-        raise _err("CORRUPT_ARTIFACT", "artifact is not valid JSON")
+        raise _err('CORRUPT_ARTIFACT', 'artifact is not valid JSON')
     if type(value) is not dict:
-        raise _err("INVALID_CONTRACT", "artifact is not a JSON object")
+        raise _err('INVALID_CONTRACT', 'artifact is not a JSON object')
     return value
 
 

@@ -326,14 +326,25 @@ def test_unknown_old_carrier_cannot_complete_by_guessing_business_material(tmp_p
             value, media = [shape], 'application/x-demiflow-kernel-image-v3'
         root = put(store, json.dumps(value).encode(), media)
         trace = _Trace(run.journal, store._bounds, typed_roots=True)
-        with pytest.raises(UnprovenGC):
+        # v3 is now a declared 16-owned format; malformed fields are rejected
+        # by that closed validator rather than by 14's unknown-carrier gate.
+        rejected = DataflowError if carrier == 'legacy_frontier' else UnprovenGC
+        with pytest.raises(rejected) as invalid:
             trace.walk(roots=(root,))
+        if carrier == 'legacy_frontier':
+            assert invalid.value.code == 'INVALID_CONTRACT'
+            assert 'unknown original v3 writer field family' in str(invalid.value)
         assert tuple(trace.refs.values()) == (root,)
         operation = identity(['unproven-old-carrier', carrier])
-        with pytest.raises(DataflowError, match='Cannot verify the original typed closure') as failure:
+        message = ('unknown original v3 writer field family' if carrier == 'legacy_frontier'
+                   else 'Cannot verify the original typed closure')
+        with pytest.raises(DataflowError, match=message) as failure:
             run.journal.retain_artifact_closure(run.fence, root, owner='original-material-owner',
                 operation_id=operation, bounds=store._bounds)
-        assert isinstance(failure.value.__cause__, UnprovenGC)
+        if carrier == 'legacy_frontier':
+            assert failure.value.code == 'INVALID_CONTRACT'
+        else:
+            assert isinstance(failure.value.__cause__, UnprovenGC)
         with run.journal._connection() as db:
             from demiflow.execution.journal.artifact_closures import complete
             assert not complete(db, operation)

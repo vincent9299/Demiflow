@@ -19,6 +19,17 @@ class RecordSchemas:
         self._output = (None, None)
         self._lock = threading.RLock()
 
+    @property
+    def output_schema(self):
+        """Borrow the current immutable output schema under its original lock."""
+        with self._lock:
+            return self._output[0]
+
+    def clear_cache(self):
+        """Drop this owner's local schema caches; no artifact or root is deleted."""
+        with self._lock:
+            self._input = self._output = (None, None)
+
     def put(self, schema):
         if schema is None:
             return None

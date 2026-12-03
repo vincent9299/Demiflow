@@ -64,8 +64,5 @@ class ArtifactProofs:
 
 
 def verify_artifact(run, path, size, sha256):
-    with run._object_resource_lock:
-        proofs = getattr(run, '_artifact_proofs', None)
-        if proofs is None:
-            proofs = run._artifact_proofs = ArtifactProofs()
-    proofs.verify(path, size, sha256)
+    """Verify through the run's bounded verifier with its original lifetime."""
+    run.artifact_proof_verifier().verify(path, size, sha256)

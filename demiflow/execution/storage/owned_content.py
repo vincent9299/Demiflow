@@ -946,7 +946,7 @@ def _owned_reclamation_fault(name, operation_id):
     """Internal crash seam, never a caller-selected reclamation policy."""
 
 
-def reclaim_engine_owned_content(journal, fence, reference, *, retiring_closure, deadline):
+def reclaim_engine_owned_content(journal, fence, reference, *, retiring_closure, deadline, materialized_release=None):
     """Settle one original body's actual deletion using the existing ledger.
 
     Original publication exclusion spans physical phases; each authority check
@@ -1015,7 +1015,7 @@ def reclaim_engine_owned_content(journal, fence, reference, *, retiring_closure,
                 previous = getattr(_LOCAL, 'engine_owned_reclamations', {})
                 _LOCAL.engine_owned_reclamations = {**previous, key: observation}
                 try:
-                    admitted = journal.prepare_engine_owned_reclamation(fence, reference,
+                    admitted = journal.prepare_engine_owned_reclamation(fence, reference, materialized_release=materialized_release,
                         retiring_closure=retiring_closure, bounds=bounds)
                     if admitted is None:
                         return 0  # Another original holder keeps its body.
@@ -1026,7 +1026,7 @@ def reclaim_engine_owned_content(journal, fence, reference, *, retiring_closure,
                         observation.quarantine()
                         _owned_reclamation_fault('after_rename', operation)
                     if observation.phase == 'quarantined':
-                        journal.confirm_engine_owned_quarantine(fence, reference,
+                        journal.confirm_engine_owned_quarantine(fence, reference, materialized_release=materialized_release,
                             operation_id=operation, retiring_closure=retiring_closure, bounds=bounds)
                         observation.intent.update(status='quarantined',
                             quarantine_version=dict(observation.body.version))
@@ -1034,7 +1034,7 @@ def reclaim_engine_owned_content(journal, fence, reference, *, retiring_closure,
                         observation.delete()
                         _owned_reclamation_fault('after_unlink', operation)
                     observation.current()
-                    result = journal.finish_engine_owned_reclamation(fence, reference,
+                    result = journal.finish_engine_owned_reclamation(fence, reference, materialized_release=materialized_release,
                         operation_id=operation, retiring_closure=retiring_closure, bounds=bounds)
                     check()
                     return result

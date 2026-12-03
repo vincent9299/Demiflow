@@ -87,8 +87,8 @@ class RunArtifactStore:
         self._reclamation_binding = validate_reclamation_binding(reclamation_binding, store_id=store_id)
         if self._reclamation_binding is not None:
             from ..contracts.recovery_contract import document
-            from ..contracts.dataflow_codec import _thaw_json
-            document(_thaw_json(self._reclamation_binding), maximum=bounds.max_control_bytes)
+            from ..contracts.dataflow import thaw_json
+            document(thaw_json(self._reclamation_binding), maximum=bounds.max_control_bytes)
         self._bounds = bounds
         self._io_gate = StoreIOGate()
         self._resumed_storage_facts = None
@@ -128,6 +128,7 @@ class RunArtifactStore:
         _no_symlink(root)
         self._root = root
         self._readonly = readonly
+        self._allocation_scope_id = None
         self.store_id = store_id
         self._journal = journal
         self._bounds = bounds
@@ -202,6 +203,16 @@ class RunArtifactStore:
         except BaseException:
             self.close()
             raise
+
+    @property
+    def readonly(self) -> bool:
+        """Return the original construction mode without I/O or new authority."""
+        return self._readonly
+
+    @property
+    def allocation_scope_id(self) -> str | None:
+        """Return this view's original allocation scope, or None for its parent."""
+        return self._allocation_scope_id
 
     def with_journal(self, journal: "ArtifactAuthorityPort") -> "RunArtifactStore":
         """Borrow this physical writer with a fixed logical-work authority.

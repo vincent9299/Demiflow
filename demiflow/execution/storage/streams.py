@@ -6,15 +6,13 @@ from pathlib import Path
 from demiflow.execution.contracts.dataflow import thaw_record_value, stage_resident_bytes
 from demiflow.execution.contracts.record_codec import loads_row
 
-from demiflow.execution.contracts.record_codec import row_upper, mapped_row_bytes, mapped_member, _window, _resident_budget, MAPPED_ARROW_MEDIA
+from demiflow.execution.contracts.record_codec import row_upper, mapped_row_bytes, mapped_member, MAPPED_ARROW_MEDIA
 
-from demiflow.execution.contracts.record_codec import _MAGIC as _ARROW_MAGIC, _HEADER as _ARROW_HEADER
 
-import hashlib
 import json
-from demiflow.execution.contracts.state_codec import PACK_MEDIA, _MAGIC, _MAX_MEMBERS, _HEADER_BYTES, pack_limit
+from demiflow.execution.contracts.state_codec import PACK_MEDIA, pack_limit
 
-from demiflow.execution.contracts.record_codec import document_limit, line_limit, read_chunk_bytes, _frame_budget_error, _admit, resident_limit, decode_frame
+from demiflow.execution.contracts.record_codec import document_limit, line_limit, read_chunk_bytes, _frame_budget_error, admit_workspace, decode_frame
 
 import sys
 from demiflow.execution.contracts.dataflow_errors import DataflowError
@@ -141,7 +139,7 @@ def read_document(ref, store, bounds, *, resident_bytes=None, retained=0, _maxim
         _frame_budget_error('stored document exceeds frame byte bound')
     from demiflow.execution.storage.objects import RunArtifactStore
     chunk_size = min(size, read_chunk_bytes(bounds, resident_bytes)) if isinstance(store, RunArtifactStore) else size
-    _admit(retained + 2 * size + 2 * chunk_size + 512, resident_limit(bounds, resident_bytes))
+    admit_workspace(2 * size + 2 * chunk_size + 512, bounds, resident_bytes=resident_bytes, retained=retained)
     options = {'chunk_bytes':max(1, chunk_size)} if isinstance(store, RunArtifactStore) else {}
     output = bytearray(size)
     destination = memoryview(output)
@@ -165,7 +163,7 @@ def frame_stream(chunks, bounds, *, resident_bytes=None, check_workspace=None):
 
     return _ReplayLines(chunks, chunk_bytes=read_chunk_bytes(bounds, resident_bytes),
         check=(check_workspace if check_workspace is not None
-               else lambda size: _admit(size, resident_limit(bounds, resident_bytes))))
+               else lambda size: admit_workspace(size, bounds, resident_bytes=resident_bytes)))
 
 def read_pending_frame(ref, store, bounds, *, resident_bytes):
     raw = read_document(ref, store, bounds, resident_bytes=resident_bytes, _maximum=line_limit(bounds))
@@ -184,56 +182,37 @@ def iter_kernel_images(store, ref, bounds, *, _read=None):
     if ref.media_type != PACK_MEDIA or ref.size_bytes > limit:
         raise DataflowError('BUDGET_EXCEEDED', 'kernel pack exceeds original recovery workspace')
     read = store.read if _read is None else _read
-    stream = _ChunkStream(read(ref, max_bytes=max(1, limit)))
-    seen = set()
+    from demiflow.execution.contracts.state_codec import iter_kernel_pack_members
+    chunks = read(ref, max_bytes=max(1, limit))
+    # Reserve an original body-sized window for the caller's selected member
+    # while later members are parsed. No member may escape as a verified pack
+    # until both parser and original outer store iterator have reached EOF.
+    members = iter_kernel_pack_members(chunks, bounds=bounds, max_bytes=ref.size_bytes,
+                                       retained=ref.size_bytes)
     try:
-        if stream.readline(len(_MAGIC)) != _MAGIC:
-            raise ValueError('kernel pack version')
-        count = stream.readline(2)
-        if count not in tuple(str(n).encode() + b'\n' for n in range(2, _MAX_MEMBERS + 1)):
-            raise ValueError('kernel pack member count')
-        for _ in range(int(count)):
-            value = json.loads(stream.readline(_HEADER_BYTES))
-            if (type(value) is not list or len(value) != 4
-                    or type(value[0]) is not str or not 1 <= len(value[0]) <= 64
-                    or type(value[1]) is not str or not 1 <= len(value[1]) <= 128
-                    or type(value[2]) is not int or not 1 <= value[2] <= limit
-                    or type(value[3]) is not str or len(value[3]) != 64
-                    or any(c not in '0123456789abcdef' for c in value[3])):
-                raise ValueError('kernel pack member header')
-            key = (value[0], value[1])
-            if key in seen:
-                raise ValueError('duplicate kernel pack member')
-            seen.add(key)
-            raw = stream.read(value[2])
-            if (len(raw) != value[2] or hashlib.sha256(raw).hexdigest() != value[3]
-                    or stream.read(1) != b'\n'):
-                raise ValueError('kernel pack member digest/length')
-            yield key, raw
-            del raw
-        if stream.read(1):
-            raise ValueError('kernel pack trailing bytes')
-    except (ValueError, TypeError, UnicodeError) as error:
-        raise DataflowError('CORRUPT_ARTIFACT', str(error)) from error
+        yield from members
     finally:
-        stream.close()
+        members.close()
+
 
 
 def put_arrow_batch(batch, raw_header, estimate, media_type, store):
     """Stream one pre-admitted uncompressed IPC batch to the original artifact store."""
-    import pyarrow as pa
-    sink = pa.BufferOutputStream()
-    with pa.ipc.new_stream(sink, batch.schema) as writer:
-        writer.write_batch(batch)
-    buffer = sink.getvalue()
-    size = 12 + len(raw_header) + buffer.size
-    if size > estimate:
-        raise DataflowError('BUDGET_EXCEEDED', 'Arrow IPC exceeded its pre-admitted encoding window')
-    def chunks():
-        yield _ARROW_MAGIC + _ARROW_HEADER.pack(len(raw_header)) + raw_header
-        for offset in range(0, buffer.size, 65536):
-            yield buffer.slice(offset, min(65536, buffer.size - offset)).to_pybytes()
-    return store.put(chunks(), max_bytes=estimate, media_type=media_type)
+    from demiflow.execution.contracts.record_codec import arrow_payload_chunks
+    chunks = arrow_payload_chunks(batch, raw_header, estimate=estimate, media_type=media_type)
+    failure = None
+    try:
+        return store.put(chunks, max_bytes=estimate, media_type=media_type)
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        try:
+            chunks.close()
+        except BaseException as cleanup:
+            if failure is None:
+                raise
+            failure.add_note('Arrow encoder cleanup also failed: ' + str(cleanup))
 
 
 def store_mapped_arrow(batch, bindings, schema_ref, *, store, bounds, assignment=None, retained_bytes):
@@ -241,10 +220,10 @@ def store_mapped_arrow(batch, bindings, schema_ref, *, store, bounds, assignment
     import json
     import pyarrow as pa
     from demiflow.execution.contracts.dataflow import ArtifactRef, Record
-    from demiflow.execution.contracts.dataflow_codec import _thaw_json as thaw_control_json
-    from demiflow.execution.contracts.record_codec import _encode_record_document as encode_record_document
-    from demiflow.execution.contracts.record_codec import metadata_bytes, _json_shape
-    window = _window(bounds, assignment)
+    from demiflow.execution.contracts.dataflow import thaw_json as thaw_control_json
+    from demiflow.execution.contracts.record_codec import encode_document
+    from demiflow.execution.contracts.record_codec import metadata_bytes, json_encoding_shape, arrow_payload_budget
+    window, resident_budget = arrow_payload_budget(bounds, assignment)
     header_limit = min(8192, bounds.max_control_bytes)
     if len(bindings) != batch.num_rows:
         raise DataflowError('INVALID_CONTRACT', 'Mapped Arrow bindings differ from batch rows')
@@ -254,7 +233,7 @@ def store_mapped_arrow(batch, bindings, schema_ref, *, store, bounds, assignment
     if batch.num_rows * 68 + 128 > header_limit:
         return None
     metadata += 3 * metadata_bytes(tuple((source.source_position, source.material_refs) for _, source in bindings))
-    if retained_bytes + metadata + 4 * header_limit > _resident_budget(bounds, assignment):
+    if retained_bytes + metadata + 4 * header_limit > resident_budget:
         return None
     sizes = []
     for index in range(batch.num_rows):
@@ -268,16 +247,16 @@ def store_mapped_arrow(batch, bindings, schema_ref, *, store, bounds, assignment
     members = [mapped_member(key, source.source_position) for key, source in bindings]
     value = dict(v=1, members=members, sizes=sizes, schema=schema_ref.digest, count=batch.num_rows)
     try:
-        header_size, header_resident = _json_shape(value, header_limit)
+        header_resident, header_size, _ = json_encoding_shape(value, max_bytes=header_limit)
     except DataflowError as exc:
         if exc.code == 'BUDGET_EXCEEDED':
             return None
         raise
-    if retained_bytes + metadata + header_resident + 2 * header_size > _resident_budget(bounds, assignment):
+    if retained_bytes + metadata + header_resident + 2 * header_size > resident_budget:
         return None
     header = json.dumps(value, sort_keys=True, separators=(',', ':')).encode()
     estimate = pa.ipc.get_record_batch_size(batch) + schema_ref.size_bytes + len(header) + 256
-    if estimate > window or retained_bytes + 8 * estimate + window > _resident_budget(bounds, assignment):
+    if estimate > window or retained_bytes + 8 * estimate + window > resident_budget:
         return None
     probe = ArtifactRef('0' * 64, estimate, schema_ref.store_id, '0' * 64, MAPPED_ARROW_MEDIA)
     def records(ref):
@@ -286,7 +265,11 @@ def store_mapped_arrow(batch, bindings, schema_ref, *, store, bounds, assignment
                          source.sequence, schema_ref, material_refs=source.material_refs)
     try:
         for record in records(probe):
-            encode_record_document(record, max_bytes=bounds.max_row_bytes)
+            raw = encode_document(record, bounds, resident_bytes=resident_budget,
+                                  payload_limit=bounds.max_row_bytes, retained=retained_bytes + metadata)
+            if len(raw) > bounds.max_row_bytes:
+                return None  # Preserve the original reference-document fallback.
+            del raw
     except DataflowError as exc:
         if exc.code == 'BUDGET_EXCEEDED':
             return None

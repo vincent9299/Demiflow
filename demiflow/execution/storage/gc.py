@@ -255,16 +255,14 @@ def _exclusive(journal, fence, *, checkpoint=None):
     # marker only permits this thread's bounded internal journal/read operations.
     with journal._publication_lease(0), exclusive_access(
             journal.directory / '.dataflow-store', journal_identity(protocol)):
-        with journal.execution_guard(fence):
-            pass
+        journal.check_execution_owner(fence)
         if checkpoint is None:
             from demiflow.execution.journal.run_reader import require_gc_resource_cleanup
             require_gc_resource_cleanup(journal)
         else:
-            from demiflow.execution.journal.checkpoint_gc import require_ready
             action_id, pause_id, bounds = checkpoint
-            with journal.execution_guard(fence) as db:
-                require_ready(db, fence, action_id, pause_id, bounds, staging=False)
+            journal.require_checkpoint_gc_ready(fence, action_id=action_id,
+                pause_id=pause_id, bounds=bounds, staging=False)
         yield
 
 
@@ -708,7 +706,7 @@ class _Trace:
                 self._work_completion_roots(decoded)
                 return
             raise UnprovenGC('Wire carrier has no declared material roots')
-        if schema in ('demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6', 'demiflow.worker-frontier.v7'):
+        if schema in ('demiflow.worker-frontier.v3', 'demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6', 'demiflow.worker-frontier.v7'):
             from demiflow.execution.contracts.worker_frontier import worker_frontier_roots
             for ref in worker_frontier_roots(value, bounds=self.bounds):
                 self.add(ref)
@@ -765,8 +763,8 @@ class _Trace:
             # AggregateState has a small closed DTO, including its declared
             # state_ref. Its asdict representation uses the original dict tag.
             from demiflow.execution.contracts import state_codec
-            from demiflow.execution.contracts.record_codec import _json_shape
-            size, held = _json_shape(value, self.bounds.max_control_bytes)
+            from demiflow.execution.contracts.record_codec import json_encoding_shape
+            held, size, _ = json_encoding_shape(value, max_bytes=self.bounds.max_control_bytes)
             if held + 10 * size > self.bounds.max_resident_bytes // 4:
                 raise _TraceBudget('Aggregate state descriptor exceeds decode workspace')
             # The original producer packs asdict(AggregateState), so state_ref
@@ -1200,7 +1198,7 @@ class _Trace:
                         if not (type(decoded) is dict and (decoded.get('schema') in schemas
                                 or set(decoded) == {'ref','count','bytes'})):
                             raise UnprovenGC('Unknown generic JSON artifact carrier')
-                    if type(decoded) is dict and decoded.get('schema') in ('demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6', 'demiflow.worker-frontier.v7'):
+                    if type(decoded) is dict and decoded.get('schema') in ('demiflow.worker-frontier.v3', 'demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6', 'demiflow.worker-frontier.v7'):
                         from ..contracts.worker_frontier import worker_frontier_roots
                         for member in worker_frontier_roots(decoded, bounds=self.bounds):
                             self.add(member)
@@ -1277,7 +1275,25 @@ def collect_retired_checkpoint_material(action, *, pause_id, bounds, max_objects
         checkpoint=(action.action_id, pause_id, bounds), action=action)
 
 
-def collect_retired_chunks(action, *, bounds, max_objects=64):
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class ChunkGCCursor:
+    """Finite scan hints only; neither settlement nor authority to delete."""
+    after: tuple[str, str] = ('', '')
+    scope_after: str = ''
+
+    def __post_init__(self):
+        if (type(self.after) is not tuple or len(self.after) != 2
+                or any(type(v) is not str for v in self.after)
+                or type(self.scope_after) is not str
+                or len(self.after[0]) > 128 or len(self.after[1]) > 64
+                or len(self.scope_after) > 128):
+            raise ValueError('Chunk GC cursor exceeds its bounded identity fields')
+
+
+def collect_retired_chunks(action, *, bounds, max_objects=64, cursor=None):
     """Reclaim a bounded page authorized by the original chunk-scope ledger.
 
     Each object has its own actual EX descriptor. Other workers and model
@@ -1288,7 +1304,11 @@ def collect_retired_chunks(action, *, bounds, max_objects=64):
         raise ValueError('GC object page exceeds budget')
     journal, fence = action.context.journal, action.context.fence
     deadline = _maintenance_deadline(action.context, bounds)
-    result = {'removed': 0, 'bytes': 0, 'settled_scopes': (), 'blocked': None}
+    if cursor is None:
+        cursor = ChunkGCCursor()
+    if type(cursor) is not ChunkGCCursor:
+        raise ValueError('Chunk GC needs its original bounded cursor')
+    result = {'removed': 0, 'bytes': 0, 'settled_scopes': (), 'blocked': None, 'next_cursor': cursor}
     if deadline is None:
         result['blocked'] = _insufficient_time()['blocked']
         return result
@@ -1318,14 +1338,15 @@ def collect_retired_chunks(action, *, bounds, max_objects=64):
                     collector_host=host, deadline=deadline)
                 result['removed'] += 1
         if scanned < max_objects:
-            # Only two bounded cursors live on this original action. They are
-            # scan hints, never facts used for refund/released-position proof.
-            after = getattr(action, '_chunk_gc_after', ('', ''))
+            # Return bounded scan hints to the original driver. They never
+            # count as refund or released-position proof.
+            after = result['next_cursor'].after
             rows = gc_object_page(journal, after=after, mode='chunk_object', action_id=action.action_id)
-            action._chunk_gc_after = ('', '')
+            if not rows:
+                result['next_cursor'] = ChunkGCCursor(scope_after=result['next_cursor'].scope_after)
             for item in rows[:max_objects - scanned]:
                 _check_time(deadline)
-                action._chunk_gc_after = (item['store_id'], item['digest'])
+                result['next_cursor'] = ChunkGCCursor((item['store_id'], item['digest']), result['next_cursor'].scope_after)
                 try:
                     target = journal.directory / '.dataflow-store' / item['store_id'] / 'objects' / item['digest']
                     with files(item) as (binding, host):
@@ -1351,8 +1372,8 @@ def collect_retired_chunks(action, *, bounds, max_objects=64):
         from demiflow.execution.journal.chunk_settlement import reconcile as reconcile_scopes
         reconcile_scopes(journal, fence, action.action_id, limit=max_objects, deadline=deadline)
         settled, after = journal.settled_artifact_scopes(fence, action.action_id,
-            after=getattr(action, '_chunk_gc_scope_after', ''), limit=max_objects)
-        action._chunk_gc_scope_after = after or ''
+            after=result['next_cursor'].scope_after, limit=max_objects)
+        result['next_cursor'] = ChunkGCCursor(result['next_cursor'].after, after or '')
         result['settled_scopes'] = settled
     except Exception as exc:
         result['blocked'] = result['blocked'] or str(exc)
@@ -1376,8 +1397,8 @@ def _collect(journal, fence, *, bounds, max_objects=64, deadline=None, checkpoin
                 # blocks the next proof; no absence/timeout earns a refund.
                 recover_staging(action, bounds=bounds, max_items=min(4096, bounds.max_pending_events),
                                 deadline=deadline)
-                with journal.execution_guard(fence) as db:
-                    purpose = require_ready(db, fence, checkpoint[0], checkpoint[1], bounds)
+                journal.require_checkpoint_gc_ready(fence, action_id=checkpoint[0],
+                    pause_id=checkpoint[1], bounds=bounds, staging=True)
             for item in journal.dataflow_gc_intents():
                 if checkpoint is not None:
                     with journal.execution_guard(fence) as db:
@@ -1474,30 +1495,24 @@ def _maintenance_deadline(run, bounds):
 
 
 def defer_run_gc(run, bounds):
-    """One conservative budget per run, never a growing action/worker list."""
-    from dataclasses import fields, replace
-    previous = getattr(run, '_published_gc_pending', None)
-    run._published_gc_pending = (bounds if previous is None else replace(previous,
-        **{field.name: min(getattr(previous,field.name),getattr(bounds,field.name))
-           for field in fields(bounds)}))
+    """Register one bounded request with the original run lifecycle owner."""
+    run.request_material_gc(bounds)
 
 
-def finish_run_gc(run):
-    """Finish deferred collection after the original run resource owners exit."""
-    bounds = getattr(run, '_published_gc_pending', None)
-    run._published_gc_pending = None
-    if getattr(run,'_published_gc_guard_failed',False):
-        run._published_gc_result = {'removed':0,'bytes':0,'blocked':'Original owner exit remains unconfirmed'}
-        return
-    if bounds is None:
-        return
+def finish_run_gc(journal, fence, *, bounds, deadline):
+    """Return bounded physical collection; the run owner retains request/result.
+
+    The supplied monotonic deadline is never renewed. The original journal and
+    real exclusion still authorize every deletion; this port accepts no exit flag.
+    """
+    import math
+    if type(deadline) not in (int, float) or not math.isfinite(deadline):
+        raise ValueError('Final GC requires the original finite monotonic deadline')
     try:
-        deadline = _maintenance_deadline(run,bounds)
-        run._published_gc_result = (dict(_insufficient_time(), deferred=True) if deadline is None else
-            _collect(run.journal,run.fence,bounds=bounds,deadline=deadline))
+        _check_time(deadline)
+        return _collect(journal, fence, bounds=bounds, deadline=deadline)
     except Exception as exc:
-        # Cleanup failures never overwrite a business/cancellation exception.
-        run._published_gc_result = {'removed':0,'bytes':0,'blocked':str(exc)}
+        return {'removed': 0, 'bytes': 0, 'blocked': str(exc)}
 
 
 def unlink_unprotected_artifact(path):
