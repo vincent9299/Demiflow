@@ -22,6 +22,93 @@ def _bounds(run):
     return resolve_runtime_policy({}, run.limits, provider='local')[1]
 
 
+def test_source_recovery_orchestration_captures_before_current_action_binding(tmp_path, monkeypatch):
+    """Entry ordering uses real claims/15 reads; 13's proof is an explicit seam."""
+    from demiflow.execution.checkpoint import history
+    captured = []
+    def capture(run, *, bounds):
+        assert not run.active and not run._execution_control_ready
+        assert run._execution_shares is None
+        assert run.execution_binding[:3] == (run.ref.run_id, run.attempt, run.fence)
+        original_ids = run.journal.native_recovery_action_ids(run.fence, bounds=bounds)
+        snapshot = object()  # Only 13 interprets the actual snapshot shape.
+        captured.append((run, original_ids, snapshot, bounds))
+        return snapshot
+    monkeypatch.setattr(history, 'capture_run_source_recovery', capture, raising=False)
+    with pytest.raises(Interrupted), RunContext.start(tmp_path / 'run') as first:
+        reference = first.ref
+        assert captured[-1][1] == ()
+        first.journal.bind_execution_action(first.fence, 'prior-action', {})
+        assert first._source_recovery_snapshot is captured[-1][2]
+        raise Interrupted()
+    with RunContext.resume(reference) as resumed:
+        assert captured[-1][1] == ('prior-action',)
+        resumed.journal.bind_execution_action(resumed.fence, 'current-action', {})
+        assert captured[-1][1] == ('prior-action',)
+        assert resumed._source_recovery_snapshot is captured[-1][2]
+        state = resumed.get_execution_shares(bounds=_bounds(resumed))
+        assert resumed._source_window_recovery_pending
+        assert state._source_window_recovery_pending
+
+
+def test_source_recovery_orchestration_retains_gate_on_proof_error_and_retries(tmp_path, monkeypatch):
+    """This tests 01/07 gate wiring, not 13's material authentication."""
+    from demiflow.execution.checkpoint import history
+    snapshot, calls = object(), []
+    monkeypatch.setattr(history, 'capture_run_source_recovery',
+                        lambda run, *, bounds: snapshot, raising=False)
+    def proof(run, *, snapshot, bounds):
+        calls.append((snapshot, bounds))
+        if len(calls) == 1:
+            raise DataflowError('CAPACITY_PENDING', 'original material disposition unresolved')
+    monkeypatch.setattr(history, 'assert_run_source_recovery', proof, raising=False)
+    with RunContext.start(tmp_path / 'run') as run:
+        state = run.get_execution_shares(bounds=_bounds(run))
+        assert state._source_window_recovery_pending
+        with pytest.raises(DataflowError, match='CAPACITY_PENDING'):
+            run.confirm_source_window_recovery()
+        assert run._source_window_recovery_pending and state._source_window_recovery_pending
+        run.confirm_source_window_recovery()
+        run.confirm_source_window_recovery()
+        assert len(calls) == 2
+        assert all(value is snapshot and bounds is run._run_control_bounds
+                   for value, bounds in calls)
+        assert not run._source_window_recovery_pending and not state._source_window_recovery_pending
+
+
+def test_source_recovery_orchestration_cannot_open_after_closing_starts(tmp_path, monkeypatch):
+    from demiflow.execution.checkpoint import history
+    monkeypatch.setattr(history, 'capture_run_source_recovery',
+                        lambda run, *, bounds: object(), raising=False)
+    def closing(run, *, snapshot, bounds):
+        # Closing can begin while the original material reads run outside 01's
+        # lifecycle lock. A completed proof cannot reverse that transition.
+        with run._lifecycle_lock:
+            run._closing = True
+    monkeypatch.setattr(history, 'assert_run_source_recovery', closing, raising=False)
+    with RunContext.start(tmp_path / 'run') as run:
+        state = run.get_execution_shares(bounds=_bounds(run))
+        try:
+            with pytest.raises(RecoveryContractError, match='active run'):
+                run.confirm_source_window_recovery()
+            assert run._source_window_recovery_pending and state._source_window_recovery_pending
+        finally:
+            run._closing = False  # Let the real owner perform its actual exit.
+
+
+def test_source_recovery_orchestration_capture_failure_never_opens_action_entry(tmp_path, monkeypatch):
+    from demiflow.execution.checkpoint import history
+    def capture(run, *, bounds):
+        raise DataflowError('INCOMPATIBLE_HISTORY', 'original inventory unavailable')
+    monkeypatch.setattr(history, 'capture_run_source_recovery', capture, raising=False)
+    run = RunContext.start(tmp_path / 'run')
+    with pytest.raises(DataflowError, match='INCOMPATIBLE_HISTORY'):
+        run.__enter__()
+    assert not run.active and not run._execution_control_ready
+    assert run._source_window_recovery_pending and run._execution_shares is None
+    assert run._lease is None
+
+
 def test_node_only_run_lazily_owns_one_authority_and_never_reopens_after_exit(tmp_path):
     run = RunContext.start(tmp_path / 'run')
     assert run._execution_shares is None and not run.directory.exists()

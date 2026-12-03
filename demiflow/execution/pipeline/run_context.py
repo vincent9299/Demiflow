@@ -333,6 +333,8 @@ class RunContext:
         self._execution_shares = None
         self._run_control_bounds = None
         self._source_window_limits = None
+        self._source_recovery_snapshot = None
+        self._source_window_recovery_pending = True
         self._execution_control_ready = False
         self._execution_control_admitted = False
         self._execution_control_retired = False
@@ -760,9 +762,39 @@ class RunContext:
                 groups = {} if self.execution is None else self.execution.node_groups
                 state = ExecutionShareState(run_id=self.ref.run_id, fence=self.fence,
                     quota_epoch=self.attempt, node_groups=groups, bounds=self._run_control_bounds,
-                    source_window=self._source_window_limits)
+                    source_window=self._source_window_limits,
+                    source_window_recovery_pending=self._source_window_recovery_pending)
                 self._execution_shares = state
             return self._execution_shares
+
+    def confirm_source_window_recovery(self) -> None:
+        """Open source leasing only after original run-wide recovery facts pass.
+
+        The action driver calls this before leasing source credit, after checking
+        a selected recovery image when one exists. The entry's original bounded
+        snapshot and run bounds select 13's factual checks; callers cannot supply
+        a replacement proof. Confirmed result reads need no lease.
+        """
+        with self._lifecycle_lock:
+            self.assert_execution_control_ready()
+            if not self._source_window_recovery_pending:
+                return
+            snapshot = self._source_recovery_snapshot
+            if snapshot is None:
+                raise RecoveryContractError('Source recovery lacks the original entry inventory')
+            state = self.get_execution_shares(bounds=self._run_control_bounds)
+        # Material authentication belongs to 13. Do not hold the lifecycle lock
+        # across its original journal/material reads or replace them with an
+        # empty inventory, a physical exit, or a caller-supplied boolean.
+        from demiflow.execution.checkpoint.history import assert_run_source_recovery
+        assert_run_source_recovery(self, snapshot=snapshot,
+                                   bounds=self._run_control_bounds)
+        with self._lifecycle_lock:
+            self.assert_execution_control_ready()
+            if state is not self._execution_shares:
+                raise RecoveryContractError('Source recovery lost the original run authority')
+            state.confirm_source_window_recovery()
+            self._source_window_recovery_pending = False
 
     def __enter__(self):
         if self._execution_control_retired or self.active:
@@ -869,6 +901,13 @@ class RunContext:
             self._entry_host_cleanup_confirmed = True
             self.journal = RunJournal(self.directory, attempt=self.attempt)
             self._journal_connections.enter_context(self.journal.connection_scope())
+            # Original material rows can lack an action or birth-attempt link.
+            # Let their existing owner capture bounded identities before any
+            # current action/prepare can create indistinguishable rows. This
+            # snapshot is not proof of cleanup and never opens the lease gate.
+            from demiflow.execution.checkpoint.history import capture_run_source_recovery
+            self._source_recovery_snapshot = capture_run_source_recovery(
+                self, bounds=self._run_control_bounds)
             self.journal.clean_orphans(self.fence)
             self._bind_request_share_authority(bounds)
             origin = self.journal.source_binding(_EXECUTION_CONTROL_ORIGIN)
