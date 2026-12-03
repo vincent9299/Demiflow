@@ -1043,7 +1043,13 @@ class DataflowWorkerExecutor:
             self._checkpoint_dirty.set()
             self._work_condition.notify_all()
         runner = getattr(self, '_runner', None)
-        if runner is not None:
+        if (runner is not None and not (owner == 'business'
+                and getattr(runner, '_thread', None) is threading.current_thread())):
+            # The business thread already observes its own returned codec
+            # room. Waking itself turns every empty poll's temporary peak into
+            # a false readiness notification and defeats its no-progress wait.
+            # Saver/queue returns and another thread's real release still wake
+            # this runner; the saver notification above is always preserved.
             runner.wake()
 
     def _wake_storage(self):
