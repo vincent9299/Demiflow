@@ -401,7 +401,7 @@ def _constants():
 def _cpu_gpu_io_graph():
     cpu = _node("src", "source", _kernel("items_source", "cpu", inputs=()), node_kind="source")
     gpu = _node("model", "model_map", _kernel("model_map", "gpu", _profile(gpu=1), state="adapter", effect="journaled"))
-    io = _node("sink", "write", _kernel("write_file", "io", inputs=(InputPort("in", "incremental", "none", None),)), node_kind="terminal")
+    io = _node("sink", "run", _kernel("run", "io", inputs=(InputPort("in", "incremental", "none", None),)), node_kind="terminal")
     edges = [_edge("src", "model"), _edge("model", "sink")]
     return _graph([cpu, gpu, io], edges, ("sink",), ("src",))
 
@@ -529,7 +529,7 @@ def test_p005():
     profile = _profile(memory=8 * MiB)
     src = _node("s", "source", _kernel("items_source", "cpu", profile, inputs=()), node_kind="source")
     prod = _node("p", "map", _kernel("map", "cpu", profile))
-    cons = _node("c", "write", _kernel("write_file", "io", profile), node_kind="terminal")
+    cons = _node("c", "run", _kernel("run", "io", profile), node_kind="terminal")
     graph = _graph([src, prod, cons], [_edge("s", "p"), _edge("p", "c")], ("c",), ("s",))
     bounds = _bounds(max_resident_bytes=10 * MiB, max_control_bytes=MiB)
     stages = place.partition_stages(graph, policy=_policy(), bounds=bounds)
