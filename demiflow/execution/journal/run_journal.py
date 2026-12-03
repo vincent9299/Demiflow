@@ -1625,6 +1625,17 @@ class RunJournal:
         with self._connection() as db:
             return scope_action(db, allocation_scope_id)
 
+    def prepare_external_challenge(self, fence, *, action_id, occurrence_id, declaration, bounds):
+        """Admit and record one sealed persistent-provider challenge before IO."""
+        from .artifact_domains import prepare_external_challenge
+        return prepare_external_challenge(self, fence, action_id=action_id,
+            occurrence_id=occurrence_id, declaration=declaration, bounds=bounds)
+
+    def settle_external_challenge(self, fence, *, operation_id, bounds):
+        """Settle only 14's actually closed original challenge publication."""
+        from .artifact_domains import settle_external_challenge
+        return settle_external_challenge(self, fence, operation_id=operation_id, bounds=bounds)
+
     def record_request_sender(self, fence, binding, *, provider_uid=None):
         """Record one authenticated physical sender before its first share grant.
 
