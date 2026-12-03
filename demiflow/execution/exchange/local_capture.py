@@ -111,6 +111,11 @@ def _completed_boundary_facts(completion, *, work, graph, physical, store, bound
     for output in value['outputs']:
         if output['partition_id'] != work.partition_id or output['occurrence_id'] not in stage.occurrences:
             raise DataflowError('FENCED', 'Natural output changes its original occurrence or partition')
+        if output['occurrence_id'] in graph.terminals and output['rows']:
+            from demiflow.execution.contracts.dataflow_codec import artifact_reference_from_fields
+            if (output['data_ref'] is None or artifact_reference_from_fields(dict(output['data_ref']))
+                    not in completion.sinks.values()):
+                raise DataflowError('CORRUPT_ARTIFACT', 'Natural terminal output lacks its original completed sink material')
         for item in output['blocks']:
             spec = stream_identity(item['stream'], output=True, occurrence=output['occurrence_id'], port=output['output_port'])
             if spec.mode == 'finite_sealed':
