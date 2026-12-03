@@ -112,23 +112,42 @@ def test_unsealed_finite_prerequisite_runs_before_independent_live_input():
         finite_seals={'prefix': object()}, waiting_for=lambda parts: 'merge' in parts, **common) == 3
 
 
-def test_sealed_finite_input_ready_until_original_consumer_finishes_port():
+def test_sealed_finite_input_ready_until_original_consumer_finishes_port(tmp_path):
+    from dataclasses import replace
+    from demiflow.execution.contracts.dataflow import ProducerCompletion
+    from demiflow.execution.contracts.dataflow_codec import compute_physical_digest, compute_whole_work_id
+    from demiflow.execution.contracts.recovery_contract import identity
     from demiflow.execution.exchange.deliveries import DeliveryExchange
-    exchange = DeliveryExchange()
-    spec = SimpleNamespace(edge_id='prefix', channel_id='prefix-channel', mode='finite_sealed',
-        producer_partitions=('source',), consumer_partitions=('left', 'right'))
+    from test_runtime_v3_d import FakeStore
+    from test_runtime_v3_x import make_bounds
+    from test_whole_channel_completion import _channel, _physical
+
+    store = FakeStore(tmp_path / 'store')
+    store._bounds, store.store_id = make_bounds(), 'test'
+    spec = replace(_channel('prefix-channel', 'source', 'left', mode='finite_sealed'),
+                   consumer_partitions=('left', 'right'))
+    physical = _physical(store, (), spec)
+    physical = replace(physical, policy=replace(physical.policy, store_id=store.store_id))
+    physical = replace(physical, plan_id=compute_physical_digest(physical))
+    exchange = DeliveryExchange(bounds=physical.bounds, physical=physical, store=store)
+    owner = dict(work_id=compute_whole_work_id('action-1', physical.plan_revision, 'stage-left', 'left'),
+                 assignment_epoch=3)
     assert not exchange.parked_work_ready({'left'}, (spec,))
-    exchange.finite_seals[spec.channel_id] = object()
+    manifest = store.put(iter((b'{"rows":1}',)), max_bytes=10, media_type='application/json')
+    exchange.record_finite_completion(spec, ProducerCompletion(partition_id='source',
+        generation=spec.route_epoch, status='succeeded', last_sequence=0,
+        manifest_ref=manifest), store=store)
     assert exchange.parked_work_ready({'left'}, (spec,))
     # Merely adopting a manifest, or consuming a prefix, is not port EOI.
-    exchange.prove_frontier('cut1', 'left', {'finite_reads': {'prefix': {'positions': {'source': 1}}}})
+    exchange.prove_frontier(identity('cut1'), 'left',
+        {'finite_reads': {spec.edge_id: {'positions': {'source': 1}}}}, **owner)
     assert exchange.parked_work_ready({'left'}, (spec,))
-    exchange.prove_frontier('cut2', 'left', {'finished_ports': ['prefix']})
+    exchange.prove_frontier(identity('cut2'), 'left', {'finished_ports': [spec.edge_id]}, **owner)
     assert not exchange.parked_work_ready({'left'}, (spec,))
     assert exchange.parked_work_ready({'right'}, (spec,))
-    recovered = DeliveryExchange()
+    recovered = DeliveryExchange(bounds=physical.bounds, physical=physical, store=store)
     recovered.finite_seals.update(exchange.finite_seals)
-    recovered.observe_finished_ports('left', {'finished_ports': ['prefix']})
+    recovered.observe_finished_ports('left', {'finished_ports': [spec.edge_id]})
     assert not recovered.parked_work_ready({'left'}, (spec,))
     assert recovered.parked_work_ready({'right'}, (spec,))
 

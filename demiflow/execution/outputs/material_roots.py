@@ -50,7 +50,38 @@ def write_material_roots(*, declaration, prepared, receipt, bounds):
             raise UnprovenGC('Unknown original write reference grammar')
 
     def scope(value):
-        if not isinstance(value, Mapping) or value.get('schema') != 'demiflow.write.v1':
+        if not isinstance(value, Mapping):
+            return
+        if value.get('schema') == 'demiflow.stream_lance.v3':
+            # Original producer: stream_lance.py@53b7c32f. Retired execution
+            # stays retired; its confirmed input edge is still a material root.
+            if set(value) != {'schema', 'node_id', 'request', 'request_key', 'fresh',
+                              'spec', 'schema_identity', 'reference'}:
+                raise UnprovenGC('Historical stream scope has unknown fields')
+            request = value['request']
+            if (not isinstance(request, Mapping) or set(request) != {'schema', 'invocation',
+                    'ordinal', 'partition', 'records', 'selected', 'batch', 'finish'}
+                    or request['schema'] != value['schema'] or type(request['finish']) is not bool
+                    or type(request['ordinal']) is not int or request['ordinal'] < 0
+                    or type(request['records']) not in (list, tuple)
+                    or len(request['records']) > bounds.max_output_rows
+                    or any(type(item) is not str for item in request['records'])):
+                raise UnprovenGC('Historical stream scope lost its original fixed membership')
+            selected, fresh = request['selected'], value['fresh']
+            if any(type(indices) not in (list, tuple)
+                   or any(type(i) is not int or not 0 <= i < len(request['records']) for i in indices)
+                   or list(indices) != sorted(set(indices)) for indices in (selected, fresh)):
+                raise UnprovenGC('Historical stream selection has invalid original indices')
+            if not set(fresh) <= set(selected) or request['finish'] and request['records']:
+                raise UnprovenGC('Historical stream selection changed its original members')
+            original = ArtifactRef(**request['batch'])
+            if (original.media_type != 'application/x-demiflow-stream-lance-batch'
+                    or original.size_bytes > bounds.max_batch_bytes):
+                raise UnprovenGC('Historical stream batch has an unknown original media or bound')
+            ref(request['batch'])
+            reference(value['reference'])
+            return
+        if value.get('schema') != 'demiflow.write.v1':
             return
         request = value.get('request')
         if not isinstance(request, Mapping) or request.get('schema') != 'demiflow.write.v1':
@@ -89,6 +120,12 @@ def write_material_roots(*, declaration, prepared, receipt, bounds):
             ref(value['ref'])
             preparation(value.get('native'), depth + 1)
         elif keys == {'native', 'reference', 'request_key', 'no_effect'}:
+            preparation(value['native'], depth + 1)
+            reference(value['reference'])
+        elif (keys == {'native', 'reference', 'request_key'}
+              and declaration.get('schema') == 'demiflow.stream_lance.v3'):
+            if any(value[key] != declaration[key] for key in ('reference', 'request_key')):
+                raise UnprovenGC('Historical preparation differs from its original scope')
             preparation(value['native'], depth + 1)
             reference(value['reference'])
         elif {'rows', 'objects'} <= keys and keys <= {'rows', 'objects', 'additional_objects',
@@ -150,6 +187,14 @@ def write_material_roots(*, declaration, prepared, receipt, bounds):
         elif set(body) == {'native', 'reference', 'request_key', 'no_effect'}:
             output(body['native'], depth + 1)
             reference(body['reference'])
+        elif (set(body) == {'native', 'reference', 'request_key'}
+              and declaration.get('schema') == 'demiflow.stream_lance.v3'):
+            if body['request_key'] != declaration['request_key']:
+                raise UnprovenGC('Historical receipt differs from its original request')
+            reference(body['reference'])
+            if body['native'] is not None:
+                from demiflow.lance.model import LanceWriteReceipt
+                LanceWriteReceipt.from_dict(body['native'])
         elif 'rows' in body and 'objects' in body:
             output_body(body['rows'], depth + 1)
         # All other native receipts are target facts. Their arbitrary metadata

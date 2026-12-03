@@ -35,12 +35,66 @@ def test_finite_window_rejects_unusable_or_non_original_grant_before_allocation(
         finite_spool_windows(spec, bounds=bounds, memory_bytes=2)
 
 
+@pytest.mark.parametrize('partitioned', [False, True])
+def test_closed_fragment_proof_bounds_original_codec_without_clamping_to_batch(partitioned):
+    from demiflow.execution.contracts.dataflow import ArtifactRef, Record, BlockPartition
+    from demiflow.execution.contracts import state_codec
+    from demiflow.execution.contracts.record_codec import row_bytes
+    from demiflow.execution.kernels.operator import finite_spool_record_bound
+    from demiflow.execution.worker.checkpoint_budget import _closed_record_metadata
+    policy, bounds = resolve_runtime_policy({}, {}, provider='local')
+    maximum = 2**63 - 1
+    row = {'id': maximum - 1}
+    payload = row_bytes(row, max_bytes=bounds.max_row_bytes)
+    meta = _closed_record_metadata(policy=policy, block_partition=partitioned)
+    value = Record('f' * 64, meta['sp'], None, row, payload, maximum,
+                   ArtifactRef(**meta['s']),
+                   block_partition=BlockPartition(**meta['bp']) if partitioned else None)
+    expected = finite_spool_record_bound(bounds=bounds, policy=policy, payload_bytes=payload,
+                                        block_partition=partitioned)
+    raw = state_codec.record_fragment(value, max_bytes=bounds.max_batch_bytes, bounds=bounds)
+    assert len(raw) + len(state_codec.RECORD_LIST_PREFIX) + len(state_codec.RECORD_LIST_SUFFIX) <= expected
+    narrow = replace(bounds, max_batch_bytes=128)
+    assert finite_spool_record_bound(bounds=narrow, policy=policy, payload_bytes=payload,
+                                    block_partition=partitioned) == expected > narrow.max_batch_bytes
+
+
 def memory_port(*, memory=1024 * 1024, spill=False, segment_rows=2):
     from test_runtime_v3_k import services
     from demiflow.execution.kernels.operator import _SpoolPort
     service = services(bounds=replace(resolve_runtime_policy({}, {}, provider='local')[1],
                                      max_resident_bytes=8 * 1024 * 1024))
     return _SpoolPort('main', service, segment_rows, memory_bytes=memory, allow_spill=spill)
+
+
+def test_recovery_row_restore_installs_both_ports_and_cursors_atomically(monkeypatch):
+    from types import SimpleNamespace
+    from demiflow.execution.kernels.recovery_rows import RecoveryRows
+    from test_runtime_v3_k import rec
+    port = memory_port()
+    kernel = SimpleNamespace(_services=port._services, _recovery_services=port._services,
+        _finite_windows={'recovery_input_bytes': port._memory_bytes, 'recovery_output_bytes': port._memory_bytes})
+    original = RecoveryRows(kernel)
+    original.inputs.push(rec({'input': 1}))
+    original.inputs.finish()
+    original.outputs.push(rec({'output': 1}))
+    original.outputs.finish()
+    original.prepared = True
+    image = original.snapshot()
+    restored = RecoveryRows(kernel)
+    empty = restored.inputs, restored.outputs
+    monkeypatch.setattr(port._services.store, 'release', lambda *a, **k: pytest.fail('unadopted image released'))
+    with pytest.raises(DataflowError, match='cursor'):
+        restored.restore(dict(image, output_cursor=2))
+    assert (restored.inputs, restored.outputs) == empty
+    assert not restored.prepared and not restored.input_cursor and not restored.output_cursor
+    assert not restored.inputs.count and not restored.outputs.count
+    restored.restore(image)
+    assert restored.prepared and restored.inputs.count == restored.outputs.count == 1
+    assert list(restored.inputs.records()) == list(original.inputs.records())
+    assert list(restored.outputs.records()) == list(original.outputs.records())
+    with pytest.raises(DataflowError, match='already own'):
+        restored.restore(image)
 
 
 def test_memory_takeover_and_eoi_keep_original_records_without_encoding_or_io(monkeypatch):

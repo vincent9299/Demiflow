@@ -391,6 +391,8 @@ def _type_nulls(array, target):
     Arrow can mis-size null children while casting nested list<struct> arrays.
     Preserve their lengths explicitly; non-null values still use checked casts.
     """
+    if array.type == target:
+        return array
     if pa.types.is_null(array.type):
         return pa.nulls(len(array), type=target)
     if pa.types.is_struct(array.type) and pa.types.is_struct(target):
@@ -569,10 +571,18 @@ def _prepare_merge(spec, batches, *, _source_row_count=None, limits=None, key_st
             for table in chain(() if first is None else (first,), tables):
                 if check_stop is not None:
                     check_stop()
-                if limits is not None and table.schema != patch_schema and (
-                        2 * table.get_total_buffer_size() > limits['memory_bytes']):
-                    # The cast allocates new arrays beside their retained parent.
-                    raise InvalidLanceRequest('Patch cast and its input exceed publication memory')
+                if table.schema != patch_schema:
+                    from demiflow.execution.contracts.record_codec import cast_allocation
+                    if (len(table.column_names) != len(patch_schema.names)
+                            or set(table.column_names) != set(patch_schema.names)):
+                        raise InvalidLanceRequest('Every patch batch must contain exactly the declared columns')
+                    allocation = cast_allocation(table.select(patch_schema.names), patch_schema)
+                    # Nullable-leaf normalization, its temporary validity masks
+                    # and the final checked cast can coexist with the source.
+                    # Input bytes alone cannot bound null or narrow-type casts.
+                    memory = limits['memory_bytes'] if limits is not None else 32 * 1024**2
+                    if table.get_total_buffer_size() + 3 * allocation > memory:
+                        raise InvalidLanceRequest('Patch cast and its input exceed publication memory')
                 table = _cast_patch(table, patch_schema)
                 seen.check(table, spec.on)
                 count += table.num_rows

@@ -1,4 +1,5 @@
 """Exact component snapshot persistence and confirmed public write facts."""
+from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileInputs
 from demiflow.execution.kernels.operator import IMAGE_MEDIA_TYPE
 
 
@@ -67,7 +68,7 @@ def funded_graph_memory(dataset, original, limits):
     from test_runtime_v3_codec_profile_groups import request
     base = execution_memory(original)
     _, bounds = resolve_runtime_policy({}, {**limits, 'memory_bytes': base}, provider='local')
-    graph = lower_action(request(dataset), bounds=bounds).graph
+    graph = lower_action(request(dataset), bounds=bounds, inputs=CompileInputs()).graph
     business = sum(node.kernel.profile.requests.get('memory_bytes', 0) for node in graph.nodes)
     total = max(base, (8 * business + 6) // 7)
     return ((total + (1 << 20) - 1) // (1 << 20)) * (1 << 20)

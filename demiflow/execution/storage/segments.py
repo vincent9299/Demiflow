@@ -15,7 +15,7 @@ import json
 
 from demiflow.execution.contracts.dataflow import ArtifactRef
 from demiflow.execution.contracts.dataflow_errors import DataflowError
-from demiflow.execution.contracts.record_codec import line_limit
+from demiflow.execution.contracts.record_codec import line_limit, RECORD_FRAMES_MEDIA_TYPE
 from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES
 from demiflow.execution.storage.staging import staging_growth_step
 
@@ -23,6 +23,8 @@ RECORDS_MEDIA = 'application/x-demiflow-records-v3'
 MATERIAL_RECORDS_MEDIA = 'application/x-demiflow-material-records.v1'
 ARROW_STREAM_MEDIA = 'application/vnd.apache.arrow.stream'
 FINITE_RECORDS_MEDIA = 'application/x-demiflow-finite-records-v3'
+_RECORD_LEAF_MEDIA = (RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA, FINITE_RECORDS_MEDIA, RECORD_FRAMES_MEDIA_TYPE)
+_LEAF_MEDIA = (*_RECORD_LEAF_MEDIA, ARROW_STREAM_MEDIA)
 SEGMENTS_MEDIA = 'application/x-demiflow-terminal-segments.v1'
 SCHEMA = 'demiflow.terminal-segments.v1'
 
@@ -79,8 +81,7 @@ def chunk_storage_bound(*, payload_bytes: int, record_count: int, bounds) -> int
     # Every locally produced leaf/index has its content-addressed key. Native
     # external materials are dependencies, not rewritten segment payloads.
     ref = dict(digest='f' * 64, size_bytes=2**63 - 1, store_id='s' * 128,
-               key='f' * 64, media_type=max((RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA,
-                   ARROW_STREAM_MEDIA, FINITE_RECORDS_MEDIA, SEGMENTS_MEDIA), key=len))
+               key='f' * 64, media_type=max((*_LEAF_MEDIA, SEGMENTS_MEDIA), key=len))
     entry = dict(ref=ref, rows=record_count, bytes=payload_bytes, height=bounds.max_depth)
     children = min(record_count, bounds.max_depth + 1)
     template = dict(schema=SCHEMA, height=bounds.max_depth, rows=record_count,
@@ -132,7 +133,7 @@ def _validate_index(value, bounds):
     for child in value['children']:
         ref = _ref(child)
         if ref.media_type != SEGMENTS_MEDIA:
-            if ref.media_type not in (RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA, FINITE_RECORDS_MEDIA, ARROW_STREAM_MEDIA):
+            if ref.media_type not in _LEAF_MEDIA:
                 _fail('terminal tree leaf must be a record segment')
             if child['height'] != 0 or child['bytes'] != ref.size_bytes:
                 _fail('terminal segment size/height disagrees with its parent')
@@ -181,8 +182,7 @@ def tree_refs(store, root, bounds, *, leaves_only=False, frame_call=None, on_ret
         if visited > ceiling or len(ancestors) > bounds.max_depth or key in ancestors:
             _fail('terminal tree exceeds node/depth budget or contains a cycle')
         if ref.media_type != SEGMENTS_MEDIA:
-            if expected is not None and ref.media_type not in (RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA,
-                                                                 FINITE_RECORDS_MEDIA, ARROW_STREAM_MEDIA):
+            if expected is not None and ref.media_type not in _LEAF_MEDIA:
                 _fail('terminal tree leaf must be a record segment')
             if expected is not None and (expected['height'] != 0 or expected['bytes'] != ref.size_bytes):
                 _fail('terminal segment size/height disagrees with its parent')
@@ -298,7 +298,7 @@ class SegmentForest:
             # Full integrity is checked before exposing historical records.
             self.roots = node['children']
         else:
-            if (ref.media_type not in (RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA, FINITE_RECORDS_MEDIA, ARROW_STREAM_MEDIA)
+            if (ref.media_type not in _LEAF_MEDIA
                     or ref.size_bytes != size):
                 _fail('restored terminal leaf differs from its manifest')
             self.roots = [_entry(ref, rows=rows, size=size, height=0)]
@@ -343,7 +343,7 @@ class SegmentForest:
                 return _entry(ref, rows=value['rows'], size=value['bytes'], height=value['height'])
 
     def append(self, ref, *, rows):
-        if ref.media_type not in (RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA, FINITE_RECORDS_MEDIA, ARROW_STREAM_MEDIA):
+        if ref.media_type not in _LEAF_MEDIA:
             raise DataflowError('INVALID_CONTRACT', 'terminal append requires a direct record or Arrow leaf')
         if (type(rows) is not int or not 0 <= rows < 2**63
                 or type(ref.size_bytes) is not int or not 0 <= ref.size_bytes < 2**63
@@ -895,7 +895,7 @@ class RecordBlocks:
                                   frame_call=index_call, on_retained=retain_index)
             try:
                 for leaf in leaves:
-                    if leaf.media_type not in (RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA, FINITE_RECORDS_MEDIA):
+                    if leaf.media_type not in _RECORD_LEAF_MEDIA:
                         raise DataflowError('INVALID_CONTRACT', 'Aggregate replay requires Record frame leaves')
                     yield from block_chunks(self.store, leaf, self.bounds,
                         chunk_bytes=read_chunk_bytes(self.bounds, stage_resident_bytes(self.assignment)),

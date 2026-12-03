@@ -1447,11 +1447,14 @@ class RunJournal:
             if old is not None:
                 previous = intent(old)
                 if (previous['store_id'], previous['digest'], previous['bytes'], previous['charge_id'],
-                        previous['mode'], previous['allocation_scope_id'], previous['root_revision'], previous['device'], previous['inode']) != (
-                        store_id, digest, size, charge_id, mode, allocation_scope_id, root_revision, *inode):
+                        previous['mode'], previous['allocation_scope_id'], previous['root_revision'], previous['inode']) != (
+                        store_id, digest, size, charge_id, mode, allocation_scope_id, root_revision, inode[1]):
                     raise RecoveryContractError('GC changed its original allocation or responsibility')
-                if previous['physical_proof'] != physical_proof:
-                    raise RecoveryContractError('GC changed its original physical proof')
+                if mode == 'chunk_object':
+                    phase = {'prepared': 'prepare', 'quarantined': 'quarantine', 'done': 'finish'}[previous['status']]
+                    physical(self, db, previous, physical_proof, phase=phase)
+                elif previous['device'] != inode[0] or previous['physical_proof'] != physical_proof:
+                    raise RecoveryContractError('GC changed its original physical proof or device')
                 return gc_id
             if checkpoint is not None:
                 from demiflow.execution.journal.checkpoint_gc import require_ready, require_retired_object
@@ -1467,7 +1470,8 @@ class RunJournal:
             if mode == 'chunk_object':
                 require_candidate(db, scope_id=allocation_scope_id, revision=root_revision,
                                   store_id=store_id, digest=digest, charge_id=charge_id)
-                proof = physical(self, db, dict(gc_id=gc_id, store_id=store_id, digest=digest, bytes=size, inode=inode[1]),
+                proof = physical(self, db, dict(gc_id=gc_id, store_id=store_id, digest=digest, bytes=size,
+                                 inode=inode[1], allocation_scope_id=allocation_scope_id),
                                  physical_proof, phase='prepare')
             if db.execute('SELECT count(*) FROM runtime_dataflow_gc').fetchone()[0] >= 100000:
                 raise RecoveryContractError('GC journal count exceeds budget')

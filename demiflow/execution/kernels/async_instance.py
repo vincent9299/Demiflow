@@ -120,14 +120,8 @@ class AsyncInstance:
         self.resident = resident
         # Explicit platform resources share the real instance loop; they are
         # not the callable's semantic state owner or lifecycle observer.
-        self.resources = resources
-        self._resources_closed = resources is None
-        if resources is not None:
-            methods = ('bind_tasks', 'astart', 'aclose')
-            if resident:
-                methods += ('detach_work', 'rebind_work')
-            if any(not callable(getattr(resources, method, None)) for method in methods):
-                raise DataflowError('INVALID_CONTRACT', 'Explicit resources lack their instance lifecycle contract')
+        self.resources = None
+        self._resources_closed = True
         self._work_open = True
         self._work_detached = False
         self._adapter_detached = False
@@ -160,7 +154,25 @@ class AsyncInstance:
         if lifecycle is not None:
             lifecycle('created', True)
         if resources is not None:
-            resources.bind_tasks(create_task=self.create_service_task)
+            self.bind_resources(resources)
+
+    def bind_resources(self, resources):
+        """Take cleanup ownership before wiring the original cold resources.
+
+        Kernel construction retains this instance before invoking this method,
+        so a partially failed binding still has the same physical close path.
+        """
+        if (self.resources is not None or self._closed or not self._work_open
+                or self._shared is not None or self._stopping.is_set()):
+            raise DataflowError('FENCED', 'Explicit resources require their original vacant resource binding')
+        self.resources = resources
+        self._resources_closed = False
+        methods = ('bind_tasks', 'astart', 'aclose')
+        if self.resident:
+            methods += ('detach_work', 'rebind_work')
+        if any(not callable(getattr(resources, method, None)) for method in methods):
+            raise DataflowError('INVALID_CONTRACT', 'Explicit resources lack their instance lifecycle contract')
+        resources.bind_tasks(create_task=self.create_service_task)
 
     def __getattr__(self, name):
         return getattr(self.target, name)
@@ -348,7 +360,7 @@ class AsyncInstance:
 
     def start(self):
         if self._shared is not None:
-            return self._shared.base.start()
+            return self._shared.start()
         if self._closed or self._stopping.is_set():
             raise DataflowError("INVALID_CONTRACT", "cannot start a closed operator")
         if self._started:

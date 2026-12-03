@@ -89,6 +89,29 @@ def test_legacy_finite_carrier_uses_actual_record_frames_with_targets(tmp_path):
         store.close()
 
 
+def test_original_record_frame_leaf_roundtrips_segment_index(tmp_path):
+    from dataclasses import replace
+    from demiflow.execution.contracts.record_codec import frame_parts, RECORD_FRAMES_MEDIA_TYPE
+    from demiflow.execution.storage.segments import SegmentForest, block_totals
+    from test_runtime_v3_x import make_record
+    with store_fixture(tmp_path) as (run, store, _):
+        material = put(store, b'original source material')
+        row = replace(make_record({'id': 1}), material_refs=(material,))
+        _, parts = frame_parts(row, store._bounds)
+        try:
+            leaf = store.put(parts, max_bytes=store._bounds.max_control_bytes,
+                             media_type=RECORD_FRAMES_MEDIA_TYPE)
+        finally:
+            parts.close()
+        forest = SegmentForest(store, store._bounds)
+        forest.append(leaf, rows=1)
+        root = forest.seal()
+        assert block_totals(store, root, store._bounds) == (1, leaf.size_bytes)
+        assert _Trace(run.journal, store._bounds, typed_roots=True).walk(roots=(root,)) == {
+            (ref.store_id, ref.digest) for ref in (root, leaf, material)}
+        store.close()
+
+
 def test_journal_state_audit_stays_opaque_until_original_prepared_role(tmp_path):
     from demiflow.execution.contracts import state_codec
     from demiflow.execution.storage.state_artifacts import StateArtifacts

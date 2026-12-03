@@ -21,6 +21,14 @@ def bounds():
                    max_resident_bytes=4 << 20, max_open_files=32, max_pending_events=32)
 
 
+def test_current_replay_does_not_accept_an_internal_leaf_projection_as_a_manifest():
+    from demiflow.execution.outputs.replay import PublishedRecordReader
+    from demiflow.execution.outputs.manifests import WORK_SCHEMA
+    incomplete = {'schema': WORK_SCHEMA, 'schema_ref': None, 'partitions': []}
+    with pytest.raises(DataflowError, match='closed shape'):
+        PublishedRecordReader({'manifest': incomplete}, store=None, bounds=bounds())
+
+
 def test_public_write_uses_target_scope_and_seals_all_matching_options(tmp_path):
     from demiflow.execution.compiler_support.dataflow_native import graph_write_configuration
     target = LanceWriteSpec(str(tmp_path / 'target'), mode='merge', on=('id',),
@@ -326,3 +334,104 @@ def test_batch_preparation_authenticates_original_journal_scope_before_reading(t
         with pytest.raises(DataflowError, match='scope owner'):
             sink.prepare((), replace(context, attempt=context.attempt + 1))
         assert sink.prepare((), context)['native'] is None
+
+
+def test_native_merge_admits_null_to_wide_cast_before_allocating(tmp_path, monkeypatch):
+    import lance
+    from demiflow.errors import InvalidLanceRequest
+    from demiflow.lance import mutate
+    target = tmp_path / 'wide.lance'
+    schema = pa.schema([('id', pa.int64()), ('value', pa.binary(256 << 10))])
+    original = lance.write_dataset(pa.Table.from_pylist([{'id': 1, 'value': None}], schema=schema), target)
+    spec = LanceWriteSpec(str(target), mode='merge', expected_version=original.version,
+                         on=('id',), schema=schema, when_not_matched='error')
+    limits = dict(memory_bytes=128 << 10, max_batch_bytes=128 << 10, max_row_bytes=32 << 10,
+                  max_scratch_bytes=8 << 20, max_output_rows=10, batch_rows=1)
+    def unexpected_allocation(*args):
+        raise AssertionError('cast began before its output buffers were admitted')
+    monkeypatch.setattr(mutate, '_type_nulls', unexpected_allocation)
+    with pytest.raises(InvalidLanceRequest, match='publication memory'):
+        mutate.merge_lance(spec, [pa.table({'id': [1], 'value': [None]})], limits=limits)
+    assert lance.dataset(target).version == original.version
+
+
+def test_native_merge_keeps_nested_null_cast_and_untouched_fields(tmp_path):
+    import lance
+    from demiflow.lance.mutate import merge_lance
+    target = tmp_path / 'nested.lance'
+    item = pa.struct([('label', pa.large_string()), ('missing', pa.string()),
+                      ('support', pa.struct([('text', pa.large_string())]))])
+    schema = pa.schema([('id', pa.int32()), ('items', pa.list_(item)), ('other', pa.string())])
+    original = lance.write_dataset(pa.Table.from_pylist([{'id': 1, 'items': [], 'other': 'keep'}],
+                                                       schema=schema), target)
+    row = {'id': 1, 'items': [{'label': 'a', 'missing': None, 'support': None}]}
+    spec = LanceWriteSpec(str(target), mode='merge', expected_version=original.version,
+                         on=('id',), update_columns=('items',), when_not_matched='error')
+    receipt = merge_lance(spec, [pa.Table.from_pylist([row])])
+    assert receipt.committed_version == original.version + 1
+    assert lance.dataset(target).to_table().to_pylist() == [{**row, 'other': 'keep'}]
+
+
+def test_historical_stream_scope_keeps_original_batch_material_without_reenabling_writer():
+    from dataclasses import asdict
+    from demiflow.execution.contracts.dataflow import ArtifactRef
+    from demiflow.execution.contracts.errors import UnprovenGC
+    from demiflow.execution.contracts.recovery_contract import identity
+    from demiflow.execution.outputs.material_roots import write_material_roots
+    batch = ArtifactRef('b' * 64, 100, 'store', 'b' * 64, 'application/x-demiflow-stream-lance-batch')
+    request = dict(schema='demiflow.stream_lance.v3', invocation='a' * 64, ordinal=0,
+                   partition='partition', records=['original-record'], selected=[0],
+                   batch=asdict(batch), finish=False)
+    declaration = dict(schema=request['schema'], node_id='write', request=request,
+        request_key=identity(request), fresh=[], spec=None, schema_identity='original-schema',
+        reference=dict(uri='/original-target', version=2))
+    prepared = {key: declaration[key] for key in ('reference', 'request_key')}
+    prepared['native'] = None
+    receipt = dict(commit_id='c' * 64, sink_id='lance', status='committed', data=prepared)
+    assert write_material_roots(declaration=declaration, prepared=prepared,
+                                receipt=receipt, bounds=bounds()) == (batch,)
+    with pytest.raises(UnprovenGC, match='selection'):
+        write_material_roots(declaration={**declaration, 'fresh': [1]}, prepared=None,
+                             receipt=None, bounds=bounds())
+
+
+@pytest.mark.parametrize('carried', [False, True])
+def test_history_summary_counts_actual_scope_effect_not_previous_reference(carried):
+    from demiflow.execution.outputs.write_history import write_history_summary
+    from demiflow.execution.seal.program_identity import describe
+    from demiflow.lance.model import LanceWriteReceipt
+    target = LanceWriteSpec('/original', mode='append')
+    native = dict(commit_id='a' * 64, sink_id='lance', status='committed', data=
+        LanceWriteReceipt(target.content_hash, target.uri, None, 3, 9, 9, 'schema', 'committed').to_dict())
+    effect = (dict(reason='finish', previous_scope_key='scope', previous_commit_id='a' * 64,
+                   previous_sink_id='write') if carried else None)
+    ref = dict(uri=target.uri, version=3) if carried else None
+    declaration = dict(schema='demiflow.write.v1', target=describe(target), request_key='request',
+                       no_effect=effect, reference=ref)
+    receipt = dict(commit_id='b' * 64, sink_id='write', status='committed', data=
+                   dict(native=native, reference=ref, request_key='request', no_effect=effect))
+    actual = write_history_summary(declaration=declaration, receipt=receipt, bounds=bounds())
+    assert actual == dict(status='committed', rows=0 if carried else 9,
+        reference=dict(uri=target.uri, version=3), connector='lance', no_effect=effect)
+
+
+def test_history_summary_keeps_material_reference_and_rejects_missing_effect():
+    from dataclasses import asdict
+    from demiflow.execution.outputs.write_history import write_history_summary
+    from demiflow.execution.contracts.dataflow import ArtifactRef
+    from demiflow.execution.contracts.errors import PublicationMismatch
+    from demiflow.execution.contracts.write_material import MATERIAL_SCHEMA
+    material = dict(schema=MATERIAL_SCHEMA, material_ref=asdict(ArtifactRef('f' * 64, 1, 'store',
+        'f' * 64, 'application/x-demiflow-records-v3')), rows=2, origin='origin', run_id='run',
+        action_id='scope', sink_id='write')
+    declaration = dict(schema='demiflow.write.v1', target={'schema': 'demiflow.document-library-target.v1'},
+                       request_key='request', reference=None, no_effect=None)
+    native = dict(commit_id='origin', sink_id='write', status='committed', data=material)
+    receipt = dict(commit_id='origin', sink_id='write', status='committed', data=
+                   dict(native=native, reference=None, request_key='request', no_effect=None))
+    result = write_history_summary(declaration=declaration, receipt=receipt, bounds=bounds())
+    assert result['reference'] == material and result['rows'] == 2
+    assert result['connector'] == 'document_library'
+    receipt['data']['native'] = None
+    with pytest.raises(PublicationMismatch, match='lost its original'):
+        write_history_summary(declaration=declaration, receipt=receipt, bounds=bounds())

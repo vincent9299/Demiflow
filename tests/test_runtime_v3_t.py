@@ -335,6 +335,16 @@ def make_bounds(**over):
     return Bounds(**defaults)
 
 
+def historical_terminal_result(*, kind, scalar=None, complete=True, completion='source_exhausted'):
+    """Read actual original v3 facts; do not construct a retired current action."""
+    from demiflow.execution.contracts.dataflow import Bounds as NativeBounds
+    from demiflow.execution.contracts.dataflow_codec import decode_wire
+    payload = dict(kind=kind, rows=None, scalar=scalar, result_ref=None, write_result=None,
+                   complete=complete, completion=completion)
+    raw = json.dumps(dict(schema='demiflow.runtime_wire.v3', type='TerminalResult', payload=payload)).encode()
+    return decode_wire(raw, type_name='TerminalResult', bounds=NativeBounds(**vars(make_bounds())))
+
+
 def make_record(i, row=None, payload_ref=None):
     # Runtime adapters consume the actual frozen Record contract. Only the
     # execution/subscription are test-domain doubles, not payload identity.
@@ -546,16 +556,14 @@ def test_t006():
 # --- T007 inspect_result ---------------------------------------------------
 def test_t007():
     schema = {"columns": [{"name": "a"}, {"name": "b"}]}
-    res = TerminalResult(write_receipts={}, kind="schema", rows=None, scalar=schema, result_ref=None,
-                         write_result=None, complete=True, completion="source_exhausted")
+    res = historical_terminal_result(kind='schema', scalar=schema)
     # The historical decoder receives an already confirmed value. It cannot
     # reopen a retired schema/columns action through the terminal registry.
     handle = types.SimpleNamespace(result=lambda: res)
     assert terminals.inspect_result(handle, kind="schema") == schema
     assert terminals.inspect_result(handle, kind="columns") == ["a", "b"]
 
-    unknown = TerminalResult(write_receipts={}, kind="schema", rows=None, scalar=None, result_ref=None,
-                             write_result=None, complete=True, completion="source_exhausted")
+    unknown = historical_terminal_result(kind='schema')
     handle = types.SimpleNamespace(result=lambda: unknown)
     assert terminals.inspect_result(handle, kind="schema") is None
     with pytest.raises(DataflowError) as ei:
@@ -598,8 +606,7 @@ def test_t009():
 
 # --- T010 RuntimeActionHandle.result ---------------------------------------
 def test_t010():
-    res = TerminalResult(write_receipts={}, kind="count", rows=None, scalar=7, result_ref=None, write_result=None,
-                         complete=True, completion="source_exhausted")
+    res = historical_terminal_result(kind='count', scalar=7)
     ex = make_execution(result=res, kind="count")
     handle = handles.RuntimeActionHandle(ex, bounds=make_bounds())
     assert handle.result() is res
@@ -623,8 +630,7 @@ def test_t010():
     with pytest.raises(DataflowError):
         hc.close()
 
-    incomplete = TerminalResult(write_receipts={}, kind="count", rows=None, scalar=None, result_ref=None,
-                                write_result=None, complete=False, completion="incomplete")
+    incomplete = historical_terminal_result(kind='count', complete=False, completion='incomplete')
     exi = make_execution(result=incomplete, kind="count")
     hi = handles.RuntimeActionHandle(exi, bounds=make_bounds())
     with pytest.raises(DataflowError) as ei:
