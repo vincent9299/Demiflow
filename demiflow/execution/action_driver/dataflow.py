@@ -1550,10 +1550,8 @@ class DataflowExecution:
         if self._chunk_domains:
             return  # Chunk inputs have their original work/ref, not parked deliveries.
         if self._durable_residency is not None:
-            active = {key: (self._works[key], owner) for key, owner in self._phase_work_assignments.items()
-                      if key in self._started_works and key not in self._pending_completions}
             for target in self._durable_residency.launched(self._endpoints, self._by_partition,
-                                                          active_work_assignments=active):
+                    active_work_assignments=self._active_work_assignments()):
                 self._idle.discard(target._allocation_id)
         else:
             # These are original ACKed producer tails, not a restarted producer.
@@ -1733,7 +1731,7 @@ class DataflowExecution:
             next_members = set(self._durable_residency.partition_groups[next_index])
         elif self._durable_residency is not None:
             self._durable_residency.committed(image, self._checkpoint.residency['phase_complete'],
-                                              residency=self._checkpoint.residency)
+                residency=self._checkpoint.residency, active_work_assignments=self._active_work_assignments())
             next_index = self._durable_residency.active_index
             next_members = set(self._durable_residency.partition_groups[next_index])
         else:
@@ -2600,6 +2598,20 @@ class DataflowExecution:
         return {allocation: endpoint for allocation, endpoint in self._endpoints.items()
                 if endpoint._work_binding is not None}
 
+    def _active_work_assignments(self):
+        """Current computation excludes undispatched and completed WAIT_RELEASE work."""
+        result = {}
+        for key, owner in self._phase_work_assignments.items():
+            if key not in self._started_works or key in self._pending_completions:
+                continue
+            allocation, boot, epoch = owner
+            endpoint = self._endpoints.get(allocation)
+            if (endpoint is None or not endpoint._work_started or endpoint._boot_id != boot
+                    or endpoint._work_binding != (key, epoch)):
+                raise DataflowError('FENCED', 'Active work lost its original started physical owner')
+            result[key] = self._works[key], owner
+        return result
+
     def _completed_allocations(self, workers):
         return {allocation for allocation, endpoint in workers.items()
                 if endpoint._work_binding[0] in self._pending_completions}
@@ -2955,7 +2967,9 @@ class DataflowExecution:
         if not finite:
             return True
         durable = self._durable_residency
-        if durable is not None and not durable.can_drain_in_place():
+        if durable is not None and not durable.can_drain_in_place(
+                active_work_assignments=self._active_work_assignments(),
+                completed_work_ids=frozenset(self._restore_image.completed_work) if self._restore_image else frozenset()):
             # An absent incremental consumer still needs its original parked
             # whole cut. A finite seal does not supply that consumer's gap.
             return False
@@ -3123,7 +3137,8 @@ class DataflowExecution:
             if not participants and all_confirmed:
                 self._cut = self._checkpoint.begin(final=True, participants=(), **membership)
             elif durable is not None:
-                final = durable.final(phase_done) and self._checkpoint.inputs_complete()
+                final = durable.final(phase_done, completed_work_ids=frozenset(completed_ids),
+                    chunk_frontiers={}) and self._checkpoint.inputs_complete()
                 self._cut = self._checkpoint.begin(final=final,
                     participants=participants,
                     residency=durable.metadata(phase_done, self._checkpoint.satisfied_splits()), **membership)
@@ -3153,7 +3168,7 @@ class DataflowExecution:
                 completed_ids.update(item.work_id for item in self._contributions.values()
                                      if item.completion_ref is not None)
                 self._checkpoint.update_residency(self._cut,
-                    durable.metadata(self._phase_work_assignments.keys() <= completed_ids,
+                    durable.metadata(not self._whole_pending and self._phase_work_assignments.keys() <= completed_ids,
                                      self._checkpoint.satisfied_splits()))
             self._start_publication()
 
@@ -3311,7 +3326,8 @@ class DataflowExecution:
         if durable is not None:
             if self._cut.final:
                 self._set_result(image)
-            elif durable.final(phase_drained) and self._checkpoint.inputs_complete():
+            elif durable.final(phase_drained, completed_work_ids=frozenset(image.completed_work),
+                    chunk_frontiers=image.chunk_frontiers) and self._checkpoint.inputs_complete():
                 # Completion may arrive after begin froze a non-final cut.
                 # Obtain an actual final contribution from the still-live
                 # owner; never relabel an already committed cut as final.
@@ -3320,11 +3336,13 @@ class DataflowExecution:
                 self._pause_active_workers()
             elif self._stopping:
                 self._set_result(image)
-            elif not phase_drained and durable.can_continue_after_cut(image):
+            elif not phase_drained and durable.can_continue_after_cut(image,
+                    active_work_assignments=self._active_work_assignments()):
                 # Keep a drainable cohort or the same unfinished cohort chosen
                 # by the original readiness facts. A cut without new input is
                 # not a reason to rebuild the source before it can discover EOF.
-                durable.committed(image, False, residency=self._checkpoint.residency, keep_current=True)
+                durable.committed(image, False, residency=self._checkpoint.residency,
+                    active_work_assignments=self._active_work_assignments(), keep_current=True)
                 self._continue_after_cut()
             else:
                 self._retire_phase(image)
