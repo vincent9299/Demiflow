@@ -1179,7 +1179,7 @@ def decode_checkpoint_storage_binding(value, *, bounds):
     original = budget.copy(value)
     _fields(original, ('schema', 'run_id', 'action_id', 'attempt', 'fence', 'cut_id', 'plan_id',
                        'plan_revision', 'physical_digest', 'reserved_bytes', 'logical_units'))
-    if original['schema'] != 'demiflow.checkpoint_storage.v1':
+    if original['schema'] not in ('demiflow.checkpoint_storage.v1', 'demiflow.checkpoint_storage.v2'):
         _fail('unsupported cut storage binding schema')
     for key in ('run_id', 'action_id', 'fence'):
         _id(original[key])
@@ -1187,7 +1187,10 @@ def decode_checkpoint_storage_binding(value, *, bounds):
         _digest(original[key])
     _uint(original['attempt'], positive=True)
     _uint(original['plan_revision'])
-    _uint(original['reserved_bytes'])
+    if original['schema'] == 'demiflow.checkpoint_storage.v1':
+        _uint(original['reserved_bytes'])
+    elif original['reserved_bytes'] is not None:
+        _fail('ordinary cut storage requires an explicit absent planned reservation')
     units = []
     for item in budget.items(original['logical_units']):
         _fields(item, ('unit_id', 'stage_id', 'partition_id'))
