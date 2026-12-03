@@ -257,6 +257,8 @@ def _ordered_group_rows(
     from demiflow.operators.ordering import field_sort_key
 
     def group_sort_key(row):
+        from demiflow.operators.relational import group_key_row
+        row = group_key_row(row, on)
         _group_key(row, on)
         return field_sort_key(row, on, False)
 

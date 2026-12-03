@@ -491,6 +491,12 @@ class _EmbeddingRecoveryMethods:
         if self.actor._journal is not None:
             raise RecoveryContractError('Native embedding recovery cannot coexist with a private SQLite journal')
         bound = self.actor.options['max_response_bytes'] + 64 * 1024
+        self.action.context.check_stop()
+        from demiflow.execution.contracts.record_codec import admit_workspace
+        # These are the current work's already measured business bytes. The
+        # optional record buffer was admitted separately; its smaller limit
+        # cannot veto a response that fits the original business window.
+        admit_workspace(self.actor.concurrency * bound, self._work_bounds)
         self._response_bound = bound
         self.actor._journal = _BorrowedJournal(self.journal)
 
@@ -573,8 +579,8 @@ class RemoteEmbeddingRecovery(_EmbeddingRecoveryMethods):
         journal._bind(node_id, services.store)
         journal.configure_records(actor.options,
             create_task=lambda coroutine: actor._create_service_task(coroutine))
-        bound = actor.options['max_response_bytes'] + 64 * 1024
         self.journal = journal
+        self._work_bounds = services.bounds
         self.semantic_owners = ()
         self.row_local = True
         self.copy_inputs = False
