@@ -20,6 +20,34 @@ SCHEMA = 'demiflow.literal-source.v1'
 MEDIA = 'application/vnd.demiflow.source-manifest.v3'
 
 
+def literal_manifest_root(value, *, bounds):
+    """Read the original closed literal manifest without opening its data.
+
+    Only data_ref is material. The source identity and content fingerprint
+    remain declarations; neither can introduce additional artifact roots.
+    """
+    from demiflow.execution.contracts.dataflow import Bounds
+    from demiflow.execution.contracts.record_codec import _digest
+    from .chunk_metadata import source_control_integer
+    fields = {'schema', 'count', 'items_digest', 'kind', 'source_id', 'data_ref'}
+    if (type(bounds) is not Bounds or type(value) is not dict or set(value) != fields
+            or value['schema'] != SCHEMA or type(value['kind']) is not str
+            or value['kind'] not in ('items', 'materialized')):
+        raise DataflowError('CORRUPT_ARTIFACT', 'literal source manifest has an unknown shape')
+    source_control_integer(value['count'], 'Literal manifest count', history=True)
+    _digest(value['items_digest'], 'Literal fingerprint')
+    _digest(value['source_id'], 'Literal source identity')
+    raw = value['data_ref']
+    if type(raw) is not dict or set(raw) != {'digest', 'size_bytes', 'store_id', 'key', 'media_type'}:
+        raise DataflowError('CORRUPT_ARTIFACT', 'literal source root requires an original ArtifactRef')
+    root = ArtifactRef(**raw)
+    if (root.media_type != SEGMENTS_MEDIA
+            and not (value['count'] == 0 and root.media_type == RECORDS_MEDIA and root.size_bytes == 0)):
+        raise DataflowError('CORRUPT_ARTIFACT', 'literal source root has an unknown encoding')
+    _json_shape(value, bounds.max_control_bytes)
+    return root
+
+
 def items_fingerprint(items):
     """Exact old pickle protocol-4 bytes, hashed without an all-input bytes copy.
 
@@ -176,16 +204,15 @@ class LiteralRows:
         raw = self._call(read_document, ref, store, bounds, _maximum=bounds.max_control_bytes)
         manifest = self._call(decode_metadata, raw, bounds)
         del raw
-        expected = {'schema', 'count', 'items_digest', 'kind', 'source_id', 'data_ref'}
-        if (type(manifest) is not dict or set(manifest) != expected
-                or manifest['schema'] != SCHEMA or manifest['source_id'] != self.snapshot.source_id
+        self._metadata_bytes = metadata_bytes(manifest)
+        # The decoded declaration and its typed root coexist during conversion.
+        root_bytes = metadata_bytes(manifest.get('data_ref')) if type(manifest) is dict else 0
+        self._call(admit_workspace, root_bytes + 512, bounds)
+        root = self._call(literal_manifest_root, manifest, bounds=bounds)
+        if (manifest['source_id'] != self.snapshot.source_id
                 or manifest['count'] != self.reference.count or manifest['kind'] != self.reference.kind
                 or manifest['items_digest'] != self.reference.items_digest):
             raise DataflowError('SOURCE_CHANGED', 'literal input manifest differs from its original declaration')
-        self._metadata_bytes = metadata_bytes(manifest)
-        # The root carrier and decoded manifest coexist during conversion.
-        self._call(admit_workspace, metadata_bytes(manifest['data_ref']) + 512, bounds)
-        root = ArtifactRef(**manifest['data_ref'])
         del manifest
         self._metadata_bytes = metadata_bytes((root, self.reference.count, self.reference.items_digest))
         self._call(admit_workspace, 0, bounds)

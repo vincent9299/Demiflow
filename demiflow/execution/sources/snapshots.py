@@ -782,6 +782,36 @@ def plan_source_splits(
     raise DataflowError("INVALID_CONTRACT", f"unknown source kind: {kind}")
 
 
+def _source_file_manifest(value, *, bounds):
+    """Validate the original file manifest; filesystem names are not roots."""
+    from demiflow.execution.contracts.record_codec import _digest, _json_shape
+    fields = {'path', 'size', 'sha256', 'mtime_ns', 'inode'}
+    if (type(bounds) is not Bounds or type(value) is not dict or set(value) != {'files'}
+            or type(value['files']) is not list):
+        raise DataflowError('CORRUPT_ARTIFACT', 'source file manifest has an unknown shape')
+    if len(value['files']) > bounds.max_control_bytes:
+        raise DataflowError('BUDGET_EXCEEDED', 'source file manifest exceeds its control budget')
+    for entry in value['files']:
+        if (type(entry) is not dict or set(entry) not in (fields, fields | {'read_path'})
+                or type(entry['path']) is not str or not entry['path']
+                or 'read_path' in entry and (type(entry['read_path']) is not str or not entry['read_path'])
+                or any(type(entry[key]) is not int for key in ('size', 'mtime_ns', 'inode'))
+                or entry['size'] < 0 or entry['inode'] < 0):
+            raise DataflowError('CORRUPT_ARTIFACT', 'source file entry has an unknown shape')
+        _digest(entry['sha256'], 'Source file digest')
+    _json_shape(value, bounds.max_control_bytes)
+    return value
+
+
+def source_manifest_material_refs(value, *, bounds):
+    """Project only the original source-owned material fields for module 14."""
+    from .literal_source import SCHEMA, literal_manifest_root
+    if type(value) is dict and value.get('schema') == SCHEMA:
+        return (literal_manifest_root(value, bounds=bounds),)
+    _source_file_manifest(value, bounds=bounds)
+    return ()
+
+
 def _read_source_manifest(snapshot, *, store, bounds):
     """One complete store read; the 14 store verifies size/digest to EOF.
 
@@ -799,7 +829,8 @@ def _read_source_manifest(snapshot, *, store, bounds):
         raise DataflowError("SOURCE_CHANGED", "source manifest artifact is unavailable") from exc
     if len(raw) != ref.size_bytes:
         raise DataflowError("CORRUPT_ARTIFACT", "source manifest size mismatch")
-    return json.loads(raw.decode("utf-8"))
+    value = json.loads(raw.decode("utf-8"))
+    return _source_file_manifest(value, bounds=bounds) if snapshot.kind == 'file' else value
 
 
 def open_csv_split(snapshot, plan, *, index, empty, services):
