@@ -281,6 +281,7 @@ def recover_published_gc(journal, fence, *, deadline=None, bounds=None):
 
 
 _REF_FIELDS = {'digest', 'size_bytes', 'store_id', 'key', 'media_type'}
+_SINGLE_RECORD_MEDIA = {'application/x-demiflow-record-v1', 'application/x-demiflow-record-v3'}
 _LEAVES = {'application/octet-stream', 'application/vnd.demiflow.arrow-schema.v1',
     'application/vnd.demiflow.record-selection-bits.v1',
     'application/vnd.demiflow.arrow-batch.v1', 'application/vnd.apache.arrow.stream',
@@ -297,9 +298,6 @@ _STRUCTURED = {'application/json',
     'application/x-demiflow-aggregate-result-v3', 'application/x-demiflow-sink-manifest-v3',
     'application/x-demiflow-sink-publication-v3', 'application/x-demiflow-terminal-segments.v1',
     'application/vnd.demiflow.segment.v3', 'application/vnd.demiflow.seal.v3'}
-_LINES = {'application/x-demiflow-records-v3', 'application/x-demiflow-finite-records-v3', MATERIAL_RECORDS_MEDIA}
-_RECORD_FIELDS = {'v', 'sp', 'eb', 'p', 'r'}
-_FRAME_FIELDS = {'record_id', 'sequence', 'document'}
 _TUPLE_HEADER = getsizeof(())
 _REFERENCE_SLOT_BYTES = getsizeof((None,)) - _TUPLE_HEADER
 
@@ -364,7 +362,7 @@ class _Trace:
         self._metadata_limit = min(bounds.max_state_bytes, bounds.max_resident_bytes // 16)
         if not typed_roots:
             self.maximum = min(self.maximum, max(1, self._metadata_limit // 2048))
-        self.refs, self.pending, self.states = {}, [], set()
+        self.refs, self.pending = {}, []
         self._native_state_roles = {}
         self._external_contents = {}
         self.ref_roles = {}
@@ -494,7 +492,7 @@ class _Trace:
             self.pending.append(ref)
 
     def _container_bytes(self):
-        return tuple(map(getsizeof, (self.refs, self.sizes, self.pending, self.states, self._strings,
+        return tuple(map(getsizeof, (self.refs, self.sizes, self.pending, self._strings,
                                      self.ref_roles, self._processed_roles, self.object_versions,
                                      self._edges, self._reuse_depth, self._native_state_roles,
                                      self._external_contents)))
@@ -624,13 +622,6 @@ class _Trace:
             self._material(ref, store_id)
         return bool(materials)
 
-    def record_frame(self, value, store_id):
-        if (type(value) is not dict or set(value) not in (_FRAME_FIELDS, _FRAME_FIELDS | {'target'})
-                or type(value['document']) is not str):
-            raise UnprovenGC('Record frame has an unknown shape')
-        self.check()
-        return self.record(self.decode(value['document'].encode()), store_id)
-
     def value(self, value, depth=0, *, carrier=None, store_id=None):
         """Dispatch declared carriers; business values cannot declare roots."""
         self.check()
@@ -650,8 +641,6 @@ class _Trace:
         if type(value) is list and len(value) == 2 and value[0] == 'demiflow.kernel-state.v3':
             return self._state_value(value[1], depth + 1, store_id=store_id)
         if type(value) is not dict:
-            if carrier == 'legacy-root' or carrier in _STRUCTURED or carrier in _LINES:
-                return self._legacy_value(value, depth, store_id=store_id)
             raise UnprovenGC('Unknown typed root carrier')
         schema = value.get('schema')
         from demiflow.execution.contracts.dataflow import RECOVERY_IMAGE_SCHEMA, RECOVERY_IMAGE_SCHEMA_V7
@@ -704,8 +693,6 @@ class _Trace:
             for ref in evidence:
                 self.add(ref, role='evidence')
             return
-        if carrier == 'legacy-root' or carrier in _STRUCTURED or carrier in _LINES:
-            return self._legacy_value(value, depth, store_id=store_id)
         raise UnprovenGC('Unknown typed root carrier')
 
     def _state_value(self, value, depth=0, *, store_id):
@@ -771,79 +758,6 @@ class _Trace:
                 raise UnprovenGC('Typed business value has an invalid envelope')
         else:
             raise UnprovenGC('Unknown typed state dependency tag')
-
-    def _legacy_value(self, value, depth=0, *, store_id=None):
-        """Explicit older carriers retain their conservative reachability."""
-        self.check()
-        if depth > min(64, self.bounds.max_depth):
-            raise UnprovenGC('Root nesting exceeds trace budget')
-        if type(value) is dict:
-            if _RECORD_FIELDS <= value.keys() and type(value['v']) is int:
-                self.record(value, store_id)
-                return
-            if (set(value) in (_FRAME_FIELDS, _FRAME_FIELDS | {'target'})
-                    and type(value['document']) is str):
-                self.record_frame(value, store_id)
-                return
-            if set(value) == _REF_FIELDS:
-                self.add(value)
-                return
-            if {'state_id','path','bytes','sha256'} <= set(value):
-                path = value['path']
-                if path != 'state/' + value['sha256'] + '.json':
-                    raise UnprovenGC('Unrecognized state carrier')
-                if path not in self.states:
-                    if len(self.states) >= self.maximum:
-                        raise _TraceBudget('State carriers exceed trace budget')
-                    if self._typed_roots:
-                        previous = self._container_bytes()
-                        path = self._canonical_string(path)
-                        self._reserve_metadata(self.states)
-                        self.states.add(path)
-                        self._check_metadata(previous)
-                    else:
-                        self.states.add(path)
-                    from demiflow.execution.storage.artifact_manifest import _read
-                    raw = _read(self.journal.directory / path,
-                                min(self.bounds.max_state_bytes,self.bounds.max_resident_bytes//32),
-                                size=value['bytes'], digest=value['sha256'])
-                    self.check(len(raw))
-                    self._legacy_value(self.decode(raw), depth + 1, store_id=store_id)
-            if value.get('format') == 'paged-artifacts-v1':
-                from demiflow.execution.storage.artifact_manifest import manifest_pages
-                for _, page in manifest_pages(self.journal.directory, value, maximum=self.maximum):
-                    self._legacy_value(page, depth + 1, store_id=store_id)
-            for field in ('data_b64', 'typed_result'):
-                if field in value:
-                    import base64
-                    encoded = value[field]
-                    maximum = max(self.bounds.max_row_bytes, self.bounds.max_state_bytes)
-                    if type(encoded) is not str or len(encoded) > 4 * ((maximum + 2) // 3):
-                        raise _TraceBudget('Encoded legacy carrier exceeds its original bound')
-                    if 4 * len(encoded) > self.bounds.max_resident_bytes // 4:
-                        raise _TraceBudget('Encoded legacy carrier exceeds decode workspace')
-                    raw = base64.b64decode(value[field], validate=True)
-                    if len(raw) > max(self.bounds.max_row_bytes, self.bounds.max_state_bytes):
-                        raise UnprovenGC('Encoded record carrier exceeds trace bound')
-                    self.check(len(raw))
-                    self._legacy_value(self.decode(raw), depth + 1, store_id=store_id)
-            for child in value.values():
-                self._legacy_value(child, depth + 1, store_id=store_id)
-        elif type(value) is list:
-            if (len(value) == 4 and value[0] == 'record'
-                    and type(value[1]) is str and type(value[2]) is int and type(value[3]) is str):
-                self.record(self.decode(value[3].encode()), store_id)
-                return
-            for child in value:
-                self._legacy_value(child, depth + 1, store_id=store_id)
-        elif type(value) is str and value.startswith(('{', '[')):
-            # Kernel-state ['record',id,seq,document] and finite record lines
-            # embed the original record JSON as a string. Decode data, no code.
-            try:
-                nested = self.decode(value.encode())
-            except ValueError:
-                return
-            self._legacy_value(nested, depth + 1, store_id=store_id)
 
     def roots(self):
         from demiflow.execution.journal.run_reader import gc_root_documents, gc_owner_publications, gc_recovery_roots
@@ -1116,6 +1030,11 @@ class _Trace:
                     self.work_completion(self.read_control_material(store, ref))
                 elif media in ('application/x-demiflow-sink-manifest-v4', 'application/x-demiflow-sink-publication-v4'):
                     self.output_material(self.read_control_material(store, ref), store=store, ref=ref)
+                elif media in ('application/x-demiflow-sink-manifest-v3', 'application/x-demiflow-sink-publication-v3'):
+                    from ..outputs.manifests import legacy_output_material_refs
+                    value = self.decode(self.read_control_material(store, ref))
+                    for dependency in legacy_output_material_refs(value, media_type=media, bounds=self.bounds):
+                        self.add(dependency)
                 elif media == 'application/vnd.demiflow.record-selection.v1':
                     from demiflow.execution.contracts.record_selection import selection_roots
                     value = self.decode(self.read_control_material(store, ref))
@@ -1155,7 +1074,8 @@ class _Trace:
                     # A protected opaque leaf may be large; authenticate incrementally.
                     for chunk in self._read(store, ref, max_bytes=max(1, ref.size_bytes)):
                         self.check(len(chunk))
-                elif media in (RECORD_FRAMES_MEDIA_TYPE, RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA, FINITE_RECORDS_MEDIA):
+                elif (media in _SINGLE_RECORD_MEDIA or media in
+                        (RECORD_FRAMES_MEDIA_TYPE, RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA, FINITE_RECORDS_MEDIA)):
                     from ..contracts.record_codec import (iter_record_dependencies, read_chunk_bytes, line_limit,
                                                            metadata_bytes, admit_workspace)
                     resident = self.bounds.max_resident_bytes // 4
@@ -1166,14 +1086,20 @@ class _Trace:
                     # The codec validates the whole original frame while retaining
                     # only dependency fields; legal business width is not metadata.
                     maximum_line = line_limit(self.bounds)
+                    single = media in _SINGLE_RECORD_MEDIA
                     def chunks():
                         for chunk in self._read(store, ref, max_bytes=max(1, ref.size_bytes),
                                                 chunk_bytes=chunk_bytes):
                             self.check(len(chunk))
                             yield chunk
+                        if single:
+                            # Original encode_record omits the final newline.
+                            # Feed its one frame through the same closed codec;
+                            # the artifact checksum covers only original bytes.
+                            yield b'\n'
                     sidecar = False
                     frames = iter_record_dependencies(chunks(), self.bounds,
-                        max_bytes=ref.size_bytes, max_rows=ref.size_bytes,
+                        max_bytes=ref.size_bytes + int(single), max_rows=1 if single else ref.size_bytes,
                         resident_bytes=decode_resident, max_line_bytes=maximum_line,
                         allow_target=media != RECORD_FRAMES_MEDIA_TYPE)
                     try:
@@ -1479,7 +1405,7 @@ def _collect(journal, fence, *, bounds, max_objects=64, deadline=None, checkpoin
                         break
                     for reference in rows:
                         after = reference['path']
-                        if after in trace.states or after in trace._native_state_roles:
+                        if after in trace._native_state_roles:
                             continue
                         path = journal.directory / after
                         _no_symlink(path)
