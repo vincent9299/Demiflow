@@ -709,6 +709,7 @@ class TerminalSubscription:
         from demiflow.execution.contracts.record_codec import decode_document, metadata_bytes, retained_record_bytes
         from demiflow.execution.contracts.buffer_layout import BufferRowRef
         records = []
+        peer_group = None
         byte_window = min(self._bounds.max_batch_bytes, self._bounds.max_resident_bytes)
         # Two different facts. ``admitted`` is the logical encoded window that
         # bounds how much one read may take over. ``held_bytes`` is what the
@@ -861,10 +862,27 @@ class TerminalSubscription:
                         self._acknowledge_arrow(header)
                     break
                 if 'block' in self._queue[0]:
-                    from .terminal_transport import TerminalLiveBlock
+                    from .terminal_transport import TerminalLiveBlock, PeerReadGroup
                     if self._live_block is None:
-                        self._live_block = TerminalLiveBlock(self._queue[0], bounds=self._bounds,
-                            exchange=self._exchange, receiver=self._receiver,
+                        head = self._queue[0]
+                        member = peer_group.member(head) if peer_group is not None else None
+                        if member is None and PeerReadGroup.key(head) is not None:
+                            from demiflow.execution.exchange.dataflow_transport import MAX_PEER_BATCH
+                            if peer_group is not None:
+                                peer_group.close()
+                            # Consecutive head blocks of the same original
+                            # producer form one grouped peer read.
+                            group_key, members = PeerReadGroup.key(head), []
+                            for queued in self._queue:
+                                if len(members) >= MAX_PEER_BATCH or PeerReadGroup.key(queued) != group_key:
+                                    break
+                                members.append(queued)
+                            peer_group = PeerReadGroup(members, bounds=self._bounds, exchange=self._exchange,
+                                receiver=self._receiver, transport=self._transport, store=self._store,
+                                deadline=deadline)
+                            member = peer_group.member(head)
+                        self._live_block = member if member is not None else TerminalLiveBlock(
+                            head, bounds=self._bounds, exchange=self._exchange, receiver=self._receiver,
                             transport=self._transport, store=self._store)
                     block = self._live_block
                     # Frame decode inside peek is admitted on top of the rows
@@ -906,6 +924,10 @@ class TerminalSubscription:
             after_read(self)
             return tuple(records)
         finally:
+            if peer_group is not None:
+                # The group ends with this read; members it never opened keep
+                # their queue position and are read by a later call.
+                peer_group.close()
             if self._live_block is not None:
                 self._live_block.report()
             self.drain_releases()

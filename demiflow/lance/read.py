@@ -140,6 +140,21 @@ def iter_lance_partition_batches(
     )
 
 
+def lance_fragment_count(dataset, *, bounds) -> int:
+    """Fragment count of one already opened, fixed dataset, within the partition bound.
+
+    Only the native manifest count is read: no fragment is enumerated, no row
+    or payload is read and no dataset is opened.
+    """
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    count = dataset._ds.count_fragments()
+    if type(count) is not int or count < 0:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Lance fragment count is not a non-negative integer')
+    if count > bounds.max_partitions:
+        raise DataflowError('BUDGET_EXCEEDED', 'Lance access fragment topology exceeds its bound')
+    return count
+
+
 def fragment_inventory_hash(fragments) -> str:
     value = []
     for fragment in fragments:

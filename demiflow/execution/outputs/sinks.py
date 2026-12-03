@@ -526,24 +526,62 @@ class _DataflowArtifactSink(Datasink):
         if reply.present is not None or reply.charged_bytes != 0:
             raise DataflowError('UNKNOWN_EFFECT', 'Publication material release is not confirmed')
 
-def chunk_terminal_supported(graph):
+_CHUNK_CONSUMERS = frozenset({'take', 'take_all', 'iter_rows', 'iter_batches', 'materialize', 'run'})
+
+
+def chunk_terminal_supported(graph, *, occurrences=None):
     """Prove that the existing consumer can accept ordered chunk row output.
 
-    Whole-result aggregators and native target finalizers are domain boundaries.
+    ``occurrences=None`` asks about the whole graph and its one terminal. A
+    tuple names one domain's exact ordered members in the original graph; the
+    answer is then about that domain's own end and how its output leaves the
+    domain. Only delivery into one of the six consumer terminals is
+    implemented: a domain ending anywhere else is legal but unsupported and
+    answers False. Whole-result aggregators and native target finalizers are
+    domain boundaries; a whole write is never turned into a per-chunk commit.
     This passive statement does not enable chunk execution or publish a result.
     """
-    terminals = [node for node in graph.nodes if node.kind == 'terminal']
-    return (not graph.jobs and len(terminals) == 1
-            and terminals[0].kernel.kind in {'take', 'take_all', 'iter_rows', 'iter_batches', 'materialize', 'run'})
+    if occurrences is None:
+        terminals = [node for node in graph.nodes if node.kind == 'terminal']
+        return (not graph.jobs and len(terminals) == 1
+                and terminals[0].kernel.kind in _CHUNK_CONSUMERS)
+    nodes = {node.occurrence_id: node for node in graph.nodes}
+    if (type(occurrences) is not tuple or not occurrences
+            or any(type(item) is not str for item in occurrences)
+            or len(set(occurrences)) != len(occurrences)
+            or any(item not in nodes for item in occurrences)):
+        raise DataflowError('INVALID_CONTRACT', 'Chunk domain members must be exact occurrences of the original graph')
+    position = {item: index for index, item in enumerate(occurrences)}
+    inside = [(edge.producer, edge.consumer) for edge in graph.edges
+              if edge.producer in position and edge.consumer in position]
+    if any(position[producer] >= position[consumer] for producer, consumer in inside):
+        raise DataflowError('INVALID_CONTRACT', 'Chunk domain members are not in their original graph order')
+    if graph.jobs:
+        return False
+    feeding = {producer for producer, _ in inside}
+    ends = [item for item in occurrences if item not in feeding]
+    if len(ends) != 1:
+        return False
+    end = nodes[ends[0]]
+    # The domain's output leaves through the consumer terminal itself. An end
+    # that hands off to another stage, a write or an aggregator has no
+    # implemented domain delivery here.
+    if any(edge.producer == end.occurrence_id for edge in graph.edges):
+        return False
+    return end.kind == 'terminal' and end.kernel.kind in _CHUNK_CONSUMERS
 
 
 def publication_storage_bound(graph, stages, *, bounds):
-    """Bound new publication bytes from one immutable terminal capture.
+    """Bound new publication bytes from one immutable capture of every terminal.
 
     Original output bodies remain under their existing owners. Native targets
     own additional preparation and cannot obtain a guessed allowance here.
-    One ordinary terminal partition has one writer even when upstream work is
+    Each ordinary terminal partition has one writer even when upstream work is
     placed elsewhere. Upstream channel/gap space belongs to its own owners.
+    Every legal terminal of the complete graph contributes its own writers'
+    tail, forest index, partition manifest, schema and publication envelope.
+    Receipts are committed one sink after another, so every sink keeps its
+    receipt while only one atomic temporary exists at a time.
     """
     from demiflow.execution.storage.block_capture import (
         forest_seal_storage_bound, record_tail_storage_bound,
@@ -557,10 +595,16 @@ def publication_storage_bound(graph, stages, *, bounds):
     # Publication serializes the same bounded Record/material-reference
     # grammar for every upstream adapter. External bodies keep their original
     # material owner; 09 separately requires a complete upstream shape proof.
-    if len(terminals) != 1 or terminals[0].kernel.kind not in ordinary:
+    if not terminals or any(node.kernel.kind not in ordinary for node in terminals):
         return None
-    owners = [stage for stage in stages if terminals[0].occurrence_id in stage.occurrences]
-    if len(owners) != 1:
+    owned = []
+    for terminal in terminals:
+        owners = [stage for stage in stages if terminal.occurrence_id in stage.occurrences]
+        if len(owners) > 1 or (len(terminals) == 1 and not owners):
+            return None
+        if owners:
+            owned.append(owners[0])
+    if not owned:
         return None
     # These readers create no BlockPartition tag and these adapters preserve
     # that fact. Project only this forest-cardinality fact into 14's query;
@@ -578,15 +622,14 @@ def publication_storage_bound(graph, stages, *, bounds):
                                           and node.kernel.kind != 'RandomShuffleOp')
     single_forest = all(keeps_one_forest(node) for node in graph.nodes)
     forest_bounds = replace(bounds, max_partitions=1) if single_forest else bounds
-    # One frozen TerminalBlocks writer's bounded current tail and forest index,
-    # one partition manifest, one publication
-    # envelope, one existing native receipt with its atomic temporary. Schema
-    # bytes use RecordSchemas' original bounded encoding if newly encountered.
-    writers = len(owners[0].partitions)
-    return (writers * (record_tail_storage_bound(bounds=bounds)
-                      + forest_seal_storage_bound(bounds=forest_bounds) + bounds.max_control_bytes
-                      + min(65536, bounds.max_control_bytes, bounds.max_batch_bytes))
-            + bounds.max_control_bytes + 2 * MAX_DOCUMENT_BYTES)
+    # Per frozen TerminalBlocks writer: its bounded current tail and forest
+    # index, one partition manifest and newly encountered schema bytes in
+    # RecordSchemas' original bounded encoding. Per terminal: one publication
+    # envelope and its receipt. Once for the cut: one atomic temporary.
+    writer = (record_tail_storage_bound(bounds=bounds) + forest_seal_storage_bound(bounds=forest_bounds)
+              + bounds.max_control_bytes + min(65536, bounds.max_control_bytes, bounds.max_batch_bytes))
+    return (sum(len(stage.partitions) for stage in owned) * writer
+            + len(owned) * (bounds.max_control_bytes + MAX_DOCUMENT_BYTES) + MAX_DOCUMENT_BYTES)
 
 
 def completion_business_minimum(*, bounds):
