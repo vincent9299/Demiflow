@@ -136,3 +136,34 @@ def test_batch_preflight_reconciles_original_empty_finish_without_a_parent_cut(t
         service.preflight_recovery()
         assert run.journal.latest_execution_commit(scope_id) == actual
         assert lance.dataset(target).version == original.version
+
+
+def test_batch_first_dispatch_uses_original_sealed_predecessor_shape(tmp_path):
+    from demiflow.execution.outputs.lance_sink import _BatchSink
+    from demiflow.execution.seal.program_identity import describe
+    from demiflow.lance.model import LanceWriteSpec
+    spec = LanceWriteSpec(str(tmp_path / 'target.lance'), mode='append',
+                         schema=pa.schema([('id', pa.int64())]), commit_scope='batch')
+    with _output_store(tmp_path / 'run') as (run, store, port):
+        declaration = dict(schema=WRITE_SCHEMA, sink_id='writer', target=describe(spec),
+            write_options=dict(mode='append', commit_scope='batch'),
+            previous_scope=('original-previous-scope', 'a' * 64), reference=None,
+            request_key=identity('original request'),
+            no_effect=dict(reason='finish', previous_scope_key='original-previous-scope',
+                           previous_commit_id='a' * 64, previous_sink_id='writer'),
+            batch=dict(finish=True, rows=0, selected=None))
+        scope = RunAction(run, 'original-current-scope', declaration)
+        run.journal.bind_commit_scope(run.fence, scope.action_id, port._action.action_id, declaration)
+        fact = run.journal.begin_commit(run.fence, scope.action_id, 1, dict(
+            position=SourcePosition('work', 1).to_dict(), sinks=['writer'], states=[], requires_ack=False))
+        context = CommitCoordinator(scope)._context(fact['commit_id'])
+        sink = _BatchSink(scope, declaration)
+        assert sink.declaration == scope.declaration
+        assert sink.prepare((), context)['native'] is None
+        # Changing the caller's original mutable value cannot alter admitted
+        # state; an actual change to the retained sealed value remains fenced.
+        declaration['no_effect']['previous_commit_id'] = 'b' * 64
+        assert sink.prepare((), context)['native'] is None
+        sink.declaration['previous_scope'][1] = 'c' * 64
+        with pytest.raises(DataflowError, match='sealed scope'):
+            sink.prepare((), context)
