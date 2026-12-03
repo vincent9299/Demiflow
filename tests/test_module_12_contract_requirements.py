@@ -351,3 +351,116 @@ def test_boundary_evidence_covers_internal_terminals_and_refuses_unknown_nodes(m
         checkpoint_evidence.terminal_boundary_evidence({'outputs': [output('fit', partition_id='other')]}, contribution,
                                                        work=work, graph=graph, store=None, bounds=_bounds())
     assert error.value.code == 'FENCED'
+
+
+# -- M03-X05-memory-retirement-1 -------------------------------------------------------------
+
+def test_output_custody_reports_real_holding_through_read_takeover_fix_and_ack(tmp_path):
+    """Real store, manifests and the original registered checkpoint purpose."""
+    from contextlib import nullcontext
+    from demiflow import data
+    from demiflow.execution.outputs.terminals import TerminalSubscription
+    from test_checkpoint_plan_storage import prepared as plan, root_for
+    from test_chunk_contract import chunk, work
+    from demiflow.execution.contracts.dataflow_codec import _project_payload
+    from demiflow.execution.outputs.manifests import MANIFEST_MEDIA
+    from demiflow.execution.storage.reading import read_sink_json
+    from test_drained_terminal_output import prepare_args
+    from test_output_combine_v4 import blocks, add, prepared
+
+    def publication(store, bounds, ordinal, values):
+        w = work(chunk(ordinal))
+        writer = blocks(store, bounds)
+        try:
+            add(writer, values, bounds)
+            ref = prepared(writer, w, store, bounds)
+            manifest = read_sink_json(store, ref, max_bytes=bounds.max_control_bytes, media_type=MANIFEST_MEDIA)
+            return dict(work_id=w.work_id, chunk=_project_payload(w.chunk, 'WorkChunk', bounds=bounds),
+                        manifest=manifest)
+        finally:
+            writer.close()
+    with plan(tmp_path, data.range(4)) as (execution, _):
+        store, bounds = execution._store, execution._bounds
+        root = root_for(execution, 'terminal-custody')
+        journal, run = execution._action.context.journal, execution._action.context
+        journal.register_checkpoint_storage(run.fence, binding=root, bounds=bounds)
+        sub = TerminalSubscription(bounds, None, batch_commands=nullcontext, store=store)
+        try:
+            value = publication(store, bounds, 0, [0, 1])
+            work_id = value['work_id']
+            assert sub.output_custody(work_id) is None
+            sub.append_publication(value, work=work(chunk(0)), action_id='action-1', sink_id='sink')
+            fact = sub.output_custody(work_id)
+            # Installed but unread: the reader holds it and nothing is consumed.
+            assert (fact['held'], fact['consumed_range'], fact['complete'], fact['total_rows']) == (
+                'reader', (0, 0), False, 2)
+            assert fact['domain_id'] == chunk().domain_id and fact['source'] == value['chunk']
+            assert fact['manifest'] == value['manifest'] and fact['prepared'] == ()
+            rows = sub.read_admitted(max_records=16, deadline_ms=1000)
+            # Prefetch alone is not consumption.
+            assert sub.output_custody(work_id)['consumed_range'] == (0, 0)
+            sub.mark_consumed(len(rows))
+            assert sub.output_custody(work_id)['held'] == 'reader'
+            # Declared rows are not the end of output: the reader must reach its real EOF.
+            assert sub.read_admitted(max_records=16, deadline_ms=1000) == ()
+            assert sub.output_custody(work_id)['end_of_output'] is True
+            assert sub.poll_drained_work() == work_id
+            taken = sub.output_custody(work_id)
+            # After the take-over this terminal, not the W entry, holds the unconfirmed output.
+            assert (taken['held'], taken['consumed_range'], taken['complete']) == ('accepted', (0, 2), True)
+            # The fact is a frozen copy: a caller cannot edit this terminal's state through it.
+            with pytest.raises(TypeError):
+                taken['held'] = 'released'
+            taken['manifest']['rows'] = 99
+            assert sub.output_custody(work_id)['manifest'] == value['manifest']
+            output = sub.prepare_drained_output(**prepare_args(root, count=1))
+            fixed = sub.output_custody(work_id)
+            assert fixed['held'] == 'accepted' and fixed['prepared'] == ((root['cut_id'], 0, 2),)
+            # Only the real ACK retires the output responsibility.
+            sub.acknowledge_drained_output(output)
+            assert sub.output_custody(work_id) is None
+            for wrong in (None, '', 7):
+                with pytest.raises(DataflowError) as error:
+                    sub.output_custody(wrong)
+                assert error.value.code == 'INVALID_CONTRACT'
+        finally:
+            sub.close()
+
+
+# -- M03-X-D16-owner-ports-5 ----------------------------------------------------------------
+
+def test_handle_exposes_advance_and_a_read_only_execution_port():
+    from demiflow.execution.outputs.dataflow_handles import RuntimeActionHandle
+
+    class Execution:
+        def __init__(self):
+            self.pumped, self.fail = [], None
+
+        def pump(self, *, deadline_ms):
+            self.pumped.append(deadline_ms)
+            if self.fail is not None:
+                raise self.fail
+            return 'status'
+    execution = Execution()
+    handle = object.__new__(RuntimeActionHandle)
+    handle._execution, handle._closed, handle._failure = execution, False, None
+    assert handle.execution is execution
+    with pytest.raises(AttributeError):
+        handle.execution = Execution()
+    assert handle.advance(50) == 'status' and execution.pumped == [50]
+    for wrong in (-1, 1.5, None, True):
+        with pytest.raises(DataflowError) as error:
+            handle.advance(wrong)
+        assert error.value.code == 'INVALID_CONTRACT'
+    # A failure surfaced while advancing is recorded on the handle before it propagates.
+    execution.fail = RuntimeError('worker failed')
+    with pytest.raises(RuntimeError, match='worker failed'):
+        handle.advance(10)
+    assert handle._failure is execution.fail
+    # A closed handle starts no new work but still names the same execution for cleanup.
+    handle._closed = True
+    execution.fail = None
+    with pytest.raises(DataflowError) as error:
+        handle.advance(10)
+    assert error.value.code == 'CANCELLED' and execution.pumped == [50, 10]
+    assert handle.execution is execution

@@ -544,7 +544,10 @@ class TerminalSubscription:
         from .manifests import WORK_SCHEMA
         if publication['manifest'].get('schema') == WORK_SCHEMA:
             from .drained import admit
-            current.update(manifest=publication['manifest'], range_start=start_row)
+            # The authenticated original chunk (its domain position and
+            # continuous source range) stays with the output it produced.
+            current.update(manifest=publication['manifest'], range_start=start_row,
+                           chunk=publication['chunk'])
             try:
                 admit(self, current)
             except BaseException:
@@ -605,6 +608,46 @@ class TerminalSubscription:
         self._drained_work = None
         self._publication = None
         return work
+
+    def output_custody(self, work_id):
+        """Read-only fact of what this terminal holds for one original work's output.
+
+        Returns None when nothing unconfirmed of that work is held here: it was
+        never accepted, or its whole range was retired by a real ACK. Otherwise
+        the frozen result names the original work and its domain position, the
+        original chunk with its continuous source range, the range actually
+        consumed and not yet acknowledged, the original output manifest and who
+        holds it now: ``reader`` while this terminal still reads it,
+        ``accepted`` once the fully consumed work was taken over here, and the
+        prepared cut ranges that already fixed part of it. This proves only this
+        terminal's custody. It releases nothing, acknowledges nothing and is
+        not a confirmation.
+        """
+        from copy import deepcopy
+        from types import MappingProxyType
+        if type(work_id) is not str or not work_id:
+            raise DataflowError('INVALID_CONTRACT', 'Output custody requires an original work id')
+        current = self._publication
+        entries = [*self._accepted_outputs]
+        if current is not None:
+            entries.append(current)
+        entry = next((item for item in entries if item['work_id'] == work_id and 'manifest' in item), None)
+        if entry is None:
+            return None
+        prepared = tuple(sorted((key[0], start, end) for key, pending in self._prepared_outputs.items()
+                                for work, start, end in pending['coverage'] if work == work_id))
+        manifest = entry['manifest']
+        return MappingProxyType(dict(
+            work_id=work_id, domain_id=manifest['chunk']['domain_id'],
+            chunk=MappingProxyType(deepcopy(dict(manifest['chunk']))),
+            source=deepcopy(entry['chunk']),
+            sink_id=manifest['sink_id'], total_rows=entry['total'],
+            consumed_range=(entry['range_start'], entry['consumed']),
+            read_rows=entry['read'], end_of_output=entry['eof'],
+            complete=entry['eof'] and entry['consumed'] == entry['total'],
+            manifest=deepcopy(manifest),
+            held='reader' if entry is current else 'accepted',
+            prepared=prepared))
 
     def prepare_drained_output(self, *, domain_id, sink_id, start_cursors, end_cursors, completion, cut_id, confirmed_work=None):
         from .drained import prepare

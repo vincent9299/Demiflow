@@ -218,6 +218,29 @@ class RuntimeActionHandle:
                 raise
             raise self._failure from None
 
+    def advance(self, deadline_ms):
+        """Advance the associated execution once through this handle.
+
+        The driver's own stream loop uses this instead of the execution's
+        pump: a failure surfaced while pumping is recorded here first, so a
+        later cleanup error cannot replace it. A closed handle starts no new
+        work.
+        """
+        self._check_open()
+        if type(deadline_ms) is not int or deadline_ms < 0:
+            raise _error('INVALID_CONTRACT', 'handle advance requires a non-negative millisecond deadline')
+        return self._pump(deadline_ms)
+
+    @property
+    def execution(self):
+        """The driver execution this handle was opened on; read-only.
+
+        It is the same object for the handle's whole life, also after close so
+        the original cleanup can be retried. The handle's own state is not
+        exposed and the association cannot be replaced.
+        """
+        return self._execution
+
     def _terminal_failure(self) -> BaseException:
         # finish() surfaces the original business failure for a failed action.
         try:
