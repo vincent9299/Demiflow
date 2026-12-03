@@ -619,3 +619,53 @@ def test_shared_queue_chunk_choice_keeps_whole_cohort_admission(monkeypatch):
     assert calls == [('chunk', chunk), ('whole', work), ('started', (work.work_id,)),
                      ('bound', None), ('resumed', None)]
     assert execution._whole_pending == {}
+
+
+def test_local_capture_uses_actual_domain_at_admission_without_replacing_prior_context():
+    from demiflow.execution.action_driver.checkpoint_capture import CaptureRound
+    from demiflow.execution.action_driver.chunk_domains import capture_frontiers
+    from demiflow.execution.contracts.dataflow import ArtifactRef
+    stage = _whole_stage('source', 1, 1)
+    execution = _whole_driver((stage,))
+    execution._graph.edges = ()
+    execution._physical.checkpoint_storage_bytes = None
+    execution._contributions = {}
+    work = execution._initial_work(stage, stage.partitions[0])
+    execution._works[work.work_id] = work
+    owner = ('allocation', 'boot', 1)
+    execution._phase_work_assignments[work.work_id] = owner
+
+    def domain(stages):
+        return dict(stages=stages, next_delivery=(0, 0), source_cursors={}, ready={},
+                    completed={}, retained={}, finished=False, head_output_rows=0, released_position=(0, 0))
+
+    first, other = 'a' * 64, 'b' * 64
+    execution._chunk_domains = {first: domain(('source', 'terminal')), other: domain(('other',))}
+    calls = []
+
+    def register(cut_id, **kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(capture_id='capture', request=SimpleNamespace(**kwargs))
+
+    execution._checkpoint = SimpleNamespace(
+        begin=lambda **kwargs: SimpleNamespace(cut_id='cut', **kwargs),
+        register_capture=register, confirmed_chunk_handoffs=lambda *args: {},
+        confirmed_chunk_sources=lambda *args: (),
+        contribute_completion=lambda cut_id, ref: SimpleNamespace(participant_id='participant'))
+    initial = capture_frontiers(execution)
+    capture = CaptureRound(execution, {work.work_id: work}, {work.work_id: owner},
+                           chunk_frontiers=initial)
+    # Actual delivery progresses before this source unit can fix its boundary.
+    execution._chunk_domains[first]['head_output_rows'] = 2
+    ref = ArtifactRef('c' * 64, 1, 'store', 'completion', 'application/json')
+    execution._pending_completions[work.work_id] = {'ref': ref}
+    capture.advance()
+    local = calls[0]
+    assert set(local['chunk_frontiers']) == {first}
+    assert local['chunk_frontiers'][first].head_output_rows == 2
+    assert initial[first].head_output_rows == 0
+    assert local['handoff_completions'] == {work.work_id: ref}
+    assert local['works'] == {work.work_id: work} and local['assignments'] == {}
+    execution._chunk_domains[first]['head_output_rows'] = 3
+    capture.advance()
+    assert len(calls) == 1 and local['chunk_frontiers'][first].head_output_rows == 2
