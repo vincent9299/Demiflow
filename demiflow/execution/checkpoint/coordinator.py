@@ -1861,8 +1861,10 @@ class DataflowCheckpointCoordinator:
                             source_vector, confirmed, model_bindings, pending.residency))
                     self._validate_whole_residency(image, pending.residency, recovering=False)
                     self._verify_whole_material(image)
-                    if (boundary_proof is not None
-                            and any(c.role == 'business' for c in pending.captures.values())):
+                    # Already completed members own no live Worker capture
+                    # handle. Only an authenticated captured event requires a
+                    # Worker receipt; driver save completion is a separate fact.
+                    if boundary_proof is not None and pending.captured_events:
                         if preflight_receipts is None:
                             raise DataflowError('INVALID_CONTRACT',
                                 'Live capture publication requires original full receipt preflight')
@@ -2320,9 +2322,11 @@ class DataflowCheckpointCoordinator:
         if carrier['attempt'] >= context.attempt or not cut.work_assignments:
             return
         resources = RunResourceState(context.journal)
+        # The verified ACK preserves the original work/boot assignment even
+        # after normal worker-binding cleanup. This immutable birth is checked
+        # against the separate physical exit receipt, never substituted for it.
         if not all(resources.confirmed_work_exit(run_id=carrier['run_id'], fence=carrier['fence'],
-                allocation_id=allocation, boot_id=boot, registered_boot=context.journal.prior_worker_boot(
-                    allocation_id=allocation, fence=carrier['fence']))
+                allocation_id=allocation, boot_id=boot, registered_boot=boot)
                 for allocation, boot, _ in set(cut.work_assignments.values())):
             return
         for ref in (*image.material_roots, *image.evidence_refs):
