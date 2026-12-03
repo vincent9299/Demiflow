@@ -94,11 +94,12 @@ class DocumentPublicationSink(Datasink):
             # Observe the exact regular-file extent under the original root;
             # the full original inspector authenticates hash/version next.
             # Neither an arbitrary receipt URI nor this size authorizes access.
-            with _local_object_reader(reference.uri, root=self._content_store.directory,
-                                      max_bytes=maximum) as stream:
-                size = os.fstat(stream.fileno()).st_size
-            inspect_local_content(self._content_store, reference, expected_size=size,
-                                  check_stop=self.run.check_stop)
+            with self.store.file_slots(5):
+                with _local_object_reader(reference.uri, root=self._content_store.directory,
+                                          max_bytes=maximum) as stream:
+                    size = os.fstat(stream.fileno()).st_size
+                inspect_local_content(self._content_store, reference, expected_size=size,
+                                      check_stop=self.run.check_stop)
             material = self._external_content(reference, size)
             if material not in materials:
                 materials = (*materials, material)
