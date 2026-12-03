@@ -102,7 +102,7 @@ def _grant(**overrides):
 
 
 def _message(operation_id, kind, payload, *, epoch=3, boot="bo1", allocation="al1"):
-    value = {"protocol_version": {"major": 1, "minor": 0}, "kind": kind,
+    value = {"protocol_version": dict(envelope.WORKER_PROTOCOL_VERSION), "kind": kind,
              "scope_id": "sc1", "run_id": "run-1", "operation_id": operation_id,
              "controller_epoch": epoch, "authority_ref": "auth-1",
              "boot_id": boot, "payload": payload}

@@ -6,6 +6,13 @@ import math
 from .execution_contract import normalize_batch_format
 
 
+def validate_request_policy(reference):
+    """Check a passive policy name; controlled request capability is compiled."""
+    if reference is not None and (type(reference) is not str or not 1 <= len(reference) <= 256
+                                  or reference.strip() != reference):
+        raise ValueError('request_policy must be a nonempty bounded name or None')
+
+
 def batch_options(arguments, *, described_catch=False):
     """Validate bounded batch policy without invoking the callback or a source.
 
@@ -46,8 +53,5 @@ def batch_options(arguments, *, described_catch=False):
                                               for error in catches)
     if not valid:
         raise TypeError('map_batches catch requires Exception classes; cancellation is never caught')
-    reference = values.get('request_policy')
-    if reference is not None and (type(reference) is not str or not 1 <= len(reference) <= 256
-                                  or reference.strip() != reference):
-        raise ValueError('request_policy must be a nonempty bounded name or None')
+    validate_request_policy(values.get('request_policy'))
     return values

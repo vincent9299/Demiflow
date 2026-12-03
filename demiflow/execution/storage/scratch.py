@@ -118,6 +118,8 @@ class KernelScratch:
             raise TypeError('Scratch writes require bytes')
         self._check(offset, len(raw))
         end = offset + len(raw)
+        if not 0 <= offset < 2**63 or not 0 <= end < 2**63:
+            raise DataflowError('INVALID_CONTRACT', 'Scratch write extent exceeds int63')
         if offset > self.size:
             raise DataflowError('INVALID_CONTRACT', 'Scratch writes cannot create sparse holes')
         if end > self.maximum:
@@ -285,7 +287,9 @@ class _ScratchRetention:
         with self._lock:
             # This is intent only. Every captured prefix and actual reader
             # still owns the original charged inode until the final drain.
-            self._reconcile |= reconcile
+            # A later local cancellation may stop a failed control exchange;
+            # the original charged owner then remains for driver recovery.
+            self._reconcile = reconcile
             self._stream_closed = True
         self.drain()
 
@@ -301,6 +305,10 @@ class _ScratchRetention:
                 self.file.close_local()
         except BaseException:
             with self._lock:
+                # KernelScratch has relinquished its physical lease even if
+                # settlement was unknown. Retry only local cleanup; the
+                # original journal owner must prove any subsequent refund.
+                self._reconcile = False
                 self._closing = False
             raise
         with self._lock:
@@ -448,7 +456,7 @@ class ScratchStream:
             raise TypeError('Scratch reconciliation intent must be boolean')
         if self.closed:
             if self._retention is not None:
-                self._retention.drain()
+                self._retention.close_stream(reconcile=reconcile)
             return
         self.closed = True
         if self._retention is not None:

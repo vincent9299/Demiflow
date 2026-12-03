@@ -181,13 +181,16 @@ class ResourceManager:
         try:
             if operation["kind"] == "ensure_present":
                 entry = dict(reconcile(operation, deadline=deadline) if reconcile is not None
-                             else self.provider.ensure_present(allocation_id, spec))
+                             else self.provider.ensure_present(allocation_id, spec, deadline=deadline))
                 entry["observation_revision"] = self._revision(entry)
                 return entry
             identity = {"scope_id": operation["scope_id"], "allocation_id": allocation_id,
                         "provider_uid": spec.get("provider_uid"), "boot_id": spec.get("boot_id")}
+            remaining_ms = int((deadline - time.monotonic()) * 1000)
+            if remaining_ms <= 0:
+                raise ResourceError('CLEANUP_UNCONFIRMED', 'Resource reconciliation deadline expired')
             result = (reconcile(operation, deadline=deadline) if reconcile is not None
-                      else self.provider.ensure_absent(identity, spec["terminate_deadline_ms"]))
+                      else self.provider.ensure_absent(identity, min(spec['terminate_deadline_ms'], remaining_ms)))
             entry = {"allocation_id": allocation_id, "cleanup": result["cleanup"],
                      "observed_at_ms": result["observed_at_ms"],
                      "evidence_ref": result.get("evidence_ref")}
@@ -224,16 +227,16 @@ class ResourceManager:
         is held across provider I/O."""
         if type(limit) is not int or limit <= 0:
             raise ResourceError("INVALID_SPEC", "reconcile limit must be positive")
+        if type(deadline) not in (int, float) or not math.isfinite(deadline) or deadline <= 0:
+            raise ResourceError('INVALID_SPEC', 'reconcile deadline must be a finite monotonic time')
+        if time.monotonic() >= deadline:
+            return {'claimed': 0, 'processed': 0, 'cursor': None}
         now_ms = int(time.time() * 1000)
         batch = self.state.claim_operations(authority, now_ms, min(limit, self.bounds.max_claim))
         observations = []
         for operation in batch:
             if time.monotonic() >= deadline:
                 break
-            if getattr(self.state, 'cleanup_only', False):
-                operation = {**operation, 'document': {**operation['document'],
-                    'terminate_deadline_ms': min(operation['document']['terminate_deadline_ms'],
-                        max(1, int((deadline - time.monotonic()) * 1000)))}}
             observations.append(self._reconcile_operation(operation, deadline=deadline))
         cursor = None
         if observations:

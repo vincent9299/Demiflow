@@ -13,8 +13,9 @@ from demiflow.execution.contracts.execution_shares import (
     decode_execution_share_payload, decode_execution_share_reply,
     encode_execution_share_payload, encode_execution_share_reply, execution_cohort_id,
     decode_worker_execution_share_notice, encode_worker_execution_share_notice,
+    SourceWindowGrant, SourceWindowUsage, decode_source_window_grant, encode_source_window_grant,
 )
-from demiflow.execution.contracts.request_shares import ShareWait
+from demiflow.execution.contracts.request_shares import ShareWait, RequestShareReturn, request_control_value
 from test_runtime_v3_c import bounds, make, sha
 
 
@@ -23,6 +24,64 @@ def test_zero_bool_and_unbounded_limits_are_not_unlimited(value):
     for arguments in ({'replica': value}, {'replica': 2, 'node': value}):
         with pytest.raises(DataflowError):
             ExecutionLimits(**arguments)
+
+
+def test_source_credit_requires_versioned_original_grant_and_preserves_retry_identity():
+    from dataclasses import FrozenInstanceError
+    grant = SourceWindowGrant('7', 3, 8192)
+    payload = encode_source_window_grant(grant, bounds=bounds())
+    assert payload == {'schema': 'demiflow.source_window_grant.v1',
+                       'grant_id': '7', 'rows': 3, 'bytes': 8192}
+    for _ in range(2):
+        assert decode_source_window_grant(json.loads(json.dumps(payload)), bounds=bounds()) == grant
+    for invalid in ({'rows': 3, 'bytes': 8192}, None, {}, dict(payload, work_id=sha('work')),
+                    dict(payload, schema='demiflow.source_window_grant.v2')):
+        with pytest.raises(DataflowError):
+            decode_source_window_grant(invalid, bounds=bounds())
+    with pytest.raises(FrozenInstanceError):
+        grant.rows = 4
+    with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
+        decode_source_window_grant(payload, bounds=bounds(max_control_bytes=1))
+    # The source allowance never enters the node-concurrency return protocol.
+    with pytest.raises(DataflowError):
+        encode_execution_share_reply(grant, bounds=bounds())
+
+
+@pytest.mark.parametrize('changes', [
+    {'grant_id': '01'}, {'grant_id': str(2**63)}, {'grant_id': True},
+    {'rows': 0}, {'bytes': 0}, {'rows': True}, {'bytes': 1.0}, {'rows': 2**63},
+])
+def test_source_credit_rejects_invalid_grant_before_wire_admission(changes):
+    grant = SourceWindowGrant('1', 2, 10)
+    payload = encode_source_window_grant(grant, bounds=bounds())
+    with pytest.raises(DataflowError):
+        replace(grant, **changes)
+    with pytest.raises(DataflowError):
+        decode_source_window_grant(dict(payload, **changes), bounds=bounds())
+
+
+def test_stopped_source_usage_carries_exact_original_cap_without_cut_or_refund():
+    grant = SourceWindowGrant('4', 3, 12)
+    assert SourceWindowUsage(grant, 0, 0).grant is grant
+    assert SourceWindowUsage(grant, 3, 12).consumed_bytes == 12
+    for changes in ({'consumed_rows': 4}, {'consumed_bytes': 13}, {'consumed_rows': True},
+                    {'consumed_bytes': -1}, {'grant': {'grant_id': '4', 'rows': 3, 'bytes': 12}}):
+        with pytest.raises(DataflowError):
+            replace(SourceWindowUsage(grant, 1, 4), **changes)
+
+
+def test_source_usage_original_grant_is_included_in_bounded_control_residency():
+    from demiflow.execution.contracts.control_memory import owned_control_memory
+    grant = SourceWindowGrant('1', 4, 1024)
+    usage = SourceWindowUsage(grant, 2, 512)
+    for unique in (False, True):
+        own = owned_control_memory(usage, maximum=1 << 20, unique=unique)
+        assert own > owned_control_memory(grant, maximum=1 << 20, unique=unique)
+        with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
+            owned_control_memory(usage, maximum=own - 1, unique=unique)
+    # Supporting resident accounting does not register a second runtime wire.
+    with pytest.raises(DataflowError):
+        encode_wire(usage, type_name='SourceWindowUsage', bounds=bounds())
 
 
 def test_compilation_borrows_frozen_ids_and_preserves_alias_replay():
@@ -76,7 +135,14 @@ def test_live_binding_and_slots_are_not_wire_credentials():
     assert binding.occurrences == (sha('node'),)
     with pytest.raises(DataflowError):
         encode_wire(binding, type_name='WorkerBinding', bounds=bounds())
-    port = object()
+    class Slots:
+        def try_begin(self, occurrence_id):
+            pytest.fail('contract construction must not admit work')
+        def finish(self, permit_id):
+            pytest.fail('contract construction must not return a permit')
+        def callbacks_idle(self, occurrence_id):
+            pytest.fail('contract construction must not inspect worker state')
+    port = Slots()
     services = replace(make('RuntimeServices'), execution_slots=port)
     assert services.with_source_snapshots({}).execution_slots is port
     assert services.with_journal(services.journal).execution_slots is port
@@ -85,11 +151,15 @@ def test_live_binding_and_slots_are_not_wire_credentials():
 
 
 def test_execution_progress_changes_plan_identity_without_reinterpreting_old_plans():
-    old = make('PhysicalDataflow')
+    old = make('PhysicalDataflow', schema='demiflow.physical_dataflow.v3')
     old_frame = json.loads(encode_wire(old, type_name='PhysicalDataflow', bounds=bounds()))
     assert 'execution_progress' not in old_frame['payload']['residency']
     assert 'chunk_policies' not in old_frame['payload']
-    assert decode_wire(json.dumps(old_frame).encode(), type_name='PhysicalDataflow', bounds=bounds()) == old
+    old_raw = json.dumps(old_frame).encode()
+    with pytest.raises(DataflowError, match='INCOMPATIBLE_HISTORY'):
+        decode_wire(old_raw, type_name='PhysicalDataflow', bounds=bounds())
+    # Published-byte identity checks use the original writer fixtures in
+    # test_physical_history_projection; a current factory is not an old writer.
     minimum = {'cohort': {'node-a': 1, 'node-b': 1}}
     progress = replace(old.residency, execution_progress=minimum)
     current = replace(old, schema='demiflow.physical_dataflow.v5', residency=progress)
@@ -136,7 +206,11 @@ def test_old_request_return_and_new_execution_events_keep_distinct_shapes():
     # The request protocol already returns by original grant without an occurrence.
     returned = make('WorkerEvent', schema='demiflow.dataflow_event.v4',
                     kind='request_share_return', work_id=sha('work'), assignment_epoch=2,
-                    payload={'occurrence_id': None, 'command': {}})
+                    payload={'occurrence_id': None, 'command': request_control_value(
+                        RequestShareReturn('sender', 1, '2', '1', 1, False))})
+    with pytest.raises(DataflowError):
+        encode_wire(replace(returned, payload={'occurrence_id': None, 'command': {}}),
+                    type_name='WorkerEvent', bounds=bounds())
     assert decode_wire(encode_wire(returned, type_name='WorkerEvent', bounds=bounds()),
                        type_name='WorkerEvent', bounds=bounds()) == returned
     request = ExecutionShareRequest('declaration', 1, '1', 1)

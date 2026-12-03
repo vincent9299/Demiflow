@@ -76,19 +76,10 @@ def require_candidate(db, *, scope_id, revision, store_id, digest, charge_id):
 
 def physical(journal, db, item, proof, *, phase):
     """Validate the original provider witness and actual lock held by 14."""
-    from demiflow.execution.storage.lease import (validate_reclamation_binding, journal_identity,
-        exclusive_object_here, exclusive_here)
+    from demiflow.execution.storage.lease import exclusive_object_here
+    from demiflow.execution.journal import artifact_domains
     from demiflow.execution.storage.gc import gc_paths
-    original = db.execute('SELECT document FROM runtime_sources WHERE action_id=?',
-        (identity(['artifact-reclamation-binding-v1', item['store_id']]),)).fetchone()
-    binding = validate_reclamation_binding(json.loads(original[0]) if original else None,
-                                           store_id=item['store_id'])
-    protocol = journal._dataflow_gc_protocol_row(db)
-    if (binding is None or protocol is None or not protocol[2]
-            or binding['root_identity']['root_v2'] != journal_identity(protocol)
-            or binding['root_identity']['provider_id'] != 'local'
-            or binding['root_identity']['host_ids'] != ('local',)):
-        raise DataflowError('FENCED', 'Object GC lacks its original verified local provider')
+    binding = artifact_domains.reclamation_binding(db, store_id=item['store_id'])
     if not isinstance(proof, dict):
         raise DataflowError('FENCED', 'Object GC lacks its actual physical proof')
     proof = json.loads(document(proof, 65536))
@@ -97,15 +88,17 @@ def physical(journal, db, item, proof, *, phase):
             or proof['capability_digest'] != binding['capability_digest']
             or proof['lock_domain'] != identity(['artifact-lock-domain-v1', binding['reclamation_protocol'],
                                                binding['root_identity']['root_v2']])
-            or proof['creator_host'] != 'local'
+            or proof['creator_host'] not in binding['root_identity']['host_ids']
             or type(proof['object_version']) is not str or len(proof['object_version']) != 64
             or any(c not in '0123456789abcdef' for c in proof['object_version'])):
         raise DataflowError('FENCED', 'GC physical proof differs from the authenticated provider')
+    root = journal.directory / '.dataflow-store'
+    artifact_domains.require_collector(journal, db, binding=binding, store_id=item['store_id'],
+        host_id=proof['creator_host'], allocation_scope_id=item['allocation_scope_id'])
     old = item.get('physical_proof')
     if old is not None and any(proof[k] != old[k] for k in ('schema','capability_digest','lock_domain','object_version')):
         raise DataflowError('FENCED', 'GC physical object version changed')
     target, quarantine = gc_paths(journal, item)
-    root = journal.directory / '.dataflow-store'
     if phase == 'prepare':
         if proof['object_version'] != identity(['artifact-object-v1', binding['root_identity']['root_v2'],
                 item['store_id'], item['digest'], item['inode'], item['bytes']]):
@@ -124,6 +117,6 @@ def physical(journal, db, item, proof, *, phase):
             # still-held original root lock are all required after an unlink crash.
             from demiflow.execution.storage.lease import shared_here
             held = shared_here(root, binding['root_identity']['root_v2'])
-    if not held and not exclusive_here(root):
+    if not held:
         raise DataflowError('FENCED', 'GC lacks the original held physical lock')
     return document(proof, 65536).decode()

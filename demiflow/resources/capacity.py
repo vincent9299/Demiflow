@@ -9,6 +9,7 @@ import hashlib
 from contextvars import ContextVar
 from contextlib import contextmanager
 import json
+import math
 import os
 import stat
 from pathlib import Path
@@ -52,6 +53,16 @@ MAX_ARCHIVED_PER_SCAN = 64
 OBSERVED_EXIT = "df-capacity-observed-exit:v1:"
 
 
+def _check_deadline(deadline, *, required=False):
+    if required and deadline is None:
+        raise ResourceError('INVALID_SPEC', 'Resource operation requires its original deadline')
+    if deadline is not None:
+        if type(deadline) not in (int, float) or not math.isfinite(deadline) or deadline <= 0:
+            raise ResourceError('INVALID_SPEC', 'Resource deadline must be a finite monotonic time')
+        if time.monotonic() >= deadline:
+            raise ResourceError('CLEANUP_UNCONFIRMED', 'Resource operation exceeded its original deadline')
+
+
 
 def observed_exit_reference(root, record):
     binding = {"root": str(root), "allocation_id": record["allocation_id"], "spec_hash": record["spec_hash"],
@@ -93,6 +104,33 @@ def inherited_envelope(*, allow_legacy=False):
     with open(value, 'rb') as stream:
         raw = stream.read(4097)
     return decode_allocation_envelope(raw, allow_legacy=allow_legacy)
+
+
+def inherited_process_allocation():
+    """Carry the same physical unit and v2 grant through a sanitized child env.
+
+    This neither grants a new allocation nor serializes a thread-local slice as
+    process authority. A real inherited envelope requires its original held FD
+    and unchanged original envelope file.
+    """
+    from .process_observation import UNIT_ENV, inherited_unit, held_unit
+    unit = inherited_unit()
+    if unit and unit != held_unit():
+        raise ResourceError('OUTCOME_UNKNOWN', 'Inherited allocation unit is not actually held')
+    envelope = inherited_envelope()
+    result = {UNIT_ENV: str(unit[0])} if unit else {}
+    path = os.environ.get(ENVELOPE_ENV)
+    if envelope is not None:
+        if not unit or path is None:
+            raise ResourceError('UNSUPPORTED_CAPABILITY', 'Process launch requires the original unit and envelope file')
+        with open(path, 'rb') as stream:
+            original = decode_allocation_envelope(stream.read(4097))
+        if original != envelope:
+            raise ResourceError('ARTIFACT_MISMATCH', 'Inherited process envelope differs from the current allocation')
+        result[ENVELOPE_ENV] = path
+    elif path is not None:
+        raise ResourceError('ARTIFACT_MISMATCH', 'Inherited allocation file has no current grant')
+    return result, unit
 
 
 class AllocationRecords:
@@ -186,7 +224,7 @@ class AllocationRecords:
         source.unlink()
         self._sync_directory(self._records)
 
-    def _active(self):
+    def _active(self, *, deadline=None):
         # At most two bounded pages per call, independent of total history.
         # Never admit from an incomplete active scan. Large legacy directories
         # make bounded progress and let the normal capacity retry try again.
@@ -194,6 +232,7 @@ class AllocationRecords:
             records, released, overflow = [], [], False
             with os.scandir(self._records) as entries:
                 for count, entry in enumerate(entries):
+                    _check_deadline(deadline)
                     if count >= MAX_ACTIVE_RECORDS:
                         overflow = True
                         break
@@ -212,11 +251,13 @@ class AllocationRecords:
                 # A complete scan already knows every live record. Released ones
                 # it met move to history, so later scans read live records only.
                 for allocation_id in released[:MAX_ARCHIVED_PER_SCAN]:
+                    _check_deadline(deadline)
                     self._archive_released(allocation_id)
                 return records
             if not released:
                 raise ResourceError("QUOTA_EXCEEDED", "allocation record count exceeds active scan budget")
             for allocation_id in released:
+                _check_deadline(deadline)
                 self._archive_released(allocation_id)
         raise ResourceError("CAPACITY_PENDING", "allocation history compaction made progress; retry bounded scan",
                             retriable=True, retry_after_ms=1)
@@ -229,8 +270,8 @@ class LocalCapacityPool(AllocationRecords):
         if type(capacity) is not dict or not {"cpu_millis", "memory_bytes"} <= set(capacity) or set(capacity) - {
                 "cpu_millis", "memory_bytes", "scratch_bytes"}:
             raise ResourceError("INVALID_SPEC", "pool capacity needs cpu_millis/memory_bytes")
-        if any(type(v) is not int or v <= 0 for v in capacity.values()):
-            raise ResourceError("INVALID_SPEC", "pool capacity values must be positive ints")
+        if any(type(v) is not int or not 0 <= v < 2**63 for v in capacity.values()):
+            raise ResourceError("INVALID_SPEC", "pool capacity values must be finite nonnegative ints")
         self.capacity = dict(capacity)
         if deadline is not None:
             import math
@@ -284,7 +325,7 @@ class LocalCapacityPool(AllocationRecords):
             "identity": record.get("identity"),
         }
 
-    def reserve(self, allocation_id, spec_hash_value, effective_profile, deadline_ms, *, origin=None):
+    def reserve(self, allocation_id, spec_hash_value, effective_profile, deadline_ms, *, origin=None, deadline=None):
         """`origin` is the reserving provider's bounded description of who created
         the allocation and where its unit lives; the ledger stores it verbatim."""
         identifier(allocation_id)
@@ -296,9 +337,13 @@ class LocalCapacityPool(AllocationRecords):
             raise ResourceError("INVALID_SPEC", "spec_hash must be sha256 hex")
         if type(effective_profile) is not dict or not {"cpu_millis", "memory_bytes"} <= set(effective_profile):
             raise ResourceError("INVALID_SPEC", "effective profile needs cpu_millis/memory_bytes")
+        for name in ('cpu_millis', 'memory_bytes', 'scratch_bytes'):
+            if name in effective_profile and (type(effective_profile[name]) is not int
+                    or not 0 <= effective_profile[name] < 2**63):
+                raise ResourceError('INVALID_SPEC', 'effective resource must be a finite nonnegative int')
         if type(deadline_ms) is not int or deadline_ms <= 0:
             raise ResourceError("INVALID_SPEC", "deadline_ms must be positive")
-        fd = self._lock()
+        fd = self._lock(deadline=deadline)
         try:
             existing = self._read(allocation_id)
             if existing is not None:
@@ -307,7 +352,7 @@ class LocalCapacityPool(AllocationRecords):
                 if existing["state"] == "RELEASED":
                     raise ResourceError("INVALID_SPEC", "released allocation cannot reserve again", allocation_id=allocation_id)
                 return self._view(existing)
-            active = self._active()
+            active = self._active(deadline=deadline)
             if len(active) >= MAX_ACTIVE_RECORDS:
                 raise ResourceError("QUOTA_EXCEEDED", "active capacity records exceed budget")
             charged = self._charged(active)
@@ -318,16 +363,17 @@ class LocalCapacityPool(AllocationRecords):
                         allocation_id=allocation_id, retriable=True, retry_after_ms=1000,
                     )
             if "scratch_bytes" in effective_profile:
-                if "scratch_bytes" not in self.capacity:
+                scratch_capacity = self.capacity.get('scratch_bytes', 0)
+                if "scratch_bytes" not in self.capacity and effective_profile['scratch_bytes'] > 0:
                     raise ResourceError(
                         "UNSATISFIABLE_CONSTRAINT", "deployment domain declares no scratch capacity",
                         allocation_id=allocation_id)
                 if any('scratch_bytes' in record['effective'] and
-                       record.get('scratch_capacity') != self.capacity['scratch_bytes'] for record in active):
+                       record.get('scratch_capacity') != scratch_capacity for record in active):
                     raise ResourceError('UNSATISFIABLE_CONSTRAINT',
                         'Active allocation scratch capacity differs from the original deployment declaration',
                         allocation_id=allocation_id)
-                if charged.get("scratch_bytes", 0) + effective_profile["scratch_bytes"] > self.capacity["scratch_bytes"]:
+                if charged.get("scratch_bytes", 0) + effective_profile["scratch_bytes"] > scratch_capacity:
                     raise ResourceError(
                         "CAPACITY_PENDING", "deployment domain has no free scratch_bytes",
                         allocation_id=allocation_id, retriable=True, retry_after_ms=1000,
@@ -340,15 +386,17 @@ class LocalCapacityPool(AllocationRecords):
             }
             if "scratch_bytes" in effective_profile:
                 record["effective"]["scratch_bytes"] = effective_profile["scratch_bytes"]
-                record['scratch_capacity'] = self.capacity['scratch_bytes']
+                record['scratch_capacity'] = scratch_capacity
             if origin is not None:
                 record["origin"] = origin
+            document(record, 8192)
+            _check_deadline(deadline)
             _save_atomic(self._records / (allocation_id + ".json"), record)
             return self._view(record)
         finally:
             os.close(fd)
 
-    def cancel_reservation(self, allocation_id):
+    def cancel_reservation(self, allocation_id, *, deadline=None):
         """Withdraw a never-bound reservation (no host ever existed).
 
         This is not an exit release: the record must be RESERVED with no physical
@@ -356,7 +404,7 @@ class LocalCapacityPool(AllocationRecords):
         allocation id reusable, which a release tombstone would forbid.
         """
         identifier(allocation_id)
-        fd = self._lock()
+        fd = self._lock(deadline=deadline)
         try:
             record = self._read(allocation_id)
             if record is None:
@@ -364,19 +412,20 @@ class LocalCapacityPool(AllocationRecords):
             if record["state"] != "RESERVED" or record["identity"] is not None:
                 raise ResourceError("INVALID_SPEC", "only an unbound reservation can be cancelled",
                                     allocation_id=allocation_id)
+            _check_deadline(deadline)
             os.remove(self._records / (allocation_id + ".json"))
             return {"allocation_id": allocation_id, "state": "CANCELLED"}
         finally:
             os.close(fd)
 
-    def bind_identity(self, allocation_id, owned_process_identity):
+    def bind_identity(self, allocation_id, owned_process_identity, *, deadline=None):
         identifier(allocation_id)
         if type(owned_process_identity) is not dict or not {"pid", "start", "unit"} <= set(owned_process_identity):
             raise ResourceError("INVALID_SPEC", "process identity needs pid/start/unit")
         if type(owned_process_identity["pid"]) is not int or owned_process_identity["pid"] <= 0:
             raise ResourceError("INVALID_SPEC", "identity pid must be positive")
         document(owned_process_identity, 4096)
-        fd = self._lock()
+        fd = self._lock(deadline=deadline)
         try:
             record = self._read(allocation_id)
             if record is None or record["state"] == "RELEASED":
@@ -386,6 +435,8 @@ class LocalCapacityPool(AllocationRecords):
                                     allocation_id=allocation_id)
             record["identity"] = dict(owned_process_identity)
             record["state"] = "BOUND"
+            document(record, 8192)
+            _check_deadline(deadline)
             _save_atomic(self._records / (allocation_id + ".json"), record)
             return self._view(record)
         finally:
@@ -552,12 +603,12 @@ class LocalCapacityPool(AllocationRecords):
         finally:
             os.close(fd)
 
-    def live_records(self):
+    def live_records(self, *, deadline=None):
         """Complete live records, including each one's origin, for the provider
         that proves physical exits. A copy: the ledger remains the only writer."""
-        fd = self._lock()
+        fd = self._lock(deadline=deadline)
         try:
-            return self._active()
+            return self._active(deadline=deadline)
         finally:
             os.close(fd)
 

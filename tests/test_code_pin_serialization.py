@@ -239,7 +239,7 @@ def test_f7c_default_edit_same_run_resume_refuses(tmp_path, monkeypatch, form):
     # Edit ONLY the default-arg-referenced helper; the closure's pickle bytes unchanged.
     paths[helper].write_text("def delta():\n    return 9999\n")
     importlib.reload(sys.modules[helper])
-    with pytest.raises(DataflowError, match="Loaded program code differs from the sealed pin") as excinfo:
+    with pytest.raises(DataflowError, match="Loaded program identity differs.*Start a new run") as excinfo:
         with RunContext.resume(reference):
             with _local_execution(workers=1, worker_mode="process", partitions=1):
                 pipeline().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
@@ -264,8 +264,9 @@ def test_f7c_default_edit_worker_load_gate_refuses(sealed, tmp_path, monkeypatch
     load()      # unedited passes
     paths[helper].write_text("def delta():\n    return 9999\n")
     importlib.reload(sys.modules[helper])
-    with pytest.raises(DataflowError, match="Loaded program code differs"):
+    with pytest.raises(DataflowError, match="Loaded program identity differs.*Start a new run") as error:
         load()
+    assert error.value.code == 'INVALID_CONTRACT'
 
 
 # === F7c: unedited manifest stable + a clean capturing run succeeds (no false refuse) ===

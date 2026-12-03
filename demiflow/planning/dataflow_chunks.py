@@ -14,40 +14,80 @@ from demiflow.execution.compiler_support.capabilities import (
 )
 
 
-def _domain(graph, stages, snapshots, splits, source_domains):
+def _linear_source_domains(graph, stages, snapshots, splits, source_domains):
+    """Find original source-to-terminal paths without changing graph identity.
+
+    These are structural candidates, not admission proofs. Each actual source
+    split remains attached to its original source. The output/capture owners
+    still have to prove every candidate on the complete original graph.
+    """
     from .dataflow_place import _independent_row_work
+    nodes = {node.occurrence_id: node for node in graph.nodes}
+    from .dataflow_training import reference_only_sources
+    members = [occ for stage in stages for occ in stage.occurrences]
+    if len(members) != len(set(members)) or set(members) != set(nodes) - reference_only_sources(graph):
+        raise DataflowError('INVALID_CONTRACT', 'Chunk candidates require complete original stage membership')
+    if set(source_domains) - set(graph.sources):
+        return ()
+    sources = {source.source_id: source for source in snapshots}
+    if len(sources) != len(snapshots):
+        raise DataflowError('INVALID_CONTRACT', 'Chunk candidates repeat a source snapshot')
+    if set(sources) != set(graph.sources):
+        return ()
+    source_splits = {source: [] for source in graph.sources}
+    for split in splits:
+        if split.source_id not in source_splits:
+            raise DataflowError('INVALID_CONTRACT', 'Chunk candidate split has no original source')
+        source_splits[split.source_id].append(split)
+    incoming = {occ: [] for occ in nodes}
+    outgoing = {occ: [] for occ in nodes}
+    for edge in graph.edges:
+        incoming[edge.consumer].append(edge)
+        outgoing[edge.producer].append(edge)
+    owners = {occ: stage for stage in stages for occ in stage.occurrences}
+    result = []
+    for source in graph.sources:
+        snapshot = sources.get(source)
+        parts = source_splits[source]
+        if (source not in source_domains or snapshot is None or not snapshot.finite
+                or snapshot.replay not in ('seek', 'durable_spool')
+                or not parts or any(part.required_domain != source_domains[source] for part in parts)):
+            continue
+        cursor, ordered, seen = source, [], set()
+        while cursor not in seen:
+            node = nodes[cursor]
+            seen.add(cursor)
+            ordered.append(cursor)
+            if len(incoming[cursor]) != (0 if cursor == source else 1):
+                break
+            if node.kind == 'terminal':
+                if (cursor in graph.terminals and not outgoing[cursor]
+                        and all(set(owners[occ].occurrences) <= seen for occ in ordered)
+                        and len({owners[occ].stage_id for occ in ordered}) >= 2):
+                    result.append(tuple(ordered))
+                break
+            if node.kind != 'source' and (not _independent_row_work(node)
+                    or any(port.requirement != 'incremental' for port in node.kernel.inputs)):
+                break
+            if len(outgoing[cursor]) != 1:
+                break
+            cursor = outgoing[cursor][0].consumer
+    return tuple(result)
+
+
+def _domain(graph, stages, snapshots, splits, source_domains):
+    # Full-graph owner proofs and the driver currently admit only this subset.
+    # Structural multi-domain discovery never authorizes unsupported handoff.
     if graph.jobs or len(graph.sources) != 1 or len(graph.terminals) != 1 or len(stages) < 2:
         return None
-    nodes = {node.occurrence_id: node for node in graph.nodes}
-    if {occ for stage in stages for occ in stage.occurrences} != set(nodes):
-        raise DataflowError('INVALID_CONTRACT', 'Chunk candidate must use the complete original stage membership')
-    if set(source_domains) != set(graph.sources):
+    # The original driver currently launches one source work for a domain.
+    # Preserve all source work in whole mode until its multi-split cursor and
+    # one-cut owner protocol are available; a format bound alone is not an
+    # execution capability (action_driver.chunk_domains.initialize).
+    if len(splits) != 1:
         return None
-    if (len(snapshots) != 1 or snapshots[0].source_id != graph.sources[0]
-            or not snapshots[0].finite or snapshots[0].replay not in ('seek', 'durable_spool')):
-        return None
-    if not splits or any(split.source_id != graph.sources[0]
-                         or split.required_domain != source_domains[split.source_id] for split in splits):
-        return None
-    incoming, outgoing = {}, {}
-    for edge in graph.edges:
-        if edge.consumer in incoming or edge.producer in outgoing:
-            return None
-        incoming[edge.consumer], outgoing[edge.producer] = edge, edge
-    cursor, ordered = graph.sources[0], []
-    while cursor not in ordered:
-        node = nodes[cursor]
-        ordered.append(cursor)
-        if node.kind == 'terminal':
-            return tuple(ordered) if len(ordered) == len(nodes) and cursor not in outgoing else None
-        if node.kind != 'source' and (not _independent_row_work(node)
-                or any(port.requirement != 'incremental' for port in node.kernel.inputs)):
-            return None
-        edge = outgoing.get(cursor)
-        if edge is None:
-            return None
-        cursor = edge.consumer
-    return None
+    paths = _linear_source_domains(graph, stages, snapshots, splits, source_domains)
+    return paths[0] if len(paths) == 1 and len(paths[0]) == len(graph.nodes) else None
 
 
 def parallel_chunk_stage(graph, stage):
@@ -160,7 +200,7 @@ def _evaluate(graph, stages, snapshots, splits, exchanges, residency, *, plan_re
                         progress_spill_bytes=progress, checkpoint_workspace_bytes=overhead.memory.additional_bytes,
                         max_active_workers=policy.max_active_workers,
                         max_cpu_millis=sealed_execution_ceilings(graph).get('cpu_millis'),
-                        publication_reservation=PublicationReservation(graph, grants, bounds))
+                        publication_reservation=PublicationReservation(graph, grants, bounds), source_snapshots=snapshots)
                     if residency.execution_progress or residency.execution_group_progress:
                         if placed.simultaneous_groups != residency.simultaneous_groups:
                             raise DataflowError('RESOURCE_INFEASIBLE', 'Chunk candidate changes the original shared-call cohort proof')
@@ -182,7 +222,7 @@ def _evaluate(graph, stages, snapshots, splits, exchanges, residency, *, plan_re
                                 progress_spill_bytes=progress, checkpoint_workspace_bytes=overhead.memory.additional_bytes,
                                 max_active_workers=policy.max_active_workers,
                                 max_cpu_millis=sealed_execution_ceilings(graph).get('cpu_millis'),
-                                publication_reservation=PublicationReservation(graph, trial, bounds))
+                                publication_reservation=PublicationReservation(graph, trial, bounds), source_snapshots=snapshots)
                             if residency.execution_progress or residency.execution_group_progress:
                                 if proof.simultaneous_groups != residency.simultaneous_groups:
                                     raise DataflowError('RESOURCE_INFEASIBLE', 'Parallel chunk stage changes the shared-call cohort proof')
@@ -238,6 +278,36 @@ def _compile_chunk_candidate(graph, whole, *, hosts, source_domains):
     from .dataflow_place import validate_physical_dataflow
     validate_physical_dataflow(graph, candidate, progress_bound=False)
     return candidate
+
+
+def prefer_chunk_candidate(graph, whole, candidate):
+    """Keep whole on a tie; compare only already proved physical facts.
+
+    This is a bounded local choice, not a latency estimate or an alternate
+    placement authority. Extra parallel work is useful only if it does not
+    add another sequential residency phase or lose other row-work slots.
+    """
+    if candidate is whole or not candidate.chunk_policies:
+        return False
+    from .dataflow_place import _parked_edges
+    if _parked_edges(candidate) < _parked_edges(whole):
+        return True
+    if len(candidate.residency.simultaneous_groups) > len(whole.residency.simultaneous_groups):
+        return False
+    if len(candidate.residency.simultaneous_groups) < len(whole.residency.simultaneous_groups):
+        return True
+    from .dataflow_place import _independent_row_work
+    def capacity(physical):
+        owners = {occ: stage for stage in physical.stages for occ in stage.occurrences}
+        windows = {occ: chunk.max_pending_chunks for chunk in physical.chunk_policies.values()
+                   for occ in chunk.occurrences}
+        return {node.occurrence_id: min(owners[node.occurrence_id].replica_max,
+                    windows[node.occurrence_id]) if node.occurrence_id in windows else
+                min(len(owners[node.occurrence_id].partitions), owners[node.occurrence_id].replica_target)
+                for node in graph.nodes if _independent_row_work(node)}
+    before, after = capacity(whole), capacity(candidate)
+    return (any(after[occ] > value for occ, value in before.items())
+            and all(after[occ] >= value for occ, value in before.items()))
 
 
 def validate_chunk_candidate(graph, physical):

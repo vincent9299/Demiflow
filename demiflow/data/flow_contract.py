@@ -233,6 +233,9 @@ def join_arguments(arguments):
 def normalize_arguments(kind, execution, arguments):
     """Pure native normalization; managed resource admission is separate."""
     result = dict(arguments)
+    if kind in {'map', 'flat_map', 'filter'}:
+        from .batch_options import validate_request_policy
+        validate_request_policy(result.get('request_policy'))
     if kind == 'write':
         from ..lance.flow_contract import normalize_dataset_write
         return normalize_dataset_write(result)

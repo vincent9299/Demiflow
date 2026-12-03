@@ -123,8 +123,10 @@ def run_stream_action(request, *, on_progress=None, on_drain=None, log_every=0,
 
         if handle is not None:
             def record_metadata():
+                from demiflow.data.stats import observe_execution_metadata
                 from demiflow.execution.journal.run_telemetry import record_execution_metadata
-                record_execution_metadata(request, handle._execution)
+                observe_execution_metadata(request.observe,
+                    record_execution_metadata(request, handle._execution))
 
             cleanup(observe)
             cleanup(handle.close)

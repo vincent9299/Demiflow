@@ -27,9 +27,9 @@ def test_original_digest_and_queries_do_not_construct_execution_dtos(original, m
     root, action, marker, raw = original
     original_constructor = codec._construct_payload
 
-    def no_execution(payload, name):
+    def no_execution(payload, name, *, wire_schema=None):
         assert name not in {'StageSpec', 'PhysicalDataflow'}
-        return original_constructor(payload, name)
+        return original_constructor(payload, name, wire_schema=wire_schema)
 
     monkeypatch.setattr(codec, '_construct_payload', no_execution)
     # No old user module, payload import or current compiler is needed.

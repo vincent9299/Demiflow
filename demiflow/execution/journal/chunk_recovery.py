@@ -110,13 +110,14 @@ def adopt_resume(journal, db, context, *, scope_id, stage_id, origin, owner):
     if scope[0] == 'closed':
         # Deduplicate physical objects, including still-needed old recovery or
         # publication owners. They keep U; only the unused part of original L
-        # is re-established. The original total includes necessary P already.
+        # is re-established. Preserve the original remaining P separately.
         held = db.execute('SELECT coalesce(sum(o.bytes),0) FROM runtime_dataflow_objects o WHERE EXISTS '
             '(SELECT 1 FROM runtime_artifact_scope_members m WHERE m.scope_id=? AND m.store_id=o.store_id '
             'AND m.digest=o.digest AND m.status!=\'removed\')', (scope_id,)).fetchone()[0]
         remaining = max(0, scope[1] - held)
         ceiling = min(scope[3], json.loads(db.execute('SELECT document FROM runtime_identity').fetchone()[0])['limits']['max_scratch_bytes'])
-        if journal._storage_usage(db) + unused(db) + remaining > ceiling:
+        from .checkpoint_plans import remaining as checkpoint_remaining
+        if journal._storage_usage(db) + unused(db) + checkpoint_remaining(db) + remaining > ceiling:
             raise ExecutionBudgetExceeded('max_scratch_bytes', 'Original run cannot readmit its ACKed chunk responsibility')
         db.execute("UPDATE runtime_artifact_scopes SET status='sealed',unused_bytes=?,revision=revision+1 WHERE scope_id=?",
                    (remaining, scope_id))

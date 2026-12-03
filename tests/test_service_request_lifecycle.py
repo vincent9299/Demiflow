@@ -16,6 +16,7 @@ def test_shared_start_uses_real_instance_task_owner_after_first_waiter_cancels()
     from demiflow.execution.kernels.async_instance import AsyncInstance, _CALLBACK_WORK, _CallbackWork
     instance=AsyncInstance(lambda value:value, SimpleNamespace(
         bounds=SimpleNamespace(timeout_ms=5000),check_stop=lambda:None))
+    instance.start()
     async def exercise():
         started, release=asyncio.Event(),asyncio.Event()
         observed=[]
@@ -121,7 +122,7 @@ async def test_waiting_sender_holds_no_local_rate_ticket_or_service_slot(blocked
     control.attach()
     route=(identity,state.keys.matching(identity));deadline=asyncio.get_running_loop().time()+5
     sender=ModelRequestSender(None,None,'request-policy',1)
-    sender.route=HttpRequestRoute(control,access,'request-policy',select_resources=False)
+    sender.route=HttpRequestRoute(control,access,'request-policy',select_resources=False,keys=control.keys)
     gate=RequestGate(1,interval_s=.01)
     held=None
     if blocked=='shared':
@@ -177,7 +178,7 @@ def test_same_endpoint_requires_original_replica_identity():
         bind_request_share_receiver=lambda callback:None,bind_request_share_wakeup=lambda callback:None)
     control=SenderRequestControl(journal,'run',state.keys.bindings,bounds)
     route=HttpRequestRoute(control,SenderRequestAccess(lambda:None,lambda value:None,lambda value:None),
-        'p',select_resources=False)
+        'p',select_resources=False,keys=control.keys)
     request=dict(origin='https://native.example',path='/v1/models',credentials={},other_auth=False,
         interface=None,proxy=None)
     with pytest.raises(DataflowError,match='unambiguous'):route.for_request(request)

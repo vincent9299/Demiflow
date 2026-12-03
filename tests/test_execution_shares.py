@@ -391,7 +391,7 @@ def test_scheduler_place_reserves_the_whole_cohort_and_exit_retires_only_origina
     from types import SimpleNamespace
     from demiflow.execution.scheduler.placement import DataflowScheduler
     from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
-    from test_runtime_v3_e import ResourceObservations, make_sealed
+    from test_runtime_v3_e import ResourceObservations, make_sealed, make_host
 
     authority = state(groups={'group': 2})
     graph, physical = register(authority, declarations=(('a', 2, None, 'group'), ('b', 2, None, 'group')),
@@ -399,12 +399,12 @@ def test_scheduler_place_reserves_the_whole_cohort_and_exit_retires_only_origina
     resources = ResourceObservations()
     resources.state = SimpleNamespace(resource_owner=lambda: ('run', 1, 'fence'))
     scheduler = DataflowScheduler(physical, resources=resources, action_id='action', execution_shares=authority,
-                                  sealed=make_sealed(physical))
+                                  sealed=make_sealed(physical), hosts=(make_host(physical),))
     work = make('PartitionWork', work_id=compute_whole_work_id('action', physical.plan_revision, 'stage', 'p0'),
                 stage_id='stage', partition_id='p0', source_split_ids=(), input_refs=())
     ready = make('ReadyWork', stage_id='stage', partition_id='p0', resident_bytes=physical.stages[0].resident_bytes,
                  operation_id=sha('prepare'))
-    lease = scheduler.place(ready, prepare=resources.prepare)
+    lease = scheduler.place(ready, prepare=resources.prepare, deadline_ms=1000)
     cohort = execution_cohort_id(('stage',))
     assert authority._reserved == {('action', cohort)}
     scheduler.complete_phase(commit_id='a' * 64, completed_work_ids=())

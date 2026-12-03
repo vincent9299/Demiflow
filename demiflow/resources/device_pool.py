@@ -18,8 +18,8 @@ import fcntl
 import os
 import time
 
-from .capacity import AllocationRecords, MAX_ACTIVE_RECORDS, _save_atomic
-from .contracts import ResourceError, accelerator_budget_key, identifier
+from .capacity import AllocationRecords, MAX_ACTIVE_RECORDS, _save_atomic, _check_deadline
+from .contracts import ResourceError, accelerator_budget_key, identifier, document
 
 MAX_DEVICES = 64
 _PLACEMENT_KEYS = frozenset({"device_ids"})
@@ -98,11 +98,21 @@ class DevicePool(AllocationRecords):
         self._devices = {device["device_id"]: device for device in self.inventory}
         self._open_records(root)
 
-    def _lock(self):
+    def _lock(self, *, deadline=None):
+        _check_deadline(deadline)
         path = self.root / "devices.lock"
         fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            if deadline is None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            else:
+                while True:
+                    _check_deadline(deadline)
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        time.sleep(min(.01, max(0, deadline - time.monotonic())))
         except BaseException:
             os.close(fd)
             raise
@@ -190,7 +200,7 @@ class DevicePool(AllocationRecords):
                 "state": record["state"], "devices": [dict(d) for d in record["devices"]]}
 
     def reserve(self, allocation_id, spec_hash_value, accelerators, *, deadline_ms,
-                device_memory_bytes=None, device_ids=None, pin_required=False):
+                device_memory_bytes=None, device_ids=None, pin_required=False, deadline=None):
         """Atomically assign concrete devices or report CAPACITY_PENDING.
 
         All-or-nothing per allocation across its accelerator entries; a partial
@@ -209,7 +219,7 @@ class DevicePool(AllocationRecords):
             raise ResourceError("INVALID_SPEC", "deadline_ms must be positive")
         if device_ids is not None:
             device_ids = _placement_ids({"device_ids": device_ids}, "device_ids")
-        fd = self._lock()
+        fd = self._lock(deadline=deadline)
         try:
             existing = self._read(allocation_id)
             if existing is not None:
@@ -219,7 +229,7 @@ class DevicePool(AllocationRecords):
                     raise ResourceError("INVALID_SPEC", "released allocation cannot reserve again",
                                         allocation_id=allocation_id)
                 return self._view(existing)
-            active = self._active()
+            active = self._active(deadline=deadline)
             if len(active) >= MAX_ACTIVE_RECORDS:
                 raise ResourceError("QUOTA_EXCEEDED", "active device records exceed budget")
             charged_memory, residents = self._usage(active)
@@ -255,15 +265,17 @@ class DevicePool(AllocationRecords):
             record = {"allocation_id": allocation_id, "spec_hash": spec_hash_value,
                       "state": "RESERVED", "devices": assigned,
                       "created_ms": int(time.time() * 1000), "deadline_ms": deadline_ms}
+            document(record, 8192)
+            _check_deadline(deadline)
             _save_atomic(self._records / (allocation_id + ".json"), record)
             return self._view(record)
         finally:
             os.close(fd)
 
-    def reservation_view(self, allocation_id):
+    def reservation_view(self, allocation_id, *, deadline=None):
         """Current non-released reservation for the allocation, or None."""
         identifier(allocation_id)
-        fd = self._lock()
+        fd = self._lock(deadline=deadline)
         try:
             record = self._read(allocation_id)
             if record is None or record["state"] == "RELEASED":
@@ -275,10 +287,10 @@ class DevicePool(AllocationRecords):
     def authority(self):
         return {'root': str(self.root), 'devices': sorted(self.inventory, key=lambda device: device['device_id'])}
 
-    def released_device_seconds(self, allocation_id, spec_hash, device_type):
+    def released_device_seconds(self, allocation_id, spec_hash, device_type, *, deadline=None):
         """Return reserved-device seconds only after the original verified release."""
         identifier(allocation_id)
-        fd = self._lock()
+        fd = self._lock(deadline=deadline)
         try:
             record = self._read(allocation_id)
             if record is None or record['state'] != 'RELEASED':
@@ -293,14 +305,14 @@ class DevicePool(AllocationRecords):
         finally:
             os.close(fd)
 
-    def release(self, allocation_id, cleanup_evidence):
+    def release(self, allocation_id, cleanup_evidence, *, deadline=None):
         """Device capacity releases only on confirmed exit evidence, never on intent."""
         identifier(allocation_id)
         if type(cleanup_evidence) is not dict or set(cleanup_evidence) != {"confirmed", "evidence_ref", "identity"}:
             raise ResourceError("INVALID_SPEC", "cleanup evidence key set is unsupported")
         if cleanup_evidence["identity"] is not None:
             raise ResourceError("INVALID_SPEC", "device records carry no process identity")
-        fd = self._lock()
+        fd = self._lock(deadline=deadline)
         try:
             record = self._read(allocation_id)
             if record is None:
@@ -316,6 +328,8 @@ class DevicePool(AllocationRecords):
             record["state"] = "RELEASED"
             record["release_evidence"] = cleanup_evidence["evidence_ref"]
             record["released_ms"] = int(time.time() * 1000)
+            document(record, 8192)
+            _check_deadline(deadline)
             _save_atomic(self._records / (allocation_id + ".json"), record)
             return {"allocation_id": allocation_id, "state": "RELEASED", "idempotent": False}
         finally:

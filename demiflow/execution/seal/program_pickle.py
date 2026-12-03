@@ -71,12 +71,17 @@ def load_payload(chunks, *, store, payload_ref, bounds):
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     from demiflow.resources.contracts import ResourceError
     deadline = time.monotonic() + bounds.timeout_ms / 1000
+    def check_deadline():
+        if time.monotonic() >= deadline:
+            raise DataflowError('DEADLINE_EXCEEDED', 'Program loading exceeded its original deadline')
+
     maximum = payload_ref.size_bytes
     if maximum <= 0:
         raise DataflowError('CORRUPT_ARTIFACT', 'Program payload has no sealed bytes')
     window = min(bounds.max_resident_bytes, maximum)
     @contextmanager
     def material():
+        check_deadline()
         if store._readonly:
             from demiflow.resources.capacity import allocation_temporary_file
             with allocation_temporary_file(max_bytes=maximum, max_io_bytes=window, store=store,
@@ -93,8 +98,7 @@ def load_payload(chunks, *, store, payload_ref, bounds):
                 for raw in chunks:
                     view = memoryview(raw)
                     for start in range(0, len(view), window):
-                        if time.monotonic() >= deadline:
-                            raise DataflowError('DEADLINE_EXCEEDED', 'Program loading exceeded its original deadline')
+                        check_deadline()
                         part = raw if start == 0 and len(raw) <= window else bytes(view[start:start + window])
                         scratch.write_at(position, part)
                         position += len(part)
@@ -107,11 +111,16 @@ def load_payload(chunks, *, store, payload_ref, bounds):
                     yield stream
     try:
         with material() as stream:
+            # The iterator may spend the last of its deadline authenticating
+            # its final chunk. Never execute pickle code after that cutoff.
+            check_deadline()
             try:
-                return cloudpickle.load(stream)
+                value = cloudpickle.load(stream)
+                check_deadline()
+                return value
             except DataflowError:
                 raise
-            except ResourceError:
+            except (ResourceError, OSError, MemoryError):
                 raise
             except Exception as exc:
                 raise DataflowError('CORRUPT_ARTIFACT', 'Program payload failed to load: ' + str(exc)) from exc

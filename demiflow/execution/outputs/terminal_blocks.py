@@ -63,10 +63,13 @@ class TerminalBlocks(RecordBlocks):
     """Final-result block layout and receipt descriptors over one physical store."""
     def __init__(self, services, partition_id, *, declaration=None, partitioned=True, budget=None,
                  frame_call=None, coalesce_allowed=None, reconcile_tail=False):
+        work = getattr(services, 'work', None)
+        if work is not None and partition_id != work.partition_id:
+            raise DataflowError('FENCED', 'Terminal blocks differ from their original work partition')
         super().__init__(getattr(services, 'store', None), services.bounds, partition_id,
             assignment=getattr(services, 'assignment', None), check_stop=getattr(services, 'check_stop', None),
             partitioned=partitioned, budget=budget, frame_call=frame_call,
-            coalesce_allowed=coalesce_allowed, reconcile_tail=reconcile_tail)
+            coalesce_allowed=coalesce_allowed, reconcile_tail=reconcile_tail, metadata_accounted=False)
         if declaration is not None and partitioned:
             self._layouts.add(declaration)
             occurrence, count = declaration

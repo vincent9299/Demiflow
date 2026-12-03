@@ -133,7 +133,7 @@ def build_plan_view(graph: DataflowGraph, sealed: SealedExecution, physical: Phy
         project_training_ports(graph, dag)
     if not projected:
         from demiflow.execution.contracts.dataflow_codec import _project_payload
-        physical_document = _project_payload(physical, 'PhysicalDataflow')
+        physical_document = _project_payload(physical, 'PhysicalDataflow', bounds=physical.bounds)
     if physical_document is None:
         physical_view = dict(plan_id=plan_id, plan_revision=revision,
                              availability='read_only_projection')

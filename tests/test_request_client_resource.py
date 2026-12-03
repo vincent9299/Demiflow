@@ -1,4 +1,5 @@
 """Explicit resources use real HTTP, original shares and the necessary run ledger."""
+from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileInputs
 import asyncio
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import replace
@@ -53,7 +54,7 @@ def test_passive_identity_compiler_and_explicit_aliases():
     with pytest.raises(DataflowError, match='explicit controlled'):
         compile_kernel_spec(replace(batch, request_policy='missing'), program_ref=None, bounds=bounds)
     graph = lower_action(request(data.from_items([{'url': 'http://localhost'}]).map(fetch,
-        fn_kwargs={'client': client})), bounds=bounds).graph
+        fn_kwargs={'client': client})), bounds=bounds, inputs=CompileInputs()).graph
     assert next(n.kernel for n in graph.nodes if n.kernel.kind == 'MapOp').effect == 'unknown_replay_forbidden'
     with pytest.raises(DataflowError, match='current work'):
         client.stream('GET', 'https://example.invalid')

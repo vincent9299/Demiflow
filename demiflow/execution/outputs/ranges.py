@@ -12,7 +12,8 @@ from .replay import PublishedRecordReader
 
 def _reader(store, bounds, ref, rows, schema_ref, *, retained=None):
     return PublishedRecordReader({'manifest': dict(schema=WORK_SCHEMA, schema_ref=schema_ref,
-        partitions=[dict(data_ref=asdict(ref), rows=rows)])}, store=store, bounds=bounds, retained=retained)
+        partitions=[dict(data_ref=asdict(ref), rows=rows)])}, store=store, bounds=bounds,
+        retained=retained, _leaf_projection=True)
 
 
 def _native_arrow(ref, rows, *, store, bounds, schema_ref):

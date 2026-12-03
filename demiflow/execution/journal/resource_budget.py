@@ -172,44 +172,6 @@ class RawBudget:
             budget_delta(db,'raw_wire_bytes',used-row[0],self.wire_limit)
             db.execute('UPDATE runtime_raw_attempts SET used=?,finalized=1 WHERE scope_id=? AND attempt=?',(used,self.scope_id,attempt))
 
-    def close_attempt_disk(self,attempt):
-        """Called only after this live writer has drained and unlinked staging."""
-        with self._guard() as db:
-            settled=db.execute('SELECT settled FROM runtime_raw_scopes WHERE scope_id=?',(self.scope_id,)).fetchone()
-            if settled is not None and settled[0]:return
-            db.execute('UPDATE runtime_raw_attempts SET disk_bytes=0,disk_closed=1 WHERE scope_id=? AND attempt=?',
-                       (self.scope_id,attempt))
-
-    def settle_disk(self, retained, *, successful_attempt=None):
-        with self._guard() as db:
-            row = db.execute('SELECT disk,settled,retained FROM runtime_raw_scopes WHERE scope_id=?',(self.scope_id,)).fetchone()
-            if row is None or not 0 <= retained <= row[0]:
-                raise RecoveryContractError('Invalid retained raw bytes')
-            if row[1]:
-                if row[2] != retained:
-                    raise RecoveryContractError('Raw disk settlement changed')
-                return
-            if successful_attempt is not None:
-                attempt=db.execute('SELECT finalized FROM runtime_raw_attempts WHERE scope_id=? AND attempt=?',
-                                   (self.scope_id,successful_attempt)).fetchone()
-                if attempt is None or not attempt[0]:
-                    raise RecoveryContractError('Published raw object has no drained transfer fact')
-                db.execute('UPDATE runtime_raw_attempts SET disk_bytes=?,disk_closed=1 WHERE scope_id=? AND attempt=?',
-                           (retained,self.scope_id,successful_attempt))
-            unknown=db.execute('SELECT COALESCE(SUM(disk_bytes),0) FROM runtime_raw_attempts WHERE scope_id=? AND disk_closed=0',
-                               (self.scope_id,)).fetchone()[0]
-            charged=retained+unknown
-            if charged>row[0]:
-                raise RecoveryContractError('Raw disk facts exceed reserved capacity')
-            owner=db.execute('SELECT owner FROM runtime_raw_attempts WHERE scope_id=? ORDER BY attempt DESC LIMIT 1',(self.scope_id,)).fetchone()
-            if owner is None:
-                owner=db.execute('SELECT owner FROM runtime_raw_scopes WHERE scope_id=?',(self.scope_id,)).fetchone()
-            budget_delta(db,'output_admission_bytes',charged-row[0],self.run.limits['max_output_bytes'],owner=owner[0])
-            budget_delta(db,'raw_disk_bytes',charged-row[0],self.run.limits['max_scratch_bytes'],owner=owner[0])
-            budget_delta(db,'output_bytes',retained,self.run.limits['max_output_bytes'],owner=owner[0])
-            budget_delta(db,'object_bytes',retained,self.run.limits['max_output_bytes'],owner=owner[0])
-            db.execute('UPDATE runtime_raw_scopes SET disk=?,settled=1,retained=? WHERE scope_id=?',(charged,retained,self.scope_id))
-
     def totals(self):
         with self._guard() as db:
             rows = db.execute('SELECT attempt,requests,used,finalized FROM runtime_raw_attempts WHERE scope_id=? ORDER BY attempt LIMIT 9',(self.scope_id,)).fetchall()

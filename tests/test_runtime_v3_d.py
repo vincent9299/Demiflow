@@ -239,7 +239,8 @@ def runtime_services(action, physical, store, *, partition_ids=("p0", "p1")):
                                   stages=physical.stages, inputs=(), outputs=(), source_splits=physical.splits,
                                   restore_refs=(), bounds=physical.bounds)
     return RuntimeServices(store=store, journal=None, bounds=physical.bounds, assignment=assignment,
-                           clock_ms=lambda: 0, check_stop=lambda: None, constants={}, programs={})
+                           clock_ms=lambda: 0, check_stop=lambda: None, constants={}, programs={},
+                           host_source_domains=('host',))
 
 
 def make_adapter(action, physical, store):
@@ -390,8 +391,9 @@ def test_d003(output_env):
     conflict_output, conflict = completed_output(env, env.works[0], [{'x': 999}])
     changed = replace(accepted, sinks={SINK_ID: conflict_output}, completion_ref=None)
     _code_error(lambda: env.coord.contribute(changed), 'INVALID_CONTRACT')
-    # The original earlier cut boundary wins over a later completion.
-    assert env.coord.contribute_completion(cut.cut_id, conflict) is accepted
+    # A different natural completion cannot replace the adopted original one.
+    _code_error(lambda: env.coord.contribute_completion(cut.cut_id, conflict), 'FENCED')
+    assert env.coord.contribute_completion(cut.cut_id, first) is accepted
     foreign = replace(accepted, participant_id='stage-9:p9', completion_ref=None)
     _code_error(lambda: env.coord.contribute(foreign), 'INVALID_CONTRACT')
     _, second = completed_output(env, env.works[1], [{'x': 2}])
@@ -575,10 +577,10 @@ def test_d008(env):
     from demiflow import data
     from demiflow.planning.dataflow_compile import compile_kernel_spec
     durable = _DurableSink()
-    operation = data.from_items([]).write(durable, mode='write')._plan.operations[-1]
+    operation = data.from_items([]).write(durable, mode='append')._plan.operations[-1]
     spec = compile_kernel_spec(operation, program_ref=None, bounds=physical.bounds)
     assert spec.kind == 'WriteOp' and spec.effect == 'committing'
-    options = {'mode': 'write', 'commit_scope': 'whole'}
+    options = {'mode': 'append', 'commit_scope': 'whole'}
     assert sinks.resolve_native_target(env.action, durable, write_options=options) is durable
     capabilities = sinks.describe_target(durable, **options)
     assert capabilities['commit_lookup'] == 'limited'
@@ -674,16 +676,18 @@ def current_program_bounds(action):
 def compile_programs(action, *, specs=None, bounds=None, batch_rows=None):
     from demiflow import data
     from demiflow.data.plan import MapOp, LogicalPlan
-    from demiflow.execution.contracts.dataflow import ActionRequest, ActionExecutionInputs
+    from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction, CompileDefaults, CompileInputs
     from demiflow.planning.dataflow_compile import lower_action
     bounds = make_bounds() if bounds is None else bounds
     specs = (CallableSpec.create(_double),) if specs is None else tuple(specs)
     # Current typed task operators go through the real compiler's owner facts;
     # this unit intentionally tests private task programs, not streaming map.
     source = data.from_iter(_fixture_rows)._source
-    request = ActionRequest('take', source, LogicalPlan(tuple(MapOp(spec) for spec in specs)),
-        {'limit': 1}, None, (), 'local', action, ActionExecutionInputs(batch_rows=batch_rows))
-    return lower_action(request, bounds=bounds)
+    request = CompileAction(kind='take', source=source,
+        plan=LogicalPlan(tuple(MapOp(spec) for spec in specs)), arguments={'limit': 1},
+        action_id=action.action_id)
+    return lower_action(request, bounds=bounds,
+                        inputs=CompileInputs(defaults=CompileDefaults(batch_rows=batch_rows)))
 
 
 def _stage_graph(action, compiled, store, *, bounds=None):
@@ -849,7 +853,7 @@ def test_d015(env):
 
 @pytest.mark.parametrize("shared", [False, True])
 def test_program_size_is_independent_of_checkpoint_state(env, shared):
-    bounds = replace(make_bounds(), max_state_bytes=9661)
+    bounds = replace(current_program_bounds(env.action), max_state_bytes=9661)
     lookup = b'x' * (128 * 1024)
     def transform(row):
         return {'value': lookup[row['index']]}
@@ -1037,12 +1041,24 @@ def test_only_owner_can_replace_or_abort_parked_cut(env):
         coordinator.observe_input_satisfied([split.split_id for split in physical.splits])
         assert coordinator.inputs_complete() and not coordinator.sources_exhausted()
         assert coordinator.satisfied_splits() == tuple(sorted(split.split_id for split in physical.splits))
-        cut = coordinator.begin(final=False, residency={'deliveries': {}})
+        from output_v4_fixtures import sealed_whole_works
+        from demiflow.execution.checkpoint.residency import DURABLE_SCHEMA, durable_metadata
+        works = sealed_whole_works(env.action.action_id, physical)
+        residency = durable_metadata(physical, schema=DURABLE_SCHEMA, epoch=0,
+            active_stages=tuple(stage.stage_id for stage in physical.stages),
+            active_partitions=tuple(partition for stage in physical.stages for partition in stage.partitions),
+            visited=set(), completed=set(), phase_done=False, finite_seals={},
+            satisfied_splits=coordinator.satisfied_splits(), deliveries={}, edge_eoi=(),
+            satisfied_inputs=(), bounds=physical.bounds)
+        cut = coordinator.begin(final=False, residency=residency,
+            work_specs={work.work_id: work for work in works},
+            work_assignments={work.work_id: ('allocation-' + work.partition_id, 'boot', 3) for work in works},
+            completed_work={}, chunk_frontiers={}, handoff_completions={})
         same_fields = replace(cut)
         assert same_fields == cut and same_fields is not cut
         coordinator.abort_pending(same_fields, reason='stale owner')
         _code_error(lambda: coordinator.update_residency(same_fields, {}), 'FENCED')
-        snapshot = {'deliveries': {'record': {'consumed': True}}}
+        snapshot = {**residency, 'deliveries': {'record': {'consumed': True}}}
         coordinator.update_residency(cut, snapshot)
         snapshot['deliveries'].clear()
         assert coordinator._pending[cut.cut_id].residency['deliveries'] == {'record': {'consumed': True}}
