@@ -39,7 +39,7 @@ def work_publication(value, *, work, action_id, sink_id, bounds):
 
 
 class PublishedRecordReader:
-    def __init__(self, publication, *, store, bounds, retained=None):
+    def __init__(self, publication, *, store, bounds, retained=None, _leaf_projection=False):
         self._store, self._bounds = store, bounds
         self._chunk_bytes = min(4096, bounds.max_row_bytes, max(1, bounds.max_resident_bytes // 32))
         # The caller authenticated this publication on its own path. This
@@ -52,6 +52,27 @@ class PublishedRecordReader:
                 or any(type(part) is not dict or type(part.get('rows')) is not int or part['rows'] < 0
                        or type(part.get('data_ref')) is not dict for part in partitions)):
             raise DataflowError('CORRUPT_ARTIFACT', 'Terminal replay publication has an invalid shape')
+        from .manifests import COMBINED_SCHEMA, WORK_SCHEMA, output_material, MANIFEST_MEDIA
+        try:
+            if _leaf_projection:
+                if (set(manifest) != {'schema', 'schema_ref', 'partitions'}
+                        or manifest['schema'] != WORK_SCHEMA or len(partitions) != 1
+                        or set(partitions[0]) != {'data_ref', 'rows'}):
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Invalid internal output leaf projection')
+            elif manifest.get('schema') in (COMBINED_SCHEMA, WORK_SCHEMA):
+                output_material(manifest, media_type=MANIFEST_MEDIA, bounds=bounds)
+            elif manifest.get('schema') not in (None, 'demiflow.dataflow_sink_manifest.v3',
+                                                'demiflow.dataflow_sink_combined.v3'):
+                raise DataflowError('CORRUPT_ARTIFACT', 'Terminal replay has an unknown output schema')
+            for part in partitions:
+                value = part['data_ref']
+                if set(value) != {'store_id', 'key', 'digest', 'size_bytes', 'media_type'}:
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Terminal replay requires a closed material reference')
+                ArtifactRef(**value)
+            if manifest.get('schema_ref') is not None:
+                ArtifactRef(**manifest['schema_ref'])
+        except (TypeError, ValueError, DataflowError) as error:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Terminal replay publication has an invalid closed shape') from error
         self._frames = self._read_frames(publication)
         # A read-window boundary only: actual EOF and artifact authentication
         # still run after these rows leave the caller's prefetched window.

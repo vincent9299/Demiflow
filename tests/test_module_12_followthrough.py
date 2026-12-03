@@ -21,6 +21,14 @@ def bounds():
                    max_resident_bytes=4 << 20, max_open_files=32, max_pending_events=32)
 
 
+def test_current_replay_does_not_accept_an_internal_leaf_projection_as_a_manifest():
+    from demiflow.execution.outputs.replay import PublishedRecordReader
+    from demiflow.execution.outputs.manifests import WORK_SCHEMA
+    incomplete = {'schema': WORK_SCHEMA, 'schema_ref': None, 'partitions': []}
+    with pytest.raises(DataflowError, match='closed shape'):
+        PublishedRecordReader({'manifest': incomplete}, store=None, bounds=bounds())
+
+
 def test_public_write_uses_target_scope_and_seals_all_matching_options(tmp_path):
     from demiflow.execution.compiler_support.dataflow_native import graph_write_configuration
     target = LanceWriteSpec(str(tmp_path / 'target'), mode='merge', on=('id',),
