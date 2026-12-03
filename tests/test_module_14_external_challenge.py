@@ -10,8 +10,26 @@ import pytest
 from demiflow import data
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.storage.owned_content import external_challenge_here, publish_external_challenge
-from test_checkpoint_work_window import prepared
+from test_checkpoint_work_window import prepared as _prepared
 from test_module_15_external_challenge import external_reader, original
+
+
+@contextmanager
+def prepared(*args, **kwargs):
+    """Pause only automatic publication for faults at its original boundary.
+
+    The real action, seal, host preparation and journal remain intact. These
+    publication component tests never start work; the live worker test uses
+    the normal unmodified prepare path instead.
+    """
+    from contextlib import ExitStack
+    from unittest.mock import patch
+    from demiflow.execution.storage import owned_content
+    with ExitStack() as stack:
+        with patch.object(owned_content, 'prepare_external_bindings', return_value=None):
+            execution = stack.enter_context(_prepared(*args, **kwargs))
+        assert not execution._started
+        yield execution
 
 
 @contextmanager
