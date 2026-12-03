@@ -1163,6 +1163,13 @@ class DataflowExecution:
             driver_operation_workspace=authority.driver_operation_workspace)
         from demiflow.execution.journal.dataflow_authority import bind_batch_contracts
         bind_batch_contracts(authority, graph, physical)
+        if self._action.record['result'] is None:
+            from demiflow.execution.storage.owned_content import prepare_external_bindings
+            _startup_remaining(self._preparation_deadline)
+            prepare_external_bindings(self._action, graph=graph, hosts=self._services.hosts,
+                store=self._store, bounds=self._bounds, deadline=self._preparation_deadline,
+                provider=self._services.resources.provider)
+            _startup_remaining(self._preparation_deadline)
         self._checkpoint = DataflowCheckpointCoordinator(self._action, physical, store=self._store)
         if physical.checkpoint_storage_bytes is not None and self._action.record['result'] is None:
             self._action.context.journal.reserve_checkpoint_plan(self._fence(), self._action.action_id,
