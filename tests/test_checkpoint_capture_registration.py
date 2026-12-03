@@ -654,3 +654,43 @@ def test_global_material_context_does_not_authorize_another_unit_capture(tmp_pat
             coordinator.contribute_saved(registration.capture_id, foreign_value)
         assert not pending.saved_captures and not pending.contributions
         coordinator.abort_pending(request, reason='scope rejection proof')
+
+
+def test_registering_downstream_keeps_original_uncaptured_work_and_completion_authority(tmp_path):
+    from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id, compute_participant_id
+    from test_work_completion_contract import completion
+    with _bound_worker(tmp_path, partitions=('p1', 'p2')) as (store, service, lease, first, _, _):
+        second = replace(first, work_id=compute_whole_work_id(service._action.action_id, 0, first.stage_id, 'p2'),
+                         partition_id='p2')
+        other = replace(lease, allocation_id='second-allocation', boot_id='second-boot', partition_ids=('p2',))
+        service.register_worker(other, ('occurrence',), work=second, assignment_epoch=4)
+        c = _coordinator(store, service, first, partitions=('p1', 'p2'))
+        try:
+            works = {work.work_id: work for work in (first, second)}
+            owners = {first.work_id: (lease.allocation_id, lease.boot_id, 3),
+                      second.work_id: (other.allocation_id, other.boot_id, 4)}
+            request = c.begin(final=False, participants=tuple(compute_participant_id(w.stage_id, w.partition_id)
+                for w in works.values()), work_specs=works, work_assignments=owners, completed_work={},
+                chunk_frontiers={}, handoff_completions={}, checkpoint_storage_bytes=None)
+            registered = c.register_capture(request.cut_id, logical_unit=(first.stage_id, first.partition_id),
+                works={first.work_id: first}, assignments={first.work_id: owners[first.work_id]}, completed={})
+            assert set(registered.request.work_specs) == {first.work_id}
+            pending = c._pending[request.cut_id]
+            assert dict(pending.request.work_specs) == works
+            run = service._action.context
+            done = completion(run_id=run.ref.run_id, action_id=service._action.action_id, attempt=run.attempt,
+                fence=run.fence, plan_id=c._physical.plan_id, stage_id=second.stage_id,
+                partition_id=second.partition_id, work_id=second.work_id,
+                participant_id=compute_participant_id(second.stage_id, second.partition_id),
+                allocation_id=other.allocation_id, boot_id=other.boot_id, assignment_epoch=4)
+            assert c._validate_completion_owner(pending.request, done) is done
+            with pytest.raises(DataflowError, match='original run authority'):
+                c._validate_completion_owner(pending.request, replace(done, assignment_epoch=5))
+            with pytest.raises(DataflowError, match='capture'):
+                c._require_capture_scope(pending)
+            c.register_capture(request.cut_id, logical_unit=(second.stage_id, second.partition_id),
+                works={second.work_id: second}, assignments={second.work_id: owners[second.work_id]}, completed={})
+            assert dict(pending.request.work_specs) == works
+            assert dict(pending.request.work_assignments) == owners
+        finally:
+            c.close()

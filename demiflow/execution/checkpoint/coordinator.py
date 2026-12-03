@@ -1143,10 +1143,21 @@ class DataflowCheckpointCoordinator:
                     pending.saved_captures[capture_id] = reliable
             if not material_only and not global_context:
                 requests = [capture.request for capture in pending.captures.values() if capture.role == 'business']
-                pending.request = replace(request,
-                    participants=tuple(member for part in requests for member in part.participants),
-                    work_specs={key: value for part in requests for key, value in part.work_specs.items()},
-                    work_assignments={key: value for part in requests for key, value in part.work_assignments.items()})
+                # Downstream registration must not erase the frozen upstream
+                # work that may finish before its own capture is registered.
+                # Only the registered unit replaces its initial work/owner;
+                # commit still requires every original unit's real capture.
+                units = {capture.logical_unit for capture in pending.captures.values()
+                         if capture.role == 'business'}
+                remaining = {key: work for key, work in pending.initial_request.work_specs.items()
+                             if (work.stage_id, work.partition_id) not in units}
+                specs = {**remaining, **{key: work for part in requests for key, work in part.work_specs.items()}}
+                owners = {key: pending.initial_request.work_assignments[key] for key in remaining}
+                owners.update({key: owner for part in requests for key, owner in part.work_assignments.items()})
+                pending.request = replace(pending.initial_request,
+                    participants=tuple(compute_participant_id(work.stage_id, work.partition_id)
+                                       for work in specs.values()),
+                    work_specs=specs, work_assignments=owners)
                 if not active and all(type(value) is ArtifactRef for value in completed.values()):
                     # These immutable completions predate registration: this
                     # purpose never launches a capture or saver. Retire it with
