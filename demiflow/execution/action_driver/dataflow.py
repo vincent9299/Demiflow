@@ -1483,11 +1483,8 @@ class DataflowExecution:
             and not self._lease_by_operation and self._checkpoint_progress() == 0)
         phase = self._phases[phase_index]
         if self._fit:
-            completed = self._completed_stages
-            if self._durable_residency is not None:
-                completed = {s.stage_id for s in self._physical.stages
-                             if set(s.partitions) <= self._durable_residency.completed}
-            self._waiting_for_fit = not self._fit.ready(phase, completed=completed, image=self._restore_image)
+            self._waiting_for_fit = not self._fit.ready(phase,
+                completed=self._confirmed_stage_ids(), image=self._restore_image)
             if self._waiting_for_fit:
                 return
             self._checkpoint_at = time.monotonic()
@@ -2669,6 +2666,40 @@ class DataflowExecution:
         image = self._restore_image
         return image is not None and compute_whole_work_id(self._action.action_id,
             self._physical.plan_revision, stage.stage_id, partition) in image.completed_work
+
+    def _confirmed_stage_ids(self):
+        """Whole value dependencies need an entire original acknowledged input."""
+        image = self._restore_image
+        if image is None:
+            return frozenset()
+        if not self._checkpoint.is_latest_image(image):
+            raise DataflowError('FENCED', 'Value dependencies require the original current recovery ACK')
+        complete_domains = set()
+        for domain, policy in self._physical.chunk_policies.items():
+            frontier = image.chunk_frontiers.get(domain)
+            if (frontier is None or not frontier.finished
+                    or frontier.next_split_ordinal != len(policy.source_split_ids)
+                    or frontier.next_chunk_ordinal != 0 or frontier.head_output_rows != 0
+                    or frontier.building_chunks or frontier.ready_work or frontier.completed
+                    or {cursor.split_id for cursor in frontier.source_cursors} != set(policy.source_split_ids)
+                    or not all(cursor.end_of_input for cursor in frontier.source_cursors)):
+                continue
+            # Still-retained output remains readable under this ACK's custody;
+            # physical release is not another requirement to consume its value.
+            complete_domains.add(domain)
+        completed = set()
+        for stage in self._physical.stages:
+            domains = {domain for domain, policy in self._physical.chunk_policies.items()
+                       if set(stage.occurrences).intersection(policy.occurrences[1:])}
+            if domains:
+                if len(domains) != 1 or not set(stage.occurrences) <= set(
+                        self._physical.chunk_policies[next(iter(domains))].occurrences):
+                    raise DataflowError('FENCED', 'Value input stage crossed its sealed chunk domain')
+                if domains <= complete_domains:
+                    completed.add(stage.stage_id)
+            elif all(self._work_completed(stage, partition) for partition in stage.partitions):
+                completed.add(stage.stage_id)
+        return frozenset(completed)
 
     def _restore_completed_channels(self):
         """Restore acknowledged output facts without constructing completed kernels."""

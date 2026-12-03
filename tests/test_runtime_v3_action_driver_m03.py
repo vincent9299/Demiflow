@@ -669,3 +669,42 @@ def test_local_capture_uses_actual_domain_at_admission_without_replacing_prior_c
     execution._chunk_domains[first]['head_output_rows'] = 3
     capture.advance()
     assert len(calls) == 1 and local['chunk_frontiers'][first].head_output_rows == 2
+
+
+def test_training_value_inputs_require_whole_work_or_entire_acknowledged_domain():
+    from dataclasses import replace
+    from demiflow.execution.contracts.dataflow import ArtifactRef, ChunkFrontier, SourceCursor, WORK_COMPLETION_MEDIA
+    source, compute, whole = (_whole_stage(name, count, 1)
+                              for name, count in (('source', 1), ('compute', 1), ('whole', 2)))
+    execution = _whole_driver((source, compute, whole))
+    domain, split = 'a' * 64, 'b' * 64
+    execution._physical.chunk_policies = {domain: SimpleNamespace(
+        occurrences=source.occurrences + compute.occurrences, source_split_ids=(split,))}
+    frontier = ChunkFrontier('demiflow.chunk_frontier.v1', domain, 1, 0,
+        (SourceCursor(split, {'row': 10}, 1, True, None, ()),), (), {}, True, (), 0, (0, 0), {})
+    image = SimpleNamespace(chunk_frontiers={domain: frontier}, completed_work={})
+    execution._restore_image = image
+    execution._checkpoint = SimpleNamespace(is_latest_image=lambda candidate: candidate is image)
+    # Neither a historical phase label nor live partition retirement is a
+    # sufficient value-input proof. Both whole partitions must be ACKed.
+    execution._completed_stages = {'whole', 'source'}
+    execution._durable_residency = SimpleNamespace(completed=set(whole.partitions))
+    first = execution._initial_work(whole, whole.partitions[0])
+    second = execution._initial_work(whole, whole.partitions[1])
+    image.completed_work[first.work_id] = object()
+    assert execution._confirmed_stage_ids() == {'compute'}
+    image.completed_work[second.work_id] = object()
+    assert execution._confirmed_stage_ids() == {'compute', 'whole'}
+    image.chunk_frontiers[domain] = replace(frontier, retained_deliveries={
+        'c' * 64: ArtifactRef('d' * 64, 1, 'store', 'completion', WORK_COMPLETION_MEDIA)})
+    assert execution._confirmed_stage_ids() == {'compute', 'whole'}
+    for incomplete in (replace(frontier, finished=False),
+                       replace(frontier, finished=False, head_output_rows=1),
+                       replace(frontier, source_cursors=()),
+                       replace(frontier, source_cursors=(SourceCursor(split, {'row': 10}, 1, False, None, ()),))):
+        image.chunk_frontiers[domain] = incomplete
+        assert execution._confirmed_stage_ids() == {'whole'}
+    execution._restore_image = SimpleNamespace(**vars(image))
+    with pytest.raises(DataflowError) as caught:
+        execution._confirmed_stage_ids()
+    assert caught.value.code == 'FENCED'
