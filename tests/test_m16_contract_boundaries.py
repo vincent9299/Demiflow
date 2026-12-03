@@ -489,3 +489,45 @@ def test_distinct_native_layouts_count_original_parent_once_until_last_slice():
     assert sum(sizes) == together - sys.getsizeof(rows)
     assert sizes[-1] == record_codec.retained_record_bytes(b, bounds())
     assert record_codec.retained_records_bytes((b,), bounds()) == sys.getsizeof((b,)) + sizes[-1]
+
+
+@pytest.mark.parametrize('case', ['bytes', 'nodes', 'depth', 'escaped'])
+def test_projection_admits_complete_passive_tree_before_output_allocation(monkeypatch, case):
+    value = make('SourceCursor', offset={'large': 'x' * 10000})
+    budget = replace(bounds(), max_control_bytes=1024)
+    if case == 'nodes':
+        object.__setattr__(value, 'offset', MappingProxyType({'many': (0,) * 65536}))
+        budget = bounds()
+    elif case == 'depth':
+        object.__setattr__(value, 'offset', MappingProxyType({'nested': ((0,),)}))
+        budget = replace(bounds(), max_depth=3)
+    elif case == 'escaped':
+        value = make('SourceCursor', offset={'large': '\x01' * 200})
+    original = wire._Projection.__init__
+    def initialize(self, bounds, *, emit):
+        assert not emit, 'projection allocated before complete admission'
+        original(self, bounds, emit=emit)
+    monkeypatch.setattr(wire._Projection, '__init__', initialize)
+    with pytest.raises(d.DataflowError, match='BUDGET_EXCEEDED'):
+        wire._project_payload(value, 'SourceCursor', bounds=budget)
+
+
+def test_projection_reads_profiles_without_serializer_hooks(monkeypatch):
+    value = make('CapabilityReport', required_profiles=(resources.ResourceProfile({'cpu_millis': 1000, 'memory_bytes': 1024}),))
+    def forbidden(*args, **kwargs):
+        raise AssertionError('profile serializer hook')
+    monkeypatch.setattr(resources.ResourceProfile, 'to_dict', forbidden)
+    raw = wire.encode_wire(value, type_name='CapabilityReport', bounds=bounds())
+    assert json.loads(raw)['payload']['required_profiles']
+
+
+def test_projection_rejects_hidden_mapping_hooks_and_dto_subclasses():
+    value = make('SourceCursor')
+    object.__setattr__(value, 'offset', MappingProxyType(HookMapping()))
+    with pytest.raises(d.DataflowError, match='builtin mapping'):
+        wire._project_payload(value, 'SourceCursor', bounds=bounds())
+    class Cursor(d.SourceCursor):
+        pass
+    subclass = Cursor(**vars(make('SourceCursor')))
+    with pytest.raises(d.DataflowError, match='exact registered'):
+        wire.encode_wire(subclass, type_name='SourceCursor', bounds=bounds())
