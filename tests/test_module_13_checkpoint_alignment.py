@@ -1171,6 +1171,9 @@ def test_native_whole_v2_completion_uses_original_p_ack_and_recovery(tmp_path, s
                 assert service._journal.source_binding(registered.capture_id) is None
             assert ref in image.material_roots and value.local_boundary_ref in image.material_roots
             assert c.recover(sinks={SINK_ID: sink}) == image
+            assert c.assert_source_window_recovery(c._last_image) is None
+            with pytest.raises(DataflowError, match='exact latest verified ACK'):
+                c.assert_source_window_recovery(None)
             if residency_kind == 'durable':
                 with pytest.raises(DataflowError, match='prior-attempt ACK'):
                     c.assert_recovered_parked_custody(c._last_image, c.residency)
@@ -1479,3 +1482,202 @@ def test_source_usage_reader_checks_actual_frontier_bytes_and_original_membershi
         else:
             with pytest.raises(DataflowError, match='INCOMPATIBLE_HISTORY|original work splits'):
                 c._material_source_window_usage(work, contribution, ('run', 1, 'fence'))
+
+
+@pytest.mark.parametrize('active', [False, True])
+@pytest.mark.parametrize('fault', [None, 'wrong_attempt', 'unregistered', 'foreign_boundary'])
+def test_source_eof_driver_adoption_keeps_original_reference_and_chunk_lane(monkeypatch, active, fault):
+    """13 registration protocol with actual 11/16 bytes; native ACK is a separate gate."""
+    import threading
+    from dataclasses import asdict
+    from types import SimpleNamespace as NS
+    from demiflow.execution.contracts.dataflow import WorkerEvent
+    from demiflow.execution.contracts.dataflow_codec import wire_digest
+    from demiflow.execution.contracts.local_boundary import checkpoint_storage_key, encode_local_boundary, LOCAL_BOUNDARY_MEDIA_V3
+    from demiflow.execution.contracts.recovery_contract import identity
+    from test_module_11_source_completion import original_source
+    done, expected, request, document, args = original_source()
+    request = replace(request, plan_revision=done.plan_revision)
+    work, store = args['work'], args['store']
+    if active:
+        request = replace(request, handoff_completions={})
+    pending = checkpoint._PendingCut(request)
+    pending.storage_key = checkpoint_storage_key(done.action_id, request.cut_id)
+    capture_id = identity('original-source-capture')
+    capture = checkpoint.CaptureRegistration(capture_id, 'business', request,
+        (work.stage_id, work.partition_id), frozenset((work.work_id,)))
+    pending.captures[capture_id] = capture
+    native = dict(request_digest=wire_digest(request, 'CutRequest', args['bounds']),
+        works=[dict(work_id=work.work_id, work_digest=wire_digest(work, 'PartitionWork', args['bounds']),
+            allocation_id=done.allocation_id, boot_id=done.boot_id, assignment_epoch=done.assignment_epoch,
+            allocation_scope_id=None)] if active else [],
+        completed=[] if active else [dict(work_id=work.work_id,
+            completion=dict(kind='artifact', ref=asdict(expected.completion_ref)))])
+    c = object.__new__(checkpoint.DataflowCheckpointCoordinator)
+    c._closed, c._fence, c._lock = False, done.fence, threading.RLock()
+    c._physical, c._store, c._last_image = args['physical'], store, None
+    c._pending, c._operator_complete = {request.cut_id: pending}, set()
+    c._action = NS(action_id=done.action_id, context=NS(ref=NS(run_id=done.run_id),
+        attempt=done.attempt, fence=done.fence, journal=NS(source_binding=lambda key: native if key == capture_id else None)))
+    borrowed, roots = [], set()
+    def borrow(key):
+        borrowed.append(key)
+        return store
+    monkeypatch.setattr(store, 'for_checkpoint', borrow, raising=False)
+    monkeypatch.setattr(checkpoint.DataflowCheckpointCoordinator, '_boundary_graph', lambda self: args['graph'])
+    monkeypatch.setattr(checkpoint.DataflowCheckpointCoordinator, '_retain_pending_root',
+                        lambda self, candidate, ref: roots.add(ref))
+    if active:
+        event = WorkerEvent('demiflow.dataflow_event.v4', 'checkpoint_completed', identity('source-completed'),
+            done.run_id, done.attempt, done.fence, done.allocation_id, done.boot_id, done.plan_revision,
+            'scope', 1, None, dict(cut_id=request.cut_id, capture_id=capture_id,
+                completion_ref=asdict(expected.completion_ref)), work.work_id, done.assignment_epoch)
+        saved_request = c.bind_completed_capture(event, completion=done)
+        assert saved_request.handoff_completions[work.work_id] == expected.completion_ref
+        assert not capture.request.handoff_completions
+    with pytest.raises(DataflowError, match='original registered driver save'):
+        c.contribute_completion(request.cut_id, expected.completion_ref)
+    if fault == 'wrong_attempt':
+        done = replace(done, attempt=done.attempt + 1)
+    elif fault == 'unregistered':
+        pending.captures.clear()
+    if fault in ('wrong_attempt', 'unregistered'):
+        with pytest.raises(DataflowError, match='FENCED'):
+            c.completed_capture_store(capture_id, completion=done)
+        assert not borrowed and not pending.contributions
+        return
+    assert c.completed_capture_store(capture_id, completion=done) is store
+    assert borrowed == [pending.storage_key]
+    assert not pending.contributions and not pending.saved_captures
+    boundary_ref = expected.local_boundary_ref
+    if fault == 'foreign_boundary':
+        raw = encode_local_boundary(dict(document, cut_id=identity('foreign-cut')), bounds=args['bounds'])
+        boundary_ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=LOCAL_BOUNDARY_MEDIA_V3)
+        with pytest.raises(DataflowError):
+            c.contribute_completed_boundary(capture_id, done, boundary_ref=boundary_ref)
+        assert not pending.contributions and not pending.saved_captures
+        return
+    value = c.contribute_completed_boundary(capture_id, done, boundary_ref=boundary_ref)
+    assert value == expected
+    assert value.schema == 'demiflow.dataflow_cut_contribution.v6' and value.chunk is None
+    assert value.sources == done.sources and value.completion_ref == expected.completion_ref
+    assert pending.local_boundaries[work.work_id]['chunk_state']['completed_digest'] is None
+    assert pending.saved_captures[capture_id] == (value,)
+    assert {boundary_ref, expected.completion_ref} <= roots
+    assert c.contribute_completed_boundary(capture_id, done, boundary_ref=boundary_ref) is value
+    assert c.contribute_completion(request.cut_id, expected.completion_ref) is value
+    assert c._read_boundary_completion(value) == done
+    assert c.sealed_source_window_usage(request.cut_id)[0][0] == (
+        done.run_id, done.attempt, done.fence, done.action_id, done.allocation_id,
+        done.boot_id, done.work_id, done.assignment_epoch)
+    # A later attempt's rewrapped source EOF retains W but cannot mint a grant.
+    c._action.context.attempt += 1
+    assert c._source_window_usage_rows((done.run_id, done.attempt + 1, 'new-fence'),
+        pending.request, (value,)) == ()
+
+
+def test_acknowledged_source_eof_inherits_exact_completion_without_resuming_or_refunding(monkeypatch):
+    """Read actual 11/16 wrappers at 13's already authenticated prior-ACK boundary."""
+    from types import SimpleNamespace as NS
+    from demiflow.execution.checkpoint import chunk_sources, chunk_inheritance
+    from demiflow.execution.contracts.dataflow import ChunkFrontier, RecoveryImage
+    from demiflow.execution.contracts.recovery_contract import identity
+    from test_module_11_source_completion import original_source
+    done, value, old, _, args = original_source()
+    domain, = args['physical'].chunk_policies
+    frontier = ChunkFrontier('demiflow.chunk_frontier.v1', domain, 1, 0, done.sources,
+        (), {}, True, (), 0, (1, 0), {})
+    old = replace(old, plan_revision=done.plan_revision, chunk_frontiers={domain: frontier})
+    image = RecoveryImage(identity('source-ack'), old, (value,), {}, done.sources,
+        schema='demiflow.dataflow_recovery_image.v6', completed_work={done.work_id: value.completion_ref},
+        chunk_frontiers=old.chunk_frontiers, resume_work_ids=(), material_roots=(value.local_boundary_ref,
+            value.completion_ref, done.boundary_ref), evidence_refs=(), drained_outputs=())
+    c = object.__new__(checkpoint.DataflowCheckpointCoordinator)
+    c._physical, c._store, c._last_image = args['physical'], args['store'], image
+    c._action = NS(action_id=done.action_id, context=NS(ref=NS(run_id=done.run_id), attempt=done.attempt + 1))
+    monkeypatch.setattr(checkpoint.DataflowCheckpointCoordinator, '_boundary_graph', lambda self: args['graph'])
+    roots = set()
+    monkeypatch.setattr(checkpoint.DataflowCheckpointCoordinator, '_retain_pending_root',
+                        lambda self, pending, ref: roots.add(ref))
+    assert chunk_sources.select(c, {}, old.chunk_frontiers) == (value,)
+    assert chunk_inheritance.select(c, {}, old.chunk_frontiers) == {}  # EOF has no compute output.
+    new = replace(old, cut_id=identity('next-source-wrapper'), sequence=old.sequence + 1)
+    pending = checkpoint._PendingCut(new)
+    pending.inherited = (value,)
+    values, boundaries, _ = chunk_sources.project(c, pending, store=args['store'])
+    inherited, = values
+    assert inherited.completion_ref == value.completion_ref and inherited.sources == value.sources
+    assert inherited.cut_id == new.cut_id and inherited.local_boundary_ref != value.local_boundary_ref
+    assert boundaries[done.work_id]['chunk_state']['completed_digest'] is None
+    assert c._read_boundary_completion(inherited) == done
+    assert {inherited.completion_ref, inherited.local_boundary_ref} <= roots
+    assert c._source_window_usage_rows((done.run_id, done.attempt + 1, 'new-fence'), new, values) == ()
+    with pytest.raises(DataflowError, match='source progress or recovery membership'):
+        chunk_sources.select(c, {}, {domain: replace(frontier, source_cursors=(
+            replace(done.sources[0], next_sequence=done.sources[0].next_sequence + 1),))})
+    pending.request = replace(new, handoff_completions={})
+    with pytest.raises(DataflowError, match='inherited source changed'):
+        chunk_sources.validate(c, pending)
+
+
+def test_source_eof_projection_retains_actual_emitted_bodies_and_rejects_a_missing_range(tmp_path, monkeypatch):
+    """Actual source/peer/P/store and 13 projection; original ACK publication is separate."""
+    from types import SimpleNamespace as NS
+    from demiflow.execution.checkpoint.chunk_projection import project_candidate, make_image, verify_ranges
+    from demiflow.execution.contracts.dataflow import CutContribution, ArtifactRef, thaw_json
+    from demiflow.execution.contracts.dataflow_codec import decode_wire_document
+    from demiflow.execution.contracts.local_boundary import checkpoint_storage_key, encode_local_boundary, LOCAL_BOUNDARY_MEDIA_V3
+    from demiflow.execution.exchange.local_capture import persist_completed_chunk_boundary, read_saved_boundary
+    from demiflow.execution.contracts.recovery_contract import identity
+    from test_module_11_source_completion import original_source_bodies
+    with original_source_bodies(tmp_path) as (done, args, original_chunks, producer, parent, service):
+        ref, boundary, digest = persist_completed_chunk_boundary(done, **args)
+        request, work = args['cut'], args['work']
+        source_ref = request.handoff_completions[work.work_id]
+        value = CutContribution(request.cut_id, done.participant_id, done.boot_id, done.sources,
+            {}, {}, (), (), {}, False, schema='demiflow.dataflow_cut_contribution.v6',
+            work_id=work.work_id, allocation_id=done.allocation_id, assignment_epoch=done.assignment_epoch,
+            completion_ref=source_ref, local_boundary_ref=ref)
+        pending = checkpoint._PendingCut(request)
+        pending.storage_key = checkpoint_storage_key(done.action_id, request.cut_id)
+        pending.contributions[done.participant_id] = value
+        pending.completion_contributions[done.participant_id] = value
+        pending.local_boundaries[done.work_id], pending.boundary_digests[done.work_id] = boundary, digest
+        c = object.__new__(checkpoint.DataflowCheckpointCoordinator)
+        c._action, c._physical, c._store = service._action, args['physical'], parent
+        c._fence, c._operator_complete, c._last_image = done.fence, set(), None
+        c._commit = NS(journal=service._journal)
+        c._pending = {request.cut_id: pending}
+        # This independent source has no kernel-state owner. Sealed source and
+        # domain/range identities are verified by actual 11/05/13 below.
+        monkeypatch.setattr(checkpoint.DataflowCheckpointCoordinator, '_boundary_graph', lambda self: NS(nodes=()))
+        projection = project_candidate(c, pending, store=args['store'])
+        projected, = projection.contributions
+        assert projected.completion_ref == source_ref and projection.completions[work.work_id] == done
+        assert projection.request.work_specs[work.work_id] == work
+        frontier, = projection.request.chunk_frontiers.values()
+        assert len(frontier.ready_work) == len(original_chunks) == 2
+        assert all(type(member.chunk.input_ref) is ArtifactRef for member in frontier.ready_work)
+        assert all(member.chunk.start_cursor == original.start_cursor and member.chunk.end_cursor == original.end_cursor
+                   for member, original in zip(frontier.ready_work, original_chunks))
+        image = make_image(projection, commit_id=identity('candidate-only-not-an-ACK'), source_vector=done.sources,
+            confirmed={}, model_bindings=None, bounds=args['bounds'])
+        assert image.completed_work == {work.work_id: source_ref} and image.resume_work_ids == ()
+        verify_ranges(image, boundaries=projection.boundaries, completions=projection.completions,
+                      physical=args['physical'], store=parent, bounds=args['bounds'])
+        assert all(chunk.input_ref.peer['key'] in producer._buffers for chunk in original_chunks)
+        # A valid local wrapper with one omitted saved body must still fail the
+        # candidate-wide original range proof; EOF never supplies missing W.
+        incomplete = thaw_json(boundary)
+        incomplete['chunk_state']['retained_chunks'].pop()
+        raw = encode_local_boundary(incomplete, bounds=args['bounds'])
+        bad_ref = args['store'].put(iter((raw,)), max_bytes=len(raw), media_type=LOCAL_BOUNDARY_MEDIA_V3)
+        bad = replace(value, local_boundary_ref=bad_ref)
+        verified, bad_digest = read_saved_boundary(bad, work=work, graph=NS(nodes=()),
+            physical=args['physical'], store=parent, bounds=args['bounds'], completion=done)
+        pending.contributions[done.participant_id] = pending.completion_contributions[done.participant_id] = bad
+        pending.local_boundaries[work.work_id], pending.boundary_digests[work.work_id] = verified, bad_digest
+        with pytest.raises(DataflowError, match='source lineage lacks its original reliable owner capture'):
+            project_candidate(c, pending, store=args['store'])
+        for held in pending.owned_refs:
+            parent.release_closure(held, owner=request.cut_id)
