@@ -17,7 +17,6 @@ SURFACE = {'constructor_keywords': {'ExecutionConfig': ['worker_mode', 'workers'
                                                  'admit_absent_create'],
                          'clean_stopped_execution': ['demiflow.execution.pipeline.run_context',
                                                      'clean_stopped_execution'],
-                         'local_execution': ['demiflow.execution.pipeline.local_kernel', 'local_execution'],
                          'local_capacity': ['demiflow.execution.hosts.capacity', 'local_capacity'],
                          'local_capacity_domain': ['demiflow.execution.hosts.capacity', 'local_capacity_domain'],
                          'observe': ['demiflow.execution.journal.run_telemetry', 'observe'],
