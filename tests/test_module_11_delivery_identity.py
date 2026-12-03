@@ -384,8 +384,84 @@ def test_publication_counter_cannot_create_negative_consumption(original):
     exchange = original[0]
     for value in (-1, True, 1):
         with pytest.raises(DataflowError):
-            exchange.published(value)
+            exchange.published(value, captured_summaries=())
     assert exchange.snapshot_acks() == (0, {})
+
+
+def test_publication_retires_only_frozen_original_summaries_and_preserves_park(original):
+    from demiflow.execution.contracts.control_memory import owned_control_memory
+    exchange, spec, store, _, _ = original
+    first = payload_for(store, spec)
+    route(original, first, parking=True)
+    ack(original, first['delivery_id'])
+    admitted = []
+    def reserve(value, *, copies):
+        admitted.append(copies * owned_control_memory(value, maximum=store._bounds.max_state_bytes))
+        with pytest.raises(TypeError):
+            value['not-mutable'] = None
+    sampled, _ = exchange.snapshot_acks()
+    captured = exchange.snapshot_ack_summaries(reserve_retained=reserve)
+    assert len(admitted) == 1 and admitted[0] >= owned_control_memory(captured, maximum=store._bounds.max_state_bytes)
+    second = payload_for(store, spec, 'late-ack', 1)
+    route(original, second)
+    ack(original, second['delivery_id'])
+    before = exchange.parked_snapshot()
+    exchange.published(sampled, captured_summaries=captured)
+    assert first['delivery_id'] not in exchange._released_peers
+    assert second['delivery_id'] in exchange._released_peers
+    assert exchange.snapshot_acks()[0] == 1
+    assert exchange.parked_snapshot() == before and first['delivery_id'] in exchange._credited
+
+
+def test_publication_keeps_changed_original_summary_and_rejects_partial_projection(original):
+    exchange, spec, store, producer, _ = original
+    first, second = payload_for(store, spec), payload_for(store, spec, 'two', 1)
+    for payload in (first, second):
+        route(original, payload)
+        ack(original, payload['delivery_id'])
+    captured = exchange.snapshot_ack_summaries(reserve_retained=lambda *a, **k: None)
+    before = dict(exchange._released_peers)
+    with pytest.raises(DataflowError):
+        exchange.published(2, captured_summaries=(captured[0], ('malformed', captured[1][1])))
+    assert exchange._released_peers == before and exchange.snapshot_acks()[0] == 2
+    key = captured[0][0]
+    summary = exchange._released_peers[key]
+    changed_owner = (producer.logical_worker_identity[0], (identity('later-work'), 2))
+    exchange._released_peers[key] = (changed_owner, *summary[1:])
+    exchange.published(2, captured_summaries=captured)
+    assert set(exchange._released_peers) == {key} and exchange.snapshot_acks()[0] == 0
+
+
+def test_summary_freeze_refused_admission_does_not_create_or_delete_facts(original):
+    exchange, spec, store, _, _ = original
+    payload = payload_for(store, spec)
+    route(original, payload)
+    ack(original, payload['delivery_id'])
+    before = dict(exchange._released_peers)
+    def reject(*args, **kwargs):
+        raise DataflowError('BUDGET_EXCEEDED', 'original control owner refused')
+    with pytest.raises(DataflowError, match='original control owner refused'):
+        exchange.snapshot_ack_summaries(reserve_retained=reject)
+    assert exchange._released_peers == before and exchange.snapshot_acks()[0] == 1
+
+
+def test_zero_row_original_ack_summary_is_retired_by_its_exact_confirmed_projection(original):
+    from demiflow.execution.contracts.record_codec import RECORD_FRAMES_MEDIA_TYPE
+    exchange, spec, store, producer, consumer = original
+    ref = store.put(iter((b'',)), max_bytes=1, media_type=RECORD_FRAMES_MEDIA_TYPE)
+    key = identity('empty-delivery')
+    block = TransferBlock('demiflow.transfer_block.v1', key, 0, 0, ref, None)
+    payload = dict(delivery_id=key, producer_partition='p', target_partition='c', edge_id=spec.edge_id,
+        route_epoch=spec.route_epoch, first_route_sequence=None, last_route_sequence=None,
+        block=transfer_document(block, bounds=store._bounds))
+    route(original, payload)
+    work, epoch = consumer.logical_worker_identity[1]
+    exchange.acknowledge(key, consumer, work_id=work, assignment_epoch=epoch,
+        producer_partition='p', consumed_rows=0, admitted=True, released=True)
+    assert key in exchange._released_peers and len(producer.sent) == 1
+    captured = exchange.snapshot_ack_summaries(reserve_retained=lambda *a, **k: None)
+    exchange.published(0, captured_summaries=captured)
+    assert not exchange._released_peers and exchange.snapshot_acks()[0] == 0
 
 
 def test_peer_credit_reader_release_and_actual_producer_release_remain_distinct(original):
