@@ -114,3 +114,52 @@ def test_original_aggregate_state_projection_keeps_its_material(tmp_path):
         trace = _Trace(run.journal, store._bounds, typed_roots=True)
         assert trace.walk(roots=(root,)) == {(root.store_id, root.digest), (actual.store_id, actual.digest)}
         store.close()
+
+
+def test_terminal_index_closure_uses_original_closed_index_validation(tmp_path):
+    from demiflow.execution.contracts.record_codec import encode_frame, _encode_payload
+    from demiflow.execution.contracts.dataflow import ArtifactRef, Record
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.execution.storage.segments import SegmentForest, RECORDS_MEDIA, SEGMENTS_MEDIA
+    with store_fixture(tmp_path) as (run, store, _):
+        forest = SegmentForest(store, store._bounds)
+        leaves = []
+        for sequence in range(2):
+            row = {'n': sequence}
+            size = len(_encode_payload(row, max_bytes=store._bounds.max_row_bytes))
+            record = Record(identity(['row', sequence]), {}, None, row, size, sequence)
+            leaf = put(store, encode_frame(record, store._bounds), RECORDS_MEDIA)
+            leaves.append(leaf)
+            forest.append(leaf, rows=1)
+        internal = ArtifactRef(**forest.roots[0]['ref'])
+        root = forest.seal()
+        trace = _Trace(run.journal, store._bounds, typed_roots=True)
+        assert trace.walk(roots=(root,)) == {(r.store_id, r.digest) for r in (*leaves, internal, root)}
+        node = json.loads(b''.join(store.read(root, max_bytes=root.size_bytes)))
+        node['rows'] += 1
+        corrupt = put(store, json.dumps(node).encode(), SEGMENTS_MEDIA)
+        with pytest.raises(DataflowError, match='child totals'):
+            _Trace(run.journal, store._bounds, typed_roots=True).walk(roots=(corrupt,))
+        store.close()
+
+
+def test_packed_state_records_version_after_one_complete_original_read(tmp_path, monkeypatch):
+    from demiflow.execution.contracts import state_codec
+    with store_fixture(tmp_path) as (run, store, _):
+        child = put(store, b'packed state dependency')
+        raw = state_codec._MAGIC + b'2\n'
+        for index in range(2):
+            image = state_codec.dumps({'ref': child}, max_bytes=store._bounds.max_state_bytes)
+            raw += state_codec._header(str(index), 'p', image)[1] + image + b'\n'
+        root = put(store, raw, state_codec.PACK_MEDIA)
+        read = RunArtifactStore._read
+        calls = []
+        def counted(self, ref, **options):
+            calls.append(ref)
+            yield from read(self, ref, **options)
+        monkeypatch.setattr(RunArtifactStore, '_read', counted)
+        trace = _Trace(run.journal, store._bounds, typed_roots=True)
+        assert trace.walk(roots=(root,)) == {(r.store_id, r.digest) for r in (child, root)}
+        assert trace.object_versions[(root.store_id, root.key, root.media_type)] is not None
+        assert calls.count(root) == 1
+        store.close()

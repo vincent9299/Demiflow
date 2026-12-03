@@ -159,6 +159,21 @@ def test_history_reader_honors_original_caller_budget_above_plan_limit(tmp_path)
     assert raised.value.code == 'BUDGET_EXCEEDED'
 
 
+def test_readonly_store_bounds_original_binding_before_json_decode(tmp_path, monkeypatch):
+    from demiflow.execution.storage.objects import readonly_run_store
+    from demiflow.execution.contracts.recovery_contract import identity
+    with store_fixture(tmp_path) as (run, store, _):
+        key = identity(['artifact-reclamation-binding-v1', store.store_id])
+        run.journal.bind_source(run.fence, key, {'oversize': 'x' * 70000})
+        monkeypatch.setattr('demiflow.execution.contracts.record_codec.decode_metadata',
+                            lambda *a, **kw: pytest.fail('SQL value was decoded before admission'))
+        before = store.open_file_slots
+        with pytest.raises(DataflowError, match='binding exceeds original control budget'):
+            readonly_run_store(run.directory, store_id=store.store_id, bounds=store._bounds)
+        assert store.open_file_slots == before
+        store.close()
+
+
 def test_metadata_cache_observes_borrowed_mutation_and_freezes_columns(tmp_path, monkeypatch):
     with store_fixture(tmp_path) as (_, store, _):
         blocks = RecordBlocks(store, bounds(), 'p', check_stop=None)

@@ -19,7 +19,7 @@ from ..contracts.record_codec import STATE_MEDIA_TYPE
 from demiflow.execution.contracts.errors import UnprovenGC
 from .lease import exclusive_access, exclusive_here, journal_identity
 from .objects import RunArtifactStore, readonly_run_store, _no_symlink, _sync_directory
-from .segments import MATERIAL_RECORDS_MEDIA, RECORDS_MEDIA
+from .segments import MATERIAL_RECORDS_MEDIA, RECORDS_MEDIA, SEGMENTS_MEDIA
 
 
 
@@ -1003,17 +1003,29 @@ class _Trace:
                     raw = self.read_control_material(store, ref)
                     for dependency in local_boundary_roots(raw, bounds=self.bounds):
                         self.add(dependency)
+                elif media == SEGMENTS_MEDIA:
+                    from .segments import _validate_index, _ref
+                    node = _validate_index(self.decode(self.read_control_material(store, ref)), self.bounds)
+                    for child in node['children']:
+                        self.add(_ref(child))
                 elif media in (CHANNEL_COMPLETION_MEDIA, 'application/vnd.demiflow.channel_completion.v1',
                                'application/vnd.demiflow.channel_completion.v2',
-                               'application/vnd.demiflow.channel_completion.v3', STATE_MEDIA_TYPE,
+                               'application/vnd.demiflow.channel_completion.v3',
+                               'application/vnd.demiflow.channel_completion.v4', STATE_MEDIA_TYPE,
                                'application/vnd.demiflow.channel_state.v4',
-                               'application/vnd.demiflow.channel_state.v5'):
+                               'application/vnd.demiflow.channel_state.v5',
+                               'application/vnd.demiflow.channel_state.v6'):
                     self.channel_evidence(self.read_control_material(store, ref), media_type=media)
                 elif media == PACK_MEDIA:
                     self.check(ref.size_bytes)
-                    for _, raw in iter_kernel_images(store, ref, self.bounds):
-                        self.value(self.decode(raw), carrier='application/x-demiflow-kernel-image-v3', store_id=ref.store_id)
-                        del raw
+                    images = iter_kernel_images(store, ref, self.bounds,
+                        _read=lambda reference, **options: self._read(store, reference, **options))
+                    try:
+                        for _, raw in images:
+                            self.value(self.decode(raw), carrier='application/x-demiflow-kernel-image-v3', store_id=ref.store_id)
+                            del raw
+                    finally:
+                        images.close()
                 elif media in _LEAVES:
                     # A protected opaque leaf may be large; authenticate incrementally.
                     for chunk in self._read(store, ref, max_bytes=max(1, ref.size_bytes)):

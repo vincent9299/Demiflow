@@ -2,7 +2,8 @@
 
 The store owns only immutable data files under an authenticated shared root.
 Pins live in the original RunJournal through the injected ArtifactAuthorityPort;
-this module never opens a database and never creates a parallel authority. The
+the store never opens a database or creates a parallel authority. The read-only
+factory loads the original journal's bounded root observation. The
 persistent key is the content digest, never an absolute path.
 """
 from __future__ import annotations
@@ -945,11 +946,27 @@ def readonly_run_store(directory, *, store_id, bounds):
     directories, reservations or journal writes.
     """
     from demiflow.execution.journal.run_journal import RunJournal
+    from demiflow.execution.contracts.record_codec import admit_workspace, decode_metadata, metadata_bytes
     from .lease import journal_identity, validate_reclamation_binding
+    class BindingRead:
+        # The journal probes SQL byte length before returning text to Python.
+        # This uses the caller's original read window, without a new account.
+        def reserve_raw(self, size):
+            if type(size) is not int or not 0 <= size <= min(65536, bounds.max_control_bytes):
+                raise DataflowError('BUDGET_EXCEEDED', 'Historical store binding exceeds original control budget')
+            admit_workspace(6 * size + 4096, bounds)
+            self.raw_size = size
+
+        def decode(self, raw):
+            value = decode_metadata(raw.encode(), bounds, retained=6 * self.raw_size + 4096)
+            # The validator freezes and canonicalizes the same bounded claim.
+            admit_workspace(3 * metadata_bytes(value) + 6 * self.raw_size + 4096, bounds)
+            return value
+
     journal = RunJournal(directory)
     protocol = journal.dataflow_gc_protocol()
     binding = validate_reclamation_binding(journal.source_binding(
-        identity(['artifact-reclamation-binding-v1', store_id])), store_id=store_id)
+        identity(['artifact-reclamation-binding-v1', store_id]), memory_admission=BindingRead()), store_id=store_id)
     # The durable observation is descriptive, not a new collector permission.
     # Even without a reclamation capability, original v2 reads keep object SH.
     store = RunArtifactStore(root=Path(directory).absolute() / ".dataflow-store", store_id=store_id,

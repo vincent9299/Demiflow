@@ -116,6 +116,11 @@ def _read(store, ref, bounds, *, frame_call=None):
     raw = frame_call(read_document, ref, store, bounds, _maximum=bounds.max_control_bytes)
     value = frame_call(decode_metadata, raw, bounds)
     del raw
+    return _validate_index(value, bounds)
+
+
+def _validate_index(value, bounds):
+    """Validate this exact index before either traversal follows its children."""
     if type(value) is not dict or set(value) != {'schema', 'height', 'rows', 'bytes', 'children'} or value['schema'] != SCHEMA:
         _fail('terminal segment index has an unknown shape')
     if any(type(value[k]) is not int or not 0 <= value[k] < 2**63 for k in ('height', 'rows', 'bytes')):
@@ -124,6 +129,18 @@ def _read(store, ref, bounds, *, frame_call=None):
         _fail('terminal segment depth exceeds bound')
     if type(value['children']) is not list or not 1 <= len(value['children']) <= bounds.max_depth + 1:
         _fail('terminal forest fanout exceeds bound')
+    for child in value['children']:
+        ref = _ref(child)
+        if ref.media_type != SEGMENTS_MEDIA:
+            if ref.media_type not in (RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA, FINITE_RECORDS_MEDIA, ARROW_STREAM_MEDIA):
+                _fail('terminal tree leaf must be a record segment')
+            if child['height'] != 0 or child['bytes'] != ref.size_bytes:
+                _fail('terminal segment size/height disagrees with its parent')
+    if (sum(c['rows'] for c in value['children']) != value['rows']
+            or sum(c['bytes'] for c in value['children']) != value['bytes']):
+        _fail('terminal child totals disagree with their index')
+    if value['height'] <= max(c['height'] for c in value['children']):
+        _fail('terminal child depth is not decreasing')
     return value
 
 
@@ -182,12 +199,6 @@ def tree_refs(store, root, bounds, *, leaves_only=False, frame_call=None, on_ret
         children = node['children']
         if expected is not None and len(children) != 2:
             _fail('terminal internal node must be binary')
-        for child in children:
-            _ref(child)
-        if sum(c['rows'] for c in children) != node['rows'] or sum(c['bytes'] for c in children) != node['bytes']:
-            _fail('terminal child totals disagree with their index')
-        if node['height'] <= max(c['height'] for c in children):
-            _fail('terminal child depth is not decreasing')
         from demiflow.execution.contracts.record_codec import metadata_bytes, admit_workspace
         # Reserve the actual live tree plus child entries and copied ancestor
         # sets before constructing the traversal's next stack slice.

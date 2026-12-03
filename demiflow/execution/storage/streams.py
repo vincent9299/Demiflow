@@ -172,7 +172,7 @@ def read_pending_frame(ref, store, bounds, *, resident_bytes):
     return decode_frame(raw, bounds, resident_bytes=resident_bytes, newline=False)
 
 
-def iter_kernel_images(store, ref, bounds):
+def iter_kernel_images(store, ref, bounds, *, _read=None):
     """Yield verified member bytes, then authenticate the original outer object.
 
     A caller must exhaust this iterator before acting on any returned member.
@@ -183,7 +183,8 @@ def iter_kernel_images(store, ref, bounds):
     limit = pack_limit(bounds)
     if ref.media_type != PACK_MEDIA or ref.size_bytes > limit:
         raise DataflowError('BUDGET_EXCEEDED', 'kernel pack exceeds original recovery workspace')
-    stream = _ChunkStream(store.read(ref, max_bytes=max(1, limit)))
+    read = store.read if _read is None else _read
+    stream = _ChunkStream(read(ref, max_bytes=max(1, limit)))
     seen = set()
     try:
         if stream.readline(len(_MAGIC)) != _MAGIC:
