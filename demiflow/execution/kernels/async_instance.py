@@ -196,8 +196,21 @@ class AsyncInstance:
         from .concurrent_calls import _CALL_COMPLETION
         completion = _CALL_COMPLETION.get() if business_call and not closing else None
         deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
+        abandoned = threading.Event()
+
+        def observe_exit(task):
+            if not task.cancelled():
+                error = task.exception()
+                if (error is not None and abandoned.is_set() and business_call
+                        and self._lifecycle_failure is None):
+                    self._lifecycle_failure = error
+
         async def wait():
             task = asyncio.current_task()
+            # Cancelling the cross-thread Future does not consume a later
+            # Task failure. The original owner retains that cleanup failure
+            # even after the synchronous caller has already left.
+            task.add_done_callback(observe_exit)
             if not closing:
                 self._tasks.add(task)
             if business_call and not closing:
@@ -247,6 +260,7 @@ class AsyncInstance:
                     raise result.error
                 return result
         except BaseException:
+            abandoned.set()
             if not closing and self._cancellation_reason() is not None:
                 # Do not cancel the concurrent Future: that loses the reason
                 # and can interrupt an already-draining journaled exchange.
