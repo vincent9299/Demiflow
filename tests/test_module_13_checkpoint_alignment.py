@@ -1313,10 +1313,11 @@ def test_old_capture_has_unknown_source_usage_and_cannot_seal_a_new_grant():
         c.sealed_source_window_usage(pending.request.cut_id)
 
 
-@pytest.mark.parametrize('fault', [None, 'old', 'wrong_split', 'no_saved_boundary'])
+@pytest.mark.parametrize('fault', [None, 'unfinished', 'false_eoi', 'old', 'wrong_split', 'no_saved_boundary'])
 def test_source_usage_reader_checks_actual_frontier_bytes_and_original_membership(tmp_path, fault):
     from types import SimpleNamespace as NS
     from test_worker_frontier_materials import frontier
+    from demiflow.execution.contracts.dataflow import SourceCursor
     from demiflow.execution.contracts.execution_shares import encode_source_window_usage
     from demiflow.execution.contracts.recovery_contract import identity, document
     c, _, work, usage, _ = _source_usage_capture_case()
@@ -1329,6 +1330,8 @@ def test_source_usage_reader_checks_actual_frontier_bytes_and_original_membershi
                      source_window_usage=encode_source_window_usage(usage, bounds=c._physical.bounds))
     if fault == 'wrong_split':
         value['splits'] = ['foreign-split']
+    if fault == 'unfinished':
+        value['splits'] = []
     with store_fixture(tmp_path) as (_, store, _):
         c._store = store
         raw = document(value, c._physical.bounds.max_state_bytes)
@@ -1336,8 +1339,10 @@ def test_source_usage_reader_checks_actual_frontier_bytes_and_original_membershi
         # This unit exercises only the bounded material reader. Candidate-wide
         # local-boundary authentication is covered by the native saved tests.
         contribution = NS(completion_ref=None, local_boundary_ref=None if fault == 'no_saved_boundary' else ref,
-                          operator_states={identity(['worker-frontier', work.partition_id]): ref})
-        if fault is None:
+                          operator_states={identity(['worker-frontier', work.partition_id]): ref},
+                          sources=(SourceCursor(work.source_split_ids[0], {'next': 2}, 2,
+                                                fault not in ('unfinished', 'false_eoi'), None, ()),))
+        if fault in (None, 'unfinished'):
             assert c._material_source_window_usage(work, contribution, ('run', 1, 'fence')) == usage
         else:
             with pytest.raises(DataflowError, match='INCOMPATIBLE_HISTORY|original work splits'):
