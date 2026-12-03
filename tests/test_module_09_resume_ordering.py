@@ -41,7 +41,9 @@ def test_earlier_receipt_runs_before_later_resume_can_replace_permission(tmp_pat
         observed = []
         monkeypatch.setattr(item.worker, 'accept_receipt',
             lambda commit_id, *, cut_id: observed.append((cut_id, runner._source_window.snapshot())))
-        runner.receive({'kind': 'receipt', 'commit_id': 'original-commit', 'cut_id': 'original-cut'})
+        work, epoch = runner._work_binding
+        runner.receive({'kind': 'receipt', 'commit_id': 'original-commit', 'cut_id': 'original-cut',
+                        'work_id': work.work_id, 'assignment_epoch': epoch})
         grant = SourceWindowGrant('1', 3, runner.bounds.max_batch_bytes)
         credit = encode_source_window_grant(grant, bounds=runner.bounds)
         _send(item.worker, {'kind': 'resume', 'source_credit': credit})

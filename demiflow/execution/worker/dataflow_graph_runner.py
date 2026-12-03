@@ -905,9 +905,22 @@ class WorkerGraphRunner:
         self._parked_custody[delivery] = command
 
     def receive(self, command):
+        from collections.abc import Mapping
+        if not isinstance(command, Mapping) or type(command.get('kind')) is not str:
+            raise DataflowError('INVALID_CONTRACT', 'Business command needs its original kind')
         kind = command['kind']
         if kind == 'cut':
             raise DataflowError('FENCED', 'A new boundary requires its original registered checkpoint_capture')
+        if kind not in {'data', 'deliver_local', 'finite_input', 'edge_eoi', 'input_drained',
+                        'close_output', 'satisfy', 'ack', 'parked_delivery_custody', 'park_policy',
+                        'pause', 'park', 'resume', 'receipt', 'source_chunk_accepted', 'source_chunk_consumed'}:
+            raise DataflowError('INVALID_CONTRACT', 'Unknown original business command')
+        work, epoch = self._work_binding or (None, None)
+        fields = (('producer_work_id', 'producer_assignment_epoch') if kind == 'deliver_local'
+                  else ('work_id', 'assignment_epoch'))
+        if (work is None or type(command.get(fields[1])) is not int
+                or (command.get(fields[0]), command.get(fields[1])) != (work.work_id, epoch)):
+            raise DataflowError('FENCED', 'Business command differs from this runner original work')
         # The inbound carrier keeps its envelope. This queue owns a shallow
         # command and can retire consumed locator fields without changing the
         # producer's block or the caller's command.
@@ -930,12 +943,11 @@ class WorkerGraphRunner:
                                 and self.partition in spec.consumer_partitions and member[1] in spec.producer_partitions):
                             return  # The original input tail carried by recovery is already installed.
                 raise DataflowError('FENCED', 'Delivery arrived after the authenticated input drain')
+            generation = command.get('activity_generation')
             if 'activity_generation' in command:
-                generation = command['activity_generation']
                 if (type(generation) is not int or not 0 < generation < 2**63
                         or generation <= getattr(self, '_activity_generation', 0)):
                     raise DataflowError('FENCED', 'worker activity generation is stale or invalid')
-                self._activity_generation = generation
             if getattr(self, '_inputs_sealed', False) and kind == 'close_output':
                 edge_id = command['edge_id']
                 if edge_id in self._closed_outputs | self._emitted_eoi | self._reported_output_stops:
@@ -994,6 +1006,8 @@ class WorkerGraphRunner:
                 self._queue_metadata_bytes = getattr(self, '_queue_metadata_bytes', 0) + queued_bytes
                 self._frame_metadata_bytes = None
                 self._idle_sent = False
+            if generation is not None:
+                self._activity_generation = generation
             self._wake_generation += 1
             self._condition.notify_all()
             notice = self._checkpoint_wait_notification()
@@ -1064,14 +1078,15 @@ class WorkerGraphRunner:
             if self._inputs_sealed:
                 raise DataflowError('FENCED', 'Delivery arrived after the authenticated input drain')
             generation = command.get('activity_generation')
-            if generation is not None:
+            if 'activity_generation' in command:
                 if (type(generation) is not int or not 0 < generation < 2**63
                         or generation <= self._activity_generation):
                     raise DataflowError('FENCED', 'worker activity generation is stale or invalid')
-                # Receipt of a control attempt is observable activity even
-                # when its data has no queue or computation side effects.
-                self._activity_generation = generation
             receipt, _ = self._receiver_admission.offer(command)
+            # A valid capacity deferral is activity. A malformed/rebound
+            # offer must leave the original generation and notification intact.
+            if generation is not None:
+                self._activity_generation = generation
             self._wake_generation += 1
             self._condition.notify_all()
         self._send('ack', receipt)
