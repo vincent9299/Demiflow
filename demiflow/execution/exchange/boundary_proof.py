@@ -128,8 +128,8 @@ def prove_local_boundaries(boundaries, *, cut, physical, graph, store, bounds,
     are ``(work_id, output_id)`` and values ``(ArtifactRef, start, end)``.
     No caller-visible frontier is advanced on a partial or failed proof.
     ``active_contributions`` exposes 13's original authenticated saved channel
-    and worker-frontier references when an active producer has already sealed
-    a finite output. It does not turn that work into a natural completion.
+    and worker-frontier references, including an open finite spool saved by
+    the original worker. It does not turn that work into a natural completion.
 
     Explicit blocks prove new work; v2 prefixes must equal ``prior_proof``
     from 13's original ACK validation. ``next_prefixes`` may be installed only
@@ -362,14 +362,14 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
         return spec, edge
 
     materials = _Materials(store, bounds)
-    produced, consumed, selected_terminal = {}, {}, set()
+    produced, consumed, selected_terminal, inherited_inputs = {}, {}, set(), {}
     producer_prefixes, consumer_prefixes = {}, {}
     completed_digests, finite_logical = {}, {}
     from .finite_boundary import FiniteBoundaryVerifier
     routed_edges = set().union(*stage_edges.values())
     finite = FiniteBoundaryVerifier(specs=tuple(spec for spec in physical.exchanges
         if spec.edge_id in routed_edges), store=store, bounds=bounds)
-    from .dataflow_channels import read_cut_finite_producers
+    from .dataflow_channels import read_cut_finite_outputs
     for work_id, contribution in active_contributions.items():
         work = cut.work_specs.get(work_id)
         if (work is None or work_id not in parsed or work_id in modern_completed
@@ -380,9 +380,12 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
                 or (contribution.allocation_id, contribution.boot_id, contribution.assignment_epoch)
                    != cut.work_assignments[work_id]):
             _fail('finite evidence differs from its original active saved owner', 'FENCED')
-        for spec, member in read_cut_finite_producers(contribution, work=work,
-                physical=physical, store=store, bounds=bounds):
+        sealed, pending = read_cut_finite_outputs(contribution, work=work,
+            physical=physical, store=store, bounds=bounds)
+        for spec, member in sealed:
             finite.producer(spec, member)
+        for facts in pending:
+            finite.open_producer(*facts)
     for work_id, completed in completed_evidence.items():
         if (type(completed) is not WorkCompletion or completed.work_id != work_id
                 or completed.action_id != graph.action_id
@@ -462,6 +465,8 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
             selected_terminal.add(key)
     for work_id, boundary in parsed.items():
         work, stage = logical_works[work_id], stages[logical_works[work_id].stage_id]
+        inherited = (prior_proof is not None and work_id in completed_digests
+            and prior_proof.completed_digests.get(work_id) == completed_digests[work_id])
         prefix = prefix_maps(boundary.get('prefix', empty_prefix()))
         for name, target in (('inputs', consumer_prefixes), ('outputs', producer_prefixes)):
             for stream_id, entry in prefix[name].items():
@@ -497,6 +502,8 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
                 blocks = consumed.setdefault(contract.checkpoint_stream_id(stream), {})
                 for block in coverage['blocks']:
                     _merge(blocks, thaw_json(block))
+                    if inherited and item in boundary['inputs']:
+                        inherited_inputs.setdefault(contract.checkpoint_stream_id(stream), {})[block['delivery_id']] = block
             if 'materials' in item:
                 materials.slices(item['materials'])
         for gap in boundary['gaps']:
@@ -537,7 +544,7 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
                 spec = specs[edge.edge_id]
                 if spec.mode == 'finite_sealed':
                     key = spec.edge_id, work.partition_id
-                    if key not in finite.producers:
+                    if key not in finite.producers and key not in finite.pending:
                         _fail('finite output lacks its original saved seal and sent EOI', 'CAPACITY_PENDING')
                     finite_logical[key] = max(finite_logical.get(key, 0), output['end_output'])
                     continue
@@ -568,8 +575,17 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
             for block in blocks.values():
                 if covered_by_prefix(block, producer_prefixes.get(stream)):
                     original = prior_proof.open_blocks.get(stream, {}).get(block['delivery_id'])
+                    if original is None:
+                        # The exact same already-ACKed natural completion can
+                        # retain full input descriptors after open_blocks has
+                        # correctly compacted them. Its immutable digest is
+                        # the original proof; a new active range has no such
+                        # authority merely because it lies below a prefix.
+                        original = inherited_inputs.get(stream, {}).get(block['delivery_id'])
                     if original is None or not contract.checkpoint_block_matches(original, block):
                         _fail('old unprocessed block differs from its original ACK range', 'FENCED')
+                    if not contract.checkpoint_ranges_contain(original['rows'], block['rows']):
+                        _fail('old unprocessed rows exceed their original ACK range', 'FENCED')
     finite_results = finite.prove(participating_partitions=frozenset(by_partition), final=cut.final)
     for key, end_output in finite_logical.items():
         result, spec = finite_results[key], specs[key[0]]
