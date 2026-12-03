@@ -69,6 +69,67 @@ def test_actual_zero_output_and_original_digest_survive_two_cut_wrappers():
     assert done.boundary_ref == original_ref
 
 
+@pytest.mark.parametrize('mode', ['memory_incremental', 'finite_sealed'])
+def test_fused_natural_boundary_records_only_original_terminal_and_stage_outputs(mode):
+    from test_runtime_v3_c import make
+    from demiflow.execution.exchange.boundary_proof import prove_local_boundaries
+    items = list(original())
+    bounds, store, graph, physical, cut, work, facts = items
+    terminal = replace(graph.nodes[0], occurrence_id=sha('fused-terminal'))
+    edge = make('GraphEdge', edge_id=sha('fused-edge'), producer=graph.nodes[0].occurrence_id,
+                consumer=terminal.occurrence_id, output_port='main', input_port='main')
+    graph = replace(graph, nodes=(*graph.nodes, terminal), edges=(edge,), terminals=(terminal.occurrence_id,))
+    spec = make('ExchangeSpec', edge_id=edge.edge_id, channel_id='fused-channel',
+        producer_partitions=(work.partition_id,), consumer_partitions=(work.partition_id,),
+        mode=mode, routing='forward', route_epoch=1)
+    stage = replace(physical.stages[0], occurrences=tuple(node.occurrence_id for node in graph.nodes))
+    physical = replace(physical, stages=(stage,), exchanges=(spec,))
+    output = facts['outputs'][0]
+    output['occurrence_id'] = terminal.occurrence_id
+    output['output_id'] = contract.checkpoint_output_id(output, work_id=work.work_id, bounds=bounds)
+    items[2:4] = graph, physical
+    done = completion(items, persist_completion_boundary(**facts))
+    _, boundary, digest = bind(items, done)
+    proof = prove_local_boundaries({work.work_id: boundary}, cut=cut, graph=graph, physical=physical,
+        store=store, bounds=bounds, delivery_evidence={}, terminal_evidence={}, completed_evidence={work.work_id: done})
+    assert proof.boundary_digests[work.work_id] == digest
+    assert not done.channels and not boundary['outputs'][0]['blocks']
+    # A made-up zero-row internal port is still not a natural boundary port.
+    extra = dict(output, occurrence_id=edge.producer)
+    extra['output_id'] = contract.checkpoint_output_id(extra, work_id=work.work_id, bounds=bounds)
+    facts['outputs'].append(extra)
+    facts['outputs'].sort(key=lambda item: item['output_id'])
+    altered = completion(items, persist_completion_boundary(**facts))
+    with pytest.raises(DataflowError, match='logical output port'):
+        bind(items, altered)
+
+
+def test_fused_internal_edge_sharing_external_port_never_requires_routed_blocks():
+    from copy import deepcopy
+    from test_d14_boundary_proof import prove
+    from test_runtime_v3_c import make
+    items = list(fixture())
+    bounds, store, graph, physical, cut, works, boundaries = items
+    internal = replace(graph.nodes[0], occurrence_id=sha('fused-internal-consumer'))
+    edge = make('GraphEdge', edge_id=sha('fused-internal-edge'), producer=graph.nodes[0].occurrence_id,
+                consumer=internal.occurrence_id, output_port='main', input_port='main')
+    spec = replace(physical.exchanges[0], edge_id=edge.edge_id, channel_id='fused-channel', consumer_partitions=('p',))
+    items[2] = replace(graph, nodes=(*graph.nodes, internal), edges=(*graph.edges, edge))
+    stages = (replace(physical.stages[0], occurrences=(*physical.stages[0].occurrences, internal.occurrence_id)),
+              physical.stages[1])
+    items[3] = replace(physical, stages=stages, exchanges=(*physical.exchanges, spec))
+    proof = prove(items)
+    assert set(proof.boundary_digests) == set(boundaries)
+    output = boundaries[works['p'].work_id]['outputs'][0]
+    invented = deepcopy(output['blocks'][0])
+    invented['stream'].update(edge_id=edge.edge_id, target_partition='p')
+    invented['block'].update(delivery_id=sha('invented-internal-delivery'), block_id=sha('invented-internal-block'))
+    output['blocks'].append(invented)
+    output['output_id'] = contract.checkpoint_output_id(output, work_id=works['p'].work_id, bounds=bounds)
+    with pytest.raises(DataflowError, match='sealed exchange membership'):
+        prove(items)
+
+
 @pytest.mark.parametrize('change', ['owner', 'port', 'partition', 'missing-port', 'state', 'budget', 'media'])
 def test_natural_boundary_rejects_changed_original_facts_before_writing(change):
     items = original()

@@ -257,6 +257,13 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
     from .boundary_prefix import empty_prefix, has_prefix, prefix_maps, prove_stream_ranges, next_boundary_prefix
     stages = {stage.stage_id: stage for stage in physical.stages}
     edges, specs = {edge.edge_id: edge for edge in graph.edges}, {spec.edge_id: spec for spec in physical.exchanges}
+    # Match the original stage assignment: fused edges have no exchange
+    # delivery, lease or routed block, even when they share an output port
+    # with an edge that crosses the stage boundary.
+    stage_edges = {stage.stage_id: {spec.edge_id for spec in physical.exchanges
+        if bool(set(stage.partitions).intersection(spec.producer_partitions))
+        != bool(set(stage.partitions).intersection(spec.consumer_partitions))}
+        for stage in physical.stages}
     splits, sources = {item.split_id: item for item in physical.splits}, {item.source_id: item for item in physical.sources}
     by_partition, parsed, captured = {}, {}, {}
     logical_works = dict(cut.work_specs)
@@ -325,6 +332,7 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
     def edge_stream(stream, work, *, output=False, occurrence=None, port=None):
         spec, edge = specs.get(stream['edge_id']), edges.get(stream['edge_id'])
         if (spec is None or edge is None or stream['route_epoch'] != spec.route_epoch
+                or stream['edge_id'] not in stage_edges[work.stage_id]
                 or stream['producer_partition'] not in spec.producer_partitions
                 or stream['target_partition'] not in spec.consumer_partitions):
             _fail('stream differs from its sealed exchange membership', 'FENCED')
@@ -347,7 +355,9 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
     producer_prefixes, consumer_prefixes = {}, {}
     completed_digests, finite_logical = {}, {}
     from .finite_boundary import FiniteBoundaryVerifier
-    finite = FiniteBoundaryVerifier(specs=physical.exchanges, store=store, bounds=bounds)
+    routed_edges = set().union(*stage_edges.values())
+    finite = FiniteBoundaryVerifier(specs=tuple(spec for spec in physical.exchanges
+        if spec.edge_id in routed_edges), store=store, bounds=bounds)
     for work_id, completed in completed_evidence.items():
         if (type(completed) is not WorkCompletion or completed.work_id != work_id
                 or completed.action_id != graph.action_id
@@ -483,7 +493,7 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
             if output['occurrence_id'] not in stage.occurrences or output['partition_id'] != work.partition_id:
                 _fail('logical output differs from its original stage occurrence', 'FENCED')
             outgoing = [edge for edge in graph.edges if edge.producer == output['occurrence_id']
-                        and edge.output_port == output['output_port'] and edge.edge_id in specs]
+                        and edge.output_port == output['output_port'] and edge.edge_id in stage_edges[work.stage_id]]
             totals = {}
             for entry in output['blocks']:
                 spec, edge = edge_stream(entry['stream'], work, output=True,
