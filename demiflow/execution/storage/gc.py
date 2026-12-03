@@ -366,6 +366,7 @@ class _Trace:
             self.maximum = min(self.maximum, max(1, self._metadata_limit // 2048))
         self.refs, self.pending, self.states = {}, [], set()
         self._native_state_roles = {}
+        self._external_contents = {}
         self.ref_roles = {}
         self.reused_closures = ()
         self._reused_members = 0
@@ -487,7 +488,7 @@ class _Trace:
         if self.sizes.setdefault((ref.store_id, ref.digest), ref.size_bytes) != ref.size_bytes:
             raise UnprovenGC('Artifact references disagree on content size')
         if key not in self.refs:
-            if len(self.refs) >= self.maximum:
+            if len(self.refs) + len(self._external_contents) >= self.maximum:
                 raise UnprovenGC('Complete root trace exceeds reference budget')
             self.refs[key] = ref
             self.pending.append(ref)
@@ -495,10 +496,11 @@ class _Trace:
     def _container_bytes(self):
         return tuple(map(getsizeof, (self.refs, self.sizes, self.pending, self.states, self._strings,
                                      self.ref_roles, self._processed_roles, self.object_versions,
-                                     self._edges, self._reuse_depth, self._native_state_roles)))
+                                     self._edges, self._reuse_depth, self._native_state_roles,
+                                     self._external_contents)))
 
     def _metadata_bytes(self, containers, overhead, *, new_entries=0):
-        output = _TUPLE_HEADER + (len(self.refs) + new_entries) * _REFERENCE_SLOT_BYTES
+        output = _TUPLE_HEADER + (len(self.refs) + len(self._external_contents) + new_entries) * _REFERENCE_SLOT_BYTES
         return self._entry_bytes + self._proof_bytes + sum(containers) + max(overhead, output)
 
     def _reserve_metadata(self, container, entry_bytes=0, *, new_entries=0):
@@ -537,7 +539,7 @@ class _Trace:
             raise UnprovenGC('Artifact references disagree on content size')
         if key in self.refs:
             return
-        if len(self.refs) + self._reused_members >= self.maximum:
+        if len(self.refs) + len(self._external_contents) + self._reused_members >= self.maximum:
             raise _TraceBudget('Typed closure exceeds the original artifact limit')
         previous = self._container_bytes()
         store = self._canonical_string(ref.store_id)
@@ -558,6 +560,48 @@ class _Trace:
             self._entry_bytes += getsizeof(content) + getsizeof(ref.size_bytes)
         self._check_metadata(previous)
 
+    @property
+    def external_dependencies(self):
+        return tuple(self._external_contents.values())
+
+    def _material(self, reference, store_id):
+        from demiflow.execution.contracts.dataflow import ExternalContent
+        if type(reference) is not ExternalContent:
+            if reference.store_id != store_id:
+                raise UnprovenGC('Record material is outside the original artifact store')
+            self.add(reference)
+            return
+        from types import MappingProxyType
+        from demiflow.execution.contracts.dataflow_codec import encode_record_material_reference
+        from demiflow.execution.contracts.record_codec import metadata_bytes
+        from demiflow.execution.contracts.recovery_contract import identity
+        from .owned_content import inspect_external_content
+        self.check()
+        # Only an explicit material sidecar of an actual parent can introduce
+        # this dependency. Its URI never becomes a run-artifact root.
+        if self._active_key is None or store_id != self._active_key[0]:
+            raise UnprovenGC('External material has no original artifact parent')
+        size = 4 * metadata_bytes(reference) + 1024
+        self._reserve_metadata(self._external_contents, size, new_entries=1)
+        key = ('external_content', identity(encode_record_material_reference(reference)))
+        if key not in self._edges.get(self._active_key, ()):
+            self._reserve_metadata(self._edges, 512)
+            self._edges.setdefault(self._active_key, set()).add(key)
+            self._entry_bytes += 512
+        if key in self._external_contents:
+            return
+        if len(self.refs) + len(self._external_contents) + self._reused_members >= self.maximum:
+            raise _TraceBudget('External closure exceeds its original member bound')
+        self.check(reference.size_bytes)
+        with closing(readonly_run_store(self.journal.directory, store_id=store_id, bounds=self.bounds)) as store:
+            version = inspect_external_content(self.journal, reference, store=store,
+                bounds=self.bounds, deadline=self.deadline, check=self.check)
+        fact = MappingProxyType(dict(reference=reference, physical_version=version, role='material'))
+        self._external_contents[key] = fact
+        self._entry_bytes += metadata_bytes(fact) + getsizeof(key)
+        if self._metadata_bytes(self._container_bytes(), 0) > self._metadata_limit:
+            raise _TraceBudget('External closure exceeds its retained metadata workspace')
+
     def record(self, value, store_id):
         from demiflow.execution.contracts.record_codec import record_dependency_refs
         original, materials = record_dependency_refs(value)
@@ -577,9 +621,7 @@ class _Trace:
                 raise UnprovenGC('Legacy queue delivery reference has an unknown shape')
             self.add(legacy)
         for ref in materials:
-            if ref.store_id != store_id:
-                raise UnprovenGC('Record material is outside the original artifact store')
-            self.add(ref)
+            self._material(ref, store_id)
         return bool(materials)
 
     def record_frame(self, value, store_id):
@@ -976,7 +1018,7 @@ class _Trace:
                 return True
         members = proof['member_count'] - 1
         if (proof['max_depth'] > self.bounds.max_depth
-                or len(self.refs) + self._reused_members + members > self.maximum):
+                or len(self.refs) + len(self._external_contents) + self._reused_members + members > self.maximum):
             raise _TraceBudget('Reusable closure exceeds original member/depth bounds')
         size = metadata_bytes(dict(proof)) + 128
         if self._metadata_bytes(self._container_bytes(), 0) + 2 * size > self._metadata_limit:
@@ -1156,9 +1198,7 @@ class _Trace:
                                 self.add(value)
                                 del value
                             for material in materials:
-                                if material.store_id != ref.store_id:
-                                    raise UnprovenGC('Record material is outside the original artifact store')
-                                self.add(material)
+                                self._material(material, ref.store_id)
                             del original, materials, legacy
                     finally:
                         frames.close()
