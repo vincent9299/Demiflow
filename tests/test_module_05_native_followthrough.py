@@ -232,3 +232,21 @@ def test_materialized_declared_count_cannot_silently_truncate_input():
         assert snapshot.immutable_identity['row_count'] == 2
     finally:
         handle.release()
+
+
+def test_csv_native_batch_changes_preserve_source_positions(tmp_path):
+    path = tmp_path / 'many-batches.csv'
+    path.write_text('x,s\n' + ''.join(f'{i},value{i}\n' for i in range(250)))
+    snapshot, split, services = fixture(FileSource('csv', (str(path),),
+        {'read_options': pacsv.ReadOptions(block_size=256)}))
+    reader = source.open_source_reader(snapshot, split, cursor=None, services=services)
+    try:
+        records = collect(reader)
+    finally:
+        reader.close()
+    assert len({id(row.inline.block.owner) for row in records}) > 2
+    assert [dict(row.inline) for row in records] == [{'x': i, 's': f'value{i}'} for i in range(250)]
+    assert [row.source_position['record_index'] for row in records] == list(range(250))
+    assert [row.sequence for row in records] == list(range(250))
+    assert all(row.record_id == identity([snapshot.source_id, split.split_id, thaw_json(row.source_position)])
+               for row in records)
