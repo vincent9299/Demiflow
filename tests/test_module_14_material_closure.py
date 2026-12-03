@@ -294,15 +294,17 @@ def test_original_finite_saver_descriptor_follows_only_its_verified_record_index
 
 
 @pytest.mark.parametrize('media', ['application/x-demiflow-record-v1', 'application/x-demiflow-record-v3'])
-def test_original_single_record_media_projects_only_closed_envelope_material(tmp_path, media):
+@pytest.mark.parametrize('encoding', ['document', 'frame'])
+def test_original_single_record_media_projects_only_closed_envelope_material(tmp_path, media, encoding):
     from dataclasses import replace
-    from demiflow.execution.contracts.record_codec import encode_record
+    from demiflow.execution.contracts.record_codec import encode_document, encode_record
     from test_runtime_v3_x import make_record
     with store_fixture(tmp_path) as (run, store, _):
         material = put(store, b'original single record material')
         business = put(store, b'ordinary single record value')
         row = replace(make_record({'business': asdict(business)}), material_refs=(material,))
-        root = put(store, encode_record(row, store._bounds), media)
+        encoder = encode_document if encoding == 'document' else encode_record
+        root = put(store, encoder(row, store._bounds), media)
         assert _Trace(run.journal, store._bounds, typed_roots=True).walk(roots=(root,)) == {
             (ref.store_id, ref.digest) for ref in (root, material)}
         store.close()
