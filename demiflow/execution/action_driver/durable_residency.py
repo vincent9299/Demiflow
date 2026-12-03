@@ -28,8 +28,8 @@ class DurableResidency:
         self.groups = tuple(group for group, _ in phases)
         self.partition_groups = tuple(parts for _, parts in phases)
         self.all_partitions = {p for s in physical.stages for p in s.partitions}
-        self.schema = (PARTITION_SCHEMA if any(len(s.partitions) > s.replica_target
-                       for s in physical.stages) else SCHEMA)
+        self.schema = (PARTITION_SCHEMA if any(set(parts) != {
+            part for sid in group for part in members[sid]} for group, parts in phases) else SCHEMA)
         if prior is not None:
             if prior['schema'] != self.schema:
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'cannot reinterpret finite phase history as parked streaming')
@@ -73,14 +73,18 @@ class DurableResidency:
     def _parked_work_ready(self, partitions):
         return self._exchange.parked_work_ready(partitions, self._physical.exchanges)
 
-    def launched(self, endpoints, by_partition):
+    def launched(self, endpoints, by_partition, *, active_work_assignments):
         assignments = []
         for endpoint in endpoints.values():
-            partitions = {partition for partition, owner in by_partition.items() if owner is endpoint}
-            if partitions:
-                if endpoint._work_binding is None:
-                    raise DataflowError('FENCED', 'Parked inputs require their actual current work')
-                assignments.append((endpoint, partitions))
+            binding = endpoint._work_binding
+            if binding is None or binding[0] not in active_work_assignments:
+                continue
+            work, owner = active_work_assignments[binding[0]]
+            if (not endpoint._work_started or work.work_id != binding[0]
+                    or owner != (endpoint._allocation_id, endpoint._boot_id, binding[1])
+                    or by_partition.get(work.partition_id) is not endpoint):
+                raise DataflowError('FENCED', 'Parked inputs require their actual started work and epoch')
+            assignments.append((endpoint, {work.partition_id}))
         yield from self._exchange.launch_parked(assignments, by_partition, self._physical.exchanges)
         active_sources = any(set(s.occurrences) & self._sources
                              for s in self._physical.stages if s.stage_id in self.groups[self.active_index])

@@ -216,8 +216,7 @@ def project_candidate(coordinator, pending, *, store):
     completed = dict(inherited)
     completion_refs = {key: cut.handoff_completions[key] for key in inherited}
     for key, ref in completion_refs.items():
-        if ref not in pending.owned_refs:
-            pending.owned_refs[ref] = coordinator._store.retain_closure(ref, owner=cut.cut_id)
+        coordinator._retain_pending_root(pending, ref)
     for work_id, original in cut.handoff_completions.items():
         if work_id in inherited:
             continue
@@ -242,8 +241,7 @@ def project_candidate(coordinator, pending, *, store):
         else:
             raw = encode_wire(value, type_name='WorkCompletion', bounds=bounds)
             ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=WORK_COMPLETION_MEDIA)
-        if ref not in pending.owned_refs:
-            pending.owned_refs[ref] = coordinator._store.retain_closure(ref, owner=cut.cut_id)
+        coordinator._retain_pending_root(pending, ref)
         completed[work_id], completion_refs[work_id] = value, ref
     # Source capture may finish a real ready block or materialize its building
     # tail after begin froze the global context. Those values grant no work:

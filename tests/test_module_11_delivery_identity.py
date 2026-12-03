@@ -1,0 +1,335 @@
+"""Exchange tests use sealed membership, real artifact ownership and original work IDs."""
+from copy import deepcopy
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+
+from demiflow.execution.contracts.dataflow import (
+    CutContribution, CutRequest, PartitionWork, RecoveryImage, TransferBlock, RECOVERY_IMAGE_SCHEMA,
+)
+from demiflow.execution.contracts.dataflow_codec import compute_participant_id, compute_whole_work_id
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.recovery_contract import identity
+from demiflow.execution.contracts.transport import transfer_document, transfer_from_document
+from demiflow.execution.exchange.deliveries import DeliveryExchange
+from test_runtime_v3_artifact_accounting import store_fixture
+from test_whole_channel_completion import _channel, _physical
+
+
+class Endpoint:
+    def __init__(self, partition):
+        self.partition = partition
+        self._work_started = True
+        self.logical_worker_identity = (('allocation-' + partition, 'boot-' + partition),
+            (compute_whole_work_id('action', 1, 'stage-' + partition, partition), 1))
+        self.sent = []
+        self.fail = None
+
+    def send_business(self, command):
+        if command['kind'] == self.fail:
+            self.fail = None
+            raise ConnectionError('unknown send outcome')
+        self.sent.append(command)
+
+
+@pytest.fixture
+def original(tmp_path):
+    with store_fixture(tmp_path) as (_, store, _):
+        spec = _channel('channel', 'p', 'c')
+        physical = _physical(store, (), spec)
+        exchange = DeliveryExchange(bounds=store._bounds, physical=physical, store=store)
+        producer, consumer = Endpoint('p'), Endpoint('c')
+        yield exchange, spec, store, producer, consumer
+
+
+def payload_for(store, spec, name='one', sequence=0):
+    from demiflow.execution.contracts.record_codec import encode_frame, RECORD_FRAMES_MEDIA_TYPE
+    from test_runtime_v3_x import make_record
+    row = make_record({'value': name}, sequence=sequence)
+    raw = encode_frame(row, store._bounds)
+    ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=RECORD_FRAMES_MEDIA_TYPE)
+    key = identity(['module11-delivery', name])
+    block = TransferBlock('demiflow.transfer_block.v1', key, 1, row.encoded_bytes, ref, None)
+    return dict(delivery_id=key, producer_partition='p', target_partition='c', edge_id=spec.edge_id,
+                route_epoch=spec.route_epoch, first_route_sequence=sequence, last_route_sequence=sequence,
+                block=transfer_document(block))
+
+
+def route(original, payload, *, parking=False, target=True):
+    exchange, spec, store, producer, consumer = original
+    return exchange.route(payload, spec, producer, {'c': consumer} if target else {},
+                          parking=parking, bounds=store._bounds)
+
+
+def ack(original, key):
+    exchange, _, _, _, consumer = original
+    work, epoch = consumer.logical_worker_identity[1]
+    return exchange.acknowledge(key, consumer, work_id=work, assignment_epoch=epoch,
+        producer_partition='p', consumed_rows=1, admitted=True, released=True)
+
+
+def test_same_descriptor_retransmits_once_and_changed_content_or_work_is_fenced(original):
+    exchange, spec, store, producer, consumer = original
+    payload = payload_for(store, spec)
+    route(original, payload)
+    route(original, deepcopy(payload))
+    assert len(consumer.sent) == 1 and len(exchange._inflight) == 1
+    changed = deepcopy(payload)
+    changed['block']['encoded_bytes'] += 1
+    with pytest.raises(DataflowError, match='descriptor'):
+        route(original, changed)
+    assert ack(original, payload['delivery_id']) is None
+    assert ack(original, payload['delivery_id']) is None
+    route(original, deepcopy(payload))
+    assert exchange.snapshot_acks() == (1, {spec.edge_id: 1})
+    assert len(consumer.sent) == len(producer.sent) == 1
+    producer.logical_worker_identity = (producer.logical_worker_identity[0], (identity('new-work'), 2))
+    with pytest.raises(DataflowError, match='descriptor'):
+        route(original, payload)
+
+
+def test_failed_credit_notification_retries_without_recounting_consumption(original):
+    exchange, spec, store, producer, _ = original
+    payload = payload_for(store, spec)
+    route(original, payload)
+    producer.fail = 'ack'
+    with pytest.raises(ConnectionError):
+        ack(original, payload['delivery_id'])
+    assert payload['delivery_id'] in exchange._inflight
+    assert exchange.snapshot_acks()[0] == 1
+    ack(original, payload['delivery_id'])
+    assert payload['delivery_id'] not in exchange._inflight
+    assert exchange.snapshot_acks()[0] == len(producer.sent) == 1
+
+
+def test_park_retain_failure_has_no_half_registered_delivery(original, monkeypatch):
+    exchange, spec, store, _, _ = original
+    payload = payload_for(store, spec)
+    real_retain = store.retain
+    monkeypatch.setattr(store, 'retain', lambda *args, **kwargs: (_ for _ in ()).throw(OSError('retain failed')))
+    with pytest.raises(OSError):
+        route(original, payload, parking=True, target=False)
+    assert not exchange._parked and not exchange._inflight and not exchange._target_last
+    monkeypatch.setattr(store, 'retain', real_retain)
+    route(original, payload, parking=True, target=False)
+    assert exchange._inflight[payload['delivery_id']].producer_identity == original[3].logical_worker_identity
+    route(original, payload, parking=True, target=False)
+    assert len(exchange.parked_snapshot()) == 1
+
+
+def test_park_proof_validates_every_item_before_changing_any_fact(original):
+    exchange, spec, store, _, _ = original
+    first, second = payload_for(store, spec), payload_for(store, spec, 'two', 1)
+    for payload in (first, second):
+        route(original, payload, parking=True, target=False)
+    before = exchange.parked_snapshot()
+    with pytest.raises(DataflowError, match='snapshot'):
+        exchange.prove_parked(identity('cut'), 'p', {'durable_deliveries': {first['delivery_id']: first}})
+    assert exchange.parked_snapshot() == before
+    assert set(exchange._inflight) == set(before)
+
+
+def test_credit_notification_keeps_cut_evidence_and_never_targets_a_rebound_work(original):
+    exchange, spec, store, producer, consumer = original
+    payload = payload_for(store, spec)
+    route(original, payload, parking=True, target=False)
+    list(exchange.redeliver_parked({'c': consumer}))
+    ack(original, payload['delivery_id'])
+    saved = exchange.parked_snapshot()
+    assert saved[payload['delivery_id']]['consumed']
+    assert payload['delivery_id'] in exchange._credited
+    # Even after forgetting only the successful notification, a new epoch
+    # cannot acquire the old lease just because it has the same partition.
+    exchange._credited.clear()
+    producer.logical_worker_identity = (producer.logical_worker_identity[0], (identity('next-work'), 2))
+    before = list(producer.sent)
+    exchange.return_parked_credit(producer, ('p',))
+    assert producer.sent == before and exchange.parked_snapshot() == saved
+
+
+def test_restore_validates_all_channel_facts_before_installing_parked_refs(original):
+    exchange, spec, store, _, _ = original
+    payload = payload_for(store, spec)
+    route(original, payload, parking=True, target=False)
+    exchange.prove_parked(identity('cut'), 'p', {'durable_deliveries': {payload['delivery_id']: payload}})
+    target = DeliveryExchange(bounds=store._bounds, physical=exchange._physical, store=store)
+    prior = dict(deliveries=exchange.parked_snapshot(), edge_eoi=[[spec.edge_id, 'wrong']], satisfied_inputs=[])
+    with pytest.raises(DataflowError):
+        target.restore_parked_channels(prior)
+    assert not target._parked and not target.edge_eoi
+    prior['edge_eoi'] = [[spec.edge_id, 'p']]
+    target.restore_parked_channels(prior)
+    assert target.parked_snapshot() == prior['deliveries'] and not target._inflight
+
+
+def confirmed_image(original, cut_id, root):
+    exchange = original[0]
+    works, owners, contributions = {}, {}, []
+    for endpoint in original[3:]:
+        partition = endpoint.partition
+        work_id, epoch = endpoint.logical_worker_identity[1]
+        work = PartitionWork('demiflow.partition_work.v1', work_id, 'stage-' + partition, partition, (), ())
+        works[work_id] = work
+        allocation, boot = endpoint.logical_worker_identity[0]
+        owners[work_id] = allocation, boot, epoch
+        contributions.append(CutContribution(cut_id, compute_participant_id(work.stage_id, partition), boot,
+            (), {}, {}, (), (), {}, False, schema='demiflow.dataflow_cut_contribution.v4', work_id=work_id,
+            allocation_id=allocation, assignment_epoch=epoch))
+    cut = CutRequest(cut_id, 1, exchange._physical.plan_revision, original[1].route_epoch,
+        tuple(item.participant_id for item in contributions), False, schema='demiflow.dataflow_cut_request.v4',
+        work_specs=works, work_assignments=owners, chunk_frontiers={}, handoff_completions={})
+    return RecoveryImage(identity('confirmed'), cut, tuple(contributions), {}, (),
+        schema=RECOVERY_IMAGE_SCHEMA, resume_work_ids=tuple(sorted(works)), material_roots=(root,))
+
+
+def test_only_confirmed_image_retires_park_after_real_store_release(original, monkeypatch):
+    exchange, spec, store, _, _ = original
+    payload = payload_for(store, spec)
+    key, cut = payload['delivery_id'], identity('cut')
+    route(original, payload, parking=True)
+    exchange.prove_parked(cut, 'p', {'durable_deliveries': {key: payload}})
+    ack(original, key)
+    exchange.prove_parked(cut, 'c', {'consumed_deliveries': {key: spec.channel_id}})
+    root = transfer_from_document(payload['block']).artifact
+    image = confirmed_image(original, cut, root)
+    before = exchange.parked_snapshot()
+    release = store.release
+    monkeypatch.setattr(store, 'release', lambda *args, **kwargs: (_ for _ in ()).throw(OSError('release failed')))
+    with pytest.raises(OSError):
+        exchange.committed_parked(image)
+    assert exchange.parked_snapshot() == before and key in exchange._credited
+    monkeypatch.setattr(store, 'release', release)
+    exchange.committed_parked(image)
+    exchange.committed_parked(image)
+    assert not exchange._parked and not exchange._credited
+
+
+def test_unconfirmed_or_unrelated_image_cannot_drop_parked_owner(original):
+    exchange, spec, store, _, _ = original
+    payload = payload_for(store, spec)
+    route(original, payload, parking=True)
+    ack(original, payload['delivery_id'])
+    root = transfer_from_document(payload['block']).artifact
+    image = confirmed_image(original, identity('other-cut'), root)
+    before = exchange.parked_snapshot()
+    exchange.committed_parked(image)
+    assert exchange.parked_snapshot() == before
+
+
+def test_publication_counter_cannot_create_negative_consumption(original):
+    exchange = original[0]
+    for value in (-1, True, 1):
+        with pytest.raises(DataflowError):
+            exchange.published(value)
+    assert exchange.snapshot_acks() == (0, {})
+
+
+def test_peer_credit_reader_release_and_actual_producer_release_remain_distinct(original):
+    import gc
+    from demiflow.execution.exchange.dataflow_transport import PeerBuffers, read_peer
+    from test_d11_transports import endpoint, record
+
+    old, spec, store, producer, consumer = original
+    spec = replace(spec, mode='memory_incremental', storage_bytes=0)
+    physical = replace(old._physical, exchanges=(spec,))
+    exchange = DeliveryExchange(bounds=store._bounds, physical=physical, store=store)
+    a = PeerBuffers(bounds=store._bounds, endpoint=endpoint('identity-a'), serve=False)
+    b = PeerBuffers(bounds=store._bounds, endpoint=endpoint('identity-b'), serve=False)
+    a.bind_peer(b.endpoint, shared_allowed=True)
+    b.bind_peer(a.endpoint, shared_allowed=True)
+    producer._transport_endpoint = a.endpoint
+    value = record({'value': 1})
+    locator = a.put((value,), format='records', row_count=1, encoded_bytes=value.encoded_bytes,
+                    carriers=('local_channel',), deadline_ms=500)
+    key = identity('real-peer-delivery')
+    block = TransferBlock('demiflow.transfer_block.v1', key, 1, value.encoded_bytes, None, locator)
+    payload = dict(delivery_id=key, producer_partition='p', target_partition='c', edge_id=spec.edge_id,
+                   route_epoch=spec.route_epoch, first_route_sequence=0, last_route_sequence=0,
+                   block=transfer_document(block))
+    case = exchange, spec, store, producer, consumer
+    try:
+        route(case, payload)
+        work, epoch = consumer.logical_worker_identity[1]
+        exchange.acknowledge(key, consumer, work_id=work, assignment_epoch=epoch, producer_partition='p',
+                             consumed_rows=0, admitted=True, released=False)
+        assert producer.sent[-1]['phase'] == 'input_admitted'
+        assert not exchange.can_cut() and a.retained_bytes > 0
+        borrowed = read_peer(locator, bounds=store._bounds, receiver=b.endpoint, transport=b,
+                             deadline_ms=500, on_released=lambda: ack(case, key))
+        borrowed.close()
+        gc.collect()
+        assert b.drain_releases() == 1 and producer.sent[-1]['phase'] == 'release_body'
+        assert not exchange.can_cut() and a.retained_bytes > 0
+        a.release(locator['key'])
+        old_work, old_epoch = producer.logical_worker_identity[1]
+        producer.logical_worker_identity = (producer.logical_worker_identity[0], (identity('new-work'), 2))
+        with pytest.raises(DataflowError):
+            exchange.confirm_release(key, producer, work_id=identity('new-work'), assignment_epoch=2,
+                                      producer_partition='p')
+        exchange.confirm_release(key, producer, work_id=old_work, assignment_epoch=old_epoch,
+                                  producer_partition='p')
+        assert exchange.can_cut() and exchange.snapshot_acks()[0] == 1
+    finally:
+        a.close(cancelled=True)
+        b.close(cancelled=True)
+
+
+def test_deferred_eoi_keeps_the_original_receiver_work_snapshot(original):
+    exchange, spec, store, _, consumer = original
+    payload = payload_for(store, spec)
+    route(original, payload)
+    eoi = dict(scope='edge', edge_id=spec.edge_id, producer_partition='p', target_partition='c',
+               route_epoch=spec.route_epoch, last_route_sequence=0)
+    assert tuple(exchange.relay_edge_eoi(eoi, spec, {'c': consumer}, parking=False)) == ()
+    original_work, epoch = consumer.logical_worker_identity[1]
+    consumer.logical_worker_identity = (consumer.logical_worker_identity[0], (identity('new-consumer-work'), 2))
+    exchange.acknowledge(payload['delivery_id'], consumer, work_id=original_work, assignment_epoch=epoch,
+        producer_partition='p', consumed_rows=1, admitted=True, released=True)
+    assert consumer.sent[-1]['kind'] == 'edge_eoi'
+    assert (consumer.sent[-1]['work_id'], consumer.sent[-1]['assignment_epoch']) == (original_work, epoch)
+
+
+def test_frontier_uses_frozen_whole_work_and_rejects_wrong_direction_before_mutation(original):
+    exchange, spec, store, producer, consumer = original
+    exchange._admission_plan = exchange._physical.plan_id, 'action'
+    payload = payload_for(store, spec)
+    route(original, payload, parking=True, target=False)
+    cut = identity('candidate-cut')
+    before = exchange.parked_snapshot()
+    state = {'durable_deliveries': {payload['delivery_id']: payload}, 'closed_inputs': [spec.edge_id]}
+    work, epoch = producer.logical_worker_identity[1]
+    with pytest.raises(DataflowError, match='direction'):
+        exchange.prove_frontier(cut, 'p', state, work_id=work, assignment_epoch=epoch)
+    assert exchange.parked_snapshot() == before
+    state['closed_inputs'] = []
+    with pytest.raises(DataflowError, match='another action'):
+        exchange.prove_frontier(cut, 'p', state, work_id=identity('foreign-work'), assignment_epoch=epoch)
+    assert exchange.parked_snapshot() == before
+    exchange.prove_frontier(cut, 'p', state, work_id=work, assignment_epoch=epoch)
+    assert exchange.parked_snapshot()[payload['delivery_id']]['producer_cut'] == cut
+    assert len(exchange._parked) == 1  # A tentative frontier is never a publication ACK.
+    work, epoch = consumer.logical_worker_identity[1]
+    exchange.prove_frontier(cut, 'c', {'finished_ports': [spec.edge_id]},
+                            work_id=work, assignment_epoch=epoch)
+    assert (spec.edge_id, 'c') in exchange._finished_input_ports
+
+
+def test_control_facts_share_one_metadata_limit_and_never_install_a_partial_proof(original):
+    exchange, spec, store, _, consumer = original
+    payload = payload_for(store, spec)
+    route(original, payload, parking=True, target=False)
+    before = exchange.parked_snapshot()
+    exchange._bounds = replace(exchange._bounds, max_state_bytes=exchange._control_metadata())
+    with pytest.raises(DataflowError, match='state window'):
+        exchange.record_input_satisfied(spec.edge_id, 'c')
+    assert not exchange._satisfied_consumers
+    with pytest.raises(DataflowError, match='consumer'):
+        exchange.record_input_satisfied(spec.edge_id, 'foreign')
+    work, epoch = consumer.logical_worker_identity[1]
+    with pytest.raises(DataflowError, match='state window'):
+        exchange.prove_frontier(identity('candidate'), 'c',
+            {'consumed_deliveries': [payload['delivery_id']], 'finished_ports': [spec.edge_id]},
+            work_id=work, assignment_epoch=epoch)
+    assert exchange.parked_snapshot() == before
+    assert not exchange._finished_input_ports and payload['delivery_id'] in exchange._inflight

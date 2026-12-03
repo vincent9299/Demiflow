@@ -909,13 +909,14 @@ def _wire_fields(type_name, payload, *, wire_schema=None):
         return tuple((name, overrides.get(name, spec)) for name, spec in original)
     if type_name == "TerminalResult" and "write_receipts" in payload:
         return (*original, ("write_receipts", _JMM))
-    if type_name == 'WorkerAssignment' and payload.get('schema') in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9'):
+    if type_name == 'WorkerAssignment' and payload.get('schema') in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'):
         fields = (('schema', ('lit', payload['schema'])), *original[1:],
-                ('model_bindings', _OJM), ('exchange_shared_min_bytes', _i(1, maximum=CONTROL_INT_MAX)), ('chunk_policies', ('dtomap', 'ChunkPolicy') if payload['schema'] == 'demiflow.dataflow_assignment.v9' else _OJM))
+                ('model_bindings', _OJM), ('exchange_shared_min_bytes', _i(1, maximum=CONTROL_INT_MAX)), ('chunk_policies', ('dtomap', 'ChunkPolicy') if payload['schema'] in ('demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10') else _OJM))
         return fields + ((('diagnostics', _J), ('diagnostic_buffer_bytes', _i(maximum=CONTROL_INT_MAX)))
-                         if payload['schema'] in ('demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9') else ()) + (
-                             (('capture_cohort', _STRS),) if payload['schema'] in ('demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9') else ()) + (
-                             (('track_input_progress', _B),) if payload['schema'] in ('demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9') else ())
+                         if payload['schema'] in ('demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10') else ()) + (
+                             (('capture_cohort', _STRS),) if payload['schema'] in ('demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10') else ()) + (
+                             (('track_input_progress', _B),) if payload['schema'] in ('demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10') else ()) + (
+                             (('request_bindings', _dto('RequestBindings')),) if payload['schema'] == 'demiflow.dataflow_assignment.v10' else ())
     if type_name == 'ResidencyPlan' and (payload.get('execution_progress') or payload.get('execution_group_progress')):
         return (*original, ('execution_progress', _JMM), ('execution_group_progress', _JMM))
     if type_name == 'PhysicalDataflow' and payload.get('schema') in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8'):
@@ -974,6 +975,8 @@ def _wire_fields(type_name, payload, *, wire_schema=None):
 
 
 def _frame_schema(type_name, payload):
+    if type_name == 'WorkerAssignment' and payload.get('schema') == 'demiflow.dataflow_assignment.v10':
+        return 'demiflow.runtime_wire.v7'
     if type_name in _SHARE_WIRE_TYPES:
         return "demiflow.runtime_wire.v6"
     if type_name == 'NativeJournalCommand' and payload.get('reservation') is not None:
@@ -1012,7 +1015,7 @@ def _frame_schema(type_name, payload):
     if type_name == "RunResult" or type_name == "TerminalResult" and "write_receipts" in payload:
         return "demiflow.runtime_wire.v5"
     if type_name in {'TransportEndpoint', 'TransferBlock'} or (type_name == 'WorkerAssignment'
-            and payload.get('schema') in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9')):
+            and payload.get('schema') in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10')):
         return 'demiflow.runtime_wire.v5'
     if (type_name == 'ResidencyPlan' and (payload.get('execution_progress') or payload.get('execution_group_progress'))
             or type_name == 'PhysicalDataflow' and payload.get('schema') in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6')):
@@ -1112,23 +1115,25 @@ def _cross_transferblock(payload):
 
 
 def _cross_transport_assignment(payload):
+    if payload.get('schema') == 'demiflow.dataflow_assignment.v10':
+        _check_request_declaration_budget(payload['request_bindings'], payload['bounds']['max_nodes'])
     if payload.get('native_limits') is not None:
         from .dataflow import _validate_native_limits
         _validate_native_limits(payload['native_limits'])
-    if payload.get('schema') != 'demiflow.dataflow_assignment.v9' and any(
+    if payload.get('schema') not in ('demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10') and any(
             item.get('chunk_domain_id') is not None for item in (*payload['inputs'], *payload['outputs'])):
         raise _err('Chunk exchange assignment requires the complete D14 activation protocol')
-    if payload.get('schema') in ('demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9'):
+    if payload.get('schema') in ('demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'):
         cohort = payload['capture_cohort']
         if cohort != sorted(set(cohort)) or len(cohort) > payload['bounds']['max_partitions']:
             raise _err('capture cohort must be bounded unique canonical partitions')
-    if payload.get('schema') in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9'):
+    if payload.get('schema') in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'):
         from .dataflow import _int
         _int(payload['exchange_shared_min_bytes'], 'WorkerAssignment.exchange_shared_min_bytes',
              minimum=1, maximum=2**63 - 1)
-        if payload['chunk_policies'] and payload['schema'] != 'demiflow.dataflow_assignment.v9':
+        if payload['chunk_policies'] and payload['schema'] not in ('demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'):
             raise _err('nonempty assignment chunk policies require explicit assignment v9')
-        if payload['schema'] in ('demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9'):
+        if payload['schema'] in ('demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'):
             from .diagnostics import diagnostic_selection
             try:
                 value = payload['diagnostics']
@@ -1482,7 +1487,8 @@ def _cross_request_bindings(payload):
 def _check_request_declaration_budget(payload, bounds):
     count = len(payload['policies']) + len(payload['resources'])
     count += sum(len(policy['quotas']) for policy in payload['policies'].values())
-    if count > bounds.max_nodes:
+    maximum = bounds if type(bounds) is int else bounds.max_nodes
+    if count > maximum:
         raise _budget_err('Request declarations exceed their control bound')
 
 
@@ -1611,113 +1617,219 @@ def _construct_payload(payload, type_name):
     return cls(**kwargs)
 
 
-def _project_field(value, spec):
-    kind = spec[0]
-    if kind in ('opt_secret', 'request_proxy'):
-        from demiflow.secrets import Secret
-        return {'secret_env': value.env} if type(value) is Secret else value
-    if kind == 'share_dtomap':
-        return {key: _project_payload(item, spec[1]) for key, item in value.items()}
-    if kind == 'share_pairs':
-        return None if value is None else [list(item) for item in value]
-    if kind in ('share_membership', 'share_adaptive', 'share_strmap'):
-        return _thaw_json(value)
-    if kind == 'request_origins':
-        return list(value)
-    if kind == 'union':
-        name = type(value).__name__
-        if name not in spec[1] or type(value) is not _WIRE_TYPES[name][0]:
-            raise _err('Typed union requires an exact frozen DTO')
-        return {'type': name, 'payload': _project_payload(value, name)}
-    if kind == 'unions':
-        return [_project_field(item, ('union', spec[1])) for item in value]
-    if kind == 'unionmap':
-        return {key: _project_field(item, ('union', spec[1])) for key, item in value.items()}
-    if kind in ('position', 'share_holder', 'share_idents'):
-        return list(value)
-    if kind == 'chunkchannels':
-        return {key: {name: _project_field(item[name], field) for name, field in _CHUNK_CHANNEL_FIELDS}
-                for key, item in value.items()}
-    if kind == "runref":
-        return {"directory": value.directory, "run_id": value.run_id}
-    if kind == 'dtomap':
-        return {key: _project_payload(item, spec[1]) for key, item in value.items()}
-    if kind in ("json", "jmap", "opt_jmap", "opt_row"):
-        return _thaw_json(value)
-    if kind == "ref":
-        return _project_payload(value, "ArtifactRef")
-    if kind == "opt_ref":
-        return None if value is None else _project_payload(value, "ArtifactRef")
-    if kind == "refs":
-        return [_project_payload(v, "ArtifactRef") for v in value]
-    if kind == "dto":
-        return _project_payload(value, spec[1])
-    if kind == "opt_dto":
-        return None if value is None else _project_payload(value, spec[1])
-    if kind == "dtos":
-        return [_project_payload(v, spec[1]) for v in value]
-    if kind == "profile":
-        return value.to_dict()
-    if kind == "profiles":
-        return [p.to_dict() for p in value]
-    if kind == "opt_writeresult":
+class _Projection:
+    """Two passes over exact passive values: admit, then allocate the projection."""
+    def __init__(self, bounds, *, emit):
+        self.bounds, self.emit = bounds, emit
+        self.nodes = self.size = self.legacy = 0
+
+    def add(self, size, legacy=0):
+        self.size += size
+        self.legacy += legacy
+        if max(self.size, self.legacy) > self.bounds.max_control_bytes:
+            raise _budget_err('wire projection exceeds control byte budget')
+
+    def text(self, value):
+        if type(value) is not str:
+            raise _err('wire projection keys must be strings')
+        if len(value) + 2 + self.size > self.bounds.max_control_bytes:
+            raise _budget_err('wire projection exceeds control byte budget')
+        width = len(value) if value.isascii() else 0
+        if not value.isascii():
+            for char in value:
+                code = ord(char)
+                if 0xD800 <= code <= 0xDFFF:
+                    raise _err('Wire text contains an invalid Unicode scalar')
+                width += 1 if code < 128 else 2 if code < 2048 else 3 if code < 65536 else 4
+                if width + 2 + self.size > self.bounds.max_control_bytes:
+                    raise _budget_err('wire projection exceeds control byte budget')
+        self.add(width + 2)
+        for match in _JSON_ESCAPES.finditer(value):
+            self.add(1 if match.group() in '\"\\\b\f\n\r\t' else 5)
+        return width
+
+    def node(self, depth, count=None):
+        self.nodes += 1
+        if self.nodes + (count or 0) > _WIRE_MAX_NODES:
+            raise _budget_err('wire projection exceeds node budget')
+        # The enclosing frame is depth 0; the projected payload is depth 1.
+        if depth - 1 > self.bounds.max_depth or count is not None and depth + 1 > self.bounds.max_depth:
+            raise _budget_err('wire projection exceeds depth budget')
+
+    def mapping(self, count, items, project, depth):
+        self.node(depth, count)
+        self.add(2 + max(0, count - 1) + count, 2 + 3 * count)
+        result = {} if self.emit else None
+        for key, value in items:
+            width = self.text(key)
+            self.add(0, width + 3)
+            child = project(value, depth + 1)
+            if self.emit:
+                result[key] = child
+        return result
+
+    def sequence(self, value, project, depth):
+        if type(value) not in (tuple, list):
+            raise _err('wire projection requires a builtin sequence')
+        count = len(value)
+        self.node(depth, count)
+        self.add(2 + max(0, count - 1), 2 + count)
+        result = [] if self.emit else None
+        for item in value:
+            child = project(item, depth + 1)
+            if self.emit:
+                result.append(child)
+        return result
+
+    def plain_map(self, value, project, depth):
+        from demiflow.resources.contracts import _plain_mapping
+        mapping = _plain_mapping(value)
+        if mapping is None:
+            raise _err('wire projection requires a builtin mapping backing')
+        return self.mapping(len(mapping), mapping.items(), project, depth)
+
+    def json(self, value, depth):
+        from types import MappingProxyType
+        kind = type(value)
+        if kind in (dict, MappingProxyType):
+            return self.plain_map(value, self.json, depth)
+        if kind in (tuple, list):
+            return self.sequence(value, self.json, depth)
+        self.node(depth)
+        if kind is str:
+            width = self.text(value)
+            self.add(0, width + 2)
+        elif value is None or kind is bool:
+            self.add(4 if value is None or value is True else 5, 5)
+        elif kind is int:
+            if value.bit_length() > 4 * (self.bounds.max_control_bytes - self.size):
+                raise _budget_err('Wire integer exceeds projection budget')
+            try:
+                width = len(str(value))
+            except ValueError as exc:
+                raise _budget_err('Wire integer exceeds decimal conversion bound') from exc
+            self.add(width, 32)
+        elif kind is float:
+            if not math.isfinite(value):
+                raise _err('wire projection must contain finite Json')
+            self.add(len(repr(value)), 32)
+        else:
+            raise _err('wire projection requires exact passive values')
+        return value if self.emit else None
+
+    def fixed(self, fields, depth, *, wire_schema=None):
+        return self.mapping(len(fields), fields,
+            lambda pair, d: self.field(pair[0], pair[1], d, wire_schema=wire_schema), depth)
+
+    def field(self, value, spec, depth, *, wire_schema=None):
+        kind = spec[0]
+        dto = lambda item, d: self.payload(item, spec[1], d, wire_schema=wire_schema)
+        artifact = lambda item, d: self.payload(item, 'ArtifactRef', d, wire_schema=wire_schema)
+        union = lambda item, d: self.field(item, ('union', spec[1]), d, wire_schema=wire_schema)
         if value is None:
-            return None
-        return {
-            "written_rows": value.written_rows,
-            "failed_rows": value.failed_rows,
-            "blocks_written": value.blocks_written,
-            "target": value.target,
-            "metadata": _thaw_json(value.metadata),
-        }
-    if kind == "opt_reservation":
-        if value is None:
-            return None
-        return [value[0], {k: list(v) for k, v in value[1].items()}]
-    if kind == "refmap":
-        return {k: _project_payload(v, "ArtifactRef") for k, v in value.items()}
-    if kind == "jmapmap":
-        return {k: _thaw_json(v) for k, v in value.items()}
-    if kind in ("imap", "fmap", "share_imap"):
-        return dict(value)
-    if kind in ("strs", "texts"):
-        return list(value)
-    if kind == "strs_nested":
-        return [list(group) for group in value]
-    return value
+            return self.json(None, depth)
+        if kind in ('opt_secret', 'request_proxy'):
+            from demiflow.secrets import Secret
+            if type(value) is Secret:
+                return self.fixed((('secret_env', (value.env, _J)),), depth)
+        if kind == 'union':
+            name = type(value).__name__
+            if name not in spec[1] or type(value) is not _WIRE_TYPES[name][0]:
+                raise _err('Typed union requires an exact frozen DTO')
+            return self.fixed((('type', (name, _J)), ('payload', (value, _dto(name)))), depth,
+                              wire_schema=wire_schema)
+        if kind == 'unions':
+            return self.sequence(value, union, depth)
+        if kind == 'unionmap':
+            return self.plain_map(value, union, depth)
+        if kind in ('share_dtomap', 'dtomap'):
+            return self.plain_map(value, dto, depth)
+        if kind in ('dto', 'opt_dto'):
+            return dto(value, depth)
+        if kind == 'dtos':
+            return self.sequence(value, dto, depth)
+        if kind in ('ref', 'opt_ref'):
+            return artifact(value, depth)
+        if kind == 'refs':
+            return self.sequence(value, artifact, depth)
+        if kind == 'refmap':
+            return self.plain_map(value, artifact, depth)
+        if kind == 'chunkchannels':
+            from demiflow.resources.contracts import _plain_mapping
+            def channel(item, d):
+                mapping = _plain_mapping(item)
+                if (mapping is None or len(mapping) != len(_CHUNK_CHANNEL_FIELDS)
+                        or set(mapping) != {name for name, _ in _CHUNK_CHANNEL_FIELDS}):
+                    raise _err('Chunk channel requires its exact passive fields')
+                return self.fixed(tuple((name, (mapping[name], field)) for name, field in _CHUNK_CHANNEL_FIELDS),
+                                  d, wire_schema=wire_schema)
+            return self.plain_map(value, channel, depth)
+        if kind == 'runref':
+            if type(value) is not RunRef:
+                raise _err('Run reference requires the original passive RunRef')
+            return self.fixed((('directory', (value.directory, _J)), ('run_id', (value.run_id, _J))), depth)
+        if kind == 'profile':
+            if type(value) is not ResourceProfile:
+                raise _err('Resource profile requires an exact passive ResourceProfile')
+            fields = tuple((name, (getattr(value, name), _J))
+                           for name in ('requests', 'limits', 'requirements') if getattr(value, name) is not None)
+            return self.fixed(fields, depth)
+        if kind == 'profiles':
+            return self.sequence(value, lambda item, d: self.field(item, _P, d), depth)
+        if kind == 'opt_writeresult':
+            if type(value) is not WriteResult:
+                raise _err('Write result requires an exact passive WriteResult')
+            return self.fixed(tuple((name, (getattr(value, name), _J)) for name in
+                ('written_rows', 'failed_rows', 'blocks_written', 'target', 'metadata')), depth)
+        return self.json(value, depth)
+
+    def payload(self, value, type_name, depth, *, wire_schema=None):
+        if type_name not in _WIRE_TYPES or type(value) is not _WIRE_TYPES[type_name][0]:
+            raise _err('Wire projection requires the exact registered frozen DTO')
+        if type_name == 'Record':
+            from .buffer_layout import BufferRowRef
+            if value.material_refs:
+                raise _err('material-bearing Record requires the versioned record document')
+            if type(value.inline) is BufferRowRef:
+                raise _err('native row views require an explicit buffer layout or record document')
+        # Only field-selection facts are read. Never copy an unbounded __dict__.
+        shape = vars(value)
+        if type_name == 'ExchangeSpec':
+            shape = {'distribution': value.distribution}
+            if value.chunk_domain_id is not None:
+                shape['chunk_domain_id'] = value.chunk_domain_id
+        if type_name == 'HostDescriptor':
+            shape = {name: getattr(value, name) for name in ('source_domains', 'online_reclamation_domains')
+                     if value.source_domains or value.online_reclamation_domains}
+            if value.shared_memory:
+                shape['shared_memory'] = True
+        if type_name == 'DomainProof' and not value.online_reclamation:
+            shape = {}
+        fields = _wire_fields(type_name, shape, wire_schema=wire_schema)
+        optional = {'Record': {'schema_ref', 'block_partition'},
+                    'RuntimePolicy': {'max_active_workers', 'native_limits', 'worker_mode'},
+                    'StageSpec': {'kernel_memory_bytes'}, 'WorkerAssignment': {'native_limits'}}.get(type_name, ())
+        selected = tuple((name, (getattr(value, name), spec)) for name, spec in fields
+                         if name not in optional or getattr(value, name) is not None)
+        return self.fixed(selected, depth, wire_schema=wire_schema)
 
 
-def _project_payload(value, type_name):
-    if type_name == "Record" and value.material_refs:
-        raise _err("material-bearing Record requires the versioned record document")
-    if type_name == 'Record':
-        from .buffer_layout import BufferRowRef
-        if type(value.inline) is BufferRowRef:
-            raise _err('native row views require an explicit buffer layout or record document')
-    shape = vars(value)
-    if type_name == 'ExchangeSpec' and value.chunk_domain_id is None:
-        shape = {key: item for key, item in shape.items() if key != 'chunk_domain_id'}
-    if type_name == 'HostDescriptor' and not value.source_domains and not value.online_reclamation_domains:
-        shape = {key: item for key, item in shape.items()
-                 if key not in ('source_domains', 'online_reclamation_domains')}
-    if type_name == 'HostDescriptor' and not value.shared_memory:
-        shape = {key: item for key, item in shape.items() if key != 'shared_memory'}
-    if type_name == 'DomainProof' and not value.online_reclamation:
-        shape = {key: item for key, item in shape.items() if key not in (
-            'online_reclamation', 'reclamation_protocol', 'root_identity', 'capability_digest')}
-    fields = _wire_fields(type_name, shape)
-    payload = {}
-    for name, spec in fields:
-        if type_name == "Record" and name in ("schema_ref", "block_partition") and getattr(value, name) is None:
-            continue
-        if type_name == "RuntimePolicy" and name in ("max_active_workers", "native_limits", "worker_mode") and getattr(value, name) is None:
-            continue
-        if type_name == "StageSpec" and name == "kernel_memory_bytes" and value.kernel_memory_bytes is None:
-            continue
-        if type_name == "WorkerAssignment" and name == "native_limits" and value.native_limits is None:
-            continue
-        payload[name] = _project_field(getattr(value, name), spec)
-    return payload
+def _project_field(value, spec, *, bounds: Bounds, wire_schema=None, _state=None):
+    _check_bounds(bounds)
+    if _state is not None:
+        projector, depth = _state
+        return projector.field(value, spec, depth, wire_schema=wire_schema)
+    _Projection(bounds, emit=False).field(value, spec, 1, wire_schema=wire_schema)
+    return _Projection(bounds, emit=True).field(value, spec, 1, wire_schema=wire_schema)
+
+
+def _project_payload(value, type_name, *, bounds: Bounds, wire_schema=None, _state=None):
+    _check_bounds(bounds)
+    if _state is not None:
+        projector, depth = _state
+        return projector.payload(value, type_name, depth, wire_schema=wire_schema)
+    _Projection(bounds, emit=False).payload(value, type_name, 1, wire_schema=wire_schema)
+    return _Projection(bounds, emit=True).payload(value, type_name, 1, wire_schema=wire_schema)
 
 
 def _walk_budget(value, max_depth, depth=0, state=None):
@@ -1802,7 +1914,7 @@ def validate_dataflow_record(value, *, type_name: str, bounds: Bounds) -> None:
     _check_bounds(bounds)
     cls = _WIRE_TYPES[type_name][0]
     if isinstance(value, cls):
-        payload = _project_payload(value, type_name)
+        payload = _project_payload(value, type_name, bounds=bounds)
     elif type(value) is dict:
         payload = value
         if type_name == "TerminalResult" and "write_receipts" not in payload:
@@ -1822,7 +1934,7 @@ def encode_wire(value: object, *, type_name: str, bounds: Bounds) -> bytes:
     cls = _WIRE_TYPES[type_name][0]
     if not isinstance(value, cls):
         raise _err(type_name + " encode requires the frozen DTO instance")
-    payload = _project_payload(value, type_name)
+    payload = _project_payload(value, type_name, bounds=bounds)
     frame = {"schema": _frame_schema(type_name, payload), "type": type_name, "payload": payload}
     size = _measure_document(frame, bounds)
     _validate_payload(payload, type_name)
@@ -1977,7 +2089,7 @@ def recovery_image_roots(image, *, bounds: Bounds) -> tuple[tuple[ArtifactRef, .
     from .chunk_checkpoint import IMAGE_SCHEMA
     _check_bounds(bounds)
     if type(image) is RecoveryImage:
-        payload = _project_payload(image, 'RecoveryImage')
+        payload = _project_payload(image, 'RecoveryImage', bounds=bounds)
     elif type(image) is dict:
         payload = image
     else:
@@ -2055,7 +2167,7 @@ def _validate_physical_history_rules(payload, type_name):
                 raise _err('Historical kernel windows must name assigned occurrences')
             for value in windows.values():
                 _check_int(value, 'Historical kernel window', 1)
-        _construct_profile(payload['profile'], 'Historical profile')
+        _validate_profile(payload['profile'], 'Historical profile')
     elif type_name == 'FiniteScope':
         _cross_finitescope(payload)
     elif type_name == 'RuntimePolicy':
@@ -2063,8 +2175,8 @@ def _validate_physical_history_rules(payload, type_name):
         if mode is not None and (mode != 'thread' or payload['provider'] != 'local'):
             raise _err('Historical thread worker mode requires local provider')
         if payload.get('native_limits') is not None:
-            from .dataflow import _native_limits
-            _native_limits(payload['native_limits'])
+            from .dataflow import _validate_native_limits
+            _validate_native_limits(payload['native_limits'])
     elif type_name == 'ValueEdge':
         if not (payload['kind'] == 'fixed_dataset' and payload['step'] is None
                 and payload['output_port'] == 'dataset' or
@@ -2093,8 +2205,6 @@ def _physical_history_identity(payload, type_name, wire_schema):
         if kind in ('refs', 'dtos'):
             name = 'ArtifactRef' if kind == 'refs' else spec[1]
             return [_physical_history_identity(item, name, wire_schema) for item in value]
-        if kind == 'profile':
-            return _construct_profile(value, 'Historical profile').to_dict()
         return value
 
     omitted = {'RuntimePolicy': {'max_active_workers', 'native_limits', 'worker_mode'},
@@ -2104,6 +2214,26 @@ def _physical_history_identity(payload, type_name, wire_schema):
             if not (name in omitted and payload.get(name) is None)
             and not (type_name == 'PhysicalDataflow' and not payload.get('jobs')
                      and name in {'jobs', 'value_edges'})}
+
+
+def _physical_history_frame(frame, *, bounds):
+    """Same original full format and digest check for bytes and parsed readers."""
+    if type(frame) is not dict or set(frame) != {'schema', 'type', 'payload'}:
+        raise _err('Physical history frame must have closed schema/type/payload')
+    if frame['schema'] not in (WIRE_SCHEMA, 'demiflow.runtime_wire.v4'):
+        raise DataflowError('INCOMPATIBLE_HISTORY', 'Unsupported physical history wire version')
+    if frame['type'] != 'PhysicalDataflow':
+        raise _err('Physical history type differs')
+    _measure_document(frame, bounds)
+    payload = frame['payload']
+    _validate_payload(payload, 'PhysicalDataflow', wire_schema=frame['schema'])
+    projection = _physical_history_identity(payload, 'PhysicalDataflow', frame['schema'])
+    del projection['plan_id']
+    digest = _canonical_sha(['dataflow-physical-v4' if payload.get('jobs') else
+                             'dataflow-physical-v3', projection])
+    if digest != payload['plan_id']:
+        raise _err('Historical physical digest differs from its original plan_id')
+    return payload, digest
 
 
 def decode_physical_history_projection(raw: bytes, *, bounds: Bounds) -> Mapping[str, object]:
@@ -2118,21 +2248,7 @@ def decode_physical_history_projection(raw: bytes, *, bounds: Bounds) -> Mapping
     try:
         frame = json.loads(raw.decode('utf-8'), parse_constant=_reject_constant,
                            object_pairs_hook=_no_duplicate_keys)
-        if type(frame) is not dict or set(frame) != {'schema', 'type', 'payload'}:
-            raise _err('Physical history frame must have closed schema/type/payload')
-        if frame['schema'] not in (WIRE_SCHEMA, 'demiflow.runtime_wire.v4'):
-            raise DataflowError('INCOMPATIBLE_HISTORY', 'Unsupported physical history wire version')
-        if frame['type'] != 'PhysicalDataflow':
-            raise _err('Physical history type differs')
-        _measure_document(frame, bounds)
-        payload = frame['payload']
-        _validate_payload(payload, 'PhysicalDataflow', wire_schema=frame['schema'])
-        projection = _physical_history_identity(payload, 'PhysicalDataflow', frame['schema'])
-        del projection['plan_id']
-        digest = _canonical_sha(['dataflow-physical-v4' if payload.get('jobs') else
-                                 'dataflow-physical-v3', projection])
-        if digest != payload['plan_id']:
-            raise _err('Historical physical digest differs from its original plan_id')
+        payload, digest = _physical_history_frame(frame, bounds=bounds)
         return MappingProxyType(dict(
             schema=payload['schema'], dag_id=payload['dag_id'], plan_id=payload['plan_id'],
             plan_revision=payload['plan_revision'], bounds=Bounds(**payload['bounds']),
@@ -2145,6 +2261,81 @@ def decode_physical_history_projection(raw: bytes, *, bounds: Bounds) -> Mapping
         raise DataflowError('CORRUPT_ARTIFACT', str(exc)) from exc
     except (UnicodeError, ValueError, TypeError, KeyError, ResourceError) as exc:
         raise DataflowError('CORRUPT_ARTIFACT', 'Invalid physical history document') from exc
+
+
+def wire_artifact_roots(frame: dict, *, type_name: str, bounds: Bounds) -> tuple[ArtifactRef, ...]:
+    """Read only declared reference fields; ordinary JSON never grants a root.
+
+    The result is a bounded passive dependency projection. The original storage
+    owner separately authenticates reachability, physical versions and holds.
+    """
+    _check_bounds(bounds)
+    if type_name not in ('DataflowGraph', 'PhysicalDataflow', 'WorkerAssignment'):
+        raise _err('Unsupported artifact root wire carrier')
+    if type(frame) is not dict:
+        raise _err('Artifact root projection requires the original closed wire frame')
+    historical = (type_name == 'PhysicalDataflow'
+                  and frame.get('schema') in (WIRE_SCHEMA, 'demiflow.runtime_wire.v4'))
+    wire_schema = frame.get('schema') if historical else None
+    if historical:
+        try:
+            payload, _ = _physical_history_frame(frame, bounds=bounds)
+        except DataflowError as exc:
+            if exc.code in {'BUDGET_EXCEEDED', 'INCOMPATIBLE_HISTORY'}:
+                raise
+            raise DataflowError('CORRUPT_ARTIFACT', str(exc)) from exc
+    else:
+        payload = _frame_payload(frame, type_name)
+        _measure_document(frame, bounds)
+        _validate_payload(payload, type_name)
+    roots = {}
+
+    def record(ref):
+        key = ref['store_id'], ref['key']
+        previous = roots.setdefault(key, ref)
+        if previous != ref:
+            raise _err('Artifact root projection contains conflicting original identities')
+
+    def visit(value, name):
+        if name == 'ArtifactRef':
+            record(value)
+            return
+        for field, spec in _wire_fields(name, value, wire_schema=wire_schema):
+            walk(value.get(field), spec)
+
+    def walk(value, spec):
+        if value is None:
+            return
+        kind = spec[0]
+        if kind in ('ref', 'opt_ref'):
+            record(value)
+        elif kind == 'refs':
+            for item in value:
+                record(item)
+        elif kind == 'refmap':
+            for item in value.values():
+                record(item)
+        elif kind in ('dto', 'opt_dto'):
+            visit(value, spec[1])
+        elif kind == 'dtos':
+            for item in value:
+                visit(item, spec[1])
+        elif kind in ('dtomap', 'share_dtomap'):
+            for item in value.values():
+                visit(item, spec[1])
+        elif kind == 'union':
+            visit(value['payload'], value['type'])
+        elif kind == 'unions':
+            for item in value:
+                walk(item, ('union', spec[1]))
+        elif kind == 'unionmap':
+            for item in value.values():
+                walk(item, ('union', spec[1]))
+        # JSON, credentials, profiles, strings and private runtime values have
+        # no declared ArtifactRef semantics and are deliberately not traversed.
+
+    visit(payload, type_name)
+    return tuple(ArtifactRef(**ref) for _, ref in sorted(roots.items()))
 
 
 def _canonical_sha(document):
@@ -2180,13 +2371,13 @@ def _identity_project(value):
             and not (isinstance(value, WorkerAssignment) and field.name == "native_limits"
                      and value.native_limits is None)
             and not (isinstance(value, WorkerAssignment) and field.name in {'exchange_shared_min_bytes', 'chunk_policies'}
-                     and value.schema not in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9'))
+                     and value.schema not in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'))
             and not (isinstance(value, WorkerAssignment) and field.name in {'diagnostics', 'diagnostic_buffer_bytes'}
-                     and value.schema not in ('demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9'))
+                     and value.schema not in ('demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'))
             and not (isinstance(value, WorkerAssignment) and field.name == 'capture_cohort'
-                     and value.schema not in ('demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9'))
+                     and value.schema not in ('demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'))
             and not (isinstance(value, WorkerAssignment) and field.name == 'track_input_progress'
-                     and value.schema not in ('demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9'))
+                     and value.schema not in ('demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'))
             and not (isinstance(value, (WorkerAssignment, RecoveryImage)) and field.name == "model_bindings"
                      and value.model_bindings is None)
             and not (isinstance(value, (PhysicalDataflow, DataflowGraph)) and field.name in {"jobs", "value_edges"}

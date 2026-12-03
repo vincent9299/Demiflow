@@ -16,6 +16,7 @@ def test_shared_start_uses_real_instance_task_owner_after_first_waiter_cancels()
     from demiflow.execution.kernels.async_instance import AsyncInstance, _CALLBACK_WORK, _CallbackWork
     instance=AsyncInstance(lambda value:value, SimpleNamespace(
         bounds=SimpleNamespace(timeout_ms=5000),check_stop=lambda:None))
+    instance.start()
     async def exercise():
         started, release=asyncio.Event(),asyncio.Event()
         observed=[]

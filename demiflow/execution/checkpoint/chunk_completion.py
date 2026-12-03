@@ -12,6 +12,10 @@ def contribute(coordinator, pending, value, completion_ref):
     from .chunk_projection import _Material
     work = pending.request.work_specs[value.work_id]
     physical, bounds = coordinator._physical, coordinator._physical.bounds
+    from demiflow.execution.exchange.dataflow_channels import bind_completion_channels
+    if bind_completion_channels(value, cut=pending.request, physical=physical,
+                                store=coordinator._store, bounds=bounds):
+        raise DataflowError('FENCED', 'Chunk completion cannot create whole-work channel wrappers')
     policy = physical.chunk_policies[work.chunk.domain_id]
     if (policy.handoff_mode != 'durable_incremental' or value.operator_states or value.effects
             or value.sources or value.buffers or len(value.channels) > 1

@@ -107,11 +107,7 @@ def contribute(coordinator, output):
     # 12 already retained this exact prepared root under the original cut.
     # Record the same idempotent hold before validation, so a rejected candidate
     # is released by the ordinary abort path as well as a successful ACK.
-    if output.data_ref not in pending.owned_refs:
-        reply = pending.publication_store.retain_closure(output.data_ref, owner=output.cut_id)
-        if reply.present is not True or reply.charged_bytes:
-            _fail('Drained output has no original complete material custody')
-        pending.owned_refs[output.data_ref] = reply
+    coordinator._retain_pending_root(pending, output.data_ref, store=pending.publication_store)
     if pending.chunk_projection is None:
         pending.chunk_projection = project_candidate(coordinator, pending, store=pending.publication_store)
     projection = pending.chunk_projection

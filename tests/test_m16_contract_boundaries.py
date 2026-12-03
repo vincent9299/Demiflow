@@ -489,3 +489,135 @@ def test_distinct_native_layouts_count_original_parent_once_until_last_slice():
     assert sum(sizes) == together - sys.getsizeof(rows)
     assert sizes[-1] == record_codec.retained_record_bytes(b, bounds())
     assert record_codec.retained_records_bytes((b,), bounds()) == sys.getsizeof((b,)) + sizes[-1]
+
+
+@pytest.mark.parametrize('case', ['bytes', 'nodes', 'depth', 'escaped'])
+def test_projection_admits_complete_passive_tree_before_output_allocation(monkeypatch, case):
+    value = make('SourceCursor', offset={'large': 'x' * 10000})
+    budget = replace(bounds(), max_control_bytes=1024)
+    if case == 'nodes':
+        object.__setattr__(value, 'offset', MappingProxyType({'many': (0,) * 65536}))
+        budget = bounds()
+    elif case == 'depth':
+        object.__setattr__(value, 'offset', MappingProxyType({'nested': ((0,),)}))
+        budget = replace(bounds(), max_depth=3)
+    elif case == 'escaped':
+        value = make('SourceCursor', offset={'large': '\x01' * 200})
+    original = wire._Projection.__init__
+    def initialize(self, bounds, *, emit):
+        assert not emit, 'projection allocated before complete admission'
+        original(self, bounds, emit=emit)
+    monkeypatch.setattr(wire._Projection, '__init__', initialize)
+    with pytest.raises(d.DataflowError, match='BUDGET_EXCEEDED'):
+        wire._project_payload(value, 'SourceCursor', bounds=budget)
+
+
+def test_projection_reads_profiles_without_serializer_hooks(monkeypatch):
+    value = make('CapabilityReport', required_profiles=(resources.ResourceProfile({'cpu_millis': 1000, 'memory_bytes': 1024}),))
+    def forbidden(*args, **kwargs):
+        raise AssertionError('profile serializer hook')
+    monkeypatch.setattr(resources.ResourceProfile, 'to_dict', forbidden)
+    raw = wire.encode_wire(value, type_name='CapabilityReport', bounds=bounds())
+    assert json.loads(raw)['payload']['required_profiles']
+
+
+def test_projection_rejects_hidden_mapping_hooks_and_dto_subclasses():
+    value = make('SourceCursor')
+    object.__setattr__(value, 'offset', MappingProxyType(HookMapping()))
+    with pytest.raises(d.DataflowError, match='builtin mapping'):
+        wire._project_payload(value, 'SourceCursor', bounds=bounds())
+    class Cursor(d.SourceCursor):
+        pass
+    subclass = Cursor(**vars(make('SourceCursor')))
+    with pytest.raises(d.DataflowError, match='exact registered'):
+        wire.encode_wire(subclass, type_name='SourceCursor', bounds=bounds())
+
+
+@pytest.mark.parametrize('quota', [False, True])
+def test_assignment_v10_has_required_request_closure_and_distinct_wire_version(quota):
+    bindings = _request_binding_fixture(quota=quota)
+    assignment = make('WorkerAssignment', schema='demiflow.dataflow_assignment.v10',
+                      chunk_policies={}, request_bindings=bindings, bounds=bounds())
+    raw = wire.encode_wire(assignment, type_name='WorkerAssignment', bounds=bounds())
+    frame = json.loads(raw)
+    assert frame['schema'] == 'demiflow.runtime_wire.v7'
+    assert wire.decode_wire(raw, type_name='WorkerAssignment', bounds=bounds()) == assignment
+    without = dict(frame['payload'])
+    del without['request_bindings']
+    with pytest.raises(d.DataflowError):
+        wire.validate_dataflow_record(without, type_name='WorkerAssignment', bounds=bounds())
+    with pytest.raises(d.DataflowError):
+        wire.decode_wire_document(dict(frame, schema='demiflow.runtime_wire.v6'),
+                                  type_name='WorkerAssignment', bounds=bounds())
+    with pytest.raises(d.DataflowError, match='Historical'):
+        replace(assignment, schema='demiflow.dataflow_assignment.v9')
+    old = replace(assignment, schema='demiflow.dataflow_assignment.v9', request_bindings=None)
+    old_raw = wire.encode_wire(old, type_name='WorkerAssignment', bounds=bounds())
+    assert json.loads(old_raw)['schema'] == 'demiflow.runtime_wire.v6'
+    assert 'request_bindings' not in json.loads(old_raw)['payload']
+    assert wire.decode_wire(old_raw, type_name='WorkerAssignment', bounds=bounds()).request_bindings is None
+    with pytest.raises(d.DataflowError, match='explicit original request bindings'):
+        replace(old, schema='demiflow.dataflow_assignment.v10')
+
+
+@pytest.mark.parametrize('quota', [False, True])
+def test_runtime_request_binding_views_keep_original_physical_sender(quota):
+    bindings = _request_binding_fixture(quota=quota)
+    lease = make('WorkerLease')
+    stage = make('StageSpec', stage_id=lease.stage_id, partitions=lease.partition_ids)
+    assignment = make('WorkerAssignment', schema='demiflow.dataflow_assignment.v10',
+        chunk_policies={}, request_bindings=bindings, bounds=bounds(), lease=lease, stages=(stage,))
+    sender = object() if quota else None
+    services = make('RuntimeServices', assignment=assignment, bounds=assignment.bounds,
+                    request_bindings=bindings, request_control=sender)
+    work = make('PartitionWork', stage_id=lease.stage_id, partition_id=lease.partition_ids[0],
+        work_id=wire.compute_whole_work_id(assignment.action_id, assignment.plan_revision,
+                                          lease.stage_id, lease.partition_ids[0]))
+    view = services.with_work(work, assignment_epoch=1, journal=object(), store=object())
+    for clone in (view, services.with_source_snapshots({}), view.with_journal(object())):
+        assert clone.request_bindings is bindings
+        assert clone.request_control is sender
+    with pytest.raises(d.DataflowError, match='retain the assignment'):
+        replace(services, request_bindings=wire.RequestBindings({}, {}, {}))
+    if not quota:
+        with pytest.raises(d.DataflowError, match='without quotas'):
+            replace(services, request_control=object())
+    with pytest.raises(d.DataflowError, match='Historical runtime'):
+        replace(services, assignment=replace(assignment,
+            schema='demiflow.dataflow_assignment.v9', request_bindings=None))
+
+
+def test_wire_artifact_roots_ignore_business_json_reference_lookalikes():
+    from dataclasses import asdict
+    from test_runtime_v3_c import aref
+    actual = aref()
+    fake = replace(actual, key='untrusted', digest='f' * 64)
+    source = make('SourceSnapshot', immutable_identity=asdict(fake), manifest_ref=actual)
+    physical = make('PhysicalDataflow', sources=(source,), constants_ref=actual)
+    frame = json.loads(wire.encode_wire(physical, type_name='PhysicalDataflow', bounds=bounds()))
+    assert wire.wire_artifact_roots(frame, type_name='PhysicalDataflow', bounds=bounds()) == (actual,)
+    with pytest.raises(d.DataflowError, match='BUDGET_EXCEEDED'):
+        wire.wire_artifact_roots(frame, type_name='PhysicalDataflow', bounds=bounds(max_control_bytes=128))
+    frame['payload']['sources'][0]['manifest_ref']['size_bytes'] += 1
+    with pytest.raises(d.DataflowError, match='conflicting original identities'):
+        wire.wire_artifact_roots(frame, type_name='PhysicalDataflow', bounds=bounds())
+
+
+def test_wire_artifact_roots_share_original_history_digest_validation(monkeypatch):
+    from test_runtime_v3_c import aref
+    physical = make('PhysicalDataflow', schema='demiflow.physical_dataflow.v3')
+    payload = wire._project_payload(physical, 'PhysicalDataflow', bounds=bounds(),
+                                    wire_schema=wire.WIRE_SCHEMA)
+    projection = wire._physical_history_identity(payload, 'PhysicalDataflow', wire.WIRE_SCHEMA)
+    del projection['plan_id']
+    payload['plan_id'] = wire._canonical_sha(['dataflow-physical-v3', projection])
+    frame = dict(schema=wire.WIRE_SCHEMA, type='PhysicalDataflow', payload=payload)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('No executable history construction')
+    monkeypatch.setattr(wire, '_construct_payload', forbidden)
+    assert wire.wire_artifact_roots(frame, type_name='PhysicalDataflow', bounds=bounds()) == (aref(),)
+    old = wire.decode_physical_history_projection(json.dumps(frame).encode(), bounds=bounds())
+    assert old['physical_digest'] == payload['plan_id']
+    payload['plan_id'] = '0' * 64
+    with pytest.raises(d.DataflowError, match='CORRUPT_ARTIFACT'):
+        wire.wire_artifact_roots(frame, type_name='PhysicalDataflow', bounds=bounds())

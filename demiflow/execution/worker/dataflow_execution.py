@@ -187,6 +187,8 @@ class DataflowWorkerExecutor:
     # ---- identity / event helpers (business or control thread) ----
     def _identity(self):
         assignment = self.assignment
+        if assignment is None:
+            raise _dataflow_error('FENCED', 'Worker identity requires its verified assignment')
         lease = assignment.lease
         from demiflow.execution.contracts.dataflow_codec import runtime_scope_id
         return {
@@ -202,6 +204,8 @@ class DataflowWorkerExecutor:
 
     def _next_operation_id(self, kind):
         with self._control_lock:
+            if type(self._event_sequence) is not int or not 0 <= self._event_sequence < 2**63 - 1:
+                raise _dataflow_error('BUDGET_EXCEEDED', 'Worker operation sequence exhausted its bounded range')
             self._event_sequence += 1
             sequence = self._event_sequence
         assignment = self.assignment
@@ -239,7 +243,8 @@ class DataflowWorkerExecutor:
         if self._work_binding is None:
             return ()
         work, _ = self._work_binding
-        return (compute_participant_id(work.stage_id, work.partition_id),)
+        return (compute_participant_id(work.stage_id, work.partition_id,
+                work_id=work.work_id if work.chunk is not None else None),)
 
     @property
     def source_splits(self):
@@ -1812,14 +1817,20 @@ class DataflowWorkerExecutor:
     def step(self, *, max_records, deadline_ms):
         # Control may cancel while a business call runs; never hold its lock
         # across user code, and never read input before activation/after cancel.
+        if (type(max_records) is not int or not 0 < max_records < 2**63
+                or type(deadline_ms) is not int or not 0 < deadline_ms < 2**63):
+            raise _dataflow_error('INVALID_CONTRACT', 'Worker step requires bounded positive limits')
         with self._control_lock:
-            if self._state not in ('started', 'draining') or not hasattr(self, '_runner'):
-                raise _dataflow_error('FENCED', 'business step requires activation')
             if self._cancel_event.is_set():
+                raise _dataflow_error('CANCELLED', 'business execution cancelled')
+            if self._state not in ('loaded', 'restored', 'started', 'draining'):
+                raise _dataflow_error('FENCED', 'business step requires activation')
+            runner = getattr(self, '_runner', None)
+            if runner is None or self._work_binding is None:
+                if self._work_start_thread is None:
+                    raise _dataflow_error('FENCED', 'business step requires physical assignment')
                 from demiflow.execution.contracts.dataflow import WorkerStep
-                return WorkerStep(processed=0, blocked=False, end_of_input=True, events=())
-            runner = self._runner
-        pass
+                return WorkerStep(processed=0, blocked=True, end_of_input=False, events=())
         with source_run_scope(self._source_run):
             return runner.step(max_records=max_records, deadline_ms=deadline_ms)
 

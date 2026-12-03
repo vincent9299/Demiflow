@@ -82,7 +82,7 @@ class RequestGate:
         if self.active: raise RuntimeError('RequestGate is still active in another action')
         self.sem=asyncio.Semaphore(self.concurrency)
         self.pace=asyncio.Lock()
-        self.next_start,self.consecutive,self.stopped=0.,0,''
+        self.consecutive,self.stopped=0,''
         self.active,self.peak,self.admitted,self.wait_s=0,0,0,0.
 
     def check(self):

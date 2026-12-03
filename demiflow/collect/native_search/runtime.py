@@ -32,46 +32,78 @@ class Worker:
         self.directory = None
         self.execution_session = self.execution_process = self.execution_birth = None
         self.http_sequence = 0
+        self._close_task = None
+        self._closing_descendants = []
+        self._close_observation_error = None
 
     async def close(self):
-        proc, self.process = self.process, None
-        directory, self.directory = self.directory, None
-        self.context = None
-        self.execution_session = self.execution_process = self.execution_birth = None
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._close_owned())
+        task, cancelled = self._close_task, None
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as error:
+                cancelled = error
+            except BaseException:
+                break
         try:
-            if proc is not None:
-                if proc.returncode is None:
-                    # Browser children may start their own process groups.
-                    # Only descendants of this exact owned worker are stopped.
-                    import psutil
-                    try:
-                        descendants = psutil.Process(proc.pid).children(recursive=True)
-                    except psutil.NoSuchProcess:
-                        descendants = []
-                    for child in reversed(descendants):
-                        try:
-                            child.kill()
-                        except psutil.NoSuchProcess:
-                            pass
-                    # SIGKILL is asynchronous; do not report cleanup complete
-                    # while an owned detached browser is still exiting.
-                    if descendants:
-                        await asyncio.to_thread(psutil.wait_procs, descendants, timeout=5)
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                waiter = asyncio.create_task(proc.wait())
-                try:
-                    await asyncio.shield(waiter)
-                except asyncio.CancelledError:
-                    await waiter
-                    raise
+            task.result()
         finally:
-            if directory is not None:
-                from .browser import drop_browser_tmp_alias
-                drop_browser_tmp_alias(directory.name)
-                directory.cleanup()
+            if self._close_task is task:
+                self._close_task = None
+        if cancelled is not None:
+            raise cancelled
+
+    async def _close_owned(self):
+        import psutil
+        proc = self.process
+        failures = []
+        if proc is not None:
+            if proc.returncode is None:
+                # Keep original Process identities across an unconfirmed close;
+                # reparenting after the root exits must not lose its descendants.
+                try:
+                    found = psutil.Process(proc.pid).children(recursive=True)
+                except psutil.NoSuchProcess:
+                    found = []
+                except psutil.Error as error:
+                    found = []
+                    self._close_observation_error = error
+                self._closing_descendants = list(dict.fromkeys((*self._closing_descendants, *found)))
+            for child in reversed(self._closing_descendants):
+                try:
+                    child.kill()
+                except psutil.NoSuchProcess:
+                    pass
+                except psutil.Error as error:
+                    failures.append(error)
+            if proc.returncode is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except OSError as error:
+                    failures.append(error)
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=5)
+            except TimeoutError as error:
+                failures.append(error)
+        if self._closing_descendants:
+            _, alive = await asyncio.to_thread(psutil.wait_procs, self._closing_descendants, timeout=5)
+            self._closing_descendants = alive
+            if alive:
+                failures.append(WorkerError('worker_descendants_exit_unconfirmed'))
+        if self._close_observation_error is not None:
+            failures.append(self._close_observation_error)
+        if failures:
+            raise BaseExceptionGroup('Search worker cleanup is unconfirmed', failures)
+        if self.directory is not None:
+            from .browser import drop_browser_tmp_alias
+            drop_browser_tmp_alias(self.directory.name)
+            self.directory.cleanup()
+        self.process = self.directory = self.context = None
+        self.execution_session = self.execution_process = self.execution_birth = None
 
     async def send(self, message):
         self.process.stdin.write(json.dumps(message, ensure_ascii=False).encode() + b'\n')

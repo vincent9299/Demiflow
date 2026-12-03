@@ -82,7 +82,7 @@ def capture_record_blocks(blocks, *, bounds, capture_limit=None):
     """Freeze sealed roots and one bounded complete scratch prefix without I/O."""
     if not isinstance(blocks, RecordBlocks) or blocks.bounds != bounds:
         raise DataflowError('INVALID_CONTRACT', 'Block capture requires its original bounds and owner')
-    if blocks._pending_resident:
+    if blocks._pending_resident or blocks._tail_appended or blocks._append_failed:
         raise DataflowError('CAPACITY_PENDING', 'Block capture awaits its current append boundary')
     if (bool(blocks._tail) != bool(blocks._tail_rows) or bool(blocks._tail_rows) != bool(blocks._tail_bytes)
             or blocks._tail_bytes > record_tail_storage_bound(bounds=bounds)):
@@ -149,7 +149,8 @@ def restore_record_blocks(capture, *, services, frame_call, blocks_type):
                         for ref, rows, size, height in source.roots]
         forest.rows, forest.bytes, forest._sealed = source.rows, source.size, source.sealed
     result._layouts = set(capture.layouts)
-    result.columns = None if capture.columns is None else list(capture.columns)
+    result.retain_columns(capture.columns)
+    result._metadata_revision += 1
     result.rows, result.bytes = capture.rows, capture.size
     result._admit_metadata()
     if capture.tail is not None:

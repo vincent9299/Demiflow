@@ -276,6 +276,20 @@ def require_publication_open(db, binding, *, driver_action_id=None):
             raise DataflowError('CAPACITY_PENDING', 'Quiesced driver cannot admit new publication')
 
 
+def mark_retired_member_page(db, members, *, action_id, revision, commit_id):
+    """Carry the original CAS retirement proof through a bounded dependency page."""
+    if len(members) > 64:
+        raise DataflowError('BUDGET_EXCEEDED', 'Closure retirement page exceeds its bound')
+    for digest, store_id, _, _ in members:
+        db.execute('UPDATE runtime_dataflow_objects SET checkpoint_retired_action=?,checkpoint_retired_revision=?,'
+            'checkpoint_retired_commit=? WHERE digest=? AND store_id=? AND EXISTS '
+            '(SELECT 1 FROM runtime_dataflow_staging s JOIN runtime_dataflow_settlements t USING(reservation_id) '
+            'WHERE s.reservation_id=runtime_dataflow_objects.charge_id AND s.checkpoint_cut_key IS NOT NULL '
+            'AND t.charged=t.bytes AND t.charged>0 AND t.store_id=runtime_dataflow_objects.store_id '
+            'AND t.digest=runtime_dataflow_objects.digest AND t.bytes=runtime_dataflow_objects.bytes)',
+            (action_id, revision, commit_id, digest, store_id))
+
+
 def mark_retired_members(db, operation_id, *, action_id, revision, commit_id):
     """Called inside the successful original generation CAS, before old roles retire.
 

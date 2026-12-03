@@ -172,7 +172,7 @@ def prepare_batches(rows, *, model, inputs, options, error_output, split=True,
     pixel_target = options.get('batch_decode_pixels')
     prepared_bytes = envelope
     prepared_pixels = 0
-    for row in rows:
+    for ordinal, row in enumerate(rows):
         try:
             value = row.get(column)
             pixels = 0
@@ -216,7 +216,7 @@ def prepare_batches(rows, *, model, inputs, options, error_output, split=True,
         except EmbeddingInputError as error:
             if error_output is None:
                 raise
-            invalid.append((row, f'{type(error).__name__}: {error}'))
+            invalid.append((ordinal, row, f'{type(error).__name__}: {error}'[:2048]))
             continue
         if valid and split and (prepared_bytes + 1 + len(encoded_value) > target or
                                 (pixel_target is not None and prepared_pixels + pixels > pixel_target)):
@@ -228,6 +228,7 @@ def prepare_batches(rows, *, model, inputs, options, error_output, split=True,
         if prepared_bytes + added > hard_limit:
             raise ValueError('Batch exceeds max_request_bytes; enable byte packing or lower batch_size')
         valid.append(row)
+        meta['_input_ordinal'] = ordinal
         metadata.append(meta)
         values.append(prepared_value)
         encoded_values.append(encoded_value)
@@ -237,7 +238,28 @@ def prepare_batches(rows, *, model, inputs, options, error_output, split=True,
         yield _pack(valid, invalid, values, metadata, encoded_values, input_key, model, options)
 
 
+def _prepared_range(valid, invalid, metadata):
+    """Validate exact members before encoding or sending a prepared group."""
+    if len(valid) != len(metadata):
+        raise EmbeddingProtocolError('Prepared metadata differs from valid members')
+    if (any(type(meta) is not dict for meta in metadata)
+            or any(type(item) is not tuple or len(item) != 3 for item in invalid)):
+        raise EmbeddingProtocolError('Prepared members have an invalid shape')
+    ordinals = [meta.get('_input_ordinal') for meta in metadata]
+    ordinals.extend(item[0] for item in invalid)
+    if (not ordinals or any(type(value) is not int or not 0 <= value < 2**63 for value in ordinals)
+            or len(set(ordinals)) != len(ordinals)):
+        raise EmbeddingProtocolError('Prepared ordinals must be bounded and unique')
+    first = min(ordinals)
+    if max(ordinals) - first + 1 != len(ordinals):
+        raise EmbeddingProtocolError('Prepared ordinals must cover one continuous input group')
+    return first, len(ordinals)
+
+
 def _pack(valid, invalid, values, metadata, encoded_values, input_key, model, options):
+    _prepared_range(valid, invalid, metadata)
+    if len(valid) != len(values) or len(valid) != len(encoded_values):
+        raise EmbeddingProtocolError('Prepared payload differs from valid members')
     if not valid:
         return valid, invalid, metadata, None, None
     body = {'model': model.name, 'encoding_format': 'float', **model.request_options,

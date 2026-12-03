@@ -432,7 +432,13 @@ def task_uses_function_slots(declaration):
     opaque dependency graphs from the sealed payload to preserve their aliases.
     """
     from demiflow.data.plan import CallableSpec
-    if type(declaration) is not CallableSpec or type(declaration.target) is not FunctionType:
+    import functools
+    if type(declaration) is not CallableSpec:
+        return False
+    target = declaration.target
+    while type(target) is functools.partial:
+        target = target.func
+    if type(target) is not FunctionType:
         return False
     _, _, reason = _resident_slots(declaration.target, call_args=declaration.call_args,
                                   call_kwargs=declaration.call_kwargs, task_private=True)
@@ -526,7 +532,7 @@ def _lifecycle_facts(target):
             target if kind == "actor" else None))
     hooks = {}
     for name in ("astart", "astop", "aclose"):
-        hooks[name] = owner is not None and callable(getattr(owner, name, None))
+        hooks[name] = owner is not None and _declared_state_method(owner, name)
     return {"kind": kind, **hooks}
 
 def _adapter_present(target):
@@ -540,7 +546,7 @@ def _adapter_present(target):
         return True
     if inspect.ismethod(owner):
         owner = owner.__self__
-    return callable(getattr(owner, "snapshot_state", None)) and callable(getattr(owner, "restore_state", None))
+    return _declared_state_method(owner, "snapshot_state") and _declared_state_method(owner, "restore_state")
 
 def compile_operator_spec(callable_spec, *, logical_node_id, occurrence_id,
                           artifact_manifest_ref, module_key, traits=None,

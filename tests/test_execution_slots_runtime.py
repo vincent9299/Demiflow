@@ -375,6 +375,7 @@ def test_shared_service_task_is_not_owned_or_cancelled_by_the_first_row():
         await asyncio.sleep(0)
         return value
     instance = AsyncInstance(callback, SimpleNamespace(bounds=SimpleNamespace(timeout_ms=2000), check_stop=lambda: None))
+    instance.start()
     def compute(slot):
         yield invoke_callback(instance, row(1))
     try:

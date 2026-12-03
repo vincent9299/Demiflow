@@ -312,18 +312,18 @@ def cursor_from_json(value) -> SourceCursor:
         pending_refs=tuple(artifact_from_json(r) for r in value["pending_refs"]))
 
 
-def cut_json(cut: CutRequest) -> dict:
+def cut_json(cut: CutRequest, *, bounds) -> dict:
     from .dataflow_codec import _project_payload
-    return _project_payload(cut, 'CutRequest')
+    return _project_payload(cut, 'CutRequest', bounds=bounds)
 
 
 def cut_from_json(value) -> CutRequest:
     return _checkpoint_value(value, 'CutRequest')
 
 
-def contribution_json(contribution: CutContribution) -> dict:
+def contribution_json(contribution: CutContribution, *, bounds) -> dict:
     from .dataflow_codec import _project_payload
-    return _project_payload(contribution, 'CutContribution')
+    return _project_payload(contribution, 'CutContribution', bounds=bounds)
 
 
 def contribution_from_json(value) -> CutContribution:
@@ -339,5 +339,5 @@ def _checkpoint_value(value, kind):
         raise DataflowError('CORRUPT_ARTIFACT', 'Invalid ' + kind + ' in recovery image') from error
 
 
-def contribution_digest(contribution: CutContribution) -> str:
-    return identity(contribution_json(contribution))
+def contribution_digest(contribution: CutContribution, *, bounds) -> str:
+    return identity(contribution_json(contribution, bounds=bounds))

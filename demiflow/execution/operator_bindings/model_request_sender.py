@@ -94,6 +94,8 @@ class ModelRequestSender:
         select is the original model service context. rewrite receives its actual
         endpoint, so every retry matches the actual account/egress/replica again.
         Detached media requests deliberately inherit no model authorization.
+        before_send is a synchronous dispatch marker; all awaited preparation
+        and necessary accounting must finish before entering this method.
         """
         import asyncio
         import httpx
@@ -149,17 +151,21 @@ class ModelRequestSender:
                                 import inspect
                                 admitted = before_send()
                                 if inspect.isawaitable(admitted):
-                                    await admitted
+                                    if inspect.iscoroutine(admitted):
+                                        admitted.close()
+                                    raise DataflowError('INVALID_CONTRACT',
+                                        'The actual-send marker must not suspend request admission')
                                 route.access.check_active()
                             from .request_diagnostics import request_sample
                             count = sample_rows() if callable(sample_rows) else sample_rows
                             sample = stack.enter_context(request_sample(observations, count)) if count is not None else None
-                            # Internal necessary accounting, when present, has
-                            # completed under both original admission controls.
+                            # All necessary accounting completed before shared
+                            # admission; transport immediately consumes it.
                             request_started = True
                             response = await client.send(request, stream=True, auth=None, follow_redirects=False)
                             if sample is not None:
                                 sample.status(response.status_code)
+                                sample.bind_stream(response)
                             yield response
                         finally:
                             if response is not None:
@@ -181,6 +187,12 @@ class ModelRequestSender:
         except BaseException as error:
             error.call = {**(getattr(error, 'call', None) or {}), 'request_sent': request_started}
             raise
+
+    async def detach_idle(self):
+        """Drop work authorization only after every admitted HTTP has closed."""
+        if self.pending_close or self.failed_send:
+            raise DataflowError('UNKNOWN_EFFECT', 'Cannot detach a sender with unconfirmed HTTP exit')
+        await self.close()
 
     async def close(self):
         """Called only after all original HTTP clients have actually closed."""

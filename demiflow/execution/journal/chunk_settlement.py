@@ -9,6 +9,7 @@ import json
 import time
 
 from demiflow.execution.contracts.recovery_contract import identity, RecoveryContractError
+from .artifact_closures import complete as complete_closure, contains as closure_contains
 
 
 def _unchanged(db, action, generation):
@@ -123,8 +124,7 @@ def reconcile(journal, fence, action_id, *, limit=64, deadline):
                     'WHERE operation_id=?', (op,)).fetchone()
                 if (row is None or row[:9] != ('complete', None, action_id, commit, role, owner,
                         ref.store_id, ref.digest, ref.key) or row[9] < 1
-                        or db.execute('SELECT count(*) FROM runtime_artifact_closure_members WHERE operation_id=?',
-                                      (op,)).fetchone()[0] != row[9]):
+                        or not complete_closure(db, op)):
                     raise RecoveryContractError('Scope takeover lacks its exact complete current run receipt')
                 qualified.append(op)
             rows = db.execute("SELECT store_id,digest,key,owner,charge_id,bytes FROM runtime_artifact_scope_members "
@@ -135,8 +135,7 @@ def reconcile(journal, fence, action_id, *, limit=64, deadline):
                               (store, digest)).fetchone() != (charge, size):
                     raise RecoveryContractError('Domain takeover lost its original physical charge')
                 for op in qualified:
-                    if db.execute('SELECT 1 FROM runtime_artifact_closure_members WHERE operation_id=? '
-                                  'AND store_id=? AND digest=? AND key=?', (op, store, digest, key)).fetchone():
+                    if closure_contains(db, op, store_id=store, digest=digest, key=key):
                         db.execute('UPDATE runtime_artifact_scope_members SET transferred=1,'
                             'takeover_operation_id=?,takeover_commit_id=? WHERE scope_id=? AND store_id=? '
                             'AND digest=? AND key=? AND owner=?', (op, commit, scope, store, digest, key, owner))

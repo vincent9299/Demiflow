@@ -340,6 +340,9 @@ def reduce_ordered_groups(ordered, *, reducer, initial, fn_kwargs, validation,
 
 def select_columns(row, columns):
     """Original Python row projection; a missing column raises its KeyError."""
+    from demiflow.execution.contracts.buffer_layout import BufferRowRef
+    if type(row) is BufferRowRef:
+        return row.project(tuple((column, column) for column in dict.fromkeys(columns)))
     return {column: row[column] for column in columns}
 
 def drop_columns(row, columns):
@@ -347,6 +350,9 @@ def drop_columns(row, columns):
     missing = [column for column in columns if column not in row]
     if missing:
         raise DataflowError("INVALID_CONTRACT", "drop column missing", context={"fields": missing})
+    from demiflow.execution.contracts.buffer_layout import BufferRowRef
+    if type(row) is BufferRowRef:
+        return row.project(tuple((key, key) for key in row if key not in columns))
     return {key: value for key, value in row.items() if key not in columns}
 
 def rename_columns(row, names):
@@ -355,9 +361,17 @@ def rename_columns(row, names):
         targets = [names.get(key, key) for key in row]
         if len(targets) != len(set(targets)):
             raise DataflowError("INVALID_CONTRACT", "rename produces duplicate column names")
+        from demiflow.execution.contracts.buffer_layout import BufferRowRef
+        if type(row) is BufferRowRef:
+            return row.project(tuple(zip(row, targets)))
         return {names.get(key, key): value for key, value in row.items()}
     else:
         targets = tuple(names)
         if len(row) != len(targets):
             raise DataflowError("INVALID_CONTRACT", "rename list length must match schema")
+        if len(targets) != len(set(targets)):
+            raise DataflowError("INVALID_CONTRACT", "rename produces duplicate column names")
+        from demiflow.execution.contracts.buffer_layout import BufferRowRef
+        if type(row) is BufferRowRef:
+            return row.project(tuple(zip(row, targets)))
         return dict(zip(targets, row.values()))

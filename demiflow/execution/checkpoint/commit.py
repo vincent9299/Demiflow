@@ -1,5 +1,6 @@
 """One prepare/publish/progress/ACK protocol inside the existing run driver."""
 from dataclasses import asdict
+from collections.abc import Mapping
 
 from demiflow.data.datasink import WriteContext, Datasink
 from demiflow.execution.contracts.recovery_contract import CommitContext, SourcePosition, RecoveryContractError, MAX_SINKS, MAX_STATES, document, identifier, validate_receipt, identity
@@ -60,8 +61,6 @@ class CommitCoordinator:
         initial_dispatch = False
         fault_point("after_intent", context.commit_id)
         if fact["status"] == "pending":
-            if finalize_states is None:
-                state_refs = {key: artifacts.put(key, value) for key, value in states.items()}
             prepared = {}
             for sink_id, (sink, blocks) in outputs.items():
                 # Preparation may execute ordinary operators and reserve budgets.
@@ -69,13 +68,15 @@ class CommitCoordinator:
                 with self.journal.execution_guard(self.run.fence):
                     pass
                 prepared[sink_id] = sink.prepare(blocks, context)
+            final_states = states
             if finalize_states is not None:
-                from demiflow.execution.contracts.dataflow import _json_map
+                from demiflow.execution.contracts.dataflow import _json_map, thaw_json
                 final_states = finalize_states(context, _json_map(prepared, 'prepared sinks'))
-                if type(final_states) is not dict or set(final_states) != set(states):
+                if not isinstance(final_states, Mapping) or set(final_states) != set(states):
                     raise RecoveryContractError('Final state participants differ from the original intent')
-                self._check_state_budget(final_states, state_limit)
-                state_refs = {key: artifacts.put(key, value) for key, value in final_states.items()}
+                final_states = thaw_json(_json_map(thaw_json(final_states), 'final states'))
+            self._check_state_budget(final_states, state_limit)
+            state_refs = {key: artifacts.put(key, value) for key, value in final_states.items()}
             fault_point("after_prepare_before_record", context.commit_id)
             descriptor = dict(sinks=prepared, state=state_refs)
             initial_dispatch = self.journal.prepare_commit(self.run.fence, context.commit_id, descriptor) is True

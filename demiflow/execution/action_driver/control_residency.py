@@ -14,7 +14,7 @@ _RETAINED_FIELDS = (
     '_works', '_completed_frontier_coordinates', '_phase_work_assignments',
     '_chunk_domains', '_chunk_metric_origins',
     '_work_restore_refs', '_started_works', '_pending_completions', '_last_released_work',
-    '_lease_by_operation', '_contributions', '_node_metrics', '_graph_finished',
+    '_lease_by_operation', '_whole_pending', '_terminal_stop_progress', '_contributions', '_node_metrics', '_graph_finished',
     '_observed_workers', '_current_worker_observations', '_last_checkpoint_outputs',
     '_checkpoint_finite_wait', '_checkpoint_wait_sequence', '_checkpoint_pressure_sequences',
     '_checkpoint_deferred', '_completed_stages', '_source_done', '_idle', '_done',

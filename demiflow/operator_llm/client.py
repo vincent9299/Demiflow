@@ -642,8 +642,9 @@ class AsyncOperatorLLMClient:
         from .http_stream import ChatCompletionStream
         from .errors import PromptStreamError
         started = time.monotonic() if self._retain_call_output or self.model.provider else None
-        assembler = ChatCompletionStream(self.options, sampled=self._retain_call_output,
-            retain_call_output=self._retain_call_output) if self.options.get('stream') else None
+        assembler = ChatCompletionStream(self.options,
+            retain_call_output=bool(self._retain_call_output or self.options.get('stream_log_dir'))
+        ) if self.options.get('stream') else None
         metadata = {'transport': 'sse' if assembler else 'json'}
         raw_log_path = None
         image_bytes = None
@@ -720,6 +721,7 @@ class AsyncOperatorLLMClient:
                 metadata['request_sent']=False
             if assembler is not None:
                 metadata.update(assembler.snapshot())
+                metadata.update(assembler.failure_details())
                 metadata['stream_complete'] = False
             if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
                 metadata['timeout_phase'] = {'ReadTimeout': 'read_idle', 'ConnectTimeout': 'connect',
@@ -998,6 +1000,7 @@ class AsyncOperatorLLMClient:
                 response = await self.client.send(request, stream=True, auth=None, follow_redirects=False)
                 if sample is not None:
                     sample.status(response.status_code)
+                    sample.bind_stream(response)
                 try:
                     yield response
                 finally:
@@ -1023,6 +1026,9 @@ class AsyncOperatorLLMClient:
             url = url or self.url
             wire = {'json': {**source['payload'], **self._gateway_credentials}}
         async with self._http_stream('POST', url, params=self.params, sample_rows=1, **wire) as response:
+            sample_started = response.extensions.get('_demiflow_request_sample_start_ns')
+            if assembler is not None and type(sample_started) is int and sample_started > 0:
+                assembler.begin_sample()
             if self.model.provider and response.headers.get('content-encoding','identity').lower() not in {'','identity'}:
                 raise PromptStreamError('Compressed image response is not supported by the bounded image contract')
             metadata['http_status'] = response.status_code
@@ -1044,10 +1050,11 @@ class AsyncOperatorLLMClient:
                             with raw_log_path.open('ab') as log:
                                 log.write(data)
                         await self._journal_pool.run(append_log, chunk[:max(0, remaining)])
-                    assembler.feed(chunk, time.monotonic() - started if assembler.sampled else None)
+                    assembler.feed(chunk, (time.monotonic_ns() - sample_started) / 1e9 if assembler.sampled else None)
                 else:
                     if len(chunks) + len(chunk) > self.options.get('max_response_bytes', 8 * 1024 * 1024):
-                        metadata['partial_body'] = bytes(chunks).decode('utf-8', errors='replace')
+                        if self._retain_call_output or raw_log_path is not None:
+                            metadata['partial_body'] = bytes(chunks).decode('utf-8', errors='replace')
                         raise PromptStreamError('HTTP response exceeds max_response_bytes')
                     chunks.extend(chunk)
             if is_sse:

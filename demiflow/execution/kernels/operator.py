@@ -27,6 +27,7 @@ from typing import Any
 from demiflow.execution.contracts.dataflow import (
     AggregateState,
     ArtifactRef,
+    CONTROL_INT_MAX,
     KernelSpec,
     Record,
     RuntimeServices,
@@ -48,6 +49,14 @@ _SPOOL_OWNER = "kernel-spool"
 _INSTANCE_KINDS = kinds_with("instance")
 _BATCH_INSTANCE_KINDS = kinds_with("batch_instance")
 _RECORD_CALL_KINDS = record_call_kinds()
+
+
+def _next_control_count(value, label):
+    if type(value) is not int or not 0 <= value <= CONTROL_INT_MAX:
+        raise _err('CORRUPT_ARTIFACT', 'Invalid engine counter', counter=label)
+    if value == CONTROL_INT_MAX:
+        raise _err('BUDGET_EXCEEDED', 'Engine counter exceeds int63', counter=label)
+    return value + 1
 
 
 def _pure_image_spec(spec):
@@ -452,14 +461,23 @@ class _SpoolPort:
             yield from state_codec.loads(raw, max_bytes=self._services.bounds.max_batch_bytes)
 
     def release(self) -> None:
+        errors, remaining = [], []
         for ref in self._refs:
-            self._services.store.release(ref, owner=_SPOOL_OWNER)
-        self._refs = []
+            try:
+                self._services.store.release(ref, owner=_SPOOL_OWNER)
+            except BaseException as exc:
+                remaining.append(ref)
+                errors.append(exc)
+        self._refs = remaining
         # A borrower never releases or deletes the producer's immutable refs.
         self._borrowed = []
         self._borrowed_proofs = {}
         self._pending = []
         self._pending_bytes = self._empty_bytes
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise BaseExceptionGroup('spool cleanup failed', errors)
 
     def snapshot(self) -> dict[str, Any]:
         # Existing fragments are immutable; reconstruct their typed Records
@@ -665,6 +683,7 @@ class OperatorKernel:
         self._reducer_retained_bytes = 0
         self._order_retained_bytes = 0
         self._closed = False
+        self._closing = False
         self._restored = False
         self._image: dict[str, Any] | None = None
         self._segment_rows = _segment_rows(services)
@@ -769,7 +788,7 @@ class OperatorKernel:
 
     # -- K017 start ---------------------------------------------------------
     def start(self) -> None:
-        if self._closed:
+        if self._closed or self._closing:
             raise _err("INVALID_CONTRACT", "cannot start a closed kernel")
         if self._started:
             return
@@ -846,8 +865,12 @@ class OperatorKernel:
             if self._image is not None:
                 self._apply_image(self._image)
             self._started = True
-        except BaseException:
-            self._cleanup_on_failure()
+        except BaseException as error:
+            try:
+                self._cleanup_on_failure()
+            except BaseException as cleanup:
+                error.add_note(f'Original kernel cleanup remains pending: {cleanup!r}')
+                raise error from cleanup
             raise
 
     def _mark_recovery_restriction(self, reason):
@@ -902,7 +925,16 @@ class OperatorKernel:
         if slot == 0:
             self._instance = instance
 
+    def _detach_slot(self, instance, *, deadline):
+        from functools import partial
+        from demiflow.execution.operator_bindings.work import detach_work
+        if isinstance(instance, AsyncInstance):
+            instance.detach_work(partial(detach_work, adapter=self._adapter), deadline=deadline)
+
     def _close_slot(self, slot, instance, *, deadline=None):
+        if deadline is None:
+            deadline = time.monotonic() + self._services.bounds.timeout_ms / 1000
+        self._detach_slot(instance, deadline=deadline)
         key = self._resident_slots.get(slot)
         if key is not None:
             self._instance_pool.close_instance(key, instance, deadline=deadline)
@@ -1036,8 +1068,9 @@ class OperatorKernel:
     def _call_scope(self, slot):
         instance = self._slot_instance(slot)
         ordinal = instance.native_call_ordinal
+        following = _next_control_count(ordinal, 'call ordinal')
         result = _hash_id(['dataflow-call-v3', *instance.native_scope, ordinal])
-        instance.native_call_ordinal += 1
+        instance.native_call_ordinal = following
         return result, ordinal
 
     @property
@@ -1149,35 +1182,9 @@ class OperatorKernel:
             raise _err("RESOURCE_INFEASIBLE", "gpu role requires a gpu resource request")
 
     def _cleanup_on_failure(self) -> None:
-        # Startup restoration may already have launched native invocations.
-        # Their threads must finish before partial actor startup is unwound.
-        for instance in self._instances:
-            if instance is not None:
-                instance.request_stop()
-        if self._calls is not None:
-            try:
-                self._calls.close(timeout=min(30, self._services.bounds.timeout_ms / 1000))
-            except BaseException:
-                return  # Provider cleanup owns a worker that failed to drain.
-        for slot, instance in enumerate(self._instances):
-            if instance is None:
-                continue
-            try:
-                self._close_slot(slot, instance)
-            except BaseException:
-                pass
-        self._instances.clear()
-        self._instance = None
-        if self._recovery_rows is not None:
-            try:
-                self._recovery_rows.close()
-            except BaseException:
-                pass
-        for port in self._ports.values():
-            try:
-                port.release()
-            except BaseException:
-                pass
+        # The ordinary close path also owns partial startup. In particular a
+        # failed drain must leave its original instances/inputs reachable.
+        self.close(cancel=True)
 
     @property
     def spec(self):
@@ -1255,7 +1262,7 @@ class OperatorKernel:
                     # The old serial task path rotated its owner only after the
                     # previous callback ended. A controlled one-slot queue must
                     # preserve that boundary before advancing task provenance.
-                    yield from self._emit(self._calls.finish())
+                    yield from self._emit(self._calls.drain())
                 record = self._task_record(record)
             if self._calls is None:
                 yield from self._emit(preserve_block(invoke_unary(self._spec, record,
@@ -1283,6 +1290,7 @@ class OperatorKernel:
         # survivors or multiply the task count by the number of emitted rows.
         from demiflow.execution.contracts.dataflow import clone_record
         from demiflow.execution.contracts.dataflow_codec import _thaw_json
+        following = _next_control_count(self._task_frontier, 'task frontier')
         if self._task_origin:
             ordinal = self._task_frontier // self._task_rows
             record = clone_record(record, source_position={**_thaw_json(record.source_position),
@@ -1290,17 +1298,17 @@ class OperatorKernel:
         else:
             position = record.source_position.get('dataflow_task')
             ordinal = position.get('ordinal') if isinstance(position, Mapping) else None
-            if not isinstance(position, Mapping) or set(position) != {'group', 'ordinal'} or position.get('group') != self._task_group or type(ordinal) is not int or ordinal < 0:
+            if not isinstance(position, Mapping) or set(position) != {'group', 'ordinal'} or position.get('group') != self._task_group or type(ordinal) is not int or not 0 <= ordinal <= CONTROL_INT_MAX:
                 raise _err('INVALID_CONTRACT', 'logical task provenance is absent or invalid')
         if self._task_ordinal is not None and ordinal < self._task_ordinal:
             raise _err('INVALID_CONTRACT', 'logical callback tasks arrived out of order')
         if self._task_ordinal is not None and ordinal != self._task_ordinal and self._shared_actor is None:
             if isinstance(self._instance, AsyncInstance):
                 self._task_call_ordinal = self._instance.native_call_ordinal
-            _close_instance(self._instance)
+            self._close_slot(0, self._instance)
             self._instances[0] = self._instance = None
         self._task_ordinal = ordinal
-        self._task_frontier += 1
+        self._task_frontier = following
         return record
 
     def _append_batch(self, record):
@@ -1404,9 +1412,10 @@ class OperatorKernel:
 
     def _invoke_batch(self, batch):
         ordinal = self._batch_ordinal
+        following = _next_control_count(ordinal, 'batch ordinal')
         if self._batch_membership is not None:
             self._batch_membership.bind(ordinal,batch)
-        self._batch_ordinal += 1
+        self._batch_ordinal = following
         if self._calls is None:
             yield from self._emit(preserve_block(invoke_batch(self._spec, batch,
                 instance=(None if self._fixed_write_batch and not self._spec.configuration.get('write_selection')
@@ -1555,8 +1564,10 @@ class OperatorKernel:
             outputs = self._calls.finish() if wait_for_calls else self._calls.poll(max_records=1)
             yield from self._emit(outputs)
         if self._fixed_write_batch:
-            from demiflow.execution.outputs.write_operator import submit_write_batch
-            submit_write_batch(self._spec, (), services=self._services, ordinal=self._batch_ordinal, finish=True)
+            if self._adapter.finish is None:
+                raise _err('INVALID_CONTRACT', 'Sealed completion barrier has no finish adapter')
+            yield from self._emit(self._adapter.finish(self._spec, services=self._services,
+                mode='fixed_batch', ordinal=self._batch_ordinal))
 
     @property
     def retained_resident_bytes(self) -> int:
@@ -1668,65 +1679,39 @@ class OperatorKernel:
                         records.close()
                     finally:
                         order_iterator.close()
-        elif kind == 'WriteOp':
-            from contextlib import closing
-            from demiflow.execution.outputs.write_operator import submit_write
-            from demiflow.execution.outputs.write_projection import (
-                choose_record, output_reference, project_record, read_selection, seal_selection, selection_bits,
-            )
-
+        elif self._adapter.finish is not None:
             port = self._ports[self._port_order[0]]
-            manifest = port.whole_seal()
-            selection = None
-            if self._spec.configuration.get('write_selection'):
-                manifest = self._finish_cursor.get('selection')
-                if manifest is None:
-                    manifest = seal_selection(port, spec=self._spec, instance=self._slot_instance(0), services=services)
-                    self._finish_cursor['selection'] = manifest
-                selection, original, bits = read_selection(manifest, store=services.store, bounds=services.bounds)
-                if original != port.whole_seal() or selection['rows'] != port.count:
-                    raise _err('INCOMPATIBLE_HISTORY', 'Write selection changed its original finite input')
-                for ref in (manifest, bits):
-                    if ref not in self._spool_owner_refs:
-                        services.store.retain(ref, owner=_SPOOL_OWNER)
-                        self._spool_owner_refs.append(ref)
-            elif self._spec.configuration.get('output_ref'):
-                with closing(port.records()) as records:
-                    for record in records:
-                        choose_record(record, spec=self._spec, instance=None, services=services)
-            reply = submit_write(self._spec, manifest, services=services, ordinal=0)
-            reference = output_reference(reply, self._spec) if self._spec.configuration.get('output_ref') else None
-            choices = selection_bits(selection, store=services.store, bounds=services.bounds) if selection else None
-            with closing(port.records()) as records:
-                def projected():
-                    for record in records:
-                        choice = True if choices is None else next(choices)
-                        yield project_record(record, selected=choice, reference=reference,
-                                             spec=self._spec, services=services, schemas=self._schemas)
-                    if choices is not None and next(choices, None) is not None:
-                        raise _err('CORRUPT_ARTIFACT', 'Write selection exceeds original finite output')
-                try:
-                    yield from self._emit(projected())
-                finally:
-                    if choices is not None:
-                        choices.close()
+            instance = self._slot_instance(0) if self._spec.configuration.get('write_selection') else None
+            yield from self._emit(self._adapter.finish(self._spec, services=services,
+                mode='whole', ordinal=0, finite_input=port, instance=instance,
+                cursor=self._finish_cursor, schemas=self._schemas, retain=self._retain_finish_ref))
         elif kind == 'AggregateOp':
             from demiflow.execution.kernels.aggregate import finish_aggregate
             yield from self._emit(iter((finish_aggregate(self._ports['main'], spec=self._spec, services=services),)))
         else:
             raise _err("INVALID_CONTRACT", "kind has no finite-complete finish", kind=kind)
 
+    def _retain_finish_ref(self, ref):
+        if ref not in self._spool_owner_refs:
+            self._services.store.retain(ref, owner=_SPOOL_OWNER)
+            self._spool_owner_refs.append(ref)
+
     def _emit(self, records: Iterator[Record]) -> Iterator[Record]:
         if self._recovery_buffering:
             yield from records
             return
         for record in records:
+            if type(self._skip) is not int or not 0 <= self._skip <= CONTROL_INT_MAX:
+                raise _err('CORRUPT_ARTIFACT', 'Invalid output replay cursor')
             if self._skip > 0:
                 self._skip -= 1
                 continue
-            self._emitted += 1
+            following = _next_control_count(self._emitted, 'output cursor')
+            finish_next = (None if self._finish_cursor is None else
+                           _next_control_count(self._finish_cursor['emitted'], 'finite output cursor'))
+            self._emitted = following
             if self._finish_cursor is not None:
-                self._finish_cursor['emitted'] += 1
+                self._finish_cursor['emitted'] = finish_next
             self.observations.hold_output(record.encoded_bytes)
             try:
                 yield record
@@ -2047,27 +2032,17 @@ class OperatorKernel:
         self._finish_cursor = None
         cursor = image.get('finish_cursor')
         if cursor is not None:
-            fields = {'port', 'emitted'}
-            if self._spec.kind == 'WriteOp' and self._spec.configuration.get('write_selection'):
-                fields |= {'selection'}
             if (not self.finish_replayable or type(cursor) is not dict
-                    or set(cursor) != fields or cursor['port'] not in self._ports
+                    or not {'port', 'emitted'} <= set(cursor) or cursor['port'] not in self._ports
                     or type(cursor['emitted']) is not int or not 0 <= cursor['emitted'] <= self._emitted
+                    or cursor['emitted'] >= 2**63
                     or not all(port.eoi for port in self._ports.values())):
                 raise _err('INCOMPATIBLE_HISTORY', 'invalid finite output recovery frontier')
-            if 'selection' in cursor:
-                from demiflow.execution.outputs.write_projection import read_selection, selection_bits
-                selection, original, bits = read_selection(cursor['selection'], store=self._services.store,
-                                                           bounds=self._services.bounds)
-                port = self._ports[cursor['port']]
-                if original != port.whole_seal() or selection['rows'] != port.count:
-                    raise _err('INCOMPATIBLE_HISTORY', 'Restored selection changed the original input')
-                for _ in selection_bits(selection, store=self._services.store, bounds=self._services.bounds):
-                    self._services.check_stop()
-                for ref in (cursor['selection'], bits):
-                    if ref not in self._spool_owner_refs:
-                        self._services.store.retain(ref, owner=_SPOOL_OWNER)
-                        self._spool_owner_refs.append(ref)
+            if self._adapter.restore_finish is not None:
+                self._adapter.restore_finish(self._spec, services=self._services,
+                    finite_input=self._ports[cursor['port']], cursor=cursor, retain=self._retain_finish_ref)
+            elif set(cursor) != {'port', 'emitted'}:
+                raise _err('INCOMPATIBLE_HISTORY', 'Unknown finite output recovery fields')
             self._finish_cursor = dict(cursor)
             self._skip = cursor['emitted']
         from demiflow.execution.operator_bindings.state import validate_state_image
@@ -2133,43 +2108,73 @@ class OperatorKernel:
 
     # -- K022 close ---------------------------------------------------------
     def close(self, *, cancel=True, deadline=None) -> None:
-        self._reducer_retained_bytes = 0
-        self._order_retained_bytes = 0
         if self._closed:
             return
-        timeout = min(30, self._services.bounds.timeout_ms / 1000)
-        close_deadline = deadline
+        self._closing = True
         if deadline is None:
             deadline = time.monotonic() + self._services.bounds.timeout_ms / 1000
-        can_detach = not cancel and self._started and not self.pending_calls
+        can_park = not cancel and self._started and not self.pending_calls
         for slot, instance in enumerate(self._instances):
-            if instance is not None and (not can_detach or slot not in self._resident_slots):
+            if instance is not None and (not can_park or slot not in self._resident_slots):
                 instance.request_stop()
         if self._calls is not None:
-            self._calls.close(timeout=max(0, min(timeout, deadline - time.monotonic())))
-        self._closed = True
+            # A live synchronous callback can still use its actor and input.
+            # A timeout keeps all of those owners for the original retry.
+            self._calls.close(timeout=max(0, min(30, deadline - time.monotonic())))
         errors = []
         detached = []
         for slot, instance in enumerate(self._instances):
             if instance is None:
                 continue
             try:
-                if can_detach and slot in self._resident_slots:
-                    from functools import partial
-                    from demiflow.execution.operator_bindings.work import detach_work
-                    instance.detach_work(partial(detach_work, adapter=self._adapter), deadline=deadline)
-                    detached.append((self._resident_slots[slot], instance))
+                if can_park and slot in self._resident_slots and not instance._stopping.is_set():
+                    self._detach_slot(instance, deadline=deadline)
+                    instance.check_lifecycle()
+                    detached.append((slot, self._resident_slots[slot], instance))
                 else:
-                    self._close_slot(slot, instance, deadline=close_deadline)
+                    self._close_slot(slot, instance, deadline=deadline)
+                    self._instances[slot] = None
+                    if slot == 0:
+                        self._instance = None
             except BaseException as exc:
                 instance.request_stop()
                 errors.append(exc)
+        if errors:
+            # Failed detach/close has not proved that work resources are dead.
+            # Do not drop input/material roots or park another work over them.
+            self._raise_cleanup(errors)
+        if self._recovery_rows is not None:
+            try:
+                self._recovery_rows.close()
+                self._recovery_rows = None
+            except BaseException as exc:
+                errors.append(exc)
+        for port in self._ports.values():
+            try:
+                port.release()
+            except BaseException as exc:
+                errors.append(exc)
+        remaining_refs = []
+        for ref in self._spool_owner_refs:
+            try:
+                self._services.store.release(ref, owner=_SPOOL_OWNER)
+            except BaseException as exc:
+                remaining_refs.append(ref)
+                errors.append(exc)
+        self._spool_owner_refs = remaining_refs
+        if errors:
+            self._raise_cleanup(errors)
+        for slot, key, instance in detached:
+            try:
+                self._instance_pool.park(key, instance)
+                self._instances[slot] = None
+            except BaseException as exc:
+                errors.append(exc)
+        if errors:
+            self._raise_cleanup(errors)
         self._instances.clear()
         self._instance = None
-        # These are this kernel's uninvoked original members, not an EOI tail.
-        # Real calls have exited above; their own input/child holds remain
-        # independent if closing an instance reported an error. Dropping this
-        # buffer releases only its actual roots and never executes a callback.
+        # Only actual exit discharges this kernel's original retained roots.
         self._batch.clear()
         self._batch_retained_bytes = 0
         self._groups.clear()
@@ -2178,35 +2183,21 @@ class OperatorKernel:
         self._group_base.clear()
         self._group_bytes.clear()
         self._group_buffer_bytes = 0
+        self._reducer_retained_bytes = 0
+        self._order_retained_bytes = 0
         self._timer_deadline = None
         self._batch_deadline = None
         self._image = None
-        if self._recovery_rows is not None:
-            try:
-                self._recovery_rows.close()
-            except BaseException as exc:
-                errors.append(exc)
-        for port in self._ports.values():
-            try:
-                port.release()
-            except BaseException as exc:
-                errors.append(exc)
-        for ref in self._spool_owner_refs:
-            try:
-                self._services.store.release(ref, owner=_SPOOL_OWNER)
-            except BaseException as exc:
-                errors.append(exc)
-        self._spool_owner_refs = []
-        if not errors:
-            for key, instance in detached:
-                self._instance_pool.park(key, instance)
+        self._closed = True
+
+    @staticmethod
+    def _raise_cleanup(errors):
         if len(errors) == 1:
             raise errors[0]
-        if errors:
-            raise BaseExceptionGroup("operator cleanup failed", errors)
+        raise BaseExceptionGroup('operator cleanup failed', errors)
 
     def _require_started(self) -> None:
-        if self._closed:
+        if self._closed or self._closing:
             raise _err("INVALID_CONTRACT", "kernel is closed")
         if not self._started:
             raise _err("INVALID_CONTRACT", "kernel must start before use")

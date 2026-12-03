@@ -149,6 +149,10 @@ def validate_prediction_input(rows, schema, required, *, keyed):
 def correlate_prediction_input(rows, schema, identities):
     import pyarrow as pa
     from demiflow.data.training_schema import PREDICTION_ROW_ID
+    if (len(rows) != len(identities)
+            or any(type(key) is not str or not 0 < len(key) <= 128 for key in identities)
+            or len(set(identities)) != len(identities)):
+        raise DataflowError('INVALID_CONTRACT', 'Prediction identities must exactly cover distinct input members')
     rows = [{**row, PREDICTION_ROW_ID: key} for row, key in zip(rows, identities)]
     if schema is not None:
         schema = schema.append(pa.field(PREDICTION_ROW_ID, pa.string()))

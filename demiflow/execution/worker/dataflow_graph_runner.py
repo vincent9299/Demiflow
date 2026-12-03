@@ -724,8 +724,13 @@ class WorkerGraphRunner:
                     or (payload.get('work_id'), payload.get('assignment_epoch')) != (work.work_id, epoch)
                     or not self._step_lock.acquire(blocking=False)):
                 return False
-            self._idle_sent = False
         try:
+            # The input window may have changed after the optimistic check
+            # above. Recheck while owning the same lock as the business step,
+            # before accepting any body or changing activity bookkeeping.
+            if not self.input_ready(edge.consumer, edge.input_port):
+                return False
+            self._idle_sent = False
             # Copy the receiver's original context, including resource and
             # paid-call views. Inheriting the producer context would charge
             # and bind this callback to the wrong physical/work owner.
@@ -3317,7 +3322,6 @@ class WorkerGraphRunner:
     def _finish_node(self, occurrence):
         if occurrence in self._finished:
             return
-        self._finished.add(occurrence)
         self._dirty_metrics.add(occurrence)
         self._flush_metrics()
         if self.e._node_specs[occurrence].kernel.configuration.get('graph_observe'):
@@ -3327,6 +3331,7 @@ class WorkerGraphRunner:
         if self._work_binding is not None and self._work_binding[0].chunk is not None:
             self._chunk_closed_ports.update(edge.edge_id for edge in self._outgoing.get(occurrence, ())
                                            if edge.consumer in self.e._node_specs)
+            self._finished.add(occurrence)
             return  # Current-work EOF is never whole producer-partition EOI.
         for edge in self._outgoing.get(occurrence, ()):
             if edge.edge_id in self._closed_outputs:
@@ -3353,6 +3358,10 @@ class WorkerGraphRunner:
                         'route_epoch': spec.route_epoch,
                         'last_route_sequence': self._transport_tails.get((edge.edge_id, target))})
                 self._emitted_eoi.add(edge.edge_id)
+
+        # A failed flush/seal/send still owns its original output. Retrying
+        # must not skip that responsibility because of an early finished bit.
+        self._finished.add(occurrence)
 
     def _finite_buffer(self, spec):
         from demiflow.execution.exchange.segments import finite_buffer

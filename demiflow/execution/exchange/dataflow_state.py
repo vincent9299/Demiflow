@@ -10,9 +10,10 @@ under that lock; snapshots are plain Json documents, never live objects.
 """
 import threading
 from collections import deque
+from dataclasses import asdict
 from types import MappingProxyType
 
-from demiflow.execution.contracts.dataflow import Bounds, CreditLease, ExchangeSpec
+from demiflow.execution.contracts.dataflow import ArtifactRef, Bounds, CreditLease, EncodedRecord, ExchangeSpec, ProducerCompletion, thaw_json
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.exchange import ChannelSequence
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError, identifier
@@ -32,7 +33,7 @@ def checkpoint_channel_template(spec, *, leases, finite_seal=None):
     Includes the fields appended by snapshot_channels at actual persistence.
     """
     maximum = 2**63 - 1
-    return dict(schema='demiflow.channel_state.v3', channel_id=spec.channel_id,
+    return dict(schema='demiflow.channel_state.v6', distribution=distribution_document(spec), channel_id=spec.channel_id,
         edge_id=spec.edge_id, mode=spec.mode, routing=spec.routing, route_epoch=maximum,
         sequence_next=maximum, routing_ordinal=maximum,
         readers={reader: dict(cursor=maximum, rows_left=maximum, bytes_left=maximum,
@@ -42,6 +43,11 @@ def checkpoint_channel_template(spec, *, leases, finite_seal=None):
         leases=[dict(operation_id=f'{index:064x}', reader_id=max(spec.consumer_partitions, key=len),
                      rows=maximum, size_bytes=maximum) for index in range(leases)],
         buffer_segment=None, seal_ref=finite_seal, cut_id='f' * 64, plan_revision=maximum)
+
+
+def distribution_document(spec):
+    """The exact neutral Distribution value of the original sealed channel."""
+    return None if spec.distribution is None else thaw_json(asdict(spec.distribution))
 
 
 def _ident(value, label):
@@ -117,6 +123,7 @@ class ChannelSetState:
         "specs", "bounds", "route_epoch", "routing",
         "_channels", "_readers", "_leases", "_lease_bytes",
         "_resident_bytes", "_carriers", "_closed", "_close_reason", "_lock",
+        "_restored_channels", "_active_channels",
     )
 
     def __init__(self, specs, *, bounds):
@@ -132,6 +139,8 @@ class ChannelSetState:
         for spec in specs:
             if not isinstance(spec, ExchangeSpec):
                 raise DataflowError("INVALID_CONTRACT", "spec must be an ExchangeSpec")
+            if spec.chunk_domain_id is not None:
+                raise DataflowError("INVALID_CONTRACT", "chunk-domain work cannot open ordinary channels")
             _ident(spec.channel_id, "channel_id")
             if spec.channel_id in channels:
                 raise DataflowError("INVALID_CONTRACT", "duplicate channel_id")
@@ -149,6 +158,8 @@ class ChannelSetState:
                 raise DataflowError("BUDGET_EXCEEDED", "reader count exceeds max_partitions")
             if len(set(spec.producer_partitions)) != len(spec.producer_partitions):
                 raise DataflowError("INVALID_CONTRACT", "duplicate producer partition")
+            if len(spec.producer_partitions) > bounds.max_partitions:
+                raise DataflowError("BUDGET_EXCEEDED", "producer count exceeds max_partitions")
             _nonneg_int(spec.route_epoch, "route_epoch")
             _nonneg_int(spec.credit_rows, "credit_rows")
             _nonneg_int(spec.credit_bytes, "credit_bytes")
@@ -200,6 +211,8 @@ class ChannelSetState:
         self._lease_bytes = 0
         self._resident_bytes = 0
         self._carriers = []
+        self._restored_channels = set()
+        self._active_channels = set()
         self._closed = False
         self._close_reason = None
         self._lock = threading.RLock()
@@ -224,6 +237,12 @@ class ChannelSetState:
         if not callable(getattr(carrier, "close", None)):
             raise DataflowError("INVALID_CONTRACT", "carrier must expose close()")
         with self._lock:
+            if self._closed:
+                raise DataflowError("FENCED", "cannot attach a carrier to a closed channel set")
+            if any(item is carrier for item in self._carriers):
+                return
+            if len(self._carriers) >= self.bounds.max_edges:
+                raise DataflowError("BUDGET_EXCEEDED", "carrier count exceeds max_edges")
             self._carriers.append(carrier)
 
     @property
@@ -241,7 +260,7 @@ class ChannelSetState:
         with self._lock:
             return self._resident_bytes
 
-    def _credit_metadata_bytes(self, extra=None):
+    def _credit_metadata_bytes(self, extra=None, *, leases=None):
         """Actual lease descriptions; their logical byte credit is not a body.
 
         Payload storage belongs to the original peer/frame or durable owner.
@@ -251,13 +270,14 @@ class ChannelSetState:
         """
         import sys
         from demiflow.execution.contracts.record_codec import metadata_bytes
-        if self._leases is _EMPTY_LEASES and extra is None:
+        ledger = self._leases if leases is None else leases
+        if not ledger and extra is None:
             return 0  # No per-work table allocation exists in the empty state.
-        values = tuple(self._leases.values()) + (() if extra is None else (extra,))
+        values = tuple(ledger.values()) + (() if extra is None else (extra,))
         # Reserve a bounded dictionary slot before insertion; never allocate
         # a shadow lease table merely to discover its capacity.
-        table_bytes = (sys.getsizeof(self._leases) if extra is None else
-                       max(sys.getsizeof(self._leases), 256 + 64 * len(values)))
+        table_bytes = (sys.getsizeof(ledger) if extra is None else
+                       max(sys.getsizeof(ledger), 256 + 64 * len(values)))
         fields = tuple(vars(value) for value in values)
         return (table_bytes + sum(sys.getsizeof(value) for value in values)
                 + metadata_bytes(fields) - sys.getsizeof(fields))
@@ -318,9 +338,19 @@ class ChannelSetState:
             return self._channel(channel_id)["sequence"]._next
 
     def enqueue(self, channel_id, sequence, encoded):
+        _nonneg_int(sequence, "buffer sequence")
+        if (not isinstance(encoded, EncodedRecord) or sequence != encoded.sequence
+                or encoded.encoded_bytes <= 0):
+            raise DataflowError("INVALID_CONTRACT", "buffer needs the original EncodedRecord sequence")
+        if encoded.data is not None and len(encoded.data) != encoded.encoded_bytes:
+            raise DataflowError("INVALID_CONTRACT", "buffer record size differs from its encoded bytes")
+        if encoded.ref is not None and encoded.ref.size_bytes != encoded.encoded_bytes:
+            raise DataflowError("INVALID_CONTRACT", "buffer record size differs from its artifact")
         with self._lock:
             channel = self._open_channel(channel_id)
             size = encoded.encoded_bytes
+            if size > min(channel["buffer_cap"], self.bounds.max_resident_bytes):
+                raise DataflowError("BUDGET_EXCEEDED", "record can never fit the sealed buffer window")
             if channel["buffer_bytes"] + size > channel["buffer_cap"]:
                 raise DataflowError("CAPACITY_PENDING", "channel buffer is full", retryable=True)
             if self._resident_bytes + self._credit_metadata_bytes() + size > self.bounds.max_resident_bytes:
@@ -328,6 +358,7 @@ class ChannelSetState:
             channel["buffer"].append((sequence, encoded))
             channel["buffer_bytes"] += size
             self._resident_bytes += size
+            self._active_channels.add(channel_id)
 
     def drain_buffer(self, channel_id):
         with self._lock:
@@ -360,14 +391,15 @@ class ChannelSetState:
                     raise DataflowError("INVALID_CONTRACT",
                                         "operation_id already reserved different credit")
                 return existing
-            spec = channel["spec"]
             if size_bytes > reader["bytes_total"] or rows > reader["rows_total"]:
                 raise DataflowError("BUDGET_EXCEEDED",
                                     "record exceeds the credit window and can never be admitted")
             if len(self._leases) >= self.bounds.max_pending_events:
-                raise DataflowError("BUDGET_EXCEEDED", "outstanding credit ledger is full")
+                raise DataflowError("CAPACITY_PENDING", "outstanding credit ledger is full", retryable=True)
             lease = CreditLease(operation_id=operation_id, channel_id=channel_id,
                                 reader_id=reader_id, rows=rows, size_bytes=size_bytes)
+            if self._credit_metadata_bytes(lease, leases=_EMPTY_LEASES) > self.bounds.max_resident_bytes:
+                raise DataflowError("BUDGET_EXCEEDED", "credit description can never be admitted by the resident window")
             metadata = self._credit_metadata_bytes(lease)
             if (reader["rows_left"] < rows or reader["bytes_left"] < size_bytes
                     or self._resident_bytes + metadata > self.bounds.max_resident_bytes):
@@ -380,6 +412,7 @@ class ChannelSetState:
             if self._leases is _EMPTY_LEASES:
                 self._leases = {}
             self._leases[operation_id] = lease
+            self._active_channels.add(channel_id)
             return lease
 
     def release(self, lease):
@@ -393,8 +426,11 @@ class ChannelSetState:
             if existing != lease:
                 raise DataflowError("INVALID_CONTRACT", "lease does not match the reservation")
             reader = self._reader(lease.channel_id, lease.reader_id)
-            reader["rows_left"] = min(reader["rows_total"], reader["rows_left"] + lease.rows)
-            reader["bytes_left"] = min(reader["bytes_total"], reader["bytes_left"] + lease.size_bytes)
+            if (reader["rows_left"] + lease.rows > reader["rows_total"]
+                    or reader["bytes_left"] + lease.size_bytes > reader["bytes_total"]):
+                raise DataflowError("INVALID_CONTRACT", "release would exceed the original connection grant")
+            reader["rows_left"] += lease.rows
+            reader["bytes_left"] += lease.size_bytes
             self._lease_bytes -= lease.size_bytes
             del self._leases[lease.operation_id]
             if not self._leases:
@@ -420,6 +456,7 @@ class ChannelSetState:
         with self._lock:
             reader = self._reader(channel_id, reader_id)
             reader["tombstone"] = reason
+            self._active_channels.add(channel_id)
 
     def cancel_channel(self, channel_id, reason):
         if not isinstance(reason, str):
@@ -427,6 +464,7 @@ class ChannelSetState:
         with self._lock:
             channel = self._channel(channel_id)
             channel["tombstone"] = reason
+            self._active_channels.add(channel_id)
             for reader_id in channel["spec"].consumer_partitions:
                 self._readers[(channel_id, reader_id)]["tombstone"] = reason
 
@@ -440,6 +478,7 @@ class ChannelSetState:
             if partition_id not in channel["spec"].producer_partitions:
                 raise DataflowError("INVALID_CONTRACT", "EOI from a non-producer partition")
             channel["eoi"][partition_id] = True
+            self._active_channels.add(channel_id)
 
     def eoi_partitions(self, channel_id):
         with self._lock:
@@ -452,21 +491,37 @@ class ChannelSetState:
             if partition_id not in channel["spec"].producer_partitions:
                 raise DataflowError("FENCED", "Stopped output belongs to another producer")
             channel["stopped"].add(partition_id)
+            self._active_channels.add(channel_id)
 
     def register_completion(self, channel_id, completion):
         with self._lock:
             channel = self._channel(channel_id)
-            if completion.partition_id not in channel["spec"].producer_partitions:
+            if (not isinstance(completion, ProducerCompletion)
+                    or completion.partition_id not in channel["spec"].producer_partitions
+                    or any(item.generation != completion.generation
+                           for item in channel["completions"].values())):
                 raise DataflowError("INVALID_CONTRACT", "completion from a non-producer partition")
+            previous = channel["completions"].get(completion.partition_id)
+            if previous is not None and previous != completion:
+                raise DataflowError("INVALID_CONTRACT", "conflicting original producer completion")
             channel["completions"][completion.partition_id] = completion
+            self._active_channels.add(channel_id)
 
     def completions(self, channel_id):
         with self._lock:
             return dict(self._channel(channel_id)["completions"])
 
     def set_seal(self, channel_id, ref):
+        from demiflow.execution.exchange.dataflow_channels import SEAL_MEDIA_TYPE
         with self._lock:
-            self._channel(channel_id)["seal_ref"] = ref
+            channel = self._channel(channel_id)
+            if (not isinstance(ref, ArtifactRef) or ref.media_type != SEAL_MEDIA_TYPE
+                    or channel["spec"].mode != "finite_sealed" or not channel["spec"].scope_id):
+                raise DataflowError("INVALID_CONTRACT", "seal requires an original finite scope artifact")
+            if channel["seal_ref"] is not None and channel["seal_ref"] != ref:
+                raise DataflowError("INVALID_CONTRACT", "cannot replace the original finite scope seal")
+            channel["seal_ref"] = ref
+            self._active_channels.add(channel_id)
 
     def seal_ref(self, channel_id):
         with self._lock:
@@ -479,9 +534,29 @@ class ChannelSetState:
         (never re-granted); buffered data is re-enqueued separately by X009."""
         with self._lock:
             channel = self._channel(channel_id)
-            frontier = doc["sequence_next"]
-            _nonneg_int(frontier, "saved sequence frontier")
-            channel["sequence"]._next = frontier
+            if (self._closed or channel_id in self._restored_channels
+                    or channel_id in self._active_channels):
+                raise DataflowError("FENCED", "cannot restore over a closed, restored or active channel")
+            from demiflow.execution.exchange.dataflow_channels import _validate_completion_state, channel_producer_completions
+            if type(doc) is not dict:
+                raise DataflowError("CORRUPT_ARTIFACT", "saved channel must be a document")
+            _validate_completion_state({"buffer_segment": None, "seal_ref": None, **doc}, channel["spec"], self.bounds)
+            completions = channel_producer_completions(doc)
+            if any(item.partition_id not in channel["spec"].producer_partitions
+                   or item.generation != channel["spec"].route_epoch for item in completions):
+                raise DataflowError("CORRUPT_ARTIFACT", "restored completion differs from its original producer generation")
+            projected = dict(self._leases)
+            for lease_doc in doc["leases"]:
+                lease = CreditLease(channel_id=channel_id, **lease_doc)
+                if lease.operation_id in projected:
+                    raise DataflowError("CORRUPT_ARTIFACT", "saved channels repeat an original operation")
+                projected[lease.operation_id] = lease
+            if len(projected) > self.bounds.max_pending_events:
+                raise DataflowError("BUDGET_EXCEEDED", "restored credit descriptions exceed the shared slot window")
+            if self._resident_bytes + self._credit_metadata_bytes(leases=projected) > self.bounds.max_resident_bytes:
+                raise DataflowError("BUDGET_EXCEEDED", "restored credit descriptions exceed the original resident window")
+            # All validation and prospective allocation precede the first write.
+            channel["sequence"]._next = doc["sequence_next"]
             spec = channel["spec"]
             for reader_id in spec.consumer_partitions:
                 saved = doc["readers"][reader_id]
@@ -493,16 +568,10 @@ class ChannelSetState:
             channel["eoi"] = {partition: True for partition in doc["eoi"]}
             channel["stopped"] = set(doc.get("stopped", ()))
             channel["tombstone"] = doc["tombstone"]
-            for lease_doc in doc["leases"]:
-                lease = CreditLease(operation_id=lease_doc["operation_id"],
-                                    channel_id=channel_id, reader_id=lease_doc["reader_id"],
-                                    rows=lease_doc["rows"], size_bytes=lease_doc["size_bytes"])
-                if self._leases is _EMPTY_LEASES:
-                    self._leases = {}
-                self._leases[lease.operation_id] = lease
-                self._lease_bytes += lease.size_bytes
-            if self._resident_bytes + self._credit_metadata_bytes() > self.bounds.max_resident_bytes:
-                raise DataflowError("BUDGET_EXCEEDED", "restored credit descriptions exceed the original resident window")
+            channel["completions"] = {item.partition_id: item for item in completions}
+            self._leases = projected or _EMPTY_LEASES
+            self._lease_bytes = sum(lease.size_bytes for lease in projected.values())
+            self._restored_channels.add(channel_id)
 
     def snapshot_document(self, channel_id):
         with self._lock:
@@ -519,7 +588,8 @@ class ChannelSetState:
                 }
             ordinal = self.routing.values().get(channel_id, 0) if self.routing is not None else 0
             return {
-                "schema": "demiflow.channel_state.v3",
+                "schema": "demiflow.channel_state.v6",
+                "distribution": distribution_document(spec),
                 "channel_id": channel_id,
                 "edge_id": spec.edge_id,
                 "mode": spec.mode,
@@ -545,15 +615,14 @@ class ChannelSetState:
     def close(self):
         """Idempotent carrier shutdown; one failure never skips the others.
 
-        Confirmed transient leases (buffers fully drained) are returned; when
-        data remains buffered the outstanding ownership stays recorded as
-        unknown instead of being fake-released. Recovery materials remain
+        Empty local buffers do not prove downstream admission or body release.
+        Outstanding leases remain until the original authenticated ACK. Failed
+        carriers remain registered so a later close can retry them; successful
+        carriers are retired exactly once. Recovery materials remain
         with their original artifact/capture owners; this credit ledger cannot
         reclaim them or manufacture a channel_id storage owner.
         """
         with self._lock:
-            if self._closed:
-                return
             self._closed = True
             self._close_reason = self._close_reason or "closed"
             carriers = tuple(self._carriers)
@@ -563,16 +632,8 @@ class ChannelSetState:
                 carrier.close()
             except BaseException as exc:
                 errors.append(exc)
-        with self._lock:
-            drained = all(not channel["buffer"] for channel in self._channels.values())
-            if drained:
-                for lease in tuple(self._leases.values()):
-                    reader = self._readers[(lease.channel_id, lease.reader_id)]
-                    reader["rows_left"] = min(reader["rows_total"], reader["rows_left"] + lease.rows)
-                    reader["bytes_left"] = min(reader["bytes_total"],
-                                              reader["bytes_left"] + lease.size_bytes)
-                self._leases = _EMPTY_LEASES
-                self._resident_bytes = 0
-                self._lease_bytes = 0
+            else:
+                with self._lock:
+                    self._carriers = [item for item in self._carriers if item is not carrier]
         if errors:
             raise errors[0]
