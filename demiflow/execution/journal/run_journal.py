@@ -2819,7 +2819,7 @@ class RunJournal:
             self._storage_usage(db)
 
     @staticmethod
-    def _storage_usage(db):
+    def _storage_quantities(db):
         from demiflow.execution.contracts.recovery_contract import RecoveryContractError
         total, objects = db.execute('SELECT bytes,object_bytes FROM runtime_storage WHERE singleton=1').fetchone()
         admission = db.execute("SELECT consumed FROM runtime_budgets WHERE name='image_scratch_admission_bytes'").fetchone()
@@ -2834,14 +2834,37 @@ class RunJournal:
         if dataflow is not None:
             total += dataflow[0]
             limit = min(limit, dataflow[1])
+        from demiflow.execution.journal.checkpoint_plans import remaining
         from demiflow.execution.journal.chunk_scopes import unused
-        if total + unused(db) > limit:
+        pending = remaining(db)
+        if pending > (dataflow[0] if dataflow is not None else 0):
+            raise RecoveryContractError('Checkpoint remaining storage exceeds its original total charge')
+        # artifact_staging_bytes records both occupied allocations and unspent P.
+        # Reclassify that same charge; do not introduce another reservation.
+        return total - pending, unused(db), pending, limit
+
+    @staticmethod
+    def _storage_usage(db):
+        occupied, chunks, checkpoint, limit = RunJournal._storage_quantities(db)
+        if occupied + chunks + checkpoint > limit:
             raise ExecutionBudgetExceeded('max_scratch_bytes', 'Runtime storage and chunk responsibility exceed scratch admission budget')
-        return total
+        return occupied
 
     def storage_usage(self):
+        """Occupied U, with the original U + L + P admission still validated."""
         with self._connection() as db:
+            db.execute('BEGIN')
             return self._storage_usage(db)
+
+    def storage_admission_usage(self):
+        """Read occupied U plus outstanding L/P; this snapshot grants no bytes."""
+        with self._connection() as db:
+            db.execute('BEGIN')
+            occupied, chunks, checkpoint, limit = self._storage_quantities(db)
+            total = occupied + chunks + checkpoint
+            if total > limit:
+                raise ExecutionBudgetExceeded('max_scratch_bytes', 'Original storage obligations exceed admission budget')
+            return total
 
     def release_temporaries(self, fence, names):
         """Forget only absent private files after their producer has joined.

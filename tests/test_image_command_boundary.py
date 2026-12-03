@@ -281,7 +281,7 @@ def test_owned_material_hold_releases_only_after_original_last_owner(tmp_path):
         assert members == (ref,)
         journal, run = f['run'].journal, f['run']
         journal.retain_artifact_closure(run.fence, ref, owner='content-consumer',
-            operation_id=identity('content-consumer-retain'), members=members)
+            operation_id=identity('content-consumer-retain'), bounds=f['bounds'])
         journal.clean_orphans(run.fence)
         assert value.read(max_bytes=4096) == f['raw']
         journal.release_artifact_closure(run.fence, ref, owner='content-consumer',

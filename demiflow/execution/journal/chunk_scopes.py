@@ -254,7 +254,8 @@ def begin(journal, db, context, *, allocation_scope_id, reservation_id, store_id
             raise DataflowError('BUDGET_EXCEEDED', 'Scope metadata exceeds original journal bound')
         total = journal._storage_usage(db)
         ceiling_now = min(ceiling, json.loads(db.execute('SELECT document FROM runtime_identity').fetchone()[0])['limits']['max_scratch_bytes'])
-        if total + unused(db) + policy.max_chunk_spill_bytes > ceiling_now:
+        from .checkpoint_plans import remaining
+        if total + unused(db) + remaining(db) + policy.max_chunk_spill_bytes > ceiling_now:
             raise ExecutionBudgetExceeded('max_scratch_bytes', 'Original run cannot admit another complete chunk peak')
         db.execute('INSERT INTO runtime_artifact_scopes VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)',
             (allocation_scope_id, context.action_id, domain, split_no, chunk_no, start_raw, physical.plan_id,
@@ -266,7 +267,7 @@ def begin(journal, db, context, *, allocation_scope_id, reservation_id, store_id
             if set(member.occurrences) & set(policy.occurrences):
                 db.execute("INSERT INTO runtime_artifact_scope_producers(scope_id,stage_id,status) VALUES (?,?,'unassigned')",
                            (allocation_scope_id, member.stage_id))
-        journal._storage_usage(db)  # Original total already includes P; add L exactly once.
+        journal._storage_usage(db)  # Validate original U + L + remaining P exactly once.
     elif original[:5] != (physical.plan_id, capability['capability_digest'], start_raw, policy.max_chunk_spill_bytes, ceiling):
         raise DataflowError('FENCED', 'Immutable chunk scope changed')
     elif original[5] == 'settled':
