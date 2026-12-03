@@ -78,6 +78,15 @@ def _build_v3_executor(config, *, control, peer_bind_host):
     transport = config.get("transport")
     if transport is None:
         transport = control
+    from demiflow.execution.storage.lease import validate_reclamation_binding
+    if 'reclamation_binding' not in config:
+        raise DataflowError('INVALID_CONTRACT', 'Worker launch lacks its original reclamation binding')
+    shared_store = getattr(transport, 'store', None)
+    store_id = config.get('store_id')
+    binding = validate_reclamation_binding(config['reclamation_binding'], store_id=store_id)
+    if (shared_store is None or shared_store.store_id != store_id
+            or shared_store.reclamation_binding != binding):
+        raise DataflowError('FENCED', 'Worker launch changed its authenticated store reclamation binding')
     cache_value = config.get("cache")
     owned_cache = None
     if cache_value is None:
@@ -112,6 +121,11 @@ def validate_worker_launch(launch_spec):
         raise ProtocolError("UNSUPPORTED_CAPABILITY", "pre-v3 worker execution has been retired")
     if type(launch_spec["dataflow_v3"]) is not dict or not launch_spec["dataflow_v3"]:
         raise ProtocolError("INVALID_SPEC", "worker launch requires a sealed dataflow payload")
+    config = launch_spec['dataflow_v3']
+    if 'reclamation_binding' not in config or type(config.get('store_id')) is not str:
+        raise ProtocolError('INVALID_SPEC', 'worker launch requires its original store reclamation binding')
+    from demiflow.execution.storage.lease import validate_reclamation_binding
+    validate_reclamation_binding(config['reclamation_binding'], store_id=config['store_id'])
 
 
 class WorkerRuntime:
@@ -463,7 +477,8 @@ def make_runtime_services(assignment: WorkerAssignment, *, transport: "ControlTr
     store_id = assignment.sealed.code_pin_ref.store_id
     if store_id != shared_store.store_id:
         raise DataflowError("INVALID_CONTRACT", "assignment artifacts belong to another store domain")
-    store = RunArtifactStore(root=shared_store.root, store_id=store_id, journal=journal, bounds=bounds)
+    store = RunArtifactStore(root=shared_store.root, store_id=store_id, journal=journal, bounds=bounds,
+                             reclamation_binding=shared_store.reclamation_binding)
     diagnostics = None
     try:
         programs = load_worker_programs(assignment, store=store, bounds=bounds, cache=cache)
