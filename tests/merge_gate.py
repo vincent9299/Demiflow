@@ -115,13 +115,14 @@ GUARDS = (
     'tests/test_write_selection_projection.py',
     'tests/test_forge_release_boundaries.py',
     'tests/test_release_gate.py',
+    'tests/test_m16_contract_boundaries.py',
 )
 
 # The remaining frozen owners. The four business queue implementations were
 # retired together with their SDK/driver/wire consumers by decision D15.
 FROZEN = {'demiflow/execution/contracts/exchange.py': 'ef3eebd8df881b09f62e86002924fde991e276f499cd27e9b6bcf359ec0f84ce',
  'demiflow/planning/dag.py': 'be22c2dc4914e24731cc68690949ddc07481f53112b500562c8946bb7ed65728',
- 'demiflow/resources/contracts.py': '8e090293311530f933009cfcd79d2553f783c3bbbdc17a2f944454ee30817b00'}
+ 'demiflow/resources/contracts.py': '0536d2831d39eb2319dba0590870fa5ca7c590df519167985c9ed15fa15fe8a3'}
 
 PRIVATE_DIRECTORIES = {'DEMIFLOW_RESOURCE_ROOT': 'resources', 'DEMIFLOW_RESOURCE_HOME': 'home',
                        'DEMIFLOW_FORGE_DOMAIN': 'forge', 'DEMIFLOW_LOCATION_CACHE': 'locations'}
