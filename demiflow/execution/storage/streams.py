@@ -242,7 +242,19 @@ def store_mapped_arrow(batch, bindings, schema_ref, *, store, bounds, assignment
     from demiflow.execution.contracts.dataflow import ArtifactRef, Record
     from demiflow.execution.contracts.dataflow_codec import _thaw_json as thaw_control_json
     from demiflow.execution.contracts.record_codec import _encode_record_document as encode_record_document
+    from demiflow.execution.contracts.record_codec import metadata_bytes, _json_shape
     window = _window(bounds, assignment)
+    header_limit = min(8192, bounds.max_control_bytes)
+    if len(bindings) != batch.num_rows:
+        raise DataflowError('INVALID_CONTRACT', 'Mapped Arrow bindings differ from batch rows')
+    # A member is a 64-character digest even before JSON punctuation. Admit
+    # bounded metadata and original positions before constructing their copies.
+    metadata = 512 + batch.num_rows * 1024
+    if batch.num_rows * 68 + 128 > header_limit:
+        return None
+    metadata += 3 * metadata_bytes(tuple((source.source_position, source.material_refs) for _, source in bindings))
+    if retained_bytes + metadata + 4 * header_limit > _resident_budget(bounds, assignment):
+        return None
     sizes = []
     for index in range(batch.num_rows):
         size = row_upper(batch, index)
@@ -253,17 +265,24 @@ def store_mapped_arrow(batch, bindings, schema_ref, *, store, bounds, assignment
             return None
         sizes.append(exact)
     members = [mapped_member(key, source.source_position) for key, source in bindings]
-    header = json.dumps(dict(v=1, members=members, sizes=sizes, schema=schema_ref.digest,
-                             count=batch.num_rows), sort_keys=True, separators=(',', ':')).encode()
-    if len(header) > min(8192, bounds.max_control_bytes):
+    value = dict(v=1, members=members, sizes=sizes, schema=schema_ref.digest, count=batch.num_rows)
+    try:
+        header_size, header_resident = _json_shape(value, header_limit)
+    except DataflowError as exc:
+        if exc.code == 'BUDGET_EXCEEDED':
+            return None
+        raise
+    if retained_bytes + metadata + header_resident + 2 * header_size > _resident_budget(bounds, assignment):
         return None
+    header = json.dumps(value, sort_keys=True, separators=(',', ':')).encode()
     estimate = pa.ipc.get_record_batch_size(batch) + schema_ref.size_bytes + len(header) + 256
     if estimate > window or retained_bytes + 8 * estimate + window > _resident_budget(bounds, assignment):
         return None
     probe = ArtifactRef('0' * 64, estimate, schema_ref.store_id, '0' * 64, MAPPED_ARROW_MEDIA)
     def records(ref):
-        return [Record(key, thaw_control_json(source.source_position), ref, None, size,
-                       source.sequence, schema_ref) for (key, source), size in zip(bindings, sizes)]
+        for (key, source), size in zip(bindings, sizes):
+            yield Record(key, thaw_control_json(source.source_position), ref, None, size,
+                         source.sequence, schema_ref, material_refs=source.material_refs)
     try:
         for record in records(probe):
             encode_record_document(record, max_bytes=bounds.max_row_bytes)
@@ -272,7 +291,7 @@ def store_mapped_arrow(batch, bindings, schema_ref, *, store, bounds, assignment
             return None
         raise
     ref = put_arrow_batch(batch, header, estimate, MAPPED_ARROW_MEDIA, store)
-    return records(ref)
+    return list(records(ref))
 
 
 def read_kernel_image(store, ref, bounds, *, occurrence, partition, admit=None):
@@ -310,6 +329,12 @@ def materialize_row(record, *, store, bounds, assignment=None, measured=False, r
     if (record.inline is None) == (record.payload_ref is None):
         raise DataflowError("INVALID_CONTRACT", "record must carry exactly one of inline/payload_ref")
     if record.inline is not None:
+        from demiflow.execution.contracts.buffer_layout import BufferRowRef
+        if type(record.inline) is BufferRowRef:
+            from demiflow.execution.contracts.record_codec import _typed_shape, admit_workspace
+            _, backing, copy_peak = _typed_shape(record.inline, bounds.max_row_bytes)
+            admit_workspace(backing + copy_peak, bounds,
+                            resident_bytes=stage_resident_bytes(assignment), retained=retained)
         return thaw_record_value(record.inline)
     from demiflow.execution.contracts.record_codec import is_arrow_record
     from demiflow.execution.storage.arrow_payload import materialize_arrow_row

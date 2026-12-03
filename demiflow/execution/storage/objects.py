@@ -366,6 +366,11 @@ class RunArtifactStore:
 
     def bind_driver_bounds(self, bounds: "Bounds") -> None:
         """Use the admitted action limits for both local files and journal reservations."""
+        from demiflow.execution.storage.staging import DriverArtifactPort
+        if (self._readonly or getattr(self, '_writer_parent', None) is not None
+                or type(self._journal) is not DriverArtifactPort):
+            raise DataflowError('FENCED', 'Only the original driver store can bind action bounds')
+        self._check_writer_open()
         self._journal.bind_bounds(bounds)
         with self._file_state.lock:
             if self._writer_slot and self._writer_limit != bounds.max_open_files:
@@ -840,21 +845,46 @@ class RunArtifactStore:
         self._object_path(ref)
         self._journal.release_materialized(ref, owner=owner)
 
+    @store_operation
+    def release_materialized_closure(self, ref, *, owner):
+        """Retire this result handle's original closure after its action ends."""
+        from .staging import DriverArtifactPort
+        if self._readonly or type(self._journal) is not DriverArtifactPort:
+            raise DataflowError('FENCED', 'Materialized closure release requires its original driver port')
+        identifier(owner)
+        self._object_path(ref)
+        self._journal.release_materialized_closure(ref, owner=owner)
+
     def close(self):
+        # Seal publication before cleanup: a failing cache must not leave a
+        # live writer or prevent release of its original lease/file charge.
+        self._writer_closed = True
+        error = None
         cache = getattr(self, '_arrow_payload_cache', None)
         if cache is not None:
-            cache.close()
+            try:
+                cache.close()
+            except BaseException as exc:
+                error = exc
         # Read-only/result handles may still read explicitly rooted history.
         # New publications require a new active store owner.
-        self._writer_closed = True
         lease, self._writer_lease = self._writer_lease, None
-        if lease is not None:
-            try:
+        try:
+            if lease is not None:
                 lease.close()
-            finally:
-                if self._writer_slot:
-                    self._writer_slot = False
+        except BaseException as exc:
+            if error is None:
+                error = exc
+        finally:
+            if self._writer_slot:
+                self._writer_slot = False
+                try:
                     _release_files(self._file_state,1,self._writer_limit)
+                except BaseException as exc:
+                    if error is None:
+                        error = exc
+        if error is not None:
+            raise error
 
     def __del__(self):
         if getattr(self, '_writer_lease', None) is not None:
@@ -914,6 +944,23 @@ def readonly_run_store(directory, *, store_id, bounds):
     comes from its authenticated artifact reference. Reading history creates no
     directories, reservations or journal writes.
     """
+    from demiflow.execution.journal.run_journal import RunJournal
+    from .lease import journal_identity, validate_reclamation_binding
+    journal = RunJournal(directory)
+    protocol = journal.dataflow_gc_protocol()
+    binding = validate_reclamation_binding(journal.source_binding(
+        identity(['artifact-reclamation-binding-v1', store_id])), store_id=store_id)
+    # The durable observation is descriptive, not a new collector permission.
+    # Even without a reclamation capability, original v2 reads keep object SH.
     store = RunArtifactStore(root=Path(directory).absolute() / ".dataflow-store", store_id=store_id,
-                             journal=None, bounds=bounds, readonly=True)
-    return store
+                             journal=None, bounds=bounds, readonly=True, reclamation_binding=binding)
+    try:
+        if protocol is not None and protocol[2]:
+            expected = journal_identity(protocol)
+            if store._lease_identity != expected:
+                raise DataflowError('FENCED', 'Historical artifact root differs from its original journal')
+            store._lease_identity, store._protocol_required = expected, True
+        return store
+    except BaseException:
+        store.close()
+        raise

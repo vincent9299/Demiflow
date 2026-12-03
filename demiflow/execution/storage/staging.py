@@ -337,6 +337,11 @@ def staging_reservation_bound(required, *, maximum, spill_budget):
 
 
 def grow_staging(journal, operation, *, reserved, required, maximum, spill_budget=None):
+    if (any(type(v) is not int or not 0 <= v < 2**63 for v in (reserved, required, maximum))
+            or not 0 <= reserved < required <= maximum
+            or (spill_budget is not None and (type(spill_budget) is not int
+                                             or not 0 < spill_budget < 2**63))):
+        raise DataflowError('INVALID_CONTRACT', 'Staging growth requires bounded original extents')
     # Disk reservation only: this does not allocate a resident byte buffer.
     # Start small and grow geometrically. Large disk grants amortize control
     # round-trips in at most 8 MiB steps, also capped at 1/64 of the task grant
@@ -433,35 +438,11 @@ def apply_artifact_command(action: "RunAction", command: ArtifactCommand, *, bou
             raise DataflowError('FENCED', 'Driver checkpoint purpose cannot replace worker capture authority')
         checkpoint = dict(driver_cut_key=checkpoint_cut_key, action_id=action.action_id, bounds=bounds)
     if command.kind == 'retain_closure':
-        from demiflow.execution.storage.gc import material_closure_members
-
-        members = material_closure_members(action.context, bounds, (command.ref,))
-        chunk_root = None
-        if command.allocation_scope_id is not None:
-            from demiflow.execution.contracts.dataflow import WORK_CHUNK_MEDIA, WORK_COMPLETION_MEDIA, ArtifactRef
-            from demiflow.execution.contracts.dataflow_codec import decode_wire
-            from demiflow.execution.storage.objects import RunArtifactStore
-            from demiflow.execution.storage.segments import block_totals, SEGMENTS_MEDIA
-            from contextlib import closing
-            name = {WORK_CHUNK_MEDIA: 'WorkChunk', WORK_COMPLETION_MEDIA: 'WorkCompletion'}.get(command.ref.media_type)
-            if name is None or command.ref.size_bytes > min(bounds.max_control_bytes, bounds.max_resident_bytes // 32):
-                raise DataflowError('INVALID_CONTRACT', 'Scope root is not a bounded typed chunk descriptor')
-            with closing(RunArtifactStore(root=action.context.directory / '.dataflow-store', store_id=command.ref.store_id,
-                                         journal=None, bounds=bounds, readonly=True)) as view:
-                chunk_root = decode_wire(b''.join(view.read(command.ref, max_bytes=bounds.max_control_bytes)),
-                                         type_name=name, bounds=bounds)
-                chunk = chunk_root if name == 'WorkChunk' else chunk_root.chunk
-                if chunk is None or type(chunk.input_ref) is not ArtifactRef:
-                    raise DataflowError('INVALID_CONTRACT', 'Durable chunk requires its original indexed input')
-                actual = block_totals(view, chunk.input_ref, bounds)
-                if chunk.row_count == 0 and chunk.input_ref.size_bytes == 0:
-                    actual = (0, 0)  # Real empty EOF has the original zero-byte records leaf.
-                if actual != (chunk.row_count, chunk.encoded_bytes):
-                    raise DataflowError('CORRUPT_ARTIFACT', 'Chunk input statistics differ from actual indexed material')
-        journal.retain_artifact_closure(fence, command.ref, owner=command.owner, operation_id=command.operation_id,
-            members=members, binding=binding, allocation_scope_id=command.allocation_scope_id,
-            chunk_root=chunk_root, bounds=bounds)
-        return ArtifactReply(command.operation_id, True, 0)
+        # The original journal drives typed traversal and authenticates the
+        # worker/scope and original chunk descriptor before registering owners.
+        return journal.retain_artifact_closure(fence, command.ref, owner=command.owner,
+            operation_id=command.operation_id, binding=binding,
+            allocation_scope_id=command.allocation_scope_id, bounds=bounds)
     if command.kind == 'retire_scope':
         journal.retire_artifact_scope(fence, command.allocation_scope_id, owner=command.owner,
                                      transfer_operation_id=command.transfer_operation_id, binding=binding)
@@ -651,3 +632,13 @@ class DriverArtifactPort:
             raise DataflowError('FENCED', 'Only this action\'s materialized handle may release its pin')
         operation = hashlib.sha256(('pin:' + _pin_identity(ref, owner)).encode()).hexdigest()
         self._action.context.journal.release_materialized_owner(ref, owner=owner, pin_operation_id=operation)
+
+    def release_materialized_closure(self, ref, *, owner):
+        from dataclasses import asdict
+        prefix = self._action.action_id + '-'
+        suffix = owner[len(prefix):] if type(owner) is str and owner.startswith(prefix) else ''
+        if len(suffix) != 32 or any(char not in '0123456789abcdef' for char in suffix):
+            raise DataflowError('FENCED', 'Only this action materialized handle may release its closure')
+        operation = identity(['retain_closure', asdict(ref), owner, None])
+        self._action.context.journal.release_materialized_closure_owner(
+            ref, owner=owner, retain_operation_id=operation)
