@@ -91,7 +91,8 @@ def checkpoint_material_roots(carrier: dict, *, bounds):
 
 def _carrier_residency_roots(value):
     """Read only the original residency format's explicit material slots."""
-    from .residency import FINITE_SCHEMA, DURABLE_SCHEMA, PARTITION_SCHEMA, residency_material_roots
+    from demiflow.execution.contracts.dataflow import _ident
+    from .residency import FINITE_SCHEMA, FINITE_WAVE_SCHEMA, DURABLE_SCHEMA, PARTITION_SCHEMA, residency_material_roots
     if value is None:
         return ()
     if type(value) is not dict:
@@ -101,6 +102,14 @@ def _carrier_residency_roots(value):
     if schema == FINITE_SCHEMA:
         if 'satisfied_source_splits' in value:
             fields.add('satisfied_source_splits')
+    elif schema == FINITE_WAVE_SCHEMA:
+        fields.update(('satisfied_source_splits', 'pending_partitions'))
+        pending = value.get('pending_partitions')
+        if (type(pending) is not list or any(type(part) is not str for part in pending)
+                or pending != sorted(set(pending))):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Checkpoint pending partitions are not original identities')
+        for part in pending:
+            _ident(part, 'pending partition')
     elif schema in (DURABLE_SCHEMA, PARTITION_SCHEMA):
         fields.update(('epoch', 'visited_stages', 'satisfied_source_splits', 'deliveries', 'edge_eoi', 'satisfied_inputs'))
         if schema == PARTITION_SCHEMA:
@@ -109,7 +118,7 @@ def _carrier_residency_roots(value):
         raise DataflowError('INCOMPATIBLE_HISTORY', 'Checkpoint residency has no typed material projection')
     if set(value) != fields or type(value['finite_seals']) is not dict:
         raise DataflowError('CORRUPT_ARTIFACT', 'Checkpoint residency has unexpected material fields')
-    if schema != FINITE_SCHEMA:
+    if schema not in (FINITE_SCHEMA, FINITE_WAVE_SCHEMA):
         if type(value['deliveries']) is not dict:
             raise DataflowError('CORRUPT_ARTIFACT', 'Checkpoint deliveries are not original facts')
         for entry in value['deliveries'].values():
