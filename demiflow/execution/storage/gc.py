@@ -581,12 +581,26 @@ class _Trace:
             raise UnprovenGC('Root nesting exceeds trace budget')
         if type(value) is list and len(value) == 2 and value[0] == 'demiflow.kernel-state.v3':
             return self._state_value(value[1], depth + 1, store_id=store_id)
+        if carrier in ('application/x-demiflow-program-v3', 'application/x-demiflow-code-pin-v3',
+                       'application/x-demiflow-bridge-v3', 'application/x-demiflow-constants-v3'):
+            from demiflow.execution.seal.plan import sealed_material_refs
+            for ref in sealed_material_refs(value, media_type=carrier, bounds=self.bounds):
+                self.add(ref)
+            return
         if carrier == 'application/x-demiflow-finite-records-v3':
             return self._state_value(value, depth, store_id=store_id)
         if type(value) is not dict:
             if carrier == 'legacy-root' or carrier in _STRUCTURED or carrier in _LINES:
                 return self._legacy_value(value, depth, store_id=store_id)
             raise UnprovenGC('Unknown typed root carrier')
+        if carrier == 'prepared_state':
+            from demiflow.execution.checkpoint.history import checkpoint_material_roots
+            material, evidence = checkpoint_material_roots(value, bounds=self.bounds)
+            for ref in material:
+                self.add(ref)
+            for ref in evidence:
+                self.add(ref, role='evidence')
+            return
         schema = value.get('schema')
         from demiflow.execution.contracts.dataflow import RECOVERY_IMAGE_SCHEMA
         from demiflow.execution.contracts.chunk_checkpoint import IMAGE_SCHEMA
@@ -599,7 +613,8 @@ class _Trace:
                 self.add(ref, role='evidence')
             return
         if schema in ('demiflow.runtime_wire.v3', 'demiflow.runtime_wire.v4',
-                      'demiflow.runtime_wire.v5', 'demiflow.runtime_wire.v6'):
+                      'demiflow.runtime_wire.v5', 'demiflow.runtime_wire.v6',
+                      'demiflow.runtime_wire.v7'):
             from demiflow.execution.contracts.dataflow_codec import decode_wire_document
             name = value.get('type')
             if name in ('WorkerAssignment', 'DataflowGraph', 'PhysicalDataflow'):
@@ -1158,7 +1173,8 @@ class _Trace:
                     if media == 'application/json':
                         schemas = {'demiflow.worker-frontier.v3', 'demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6',
                                    'demiflow.runtime_wire.v3', 'demiflow.runtime_wire.v4',
-                                   'demiflow.runtime_wire.v5', 'demiflow.runtime_wire.v6'}
+                                   'demiflow.runtime_wire.v5', 'demiflow.runtime_wire.v6',
+                                   'demiflow.runtime_wire.v7'}
                         if not (type(decoded) is dict and (decoded.get('schema') in schemas
                                 or set(decoded) == {'ref','count','bytes'})):
                             raise UnprovenGC('Unknown generic JSON artifact carrier')
