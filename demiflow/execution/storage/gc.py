@@ -48,8 +48,9 @@ def _check_time(deadline):
 
 def _verify_file(path, item, *, deadline=None, object_lease=None):
     """Verify bytes using the same actual descriptor an online collector owns."""
+    _check_time(deadline)
     own = object_lease is None
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC) if own else object_lease.fd
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC) if own else object_lease.fd
     try:
         if object_lease is not None:
             from .lease import ObjectFileLease
@@ -68,12 +69,24 @@ def _verify_file(path, item, *, deadline=None, object_lease=None):
             raise UnprovenGC('GC candidate physical identity changed')
         digest = hashlib.sha256()
         os.lseek(fd, 0, os.SEEK_SET)
-        with os.fdopen(fd, 'rb', closefd=False) as stream:
-            for chunk in iter(lambda: stream.read(65536), b''):
-                _check_time(deadline)
-                digest.update(chunk)
-        if digest.hexdigest() != item['digest']:
+        consumed = 0
+        while True:
+            _check_time(deadline)
+            chunk = os.read(fd, min(65536, item['bytes'] - consumed + 1))
+            _check_time(deadline)
+            if not chunk:
+                break
+            consumed += len(chunk)
+            if consumed > item['bytes']:
+                raise UnprovenGC('GC candidate size changed during verification')
+            digest.update(chunk)
+            del chunk
+        if consumed != item['bytes'] or digest.hexdigest() != item['digest']:
             raise UnprovenGC('GC candidate content changed')
+        from .artifact_proof import ArtifactProofs
+        version = ArtifactProofs.signature
+        if version(os.fstat(fd)) != version(held) or version(path.lstat()) != version(held):
+            raise UnprovenGC('GC candidate physical identity changed during verification')
         if object_lease is not None:
             object_lease.check(path=path)
     finally:
