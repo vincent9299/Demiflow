@@ -898,9 +898,11 @@ def test_unknown_exit_retains_original_endpoints_and_control_service():
     execution._endpoints = {'original-allocation': endpoint}
     execution._channels = None
     execution._terminal = None
-    blocked = []
+    blocked, gc_requests = [], []
+    execution._bounds = object()
     execution._action = SimpleNamespace(context=SimpleNamespace(
-        register_cleanup_blocker=lambda action, **kw: blocked.append((action, kw))))
+        register_cleanup_blocker=lambda action, **kw: blocked.append((action, kw)),
+        request_material_gc=gc_requests.append))
     # Closing a live owner must not even require accessing journal/store close.
     execution._services = SimpleNamespace()
     with pytest.raises(DataflowError) as caught:
@@ -909,6 +911,7 @@ def test_unknown_exit_retains_original_endpoints_and_control_service():
     assert execution._endpoints == {'original-allocation': endpoint}
     assert blocked[0][0] is execution._action and blocked[0][1]['owner'] is execution
     assert blocked[0][1]['retry'] == execution.close
+    assert gc_requests == [execution._bounds]
 
 
 @pytest.mark.parametrize('operation', ['cancel', 'drain_cancel', 'release'])

@@ -4588,6 +4588,10 @@ class DataflowExecution:
         self._action.context.register_cleanup_blocker(self._action, owner=self,
             retry=self.close, check_complete=self._check_deferred_cleanup)
         self._cleanup_registered = True
+        # This action's original store cannot reach immediate collection while
+        # a borrower or physical owner is pending. Keep that last collection
+        # opportunity at the original run gate as well as the close retry.
+        self._action.context.request_material_gc(self._bounds)
 
     def _release_cleanup_obligation(self):
         if self._cleanup_registered:
