@@ -21,6 +21,7 @@ def reader(services, spec):
         _exchange={spec.edge_id: spec}, e=NS(_graph=NS(edges=(edge,)), _node_specs={'terminal': None}, _kernels={}),
         _finished_inputs=set(), _finished=set(), _closed_inputs=set(), _paused=False, _cut=None,
         _park_requested=False, _park_mode=False, _park_finish_pending=False,
+        _queue=[],
         _condition=threading.Condition(), _wake_generation=0,
         _checkpoint_metadata_bytes=0, _checkpoint_window=None,
         _peer=PeerBuffers(bounds=services.bounds, serve=False))
