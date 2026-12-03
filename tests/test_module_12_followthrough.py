@@ -334,3 +334,39 @@ def test_batch_preparation_authenticates_original_journal_scope_before_reading(t
         with pytest.raises(DataflowError, match='scope owner'):
             sink.prepare((), replace(context, attempt=context.attempt + 1))
         assert sink.prepare((), context)['native'] is None
+
+
+def test_native_merge_admits_null_to_wide_cast_before_allocating(tmp_path, monkeypatch):
+    import lance
+    from demiflow.errors import InvalidLanceRequest
+    from demiflow.lance import mutate
+    target = tmp_path / 'wide.lance'
+    schema = pa.schema([('id', pa.int64()), ('value', pa.binary(256 << 10))])
+    original = lance.write_dataset(pa.Table.from_pylist([{'id': 1, 'value': None}], schema=schema), target)
+    spec = LanceWriteSpec(str(target), mode='merge', expected_version=original.version,
+                         on=('id',), schema=schema, when_not_matched='error')
+    limits = dict(memory_bytes=128 << 10, max_batch_bytes=128 << 10, max_row_bytes=32 << 10,
+                  max_scratch_bytes=8 << 20, max_output_rows=10, batch_rows=1)
+    def unexpected_allocation(*args):
+        raise AssertionError('cast began before its output buffers were admitted')
+    monkeypatch.setattr(mutate, '_type_nulls', unexpected_allocation)
+    with pytest.raises(InvalidLanceRequest, match='publication memory'):
+        mutate.merge_lance(spec, [pa.table({'id': [1], 'value': [None]})], limits=limits)
+    assert lance.dataset(target).version == original.version
+
+
+def test_native_merge_keeps_nested_null_cast_and_untouched_fields(tmp_path):
+    import lance
+    from demiflow.lance.mutate import merge_lance
+    target = tmp_path / 'nested.lance'
+    item = pa.struct([('label', pa.large_string()), ('missing', pa.string()),
+                      ('support', pa.struct([('text', pa.large_string())]))])
+    schema = pa.schema([('id', pa.int32()), ('items', pa.list_(item)), ('other', pa.string())])
+    original = lance.write_dataset(pa.Table.from_pylist([{'id': 1, 'items': [], 'other': 'keep'}],
+                                                       schema=schema), target)
+    row = {'id': 1, 'items': [{'label': 'a', 'missing': None, 'support': None}]}
+    spec = LanceWriteSpec(str(target), mode='merge', expected_version=original.version,
+                         on=('id',), update_columns=('items',), when_not_matched='error')
+    receipt = merge_lance(spec, [pa.Table.from_pylist([row])])
+    assert receipt.committed_version == original.version + 1
+    assert lance.dataset(target).to_table().to_pylist() == [{**row, 'other': 'keep'}]
