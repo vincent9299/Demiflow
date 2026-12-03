@@ -14,6 +14,50 @@ from demiflow.execution.pipeline.run_context import RunContext
 from test_raw_fetch import origin_server, BODY
 
 
+@pytest.mark.parametrize('worker_mode', ['thread', 'process'])
+def test_original_shared_quota_survives_fetch_start_redirect_and_retry(tmp_path, monkeypatch, worker_mode):
+    from dataclasses import replace
+    import time
+    from demiflow.execution.contracts.request_shares import QuotaRule, QuotaLimit, RateLimit
+    from test_map_fetch_request_shares import _execution, _origin, _policy
+
+    monkeypatch.setenv('DF_TEST_FETCH_KEY', 'ordinary-test-credential')
+    attempts = []
+
+    def handle(handler):
+        attempts.append((handler.path, time.monotonic(), handler.headers.get('authorization')))
+        if handler.path == '/redirect':
+            handler.send_response(302)
+            handler.send_header('Location', '/download')
+        else:
+            handler.send_response(503 if len(attempts) == 2 else 200)
+        handler.send_header('Content-Length', '4' if len(attempts) == 4 else '0')
+        handler.end_headers()
+        if len(attempts) == 4:
+            handler.wfile.write(b'data')
+
+    interval = .25
+    with _origin(handle) as url:
+        execution = _execution(url, worker_mode=worker_mode)
+        policy = execution.request_policies['shared']
+        policy = replace(policy, quotas={**policy.quotas, 'target-starts': QuotaRule(
+            {'target': 'target'}, QuotaLimit(rate=RateLimit(1, interval)))})
+        execution = replace(execution, request_policies={'shared': policy})
+        with RunContext.start(tmp_path / 'run', execution=execution) as run:
+            rows = data.from_items([{'request': url + '/redirect'}]).map_fetch(
+                policy=_policy(max_attempts=2, redirects=1, backoff_initial_s=.001),
+                concurrency=1, request_policy='shared').take_all(max_rows=1, max_bytes=65536)
+            result = rows[0]['result']
+            assert result['status'] == 'ok' and result['terminal']
+            assert result['attempts'] == 2 and result['http_requests'] == 4
+            assert result['size_bytes'] == 4
+            assert [path for path, _, _ in attempts] == ['/redirect', '/download'] * 2
+            assert {auth for _, _, auth in attempts} == {'Bearer ordinary-test-credential'}
+            assert attempts[-1][1] - attempts[0][1] >= 3 * interval - .12
+            assert run.journal.budget_consumed('requests') == 4
+            assert run.journal.budget_consumed('raw_wire_bytes') == 4
+
+
 @pytest.mark.parametrize('layout', ['reference', 'bytes'])
 def test_actual_http_success_and_failure_have_closed_verified_receipts(tmp_path, layout):
     digest = hashlib.sha256(BODY).hexdigest()
