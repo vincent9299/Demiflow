@@ -1611,113 +1611,219 @@ def _construct_payload(payload, type_name):
     return cls(**kwargs)
 
 
-def _project_field(value, spec):
-    kind = spec[0]
-    if kind in ('opt_secret', 'request_proxy'):
-        from demiflow.secrets import Secret
-        return {'secret_env': value.env} if type(value) is Secret else value
-    if kind == 'share_dtomap':
-        return {key: _project_payload(item, spec[1]) for key, item in value.items()}
-    if kind == 'share_pairs':
-        return None if value is None else [list(item) for item in value]
-    if kind in ('share_membership', 'share_adaptive', 'share_strmap'):
-        return _thaw_json(value)
-    if kind == 'request_origins':
-        return list(value)
-    if kind == 'union':
-        name = type(value).__name__
-        if name not in spec[1] or type(value) is not _WIRE_TYPES[name][0]:
-            raise _err('Typed union requires an exact frozen DTO')
-        return {'type': name, 'payload': _project_payload(value, name)}
-    if kind == 'unions':
-        return [_project_field(item, ('union', spec[1])) for item in value]
-    if kind == 'unionmap':
-        return {key: _project_field(item, ('union', spec[1])) for key, item in value.items()}
-    if kind in ('position', 'share_holder', 'share_idents'):
-        return list(value)
-    if kind == 'chunkchannels':
-        return {key: {name: _project_field(item[name], field) for name, field in _CHUNK_CHANNEL_FIELDS}
-                for key, item in value.items()}
-    if kind == "runref":
-        return {"directory": value.directory, "run_id": value.run_id}
-    if kind == 'dtomap':
-        return {key: _project_payload(item, spec[1]) for key, item in value.items()}
-    if kind in ("json", "jmap", "opt_jmap", "opt_row"):
-        return _thaw_json(value)
-    if kind == "ref":
-        return _project_payload(value, "ArtifactRef")
-    if kind == "opt_ref":
-        return None if value is None else _project_payload(value, "ArtifactRef")
-    if kind == "refs":
-        return [_project_payload(v, "ArtifactRef") for v in value]
-    if kind == "dto":
-        return _project_payload(value, spec[1])
-    if kind == "opt_dto":
-        return None if value is None else _project_payload(value, spec[1])
-    if kind == "dtos":
-        return [_project_payload(v, spec[1]) for v in value]
-    if kind == "profile":
-        return value.to_dict()
-    if kind == "profiles":
-        return [p.to_dict() for p in value]
-    if kind == "opt_writeresult":
+class _Projection:
+    """Two passes over exact passive values: admit, then allocate the projection."""
+    def __init__(self, bounds, *, emit):
+        self.bounds, self.emit = bounds, emit
+        self.nodes = self.size = self.legacy = 0
+
+    def add(self, size, legacy=0):
+        self.size += size
+        self.legacy += legacy
+        if max(self.size, self.legacy) > self.bounds.max_control_bytes:
+            raise _budget_err('wire projection exceeds control byte budget')
+
+    def text(self, value):
+        if type(value) is not str:
+            raise _err('wire projection keys must be strings')
+        if len(value) + 2 + self.size > self.bounds.max_control_bytes:
+            raise _budget_err('wire projection exceeds control byte budget')
+        width = len(value) if value.isascii() else 0
+        if not value.isascii():
+            for char in value:
+                code = ord(char)
+                if 0xD800 <= code <= 0xDFFF:
+                    raise _err('Wire text contains an invalid Unicode scalar')
+                width += 1 if code < 128 else 2 if code < 2048 else 3 if code < 65536 else 4
+                if width + 2 + self.size > self.bounds.max_control_bytes:
+                    raise _budget_err('wire projection exceeds control byte budget')
+        self.add(width + 2)
+        for match in _JSON_ESCAPES.finditer(value):
+            self.add(1 if match.group() in '\"\\\b\f\n\r\t' else 5)
+        return width
+
+    def node(self, depth, count=None):
+        self.nodes += 1
+        if self.nodes + (count or 0) > _WIRE_MAX_NODES:
+            raise _budget_err('wire projection exceeds node budget')
+        # The enclosing frame is depth 0; the projected payload is depth 1.
+        if depth - 1 > self.bounds.max_depth or count is not None and depth + 1 > self.bounds.max_depth:
+            raise _budget_err('wire projection exceeds depth budget')
+
+    def mapping(self, count, items, project, depth):
+        self.node(depth, count)
+        self.add(2 + max(0, count - 1) + count, 2 + 3 * count)
+        result = {} if self.emit else None
+        for key, value in items:
+            width = self.text(key)
+            self.add(0, width + 3)
+            child = project(value, depth + 1)
+            if self.emit:
+                result[key] = child
+        return result
+
+    def sequence(self, value, project, depth):
+        if type(value) not in (tuple, list):
+            raise _err('wire projection requires a builtin sequence')
+        count = len(value)
+        self.node(depth, count)
+        self.add(2 + max(0, count - 1), 2 + count)
+        result = [] if self.emit else None
+        for item in value:
+            child = project(item, depth + 1)
+            if self.emit:
+                result.append(child)
+        return result
+
+    def plain_map(self, value, project, depth):
+        from demiflow.resources.contracts import _plain_mapping
+        mapping = _plain_mapping(value)
+        if mapping is None:
+            raise _err('wire projection requires a builtin mapping backing')
+        return self.mapping(len(mapping), mapping.items(), project, depth)
+
+    def json(self, value, depth):
+        from types import MappingProxyType
+        kind = type(value)
+        if kind in (dict, MappingProxyType):
+            return self.plain_map(value, self.json, depth)
+        if kind in (tuple, list):
+            return self.sequence(value, self.json, depth)
+        self.node(depth)
+        if kind is str:
+            width = self.text(value)
+            self.add(0, width + 2)
+        elif value is None or kind is bool:
+            self.add(4 if value is None or value is True else 5, 5)
+        elif kind is int:
+            if value.bit_length() > 4 * (self.bounds.max_control_bytes - self.size):
+                raise _budget_err('Wire integer exceeds projection budget')
+            try:
+                width = len(str(value))
+            except ValueError as exc:
+                raise _budget_err('Wire integer exceeds decimal conversion bound') from exc
+            self.add(width, 32)
+        elif kind is float:
+            if not math.isfinite(value):
+                raise _err('wire projection must contain finite Json')
+            self.add(len(repr(value)), 32)
+        else:
+            raise _err('wire projection requires exact passive values')
+        return value if self.emit else None
+
+    def fixed(self, fields, depth, *, wire_schema=None):
+        return self.mapping(len(fields), fields,
+            lambda pair, d: self.field(pair[0], pair[1], d, wire_schema=wire_schema), depth)
+
+    def field(self, value, spec, depth, *, wire_schema=None):
+        kind = spec[0]
+        dto = lambda item, d: self.payload(item, spec[1], d, wire_schema=wire_schema)
+        artifact = lambda item, d: self.payload(item, 'ArtifactRef', d, wire_schema=wire_schema)
+        union = lambda item, d: self.field(item, ('union', spec[1]), d, wire_schema=wire_schema)
         if value is None:
-            return None
-        return {
-            "written_rows": value.written_rows,
-            "failed_rows": value.failed_rows,
-            "blocks_written": value.blocks_written,
-            "target": value.target,
-            "metadata": _thaw_json(value.metadata),
-        }
-    if kind == "opt_reservation":
-        if value is None:
-            return None
-        return [value[0], {k: list(v) for k, v in value[1].items()}]
-    if kind == "refmap":
-        return {k: _project_payload(v, "ArtifactRef") for k, v in value.items()}
-    if kind == "jmapmap":
-        return {k: _thaw_json(v) for k, v in value.items()}
-    if kind in ("imap", "fmap", "share_imap"):
-        return dict(value)
-    if kind in ("strs", "texts"):
-        return list(value)
-    if kind == "strs_nested":
-        return [list(group) for group in value]
-    return value
+            return self.json(None, depth)
+        if kind in ('opt_secret', 'request_proxy'):
+            from demiflow.secrets import Secret
+            if type(value) is Secret:
+                return self.fixed((('secret_env', (value.env, _J)),), depth)
+        if kind == 'union':
+            name = type(value).__name__
+            if name not in spec[1] or type(value) is not _WIRE_TYPES[name][0]:
+                raise _err('Typed union requires an exact frozen DTO')
+            return self.fixed((('type', (name, _J)), ('payload', (value, _dto(name)))), depth,
+                              wire_schema=wire_schema)
+        if kind == 'unions':
+            return self.sequence(value, union, depth)
+        if kind == 'unionmap':
+            return self.plain_map(value, union, depth)
+        if kind in ('share_dtomap', 'dtomap'):
+            return self.plain_map(value, dto, depth)
+        if kind in ('dto', 'opt_dto'):
+            return dto(value, depth)
+        if kind == 'dtos':
+            return self.sequence(value, dto, depth)
+        if kind in ('ref', 'opt_ref'):
+            return artifact(value, depth)
+        if kind == 'refs':
+            return self.sequence(value, artifact, depth)
+        if kind == 'refmap':
+            return self.plain_map(value, artifact, depth)
+        if kind == 'chunkchannels':
+            from demiflow.resources.contracts import _plain_mapping
+            def channel(item, d):
+                mapping = _plain_mapping(item)
+                if (mapping is None or len(mapping) != len(_CHUNK_CHANNEL_FIELDS)
+                        or set(mapping) != {name for name, _ in _CHUNK_CHANNEL_FIELDS}):
+                    raise _err('Chunk channel requires its exact passive fields')
+                return self.fixed(tuple((name, (mapping[name], field)) for name, field in _CHUNK_CHANNEL_FIELDS),
+                                  d, wire_schema=wire_schema)
+            return self.plain_map(value, channel, depth)
+        if kind == 'runref':
+            if type(value) is not RunRef:
+                raise _err('Run reference requires the original passive RunRef')
+            return self.fixed((('directory', (value.directory, _J)), ('run_id', (value.run_id, _J))), depth)
+        if kind == 'profile':
+            if type(value) is not ResourceProfile:
+                raise _err('Resource profile requires an exact passive ResourceProfile')
+            fields = tuple((name, (getattr(value, name), _J))
+                           for name in ('requests', 'limits', 'requirements') if getattr(value, name) is not None)
+            return self.fixed(fields, depth)
+        if kind == 'profiles':
+            return self.sequence(value, lambda item, d: self.field(item, _P, d), depth)
+        if kind == 'opt_writeresult':
+            if type(value) is not WriteResult:
+                raise _err('Write result requires an exact passive WriteResult')
+            return self.fixed(tuple((name, (getattr(value, name), _J)) for name in
+                ('written_rows', 'failed_rows', 'blocks_written', 'target', 'metadata')), depth)
+        return self.json(value, depth)
+
+    def payload(self, value, type_name, depth, *, wire_schema=None):
+        if type_name not in _WIRE_TYPES or type(value) is not _WIRE_TYPES[type_name][0]:
+            raise _err('Wire projection requires the exact registered frozen DTO')
+        if type_name == 'Record':
+            from .buffer_layout import BufferRowRef
+            if value.material_refs:
+                raise _err('material-bearing Record requires the versioned record document')
+            if type(value.inline) is BufferRowRef:
+                raise _err('native row views require an explicit buffer layout or record document')
+        # Only field-selection facts are read. Never copy an unbounded __dict__.
+        shape = vars(value)
+        if type_name == 'ExchangeSpec':
+            shape = {'distribution': value.distribution}
+            if value.chunk_domain_id is not None:
+                shape['chunk_domain_id'] = value.chunk_domain_id
+        if type_name == 'HostDescriptor':
+            shape = {name: getattr(value, name) for name in ('source_domains', 'online_reclamation_domains')
+                     if value.source_domains or value.online_reclamation_domains}
+            if value.shared_memory:
+                shape['shared_memory'] = True
+        if type_name == 'DomainProof' and not value.online_reclamation:
+            shape = {}
+        fields = _wire_fields(type_name, shape, wire_schema=wire_schema)
+        optional = {'Record': {'schema_ref', 'block_partition'},
+                    'RuntimePolicy': {'max_active_workers', 'native_limits', 'worker_mode'},
+                    'StageSpec': {'kernel_memory_bytes'}, 'WorkerAssignment': {'native_limits'}}.get(type_name, ())
+        selected = tuple((name, (getattr(value, name), spec)) for name, spec in fields
+                         if name not in optional or getattr(value, name) is not None)
+        return self.fixed(selected, depth, wire_schema=wire_schema)
 
 
-def _project_payload(value, type_name):
-    if type_name == "Record" and value.material_refs:
-        raise _err("material-bearing Record requires the versioned record document")
-    if type_name == 'Record':
-        from .buffer_layout import BufferRowRef
-        if type(value.inline) is BufferRowRef:
-            raise _err('native row views require an explicit buffer layout or record document')
-    shape = vars(value)
-    if type_name == 'ExchangeSpec' and value.chunk_domain_id is None:
-        shape = {key: item for key, item in shape.items() if key != 'chunk_domain_id'}
-    if type_name == 'HostDescriptor' and not value.source_domains and not value.online_reclamation_domains:
-        shape = {key: item for key, item in shape.items()
-                 if key not in ('source_domains', 'online_reclamation_domains')}
-    if type_name == 'HostDescriptor' and not value.shared_memory:
-        shape = {key: item for key, item in shape.items() if key != 'shared_memory'}
-    if type_name == 'DomainProof' and not value.online_reclamation:
-        shape = {key: item for key, item in shape.items() if key not in (
-            'online_reclamation', 'reclamation_protocol', 'root_identity', 'capability_digest')}
-    fields = _wire_fields(type_name, shape)
-    payload = {}
-    for name, spec in fields:
-        if type_name == "Record" and name in ("schema_ref", "block_partition") and getattr(value, name) is None:
-            continue
-        if type_name == "RuntimePolicy" and name in ("max_active_workers", "native_limits", "worker_mode") and getattr(value, name) is None:
-            continue
-        if type_name == "StageSpec" and name == "kernel_memory_bytes" and value.kernel_memory_bytes is None:
-            continue
-        if type_name == "WorkerAssignment" and name == "native_limits" and value.native_limits is None:
-            continue
-        payload[name] = _project_field(getattr(value, name), spec)
-    return payload
+def _project_field(value, spec, *, bounds: Bounds, wire_schema=None, _state=None):
+    _check_bounds(bounds)
+    if _state is not None:
+        projector, depth = _state
+        return projector.field(value, spec, depth, wire_schema=wire_schema)
+    _Projection(bounds, emit=False).field(value, spec, 1, wire_schema=wire_schema)
+    return _Projection(bounds, emit=True).field(value, spec, 1, wire_schema=wire_schema)
+
+
+def _project_payload(value, type_name, *, bounds: Bounds, wire_schema=None, _state=None):
+    _check_bounds(bounds)
+    if _state is not None:
+        projector, depth = _state
+        return projector.payload(value, type_name, depth, wire_schema=wire_schema)
+    _Projection(bounds, emit=False).payload(value, type_name, 1, wire_schema=wire_schema)
+    return _Projection(bounds, emit=True).payload(value, type_name, 1, wire_schema=wire_schema)
 
 
 def _walk_budget(value, max_depth, depth=0, state=None):
@@ -1802,7 +1908,7 @@ def validate_dataflow_record(value, *, type_name: str, bounds: Bounds) -> None:
     _check_bounds(bounds)
     cls = _WIRE_TYPES[type_name][0]
     if isinstance(value, cls):
-        payload = _project_payload(value, type_name)
+        payload = _project_payload(value, type_name, bounds=bounds)
     elif type(value) is dict:
         payload = value
         if type_name == "TerminalResult" and "write_receipts" not in payload:
@@ -1822,7 +1928,7 @@ def encode_wire(value: object, *, type_name: str, bounds: Bounds) -> bytes:
     cls = _WIRE_TYPES[type_name][0]
     if not isinstance(value, cls):
         raise _err(type_name + " encode requires the frozen DTO instance")
-    payload = _project_payload(value, type_name)
+    payload = _project_payload(value, type_name, bounds=bounds)
     frame = {"schema": _frame_schema(type_name, payload), "type": type_name, "payload": payload}
     size = _measure_document(frame, bounds)
     _validate_payload(payload, type_name)
@@ -1977,7 +2083,7 @@ def recovery_image_roots(image, *, bounds: Bounds) -> tuple[tuple[ArtifactRef, .
     from .chunk_checkpoint import IMAGE_SCHEMA
     _check_bounds(bounds)
     if type(image) is RecoveryImage:
-        payload = _project_payload(image, 'RecoveryImage')
+        payload = _project_payload(image, 'RecoveryImage', bounds=bounds)
     elif type(image) is dict:
         payload = image
     else:
