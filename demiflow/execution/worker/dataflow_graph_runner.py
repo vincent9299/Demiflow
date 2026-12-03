@@ -1516,12 +1516,18 @@ class WorkerGraphRunner:
             elif kind == 'parked_delivery_custody':
                 self._release_parked_custody(command)
             elif kind == 'park_policy':
+                retained = command.get('retain_consumed', ())
+                if (type(retained) not in (list, tuple)
+                        or len(retained) > self.bounds.max_pending_events
+                        or any(type(key) is not str or len(key) != 64
+                               or any(ch not in '0123456789abcdef' for ch in key) for key in retained)):
+                    raise DataflowError('INVALID_CONTRACT', 'Park policy requires bounded original delivery identities')
+                consumed = {key: self._consumed_deliveries[key] for key in retained
+                            if key in self._consumed_deliveries}
                 self._park_wait_authorized = True
                 self._park_mode = True
                 self._source_quantum = self._source_park_quantum
-                retained = command.get('retain_consumed', ())
-                self._consumed_deliveries = {key: self._consumed_deliveries[key] for key in retained
-                                             if key in self._consumed_deliveries}
+                self._consumed_deliveries = consumed
                 self._idle_sent = False
             elif kind in ('pause', 'park'):
                 self._source_checkpoint_paused = False
