@@ -571,6 +571,57 @@ def _publication_observer(store, *, deadline, provider):
     return _OriginalCollectorProbe(descriptor, binding)
 
 
+def current_publication_host(*, worker_host, deadline):
+    """Observe this Driver through its run's original admitted Worker host.
+
+    ``worker_host`` is borrowed from the live RunContext, not reconstructed
+    from a provider name. The returned host ID is a physical observation only;
+    the journal still authenticates the original scope, target and domain proof.
+    This neither allocates a provider nor requires artifact GC capability.
+    ``deadline`` is the caller's original finite monotonic deadline.
+    """
+    from ..contracts.dataflow import WorkerHostRef
+    from .domain_probe import remaining
+    from .pipeline_deployment import PipelineWorkerDeployment, resolve_run_worker
+    from .native_deployment import NativeWorkerDeployment
+    if (type(deadline) not in (int, float) or not math.isfinite(deadline)
+            or deadline <= 0):
+        raise DataflowError('INVALID_CONTRACT', 'Driver observation requires its original finite deadline')
+    remaining(deadline)
+    if type(worker_host) is not WorkerHostRef:
+        raise DataflowError('FENCED', 'Publication requires the original admitted Worker host')
+    worker_host.__post_init__()
+    control = worker_host.control
+    if worker_host.provider == 'ray_core':
+        from .ray_connection import validate_ray_connection
+        connection = validate_ray_connection(control)
+        if connection.deployment is None:
+            if worker_host.deployment_ref is not None:
+                raise DataflowError('FENCED', 'Publication connection lost its original deployment')
+        elif (type(connection.deployment) is not PipelineWorkerDeployment
+                or connection.deployment.provider != 'ray_core'
+                or resolve_run_worker(worker_host.deployment_ref) is not connection.deployment):
+            raise DataflowError('FENCED', 'Publication connection differs from its original deployment')
+        import ray
+        host_id = 'ray-' + ray.get_runtime_context().get_node_id()
+        validate_ray_connection(connection)
+    else:
+        original = resolve_run_worker(worker_host.deployment_ref)
+        provider = ('native_remote' if type(original) is NativeWorkerDeployment
+                    else original.provider if type(original) is PipelineWorkerDeployment else None)
+        if control is not original or provider != worker_host.provider:
+            raise DataflowError('FENCED', 'Publication differs from the original installed Worker host')
+        if provider == 'local':
+            host_id = 'local'
+        elif provider == 'native_remote':
+            from demiflow.resources.process_observation import machine_identity
+            host_id = identity(['demiflow-native-host-v1', machine_identity()])
+        else:
+            raise DataflowError('FENCED', 'Publication has no original installed Worker host')
+    remaining(deadline)
+    return host_id
+
+
 def verify_external_publication_domain(*, declaration, challenge_ref, store, bounds, deadline, provider=None):
     """Prove this actual Driver can read the originally declared persistent root.
 

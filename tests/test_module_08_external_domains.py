@@ -205,3 +205,61 @@ def test_original_driver_publication_needs_no_artifact_reclamation_capability(tm
                         store=foreign, bounds=store._bounds, deadline=time.monotonic() + 5,
                         provider=resources.provider)
             store.close()
+
+
+def test_publication_host_uses_live_run_admission_without_building_resources(tmp_path):
+    from dataclasses import replace
+    from demiflow.execution.hosts.configuration import current_publication_host
+    from demiflow.execution.pipeline.run_context import RunContext
+    from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+
+    with RunContext.start(tmp_path / 'run') as run:
+        host = run.worker_host
+        assert current_publication_host(worker_host=host, deadline=time.monotonic() + 5) == 'local'
+        with pytest.raises(DataflowError, match='original installed Worker host'):
+            current_publication_host(worker_host=replace(host, control=replace(host.control)),
+                                     deadline=time.monotonic() + 5)
+        with pytest.raises(DataflowError, match='original admitted Worker host'):
+            current_publication_host(worker_host=SimpleNamespace(**vars(host)), deadline=time.monotonic() + 5)
+        with pytest.raises(DataflowError, match='deadline'):
+            current_publication_host(worker_host=host, deadline=float('inf'))
+        with pytest.raises(DataflowError, match='deadline'):
+            current_publication_host(worker_host=host, deadline=time.monotonic() - 1)
+        assert not run.directory.with_name(run.directory.name + '-driver-resources').exists()
+    with pytest.raises(RecoveryContractError):
+        _ = run.worker_host
+
+
+@pytest.mark.parametrize('wrapped', [False, True])
+def test_publication_host_native_observes_driver_not_remote_worker(tmp_path, wrapped):
+    from dataclasses import replace
+    from demiflow.execution.contracts.recovery_contract import identity
+    from demiflow.execution.hosts.configuration import current_publication_host
+    from demiflow.execution.hosts.native_deployment import (
+        NativeWorkerDeployment, NativeWorkerHost, native_worker_deployments,
+    )
+    from demiflow.execution.hosts.pipeline_deployment import (
+        PipelineWorkerDeployment, admitted_worker_host, pipeline_worker_binding,
+    )
+    from demiflow.execution.hosts.remote_session import RemoteHostRef
+    from demiflow.resources.process_observation import machine_identity
+
+    remote = NativeWorkerHost(RemoteHostRef('native', 'a' * 64, 'b' * 64,
+        'example.invalid', 'test', '/tmp/known-hosts', '/tmp/key'), '/usr/bin/python3')
+    native = NativeWorkerDeployment('native', tmp_path, tmp_path / 'bindings', (remote,))
+    binding = PipelineWorkerDeployment('native', 'v1', 'native_remote', native=native)
+    installed = pipeline_worker_binding(binding) if wrapped else native_worker_deployments((native,))
+    execution = ('original-run', 1, 'original-fence', 'c' * 64)
+    with installed:
+        with admitted_worker_host(execution_binding=execution, deployment_ref='native',
+                                  provider_hint='native_remote') as host:
+            actual = current_publication_host(worker_host=host, deadline=time.monotonic() + 5)
+            assert actual == identity(['demiflow-native-host-v1', machine_identity()])
+            assert actual != remote.reference.host_id
+            with pytest.raises(DataflowError, match='original installed Worker host'):
+                current_publication_host(worker_host=replace(host, control=replace(host.control)),
+                                         deadline=time.monotonic() + 5)
+    with pytest.raises(DataflowError):
+        current_publication_host(worker_host=host, deadline=time.monotonic() + 5)
+    # Observation never opens SSH or creates native run/controller state.
+    assert not native.bindings_root.exists()
