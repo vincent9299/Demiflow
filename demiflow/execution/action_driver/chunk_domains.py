@@ -363,7 +363,7 @@ def dispatch_ready(ex, ready, *, frontiers, startup_deadline):
     epoch = ex._phase_work_assignments[work.work_id][2]
     bind_input(ex, work, lease, epoch)
     endpoint.send_business(dict(kind='resume', publishing=False, observation_rows=0,
-                               source_credit={'rows': 0, 'bytes': 0}))
+                               source_credit=None))
     endpoint.flush_business()
     return True
 
