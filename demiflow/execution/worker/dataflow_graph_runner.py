@@ -249,6 +249,10 @@ class WorkerGraphRunner:
             budget=self._terminal_spec.configuration.get('terminal_memory') if self._terminal_spec else None,
             frame_call=self._frame_call, coalesce_allowed=lambda: not self._finite,
             reconcile_tail=reconcile_terminal)
+        # Construction had no installed owner. From this point the original
+        # frame aggregate charges this same object's full retained metadata.
+        if self._terminal_blocks._workspace_limit is not None:
+            self._terminal_blocks._metadata_accounted = True
         from demiflow.execution.worker.key_exclusion import FixedKeyExclusion
         self._fixed_key_exclusion = FixedKeyExclusion.open(self)
         from demiflow.execution.contracts.relational_region import JOIN_PROBE_SUFFIX, fixed_join_inputs
