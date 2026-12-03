@@ -230,19 +230,24 @@ def test_successful_cleanup_result_does_not_replace_action_completion(tmp_path):
     assert run.journal.execution_status()['status'] == 'failed'
 
 
-def test_local_entry_defaults_belong_to_the_implicit_run_ceiling():
-    from demiflow.execution.pipeline.local_kernel import local_execution
-    from demiflow.execution.pipeline.run_context import current_run
+def test_local_entry_defaults_belong_to_the_run_ceiling(monkeypatch):
+    from demiflow.execution.checkpoint import history
+    from demiflow.execution.pipeline.run_context import ExecutionConfig, current_run
     from demiflow.planning.dataflow_policy import execution_limits
 
-    with local_execution(worker_mode='thread') as session:
+    # This entry-only check never leases source credit; 13 authentication is
+    # a separate provider contract, not part of configuration-default testing.
+    monkeypatch.setattr(history, 'capture_run_source_recovery',
+                        lambda run, *, bounds: object(), raising=False)
+    with RunContext.start(execution=ExecutionConfig(worker_mode='thread')) as session:
         run = current_run()
-        assert session._executor.execution_config == run.execution
-        assert run.execution.batch_rows == execution_limits()['batch_rows']
+        assert session.default_executor.execution_config == run.execution
+        assert run.execution.batch_rows is None
         assert run.limits['batch_rows'] == execution_limits()['batch_rows']
     with pytest.raises(ValueError, match='batch_rows exceeds'):
-        with local_execution(worker_mode='thread', batch_rows=execution_limits()['batch_rows'] + 1):
-            pytest.fail('Implicit entry enlarged the run ceiling')
+        with RunContext.start(execution=ExecutionConfig(
+                worker_mode='thread', batch_rows=execution_limits()['batch_rows'] + 1)):
+            pytest.fail('Execution configuration enlarged the run ceiling')
 
 
 def test_implicit_scope_borrows_the_selected_canonical_port_without_closing_it(tmp_path, monkeypatch):
