@@ -713,9 +713,9 @@ class WorkerJournalClient:
         self._sealed_request_policy_refs = None
         self._request_share_receiver = None
         self._request_share_wakeup = None
-        self._latest_share_request = 0
-        self._latest_share_work = None
-        self._seen_share_wakeup = 0
+        self._share_waits = {}
+        self._share_sequence = 0
+        self._share_operation = None
         self._sender_control_setup = threading.Lock()
         self._sender_control = None
         self._sender_bindings = None
@@ -772,6 +772,8 @@ class WorkerJournalClient:
             if any(binding == self._work_binding and operation not in root._capture_pending
                    for operation, (binding, _) in root._pending.items()):
                 raise DataflowError('CAPACITY_PENDING', 'Original work journal RPCs have not drained')
+            if any(key[1] == self._work_binding for key in root._share_waits):
+                raise DataflowError('CAPACITY_PENDING', 'Original request waits must actually retire before work release')
             root._active_work = None
             self._work_closed = True
 
@@ -1046,14 +1048,32 @@ class WorkerJournalClient:
         if not root._request_share_control.acquire(blocking=False):
             raise DataflowError('BUDGET_EXCEEDED', 'Worker request sender already has a pending control')
         try:
-            if kind == 'request_share_request':
-                sequence = request_operation_sequence(command.operation_id)
-                with root._lock:
-                    if self._work_binding != root._active_work:
-                        raise DataflowError('FENCED', 'Request share acquisition needs the current Worker work')
-                    if sequence > root._latest_share_request:
-                        root._latest_share_request = sequence
-                        root._latest_share_work = self._work_binding
+            sequence = request_operation_sequence(command.operation_id)
+            with root._lock:
+                operation = (kind, self._work_binding, payload)
+                if sequence < root._share_sequence:
+                    raise DataflowError('FENCED', 'Request control precedes the original sender sequence')
+                if sequence == root._share_sequence and operation != root._share_operation:
+                    raise DataflowError('INVALID_CONTRACT', 'Request control sequence changed its original payload')
+                replay = sequence == root._share_sequence
+                if kind in ('request_share_request', 'request_share_cancel'):
+                    if self._work_closed or self._work_binding != root._active_work:
+                        raise DataflowError('FENCED', 'Request wait belongs to a retired Worker work')
+                if kind == 'request_share_request':
+                    key = self._share_wait_key(command)
+                    previous = root._share_waits.get(key)
+                    if command.schema is not None:
+                        if previous is None and not replay and command.wait_id != command.operation_id:
+                            raise DataflowError('FENCED', 'Original request wait has already retired or never started')
+                        if previous is not None and (previous[0].identity != command.identity
+                                or previous[1] != occurrence_id):
+                            raise DataflowError('FENCED', 'Original request wait changed its identity or occurrence')
+                    candidate = dict(root._share_waits)
+                    if previous is not None or not replay:
+                        candidate[key] = (command, occurrence_id, previous[2] if previous else 0)
+                    self._admit_share_waits(candidate, operation=operation)
+                    root._share_waits = candidate
+                root._share_sequence, root._share_operation = sequence, operation
             response = self._request(kind, command.operation_id, payload)
         finally:
             root._request_share_control.release()
@@ -1073,7 +1093,35 @@ class WorkerJournalClient:
         if type(result) is tuple and any((grant.sender_id, grant.quota_epoch, grant.holder)
                 != (command.sender_id, command.quota_epoch, holder) for grant in result):
             raise DataflowError('FENCED', 'Worker received request shares from another sender or epoch')
+        from demiflow.execution.contracts.request_shares import ShareWait
+        if type(result) is not ShareWait:
+            with self._root._lock:
+                key = self._share_wait_key(command)
+                pending = self._root._share_waits.get(key)
+                if pending is not None and pending[0].operation_id == command.operation_id:
+                    self._root._share_waits.pop(key)
         return result
+
+    def _share_wait_key(self, command):
+        return (command.sender_id, self._work_binding, command.quota_epoch, command.wait_id)
+
+    def _admit_share_waits(self, waits, *, operation):
+        from demiflow.execution.contracts.control_memory import owned_control_memory
+        if len(waits) > self._bounds.max_pending_events:
+            raise DataflowError('BUDGET_EXCEEDED', 'Request waits exceed the original pending control bound')
+        size = owned_control_memory((waits, operation), maximum=self._bounds.max_control_bytes,
+                                    unique=True, retained_only=True)
+        if size > self._bounds.max_control_bytes:
+            raise DataflowError('BUDGET_EXCEEDED', 'Request waits exceed the original control memory bound')
+
+    def cancel_quota_wait(self, command):
+        from demiflow.execution.contracts.request_shares import RequestShareCancel
+        if type(command) is not RequestShareCancel:
+            raise DataflowError('INVALID_CONTRACT', 'Expected one original request wait cancellation')
+        if self._request_share('request_share_cancel', command) is not None:
+            raise DataflowError('INVALID_CONTRACT', 'Request wait cancellation carried an unexpected result')
+        with self._root._lock:
+            self._root._share_waits.pop(self._share_wait_key(command), None)
 
     def check_request_share_work(self, occurrence_id, policy_ref):
         """Check the current local work before starting an actual transport."""
@@ -1123,16 +1171,24 @@ class WorkerJournalClient:
         root = self._root
         work = (message['work_id'], message['assignment_epoch'])
         with root._lock:
-            if work != root._latest_share_work or work != root._active_work:
+            if work != root._active_work:
+                raise DataflowError('FENCED', 'Request wakeup belongs to a retired Worker work')
+            key = (message['sender_id'], work, wakeup.quota_epoch, wakeup.wait_id)
+            pending = root._share_waits.get(key)
+            if pending is None:
+                if sequence > root._share_sequence:
+                    raise DataflowError('FENCED', 'Worker request wakeup has no original request')
+                return  # Already confirmed, cancelled or retired; never another wait.
+            command, occurrence, seen = pending
+            original = request_operation_sequence(command.operation_id)
+            if sequence > original:
+                raise DataflowError('FENCED', 'Worker request wakeup has no original request')
+            if sequence < original or sequence <= seen:
                 return
-            if sequence > root._latest_share_request:
-                raise DataflowError('FENCED', 'Worker request share wakeup has no original request')
-            if sequence < root._latest_share_request or sequence <= root._seen_share_wakeup:
-                return
-            root._seen_share_wakeup = sequence
+            root._share_waits[key] = (command, occurrence, sequence)
             receiver = root._request_share_wakeup
         if receiver is not None:
-            receiver(wakeup.operation_id)
+            receiver(wakeup if wakeup.schema is not None else wakeup.operation_id)
 
     def read_action(self, action_id: str) -> Mapping[str, object]:
         identifier(action_id)
