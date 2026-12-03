@@ -76,15 +76,16 @@ def _linear_source_domains(graph, stages, snapshots, splits, source_domains):
 
 
 def _domain(graph, stages, snapshots, splits, source_domains):
-    # Full-graph owner proofs and the driver currently admit only this subset.
+    # Full-graph owner proofs currently admit only one complete domain.
     # Structural multi-domain discovery never authorizes unsupported handoff.
     if graph.jobs or len(graph.sources) != 1 or len(graph.terminals) != 1 or len(stages) < 2:
         return None
-    # The original driver currently launches one source work for a domain.
-    # Preserve all source work in whole mode until its multi-split cursor and
-    # one-cut owner protocol are available; a format bound alone is not an
-    # execution capability (action_driver.chunk_domains.initialize).
-    if len(splits) != 1:
+    source = graph.sources[0]
+    owner = next((stage for stage in stages if source in stage.occurrences), None)
+    # 03/09 launch one original work per split, sequentially on one reader.
+    # Keep every source partition; neither a fused reader nor packing several
+    # splits into one work satisfies that original launch contract.
+    if owner is None or owner.occurrences != (source,) or len(owner.partitions) != len(splits):
         return None
     paths = _linear_source_domains(graph, stages, snapshots, splits, source_domains)
     return paths[0] if len(paths) == 1 and len(paths[0]) == len(graph.nodes) else None
@@ -155,6 +156,20 @@ def _stage_grants(graph, stages, chunk, works, overhead):
     return tuple(result)
 
 
+def _chunk_replica_bounds(graph, stages, chunk):
+    """Bound live instances by the shared window, retaining every partition."""
+    sources = set(graph.sources)
+    result = []
+    for stage in stages:
+        ceiling = 1 if sources.intersection(stage.occurrences) else chunk.max_pending_chunks
+        ceiling = min(stage.replica_max, ceiling)
+        if stage.replica_min > ceiling:
+            return None
+        result.append(replace(stage, replica_max=ceiling,
+                              replica_target=min(stage.replica_target, ceiling)))
+    return tuple(result)
+
+
 def _evaluate(graph, stages, snapshots, splits, exchanges, residency, *, plan_revision,
               policy, bounds, hosts, source_domains):
     from .dataflow_place import solve_residency
@@ -193,7 +208,10 @@ def _evaluate(graph, stages, snapshots, splits, exchanges, residency, *, plan_re
                     max_chunk_resident_bytes=overhead.chunk_resident_bytes,
                     max_chunk_spill_bytes=overhead.chunk_spill_bytes,
                     max_chunk_metadata_bytes=overhead.chunk_metadata_bytes)
-                grants = _stage_grants(graph, stages, candidate, works, overhead)
+                bounded = _chunk_replica_bounds(graph, stages, candidate)
+                if bounded is None:
+                    return None
+                grants = _stage_grants(graph, bounded, candidate, works, overhead)
                 try:
                     placed = solve_residency(grants, rewritten, hosts=hosts, bounds=bounds,
                         source_domains=source_domains, chunk_policies={domain: candidate},
@@ -324,6 +342,8 @@ def validate_chunk_candidate(graph, physical):
             or any(exchange.chunk_domain_id != chunk.domain_id or not _linear_exchange(exchange)
                    for exchange in physical.exchanges)):
         raise DataflowError('INVALID_CONTRACT', 'Sealed chunk differs from its original independent linear domain')
+    if _chunk_replica_bounds(graph, physical.stages, chunk) != physical.stages:
+        raise DataflowError('INVALID_CONTRACT', 'Sealed chunk exceeds its single reader or shared work window')
     proof = chunk_requirements(graph, physical.stages, exchanges=physical.exchanges,
         snapshots=physical.sources, splits=physical.splits, policy=physical.policy,
         bounds=physical.bounds, chunk_policy=chunk)

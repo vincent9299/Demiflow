@@ -68,7 +68,7 @@ def test_disjoint_paths_keep_original_ids_and_all_source_split_membership():
     split_args = _facts(graph, stages, split_count=2)
     assert _linear_source_domains(*split_args) == (tuple(node.occurrence_id for node in graph.nodes),)
     assert len(split_args[3]) == 2
-    assert _domain(*split_args) is None  # discovery does not erase the launch constraint
+    assert _domain(*split_args) is None  # one partition cannot launch two original split works
     assert _domain(*_facts(graph, stages)) == tuple(node.occurrence_id for node in graph.nodes)
 
 

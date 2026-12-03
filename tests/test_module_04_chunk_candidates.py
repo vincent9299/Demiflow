@@ -1,5 +1,8 @@
 """Each complete search candidate compares real owner-proved chunk layouts."""
 import time
+from dataclasses import replace
+
+import pytest
 
 from demiflow import data
 from demiflow.planning import dataflow_chunks, dataflow_place
@@ -65,7 +68,7 @@ def test_unknown_callback_keeps_whole_and_original_owner_proof(tmp_path):
         dataflow_place.validate_physical_dataflow(ex._graph, ex._physical)
 
 
-def test_source_splits_need_actual_domain_launch_support(tmp_path):
+def test_source_splits_keep_whole_when_capture_budget_cannot_prove_chunk(tmp_path):
     with prepared(tmp_path, data.range(8).select_columns(['id']), limits=LIMITS,
                   options={'default_partitions': 2}) as ex:
         assert len(ex._physical.splits) == 2
@@ -73,3 +76,47 @@ def test_source_splits_need_actual_domain_launch_support(tmp_path):
         assert len(source.partitions) == 2
         assert not ex._physical.chunk_policies
         dataflow_place.validate_physical_dataflow(ex._graph, ex._physical)
+
+
+@pytest.mark.parametrize('partitions', [4, 8])
+def test_multi_split_chunk_keeps_original_partitions_and_one_reader(tmp_path, partitions):
+    # Actual 09/13 capture bounds need room for every original split's control
+    # identity. Larger declared limits are inputs to those proofs, not mocked
+    # capabilities, grants or runtime observations.
+    with prepared(tmp_path, data.range(16).select_columns(['id']),
+            limits={**LIMITS, 'max_state_bytes': 16 * 1024**2, 'max_control_bytes': 16 * 1024**2},
+            options={'default_partitions': partitions, 'max_active_workers': 4}) as ex:
+        physical = ex._physical
+        chunk, = physical.chunk_policies.values()
+        source = next(stage for stage in physical.stages if ex._graph.sources[0] in stage.occurrences)
+        middle = next(stage for stage in physical.stages
+                      if not set(stage.occurrences).intersection((*ex._graph.sources, *ex._graph.terminals)))
+        assert len(source.partitions) == len(middle.partitions) == len(physical.splits) == partitions
+        assert chunk.source_split_ids == tuple(split.split_id for split in physical.splits)
+        assert source.replica_target == source.replica_max == 1
+        assert middle.replica_target == middle.replica_max == chunk.max_pending_chunks == 2
+        assert physical.checkpoint_storage_bytes > 0
+        dataflow_place.validate_physical_dataflow(ex._graph, physical)
+
+        from demiflow.execution.contracts.dataflow_codec import compute_physical_digest
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        changed = replace(physical, stages=tuple(replace(stage, replica_max=2)
+                          if stage is source else stage for stage in physical.stages))
+        changed = replace(changed, plan_id=compute_physical_digest(changed))
+        with pytest.raises(DataflowError, match='single reader|active worker ceiling'):
+            dataflow_place.validate_physical_dataflow(ex._graph, changed)
+        with pytest.raises(DataflowError, match='single reader'):
+            dataflow_chunks.validate_chunk_candidate(ex._graph, changed)
+
+
+def test_multiple_splits_do_not_force_chunk_when_whole_is_equally_capable(tmp_path):
+    with prepared(tmp_path, data.range(16).select_columns(['id']),
+            limits={**LIMITS, 'max_state_bytes': 16 * 1024**2, 'max_control_bytes': 16 * 1024**2},
+            options={'default_partitions': 2, 'max_active_workers': 8}) as ex:
+        whole = ex._physical
+        assert not whole.chunk_policies
+        candidate = dataflow_chunks._compile_chunk_candidate(ex._graph, whole,
+            hosts=ex._services.hosts, source_domains=ex._source_access_domains)
+        assert candidate.chunk_policies
+        assert [s.partitions for s in whole.stages] == [s.partitions for s in candidate.stages]
+        assert not dataflow_chunks.prefer_chunk_candidate(ex._graph, whole, candidate)
