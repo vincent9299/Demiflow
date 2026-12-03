@@ -86,7 +86,7 @@ _WIRE_OVERRIDE = {
     "Record": {"inline": {}},
     "KernelSpec": {"effect": "pure"},
     "ValueEdge": {"kind": "fixed_dataset", "output_port": "dataset", "input_port": "train"},
-    "WorkerEvent": {"payload": {}},
+    "WorkerEvent": {"kind": "ready", "payload": {}},
     "WorkerLease": {"partition_ids": ("p0",)},
     "ControlReply": {"status": "ok", "error_code": None},
     "ScheduleChoice": {"retry_after_ms": 1},

@@ -669,7 +669,7 @@ class NativeSearchSession:
     async def aclose(self):
         self.closed = True
         if self._session_close_task is None:
-            self._session_close_task = asyncio.create_task(self._close_session())
+            self._session_close_task = asyncio.create_task(self._close_session(asyncio.current_task()))
         task, cancelled = self._session_close_task, None
         while not task.done():
             try:
@@ -687,9 +687,10 @@ class NativeSearchSession:
         if cancelled is not None:
             raise cancelled
 
-    async def _close_session(self):
+    async def _close_session(self, caller):
         tasks = {e['task'] for e in self.inflight.values()} | self.active_calls
         tasks.discard(asyncio.current_task())
+        tasks.discard(caller)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
