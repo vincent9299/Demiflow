@@ -34,7 +34,15 @@ def verify(output, facts, *, confirmed_work, store, bounds, action_id):
     ``confirmed_work=None`` is reserved for 13's already authenticated complete
     recovery carrier. It proves only that the saved delta is an actual suffix of
     this current window; the original journal ACK remains the confirmation.
+
+    A terminal-satisfied output is instead the actually accepted prefix after
+    the old confirmed prefix. Its caller must authenticate that terminal stop
+    and supply the original prefix roots; a current work suffix cannot stand
+    in for those roots on recovery.
     """
+    terminal = output.completion == 'terminal_satisfied'
+    if terminal and confirmed_work is None:
+        raise DataflowError('FENCED', 'Terminal output requires its authenticated original prefix roots')
     refs = tuple(ref for _, ref in facts)
     old = () if confirmed_work is None else tuple(confirmed_work.values())
     if sum(ref.size_bytes for ref in set((*refs, *old, output.data_ref))) > bounds.max_control_bytes:
@@ -69,9 +77,10 @@ def verify(output, facts, *, confirmed_work, store, bounds, action_id):
         original, = manifest['partitions']
         if original['partition_id'] != part['partition_id']:
             raise DataflowError('FENCED', 'Drained output changed its original logical partition')
-        verify_range(part, original, start=offset, original_start=start,
+        end = min(manifest['rows'], start + output.row_count - offset) if terminal else manifest['rows']
+        verify_range(part, original, start=offset, original_start=start, original_end=end,
                      store=store, bounds=bounds, schema_ref=value['schema_ref'])
-        offset += manifest['rows'] - start
-    if skip or offset != output.row_count:
+        offset += end - start
+    if (not terminal and skip) or offset != output.row_count:
         raise DataflowError('FENCED', 'Drained output omits or duplicates its authenticated new range')
     return frozenset(work.work_id for work, _ in facts)
