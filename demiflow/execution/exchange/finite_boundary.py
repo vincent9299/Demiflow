@@ -385,6 +385,17 @@ class FiniteBoundaryVerifier:
         if metadata_bytes(closed) > min(self.bounds.max_control_bytes,self.bounds.max_resident_bytes):
             _fail('finite proof metadata exceeds original byte budget', 'BUDGET_EXCEEDED')
 
+    def producer(self, spec, member):
+        """Adopt an already authenticated successful seal, without work EOF."""
+        if (self.specs.get(spec.edge_id) != spec or member.partition_id not in spec.producer_partitions
+                or member.generation != spec.route_epoch or member.status != 'succeeded'):
+            _fail('finite producer differs from its original sealed scope', 'FENCED')
+        key = spec.edge_id, member.partition_id
+        if key in self.producers and self.producers[key] != member:
+            _fail('one producer changes its original manifest', 'FENCED')
+        self.producers[key] = member
+        self._admit_metadata()
+
     def completion(self, completed, doc):
         """Adopt only a channel document already verified from WorkCompletion."""
         from .dataflow_channels import channel_producer_completions
@@ -393,10 +404,7 @@ class FiniteBoundaryVerifier:
             members = channel_producer_completions(state)
             if len(members) != 1 or members[0].partition_id != completed.partition_id:
                 _fail('finite output lacks its original successful producer')
-            key = spec.edge_id, completed.partition_id
-            if key in self.producers and self.producers[key] != members[0]:
-                _fail('one producer changes its original manifest', 'FENCED')
-            self.producers[key] = members[0]
+            self.producer(spec, members[0])
         if completed.partition_id in spec.consumer_partitions:
             from .dataflow_channels import read_finite_seal_members
             if state['seal_ref'] is None:
