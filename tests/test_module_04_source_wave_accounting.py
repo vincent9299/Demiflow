@@ -41,3 +41,14 @@ def test_whole_source_proof_cannot_override_chunk_instance_count():
     parallel = replace(stage('parallel', 'c' * 64), replica_max=2)
     assert _resident_replicas(parallel, (source, parallel), chunk_stages={'parallel'},
                               source_widths={'parallel': 1}) == 2
+
+
+def test_chunk_instance_count_is_independent_of_logical_partitions_and_target():
+    chunk_stage = replace(stage('chunk', 'c' * 64, replicas=8),
+                          replica_min=1, replica_target=1, replica_max=2)
+    # The same original scheduler may admit two chunk works, including when
+    # the stage is parked alone; it never admits eight simultaneous instances.
+    assert _resident_replicas(chunk_stage, (chunk_stage,), chunk_stages={'chunk'}) == 2
+    other = stage('other', 'o' * 64)
+    assert _resident_replicas(chunk_stage, (chunk_stage, other), chunk_stages={'chunk'},
+                              source_widths={'chunk': 1}) == 2

@@ -544,9 +544,10 @@ def _source_hosts(hosts, occurrences, source_domains):
 
 def _resident_replicas(stage, group, *, chunk_stages=(), source_widths=None):
     """Count simultaneous owners, retaining every logical work and consumer."""
-    if stage.stage_id in chunk_stages and stage.replica_max > len(stage.partitions):
-        # A sealed parallel chunk stage: the scheduler may start up to
-        # replica_max instances over its (fewer) logical partitions.
+    if stage.stage_id in chunk_stages:
+        # Original chunk work admission is bounded by replica_max, independently
+        # of how many logical partitions the stage covers. Whole source waves
+        # cannot reduce this count; neither can an isolated cohort's target.
         return stage.replica_max
     if len(group) == 1:
         return min(len(stage.partitions), stage.replica_target)
