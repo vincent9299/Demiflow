@@ -20,16 +20,17 @@ class FixedKeyExclusion:
             raise DataflowError('INCOMPATIBLE_HISTORY', 'fixed key stage requires its original splits')
         spec = executor._node_specs[exclude].kernel
         field = fixed_key_projection(spec)
-        scans = {occ: executor._readers[split].pinned_keys(field, positions=occ == left)
-                 for occ, split in splits.items()}
-        algorithm = bind_fixed_key_kernel(spec, executor._finite_services,
-                                          left=scans[left], right=scans[right])
-        if algorithm is None:
-            for scan in scans.values():
-                if scan is not None:
-                    scan.close()
+        owner = cls(shape, splits, {}, None)
+        runner._fixed_key_exclusion = owner
+        for occ, split in splits.items():
+            owner.scans[occ] = executor._readers[split].pinned_keys(field, positions=occ == left)
+        owner.algorithm = bind_fixed_key_kernel(spec, executor._finite_services,
+                                                left=owner.scans[left], right=owner.scans[right])
+        if owner.algorithm is None:
+            owner.close()
+            runner._fixed_key_exclusion = None
             return None
-        return cls(shape, splits, scans, algorithm)
+        return owner
 
     def __init__(self, shape, splits, scans, algorithm):
         self.left, self.right, self.project, self.exclude, self.terminal = shape
@@ -115,7 +116,8 @@ class FixedKeyExclusion:
         failures = []
         for source, scan in tuple(self.scans.items()):
             try:
-                scan.close()
+                if scan is not None:
+                    scan.close()
             except BaseException as error:
                 failures.append(error)
             else:

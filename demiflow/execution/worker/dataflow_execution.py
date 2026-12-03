@@ -84,6 +84,7 @@ class DataflowWorkerExecutor:
         self._services = services
         self._instance_services = services
         self._instance_store = services.store
+        self._assembling_runner = None
         self._instance_pool = OperatorInstancePool()
         self._execution_slots = None
         self._execution_ports = {}
@@ -706,6 +707,7 @@ class DataflowWorkerExecutor:
             runner = WorkerGraphRunner(self)
             with self._control_lock:
                 self._runner = runner
+                self._assembling_runner = None
                 # A pause may have arrived during this already-admitted
                 # startup, before the business runner existed. Carry the same
                 # physical pause into it before any source/input step starts.
@@ -1955,6 +1957,10 @@ class DataflowWorkerExecutor:
         if not self._work_service_operation_lock.acquire(timeout=max(0, deadline - time.monotonic())):
             raise _dataflow_error('DEADLINE_EXCEEDED', 'Work startup or release still owns its original resources')
         self._work_service_operation_lock.release()
+        assembling = getattr(self, '_assembling_runner', None)
+        if assembling is not None:
+            assembling.close(deadline=deadline)
+            self._assembling_runner = None
         if hasattr(self, '_runner'):
             self._runner.close(deadline=deadline)
         if self._checkpoint_saver is not None:

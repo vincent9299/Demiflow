@@ -70,6 +70,15 @@ class WorkerGraphRunner:
         self._wake_generation = 0
         self._activity_generation = 0
         self._thread = None
+        self._active_finishes = {}
+        self._finite = {}
+        # This is cleanup ownership only. The executor must not expose a
+        # partly constructed runner to business/control dispatch. Its existing
+        # operation lock makes physical close wait for construction to exit.
+        with executor._control_lock:
+            if getattr(executor, '_assembling_runner', None) is not None:
+                raise DataflowError('FENCED', 'Original runner construction still owns resources')
+            executor._assembling_runner = self
         self._direct_context = None
         self._paused = bool(self._source_splits)
         from .source_chunks import SourceWindowUse
@@ -93,7 +102,6 @@ class WorkerGraphRunner:
         self._finished_splits = set()
         self._finished_inputs = set()
         self._finished_ports = set()
-        self._active_finishes = {}
         self._checkpoint_finishes = set()
         self._checkpoint_wait_requested = False
         self._checkpoint_wait_signature = None
@@ -190,7 +198,6 @@ class WorkerGraphRunner:
         self._credit_limit = min(self._credit_limit,
             sealed_execution_ceilings(executor._graph).get('inflight_rows', self._credit_limit))
         self._terminals = {}
-        self._finite = {}
         self._cut = None
         self._outgoing = {}
         self._incoming = {}
