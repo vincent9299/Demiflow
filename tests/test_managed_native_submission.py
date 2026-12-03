@@ -1,4 +1,4 @@
-"""Native host admission exercises the real compiler, commit and observations."""
+"""Native host admission exercises the real compiler, commit and SDK metadata."""
 import pytest
 import pyarrow as pa
 from demiflow import data
@@ -19,17 +19,18 @@ def flow(*, target, stage):
 
 
 def execute_capture(tmp_path, capture, flow, args, *, targets=None):
-    events, observed = [], []
+    events = []
     view = native_submission_view(capture)
-    with RunContext(tmp_path / 'run', limits=DEFAULT_LIMITS), local_execution(worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows']):
+    with RunContext(tmp_path / 'run', limits=DEFAULT_LIMITS), local_execution(worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows']) as session:
         context = NativeExecution(contract=capture.submission,
             **{k: view[k] for k in ('nodes', 'edges', 'actions', 'operators')},
             source_root=tmp_path, resource_root=tmp_path, limits=DEFAULT_LIMITS,
             record=lambda *v: events.append(v), check_stop=lambda: None, targets=targets,
-            observe=lambda v: observed.extend(v), report_digest='a' * 64)
+            report_digest='a' * 64)
         with context.bind_context():
             result = flow(**args)
-    return result, events, observed
+        metadata = session.stats
+    return result, events, metadata
 
 
 def test_native_capture_and_execute_same_contract(tmp_path):
@@ -38,22 +39,36 @@ def test_native_capture_and_execute_same_contract(tmp_path):
     capture = capture_managed_pipeline(flow, args, limits=DEFAULT_LIMITS)
     assert not (tmp_path / 'out.lance').exists()
     assert len(capture.submission['outputs']) == 2
-    result, events, observed = execute_capture(tmp_path, capture, flow, args)
+    result, events, metadata = execute_capture(tmp_path, capture, flow, args)
     assert result.completion == 'source_exhausted' and result.committed_output_rows == 2
     assert set(result.write_receipts) == {output['occurrence_id'] for output in capture.submission['outputs']}
     assert any(v[1] == 'consumed' for v in events)
-    assert any(v['document'].get('dag_id') for v in observed)
+    assert metadata['dag_id'] and metadata['engine'] == 'dataflow_v3'
     assert lance.dataset(args['stage']).version == 1
     assert lance.dataset(args['target']).version == 1
 
 
-def test_native_capture_no_output_is_still_an_ordinary_consumer(tmp_path):
+@pytest.mark.parametrize('rows', [0, 3])
+def test_native_capture_no_output_keeps_one_sdk_metadata_delivery(tmp_path, monkeypatch, rows):
+    from demiflow.execution.executors import dataflow_api
+    from demiflow.data.stats import ExecutionMetadata
+    delivered = []
+    retain = dataflow_api._retain_observation
+    def observed(executor, metadata):
+        delivered.append(metadata)
+        return retain(executor, metadata)
+    monkeypatch.setattr(dataflow_api, '_retain_observation', observed)
     def flow():
-        return data.range(3).run()
+        return data.range(rows).run()
     capture = capture_managed_pipeline(flow, {}, limits=DEFAULT_LIMITS)
     assert capture.submission['outputs'] == []
-    result, _, _ = execute_capture(tmp_path, capture, flow, {})
-    assert result.completion == 'source_exhausted' and result.committed_output_rows == 3
+    result, events, metadata = execute_capture(tmp_path, capture, flow, {})
+    assert result.completion == 'source_exhausted' and result.committed_output_rows == rows
+    assert len(delivered) == 1 and type(delivered[0]) is ExecutionMetadata
+    assert delivered[0].rows_output == rows
+    assert metadata['dag_id'] and metadata['rows_output'] == rows
+    assert any(event[1:] == ('consumed', {'rows': rows, 'completion': 'source_exhausted'})
+               for event in events)
 
 
 @pytest.mark.parametrize('kind', ['file', 'lance'])
