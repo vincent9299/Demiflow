@@ -1,5 +1,4 @@
 """Optional Ray Core connection ownership for an explicitly selected deployment."""
-from contextlib import contextmanager
 from dataclasses import dataclass
 
 from demiflow.execution.contracts.dataflow_errors import DataflowError
@@ -43,36 +42,58 @@ def validate_ray_connection(connection):
     return connection
 
 
-@contextmanager
-def connect_ray_core(*, namespace: str = "", deployment=None):
-    """Connect to the deployment's existing Ray Core cluster for this driver.
+class _RayCoreScope:
+    """An explicit owner with no destructor or generator finalization effects."""
+    def __init__(self, namespace, deployment):
+        if not isinstance(namespace, str) or namespace != namespace.strip():
+            raise ValueError('Ray Core namespace must be a trimmed string')
+        self.namespace, self.deployment = namespace, deployment
+        self.connection = None
+        self._entered = self._owned = self._closed = False
 
-    The Pipeline launcher has already selected the deployment. ``auto`` only
-    connects to that existing cluster; it never starts a new one. A pre-existing
-    process connection is borrowed after checking an explicit namespace and is
-    never closed here. A connection created here is closed only while its job
-    identity is still current. No Ray value escapes this physical host boundary.
+    def __enter__(self):
+        if self._entered:
+            raise DataflowError('FENCED', 'Original Ray connection context cannot be entered twice')
+        self._entered = True
+        try:
+            import ray
+        except ImportError as error:
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Ray Core dependency is unavailable') from error
+        if ray.is_initialized():
+            if self.namespace and ray.get_runtime_context().namespace != self.namespace:
+                raise ValueError('Existing Ray Core connection belongs to another namespace')
+        else:
+            # Explicit installed deployments only connect to an existing Core
+            # cluster. They never implicitly start a local cluster.
+            ray.init(address='auto', namespace=self.namespace, logging_level='ERROR')
+            self._owned = True
+        self.connection = observe_ray_connection(deployment=self.deployment)
+        return self.connection
+
+    def __exit__(self, exc_type, exc, traceback):
+        # Failure/GC is not physical owner or store-GC completion. The run
+        # retains this exact context and explicitly retires it after those
+        # gates. In particular GeneratorExit cannot disconnect an active job.
+        if exc_type is not None or self._closed:
+            return False
+        if self._owned and self.connection is not None:
+            import ray
+            if ray.is_initialized():
+                current = observe_ray_connection()
+                if (current.node is self.connection.node
+                        and current.cluster_id == self.connection.cluster_id
+                        and current.job_id == self.connection.job_id):
+                    ray.shutdown()
+        self._closed = True
+        return False
+
+
+def connect_ray_core(*, namespace: str = '', deployment=None):
+    """Borrow/connect the original job; normal exit requires settled owners.
+
+    The run owner must keep this context outside unconditional cleanup stacks
+    until its original physical owners and material GC are confirmed. Failed
+    exit and garbage collection retain the connection. Only explicit normal
+    exit closes a job created here, after checking its exact current identity.
     """
-    if not isinstance(namespace, str) or namespace != namespace.strip():
-        raise ValueError("Ray Core namespace must be a trimmed string")
-    try:
-        import ray
-    except ImportError as exc:
-        raise RuntimeError("Ray Core deployment requires the optional Ray dependency") from exc
-
-    owned = False
-    if ray.is_initialized():
-        if namespace and ray.get_runtime_context().namespace != namespace:
-            raise ValueError("Existing Ray Core connection belongs to another namespace")
-    else:
-        ray.init(address="auto", namespace=namespace, logging_level="ERROR")
-        owned = True
-    connection = observe_ray_connection(deployment=deployment)
-    try:
-        yield connection
-    finally:
-        if owned and ray.is_initialized():
-            current = observe_ray_connection()
-            if (current.node is connection.node and current.cluster_id == connection.cluster_id
-                    and current.job_id == connection.job_id):
-                ray.shutdown()
+    return _RayCoreScope(namespace, deployment)

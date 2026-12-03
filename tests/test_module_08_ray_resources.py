@@ -218,6 +218,23 @@ def test_ray_runtime_probe_observes_target_installed_code(tmp_path):
         assert observed['result'] == {'runtime_revision': platform_identity()}
 
 
+def test_collector_requires_the_original_connected_ray_node(tmp_path, monkeypatch):
+    from test_module_08_host_resources import _collector_binding
+    from demiflow.execution.hosts.store_capabilities import collector_host_id
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    actual = 'ray-' + ray.get_runtime_context().get_node_id()
+    binding = _collector_binding(tmp_path, provider='ray_core', hosts=('a-foreign-host', actual))
+    assert collector_host_id(binding, deadline=time.monotonic() + 1) == actual
+    absent = _collector_binding(tmp_path, provider='ray_core', hosts=('a-foreign-host',))
+    with pytest.raises(DataflowError, match='Actual collector'):
+        collector_host_id(absent, deadline=time.monotonic() + 1)
+    with monkeypatch.context() as patch:
+        patch.setattr(ray, 'is_initialized', lambda: False)
+        patch.setattr(ray, 'init', lambda **kwargs: pytest.fail('collector must not reconnect'))
+        with pytest.raises(DataflowError, match='original connected driver'):
+            collector_host_id(binding, deadline=time.monotonic() + 1)
+
+
 def test_ray_stop_settles_original_late_k3_without_reissuing():
     from types import SimpleNamespace
     from test_module_08_host_resources import _stop_endpoint

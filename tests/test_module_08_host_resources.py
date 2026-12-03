@@ -228,6 +228,36 @@ def test_explicit_zero_scratch_does_not_invent_or_require_a_positive_domain(tmp_
                      deadline_ms=1000, deadline=time.monotonic() + 1)
 
 
+def _collector_binding(tmp_path, *, provider, hosts):
+    from demiflow.execution.contracts.recovery_contract import identity
+    from demiflow.execution.storage.lease import ObjectLease, record_protocol, protocol_identity
+    if protocol_identity(tmp_path) is None:
+        with closing(ObjectLease(tmp_path, create=True, exclusive=True)) as lease:
+            record_protocol(tmp_path, lease.identity)
+    root = dict(schema='demiflow.shared_posix_reclamation.v1', provider_id=provider,
+        store_id='store', host_ids=sorted(hosts), root_v2=list(protocol_identity(tmp_path)),
+        object_identity='root_nonce_inode_digest_v1', semantics={name: True for name in (
+            'stable_cross_host_identifiers', 'coherent_flock', 'atomic_link', 'atomic_rename', 'durable_fsync')})
+    protocol = 'shared-posix-object-lease-v1'
+    return dict(reclamation_protocol=protocol, root_identity=root, capability_digest=identity([protocol, root]))
+
+
+def test_collector_observes_actual_native_machine_never_first_declared_host(tmp_path):
+    from demiflow.execution.hosts.store_capabilities import collector_host_id
+    from demiflow.execution.contracts.recovery_contract import identity
+    from demiflow.resources.process_observation import machine_identity
+    actual = identity(['demiflow-native-host-v1', machine_identity()])
+    binding = _collector_binding(tmp_path, provider='native_remote', hosts=('a-foreign-host', actual))
+    assert collector_host_id(binding, deadline=time.monotonic() + 1) == actual
+    absent = _collector_binding(tmp_path, provider='native_remote', hosts=('a-foreign-host',))
+    with pytest.raises(DataflowError, match='Actual collector'):
+        collector_host_id(absent, deadline=time.monotonic() + 1)
+    with pytest.raises(DataflowError, match='deadline'):
+        collector_host_id(binding, deadline=time.monotonic() - 1)
+    with pytest.raises(DataflowError, match='finite deadline'):
+        collector_host_id(binding, deadline=float('nan'))
+
+
 def test_leaf_cannot_regrant_parent_and_control_slice_keeps_zero_scratch(tmp_path):
     from demiflow.resources.capacity import allocation_envelope, LocalCapacityPool
     from demiflow.resources.contracts import ResourceError
