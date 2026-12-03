@@ -32,12 +32,12 @@ def make_physical(action_id, graph, store, **kwargs):
     return replace(value, plan_id=compute_physical_digest(value))
 
 
-def _sealed_coordinator(env, physical, graph=None):
+def _sealed_coordinator(env, physical, graph=None, *, driver_service=None):
     from demiflow.execution.seal.plan import seal_dataflow
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     if env.ctx.journal.source_binding(env.action.action_id + '-dataflow-sealed') is None:
         seal_dataflow(env.action, make_graph(env.action.action_id) if graph is None else graph, physical, store=env.store)
-    return DataflowCheckpointCoordinator(env.action, physical, store=env.store)
+    return DataflowCheckpointCoordinator(env.action, physical, store=env.store, driver_service=driver_service)
 
 
 def completion(**changes):
@@ -480,7 +480,7 @@ def test_whole_final_requires_authenticated_work_completion_and_prepared_fault_r
         finally:
             coord.close()
 
-        coord = _sealed_coordinator(env, physical)
+        coord = _sealed_coordinator(env, physical, driver_service=env.svc)
         prepared_output = prepare_partition(env.action, physical, env.store, 'p0', [{'x': 2}])
         ref = _actual_completion(env, physical, work, sinks={SINK_ID: prepared_output})
         cut = _whole_cut(coord, work, finished=ref, final=True)
@@ -534,6 +534,13 @@ def test_whole_final_requires_authenticated_work_completion_and_prepared_fault_r
         monkeypatch.setattr(type(sink), 'prepare', no_prepare)
         reopened = _sealed_coordinator(env, physical)
         try:
+            with pytest.raises(DataflowError, match='exact physical handoff'):
+                reopened.recover(sinks=sinks)
+            # Driver.close must supply the actual original service after it
+            # physically stops; its local boolean above is not that proof.
+            env.svc.close(deadline_ms=physical.bounds.timeout_ms)
+            assert env.svc.physically_stopped()
+            assert not coord.close(driver_service=env.svc)
             image = reopened.recover(sinks=sinks)
             assert image.cut.final and image.resume_work_ids == ()
             assert dict(image.completed_work) == {work.work_id: ref}

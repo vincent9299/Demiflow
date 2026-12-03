@@ -351,7 +351,9 @@ class DataflowCheckpointCoordinator:
         if not self._lock.acquire(blocking=False):
             return False
         try:
-            if self._pending or pending_work_count == 0:
+            previous = getattr(self, '_previous_owner', None)
+            if (getattr(self, '_closed', False) or self._pending or pending_work_count == 0
+                    or previous is not None and previous._pending):
                 return False
             return (pressure or progress_rows >= policy.checkpoint_rows
                     or elapsed_ms >= policy.checkpoint_interval_ms)
@@ -715,9 +717,14 @@ class DataflowCheckpointCoordinator:
     def observe_input_satisfied(self, split_ids):
         """Driver proved every outgoing path was closed by a sealed limit."""
         declared = {s.split_id for s in self._physical.splits}
-        if not set(split_ids) <= declared:
-            raise DataflowError("FENCED", "input completion names undeclared splits")
-        self._operator_complete = getattr(self, "_operator_complete", set()) | set(split_ids)
+        with self._eoi_lock:
+            self._check_open()
+            satisfied = set()
+            for split_id in split_ids:
+                if type(split_id) is not str or split_id not in declared:
+                    raise DataflowError("FENCED", "input completion names undeclared splits")
+                satisfied.add(split_id)
+            self._operator_complete |= satisfied
 
     def inputs_complete(self):
         closed = getattr(self, "_operator_complete", set())

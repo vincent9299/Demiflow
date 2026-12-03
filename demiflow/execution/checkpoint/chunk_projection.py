@@ -68,7 +68,7 @@ class _Material:
             _fail('material membership exceeds the original window', 'BUDGET_EXCEEDED')
         rows, size = block_totals(self.store, ref, self.bounds)
         rows = 0 if rows is None and size == 0 else rows
-        if type(rows) is not int or rows > self.bounds.max_pending_events or size > self.bounds.max_spill_bytes:
+        if type(rows) is not int or rows > self.bounds.max_output_rows or size > self.bounds.max_spill_bytes:
             _fail('saved forest exceeds its original complete work bound')
         digest, actual = sha256(), 0
         for part in block_chunks(self.store, ref, self.bounds):

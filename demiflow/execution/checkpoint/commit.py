@@ -41,7 +41,7 @@ class CommitCoordinator:
             raise RecoveryContractError("A commit needs a fixed source position")
         if type(outputs) is not dict or len(outputs) > MAX_SINKS:
             raise RecoveryContractError("Invalid bounded sink set")
-        states = states or {}
+        states = {} if states is None else states
         if type(states) is not dict or len(states) > MAX_STATES:
             raise RecoveryContractError("State participant count exceeds budget")
         if not outputs and not states:

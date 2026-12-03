@@ -1307,6 +1307,8 @@ def test_native_whole_v2_completion_uses_original_p_ack_and_recovery(
                            for item in original_roots)
                 c = checkpoint.DataflowCheckpointCoordinator(service._action, physical, store=store)
                 assert c._previous_owner is original
+                assert not c.should_checkpoint(progress_rows=0, pending_work_count=1,
+                    elapsed_ms=physical.policy.checkpoint_interval_ms, policy=physical.policy, pressure=True)
                 with pytest.raises(DataflowError, match='CAPACITY_PENDING'):
                     c.begin(final=False, **_membership(work, lease))
                 if handoff == 'missing_close_proof':
@@ -1942,3 +1944,194 @@ def _discard_original_unsubmitted_fixture_worker(service, lease):
     with service._journal.execution_guard(service._fence) as db:
         RunResourceState._ensure_tables(db)
     service.discard_prepared_worker(lease)
+
+
+def test_stop_observation_is_atomic_fenced_and_distinct_from_true_eof(tmp_path):
+    from demiflow.execution.contracts.dataflow import SourceSplit
+    with _bound_worker(tmp_path) as (store, service, _, work, _, _):
+        c = _coordinator(store, service, work)
+        # Component observation only: this test does not submit work or recover
+        # a modified plan. Give the observer one explicit declared split.
+        c._physical = replace(c._physical, splits=(SourceSplit('a' * 64, 'b' * 64, {}, {}, None, 'local'),))
+        splits = tuple(s.split_id for s in c._physical.splits)
+        assert splits
+        with pytest.raises(DataflowError, match='FENCED'):
+            c.observe_input_satisfied(iter((*splits, 'undeclared-split')))
+        assert not c._operator_complete and not c._source_eoi
+        original_fence = c._fence
+        c._fence = 'old-fence'
+        with pytest.raises(DataflowError, match='FENCED'):
+            c.observe_input_satisfied(splits)
+        c._fence = original_fence
+        c.observe_input_satisfied(iter(splits))
+        assert c.inputs_complete() and not c._source_eoi
+        assert c.close()
+        with pytest.raises(DataflowError, match='CANCELLED'):
+            c.observe_input_satisfied(splits)
+        assert not c.should_checkpoint(progress_rows=1, pending_work_count=1,
+            elapsed_ms=0, policy=c._physical.policy, pressure=True)
+
+
+@pytest.mark.parametrize('states', [[], (), False, 0, ''])
+def test_falsey_state_participants_are_rejected_before_any_commit_effect(states):
+    from types import SimpleNamespace as NS
+    from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+    run = NS(check_stop=lambda: None, journal=None)
+    c = CommitCoordinator(NS(context=run))
+    with pytest.raises(RecoveryContractError, match='State participant'):
+        c.commit(1, outputs={'output': (None, ())}, position=SourcePosition('source', 1), states=states)
+
+
+def test_material_rows_use_the_data_budget_independently_of_control_membership():
+    from demiflow.execution.checkpoint.chunk_projection import _Material
+    from demiflow.execution.contracts.record_codec import encode_frame
+    from demiflow.execution.storage.segments import SegmentForest, RECORDS_MEDIA
+    from test_runtime_v3_s import FakeStore, make_bounds
+    from test_runtime_v3_d import make_record
+    store, bounds = FakeStore(), make_bounds()
+    raw = b''.join(encode_frame(make_record(i, {'id': i}, bounds), bounds) for i in range(3))
+    data = store.put(iter((raw,)), max_bytes=len(raw), media_type=RECORDS_MEDIA)
+    forest = SegmentForest(store, bounds)
+    forest.append(data, rows=3)
+    root = forest.seal()
+    bounds = replace(bounds, max_pending_events=1, max_output_rows=3)
+    assert _Material(store, bounds).actual(root)[:2] == (3, len(raw))
+    with pytest.raises(DataflowError):
+        _Material(store, replace(bounds, max_output_rows=2)).actual(root)
+
+
+@pytest.mark.parametrize('durable', [False, True])
+def test_legacy_residency_retains_only_current_original_proof_window(monkeypatch, durable):
+    import weakref
+    from types import SimpleNamespace as NS
+    from demiflow.execution.checkpoint import residency as module
+    from demiflow.execution.contracts import checkpoint as contract
+    from demiflow.execution.contracts.dataflow import CutContribution
+    from demiflow.execution.contracts.dataflow_codec import compute_participant_id
+    from demiflow.execution.contracts.recovery_contract import identity
+    from test_runtime_v3_s import make_bounds
+    bounds = make_bounds()
+    physical = NS(stages=(NS(stage_id='old', partitions=('p0',)), NS(stage_id='live', partitions=('p1',))),
+                  splits=(), exchanges=(), bounds=bounds)
+    old_id, live_id = (compute_participant_id(stage, part) for stage, part in [('old', 'p0'), ('live', 'p1')])
+    def contribution(index, pid=old_id):
+        return CutContribution(identity(['cut', index]), pid, 'boot', (), {}, {}, (), (), {}, False)
+    inherited, current = contribution(3), contribution(80, live_id)
+    cut = NS(cut_id=current.cut_id, sequence=80, participants=(live_id,), final=False)
+    r = module.finite_metadata(active_stages=('live',), completed_stages=('old',),
+                              phase_done=False, satisfied_splits=(), finite_seals={})
+    if durable:
+        r = module.durable_metadata(physical, schema=module.DURABLE_SCHEMA, epoch=1,
+            active_stages=('live',), active_partitions=('p1',), visited={'p0'}, completed={'p0'},
+            phase_done=False, finite_seals={}, satisfied_splits=(), deliveries={}, edge_eoi=(),
+            satisfied_inputs=(), bounds=bounds)
+    live, peak = weakref.WeakValueDictionary(), [0]
+    def track(value):
+        live[id(value)] = value
+        peak[0] = max(peak[0], len(live))
+        return value
+    class Tracked(dict):
+        pass
+    decode = contract.contribution_from_json
+    if durable:
+        monkeypatch.setattr(contract, 'contribution_from_json', lambda value: track(decode(value)))
+    def read(index):
+        value = current if index == 80 else contribution(index)
+        document = contract.contribution_json(value, bounds=bounds)
+        if not durable:
+            document = track(Tracked(document))
+        return dict(cut=dict(cut_id=value.cut_id, participants=[value.participant_id]),
+                    contributions=[document], residency=dict(phase_complete=True, active_stages=['old']))
+    def facts():
+        for index in range(1, 81):
+            yield dict(sequence=index, commit_id=identity(['commit', index]),
+                       prepared=dict(state={'dataflow-cut-v3': index}))
+    kwargs = dict(facts=facts(), artifacts=NS(read=read), current_commit=identity(['commit', 80]))
+    if durable:
+        module.validate_durable_residency(physical, cut, (inherited, current), r, store=None, **kwargs)
+    else:
+        module.validate_recovered_residency(physical, cut, (inherited, current), r, **kwargs)
+    assert peak[0] <= 3, 'Historical contributions must not accumulate as a second ledger'
+
+
+@pytest.mark.parametrize('fault', ['digest', 'length', 'media', 'json', 'unknown_field', 'action', 'resident', 'document'])
+def test_training_publication_is_verified_before_materialization_effects(tmp_path, fault):
+    from types import SimpleNamespace as NS
+    from demiflow.execution.checkpoint.fit_inputs import publish_training_input
+    from demiflow.execution.contracts.dataflow import RecoveryImage
+    from demiflow.execution.contracts.recovery_contract import document
+    from demiflow.execution.outputs.manifests import PUBLICATION_MEDIA, PUBLICATION_SCHEMA
+    from test_output_combine_v4 import blocks, add, prepared, whole, combine
+    from test_work_completion_contract import completion, cut_for
+    with store_fixture(tmp_path / 'input') as (_, store, port):
+        bounds = port._bounds
+        writer = blocks(store, bounds)
+        try:
+            add(writer, [0], bounds)
+            manifest = combine([prepared(writer, whole(), store, bounds)], [whole()], store, bounds)
+            value = dict(schema=PUBLICATION_SCHEMA, sink_id='sink', commit_id='original-commit', manifest=manifest)
+            if fault == 'unknown_field':
+                value['extra'] = True
+            if fault == 'action':
+                value['manifest']['action_id'] = 'another-action'
+            raw = document(value, bounds.max_control_bytes)
+            if fault == 'json':
+                raw = raw[:-1]
+            ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=PUBLICATION_MEDIA)
+            if fault == 'digest':
+                ref = replace(ref, digest='0' * 64)
+            if fault == 'length':
+                ref = replace(ref, size_bytes=ref.size_bytes + 1)
+            if fault == 'media':
+                ref = replace(ref, media_type='application/json')
+            if fault == 'resident':
+                bounds = replace(bounds, max_resident_bytes=128)
+            if fault == 'document':
+                bounds = replace(bounds, max_control_bytes=128)
+            image = RecoveryImage('e' * 64, cut_for(completion()), (), {'sink': ref}, ())
+            target = tmp_path / 'target'
+            action = NS(action_id='action-1', context=NS(directory=target, journal=None))
+            services = NS(bounds=bounds, store=store)
+            with pytest.raises(DataflowError):
+                publish_training_input('sink', 'proof', action=action, image=image,
+                                       services=services, check_stop=lambda: None)
+            assert not target.exists()
+        finally:
+            writer.close()
+
+
+def test_training_publication_materializes_once_under_its_original_native_scope(tmp_path, monkeypatch):
+    from types import SimpleNamespace as NS
+    import lance
+    from demiflow.execution.checkpoint.fit_inputs import publish_training_input
+    from demiflow.execution.contracts.dataflow import RecoveryImage
+    from demiflow.execution.contracts.recovery_contract import document
+    from demiflow.execution.outputs.manifests import PUBLICATION_MEDIA, PUBLICATION_SCHEMA
+    from demiflow.execution.outputs.lance_sink import LanceSink
+    from test_output_combine_v4 import blocks, add, prepared, whole, combine
+    from test_work_completion_contract import completion, cut_for
+    with store_fixture(tmp_path) as (run, store, port):
+        bounds = port._bounds
+        action = port._action
+        assert action.action_id == 'action-1'
+        writer = blocks(store, bounds)
+        try:
+            add(writer, [0, 1, 2], bounds)
+            manifest = combine([prepared(writer, whole(), store, bounds)], [whole()], store, bounds)
+            raw = document(dict(schema=PUBLICATION_SCHEMA, sink_id='sink',
+                commit_id='original-publication', manifest=manifest), bounds.max_control_bytes)
+            ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=PUBLICATION_MEDIA)
+            # A later verified image may carry the original output receipt.
+            image = RecoveryImage('e' * 64, cut_for(completion()), (), {'sink': ref}, ())
+            services = NS(store=store, bounds=bounds)
+            first = publish_training_input('sink', 'source-proof', action=action, image=image,
+                                           services=services, check_stop=lambda: None)
+            assert lance.dataset(first[0], version=first[1]).to_table().to_pylist() == [
+                {'id': 0}, {'id': 1}, {'id': 2}]
+            def no_repeat(*args, **kwargs):
+                pytest.fail('An already committed training input must not be prepared again')
+            monkeypatch.setattr(LanceSink, 'prepare', no_repeat)
+            assert publish_training_input('sink', 'source-proof', action=action, image=image,
+                services=services, check_stop=lambda: None) == first
+        finally:
+            writer.close()

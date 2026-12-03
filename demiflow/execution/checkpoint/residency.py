@@ -101,6 +101,8 @@ def validate_recovered_residency(physical, cut, contributions, residency, *,
             member_partitions(physical, residency, 'active'), residency['phase_complete'])
     else:
         origins = {}
+        required_origins = {(c.cut_id, c.participant_id) for c in contributions
+                            if c.participant_id not in active_ids}
         completed_proofs = set()
         for fact in facts:
             if fact['commit_id'] == current_commit or fact['sequence'] >= cut.sequence:
@@ -111,11 +113,13 @@ def validate_recovered_residency(physical, cut, contributions, residency, *,
             previous = artifacts.read(ref)
             old_cut = previous.get('cut', {})
             for c in previous.get('contributions', ()):
-                if c['cut_id'] == old_cut.get('cut_id') and c['participant_id'] in old_cut.get('participants', ()):
+                if ((c['cut_id'], c['participant_id']) in required_origins
+                        and c['cut_id'] == old_cut.get('cut_id')
+                        and c['participant_id'] in old_cut.get('participants', ())):
                     origins[(c['cut_id'], c['participant_id'])] = c
             old = previous.get('residency')
             if old and old.get('phase_complete'):
-                completed_proofs.update(old['active_stages'])
+                completed_proofs.update(set(old['active_stages']) & set(completed))
         if not set(completed) <= completed_proofs:
             reject('retired stages lack an ACKed completion cut')
         for contribution in contributions:
@@ -271,6 +275,11 @@ def validate_durable_residency(physical, cut, contributions, residency, *,
         reject('parked recovery invented or omitted a visited worker')
     if cut.final and (not residency['phase_complete'] or completed | active != partitions):
         reject('final parked cut precedes all partition completion')
+    owners = {p: s for s in physical.stages for p in s.partitions}
+    exchanges = {e.edge_id: e for e in physical.exchanges}
+    entries = residency['deliveries']
+    if type(entries) is not dict or len(entries) > physical.bounds.max_pending_events:
+        reject('invalid parked delivery window')
     origins = {}
     completed_proofs = set()
     if image is not None:
@@ -280,6 +289,22 @@ def validate_durable_residency(physical, cut, contributions, residency, *,
             reject('parked recovery lacks its actual material roots')
         origins = {(c.cut_id, c.participant_id): c for c in contributions}
     else:
+        # Legacy facts are scanned, not retained as a second history ledger.
+        # Only the current worker state and parked delivery owners need proof.
+        required_origins = {(c.cut_id, c.participant_id) for c in contributions}
+        for entry in entries.values():
+            if (type(entry) is not dict
+                    or set(entry) != {'payload', 'consumed', 'producer_cut', 'consumer_cut'}
+                    or type(entry['payload']) is not dict or type(entry['consumed']) is not bool):
+                reject('invalid parked delivery fact')
+            for role, field in (('producer', 'producer_partition'), ('consumer', 'target_partition')):
+                if role == 'consumer' and not entry['consumed']:
+                    continue
+                part = entry['payload'].get(field)
+                cut_id = entry[role + '_cut']
+                if type(part) is not str or part not in owners or type(cut_id) is not str:
+                    reject('parked delivery has no original owner cut')
+                required_origins.add((cut_id, compute_participant_id(owners[part].stage_id, part)))
         for fact in facts:
             if fact['sequence'] > cut.sequence:
                 continue
@@ -289,21 +314,18 @@ def validate_durable_residency(physical, cut, contributions, residency, *,
             carrier = artifacts.read(ref)
             old_cut = carrier['cut']
             for value in carrier['contributions']:
-                if value['cut_id'] == old_cut['cut_id'] and value['participant_id'] in old_cut['participants']:
+                if ((value['cut_id'], value['participant_id']) in required_origins
+                        and value['cut_id'] == old_cut['cut_id']
+                        and value['participant_id'] in old_cut['participants']):
                     origins[(value['cut_id'], value['participant_id'])] = _contribution_from_json(value)
             old = carrier.get('residency')
             if fact['commit_id'] != current_commit and old and old.get('phase_complete'):
-                completed_proofs.update(member_partitions(physical, old, 'active'))
+                completed_proofs.update(member_partitions(physical, old, 'active') & completed)
         if not completed <= completed_proofs:
             reject('completed parked partitions lack their actual ACKed completion cut')
         for contribution in contributions:
             if origins.get((contribution.cut_id, contribution.participant_id)) != contribution:
                 reject('parked state differs from its original ACKed contribution')
-    owners = {p: s for s in physical.stages for p in s.partitions}
-    exchanges = {e.edge_id: e for e in physical.exchanges}
-    entries = residency['deliveries']
-    if type(entries) is not dict or len(entries) > physical.bounds.max_pending_events:
-        reject('invalid parked delivery window')
     prior_entries = (prior or {}).get('deliveries', {})
     frontiers = {}
 
