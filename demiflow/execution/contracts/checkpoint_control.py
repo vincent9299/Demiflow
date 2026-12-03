@@ -21,6 +21,7 @@ from .checkpoint_kinds import CHECKPOINT_EVENTS
 
 MEMORY_COMPLETED_EVENT_SCHEMA = 'demiflow.dataflow_event.v6'
 SOURCE_WINDOW_CAPTURED_EVENT_SCHEMA = 'demiflow.dataflow_event.v7'
+from .checkpoint_gap_control import CAPTURED_EVENT_SCHEMA, GAP_CONTROL_EVENTS
 
 
 def validate_checkpoint_event_shape(kind, payload, *, work_id, assignment_epoch, event_schema=None):
@@ -30,8 +31,12 @@ def validate_checkpoint_event_shape(kind, payload, *, work_id, assignment_epoch,
     """
     if event_schema == MEMORY_COMPLETED_EVENT_SCHEMA and kind != 'checkpoint_completed':
         raise DataflowError('INVALID_CONTRACT', 'Memory completion schema only carries its completion outcome')
-    if event_schema == SOURCE_WINDOW_CAPTURED_EVENT_SCHEMA and kind != 'checkpoint_captured':
+    if event_schema in (SOURCE_WINDOW_CAPTURED_EVENT_SCHEMA, CAPTURED_EVENT_SCHEMA) and kind != 'checkpoint_captured':
         raise DataflowError('INVALID_CONTRACT', 'Source capture schema only carries its original stopped usage')
+    if kind in GAP_CONTROL_EVENTS:
+        from .checkpoint_gap_control import validate_checkpoint_gap_event
+        validate_checkpoint_gap_event(kind, payload, work_id=work_id, assignment_epoch=assignment_epoch)
+        return
     if kind == 'checkpoint_pressure':
         _digest(work_id)
         _uint(assignment_epoch, positive=True)
@@ -72,7 +77,9 @@ def validate_checkpoint_event_shape(kind, payload, *, work_id, assignment_epoch,
         return
     detail = {'checkpoint_captured': 'output_frontier', 'checkpoint_saved': 'contribution_wire',
               'checkpoint_gap_saved': 'gap'}[kind]
-    extra = {'source_window_usage'} if event_schema == SOURCE_WINDOW_CAPTURED_EVENT_SCHEMA else set()
+    extra = {'source_window_usage'} if event_schema in (SOURCE_WINDOW_CAPTURED_EVENT_SCHEMA, CAPTURED_EVENT_SCHEMA) else set()
+    if event_schema == CAPTURED_EVENT_SCHEMA:
+        extra.add('input_boundary')
     if _plain_mapping(payload) is None or set(payload) != {'cut_id', 'capture_id', 'boundary_digest', detail} | extra:
         raise DataflowError('INVALID_CONTRACT', 'Checkpoint event has unexpected or missing fields')
     if extra:
@@ -81,6 +88,17 @@ def validate_checkpoint_event_shape(kind, payload, *, work_id, assignment_epoch,
     _digest(payload['cut_id'])
     _digest(payload['capture_id'])
     _digest(payload['boundary_digest'])
+    if 'input_boundary' in extra:
+        value = payload['input_boundary']
+        from .checkpoint_gap_control import validate_checkpoint_input_boundary_shape
+        if type(value) is dict:
+            validate_checkpoint_input_boundary_shape(value)
+        if (_plain_mapping(value) is None or set(value) != {'schema', 'cut_id', 'capture_id', 'work_id',
+                'assignment_epoch', 'boundary_digest', 'streams'}
+                or value['schema'] != 'demiflow.checkpoint_input_boundary.v1'
+                or any(value[key] != payload[key] for key in ('cut_id', 'capture_id', 'boundary_digest'))
+                or (value['work_id'], value['assignment_epoch']) != (work_id, assignment_epoch)):
+            raise DataflowError('FENCED', 'Frozen input projection differs from its original captured boundary')
     if kind == 'checkpoint_captured':
         if (_plain_mapping(payload['output_frontier']) is None
                 or (set(payload['output_frontier']) != {'work_id', 'outputs'}
@@ -101,16 +119,19 @@ def decode_checkpoint_captured(event, *, bounds):
     """
     from .dataflow import WorkerEvent
     from .local_boundary import decode_logical_output_frontier
-    if (type(event) is not WorkerEvent or event.schema not in ('demiflow.dataflow_event.v4', SOURCE_WINDOW_CAPTURED_EVENT_SCHEMA)
+    if (type(event) is not WorkerEvent or event.schema not in ('demiflow.dataflow_event.v4', SOURCE_WINDOW_CAPTURED_EVENT_SCHEMA, CAPTURED_EVENT_SCHEMA)
             or event.kind != 'checkpoint_captured' or event.payload_ref is not None):
         raise DataflowError('INVALID_CONTRACT', 'Capture proof requires the original inline work event')
     value = _Budget(bounds, durable=False).copy(event.payload)
     validate_checkpoint_event_shape(event.kind, value, work_id=event.work_id,
                                     assignment_epoch=event.assignment_epoch, event_schema=event.schema)
     value['output_frontier'] = decode_logical_output_frontier(value['output_frontier'], bounds=bounds)
-    if event.schema == SOURCE_WINDOW_CAPTURED_EVENT_SCHEMA:
+    if event.schema in (SOURCE_WINDOW_CAPTURED_EVENT_SCHEMA, CAPTURED_EVENT_SCHEMA):
         from .execution_shares import decode_source_window_usage
         value['source_window_usage'] = decode_source_window_usage(value['source_window_usage'], bounds=bounds)
+    if event.schema == CAPTURED_EVENT_SCHEMA:
+        from .checkpoint_gap_control import decode_checkpoint_input_boundary
+        value['input_boundary'] = decode_checkpoint_input_boundary(value['input_boundary'], bounds=bounds)
     return _freeze(value)
 
 
@@ -223,6 +244,19 @@ def decode_checkpoint_frontier_command(value, *, bounds):
     from .local_boundary import decode_logical_output_frontier
     value = _Budget(bounds, durable=False).copy(value)
     common = {'kind', 'cut_id', 'capture_id', 'work_id', 'assignment_epoch'}
+    if value.get('schema') == 'demiflow.checkpoint_frontier_control.v2':
+        from .checkpoint_gap_control import decode_checkpoint_saver_set
+        from .local_boundary import checkpoint_stream_id
+        common |= {'schema', 'saver_sets'}
+        sets = value['saver_sets']
+        if type(sets) is not list or len(sets) > bounds.max_edges:
+            raise DataflowError('BUDGET_EXCEEDED', 'Closed saver sets exceed the original edge bound')
+        keys = []
+        for item in sets:
+            decoded = decode_checkpoint_saver_set(item, bounds=bounds)
+            keys.append(checkpoint_stream_id(decoded['stream']))
+        if keys != sorted(set(keys)) or sum(len(item['members']) for item in sets) > bounds.max_pending_events:
+            raise DataflowError('INVALID_CONTRACT', 'Closed saver sets must be canonical within one original bound')
     if set(value) not in (common | {'output_frontier'}, common | {'completion_ref'}):
         raise DataflowError('INVALID_CONTRACT', 'Frontier requires exactly one captured or original completed source')
     if value['kind'] != 'checkpoint_frontier':
@@ -253,13 +287,19 @@ class CheckpointCaptureCommand:
     request's first accepted deadline.
     """
 
-    cut: CutRequest
+    cut: CutRequest | None
     capture_id: str
     role: str
     work_id: str
     assignment_epoch: int
     deadline_ms: int
     gap_binding: Mapping | None
+    native_binding: Mapping | None = None
+
+    @property
+    def cut_id(self):
+        """Original cut identity without fabricating business membership."""
+        return self.cut.cut_id if self.cut is not None else self.native_binding['cut_id']
 
 
 def decode_checkpoint_capture_command(value, *, bounds: Bounds) -> CheckpointCaptureCommand:
@@ -270,12 +310,29 @@ def decode_checkpoint_capture_command(value, *, bounds: Bounds) -> CheckpointCap
     """
     budget = _Budget(bounds, durable=False)
     command = budget.copy(value)
-    _fields(command, {'kind', 'work_id', 'assignment_epoch', 'capture_id', 'role',
-                      'cut_wire', 'deadline_ms', 'gap_binding'})
+    versioned = command.get('schema') == 'demiflow.checkpoint_capture_control.v2'
+    material = command.get('role') == 'material_only'
+    common = {'kind', 'work_id', 'assignment_epoch', 'capture_id', 'role', 'deadline_ms'}
+    _fields(command, common | ({'schema'} if versioned else set())
+            | ({'native_binding'} if material and versioned else {'cut_wire', 'gap_binding'}))
     if command['kind'] != 'checkpoint_capture' or command['role'] not in ('business', 'material_only'):
         raise DataflowError('INVALID_CONTRACT', 'Unknown checkpoint capture kind or role')
     work_id, capture_id = _digest(command['work_id']), _digest(command['capture_id'])
     epoch, deadline = _uint(command['assignment_epoch'], positive=True), _uint(command['deadline_ms'], positive=True)
+    if material:
+        if not versioned:
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Material-only capture requires its original native registration')
+        from .local_boundary import decode_checkpoint_capture_binding
+        binding = decode_checkpoint_capture_binding(command['native_binding'], bounds=bounds)
+        if binding['role'] != 'material_only' or len(binding['works']) != 1 or binding['completed']:
+            raise DataflowError('INVALID_CONTRACT', 'Material capture requires one original receiver registration')
+        member, = binding['works']
+        gap = binding['gap']
+        if (binding['role'] != 'material_only' or member['work_id'] != work_id
+                or member['assignment_epoch'] != epoch or gap['start_range']['through_route']
+                or not gap['start_range']['blocks']):
+            raise DataflowError('FENCED', 'Material-only command differs from its exact registered receiver or selection')
+        return CheckpointCaptureCommand(None, capture_id, 'material_only', work_id, epoch, deadline, gap, binding)
     if type(command['cut_wire']) is not str:
         raise DataflowError('INVALID_CONTRACT', 'Checkpoint capture requires the original CutRequest wire')
     cut = decode_wire(command['cut_wire'].encode('utf-8'), type_name='CutRequest', bounds=bounds)
@@ -283,31 +340,28 @@ def decode_checkpoint_capture_command(value, *, bounds: Bounds) -> CheckpointCap
             or cut.work_assignments[work_id][2] != epoch):
         raise DataflowError('FENCED', 'Checkpoint capture differs from its original work assignment')
     gap = command['gap_binding']
-    if command['role'] == 'business':
-        if gap is not None:
-            raise DataflowError('INVALID_CONTRACT', 'Business capture cannot carry material-only authority')
-    else:
-        _fields(gap, {'edge_id', 'producer_partition', 'target_partition', 'route_epoch',
-                      'downstream_boundary', 'start_range'})
-        for name in ('edge_id', 'producer_partition', 'target_partition'):
-            _id(gap[name])
-        _uint(gap['route_epoch'])
-        _digest(gap['downstream_boundary'])
-        coverage = _coverage(gap['start_range'], budget)
-        if (coverage['kind'] != 'edge' or coverage != gap['start_range']
-                or gap['target_partition'] != cut.work_specs[work_id].partition_id):
-            raise DataflowError('FENCED', 'Gap capture differs from its original receiver and canonical range')
+    if gap is not None:
+        raise DataflowError('INVALID_CONTRACT', 'Business capture cannot carry material-only authority')
     return CheckpointCaptureCommand(cut, capture_id, command['role'], work_id,
                                     epoch, deadline, _freeze(gap))
 
 
 def checkpoint_capture_command(cut, *, capture_id, role, work_id, assignment_epoch,
-                               deadline_ms, gap_binding, bounds: Bounds) -> dict:
+                               deadline_ms, gap_binding, bounds: Bounds, native_binding=None) -> dict:
     """Encode the registered capture through the same decoder used by 08/09."""
     from .dataflow import thaw_json
-    value = dict(kind='checkpoint_capture', work_id=work_id, assignment_epoch=assignment_epoch,
-        capture_id=capture_id, role=role, cut_wire=encode_wire(cut, type_name='CutRequest', bounds=bounds).decode(),
-        deadline_ms=deadline_ms, gap_binding=None if gap_binding is None else thaw_json(gap_binding))
+    value = dict(schema='demiflow.checkpoint_capture_control.v2', kind='checkpoint_capture', work_id=work_id,
+        assignment_epoch=assignment_epoch, capture_id=capture_id, role=role, deadline_ms=deadline_ms)
+    if role == 'material_only':
+        if cut is not None or native_binding is None or (gap_binding is not None
+                and thaw_json(gap_binding) != thaw_json(native_binding['gap'])):
+            raise DataflowError('INVALID_CONTRACT', 'Material-only control uses only its original native binding')
+        value['native_binding'] = thaw_json(native_binding)
+    else:
+        if native_binding is not None:
+            raise DataflowError('INVALID_CONTRACT', 'Business capture cannot replace its CutRequest')
+        value.update(cut_wire=encode_wire(cut, type_name='CutRequest', bounds=bounds).decode(),
+                     gap_binding=None if gap_binding is None else thaw_json(gap_binding))
     decode_checkpoint_capture_command(value, bounds=bounds)
     return value
 
@@ -322,6 +376,32 @@ def validate_checkpoint_capture_owner(command, *, assignment, work, assignment_e
     if type(command) is not CheckpointCaptureCommand:
         raise DataflowError('INVALID_CONTRACT', 'Capture owner check requires a decoded command')
     cut, lease = command.cut, assignment.lease
+    if command.role == 'material_only':
+        from .dataflow_codec import wire_digest
+        from .local_boundary import checkpoint_logical_unit_id
+        binding = command.native_binding
+        member, = binding['works']
+        coordinates = dict(plan_revision=assignment.plan_revision, stage_id=work.stage_id, partition_id=work.partition_id)
+        root = checkpoint_storage_key(assignment.action_id, binding['cut_id'])
+        gap = command.gap_binding
+        if (command.work_id != work.work_id or command.assignment_epoch != assignment_epoch
+                or (member['allocation_id'], member['boot_id'], member['assignment_epoch'])
+                    != (lease.allocation_id, lease.boot_id, assignment_epoch)
+                or member['work_digest'] != wire_digest(work, 'PartitionWork', assignment.bounds)
+                or binding['plan_revision'] != assignment.plan_revision or binding['cut_key'] != root
+                or binding['unit_id'] != checkpoint_logical_unit_id(**coordinates)
+                or work.stage_id != lease.stage_id or work.partition_id not in lease.partition_ids
+                or gap['target_partition'] != work.partition_id
+                or not any(spec.edge_id == gap['edge_id'] and spec.route_epoch == gap['route_epoch']
+                    and gap['producer_partition'] in spec.producer_partitions
+                    and gap['target_partition'] in spec.consumer_partitions for spec in assignment.inputs)):
+            raise DataflowError('FENCED', 'Material capture differs from original native work and edge binding')
+        expected = checkpoint_gap_capture_key(root, **coordinates,
+            **{name: gap[name] for name in ('edge_id', 'producer_partition', 'target_partition', 'route_epoch', 'downstream_boundary')},
+            work_id=work.work_id, allocation_id=lease.allocation_id, boot_id=lease.boot_id, assignment_epoch=assignment_epoch)
+        if expected != command.capture_id:
+            raise DataflowError('FENCED', 'Material capture differs from its registered original identity')
+        return
     if (command.work_id != work.work_id or command.assignment_epoch != assignment_epoch
             or cut.work_specs[work.work_id] != work or cut.plan_revision != assignment.plan_revision
             or cut.work_assignments[work.work_id] != (lease.allocation_id, lease.boot_id, assignment_epoch)
@@ -329,35 +409,23 @@ def validate_checkpoint_capture_owner(command, *, assignment, work, assignment_e
         raise DataflowError('FENCED', 'Capture differs from its original physical or logical Worker')
     root = checkpoint_storage_key(assignment.action_id, cut.cut_id)
     unit = dict(plan_revision=cut.plan_revision, stage_id=work.stage_id, partition_id=work.partition_id)
-    if command.role == 'business':
-        from .chunk_checkpoint import CUT_SCHEMA
-        if cut.schema == CUT_SCHEMA:
-            if assignment.schema not in ('demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10') or not assignment.chunk_policies:
-                raise DataflowError('FENCED', 'Chunk capture has no original sealed assignment')
-            if work.chunk is not None:
-                from .chunk_work import validate_chunk_work
-                validate_chunk_work(work, action_id=assignment.action_id, plan_revision=assignment.plan_revision,
-                    stages=assignment.stages, splits=assignment.source_splits, policies=assignment.chunk_policies,
-                    bounds=assignment.bounds)
-            elif (not work.source_split_ids or not set(work.source_split_ids) <=
-                  {split.split_id for split in assignment.source_splits}
-                  or not any(set(work.source_split_ids) <= set(policy.source_split_ids)
-                             for policy in assignment.chunk_policies.values())):
-                raise DataflowError('FENCED', 'Chunk source capture changed its original assigned splits')
-        elif work.partition_id not in assignment.capture_cohort:
-            raise DataflowError('FENCED', 'Business capture has no original deployed cohort')
-        expected = checkpoint_capture_key(root, **unit)
-    else:
-        gap = command.gap_binding
-        if not any(spec.edge_id == gap['edge_id'] and spec.route_epoch == gap['route_epoch']
-                   and gap['producer_partition'] in spec.producer_partitions
-                   and gap['target_partition'] in spec.consumer_partitions for spec in assignment.inputs):
-            raise DataflowError('FENCED', 'Gap capture exceeds the assigned sealed edge')
-        expected = checkpoint_gap_capture_key(root, **unit,
-            **{name: gap[name] for name in ('edge_id', 'producer_partition', 'target_partition',
-                                           'route_epoch', 'downstream_boundary')},
-            work_id=work.work_id, allocation_id=lease.allocation_id, boot_id=lease.boot_id,
-            assignment_epoch=assignment_epoch)
+    from .chunk_checkpoint import CUT_SCHEMA
+    if cut.schema == CUT_SCHEMA:
+        if assignment.schema not in ('demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10') or not assignment.chunk_policies:
+            raise DataflowError('FENCED', 'Chunk capture has no original sealed assignment')
+        if work.chunk is not None:
+            from .chunk_work import validate_chunk_work
+            validate_chunk_work(work, action_id=assignment.action_id, plan_revision=assignment.plan_revision,
+                stages=assignment.stages, splits=assignment.source_splits, policies=assignment.chunk_policies,
+                bounds=assignment.bounds)
+        elif (not work.source_split_ids or not set(work.source_split_ids) <=
+              {split.split_id for split in assignment.source_splits}
+              or not any(set(work.source_split_ids) <= set(policy.source_split_ids)
+                         for policy in assignment.chunk_policies.values())):
+            raise DataflowError('FENCED', 'Chunk source capture changed its original assigned splits')
+    elif work.partition_id not in assignment.capture_cohort:
+        raise DataflowError('FENCED', 'Business capture has no original deployed cohort')
+    expected = checkpoint_capture_key(root, **unit)
     if command.capture_id != expected:
         raise DataflowError('FENCED', 'Capture identity differs from the registered original purpose')
 
@@ -368,9 +436,19 @@ def checkpoint_bundle_members(command, *, bounds):
     This is the host's observation/real-release wait set, not the candidate's
     durable capture membership or the Driver's completed-work save authority.
     """
-    if (type(command) is not CheckpointCaptureCommand or type(command.cut) is not CutRequest
-            or type(bounds) is not Bounds):
+    if type(command) is not CheckpointCaptureCommand or type(bounds) is not Bounds:
         raise DataflowError('INVALID_CONTRACT', 'Capture route requires its original decoded command and Bounds')
+    if command.role == 'material_only':
+        if command.cut is not None or command.native_binding is None:
+            raise DataflowError('INVALID_CONTRACT', 'Material capture route requires its native registration')
+        member, = command.native_binding['works']
+        if (member['work_id'], member['assignment_epoch']) != (command.work_id, command.assignment_epoch):
+            raise DataflowError('FENCED', 'Material route differs from its original registration')
+        if bounds.max_pending_events < 1:
+            raise DataflowError('BUDGET_EXCEEDED', 'Capture route exceeds its original membership bound')
+        return {command.work_id: command.assignment_epoch}
+    if type(command.cut) is not CutRequest:
+        raise DataflowError('INVALID_CONTRACT', 'Business capture route requires its original CutRequest')
     cut = command.cut
     if (cut.work_specs is None or command.work_id not in cut.work_specs
             or cut.work_assignments[command.work_id][2] != command.assignment_epoch):

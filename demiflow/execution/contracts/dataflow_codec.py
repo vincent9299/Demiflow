@@ -55,7 +55,7 @@ from .request_shares import (QuotaGrant, ShareWait, RequestIdentity, RequestShar
     RequestResourceDeclaration, RequestPolicyDeclaration, RequestBindings)
 
 WIRE_SCHEMA = "demiflow.runtime_wire.v3"
-_WIRE_VERSIONS = {f"demiflow.runtime_wire.v{version}": version for version in range(3, 10)}
+_WIRE_VERSIONS = {f"demiflow.runtime_wire.v{version}": version for version in range(3, 11)}
 
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _IDENT = re.compile(r"[A-Za-z0-9_.:\-]{1,128}\Z")
@@ -922,8 +922,8 @@ def _wire_fields(type_name, payload, *, wire_schema=None, _history=False):
         return tuple((name, ('lit', 'demiflow.dataflow_event.v5') if name == 'schema'
                       else _e(CHUNK_EVENT_KINDS) if name == 'kind' else spec)
                      for name, spec in original) + (('work_id', _S), ('assignment_epoch', _i(1, maximum=CONTROL_INT_MAX)))
-    if type_name == 'WorkerEvent' and payload.get('schema') in ('demiflow.dataflow_event.v6', 'demiflow.dataflow_event.v7'):
-        kind = 'checkpoint_captured' if payload['schema'] == 'demiflow.dataflow_event.v7' else 'checkpoint_completed'
+    if type_name == 'WorkerEvent' and payload.get('schema') in ('demiflow.dataflow_event.v6', 'demiflow.dataflow_event.v7', 'demiflow.dataflow_event.v8'):
+        kind = 'checkpoint_captured' if payload['schema'] in ('demiflow.dataflow_event.v7', 'demiflow.dataflow_event.v8') else 'checkpoint_completed'
         return tuple((name, ('lit', payload['schema']) if name == 'schema'
                       else ('lit', kind) if name == 'kind' else spec)
                      for name, spec in original) + (('work_id', _S), ('assignment_epoch', _i(1, maximum=CONTROL_INT_MAX)))
@@ -1064,9 +1064,12 @@ def _source_window_completions(type_name, payload, _state=None):
 def _check_runtime_value_budget(payload, type_name, bounds):
     if type_name == 'RequestBindings':
         _check_request_declaration_budget(payload, bounds)
-    if type_name == 'WorkerEvent' and payload.get('schema') == 'demiflow.dataflow_event.v7':
+    if type_name == 'WorkerEvent' and payload.get('schema') in ('demiflow.dataflow_event.v7', 'demiflow.dataflow_event.v8'):
         if len(payload['payload']['source_window_usage']) > bounds.max_pending_events:
             raise _budget_err('Source usage exceeds original pending-event bound')
+    if type_name == 'WorkerEvent' and payload.get('schema') == 'demiflow.dataflow_event.v8':
+        from .checkpoint_gap_control import decode_checkpoint_input_boundary
+        decode_checkpoint_input_boundary(payload['payload']['input_boundary'], bounds=bounds)
     for completion in _source_window_completions(type_name, payload):
         if completion.get('schema') == WORK_COMPLETION_SCHEMA_V3:
             if len(completion['source_window_usage']) > bounds.max_pending_events:
@@ -1074,6 +1077,8 @@ def _check_runtime_value_budget(payload, type_name, bounds):
 
 
 def _frame_schema(type_name, payload):
+    if type_name == 'WorkerEvent' and payload.get('schema') == 'demiflow.dataflow_event.v8':
+        return 'demiflow.runtime_wire.v10'
     if type_name == 'WorkerEvent' and payload.get('schema') == 'demiflow.dataflow_event.v7':
         return 'demiflow.runtime_wire.v9'
     if any(value.get('schema') == WORK_COMPLETION_SCHEMA_V3
@@ -1348,6 +1353,13 @@ def _cross_workerevent(p):
     from .checkpoint_control import validate_checkpoint_event_shape
     validate_checkpoint_event_shape(p['kind'], p['payload'], work_id=p.get('work_id'),
                                     assignment_epoch=p.get('assignment_epoch'), event_schema=p['schema'])
+    if p['schema'] == 'demiflow.dataflow_event.v8':
+        from .checkpoint_gap_control import validate_checkpoint_input_boundary_shape
+        validate_checkpoint_input_boundary_shape(p['payload']['input_boundary'])
+    if p['kind'] in {'checkpoint_capture_installed', 'checkpoint_gap_adopted'}:
+        from .checkpoint_gap_control import validate_checkpoint_gap_event
+        validate_checkpoint_gap_event(p['kind'], p['payload'], work_id=p.get('work_id'),
+            assignment_epoch=p.get('assignment_epoch'), allocation_id=p['allocation_id'], boot_id=p['boot_id'])
     if (p["payload"] is not None) == (p["payload_ref"] is not None):
         raise _err("WorkerEvent payload must have exactly one of payload/payload_ref")
     from .transport import validate_event_transport

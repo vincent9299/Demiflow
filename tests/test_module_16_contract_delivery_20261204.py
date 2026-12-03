@@ -354,6 +354,106 @@ def test_all_six_historical_v3_frontier_families_preserve_only_real_roots():
     assert worker_frontier_roots(value, bounds=bounds()) == (record_ref, seal_ref)
     bad = dict(value, metrics={'node': {'rows_input': 1, 'rows_output': asdict(record_ref)}})
     with pytest.raises(d.DataflowError): worker_frontier_roots(bad, bounds=bounds())
+
     with pytest.raises(d.DataflowError): worker_frontier_roots(dict(value, transport_tails={}), bounds=bounds())
     bad = dict(value, durable_deliveries={'a'*64: dict(delivery, block=asdict(record_ref))})
     with pytest.raises(d.DataflowError): worker_frontier_roots(bad, bounds=bounds())
+
+
+def material_capture_fixture():
+    from demiflow.execution.contracts import local_boundary as boundary
+    from test_local_boundary_contract import coverage
+    work = make('PartitionWork')
+    lease = make('WorkerLease', stage_id=work.stage_id, partition_ids=(work.partition_id,))
+    edge = make('ExchangeSpec', edge_id='e'*64, producer_partitions=('upstream',), consumer_partitions=(work.partition_id,), route_epoch=1)
+    assignment = make('WorkerAssignment', schema='demiflow.dataflow_assignment.v8', bounds=bounds(), lease=lease,
+        stages=(make('StageSpec', stage_id=work.stage_id, partitions=(work.partition_id,)),), inputs=(edge,))
+    coordinates = dict(plan_revision=assignment.plan_revision, stage_id=work.stage_id, partition_id=work.partition_id)
+    gap = dict(edge_id=edge.edge_id, producer_partition='upstream', target_partition=work.partition_id,
+               route_epoch=1, downstream_boundary='d'*64, start_range=coverage())
+    cut_id = 'a'*64
+    root = boundary.checkpoint_storage_key(assignment.action_id, cut_id)
+    capture_id = boundary.checkpoint_gap_capture_key(root, **coordinates,
+        **{k: v for k, v in gap.items() if k != 'start_range'}, work_id=work.work_id,
+        allocation_id=lease.allocation_id, boot_id=lease.boot_id, assignment_epoch=2)
+    binding = dict(schema='demiflow.checkpoint_capture.v1', cut_key=root, cut_id=cut_id,
+        unit_id=boundary.checkpoint_logical_unit_id(**coordinates), plan_revision=assignment.plan_revision,
+        role='material_only', request_digest='f'*64, completed=[], gap=gap,
+        works=[dict(work_id=work.work_id, work_digest=wire.wire_digest(work, 'PartitionWork', bounds()),
+                    allocation_id=lease.allocation_id, boot_id=lease.boot_id, assignment_epoch=2, allocation_scope_id=None)])
+    return work, assignment, capture_id, binding
+
+
+def test_material_capture_has_no_synthetic_cut_and_installed_ack_matches_binding():
+    from demiflow.execution.contracts import checkpoint_control as control, checkpoint_gap_control as gap
+    work, assignment, capture_id, binding = material_capture_fixture()
+    value = control.checkpoint_capture_command(None, capture_id=capture_id, role='material_only',
+        work_id=work.work_id, assignment_epoch=2, deadline_ms=1000, gap_binding=None, native_binding=binding, bounds=bounds())
+    assert 'cut_wire' not in value and 'gap_binding' not in value
+    command = control.decode_checkpoint_capture_command(value, bounds=bounds())
+    assert command.cut is None and command.cut_id == binding['cut_id']
+    control.validate_checkpoint_capture_owner(command, assignment=assignment, work=work, assignment_epoch=2)
+    assert control.checkpoint_bundle_members(command, bounds=bounds()) == {work.work_id: 2}
+    payload = gap.checkpoint_capture_installed(command, allocation_id=assignment.lease.allocation_id,
+        boot_id=assignment.lease.boot_id, bounds=bounds())
+    event = make('WorkerEvent', schema='demiflow.dataflow_event.v4', kind='checkpoint_capture_installed',
+        work_id=work.work_id, assignment_epoch=2, allocation_id=assignment.lease.allocation_id,
+        boot_id=assignment.lease.boot_id, payload=payload, payload_ref=None)
+    decoded = wire.decode_wire(wire.encode_wire(event, type_name='WorkerEvent', bounds=bounds()), type_name='WorkerEvent', bounds=bounds())
+    assert gap.decode_checkpoint_capture_installed(decoded, command=command, bounds=bounds())['binding_digest'] == payload['binding_digest']
+    with pytest.raises(d.DataflowError, match='FENCED'):
+        gap.decode_checkpoint_capture_installed(decoded, command=replace(command, capture_id='b'*64), bounds=bounds())
+    with pytest.raises(d.DataflowError):
+        control.decode_checkpoint_capture_command(dict(value, cut_wire='fake'), bounds=bounds())
+    bad = d.thaw_json(command.native_binding); bad['gap']['start_range']['through_route'] = 1
+    with pytest.raises(d.DataflowError):
+        control.decode_checkpoint_capture_command(dict(value, native_binding=bad), bounds=bounds())
+
+
+def test_captured_v8_keeps_frozen_disjoint_processed_and_pending_ranges():
+    from demiflow.execution.contracts import checkpoint_gap_control as gap, checkpoint_control as control
+    from test_local_boundary_contract import edge, coverage
+    projection = dict(schema=gap.INPUT_BOUNDARY_SCHEMA, cut_id='a'*64, capture_id='b'*64, work_id='c'*64,
+        assignment_epoch=1, boundary_digest='d'*64,
+        streams=[dict(stream=edge(), processed=coverage(rows=((0,1),)), pending=coverage(rows=((1,2),)))])
+    frozen = gap.decode_checkpoint_input_boundary(projection, bounds=bounds())
+    assert frozen['streams'][0]['pending']['blocks'][0]['rows'] == ((1, 2),)
+    event = make('WorkerEvent', schema=gap.CAPTURED_EVENT_SCHEMA, kind='checkpoint_captured',
+        work_id='c'*64, assignment_epoch=1, payload_ref=None, payload=dict(cut_id='a'*64, capture_id='b'*64,
+        boundary_digest='d'*64, output_frontier={'work_id': 'c'*64, 'outputs': []}, source_window_usage=[], input_boundary=projection))
+    raw = wire.encode_wire(event, type_name='WorkerEvent', bounds=bounds())
+    decoded = wire.decode_wire(raw, type_name='WorkerEvent', bounds=bounds())
+    assert control.decode_checkpoint_captured(decoded, bounds=bounds())['input_boundary'] == frozen
+    frame = json.loads(raw); frame['payload']['payload']['input_boundary']['streams'][0]['pending'] = coverage(rows=((0,1),))
+    with pytest.raises(d.DataflowError, match='overlap'):
+        wire._validate_payload(frame['payload'], 'WorkerEvent')
+
+
+def test_saver_set_is_closed_canonical_and_not_an_append_authority():
+    from demiflow.execution.contracts.checkpoint_gap_control import decode_checkpoint_saver_set
+    from test_local_boundary_contract import edge
+    value = dict(schema='demiflow.checkpoint_saver_set.v1', stream=edge(), boundary_digest='a'*64, closed=True,
+        members=[dict(capture_id='b'*64, binding_digest='c'*64, gap_digest='d'*64)])
+    assert decode_checkpoint_saver_set(value, bounds=bounds())['closed'] is True
+    with pytest.raises(d.DataflowError): decode_checkpoint_saver_set(dict(value, closed=1), bounds=bounds())
+    with pytest.raises(d.DataflowError): decode_checkpoint_saver_set(dict(value, members=value['members']*2), bounds=bounds())
+
+
+def test_gap_adoption_preserves_partial_block_and_exact_ack():
+    from demiflow.execution.contracts import checkpoint_gap_control as control
+    from test_local_boundary_contract import edge, coverage, material
+    gap = dict(stream=edge(), downstream_boundary='d'*64, coverage=coverage(),
+               recovery={'kind': 'material', 'materials': [material(row_start=1)]})
+    command = control.checkpoint_gap_adopt(cut_id='a'*64, capture_id='b'*64, work_id='c'*64,
+        assignment_epoch=2, boundary_digest='d'*64, material_capture_id='e'*64,
+        binding_digest='f'*64, gap=gap, bounds=bounds())
+    reply = control.checkpoint_gap_adopted(command, bounds=bounds())
+    event = make('WorkerEvent', schema='demiflow.dataflow_event.v4', kind='checkpoint_gap_adopted',
+        work_id='c'*64, assignment_epoch=2, payload=reply, payload_ref=None)
+    restored = wire.decode_wire(wire.encode_wire(event, type_name='WorkerEvent', bounds=bounds()),
+        type_name='WorkerEvent', bounds=bounds())
+    assert control.decode_checkpoint_gap_adopted(restored, command=command, bounds=bounds())['gap_digest'] == command['gap_digest']
+    with pytest.raises(d.DataflowError):
+        control.decode_checkpoint_gap_adopted(restored, command=dict(command, binding_digest='0'*64), bounds=bounds())
+    wrong = json.loads(json.dumps(command)); wrong['gap']['recovery']['materials'][0]['block_row_start'] = 0
+    with pytest.raises(d.DataflowError): control.decode_checkpoint_gap_adopt(wrong, bounds=bounds())
