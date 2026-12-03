@@ -257,12 +257,12 @@ def test_transport_binding_cannot_turn_self_install_into_reader_or_work_authorit
         decode_transport_binding(command)
 
 
-def test_block_route_holes_and_consumed_prefix_are_not_contiguous_route_ordinals():
+def test_block_route_holes_and_consumed_prefix_are_not_contiguous_route_ordinals(bounds):
     from demiflow.execution.contracts.transport import validate_transfer_payload, transfer_document, validate_transport_ack
     material = ArtifactRef('b' * 64, 32, 'run', 'b' * 64, 'application/octet-stream')
     block = TransferBlock('demiflow.transfer_block.v1', 'c' * 64, 2, 32, material, None)
     payload = dict(delivery_id='d' * 64, producer_partition='p', target_partition='q', edge_id='e' * 64,
-                   route_epoch=3, block=transfer_document(block), first_route_sequence=0, last_route_sequence=2)
+                   route_epoch=3, block=transfer_document(block, bounds=bounds), first_route_sequence=0, last_route_sequence=2)
     assert validate_transfer_payload(payload).row_count == 2
     with pytest.raises(DataflowError, match='contiguous'):
         validate_transfer_payload(dict(payload, edge_id=None, target_partition=None, route_epoch=0), terminal=True)
@@ -319,7 +319,7 @@ def test_instance_control_has_no_none_work_escape_hatch_and_terminal_uses_zero(b
     block = TransferBlock('demiflow.transfer_block.v1', 'b' * 64, 1, 4,
                           ArtifactRef('c' * 64, 4, 'run', 'c' * 64, 'application/octet-stream'), None)
     payload = dict(delivery_id='d' * 64, producer_partition='p0', target_partition=None, edge_id=None,
-                   route_epoch=0, block=transfer_document(block), first_route_sequence=0, last_route_sequence=0)
+                   route_epoch=0, block=transfer_document(block, bounds=bounds), first_route_sequence=0, last_route_sequence=0)
     validate_transfer_payload(payload, terminal=True)
     with pytest.raises(DataflowError, match='no-edge route epoch'):
         validate_transfer_payload(dict(payload, route_epoch=1), terminal=True)
@@ -479,7 +479,7 @@ def test_transfer_fit_uses_current_bound_capacity_without_granting_room(bounds):
     block = TransferBlock('demiflow.transfer_block.v1', 'c' * 64, 1, 32, ref, None)
     payload = dict(delivery_id='d' * 64, producer_partition='p', target_partition='q',
         edge_id='e' * 64, route_epoch=0, first_route_sequence=0, last_route_sequence=0,
-        block=transfer_document(block))
+        block=transfer_document(block, bounds=bounds))
     event = make('WorkerEvent', schema='demiflow.dataflow_event.v4', kind='data',
         work_id='f' * 64, assignment_epoch=1, payload=payload)
     limits = dict(control_bytes=694267, ingress_bytes=468490, raw_window_bytes=65540, carrier='socket')

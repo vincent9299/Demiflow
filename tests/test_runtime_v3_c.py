@@ -188,11 +188,13 @@ def _nonwire(name):
         return dict(graph=make("DataflowGraph"), declarations=(make("ProgramDeclaration"),))
     if name == "ActionRequest":
         return dict(kind=sorted(d._ACTION_KINDS)[0], source=object(), plan=object(),
-                    arguments={}, sink=None, programs=(), provider="local", action=object())
+                    arguments={}, sink=None, programs=(),
+                    worker_host_ref=d.WorkerHostRef("local", None, ("run", 1, "fence", sha("configuration")), object()),
+                    action=object())
     if name == "RuntimeServices":
         return dict(store=object(), journal=object(), bounds=make("Bounds"),
                     assignment=make("WorkerAssignment"), clock_ms=lambda: 0,
-                    check_stop=lambda: None, constants={}, programs={})
+                    check_stop=lambda: None, constants={}, programs={}, host_source_domains=())
     if name == "DriverServices":
         return dict(action=object(), journal_service=object(), store=object(),
                     resources=object(), policy=make("RuntimePolicy"), bounds=make("Bounds"),

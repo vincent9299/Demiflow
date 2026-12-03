@@ -437,6 +437,11 @@ def test_external_material_survives_record_frames_clone_state_and_dependency_rea
     assert json.loads(old)['v'] == 3 and json.loads(raw)['v'] == 5
     assert d.clone_record(record, inline={'x': 2}).material_refs == (material,)
     assert record_codec.record_dependency_refs(json.loads(raw)) == ((), (material,))
+    # Dependency projection scans the original frame incrementally and keeps
+    # external facts even though it never decodes the business payload.
+    fragments = (frame[index:index + 7] for index in range(0, len(frame), 7))
+    assert list(record_codec.iter_record_dependencies(fragments, bounds(),
+        max_bytes=len(frame), max_rows=1, allow_target=True)) == [((), (material,), None, True)]
     encoded_state = state_codec.dumps({'pending': [record]}, max_bytes=bounds().max_state_bytes)
     assert state_codec.loads(encoded_state, max_bytes=bounds().max_state_bytes)['pending'][0] == record
     assert record_codec.record_material_resident_bytes(record) > 0
@@ -531,3 +536,225 @@ def test_projection_rejects_hidden_mapping_hooks_and_dto_subclasses():
     subclass = Cursor(**vars(make('SourceCursor')))
     with pytest.raises(d.DataflowError, match='exact registered'):
         wire.encode_wire(subclass, type_name='SourceCursor', bounds=bounds())
+
+
+@pytest.mark.parametrize('quota', [False, True])
+def test_assignment_v10_has_required_request_closure_and_distinct_wire_version(quota):
+    bindings = _request_binding_fixture(quota=quota)
+    assignment = make('WorkerAssignment', schema='demiflow.dataflow_assignment.v10',
+                      chunk_policies={}, request_bindings=bindings, bounds=bounds())
+    raw = wire.encode_wire(assignment, type_name='WorkerAssignment', bounds=bounds())
+    frame = json.loads(raw)
+    assert frame['schema'] == 'demiflow.runtime_wire.v7'
+    assert wire.decode_wire(raw, type_name='WorkerAssignment', bounds=bounds()) == assignment
+    without = dict(frame['payload'])
+    del without['request_bindings']
+    with pytest.raises(d.DataflowError):
+        wire.validate_dataflow_record(without, type_name='WorkerAssignment', bounds=bounds())
+    with pytest.raises(d.DataflowError):
+        wire.decode_wire_document(dict(frame, schema='demiflow.runtime_wire.v6'),
+                                  type_name='WorkerAssignment', bounds=bounds())
+    with pytest.raises(d.DataflowError, match='Historical'):
+        replace(assignment, schema='demiflow.dataflow_assignment.v9')
+    old = replace(assignment, schema='demiflow.dataflow_assignment.v9', request_bindings=None)
+    old_raw = wire.encode_wire(old, type_name='WorkerAssignment', bounds=bounds())
+    assert json.loads(old_raw)['schema'] == 'demiflow.runtime_wire.v6'
+    assert 'request_bindings' not in json.loads(old_raw)['payload']
+    assert wire.decode_wire(old_raw, type_name='WorkerAssignment', bounds=bounds()).request_bindings is None
+    with pytest.raises(d.DataflowError, match='explicit original request bindings'):
+        replace(old, schema='demiflow.dataflow_assignment.v10')
+
+
+@pytest.mark.parametrize('quota', [False, True])
+def test_runtime_request_binding_views_keep_original_physical_sender(quota):
+    bindings = _request_binding_fixture(quota=quota)
+    lease = make('WorkerLease')
+    stage = make('StageSpec', stage_id=lease.stage_id, partitions=lease.partition_ids)
+    assignment = make('WorkerAssignment', schema='demiflow.dataflow_assignment.v10',
+        chunk_policies={}, request_bindings=bindings, bounds=bounds(), lease=lease, stages=(stage,))
+    sender = object() if quota else None
+    services = make('RuntimeServices', assignment=assignment, bounds=assignment.bounds,
+                    request_bindings=bindings, request_control=sender,
+                    host_source_domains=('original_domain',))
+    work = make('PartitionWork', stage_id=lease.stage_id, partition_id=lease.partition_ids[0],
+        work_id=wire.compute_whole_work_id(assignment.action_id, assignment.plan_revision,
+                                          lease.stage_id, lease.partition_ids[0]))
+    view = services.with_work(work, assignment_epoch=1, journal=object(), store=object())
+    for clone in (view, services.with_source_snapshots({}), view.with_journal(object())):
+        assert clone.request_bindings is bindings
+        assert clone.request_control is sender
+        assert clone.host_source_domains is services.host_source_domains
+    with pytest.raises(d.DataflowError, match='retain the assignment'):
+        replace(services, request_bindings=wire.RequestBindings({}, {}, {}))
+    if not quota:
+        with pytest.raises(d.DataflowError, match='without quotas'):
+            replace(services, request_control=object())
+    with pytest.raises(d.DataflowError, match='Historical runtime'):
+        replace(services, assignment=replace(assignment,
+            schema='demiflow.dataflow_assignment.v9', request_bindings=None))
+
+
+def test_wire_artifact_roots_ignore_business_json_reference_lookalikes():
+    from dataclasses import asdict
+    from test_runtime_v3_c import aref
+    actual = aref()
+    fake = replace(actual, key='untrusted', digest='f' * 64)
+    source = make('SourceSnapshot', immutable_identity=asdict(fake), manifest_ref=actual)
+    physical = make('PhysicalDataflow', sources=(source,), constants_ref=actual)
+    frame = json.loads(wire.encode_wire(physical, type_name='PhysicalDataflow', bounds=bounds()))
+    assert wire.wire_artifact_roots(frame, type_name='PhysicalDataflow', bounds=bounds()) == (actual,)
+    with pytest.raises(d.DataflowError, match='BUDGET_EXCEEDED'):
+        wire.wire_artifact_roots(frame, type_name='PhysicalDataflow', bounds=bounds(max_control_bytes=128))
+    frame['payload']['sources'][0]['manifest_ref']['size_bytes'] += 1
+    with pytest.raises(d.DataflowError, match='conflicting original identities'):
+        wire.wire_artifact_roots(frame, type_name='PhysicalDataflow', bounds=bounds())
+
+
+def test_wire_artifact_roots_share_original_history_digest_validation(monkeypatch):
+    from test_runtime_v3_c import aref
+    physical = make('PhysicalDataflow', schema='demiflow.physical_dataflow.v3')
+    payload = wire._project_payload(physical, 'PhysicalDataflow', bounds=bounds(),
+                                    wire_schema=wire.WIRE_SCHEMA)
+    projection = wire._physical_history_identity(payload, 'PhysicalDataflow', wire.WIRE_SCHEMA)
+    del projection['plan_id']
+    payload['plan_id'] = wire._canonical_sha(['dataflow-physical-v3', projection])
+    frame = dict(schema=wire.WIRE_SCHEMA, type='PhysicalDataflow', payload=payload)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('No executable history construction')
+    monkeypatch.setattr(wire, '_construct_payload', forbidden)
+    assert wire.wire_artifact_roots(frame, type_name='PhysicalDataflow', bounds=bounds()) == (aref(),)
+    old = wire.decode_physical_history_projection(json.dumps(frame).encode(), bounds=bounds())
+    assert old['physical_digest'] == payload['plan_id']
+    payload['plan_id'] = '0' * 64
+    with pytest.raises(d.DataflowError, match='CORRUPT_ARTIFACT'):
+        wire.wire_artifact_roots(frame, type_name='PhysicalDataflow', bounds=bounds())
+
+
+@pytest.mark.parametrize('name', sorted(wire._WIRE_TYPES))
+def test_closed_value_validation_never_constructs_wire_dtos(name, monkeypatch):
+    value = make(name)
+    payload = json.loads(wire.encode_wire(value, type_name=name, bounds=bounds()))['payload']
+    def forbidden(*args, **kwargs):
+        raise AssertionError('validation reconstructed a DTO')
+    monkeypatch.setattr(wire, '_construct_payload', forbidden)
+    wire.validate_dataflow_record(payload, type_name=name, bounds=bounds())
+
+
+def test_chunk_cut_and_image_validate_original_coverage_without_dto_construction(monkeypatch):
+    from test_chunk_cut_contract import image
+    value = image()
+    payload = json.loads(wire.encode_wire(value, type_name='RecoveryImage', bounds=bounds()))['payload']
+    def forbidden(*args, **kwargs):
+        raise AssertionError('recovery validation reconstructed a DTO')
+    monkeypatch.setattr(wire, '_construct_payload', forbidden)
+    wire.validate_dataflow_record(payload, type_name='RecoveryImage', bounds=bounds())
+    payload['resume_work_ids'] = []
+    with pytest.raises(d.DataflowError, match='resumable work coverage'):
+        wire.validate_dataflow_record(payload, type_name='RecoveryImage', bounds=bounds())
+
+
+def test_assignment_validate_only_checks_original_chunk_domain_membership():
+    from test_chunk_assignment import assignment
+    value, policy = assignment()
+    payload = json.loads(wire.encode_wire(value, type_name='WorkerAssignment', bounds=bounds()))['payload']
+    payload['chunk_policies'][policy.domain_id]['occurrences'] = ['f' * 64]
+    with pytest.raises(d.DataflowError, match='original assigned stage'):
+        wire.validate_dataflow_record(payload, type_name='WorkerAssignment', bounds=bounds())
+
+
+def test_native_layout_validation_uses_metadata_fields_without_dto_or_encoder(monkeypatch):
+    from test_runtime_v3_c import sha
+    from demiflow.execution.contracts import buffer_layout as native, record_codec
+    row = {'bytes': b'native original bytes'}
+    record = d.Record(sha('pure_layout'), {}, None, row,
+        record_codec.row_bytes(row, max_bytes=bounds().max_row_bytes), 0, material_refs=(_external_material(),))
+    block = native.describe_buffer_block((record,), bounds=bounds())
+    def forbidden(*args, **kwargs):
+        raise AssertionError('native metadata validation constructed or encoded')
+    monkeypatch.setattr(native, '_record_metadata', forbidden)
+    monkeypatch.setattr(wire, '_construct_payload', forbidden)
+    monkeypatch.setattr(json, 'dumps', forbidden)
+    native.validate_buffer_layout(block.layout, block.buffers, bounds=bounds())
+
+
+def test_online_domain_shape_and_original_digest_validate_without_encoding(monkeypatch):
+    from demiflow.execution.contracts.recovery_contract import identity
+    root = {'unicode': '中文😀', 'quote': '\\"\n\x01', 'numbers': [0, -5, 1.25, 1e20, -0.0, None, True]}
+    value = make('DomainProof', durable=True, online_reclamation=True,
+        reclamation_protocol='test_protocol', root_identity=root,
+        capability_digest=identity(['test_protocol', root]))
+    payload = json.loads(wire.encode_wire(value, type_name='DomainProof', bounds=bounds()))['payload']
+    def forbidden(*args, **kwargs):
+        raise AssertionError('domain validation constructed or encoded')
+    monkeypatch.setattr(wire, '_construct_payload', forbidden)
+    monkeypatch.setattr(json, 'dumps', forbidden)
+    wire.validate_dataflow_record(payload, type_name='DomainProof', bounds=bounds())
+    payload['root_identity']['unicode'] = 'changed'
+    with pytest.raises(d.DataflowError, match='capability digest differs'):
+        wire.validate_dataflow_record(payload, type_name='DomainProof', bounds=bounds())
+
+
+def test_worker_host_reference_retains_original_object_without_wire_authority():
+    binding = ('run', 1, 'fence', 'a' * 64)
+    control = object()
+    host = d.WorkerHostRef('local', None, binding, control)
+    other = d.WorkerHostRef('local', None, binding, control)
+    assert host.execution_binding is binding and host.control is control
+    assert host != other
+    request = make('ActionRequest', worker_host_ref=host)
+    assert request.worker_host_ref is host
+    assert 'provider' not in d.ActionRequest.__dataclass_fields__
+    assert 'worker_host_ref' not in d.ActionExecutionInputs.__dataclass_fields__
+    with pytest.raises(d.DataflowError, match='unknown wire type'):
+        wire.encode_wire(host, type_name='WorkerHostRef', bounds=bounds())
+    with pytest.raises(d.DataflowError, match='admitted WorkerHostRef'):
+        replace(request, worker_host_ref='local')
+    with pytest.raises(d.DataflowError, match='control object'):
+        replace(host, control='local')
+    with pytest.raises(d.DataflowError):
+        replace(host, execution_binding=('run', True, 'fence', 'a' * 64))
+
+
+def test_outer_wire_version_cannot_admit_newer_nested_capabilities():
+    stage = make('StageSpec', instance_resident_bytes=0, work_buffer_bytes=0, output_distributions={})
+    value = make('PhysicalDataflow', schema='demiflow.physical_dataflow.v8', stages=(stage,))
+    frame = json.loads(wire.encode_wire(value, type_name='PhysicalDataflow', bounds=bounds()))
+    assert wire.decode_wire_document(frame, type_name='PhysicalDataflow', bounds=bounds()) == value
+    frame['schema'] = 'demiflow.runtime_wire.v5'
+    frame['payload']['schema'] = 'demiflow.physical_dataflow.v5'
+    del frame['payload']['checkpoint_storage_bytes']
+    for read in (
+        lambda: wire.decode_wire_document(frame, type_name='PhysicalDataflow', bounds=bounds()),
+        lambda: wire.decode_wire(json.dumps(frame).encode(), type_name='PhysicalDataflow', bounds=bounds()),
+        lambda: wire.validate_dataflow_record(frame['payload'], type_name='PhysicalDataflow', bounds=bounds()),
+    ):
+        with pytest.raises(d.DataflowError, match='newer explicit runtime wire'):
+            read()
+
+
+def test_recovery_root_projection_accepts_frozen_json_without_reconstructing_image(monkeypatch):
+    from test_chunk_cut_contract import image
+    value = image()
+    payload = wire._project_payload(value, 'RecoveryImage', bounds=bounds())
+    frozen = d._freeze_json(payload, 'test frozen image')
+    def forbidden(*args, **kwargs):
+        raise AssertionError('root projection reconstructed recovery DTO')
+    monkeypatch.setattr(wire, '_construct_payload', forbidden)
+    expected = value.material_roots, value.evidence_refs
+    assert wire.recovery_image_roots(payload, bounds=bounds()) == expected
+    assert wire.recovery_image_roots(frozen, bounds=bounds()) == expected
+    assert wire.recovery_image_roots(value, bounds=bounds()) == expected
+    with pytest.raises(d.DataflowError, match='builtin mapping'):
+        wire.recovery_image_roots(MappingProxyType(HookMapping()), bounds=bounds())
+
+
+@pytest.mark.parametrize('domains', [None, [], ['domain'], ('z', 'a'), ('a', 'a'), (True,)])
+def test_host_source_domains_require_explicit_canonical_original_facts(domains):
+    with pytest.raises(d.DataflowError):
+        make('RuntimeServices', host_source_domains=domains)
+    assert make('RuntimeServices', host_source_domains=()).host_source_domains == ()
+
+
+def test_host_source_domains_obey_original_node_bound():
+    with pytest.raises(d.DataflowError, match='bounded tuple'):
+        make('RuntimeServices', bounds=bounds(max_nodes=1), host_source_domains=('a', 'b'))
