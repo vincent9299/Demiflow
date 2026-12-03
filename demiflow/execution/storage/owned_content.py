@@ -87,6 +87,55 @@ def _open_content_root(path, check):
         raise
 
 
+def _open_publication_root(action, occurrence, declaration, bounds, check):
+    """Open an original root; only a sealed write target may create it.
+
+    The caller already holds the original pending-challenge SQL transaction.
+    A reader declaration never makes a missing input namespace writable.
+    """
+    from pathlib import Path
+    from ..seal.sealed_plans import load_execution_plan
+    from ..outputs.sinks import write_external_content_declarations
+    directory = Path(declaration['store_identity']['directory'])
+    try:
+        return _open_content_root(directory, check)
+    except FileNotFoundError:
+        sealed = load_execution_plan(action.context.journal.directory, action.action_id,
+                                     _max_carrier_bytes=bounds.max_control_bytes)
+        node = next((node for node in sealed['graph'].nodes
+                     if node.occurrence_id == occurrence), None)
+        if node is None or declaration not in write_external_content_declarations(node.kernel):
+            raise DataflowError('FENCED', 'A missing reader namespace is not a declared write destination')
+    # The same bounded, no-follow walk as an existing root. Each new directory
+    # entry is persisted before descending; failure keeps the original intent.
+    parent = os.open('/', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for part in directory.parts[1:]:
+            check()
+            try:
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                dir_fd=parent)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(part, mode=0o700, dir_fd=parent)
+                except FileExistsError:
+                    pass
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                dir_fd=parent)
+                try:
+                    os.fsync(child)
+                    os.fsync(parent)
+                except BaseException:
+                    os.close(child)
+                    raise
+            os.close(parent)
+            parent = child
+        return parent
+    except BaseException:
+        os.close(parent)
+        raise
+
+
 class _ExternalChallengeObservation:
     """A held physical observation, never a second source of budget authority."""
     def __init__(self, *, root, shard, body, identity, reference, pending, observation, store, check):
@@ -255,7 +304,8 @@ def publish_external_challenge(action, *, occurrence_id, declaration, store, bou
             with action.context.journal.external_challenge_publication(action.context.fence,
                     operation_id=operation, bounds=bounds) as published:
                 check()
-                root = _open_content_root(directory, check)
+                root = (_open_publication_root(action, occurrence_id, original, bounds, check)
+                        if published is None else _open_content_root(directory, check))
                 held.callback(os.close, root)
                 if published is None:
                     try:
@@ -304,7 +354,8 @@ def prepare_external_bindings(action, *, graph, hosts, store, bounds, deadline, 
     from ..contracts.dataflow import DataflowGraph, HostDescriptor, thaw_json
     from ..contracts.recovery_contract import identity
     from ..contracts.record_codec import admit_workspace, metadata_bytes
-    from ..hosts.configuration import verify_external_content_domain
+    from ..hosts.configuration import verify_external_content_domain, verify_external_publication_domain
+    from ..outputs.sinks import write_external_content_declarations
     if (type(graph) is not DataflowGraph or graph.action_id != action.action_id
             or len(graph.nodes) > bounds.max_nodes or type(hosts) is not tuple
             or any(type(host) is not HostDescriptor for host in hosts)):
@@ -320,21 +371,28 @@ def prepare_external_bindings(action, *, graph, hosts, store, bounds, deadline, 
         if (type(declarations) is not tuple
                 or declarations and node.kernel.configuration.get('material_output') is not True):
             raise DataflowError('FENCED', 'External declaration lacks its original material producer')
-        for declaration in declarations:
+        writing = write_external_content_declarations(node.kernel)
+        for declaration in (*declarations, *writing):
             amount = 4 * metadata_bytes(declaration) + 512
             admit_workspace(retained + amount, bounds)
             original = validate_external_content_declaration(declaration)
             key = identity(thaw_json(original))
             if key not in groups:
                 retained += amount
-                groups[key] = (original, [])
+                groups[key] = (original, [], [])
             retained += 256
             admit_workspace(retained, bounds)
             groups[key][1].append(node.occurrence_id)
+            if declaration in writing:
+                groups[key][2].append(node.occurrence_id)
     if groups and not hosts:
         raise DataflowError('FENCED', 'External preparation has no actual admitted host')
-    for declaration, occurrences in groups.values():
-        with publish_external_challenge(action, occurrence_id=occurrences[0], declaration=declaration,
+    for declaration, occurrences, publications in groups.values():
+        # When a reader and a writer share the same target, use the actual
+        # sealed writer as the original challenge owner. Only it may create a
+        # previously absent destination, never an arbitrary reader alias.
+        original_occurrence = publications[0] if publications else occurrences[0]
+        with publish_external_challenge(action, occurrence_id=original_occurrence, declaration=declaration,
                 store=store, bounds=bounds, deadline=deadline) as (challenge, observed):
             for host in hosts:
                 proof = verify_external_content_domain(host, declaration=declaration, challenge_ref=challenge,
@@ -342,6 +400,15 @@ def prepare_external_bindings(action, *, graph, hosts, store, bounds, deadline, 
                 if proof.namespace_digest != observed['namespace_digest']:
                     raise DataflowError('FENCED', 'External host proof differs from the held original namespace')
                 for occurrence in occurrences:
+                    action.context.journal.register_external_content_binding(action.context.fence,
+                        action_id=action.action_id, occurrence_id=occurrence, declaration=declaration,
+                        proof=proof, challenge_ref=challenge, bounds=bounds)
+            if publications:
+                proof = verify_external_publication_domain(declaration=declaration, challenge_ref=challenge,
+                    store=store, bounds=bounds, deadline=deadline, provider=provider)
+                if proof.namespace_digest != observed['namespace_digest']:
+                    raise DataflowError('FENCED', 'Publication host differs from the held original namespace')
+                for occurrence in publications:
                     action.context.journal.register_external_content_binding(action.context.fence,
                         action_id=action.action_id, occurrence_id=occurrence, declaration=declaration,
                         proof=proof, challenge_ref=challenge, bounds=bounds)
