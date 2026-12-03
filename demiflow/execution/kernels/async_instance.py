@@ -549,13 +549,16 @@ class AsyncInstance:
                 await self.resources.rebind_work(services, deadline=deadline)
 
         timeout = self._remaining(deadline)
-        self.resolve(install(), closing=True, timeout=timeout)
+        # Binding hooks can partially install this work before raising. Keep
+        # that exact cleanup authority before entering them; the previous
+        # work's successful detach cannot discharge the new binding.
         self.services = services
         self.timeout = services.bounds.timeout_ms / 1000
-        self._work_open = True
         self._work_detached = False
         self._adapter_detached = False
         self._resources_detached = False
+        self.resolve(install(), closing=True, timeout=timeout)
+        self._work_open = True
 
     def _remaining(self, deadline):
         if deadline is None:
