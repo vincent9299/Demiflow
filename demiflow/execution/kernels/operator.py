@@ -1419,11 +1419,25 @@ class OperatorKernel:
 
     @property
     def can_snapshot_pending(self):
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
         from demiflow.execution.operator_bindings.state import snapshot_ready
-        if not self._instances:
+        from demiflow.execution.operator_bindings.checkpoint import pending_image_capability
+        fact = pending_image_capability(self._spec)
+        # A state-free semantic owner does not prove that an arbitrary live
+        # callback has a complete, bounded invocation image.
+        if not self._instances or fact is None or not fact['snapshot_pending']:
             return False
-        return all(snapshot_ready(None if instance is None else self._state_owner(instance),
-                                  spec=self._spec, pending=True) for instance in self._instances)
+        try:
+            return all(snapshot_ready(None if instance is None else self._state_owner(instance),
+                                      spec=self._spec, pending=True) for instance in self._instances)
+        except DataflowError as error:
+            if error.code != 'UNSUPPORTED_CAPABILITY':
+                raise
+            # The semantic provider cannot snapshot this owner. Keep running
+            # until its actual call exits; do not turn that into replay proof.
+            if self.recovery_restriction is None:
+                self._mark_recovery_restriction(str(error))
+            return False
 
     @property
     def cooperative_finish(self):

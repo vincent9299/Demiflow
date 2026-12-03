@@ -87,6 +87,7 @@ class SnapshotHandle:
     completion_lock: object = field(default_factory=threading.Lock, compare=False)
     saved: dict = field(default_factory=dict, compare=False)  # Single saver-owned persistence progress.
     growth_holds: dict = field(default_factory=dict, compare=False)
+    closed_roots: set = field(default_factory=set, compare=False)
 
     @property
     def work_binding(self):
@@ -154,15 +155,22 @@ class SnapshotHandle:
             raise DataflowError('DEADLINE_EXCEEDED', 'Original checkpoint capture save deadline')
 
     def close_roots(self):
-        for capture in (self.chunk_input, self.chunk_output, self.chunk_retained):
-            if capture is not None:
+        failures = []
+        roots = (self.chunk_input, self.chunk_output, self.chunk_retained,
+                 *self.gaps, self.terminal_blocks, *(frozen for _, frozen in self.finite_blocks))
+        for capture in roots:
+            if capture is None or id(capture) in self.closed_roots:
+                continue
+            try:
                 capture.close()
-        for gap in self.gaps:
-            gap.close()
-        if self.terminal_blocks is not None:
-            self.terminal_blocks.close()
-        for _, frozen in self.finite_blocks:
-            frozen.close()
+            except BaseException as error:
+                failures.append(error)
+            else:
+                self.closed_roots.add(id(capture))
+        if len(failures) == 1:
+            raise failures[0]
+        if failures:
+            raise BaseExceptionGroup('Original checkpoint roots have not all closed', failures)
 
     def frame_call(self, function, *args, retained=0, _frame_retained=0, **kwargs):
         self.check_deadline()

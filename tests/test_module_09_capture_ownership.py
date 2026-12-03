@@ -74,3 +74,26 @@ def test_natural_memory_completion_notifies_same_capture_without_starting_worker
     with pytest.raises(DataflowError, match='original physical work'):
         worker._emit_checkpoint_completed(command, original, replace(completion, boot_id='other-boot'))
     assert len(notices) == 2
+
+
+def test_capture_cleanup_retries_failed_root_without_releasing_aliases_twice():
+    from types import SimpleNamespace
+    from demiflow.execution.worker.snapshot import SnapshotHandle
+    calls = []
+    class Root:
+        def __init__(self, name, fail=False):
+            self.name, self.fail = name, fail
+        def close(self):
+            calls.append(self.name)
+            if self.fail:
+                self.fail = False
+                raise RuntimeError('original root remains held')
+    failed, success = Root('failed', True), Root('success')
+    handle = SimpleNamespace(chunk_input=failed, chunk_output=success, chunk_retained=success,
+        gaps=(success,), terminal_blocks=None, finite_blocks=(('same', success),), closed_roots=set())
+    with pytest.raises(RuntimeError, match='remains held'):
+        SnapshotHandle.close_roots(handle)
+    assert calls == ['failed', 'success']
+    SnapshotHandle.close_roots(handle)
+    SnapshotHandle.close_roots(handle)
+    assert calls == ['failed', 'success', 'failed']
