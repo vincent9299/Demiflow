@@ -177,49 +177,60 @@ def inspect_recorded_publication(sink, prepared, context, receipt):
 
 
 
-def describe_target(target, *, mode: str, commit_scope: str) -> Mapping:
-    """Read passive capabilities of the existing target adapters."""
+def check_write_declaration(target, *, mode, on, when_not_matched):
+    """Check passive public options against the original target declaration."""
+    from demiflow.lance.model import LanceWriteSpec
+    describe_target(target, mode=mode)
+    if mode == 'merge':
+        if type(target) is not LanceWriteSpec or tuple(on) != target.on or when_not_matched != target.when_not_matched:
+            raise DataflowError('INVALID_CONTRACT', 'Write matching options differ from the sealed target')
+    elif on or when_not_matched not in (None, 'error'):
+        raise DataflowError('INVALID_CONTRACT', 'Matching options require merge')
+
+
+def describe_target(target, *, mode: str, commit_scope: str | None = None) -> Mapping:
+    """Read platform capabilities and the target's passive publication scope."""
     from demiflow.execution.outputs.file_sink import FileSink, FileWriteTarget
     from demiflow.execution.outputs.lance_sink import LanceSink
     from demiflow.lance.model import LanceWriteSpec
+    from demiflow.collect.document_library_target import DocumentLibraryTarget
 
-    if type(mode) is not str or type(commit_scope) is not str:
-        raise DataflowError('INVALID_CONTRACT', 'Write mode and commit scope must be strings')
+    if type(mode) is not str or mode not in {'create', 'append', 'overwrite', 'merge'}:
+        raise DataflowError('INVALID_CONTRACT', 'Write mode must be create, append, overwrite or merge')
     if type(target) is LanceSink:
         target = target.spec
-    from demiflow.collect.document_library_target import DocumentLibraryTarget
+    lookup, prepared, output_ref, reference_kind = 'none', False, False, None
+    extra = {}
     if type(target) is DocumentLibraryTarget:
-        if mode != 'write' or commit_scope != 'batch':
-            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Document target supports only an original fixed batch')
-        return dict(modes=('write',), scopes=('batch',), commit_lookup='none', durable_prepare=True,
-                    output_ref=True, controlled_attempts=False, fixed_input_batch_rows=target.batch_rows,
-                    reference_kind='material')
-    lookup, prepared, output_ref = 'none', False, False
-    if type(target) is LanceWriteSpec:
-        modes = ('create', 'append', 'overwrite', 'merge')
-        if mode in modes and mode != target.mode:
+        modes, declared = ('append',), 'batch'
+        prepared, output_ref, reference_kind = True, True, 'material'
+        extra['fixed_input_batch_rows'] = target.batch_rows
+    elif type(target) is LanceWriteSpec:
+        modes, declared = ('create', 'append', 'overwrite', 'merge'), target.commit_scope
+        if mode != target.mode:
             raise DataflowError('INVALID_CONTRACT', 'Write mode differs from its sealed Lance declaration')
         lookup, prepared, output_ref = ('limited' if mode == 'merge' else 'supported'), True, True
+        reference_kind = 'lance'
     elif type(target) in (FileWriteTarget, FileSink):
-        modes, lookup, prepared = ('create', 'overwrite'), 'supported', True
+        modes, declared, lookup, prepared = ('create', 'overwrite'), 'whole', 'supported', True
     else:
         custom = _custom_kind(target)
-        # Such a sink may prove a particular receipt under the formal
-        # protocol. Its Python declarations do not prove backend guarantees.
-        modes = ('write',)
+        modes, declared = ('append',), 'whole'
         lookup = 'limited' if custom == 'durable' else 'none'
-    scopes = ('whole', 'batch') if type(target) is LanceWriteSpec and mode != 'merge' else ('whole',)
-    if mode not in modes or commit_scope not in scopes:
-        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Write mode or commit scope is not supported by this target',
+    if mode not in modes or (commit_scope is not None and commit_scope != declared):
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Write mode or scope differs from its target capability',
                             context={'mode': mode, 'commit_scope': commit_scope})
-    return dict(modes=modes, scopes=scopes, commit_lookup=lookup, durable_prepare=prepared,
-                output_ref=output_ref, controlled_attempts=False)
-
+    return dict(modes=modes, scopes=(declared,), commit_scope=declared, selection=True,
+                commit_lookup=lookup, durable_prepare=prepared, output_ref=output_ref,
+                reference_kind=reference_kind, controlled_attempts=False, **extra)
 
 
 
 def _check_target_options(target, options):
     capabilities = describe_target(target, mode=options['mode'], commit_scope=options['commit_scope'])
+    if "on" in options or "when_not_matched" in options:
+        check_write_declaration(target, mode=options["mode"], on=options.get("on", ()),
+                                when_not_matched=options.get("when_not_matched", "error"))
     if options.get('request_policy') is not None and not capabilities['controlled_attempts']:
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Write target cannot control its actual request attempts')
 
@@ -232,7 +243,45 @@ def resolve_native_target(action, target_identity, *, write_options, exact_merge
     from demiflow.execution.outputs.lance_sink import LanceSink
     from demiflow.lance.model import LanceWriteSpec
 
-    _check_target_options(target_identity, write_options)
+    if isinstance(target_identity, Mapping):
+        if target_identity.get('type') == 'demiflow.lance.model.LanceWriteSpec':
+            from .lance_sink import spec_from_identity
+            target_identity = spec_from_identity(target_identity)
+        elif set(target_identity) == {'format', 'path', 'options'}:
+            target_identity = FileWriteTarget.from_arguments(target_identity)
+        else:
+            raise DataflowError('INVALID_CONTRACT', 'Unknown sealed write target declaration')
+    checked_options = write_options
+    if type(target_identity) is LanceWriteSpec and target_identity.mode != write_options['mode']:
+        # Only an original subsequent batch may lower create/overwrite to
+        # append. Its actual predecessor ACK supplies the exact fixed version.
+        from .write_operator import WRITE_SCHEMA
+        from demiflow.execution.seal.program_identity import describe
+        declaration = action.declaration
+        previous = declaration.get('previous_scope')
+        if (declaration.get('schema') != WRITE_SCHEMA or declaration.get('target') != describe(target_identity)
+                or declaration.get('write_options') != write_options
+                or write_options['commit_scope'] != 'batch' or target_identity.commit_scope != 'batch'
+                or write_options['mode'] not in {'create', 'overwrite'} or target_identity.mode != 'append'
+                or type(previous) not in (tuple, list) or len(previous) != 2):
+            raise DataflowError('FENCED', 'Effective batch mode has no original ordered scope')
+        fact = action.context.journal.latest_execution_commit(previous[0])
+        if fact is None or fact['status'] != 'acked' or fact['commit_id'] != previous[1]:
+            raise DataflowError('FENCED', 'Effective batch mode lost its original predecessor ACK')
+        receipt = fact['receipts'][declaration['sink_id']]['data']
+        native, reference = receipt.get('native'), receipt.get('reference')
+        if native is not None:
+            from demiflow.lance.model import LanceWriteReceipt
+            parsed = LanceWriteReceipt.from_dict(native['data'])
+            uri, version = parsed.uri, parsed.committed_version
+        elif reference is not None:
+            uri, version = reference['uri'], reference['version']
+        else:
+            raise DataflowError('FENCED', 'Effective batch mode has no confirmed target version')
+        if (uri, version) != (target_identity.uri, target_identity.expected_version):
+            raise DataflowError('FENCED', 'Effective batch target differs from its original predecessor')
+        checked_options = {**write_options, 'mode': 'append'}
+    _check_target_options(target_identity, checked_options)
     from demiflow.collect.document_library_target import DocumentLibraryTarget
     if type(target_identity) is DocumentLibraryTarget:
         if material_store is None or material_bounds is None or material_sink_id is None:
@@ -264,6 +313,8 @@ def make_sink_adapter(spec: KernelSpec, *, services: DriverServices) -> Datasink
         raise DataflowError("INVALID_CONTRACT", "Sink kernel configuration must be a mapping")
     candidate = config.get("sink", config.get("datasink"))
     if candidate is not None:
+        _check_target_options(candidate, dict(mode="append", commit_scope="whole",
+            request_policy=config.get("request_policy")))
         # A real native/custom Datasink keeps its own recover/commit capability.
         return (candidate if _custom_kind(candidate) == 'durable'
                 else _CallbackSink(candidate, services.action,
@@ -395,11 +446,17 @@ class _DataflowArtifactSink(Datasink):
         try:
             if any(p.is_symlink() for p in (marker, *marker.parents)):
                 raise UnresolvedCommit("Sink receipt path contains a symlink")
-            raw = marker.read_bytes()
+            # A receipt is one control document. Read at most that bound plus
+            # one byte, so a damaged oversized marker is never loaded whole.
+            limit = self._bounds.max_control_bytes
+            with marker.open('rb') as stream:
+                raw = stream.read(limit + 1)
         except FileNotFoundError:
             return None
         except OSError as exc:
             raise UnresolvedCommit("Sink receipt is inaccessible") from exc
+        if len(raw) > limit:
+            raise UnresolvedCommit("Sink receipt is corrupt")
         try:
             value = json.loads(raw)
         except ValueError as exc:
@@ -413,10 +470,26 @@ class _DataflowArtifactSink(Datasink):
         if existing is not None:
             return existing
         receipt = self._expected_receipt(prepared, context)
-        atomic_bytes(self._marker(context), document(receipt))
-        if getattr(self, '_checkpoint', None) is not None:
-            marker = self._marker(context)
-            self._action.context.release_temporaries([marker.with_name(marker.name + '.staging')])
+        raw = document(receipt, self._bounds.max_control_bytes)
+        marker = self._marker(context)
+        run = self._action.context
+        staging = marker.with_name(marker.name + '.staging')
+        checkpoint = getattr(self, '_checkpoint', None)
+        if checkpoint is None:
+            # The final file and its atomic staging file are both charged to
+            # the run's storage before either byte is written; prepare's
+            # zero-byte ownership record is not that registration. The same
+            # owner's allocation is idempotent, so a recovery whose staging
+            # record was already released registers it again with real bytes.
+            run.allocate_artifact(marker, commit_id=context.commit_id, size=len(raw))
+        # A checkpoint cut reserved these exact immutable bytes at prepare.
+        atomic_bytes(marker, raw)
+        if checkpoint is not None:
+            run.release_temporaries([staging])
+        else:
+            # The rename is confirmed: only the vanished staging file's bytes
+            # are settled; a failed write above keeps both reservations.
+            run.reserve_artifact_bytes(staging, 0)
         return receipt
 
     def abort(self, prepared, context: WriteContext):

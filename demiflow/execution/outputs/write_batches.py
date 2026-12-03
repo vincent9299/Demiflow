@@ -48,6 +48,8 @@ class GraphWriteBatches:
         self.service, self.node, self.stage, self.edge = service, node, stage, edge
         self.run, self.action = service.run, service.action
         self.store, self.bounds = service.store, service.bounds_for(node)
+        from .write_operator import sealed_write_options
+        self.options = sealed_write_options(thaw_json(node.kernel.configuration))
         self.producer_eoi = set()
         self.material = None
         if node.kernel.configuration['target_kind'] == 'material_batch':
@@ -235,8 +237,7 @@ class GraphWriteBatches:
             effective = spec or self.target
             declaration = dict(schema=body['schema'], node_id=sink_id, sink_id=sink_id, request=body,
                 request_key=command.request_key, target=(self.material.declaration if self.material else describe(effective)),
-                write_options=(self.material.options if self.material else
-                               dict(mode=effective.mode, commit_scope='batch', request_policy=None)),
+                write_options=self.options,
                 reference=reference, previous_scope=previous, no_effect=no_effect, batch=batch)
             self.run.journal.bind_commit_scope(self.run.fence, operation, self.action.action_id, declaration)
         else:
@@ -359,8 +360,7 @@ class GraphWriteBatches:
             elif has_native:
                 target = self._next_target(version)
             if (declaration['target'] != describe(target) or declaration['no_effect'] != no_effect
-                    or declaration['reference'] != reference or declaration['write_options'] !=
-                    dict(mode=target.mode, commit_scope='batch', request_policy=None)):
+                    or declaration['reference'] != reference or declaration['write_options'] != self.options):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Completed batch target differs from its sealed CAS chain')
         if not batch['finish']:
             if replay_material:

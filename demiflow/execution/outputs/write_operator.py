@@ -51,21 +51,37 @@ def write_input_schema(node, *, target, bounds, selection, graph, physical):
 
 
 def submit_write_batch(spec, records, *, services, ordinal, finish=False, selected=None):
-    from .write_batches import spool_batch
-
-    if type(ordinal) is not int or ordinal < 0 or spec.configuration['commit_scope'] != 'batch':
-        raise DataflowError('INVALID_CONTRACT', 'Graph write invocation differs from its fixed batch scope')
-    if (not records) != finish:
-        raise DataflowError('INVALID_CONTRACT', 'Only the admitted input finish may submit an empty batch')
-    manifest = spool_batch(records, services=services, finish=finish, selected=selected)
-    return _submit_write(spec, manifest, services=services, ordinal=ordinal, scope='batch')
+    """Temporary consumer migration shim; all dispatch belongs to submit_write."""
+    return submit_write(spec, records, services=services, ordinal=ordinal, finish=finish, selected=selected)
 
 
-def submit_write(spec, manifest, *, services, ordinal):
-    """Request publication after the kernel has authenticated its whole input."""
-    if ordinal != 0 or spec.configuration['commit_scope'] != 'whole':
-        raise DataflowError('INVALID_CONTRACT', 'Graph write invocation differs from its whole scope')
-    return _submit_write(spec, manifest, services=services, ordinal=ordinal, scope='whole')
+def submit_write(spec, source, *, services, ordinal, finish=False, selected=None):
+    """Publish exactly the sealed whole input or original fixed batch and ordinal."""
+    if type(ordinal) is not int or not 0 <= ordinal < 2 ** 63 or type(finish) is not bool:
+        raise DataflowError('INVALID_CONTRACT', 'Write requires its original ordinal and finish fact')
+    scope = spec.configuration['commit_scope']
+    if scope == 'batch':
+        from .write_batches import spool_batch
+        if type(source) not in (tuple, list) or (not source) != finish:
+            raise DataflowError('INVALID_CONTRACT', 'Only actual finite input finish may submit an empty batch')
+        if selected is not None and (finish or type(selected) not in (tuple, list)
+                or any(type(i) is not int or not 0 <= i < len(source) for i in selected)
+                or list(selected) != sorted(set(selected))):
+            raise DataflowError('INVALID_CONTRACT', 'Selection must name the original ordered fixed members')
+        manifest = spool_batch(source, services=services, finish=finish, selected=selected)
+    elif scope == 'whole':
+        if type(source) is not ArtifactRef or ordinal != 0 or finish or selected is not None:
+            raise DataflowError('INVALID_CONTRACT', 'Whole write requires its original complete input manifest')
+        manifest = source
+    else:
+        raise DataflowError('INVALID_CONTRACT', 'Write scope differs from the original declaration')
+    return _submit_write(spec, manifest, services=services, ordinal=ordinal, scope=scope)
+
+
+def sealed_write_options(config):
+    """Keep exactly the original sealed options, including historical field shape."""
+    return {key: config[key] for key in ('mode', 'commit_scope', 'request_policy',
+        'on', 'when_not_matched', 'native_options') if key in config}
 
 
 def _submit_write(spec, manifest, *, services, ordinal, scope):
@@ -363,8 +379,7 @@ class GraphWriteService:
                 config = thaw_json(node.kernel.configuration)
                 original = stream_scope(self.run.journal, self.action.action_id, command.operation_id)
                 expected = dict(schema=_SCHEMA, node_id=node.occurrence_id, request=body,
-                    target=config['target'], options={key: config[key]
-                        for key in ('mode', 'commit_scope', 'request_policy')})
+                    target=config['target'], options=sealed_write_options(config))
                 fact = self.run.journal.latest_execution_commit(command.operation_id)
                 if (original != expected or fact is None or fact['status'] == 'pending'
                         or fact['prepared'] is None):
@@ -543,7 +558,7 @@ class GraphWriteService:
         config = thaw_json(node.kernel.configuration)
         partition, = stage.partitions
         work = whole_work_id(self.execution._physical.plan_id, stage.stage_id, partition)
-        options = {key: config[key] for key in ('mode', 'commit_scope', 'request_policy')}
+        options = sealed_write_options(config)
         expected = dict(schema=_SCHEMA, node_id=node.occurrence_id, request=body,
                         target=config['target'], options=options)
         from demiflow.execution.contracts.record_selection import MEDIA as SELECTION_MEDIA
@@ -630,7 +645,7 @@ class GraphWriteService:
             sink_id = custom_sink_id(target)
         else:
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Graph write has no bound target adapter')
-        options = {key: config[key] for key in ('mode', 'commit_scope', 'request_policy')}
+        options = sealed_write_options(config)
         result = target, sink_id, options, bounds, disk_bytes
         if config['target_kind'] == 'datasink':
             self._custom_targets[node.occurrence_id] = result

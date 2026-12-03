@@ -162,8 +162,11 @@ class LanceWriteSpec:
     on: tuple[str, ...] = ()
     update_columns: tuple[str, ...] | None = None
     when_not_matched: str | None = None
+    commit_scope: Literal["whole", "batch"] = "whole"
 
     def __post_init__(self) -> None:
+        if self.commit_scope not in {"whole", "batch"} or (self.mode == "merge" and self.commit_scope != "whole"):
+            raise InvalidLanceRequest("Lance merge requires whole scope; other writes declare whole or batch")
         if self.mode not in ("create", "append", "overwrite", "merge"):
             raise InvalidLanceRequest("Lance write mode must be create, append, overwrite or merge")
         if self.mode == "create" and self.expected_version is not None:
@@ -198,6 +201,8 @@ class LanceWriteSpec:
             "expected_version": self.expected_version,
             "storage_options": dict(self.storage_options),
         }
+        if self.commit_scope != "whole":
+            result["commit_scope"] = self.commit_scope
         if self.schema is not None:
             from .storage import schema_hash
             result["schema_hash"] = schema_hash(self.schema)

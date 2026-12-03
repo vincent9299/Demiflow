@@ -197,8 +197,15 @@ def iterate_rows(handle: "ActionHandle") -> "Iterator[Row]":
             if isinstance(handle, RuntimeActionHandle):
                 yield from records
             else:
+                confirm = getattr(handle, 'mark_consumed', None)
                 for record in records:
-                    yield _record_row(record, handle)
+                    row = _record_row(record, handle)
+                    # Only a successfully converted row is this end's delivery.
+                    if confirm is not None:
+                        confirm(1)
+                    del record
+                    yield row
+                    del row
         except GeneratorExit:
             # records.close() commits the bounded delivered prefix. Do not
             # cancel the execution before that native drain can run.
@@ -210,7 +217,12 @@ def iterate_rows(handle: "ActionHandle") -> "Iterator[Row]":
             _failed_cleanup(handle, records, original)
             raise
         else:
-            records.close()
+            try:
+                records.close()
+            except BaseException as original:
+                # The inner reader's failed exit must not strand the handle.
+                _failed_cleanup(handle, None, original)
+                raise
             handle.close()
 
     return gen()
@@ -261,10 +273,10 @@ def iterate_batches(
     byte budget fails instead of silently shrinking the requested batch size."""
     if batch_format not in _BATCH_FORMATS:
         raise _error("INVALID_CONTRACT", "unsupported batch format", context={"batch_format": batch_format})
-    if batch_size is not None and (
-        isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0
-    ):
+    if batch_size is not None and (type(batch_size) is not int or batch_size <= 0):
         raise _error("INVALID_CONTRACT", "batch_size must be a positive integer or None")
+    if type(drop_last) is not bool:
+        raise _error("INVALID_CONTRACT", "drop_last must be a boolean")
     size = batch_size if batch_size is not None else _DEFAULT_BATCH_SIZE
 
     def gen():
@@ -432,12 +444,35 @@ class TerminalSubscription:
         self._working_bytes = 0
         self.closed = False
 
-    def bind_transport(self, receiver, transport):
-        if self._receiver is not None and (self._receiver != receiver or self._transport is not transport):
-            raise DataflowError('FENCED', 'Terminal transport cannot change its original controller')
-        if transport.endpoint != receiver or receiver.allocation_id is not None:
-            raise DataflowError('FENCED', 'Terminal transport requires its actual controller identity')
-        self._receiver, self._transport = receiver, transport
+    def bind_transport(self, endpoint, *, bounds, shared_min_bytes, deadline_ms,
+                       producer=None, shared_allowed=False):
+        from demiflow.execution.contracts.transport import TransportEndpoint
+        from demiflow.execution.exchange.dataflow_transport import PeerBuffers
+        if (type(endpoint) is not TransportEndpoint or endpoint.controller_id is None
+                or endpoint.allocation_id is not None or bounds != self._bounds
+                or type(deadline_ms) is not int or deadline_ms <= 0
+                or type(shared_allowed) is not bool or producer is None and shared_allowed):
+            raise DataflowError('FENCED', 'Terminal reader requires its original controller and bounds')
+        if self.closed:
+            raise DataflowError('FENCED', 'Closed terminal cannot install a transport')
+        if self._transport is None:
+            if producer is not None:
+                raise DataflowError('FENCED', 'Install the original controller before its producers')
+            transport = PeerBuffers(bounds=bounds, store=self._store, endpoint=endpoint,
+                                    shared_min_bytes=shared_min_bytes, serve=False)
+            self._receiver, self._transport = endpoint, transport
+            self._shared_min_bytes = shared_min_bytes
+        elif self._receiver != endpoint or self._shared_min_bytes != shared_min_bytes:
+            raise DataflowError('FENCED', 'Terminal transport cannot change its original reader or threshold')
+        if producer is not None:
+            if type(producer) is not TransportEndpoint or producer.allocation_id is None:
+                raise DataflowError('FENCED', 'Terminal producer must be an authenticated worker')
+            self._transport.bind_peer(producer, shared_allowed=shared_allowed)
+
+    @property
+    def transport(self):
+        """Borrow the original controller transport without transferring ownership."""
+        return self._transport
 
     def drain_releases(self):
         with self._batch_commands():
@@ -599,7 +634,7 @@ class TerminalSubscription:
 
     def receive(self, payload, producer, *, work_id, assignment_epoch):
         if not self.closed and len(self._queue) >= self._bounds.max_pending_events:
-            raise DataflowError("BUDGET_EXCEEDED", "terminal subscription credit exceeded")
+            raise DataflowError("CAPACITY_PENDING", "Terminal reader still owns its delivery window", retryable=True)
         key = payload['delivery_id']
         if self._receiver is None:
             raise DataflowError('FENCED', 'Terminal delivery precedes its controller transport binding')
@@ -964,10 +999,12 @@ def deliver_action_result(request, handle, *, bounds):
     if request.kind == "take_all":
         return collect_rows(handle, limit=arguments["max_rows"], max_bytes=arguments["max_bytes"],
                             bounds=bounds, verify_complete=True)
-    result = handle.result()
     if request.kind == "materialize":
-        return materialized_handle(result, execution=handle._execution)
-    return result
+        return materialized_handle(handle.result(), execution=handle._execution)
+    # run is projected by run_result from the driver's one stream action; no
+    # second projection or start branch exists here.
+    raise _error("INVALID_CONTRACT", "action kind has no result delivery",
+                 context={"kind": request.kind})
 
 
 def graph_result(graph, physical, committed, observations, facts, result_ref, *, workers):
@@ -1024,17 +1061,15 @@ def result_schema_ref(result, *, services):
     return ref
 
 
-def published_result(kind, publication, *, result_ref, source_exhausted,
-                     write_receipts=None, completion=None):
-    """Deliver the public result from an already confirmed original publication."""
+def published_result(kind, publication, *, result_ref, completion, write_receipts):
+    """Project the confirmed publication and the driver's explicit completion."""
     from demiflow.execution.contracts.dataflow import TerminalResult
-    rows = publication['manifest']['total_rows']
-    completion = completion or ('source_exhausted' if source_exhausted else 'terminal_satisfied')
-    return TerminalResult(kind=kind, rows=rows,
-        scalar=rows if kind == 'count' else publication['manifest']['partitions'][0].get('scalar'),
+    if completion not in {'cancelled', 'source_exhausted', 'terminal_satisfied'}:
+        raise _error('INVALID_CONTRACT', 'published result requires an explicit driver completion')
+    return TerminalResult(kind=kind, rows=publication['manifest']['total_rows'], scalar=None,
         result_ref=result_ref, write_result=None,
         complete=completion in {'source_exhausted', 'terminal_satisfied'},
-        completion=completion, write_receipts=write_receipts if write_receipts is not None else {})
+        completion=completion, write_receipts=write_receipts)
 
 
 def run_result(result, *, run_ref, action_id):
