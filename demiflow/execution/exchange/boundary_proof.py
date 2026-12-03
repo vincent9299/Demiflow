@@ -317,7 +317,8 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
             if doc['channel_state']['mode'] == 'finite_sealed':
                 finite.completion(completed, doc)
                 continue
-            if doc['schema'] != 'demiflow.channel_completion.v3':
+            from .dataflow_channels import completion_has_exact_coverage
+            if not completion_has_exact_coverage(doc):
                 _fail('older completion lacks exact ranges for a mixed local candidate', 'UNSUPPORTED_CAPABILITY')
             cp = doc['exact_coverage']['prefix']
             if has_prefix(cp) and not confirmed and not inherited:

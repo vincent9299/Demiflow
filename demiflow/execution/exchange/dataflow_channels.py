@@ -29,7 +29,7 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES, RecoveryContractError, document, identifier, identity
 from demiflow.execution.contracts.record_codec import RECORD_ENCODING, SEAL_MEDIA_TYPE, SEGMENT_MEDIA_TYPE, STATE_MEDIA_TYPE, _codec_dumps, _decode_payload, _decode_record_document, _encode_payload, _encode_record_document, _encode_value, _ref_document, _validate_artifact_ref, _validate_record, _validate_tree
 from demiflow.execution.exchange.dataflow_bridge import artifact_to_data_ref, record_to_envelope, to_channel_plan_v1
-from demiflow.execution.exchange.dataflow_state import ChannelSetState, RoutingCounters
+from demiflow.execution.exchange.dataflow_state import ChannelSetState, RoutingCounters, distribution_document
 
 _ROUTINGS = frozenset({"forward", "hash", "rebalance", "broadcast", "target"})
 _SEGMENT_SCHEMA = "demiflow.segment.v3"
@@ -45,6 +45,10 @@ CHANNEL_STATE_MEDIA_V5 = "application/vnd.demiflow.channel_state.v5"
 _STATE_SCHEMA_V5 = "demiflow.channel_state.v5"
 CHANNEL_STATE_MEDIA_V4 = "application/vnd.demiflow.channel_state.v4"
 _STATE_SCHEMA_V4 = "demiflow.channel_state.v4"
+CHANNEL_STATE_MEDIA_V6 = "application/vnd.demiflow.channel_state.v6"
+_STATE_SCHEMA_V6 = "demiflow.channel_state.v6"
+CHANNEL_COMPLETION_MEDIA_V4 = "application/vnd.demiflow.channel_completion.v4"
+_COMPLETION_SCHEMA_V4 = "demiflow.channel_completion.v4"
 _LEGACY_FRONTIER_KEYS = frozenset({"closed_inputs", "emitted_eoi", "durable_deliveries", "consumed_deliveries"})
 _FRONTIER_KEYS = _LEGACY_FRONTIER_KEYS | {"transport_tails"}
 _STATE_KEYS = frozenset({
@@ -550,7 +554,7 @@ def snapshot_channels(channels, *, cut, store, work_id=None, frontier=None, exac
                 state.set_seal(channel_id, seal_ref)
                 doc["seal_ref"] = _ref_document(seal_ref)
         raw = _completion_document(doc, remaining)
-        refs[channel_id] = _put_verified(store, raw, media_type=STATE_MEDIA_TYPE)
+        refs[channel_id] = _put_verified(store, raw, media_type=CHANNEL_STATE_MEDIA_V6)
         remaining -= len(raw)
     return refs
 
@@ -634,13 +638,11 @@ def _snapshot_completion(state, *, store, work_id, frontier, exact_coverage=None
                 {"partition_id": part, "generation": item.generation, "status": item.status,
                  "last_sequence": item.last_sequence, "manifest_ref": _ref_document(item.manifest_ref)}
                 for part, item in sorted(completions.items())]
-        doc = {"schema": _COMPLETION_SCHEMA if exact is None else _COMPLETION_SCHEMA_V3,
-               "work_id": work_id, **fields, "channel_state": channel_state}
-        if exact is not None:
-            doc["exact_coverage"] = exact[spec.channel_id]
+        doc = {"schema": _COMPLETION_SCHEMA_V4, "work_id": work_id, **fields,
+               "channel_state": channel_state,
+               "exact_coverage": None if exact is None else exact[spec.channel_id]}
         raw = _completion_document(doc, metadata_limit - used)
-        saved[spec.channel_id] = _put_verified(store, raw, media_type=
-            CHANNEL_COMPLETION_MEDIA if exact is None else CHANNEL_COMPLETION_MEDIA_V3)
+        saved[spec.channel_id] = _put_verified(store, raw, media_type=CHANNEL_COMPLETION_MEDIA_V4)
         used += len(raw)
     return saved
 
@@ -684,10 +686,15 @@ def _read_verified_json(ref, *, store, media_type, max_bytes, frame_call=None, b
 
 
 def _validate_completion_state(doc, spec, bounds):
-    if (type(doc) is not dict or set(doc) - _STATE_OPTIONAL_KEYS != _STATE_KEYS or doc["schema"] != _STATE_SCHEMA
+    current = type(doc) is dict and doc.get('schema') == _STATE_SCHEMA_V6
+    keys = _STATE_KEYS | ({'distribution'} if current else set())
+    if (type(doc) is not dict or set(doc) - _STATE_OPTIONAL_KEYS != keys
+            or doc["schema"] not in (_STATE_SCHEMA, _STATE_SCHEMA_V4, _STATE_SCHEMA_V5, _STATE_SCHEMA_V6)
             or (doc["channel_id"], doc["edge_id"], doc["mode"], doc["routing"])
             != (spec.channel_id, spec.edge_id, spec.mode, spec.routing)):
         _fail("CORRUPT_ARTIFACT", "saved completion belongs to a different channel spec")
+    if current and doc['distribution'] != distribution_document(spec):
+        _fail('FENCED', 'saved channel changes its original sealed distribution')
     if not _bounded_integer(doc["route_epoch"]) or doc["route_epoch"] != spec.route_epoch:
         _fail("FENCED", "saved completion belongs to another route epoch")
     if any(not _bounded_integer(doc[key]) for key in (
@@ -991,32 +998,58 @@ def _completion_specs(completion, physical, bounds):
 def _channel_evidence_state(value, media_type):
     if type(value) is not dict:
         _fail("CORRUPT_ARTIFACT", "channel evidence must be an object")
-    if media_type in (CHANNEL_COMPLETION_MEDIA, LEGACY_CHANNEL_COMPLETION_MEDIA, CHANNEL_COMPLETION_MEDIA_V3):
-        schema = (_COMPLETION_SCHEMA_V3 if media_type == CHANNEL_COMPLETION_MEDIA_V3 else
-                  _COMPLETION_SCHEMA if media_type == CHANNEL_COMPLETION_MEDIA else _LEGACY_COMPLETION_SCHEMA)
+    current = media_type in (CHANNEL_COMPLETION_MEDIA_V4, CHANNEL_STATE_MEDIA_V6)
+    keys = _STATE_KEYS | ({'distribution'} if current else set())
+    completions = {LEGACY_CHANNEL_COMPLETION_MEDIA: _LEGACY_COMPLETION_SCHEMA,
+        CHANNEL_COMPLETION_MEDIA: _COMPLETION_SCHEMA, CHANNEL_COMPLETION_MEDIA_V3: _COMPLETION_SCHEMA_V3,
+        CHANNEL_COMPLETION_MEDIA_V4: _COMPLETION_SCHEMA_V4}
+    states = {STATE_MEDIA_TYPE: _STATE_SCHEMA, CHANNEL_STATE_MEDIA_V4: _STATE_SCHEMA_V4,
+              CHANNEL_STATE_MEDIA_V5: _STATE_SCHEMA_V5, CHANNEL_STATE_MEDIA_V6: _STATE_SCHEMA_V6}
+    if media_type in completions:
         frontier_keys = (_LEGACY_FRONTIER_KEYS if media_type == LEGACY_CHANNEL_COMPLETION_MEDIA
-                         else _FRONTIER_KEYS | ({"exact_coverage"} if media_type == CHANNEL_COMPLETION_MEDIA_V3 else set()))
+                         else _FRONTIER_KEYS | ({"exact_coverage"} if media_type in
+                               (CHANNEL_COMPLETION_MEDIA_V3, CHANNEL_COMPLETION_MEDIA_V4) else set()))
         if (set(value) != frontier_keys | {"schema", "work_id", "channel_state"}
-                or value["schema"] != schema or not _is_digest(value["work_id"])):
+                or value["schema"] != completions[media_type] or not _is_digest(value["work_id"])):
             _fail("CORRUPT_ARTIFACT", "artifact is not an unbound channel completion")
         state = value["channel_state"]
-    elif media_type in (STATE_MEDIA_TYPE, CHANNEL_STATE_MEDIA_V4, CHANNEL_STATE_MEDIA_V5):
-        state_keys = _STATE_KEYS | {"cut_id", "plan_revision"}
+        expected = _STATE_SCHEMA_V6 if current else _STATE_SCHEMA
+    elif media_type in states:
+        state_keys = keys | {"cut_id", "plan_revision"}
         frontier_keys = (_LEGACY_FRONTIER_KEYS if media_type == STATE_MEDIA_TYPE else
-                         _FRONTIER_KEYS | ({"exact_coverage"} if media_type == CHANNEL_STATE_MEDIA_V5 else set()))
-        permitted = (state_keys | frontier_keys | {'work_id'},) if media_type in (CHANNEL_STATE_MEDIA_V4, CHANNEL_STATE_MEDIA_V5) else (state_keys, state_keys | frontier_keys | {'work_id'})
+                         _FRONTIER_KEYS | ({"exact_coverage"} if media_type in
+                               (CHANNEL_STATE_MEDIA_V5, CHANNEL_STATE_MEDIA_V6) else set()))
+        wrapped_keys = state_keys | frontier_keys | {'work_id'}
+        permitted = (state_keys, wrapped_keys) if media_type in (STATE_MEDIA_TYPE, CHANNEL_STATE_MEDIA_V6) else (wrapped_keys,)
         if (set(value) - _STATE_OPTIONAL_KEYS not in permitted
                 or not _is_digest(value["cut_id"]) or not _bounded_integer(value["plan_revision"])
                 or "work_id" in value and not _is_digest(value["work_id"])):
             _fail("CORRUPT_ARTIFACT", "artifact is not a recognized channel cut state")
-        state = {key: value[key] for key in _STATE_KEYS | _STATE_OPTIONAL_KEYS if key in value}
+        state = {key: value[key] for key in keys | _STATE_OPTIONAL_KEYS if key in value}
+        expected = states[media_type]
     else:
         _fail("CORRUPT_ARTIFACT", "artifact media does not carry channel evidence")
-    expected_state_schema = (_STATE_SCHEMA_V5 if media_type == CHANNEL_STATE_MEDIA_V5 else
-                             _STATE_SCHEMA_V4 if media_type == CHANNEL_STATE_MEDIA_V4 else _STATE_SCHEMA)
-    if type(state) is not dict or set(state) - _STATE_OPTIONAL_KEYS != _STATE_KEYS or state['schema'] != expected_state_schema:
+    if type(state) is not dict or set(state) - _STATE_OPTIONAL_KEYS != keys or state['schema'] != expected:
         _fail('CORRUPT_ARTIFACT', 'artifact has an invalid channel state version')
+    if current and state['distribution'] is not None:
+        from ..contracts.dataflow import Distribution
+        dist = state['distribution']
+        fields = {'schema', 'kind', 'partitions', 'keys', 'key_encoding_version',
+                  'partition_function', 'order', 'boundaries_ref'}
+        if type(dist) is not dict or set(dist) != fields:
+            _fail('CORRUPT_ARTIFACT', 'saved distribution is not a closed neutral value')
+        try:
+            Distribution(**{**dist, 'boundaries_ref': None if dist['boundaries_ref'] is None
+                            else _ref_from_doc(dist['boundaries_ref'])})
+        except (TypeError, ValueError, DataflowError) as exc:
+            raise DataflowError('CORRUPT_ARTIFACT', 'saved distribution is invalid') from exc
     return state
+
+
+def completion_has_exact_coverage(doc):
+    """A current nullable field alone never grants an exact coverage proof."""
+    return (doc.get('schema') in (_COMPLETION_SCHEMA_V3, _COMPLETION_SCHEMA_V4)
+            and doc.get('exact_coverage') is not None)
 
 
 def channel_producer_completions(state):
@@ -1041,6 +1074,9 @@ def channel_material_refs(value, *, media_type):
     state = _channel_evidence_state(value, media_type)
     refs = [_ref_from_doc(state[key]) for key in ("buffer_segment", "seal_ref") if state[key] is not None]
     refs.extend(item.manifest_ref for item in channel_producer_completions(state))
+    distribution = state.get('distribution')
+    if distribution is not None and distribution['boundaries_ref'] is not None:
+        refs.append(_ref_from_doc(distribution['boundaries_ref']))
     deliveries = value.get("durable_deliveries", {})
     if type(deliveries) is not dict:
         _fail("CORRUPT_ARTIFACT", "channel evidence has an invalid durable delivery table")
@@ -1070,7 +1106,7 @@ def read_completion_frontiers(completion, *, physical, store, bounds, frame_call
     buffer_bytes = lease_bytes = 0
     for channel_id, spec in specs.items():
         ref = _ref_from_doc(dict(completion.channels[channel_id]["state_ref"]))
-        if ref.media_type not in (CHANNEL_COMPLETION_MEDIA, LEGACY_CHANNEL_COMPLETION_MEDIA, CHANNEL_COMPLETION_MEDIA_V3):
+        if ref.media_type not in (CHANNEL_COMPLETION_MEDIA, LEGACY_CHANNEL_COMPLETION_MEDIA, CHANNEL_COMPLETION_MEDIA_V3, CHANNEL_COMPLETION_MEDIA_V4):
             _fail('CORRUPT_ARTIFACT', 'unsupported channel completion media')
         current[0] = None
         doc = _read_verified_json(ref, store=store, media_type=ref.media_type, max_bytes=remaining,
@@ -1082,9 +1118,9 @@ def read_completion_frontiers(completion, *, physical, store, bounds, frame_call
         state = _channel_evidence_state(doc, ref.media_type)
         if doc["work_id"] != completion.work_id:
             _fail("FENCED", "channel completion belongs to another work")
-        _validate_completion_state(dict(state, schema=_STATE_SCHEMA), spec, bounds)
+        _validate_completion_state(state, spec, bounds)
         _validate_frontier(doc, spec, state, bounds, legacy=ref.media_type == LEGACY_CHANNEL_COMPLETION_MEDIA)
-        if doc["schema"] == _COMPLETION_SCHEMA_V3:
+        if completion_has_exact_coverage(doc):
             from .completion_coverage import validate_completion_coverage
             exact = validate_completion_coverage(doc["exact_coverage"], spec=spec, partition=partition, bounds=bounds)
             if partition in spec.producer_partitions and spec.mode == 'finite_sealed':
@@ -1139,7 +1175,7 @@ def read_completion_frontiers(completion, *, physical, store, bounds, frame_call
                 _fail("CORRUPT_ARTIFACT", "finite producer manifest disagrees with its original range")
         _verify_completion_buffer(state, spec, store=store, bounds=bounds, frame_call=actual_call)
         sealed_members = _verify_completion_seal(state, spec, store=store, bounds=bounds, frame_call=actual_call)
-        if spec.mode == 'finite_sealed' and input_owned and doc['schema'] == _COMPLETION_SCHEMA_V3:
+        if spec.mode == 'finite_sealed' and input_owned and completion_has_exact_coverage(doc):
             if sealed_members is None:
                 _fail('CORRUPT_ARTIFACT', 'Finite exact input lacks its original scope seal')
             by_producer = {item.partition_id: item for item in sealed_members}
@@ -1161,7 +1197,7 @@ def read_completion_frontiers(completion, *, physical, store, bounds, frame_call
     current[0] = None
     if actual_call is not None:
         actual_call(admit_workspace, 2 * json_copy_workspace(docs), bounds)
-    exact_docs = [doc['exact_coverage'] for doc in docs.values() if 'exact_coverage' in doc]
+    exact_docs = [doc['exact_coverage'] for doc in docs.values() if completion_has_exact_coverage(doc)]
     if exact_docs:
         from .completion_coverage import decode_completion_coverage
         decode_completion_coverage({**{name: [item for value in exact_docs for item in value[name]]
@@ -1181,11 +1217,11 @@ def read_cut_output_stops(contribution, *, partition, physical, store, bounds, m
         ref = _ref_from_doc(dict(contribution.channels[spec.channel_id]))
         if ref not in material_roots:
             _fail("CORRUPT_ARTIFACT", "Original cut does not protect the stopped output evidence")
-        if ref.media_type not in (STATE_MEDIA_TYPE, CHANNEL_STATE_MEDIA_V4, CHANNEL_STATE_MEDIA_V5):
+        if ref.media_type not in (STATE_MEDIA_TYPE, CHANNEL_STATE_MEDIA_V4, CHANNEL_STATE_MEDIA_V5, CHANNEL_STATE_MEDIA_V6):
             _fail('CORRUPT_ARTIFACT', 'unsupported channel state media')
         value = _read_verified_json(ref, store=store, media_type=ref.media_type, max_bytes=available)
         state = _channel_evidence_state(value, ref.media_type)
-        _validate_completion_state(dict(state, schema=_STATE_SCHEMA), spec, bounds)
+        _validate_completion_state(state, spec, bounds)
         if (value["cut_id"], value["plan_revision"]) != (contribution.cut_id, physical.plan_revision):
             _fail("FENCED", "Stopped output channel differs from the original cut")
         if "stopped" in state:
@@ -1251,14 +1287,15 @@ def bind_completion_channels(completion, *, cut, physical, store, bounds):
     refs = {}
     for channel_id, doc in docs.items():
         state = doc["channel_state"]
+        current = doc['schema'] == _COMPLETION_SCHEMA_V4
         exact = doc['schema'] == _COMPLETION_SCHEMA_V3
-        new = exact or doc['schema'] == _COMPLETION_SCHEMA
-        keys = (_FRONTIER_KEYS if new else _LEGACY_FRONTIER_KEYS) | ({'exact_coverage'} if exact else set())
+        new = current or exact or doc['schema'] == _COMPLETION_SCHEMA
+        keys = (_FRONTIER_KEYS if new else _LEGACY_FRONTIER_KEYS) | ({'exact_coverage'} if exact or current else set())
         wrapper = {**state, **{name: doc[name] for name in keys}, 'work_id': completion.work_id,
                    'cut_id': cut.cut_id, 'plan_revision': cut.plan_revision,
-                   'schema': _STATE_SCHEMA_V5 if exact else _STATE_SCHEMA_V4 if new else _STATE_SCHEMA}
+                   'schema': _STATE_SCHEMA_V6 if current else _STATE_SCHEMA_V5 if exact else _STATE_SCHEMA_V4 if new else _STATE_SCHEMA}
         raw = _completion_document(wrapper, remaining)
-        refs[channel_id] = _put_verified(store, raw, media_type=CHANNEL_STATE_MEDIA_V5 if exact else CHANNEL_STATE_MEDIA_V4 if new else STATE_MEDIA_TYPE)
+        refs[channel_id] = _put_verified(store, raw, media_type=CHANNEL_STATE_MEDIA_V6 if current else CHANNEL_STATE_MEDIA_V5 if exact else CHANNEL_STATE_MEDIA_V4 if new else STATE_MEDIA_TYPE)
         remaining -= len(raw)
     return refs
 
@@ -1286,15 +1323,11 @@ def restore_channels(specs, refs, *, services):
     docs = {}
     remaining = min(bounds.max_control_bytes, bounds.max_state_bytes)
     for spec in specs:
-        raw = _read_bounded(store, refs[spec.channel_id], max_bytes=remaining)
-        remaining -= len(raw)
-        try:
-            doc = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError) as exc:
-            raise DataflowError("CORRUPT_ARTIFACT", "channel state document is not Json") from exc
-        if type(doc) is not dict or document(doc) != raw:
-            _fail("CORRUPT_ARTIFACT", "channel state document is not canonical")
-        expected_schema = (_STATE_SCHEMA_V5 if refs[spec.channel_id].media_type == CHANNEL_STATE_MEDIA_V5 else
+        ref = refs[spec.channel_id]
+        doc = _read_verified_json(ref, store=store, media_type=ref.media_type, max_bytes=remaining)
+        remaining -= ref.size_bytes
+        expected_schema = (_STATE_SCHEMA_V6 if refs[spec.channel_id].media_type == CHANNEL_STATE_MEDIA_V6 else
+                           _STATE_SCHEMA_V5 if refs[spec.channel_id].media_type == CHANNEL_STATE_MEDIA_V5 else
                            _STATE_SCHEMA_V4 if refs[spec.channel_id].media_type == CHANNEL_STATE_MEDIA_V4 else _STATE_SCHEMA)
         if doc.get('schema') != expected_schema:
             _fail('CORRUPT_ARTIFACT', 'channel state document schema is unsupported')
@@ -1306,7 +1339,7 @@ def restore_channels(specs, refs, *, services):
             _fail("FENCED", "saved channel state belongs to another route_epoch")
         if doc["plan_revision"] != services.assignment.plan_revision:
             _fail("FENCED", "saved channel state belongs to another plan revision")
-        _validate_completion_state(dict(state_doc, schema=_STATE_SCHEMA), spec, bounds)
+        _validate_completion_state(state_doc, spec, bounds)
         docs[spec.channel_id] = doc
     totals = {(doc["resident_bytes"], doc["lease_bytes"]) for doc in docs.values()}
     actual = (sum(doc["buffer_bytes"] for doc in docs.values()),
@@ -1319,8 +1352,7 @@ def restore_channels(specs, refs, *, services):
     for spec in specs:
         channel_id = spec.channel_id
         doc = docs[channel_id]
-        state.restore_channel(channel_id, dict(_channel_evidence_state(doc, refs[channel_id].media_type),
-                                              schema=_STATE_SCHEMA))
+        state.restore_channel(channel_id, _channel_evidence_state(doc, refs[channel_id].media_type))
         if doc["seal_ref"] is not None:
             _verify_completion_seal(doc, spec, store=store, bounds=bounds)
             state.set_seal(channel_id, _ref_from_doc(doc["seal_ref"]))

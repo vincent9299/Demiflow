@@ -157,9 +157,9 @@ def test_whole_channel_refs_bind_two_cuts_and_restore_the_same_ledgers(tmp_path)
             bound = json.loads(_read(store, projection['outgoing']))
             assert bound['cut_id'] == cut.cut_id and bound['work_id'] == completion.work_id
             assert bound['durable_deliveries'] == {delivery_id: delivery}
-            children = exchange.channel_material_refs(bound, media_type=exchange.CHANNEL_STATE_MEDIA_V4)
+            children = exchange.channel_material_refs(bound, media_type=exchange.CHANNEL_STATE_MEDIA_V6)
             assert children == exchange.channel_material_refs(
-                facts['outgoing'], media_type=exchange.CHANNEL_COMPLETION_MEDIA)
+                facts['outgoing'], media_type=exchange.CHANNEL_COMPLETION_MEDIA_V4)
             assert row_ref in children
             restored = exchange.restore_channels(physical.exchanges, projection, services=services)
             assert restored.eoi_partitions('incoming') == ('p0',)
@@ -204,7 +204,7 @@ def test_whole_channel_fails_closed_on_wrong_evidence(tmp_path, fault, code):
         elif fault == 'budget':
             physical = replace(physical, bounds=replace(physical.bounds, max_state_bytes=32))
         if fault in {'other-work', 'unproven-input', 'foreign-consumption', 'reader-credit'}:
-            completion = _completion(physical, {'incoming': _put(store, doc, exchange.CHANNEL_COMPLETION_MEDIA)})
+            completion = _completion(physical, {'incoming': _put(store, doc, exchange.CHANNEL_COMPLETION_MEDIA_V4)})
         with pytest.raises(DataflowError) as denied:
             exchange.bind_completion_channels(completion, cut=cut, physical=physical,
                                               store=store, bounds=physical.bounds)
@@ -249,9 +249,9 @@ def test_completion_preserves_a_real_finite_seal_but_rejects_foreign_members(tmp
         bound = exchange.bind_completion_channels(completion, cut=_cut(completion), physical=physical,
                                                    store=store, bounds=physical.bounds)
         assert exchange.channel_material_refs(json.loads(_read(store, bound['finite'])),
-                                              media_type=exchange.CHANNEL_STATE_MEDIA_V4) == (seal,)
+                                              media_type=exchange.CHANNEL_STATE_MEDIA_V6) == (seal,)
         assert exchange.channel_material_refs(json.loads(_read(store, refs['finite'])),
-                                              media_type=exchange.CHANNEL_COMPLETION_MEDIA) == (seal,)
+                                              media_type=exchange.CHANNEL_COMPLETION_MEDIA_V4) == (seal,)
         bad = exchange.seal_scope(finite.scope_id, (replace(producer, partition_id='wrong-member'),), store=store)
         with pytest.raises(DataflowError, match='cannot replace'):
             state.set_seal(finite.channel_id, bad)
@@ -284,10 +284,10 @@ def test_original_finite_producer_fact_survives_whole_completion_and_cut(tmp_pat
         wrapped = exchange.bind_completion_channels(value, cut=_cut(value), physical=physical,
                                                      store=store, bounds=physical.bounds)
         assert exchange.channel_material_refs(json.loads(_read(store, wrapped['finite'])),
-                                               media_type=exchange.CHANNEL_STATE_MEDIA_V4) == (manifest,)
+                                               media_type=exchange.CHANNEL_STATE_MEDIA_V6) == (manifest,)
         corrupted = json.loads(_read(store, refs['finite']))
         corrupted['channel_state']['completions'][0]['last_sequence'] = 100
-        bad = _put(store, corrupted, exchange.CHANNEL_COMPLETION_MEDIA)
+        bad = _put(store, corrupted, exchange.CHANNEL_COMPLETION_MEDIA_V4)
         value = replace(value, channels={'finite': {'kind': 'whole_frontier', 'state_ref': asdict(bad)}})
         with pytest.raises(DataflowError, match='original range'):
             exchange.read_completion_frontiers(value, physical=physical, store=store, bounds=physical.bounds)

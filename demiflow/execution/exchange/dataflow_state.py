@@ -10,9 +10,10 @@ under that lock; snapshots are plain Json documents, never live objects.
 """
 import threading
 from collections import deque
+from dataclasses import asdict
 from types import MappingProxyType
 
-from demiflow.execution.contracts.dataflow import ArtifactRef, Bounds, CreditLease, EncodedRecord, ExchangeSpec, ProducerCompletion
+from demiflow.execution.contracts.dataflow import ArtifactRef, Bounds, CreditLease, EncodedRecord, ExchangeSpec, ProducerCompletion, thaw_json
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.exchange import ChannelSequence
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError, identifier
@@ -32,7 +33,7 @@ def checkpoint_channel_template(spec, *, leases, finite_seal=None):
     Includes the fields appended by snapshot_channels at actual persistence.
     """
     maximum = 2**63 - 1
-    return dict(schema='demiflow.channel_state.v3', channel_id=spec.channel_id,
+    return dict(schema='demiflow.channel_state.v6', distribution=distribution_document(spec), channel_id=spec.channel_id,
         edge_id=spec.edge_id, mode=spec.mode, routing=spec.routing, route_epoch=maximum,
         sequence_next=maximum, routing_ordinal=maximum,
         readers={reader: dict(cursor=maximum, rows_left=maximum, bytes_left=maximum,
@@ -42,6 +43,11 @@ def checkpoint_channel_template(spec, *, leases, finite_seal=None):
         leases=[dict(operation_id=f'{index:064x}', reader_id=max(spec.consumer_partitions, key=len),
                      rows=maximum, size_bytes=maximum) for index in range(leases)],
         buffer_segment=None, seal_ref=finite_seal, cut_id='f' * 64, plan_revision=maximum)
+
+
+def distribution_document(spec):
+    """The exact neutral Distribution value of the original sealed channel."""
+    return None if spec.distribution is None else thaw_json(asdict(spec.distribution))
 
 
 def _ident(value, label):
@@ -582,7 +588,8 @@ class ChannelSetState:
                 }
             ordinal = self.routing.values().get(channel_id, 0) if self.routing is not None else 0
             return {
-                "schema": "demiflow.channel_state.v3",
+                "schema": "demiflow.channel_state.v6",
+                "distribution": distribution_document(spec),
                 "channel_id": channel_id,
                 "edge_id": spec.edge_id,
                 "mode": spec.mode,
