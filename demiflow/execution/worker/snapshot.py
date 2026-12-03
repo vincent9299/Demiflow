@@ -602,15 +602,13 @@ def _capture_snapshot(runner, command, *, deadline, captures):
         if work.chunk is not None:
             if runner._finite_input._chunk is None:
                 raise DataflowError('CAPACITY_PENDING', 'Chunk capture awaits its original adopted input')
-            chunk_input = capture_input(runner._finite_input._chunk)
-            captures.append(chunk_input)
+            chunk_input = capture_input(runner._finite_input._chunk, capture_roots=captures)
             if runner._chunk_output is not None:
-                chunk_output = capture_output(runner._chunk_output)
-                captures.append(chunk_output)
+                chunk_output = capture_output(runner._chunk_output, capture_roots=captures)
         elif work.source_split_ids:
             ready = tuple(chunk for source in sources for chunk in captured_chunk_progress(source)[0])
-            chunk_retained = capture_source_retained(e, work=work, epoch=epoch, cut=command.cut, excluded=ready)
-            captures.append(chunk_retained)
+            chunk_retained = capture_source_retained(e, work=work, epoch=epoch, cut=command.cut,
+                                                    capture_roots=captures, excluded=ready)
         else:
             raise DataflowError('FENCED', 'Chunk local capture requires its original source or compute work')
         chunk_progress = captured_progress(work, input_capture=chunk_input, output_capture=chunk_output,

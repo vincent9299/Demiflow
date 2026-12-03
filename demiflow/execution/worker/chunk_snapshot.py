@@ -4,11 +4,28 @@ Capturing retains only real current holders. Saving uses the same cut-scoped
 store and complete frame bounds; neither operation invokes an algorithm,
 advances a business cursor, acknowledges a delivery or releases the domain W.
 """
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 
 from demiflow.execution.contracts.dataflow import ArtifactRef, TransferBlock
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.record_codec import admit_workspace, metadata_bytes, frame_parts
+
+
+def _close_holds(capture):
+    failures = []
+    for hold in capture.holds:
+        if hold is None or id(hold) in capture.closed_holds:
+            continue
+        try:
+            hold.close()
+        except BaseException as error:
+            failures.append(error)
+        else:
+            capture.closed_holds.add(id(hold))
+    if len(failures) == 1:
+        raise failures[0]
+    if failures:
+        raise BaseExceptionGroup('Original chunk capture holds have not all closed', failures)
 
 
 @dataclass(frozen=True)
@@ -20,15 +37,14 @@ class CapturedChunkInput:
     processed_position: int
     holds: tuple
     retained_bytes: int
+    closed_holds: set = field(default_factory=set, compare=False, repr=False)
 
     def close(self):
-        for hold in self.holds:
-            if hold is not None:
-                hold.close()
+        _close_holds(self)
 
 
-def capture_input(reader):
-    """Retain at the original business boundary; never perform transport I/O."""
+def capture_input(reader, *, capture_roots):
+    """Retain at the business boundary under the caller's original cleanup list."""
     from demiflow.execution.contracts.chunk_boundary import work_identity
     runner, work = reader.drain.runner, reader.work
     if runner._work_binding != (work, runner.services.assignment_epoch):
@@ -50,16 +66,17 @@ def capture_input(reader):
         reader._borrowed.held_bytes
         for ref in work.input_refs if type(ref) is TransferBlock)
     runner._frame_call(admit_workspace, retained, runner.bounds)
-    holds = []
-    try:
-        for ref in work.input_refs:
-            holds.append(reader._borrowed.retain() if type(ref) is TransferBlock else None)
-        return CapturedChunkInput(work, member, scanned, reader.position, tuple(holds), retained)
-    except BaseException:
-        for hold in holds:
-            if hold is not None:
-                hold.close()
-        raise
+    holds = [None] * len(work.input_refs)
+    capture = CapturedChunkInput(work, member, scanned, reader.position, holds, retained)
+    capture_roots.append(capture)
+    # During construction only the original parent cleanup can see this
+    # mutable slot list. Install each real hold before the next acquisition;
+    # publish immutable membership only after all acquisitions succeed.
+    for index, ref in enumerate(work.input_refs):
+        if type(ref) is TransferBlock:
+            holds[index] = reader._borrowed.retain()
+    object.__setattr__(capture, 'holds', tuple(holds))
+    return capture
 
 
 @dataclass(frozen=True)
@@ -77,16 +94,19 @@ class CapturedChunkOutput:
             self.blocks.close()
 
 
-def capture_output(output):
-    """Freeze the current work's actual output prefix without sealing its work."""
+def capture_output(output, *, capture_roots):
+    """Freeze output under the original parent cleanup without sealing work."""
     from demiflow.execution.storage.block_capture import capture_record_blocks
     if output._closed or output._sealed is not None:
         raise DataflowError('CAPACITY_PENDING', 'Finished chunk belongs to its original completion capture')
-    blocks = (None if output._blocks is None else
-              capture_record_blocks(output._blocks, bounds=output.runner.bounds))
-    retained = output._held + 256 if blocks is None else blocks.retained_bytes
-    return CapturedChunkOutput(output.rows, output.bytes, output.records, blocks,
-                               output.max_frame_bytes, retained)
+    capture = CapturedChunkOutput(output.rows, output.bytes, output.records, None,
+                                  output.max_frame_bytes, output._held + 256)
+    capture_roots.append(capture)
+    if output._blocks is not None:
+        blocks = capture_record_blocks(output._blocks, bounds=output.runner.bounds)
+        object.__setattr__(capture, 'blocks', blocks)
+        object.__setattr__(capture, 'retained_bytes', blocks.retained_bytes)
+    return capture
 
 
 def save_records(records, *, rows, logical_bytes, handle, maximum_frame_bytes):
@@ -195,14 +215,13 @@ class CapturedSourceRetained:
     chunks: tuple
     holds: tuple
     retained_bytes: int
+    closed_holds: set = field(default_factory=set, compare=False, repr=False)
 
     def close(self):
-        for hold in self.holds:
-            if hold is not None:
-                hold.close()
+        _close_holds(self)
 
 
-def capture_source_retained(executor, *, work, epoch, cut, excluded=()):
+def capture_source_retained(executor, *, work, epoch, cut, capture_roots, excluded=()):
     """Use the global cut as demand only; borrow solely this source's outputs.
 
     The caller has already authenticated this work's original capture binding.
@@ -263,20 +282,18 @@ def capture_source_retained(executor, *, work, epoch, cut, excluded=()):
     for chunk in chunks:
         wire_digest(chunk, 'WorkChunk', bounds)
         retained += metadata_bytes(_project_payload(chunk, 'WorkChunk', bounds=bounds)) + 256
-    holds = []
-    try:
-        for chunk in chunks:
-            root = chunk.input_ref
-            hold = (executor._transport.capture_published(root, owner=(work.work_id, epoch))
-                    if type(root) is TransferBlock else None)
-            holds.append(hold)
-            retained += hold.held_bytes if hold is not None else 0
-        return CapturedSourceRetained(chunks, tuple(holds), retained)
-    except BaseException:
-        for hold in holds:
-            if hold is not None:
-                hold.close()
-        raise
+    holds = [None] * len(chunks)
+    capture = CapturedSourceRetained(chunks, holds, retained)
+    capture_roots.append(capture)
+    for index, chunk in enumerate(chunks):
+        root = chunk.input_ref
+        if type(root) is TransferBlock:
+            hold = executor._transport.capture_published(root, owner=(work.work_id, epoch))
+            holds[index] = hold
+            retained += hold.held_bytes
+            object.__setattr__(capture, 'retained_bytes', retained)
+    object.__setattr__(capture, 'holds', tuple(holds))
+    return capture
 
 
 def source_material_limit(handle):
