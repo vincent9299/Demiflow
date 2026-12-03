@@ -5,6 +5,7 @@ or evidence receipt. Physical bytes retain their original charge. 14's actual
 GC is the only way a removed member or its refund can be recorded.
 """
 from dataclasses import asdict
+from contextlib import closing
 import json
 import time
 
@@ -47,6 +48,25 @@ def _closed(journal, db, scope, source_works):
     return True
 
 
+def _scope_pages(journal, fence, action_id, generation, *, limit, deadline):
+    """Visit bounded pages once, including scopes behind a blocked first page."""
+    after = ''
+    while time.monotonic() < deadline:
+        with journal.execution_guard(fence) as db:
+            _unchanged(db, action_id, generation)
+            rows = db.execute("SELECT scope_id,domain_id,split_ordinal,chunk_ordinal "
+                "FROM runtime_artifact_scopes WHERE action_id=? AND status='closed' "
+                "AND unused_bytes=0 AND scope_id>? ORDER BY scope_id LIMIT ?",
+                (action_id, after, limit)).fetchall()
+        if not rows:
+            return
+        for row in rows:
+            if time.monotonic() >= deadline:
+                return
+            yield row
+        after = rows[-1][0]
+
+
 def reconcile(journal, fence, action_id, *, limit=64, deadline):
     """Reconcile a bounded original scope/member page against the same ACK.
 
@@ -85,8 +105,11 @@ def reconcile(journal, fence, action_id, *, limit=64, deadline):
         for key, ref in image.chunk_frontiers[domain].retained_deliveries.items():
             if ref not in evidence or ref.size_bytes > remaining:
                 raise RecoveryContractError('Publication takeover lacks its bounded original terminal evidence')
-            store = readonly_run_store(journal.directory, store_id=ref.store_id, bounds=bounds)
-            value = decode_wire(b''.join(store.read(ref, max_bytes=remaining)), type_name='WorkCompletion', bounds=bounds)
+            if time.monotonic() >= deadline:
+                return
+            with closing(readonly_run_store(journal.directory, store_id=ref.store_id, bounds=bounds)) as store:
+                with closing(store.read(ref, max_bytes=remaining)) as chunks:
+                    value = decode_wire(b''.join(chunks), type_name='WorkCompletion', bounds=bounds)
             remaining -= ref.size_bytes
             if value.work_id != key or value.action_id != action_id or value.chunk.domain_id != domain:
                 raise RecoveryContractError('Publication takeover changed original terminal membership')
@@ -100,12 +123,8 @@ def reconcile(journal, fence, action_id, *, limit=64, deadline):
             operations.append((identity(['recovery-role-hold-v1', owner, asdict(ref)]), owner, role, ref))
     if len(operations) > min(bounds.max_pending_events, journal.recovery_identity()['limits']['max_artifacts']):
         raise RecoveryContractError('Scope takeover receipts exceed their original bound')
-    with journal.execution_guard(fence) as db:
-        _unchanged(db, action_id, generation)
-        scopes = db.execute("SELECT scope_id,domain_id,split_ordinal,chunk_ordinal FROM runtime_artifact_scopes "
-            "WHERE action_id=? AND status='closed' AND unused_bytes=0 ORDER BY scope_id LIMIT ?",
-            (action_id, limit)).fetchall()
-    for scope, domain, split, chunk in scopes:
+    for scope, domain, split, chunk in _scope_pages(journal, fence, action_id, generation,
+                                                   limit=limit, deadline=deadline):
         if time.monotonic() >= deadline:
             return
         frontier = image.chunk_frontiers.get(domain)
