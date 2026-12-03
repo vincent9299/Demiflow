@@ -1130,6 +1130,12 @@ class _Trace:
                     self.work_chunk(decode_wire(raw, type_name='WorkChunk', bounds=self.bounds))
                 elif media == WORK_COMPLETION_MEDIA:
                     self.work_completion(self.read_control_material(store, ref))
+                elif media == 'application/vnd.demiflow.completed_source_boundary.v1':
+                    from ..contracts.local_boundary import completed_source_boundary_roots
+                    raw = self.read_control_material(store, ref)
+                    self._admit_decode(raw)
+                    for dependency in completed_source_boundary_roots(raw, bounds=self.bounds):
+                        self.add(dependency)
                 elif media in ('application/x-demiflow-sink-manifest-v4', 'application/x-demiflow-sink-publication-v4'):
                     self.output_material(self.read_control_material(store, ref), store=store, ref=ref)
                 elif media == 'application/vnd.demiflow.record-selection.v1':
