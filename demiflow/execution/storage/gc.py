@@ -670,7 +670,7 @@ class _Trace:
             return
         if schema in ('demiflow.runtime_wire.v3', 'demiflow.runtime_wire.v4',
                       'demiflow.runtime_wire.v5', 'demiflow.runtime_wire.v6',
-                      'demiflow.runtime_wire.v7', 'demiflow.runtime_wire.v8'):
+                      'demiflow.runtime_wire.v7', 'demiflow.runtime_wire.v8', 'demiflow.runtime_wire.v9'):
             from demiflow.execution.contracts.dataflow_codec import decode_wire_document
             name = value.get('type')
             if name in ('WorkerAssignment', 'DataflowGraph', 'PhysicalDataflow'):
@@ -695,7 +695,7 @@ class _Trace:
                 self._work_completion_roots(decoded)
                 return
             raise UnprovenGC('Wire carrier has no declared material roots')
-        if schema in ('demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6'):
+        if schema in ('demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6', 'demiflow.worker-frontier.v7'):
             from demiflow.execution.contracts.worker_frontier import worker_frontier_roots
             for ref in worker_frontier_roots(value, bounds=self.bounds):
                 self.add(ref)
@@ -863,8 +863,9 @@ class _Trace:
         self._work_completion_roots(work)
 
     def _work_completion_roots(self, work):
-        from ..contracts.dataflow import WORK_COMPLETION_SCHEMA_V2
-        if work.schema == WORK_COMPLETION_SCHEMA_V2:
+        from ..contracts.dataflow import WORK_COMPLETION_SCHEMA_V2, WORK_COMPLETION_SCHEMA_V3
+        if (work.schema == WORK_COMPLETION_SCHEMA_V2
+                or work.schema == WORK_COMPLETION_SCHEMA_V3 and work.chunk is None):
             self.add(work.boundary_ref)
         for cursor in work.sources:
             if cursor.lease_ref is not None:
@@ -1172,13 +1173,14 @@ class _Trace:
                     decoded = self.decode(raw)
                     if media == 'application/json':
                         schemas = {'demiflow.worker-frontier.v3', 'demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6',
+                                   'demiflow.worker-frontier.v7',
                                    'demiflow.runtime_wire.v3', 'demiflow.runtime_wire.v4',
                                    'demiflow.runtime_wire.v5', 'demiflow.runtime_wire.v6',
-                                   'demiflow.runtime_wire.v7', 'demiflow.runtime_wire.v8'}
+                                   'demiflow.runtime_wire.v7', 'demiflow.runtime_wire.v8', 'demiflow.runtime_wire.v9'}
                         if not (type(decoded) is dict and (decoded.get('schema') in schemas
                                 or set(decoded) == {'ref','count','bytes'})):
                             raise UnprovenGC('Unknown generic JSON artifact carrier')
-                    if type(decoded) is dict and decoded.get('schema') in ('demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6'):
+                    if type(decoded) is dict and decoded.get('schema') in ('demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6', 'demiflow.worker-frontier.v7'):
                         from ..contracts.worker_frontier import worker_frontier_roots
                         for member in worker_frontier_roots(decoded, bounds=self.bounds):
                             self.add(member)
