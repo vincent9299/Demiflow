@@ -15,6 +15,43 @@ from demiflow.resources import contracts as resources
 from test_runtime_v3_c import bounds, make
 
 
+@pytest.mark.parametrize('boundary', ['host', 'host_wire', 'native_limits', 'run'])
+def test_finite_numeric_boundaries_reject_huge_integer_without_overflow(boundary):
+    value = 2 ** 4096
+    if boundary == 'run':
+        from demiflow.data.execution_contract import Run
+        with pytest.raises(ValueError, match='stall_timeout'):
+            Run(None, None, None, None, 0, None, value, None)
+    elif boundary == 'host_wire':
+        frame = json.loads(wire.encode_wire(make('HostDescriptor'),
+                                           type_name='HostDescriptor', bounds=bounds()))
+        frame['payload']['logical_resources'] = {'cpu': value}
+        with pytest.raises(d.DataflowError, match='INVALID_CONTRACT'):
+            wire._validate_payload(frame['payload'], 'HostDescriptor', wire_schema=frame['schema'])
+    else:
+        with pytest.raises(d.DataflowError, match='INVALID_CONTRACT'):
+            if boundary == 'host':
+                replace(make('HostDescriptor'), logical_resources={'cpu': value})
+            else:
+                replace(make('RuntimePolicy'), native_limits={'timeout_s': value})
+
+
+def test_finite_logical_resource_numbers_keep_the_original_float_domain():
+    host = replace(make('HostDescriptor'), logical_resources={'cpu': 2 ** 100})
+    assert host.logical_resources['cpu'] == float(2 ** 100)
+    raw = wire.encode_wire(host, type_name='HostDescriptor', bounds=bounds())
+    assert wire.decode_wire(raw, type_name='HostDescriptor', bounds=bounds()) == host
+
+
+@pytest.mark.parametrize('operation', [[], {}, [None], {'x': None}])
+def test_native_operation_type_is_rejected_before_dynamic_field_selection(operation):
+    frame = json.loads(wire.encode_wire(make('NativeJournalCommand'),
+                                       type_name='NativeJournalCommand', bounds=bounds()))
+    frame['payload']['operation'] = operation
+    with pytest.raises(d.DataflowError, match='INVALID_CONTRACT'):
+        wire.decode_wire_document(frame, type_name='NativeJournalCommand', bounds=bounds())
+
+
 class HookMapping(Mapping):
     def __iter__(self):
         raise AssertionError('untrusted mapping iteration')
@@ -1583,3 +1620,138 @@ def test_original_physical_journal_subset_and_startup_failure_remain_readable():
             make('WorkerEvent', kind='artifact', payload={'kind': kind})
     with pytest.raises(d.DataflowError):
         make('WorkerEvent', kind='read_configuration')
+
+
+@pytest.mark.parametrize('value', [{'x' * 4096: 1}, {'value': '\x01' * 1024},
+                                 {'value': '中' * 1024}, {'value': 1 << 10000}])
+def test_recovery_metadata_rejects_oversize_before_any_json_encoder(value, monkeypatch):
+    from demiflow.execution.contracts import recovery_contract as recovery
+    def forbidden(*args, **kwargs):
+        raise AssertionError('encoded metadata allocated before its complete byte admission')
+    monkeypatch.setattr(recovery.json, 'dumps', forbidden)
+    monkeypatch.setattr(recovery.json.JSONEncoder, 'iterencode', forbidden)
+    with pytest.raises(recovery.RecoveryContractError, match='budget'):
+        recovery.document(value, maximum=1024)
+
+
+@pytest.mark.parametrize('value', [None, False, 1, -100, 1.25, -0.0,
+    {'中文': ['🙂', '\x01\n"\\', 10**100]}, {'z': (), 'a': {'v': [1, None, True]}}])
+def test_recovery_metadata_keeps_exact_canonical_bytes_at_the_original_limit(value):
+    from demiflow.execution.contracts import recovery_contract as recovery
+    expected = json.dumps(value, sort_keys=True, separators=(',', ':'),
+                          ensure_ascii=False, allow_nan=False).encode('utf-8')
+    assert recovery.document(value, maximum=len(expected)) == expected
+    if len(expected) > 1:
+        with pytest.raises(recovery.RecoveryContractError, match='budget'):
+            recovery.document(value, maximum=len(expected) - 1)
+
+
+@pytest.mark.parametrize('value', [{'x': '\ud800'}, {'\ud800': 1}, {'x': float('nan')}])
+def test_recovery_metadata_invalid_text_and_numbers_keep_contract_error(value):
+    from demiflow.execution.contracts import recovery_contract as recovery
+    with pytest.raises(recovery.RecoveryContractError):
+        recovery.document(value)
+
+
+def _history_declaration(**changes):
+    from demiflow.execution.contracts.driver_operators import DriverHistoryDeclaration
+    fields = dict(declaration_id='history', occurrence_id='node', path='/tmp/history',
+                  max_requests=10, timeout_s=1.0, read_only=False,
+                  throughput=None, components={'requests': 10})
+    return DriverHistoryDeclaration(**dict(fields, **changes))
+
+
+def test_history_declaration_detaches_all_accepted_metadata():
+    throughput = {'batch_size': 4, 'nested': {'values': [1, 2]}}
+    value = _history_declaration(throughput=throughput)
+    throughput['nested']['values'].append(3)
+    assert value.throughput['nested']['values'] == (1, 2)
+    with pytest.raises(TypeError):
+        value.throughput['nested']['changed'] = True
+    assert replace(value) == value
+
+
+@pytest.mark.parametrize('field', ['throughput', 'components'])
+def test_history_declaration_rejects_proxy_hooks_before_traversal(field):
+    with pytest.raises(ValueError):
+        _history_declaration(**{field: MappingProxyType(HookMapping())})
+
+
+@pytest.mark.parametrize('changes', [{'max_requests': 2**63}, {'timeout_s': 2**10000},
+                                   {'throughput': {'x': float('inf')}}])
+def test_history_declaration_rejects_nonfinite_control_values(changes):
+    with pytest.raises(ValueError):
+        _history_declaration(**changes)
+
+
+@pytest.mark.parametrize('kind', ['training', 'builtin'])
+@pytest.mark.parametrize('grouped', [False, True])
+def test_unknown_effect_cannot_be_restored_as_a_definite_known_failure(kind, grouped):
+    from demiflow.execution.contracts.dataflow_failures import failure_code, failure_payload, restore_failure
+    from demiflow.execution.contracts.training import FitConflict
+    from demiflow.execution.contracts.dataflow_errors import DataflowUnresolvedCommit
+    error = (FitConflict if kind == 'training' else ValueError)('original outcome is unknown')
+    error.code = 'UNKNOWN_EFFECT'
+    if grouped:
+        error = ExceptionGroup('cleanup', [ValueError('known rejection'), error])
+    for worker in (False, True):
+        payload = failure_payload(error, builtin_base=worker)
+        error = restore_failure(json.loads(json.dumps(payload)))
+        assert failure_code(error) == payload['code'] == 'UNKNOWN_EFFECT'
+        leaf = error.exceptions[1] if grouped else error
+        assert type(leaf) is DataflowUnresolvedCommit
+
+
+@pytest.mark.parametrize('changes', [{'code': []}, {'error_type': {}}, {'code': True}])
+def test_failure_projection_rejects_bad_vocabulary_types_as_contract_errors(changes):
+    from demiflow.execution.contracts.dataflow_failures import restore_failure
+    payload = dict(code='INTERNAL_PROTOCOL', error_type=None, message='failure', traceback='')
+    with pytest.raises(d.DataflowError, match='INVALID_CONTRACT'):
+        restore_failure(dict(payload, **changes))
+
+
+@pytest.mark.parametrize('body', [
+    ['value', {'t': 'null', 'unknown': 1}],
+    ['value', {'t': 'int', 'v': 1}, 'ignored'],
+    ['list', [['value', {'t': 'int', 'v': 1}]], 'ignored'],
+    ['dict', [[['value', {'t': 'str', 'v': 'key'}], ['value', {'t': 'int', 'v': 1}]],
+              [['value', {'t': 'str', 'v': 'key'}], ['value', {'t': 'int', 'v': 2}]]]],
+])
+def test_kernel_state_rejects_extra_fields_and_duplicate_state_keys(body):
+    from demiflow.execution.contracts import state_codec
+    raw = json.dumps(['demiflow.kernel-state.v3', body]).encode()
+    with pytest.raises(d.DataflowError, match='CORRUPT_ARTIFACT'):
+        state_codec.loads(raw, max_bytes=65536)
+
+
+@pytest.mark.parametrize('raw', [b'[]', b'null', b'\xff', b'{',
+    b'["demiflow.kernel-state.v3",["value",{"t":"null"}],"ignored"]',
+    b'["demiflow.kernel-state.v3",["value",{"t":"int","v":1,"v":2}]]'])
+def test_kernel_state_malformed_original_carrier_is_a_corrupt_artifact(raw):
+    from demiflow.execution.contracts import state_codec
+    with pytest.raises(d.DataflowError, match='CORRUPT_ARTIFACT'):
+        state_codec.loads(raw, max_bytes=65536)
+
+
+def test_kernel_state_byte_limit_precedes_encoding_without_a_resident_callback(monkeypatch):
+    from demiflow.execution.contracts import state_codec
+    def forbidden(*args, **kwargs):
+        raise AssertionError('kernel state encoded before its complete byte admission')
+    monkeypatch.setattr(state_codec.json, 'dumps', forbidden)
+    with pytest.raises(d.DataflowError, match='BUDGET_EXCEEDED'):
+        state_codec.dumps({'text': '\x00' * 20000}, max_bytes=65536)
+
+
+def test_kernel_state_keeps_original_container_and_reference_values():
+    from demiflow.execution.contracts import state_codec
+    value = {1: (b'bytes', [None, True, 2.5]), 'ref': make('ArtifactRef')}
+    raw = state_codec.dumps(value, max_bytes=65536)
+    restored = state_codec.loads(raw, max_bytes=65536)
+    assert restored == value and state_codec.dumps(restored, max_bytes=len(raw)) == raw
+
+
+def test_legacy_aggregate_state_reads_its_original_nested_artifact_reference():
+    from demiflow.execution.contracts import state_codec
+    value = make('AggregateState')
+    raw = state_codec.dumps(value, max_bytes=65536)
+    assert state_codec.loads(raw, max_bytes=65536) == value

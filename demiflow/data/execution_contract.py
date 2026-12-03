@@ -101,10 +101,14 @@ class Run(_DatasetAction):
         import math
         if type(self.log_every) is not int or self.log_every < 0:
             raise ValueError("log_every must be a nonnegative integer")
-        if self.stall_timeout is not None and (
-                type(self.stall_timeout) not in (int, float)
-                or not math.isfinite(self.stall_timeout) or self.stall_timeout <= 0):
-            raise ValueError("stall_timeout must be finite and positive")
+        if self.stall_timeout is not None:
+            try:
+                valid = (type(self.stall_timeout) in (int, float)
+                         and math.isfinite(self.stall_timeout) and self.stall_timeout > 0)
+            except OverflowError:
+                valid = False
+            if not valid:
+                raise ValueError("stall_timeout must be finite and positive")
         for hook in (self.on_progress, self.on_drain):
             if hook is not None and not callable(hook):
                 raise TypeError("run callbacks must be callable")

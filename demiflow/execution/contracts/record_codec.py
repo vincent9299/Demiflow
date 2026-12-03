@@ -208,7 +208,12 @@ def _decode_value(node, _depth=0, _count=None):
     if type(tag) is not str:
         _fail("CORRUPT_ARTIFACT", "record codec tag must be a string")
     if tag == "null":
+        if set(node) != {'t'}:
+            _fail('CORRUPT_ARTIFACT', 'record codec null has unexpected fields')
         return None
+    if tag in {'bool', 'int', 'float', 'str', 'bytes', 'list', 'tuple', 'map', 'set', 'frozenset'}:
+        if set(node) != {'t', 'v'}:
+            _fail('CORRUPT_ARTIFACT', 'record codec node has unexpected fields')
     if tag in ("bool", "int", "float", "str"):
         value = node.get("v")
         expected = {"bool": bool, "int": int, "float": float, "str": str}[tag]

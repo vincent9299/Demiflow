@@ -280,7 +280,11 @@ def _float_map(value, label: str) -> Mapping[str, float]:
     frozen = {}
     for key, item in value.items():
         _ident(key, label + " key")
-        if type(item) not in (int, float) or not math.isfinite(item) or item < 0:
+        try:
+            valid = type(item) in (int, float) and math.isfinite(item) and item >= 0
+        except OverflowError:
+            valid = False
+        if not valid:
             raise _err(label + "." + key + " must be a finite nonnegative number")
         frozen[key] = float(item)
     return MappingProxyType(frozen)
@@ -1045,7 +1049,7 @@ def _validate_native_limits(value):
     if not isinstance(value, _RuntimeMapping) or set(value) - allowed:
         raise _err('unknown native resource limit')
     for key, amount in value.items():
-        valid = (type(amount) in (int, float) and math.isfinite(amount) and 0 < amount <= CONTROL_INT_MAX
+        valid = (type(amount) in (int, float) and 0 < amount <= CONTROL_INT_MAX and math.isfinite(amount)
                  if key.endswith('_s') else type(amount) is int and 0 < amount <= CONTROL_INT_MAX)
         if not valid:
             raise _err('native resource limit must be finite and positive: ' + key)

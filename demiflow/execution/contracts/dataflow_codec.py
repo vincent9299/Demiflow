@@ -797,7 +797,11 @@ def _validate_jmap(value, label):
 
 
 def _check_finite_nonneg(value, label):
-    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+    try:
+        valid = type(value) in (int, float) and math.isfinite(value) and value >= 0
+    except OverflowError:
+        valid = False
+    if not valid:
         raise _err(label + " must be a finite nonnegative number")
 
 
@@ -953,7 +957,8 @@ def _wire_fields(type_name, payload, *, wire_schema=None, _history=False):
         if payload['work'] is None:
             return (("work", ("lit", None)), *original)
         return (("work", _dto('PartitionWork')), ("resident_bytes", _i(maximum=CONTROL_INT_MAX)))
-    if type_name == "NativeJournalCommand" and (payload.get("operation") in {"resource_budget", "optional_document", "external_content_binding"}
+    if type_name == "NativeJournalCommand" and (type(payload.get("operation")) is str
+            and payload["operation"] in {"resource_budget", "optional_document", "external_content_binding"}
             or payload.get('reservation') is not None):
         return tuple((name, ("lit", None) if name == "request_ref" else spec) for name, spec in original)
     from .chunk_checkpoint import CUT_SCHEMA, CONTRIBUTION_SCHEMA, IMAGE_SCHEMA

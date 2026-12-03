@@ -397,6 +397,8 @@ def restore_failure(payload, *, _depth=0, _budget=None):
     if _budget[0] < 0 or not isinstance(payload, Mapping):
         raise DataflowError('INVALID_CONTRACT', 'failure payload exceeds node budget')
     code = payload.get('code', 'INTERNAL_PROTOCOL')
+    if type(code) is not str or type(payload.get('error_type')) not in (str, type(None)):
+        raise DataflowError('INVALID_CONTRACT', 'Failure code and type must use the string vocabulary')
     message = payload.get('message') or 'worker failed'
     if type(message) is not str:
         raise DataflowError('INVALID_CONTRACT', 'Failure message must be bounded text')
@@ -452,6 +454,10 @@ def restore_failure(payload, *, _depth=0, _budget=None):
         error = cls(message)
     else:
         error = DataflowError(code if code in DATAFLOW_ERROR_CODES else 'INTERNAL_PROTOCOL', message)
+    if code == 'UNKNOWN_EFFECT' and failure_code(error) != 'UNKNOWN_EFFECT':
+        # A known exception name cannot turn an unresolved original effect
+        # into a catchable business/quota rejection on this or the next hop.
+        error = DataflowUnresolvedCommit(message)
     notes = payload.get('notes', ())
     if (type(notes) not in (list, tuple) or len(notes) > 4
             or any(type(note) is not str or len(note) > 512 for note in notes)):

@@ -2,9 +2,22 @@
 from dataclasses import dataclass, fields
 import math
 from typing import Callable
-from types import MappingProxyType
 
+from demiflow.resources.contracts import (
+    ResourceError, _plain_mapping, _measure_document, _resource_value,
+)
 from .recovery_contract import identifier
+
+
+def _frozen_metadata(value):
+    """Detach bounded passive metadata without invoking unknown mapping hooks."""
+    if _plain_mapping(value) is None:
+        raise ValueError('History metadata requires a plain mapping')
+    try:
+        _measure_document(value)
+        return _resource_value(value, freeze=True)
+    except ResourceError as exc:
+        raise ValueError('History metadata must be bounded finite JSON') from exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,18 +36,20 @@ class DriverHistoryDeclaration:
         identifier(self.declaration_id)
         identifier(self.occurrence_id)
         if (type(self.path) is not str or not self.path or len(self.path) > 4096
-                or self.max_requests is not None and (type(self.max_requests) is not int or self.max_requests < 0)
+                or self.max_requests is not None and (type(self.max_requests) is not int or not 0 <= self.max_requests < 2**63)
                 or type(self.read_only) is not bool
-                or type(self.timeout_s) not in (int, float) or not math.isfinite(self.timeout_s) or self.timeout_s <= 0):
+                or type(self.timeout_s) not in (int, float) or not 0 < self.timeout_s < 2**63
+                or not math.isfinite(self.timeout_s)):
             raise ValueError('History declarations require an original path and finite limits')
-        if (not isinstance(self.components, (dict, MappingProxyType)) or not self.components
+        components = _frozen_metadata(self.components)
+        if (not components
                 or any(type(key) is not str or not key or len(key) > 256
                        or type(value) is not int or not 0 <= value < 2**63
-                       for key, value in self.components.items())):
+                       for key, value in components.items())):
             raise ValueError('History budget components must be finite sealed values')
-        object.__setattr__(self, 'components', MappingProxyType(dict(self.components)))
+        object.__setattr__(self, 'components', components)
         if self.throughput is not None:
-            object.__setattr__(self, 'throughput', MappingProxyType(dict(self.throughput)))
+            object.__setattr__(self, 'throughput', _frozen_metadata(self.throughput))
 
 
 @dataclass(frozen=True, slots=True)

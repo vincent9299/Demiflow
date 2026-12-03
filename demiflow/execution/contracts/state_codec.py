@@ -200,49 +200,60 @@ def embedded_records_workspace_bound(template, *, max_bytes, record_count,
 
 
 def dumps(value, *, max_bytes, occurrence=None, admit=None):
+    from .record_codec import _typed_shape, json_encoding_shape
     def document(array, literal):
         def pair(tag, item):
             return array(2, (literal(tag), item))
 
-        def pack(v):
+        def pack(v, depth=0):
+            if depth > 64:
+                raise DataflowError('BUDGET_EXCEEDED', 'kernel state exceeds bounded nesting depth')
             if isinstance(v, Record):
                 return array(4, (literal('record'), literal(v.record_id), literal(v.sequence),
                     literal(_encode_record_document(v, max_bytes=max_bytes).decode())))
             if isinstance(v, ArtifactRef):
                 return pair('ref', literal(asdict(v)))
             if isinstance(v, AggregateState):
-                return pair('aggregate', pack(asdict(v)))
+                return pair('aggregate', pack(asdict(v), depth + 1))
             if isinstance(v, Mapping):
-                entries = (array(2, (pack(k), pack(x))) for k, x in v.items())
+                entries = (array(2, (pack(k, depth + 1), pack(x, depth + 1))) for k, x in v.items())
                 return pair('dict', array(len(v), entries))
             if isinstance(v, (tuple, list)):
                 return pair('tuple' if isinstance(v, tuple) else 'list',
-                            array(len(v), (pack(x) for x in v)))
+                            array(len(v), (pack(x, depth + 1) for x in v)))
+            try:
+                _typed_shape(v, max_bytes, need='encoded')
+            except DataflowError as exc:
+                if exc.code != 'BUDGET_EXCEEDED':
+                    raise
+                raise size_error('kernel value exceeds state byte budget or structural limit',
+                                 max_bytes, occurrence=occurrence) from exc
             return pair('value', literal(_encode_value(v)))
 
         return pair('demiflow.kernel-state.v3', pack(value))
 
+    import sys
+    header = sys.getsizeof([])
+    pointer = sys.getsizeof([None]) - header
+    def array_shape(count, parts):
+        resident = header + pointer * count
+        encoded, width = 2 + max(0, count - 1), 1
+        for child_bytes, child_encoded, child_width in parts:
+            resident += child_bytes
+            encoded += child_encoded
+            width = max(width, child_width)
+            if encoded > max_bytes:
+                raise size_error('kernel image exceeds state byte budget', max_bytes,
+                                 actual=encoded, occurrence=occurrence)
+        return resident, encoded, width
+
+    # Byte admission is mandatory even when the caller has no resident hook.
+    # Fold the SAME format one child at a time before allocating its packed tree.
+    resident, encoded, width = document(array_shape, json_encoding_shape)
+    if encoded > max_bytes:
+        raise size_error('kernel image exceeds state byte budget', max_bytes, actual=encoded,
+                         occurrence=occurrence)
     if admit is not None:
-        import sys
-        from demiflow.execution.contracts.record_codec import json_encoding_shape
-
-        header = sys.getsizeof([])
-        pointer = sys.getsizeof([None]) - header
-        def array_shape(count, parts):
-            resident = header + pointer * count
-            encoded, width = 2 + max(0, count - 1), 1
-            for child_bytes, child_encoded, child_width in parts:
-                resident += child_bytes
-                encoded += child_encoded
-                width = max(width, child_width)
-            return resident, encoded, width
-
-        # The first pass folds the SAME format one child at a time. No packed
-        # container or complete output exists until its full cost is admitted.
-        resident, encoded, width = document(array_shape, json_encoding_shape)
-        if encoded > max_bytes:
-            raise size_error('kernel image exceeds state byte budget', max_bytes, actual=encoded,
-                             occurrence=occurrence)
         # C JSON encoding builds text chunks, then their joined string, then
         # the UTF-8 image. Encoded length bounds the character count.
         admit(resident + max(2 * width, width + 1) * encoded)
@@ -264,26 +275,74 @@ def dumps(value, *, max_bytes, occurrence=None, admit=None):
 def loads(raw, *, max_bytes, occurrence=None):
     if len(raw) > max_bytes:
         raise size_error('kernel image exceeds state byte budget', max_bytes, actual=len(raw), occurrence=occurrence)
-    def unpack(v):
+    def corrupt():
+        return DataflowError('CORRUPT_ARTIFACT', 'Malformed original kernel state carrier')
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise corrupt()
+            result[key] = value
+        return result
+    def unpack(v, depth=0):
+        if depth > 64:
+            raise DataflowError('BUDGET_EXCEEDED', 'kernel state exceeds bounded nesting depth')
+        if type(v) is not list or not v or type(v[0]) is not str:
+            raise corrupt()
         kind = v[0]
+        if len(v) != (4 if kind == 'record' else 2):
+            raise corrupt()
         if kind == 'record':
+            if type(v[3]) is not str:
+                raise corrupt()
             return _decode_record_document(v[3].encode(), record_id=v[1], sequence=v[2], max_bytes=max_bytes)
         if kind == 'ref':
             return ArtifactRef(**v[1])
         if kind == 'aggregate':
-            return AggregateState(**unpack(v[1]))
+            fields = unpack(v[1], depth + 1)
+            if (type(fields) is not dict or set(fields) != {'kind', 'schema_version', 'state_ref', 'count'}
+                    or type(fields['state_ref']) is not dict):
+                raise corrupt()
+            # Original dumps uses asdict(), including the nested ArtifactRef.
+            # Recover its pure value without granting an old aggregate execution.
+            fields['state_ref'] = ArtifactRef(**fields['state_ref'])
+            return AggregateState(**fields)
         if kind == 'dict':
-            return {unpack(k): unpack(x) for k, x in v[1]}
+            if type(v[1]) is not list:
+                raise corrupt()
+            result = {}
+            for item in v[1]:
+                if type(item) is not list or len(item) != 2:
+                    raise corrupt()
+                key = unpack(item[0], depth + 1)
+                if key in result:
+                    raise corrupt()
+                result[key] = unpack(item[1], depth + 1)
+            return result
         if kind in ('tuple', 'list'):
-            result = [unpack(x) for x in v[1]]
+            if type(v[1]) is not list:
+                raise corrupt()
+            result = [unpack(x, depth + 1) for x in v[1]]
             return tuple(result) if kind == 'tuple' else result
         if kind == 'value':
             return _decode_value(v[1])
         raise DataflowError('CORRUPT_ARTIFACT', 'unknown kernel state value')
-    envelope = json.loads(raw)
-    if envelope[0] != 'demiflow.kernel-state.v3':
-        raise DataflowError('CORRUPT_ARTIFACT', 'unknown kernel state schema')
-    return unpack(envelope[1])
+    try:
+        from .dataflow_codec import _scan_depth
+        # A state mapping level contributes three JSON containers. This also
+        # bounds parsing before the logical state/record decoders run.
+        _scan_depth(raw, 3 * 64 + 4)
+        envelope = json.loads(raw, object_pairs_hook=pairs)
+        if (type(envelope) is not list or len(envelope) != 2
+                or envelope[0] != 'demiflow.kernel-state.v3'):
+            raise corrupt()
+        return unpack(envelope[1])
+    except DataflowError as exc:
+        if exc.code in {'BUDGET_EXCEEDED', 'CORRUPT_ARTIFACT'}:
+            raise
+        raise corrupt() from exc
+    except (ValueError, TypeError, KeyError, IndexError, OverflowError, RecursionError) as exc:
+        raise corrupt() from exc
 
 
 PACK_MEDIA = 'application/x-demiflow-kernel-pack-v1'
