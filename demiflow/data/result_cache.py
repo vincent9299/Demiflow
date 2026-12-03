@@ -7,7 +7,7 @@ import inspect
 import functools
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Iterator
 from pathlib import Path
 import time
 import uuid
@@ -235,20 +235,28 @@ class CacheCall:
         return replay
 
     async def _hook(self, name):
-        hook = getattr(callback_state_owner(self.fn), name, None)
+        owner = callback_state_owner(self.fn)
+        from demiflow.execution.compiler_support.operator_policy import operator_lifecycle_facts
+        if not operator_lifecycle_facts(owner)['hooks'].get(name):
+            return
+        hook = getattr(owner, name, None)
         if hook is not None:
             result = hook()
             if inspect.isawaitable(result):
                 await result
 
     async def astart(self):
-        await self._hook('astart')
+        owner = callback_state_owner(self.fn)
+        from demiflow.execution.compiler_support.operator_policy import operator_lifecycle_facts
+        await self._hook('astart' if operator_lifecycle_facts(owner)['hooks']['astart'] else 'start')
 
     async def astop(self):
         await self._hook('astop')
 
     async def aclose(self):
-        await self._hook('aclose')
+        owner = callback_state_owner(self.fn)
+        from demiflow.execution.compiler_support.operator_policy import operator_lifecycle_facts
+        await self._hook('aclose' if operator_lifecycle_facts(owner)['hooks']['aclose'] else 'close')
 
     def validate_runtime_state(self, concurrency=1):
         return cache_state_restriction(self.fn, self.when, self.cache_when,
@@ -490,3 +498,294 @@ def cache_constructor_options(actor):
     options.update(namespace=actor.store.namespace, max_result_bytes=actor.store.max_value_bytes,
                    max_entries=actor.store.max_entries, max_cache_bytes=actor.store.max_bytes)
     return options
+
+
+class _FixedBatchChunks:
+    def __init__(self, chunks):
+        self.chunks = tuple(chunks)
+
+
+class CachedFixedBatch(CachedMap):
+    """One cache entry for the original ordered predictor batch, including tails.
+
+    The predictor is constructed once before this adapter. Its raw complete
+    result is cached before the kernel's existing output projection. Never
+    split a batch into misses or run preparation/attachment on individual rows.
+    """
+    def __init__(self, fn, directory, version, *, batch_format, parameters, inputs,
+                 expected_rows, output_schema, **options):
+        super().__init__(fn, directory, version, **options)
+        self.batch_format = batch_format
+        self.prediction_parameters = parameters
+        self.prediction_inputs = inputs
+        self.expected_rows = expected_rows
+        self.prediction_output_schema = output_schema
+        from contextvars import ContextVar
+        self._input_holding = ContextVar('fixed_cache_input_holding', default=0)
+        self._window = None
+
+    def bind_runtime_window(self, bounds, resident_bytes):
+        """Borrow the current work's original codec admission, never a grant."""
+        self._window = bounds, resident_bytes
+
+    def _admit(self, size):
+        if self._window is not None:
+            from demiflow.execution.contracts.record_codec import admit_workspace
+            bounds, resident = self._window
+            admit_workspace(size, bounds, resident_bytes=resident, retained=self._input_holding.get())
+
+    def _holding(self, value, maximum):
+        from demiflow.execution.contracts.record_codec import _typed_shape
+        import pyarrow as pa
+        if type(value) is _FixedBatchChunks:
+            return value.chunks.__sizeof__() + sum(self._holding(chunk, maximum) for chunk in value.chunks)
+        if isinstance(value, (pa.Table, pa.RecordBatch)):
+            return value.get_total_buffer_size() + value.schema.__sizeof__()
+        if hasattr(value, 'iloc'):
+            return int(value.memory_usage(index=True, deep=True).sum())
+        return _typed_shape({'value': value}, maximum)[1]
+
+    def _pack(self, value, maximum):
+        token = self._input_holding.set(self._input_holding.get() + self._holding(value, maximum))
+        try:
+            return self._pack_value(value, maximum)
+        finally:
+            self._input_holding.reset(token)
+
+    def _pack_value(self, value, maximum):
+        """Use original typed row/Arrow formats; SQLite holds only bounded JSON."""
+        from demiflow.execution.contracts.record_codec import dumps_row
+        import base64
+        import pyarrow as pa
+        if type(value) is _FixedBatchChunks:
+            from demiflow.execution.contracts.record_codec import json_copy_workspace
+            packed = []
+            total = len(encode({'kind': 'batches', 'body': []}, maximum))
+            for chunk in value.chunks:
+                token = self._input_holding.set(self._input_holding.get() + json_copy_workspace(packed))
+                try:
+                    item = self._pack(chunk, maximum)
+                    total += len(encode(item, maximum)) + bool(packed)
+                    if total > maximum:
+                        raise ValueError('Fixed batch cache exceeds its original byte bound')
+                    packed.append(item)
+                finally:
+                    self._input_holding.reset(token)
+            payload = {'kind': 'batches', 'body': packed}
+        elif isinstance(value, (pa.Table, pa.RecordBatch)) or hasattr(value, 'iloc'):
+            pandas = hasattr(value, 'iloc')
+            holding = self._holding(value, maximum)
+            # Pandas-to-Arrow can retain both original and converted columns.
+            # Measure each closed row's conversion grammar before that copy.
+            if pandas:
+                from demiflow.operators.arrow_batches import batch_to_rows
+                from demiflow.execution.contracts.record_codec import _typed_shape
+                converted = 0
+                for row in batch_to_rows(value, 'pandas'):
+                    size, native, tree = _typed_shape(row, maximum)
+                    converted += size + native + tree
+                    self._admit(holding + converted)
+            else:
+                converted = 0
+            self._admit(holding + converted)
+            table = pa.Table.from_pandas(value, preserve_index=True) if pandas else (
+                pa.Table.from_batches([value]) if isinstance(value, pa.RecordBatch) else value)
+            # Measure IPC bytes before allocating the retained serialized copy.
+            def write(sink):
+                with pa.ipc.new_stream(sink, table.schema) as writer:
+                    writer.write_table(table)
+            counter = pa.MockOutputStream()
+            write(counter)
+            size = counter.size()
+            if 4 * ((size + 2) // 3) + 128 > maximum:
+                raise ValueError('Fixed batch cache exceeds its original byte bound')
+            # IPC buffer, base64 bytes/string and the final JSON text/bytes
+            # coexist with the original and converted native columns.
+            encoded = 4 * ((size + 2) // 3) + 128
+            self._admit(holding + converted + size + 4 * encoded)
+            stream = pa.BufferOutputStream()
+            write(stream)
+            payload = {'kind': 'pandas' if pandas else 'arrow_batch' if isinstance(value, pa.RecordBatch) else 'arrow',
+                       'body': base64.b64encode(stream.getvalue()).decode('ascii')}
+        else:
+            from demiflow.execution.contracts.record_codec import _typed_shape
+            size, native, tree = _typed_shape({'value': value}, maximum)
+            self._admit(native + tree + 4 * size)
+            payload = {'kind': 'record', 'body': dumps_row({'value': value}, max_bytes=maximum).decode('utf-8')}
+        from demiflow.execution.contracts.record_codec import json_copy_workspace
+        self._admit(json_copy_workspace(payload))
+        encode(payload, maximum)
+        return payload
+
+    def _unpack(self, payload):
+        from demiflow.execution.contracts.record_codec import json_copy_workspace
+        token = self._input_holding.set(self._input_holding.get() + json_copy_workspace(payload))
+        try:
+            return self._unpack_value(payload)
+        finally:
+            self._input_holding.reset(token)
+
+    def _unpack_value(self, payload):
+        from demiflow.execution.contracts.record_codec import loads_row
+        from demiflow.execution.contracts.record_codec import json_copy_workspace, frozen_payload_memory_bound
+        self._admit(json_copy_workspace(payload))
+        if (type(payload) is not dict or set(payload) != {'kind', 'body'}
+                or payload['kind'] not in {'batches', 'record', 'pandas', 'arrow_batch', 'arrow'}):
+            raise ValueError('Invalid fixed batch cache encoding')
+        if payload['kind'] == 'batches':
+            if (type(payload['body']) is not list or len(payload['body']) > self.store.max_value_bytes
+                    or any(type(chunk) is not dict or chunk.get('kind') == 'batches' for chunk in payload['body'])):
+                raise ValueError('Invalid fixed batch cache chunks')
+            restored = []
+            held = 0
+            for chunk in payload['body']:
+                token = self._input_holding.set(self._input_holding.get() + held)
+                try:
+                    value = self._unpack(chunk)
+                    held += self._holding(value, self.store.max_value_bytes)
+                    self._admit(held)
+                    restored.append(value)
+                finally:
+                    self._input_holding.reset(token)
+            return _FixedBatchChunks(restored)
+        if type(payload['body']) is not str:
+            raise ValueError('Invalid fixed batch cache payload')
+        native, tree = frozen_payload_memory_bound(len(payload['body']))
+        self._admit(native + tree + 4 * len(payload['body']))
+        if payload['kind'] == 'record':
+            return loads_row(payload['body'].encode('utf-8'))['value']
+        import base64
+        import pyarrow as pa
+        with pa.ipc.open_stream(base64.b64decode(payload['body'], validate=True)) as reader:
+            table = reader.read_all()
+        if payload['kind'] == 'pandas':
+            return table.to_pandas()
+        if payload['kind'] == 'arrow_batch':
+            return table.combine_chunks().to_batches()[0]
+        if payload['kind'] != 'arrow':
+            raise ValueError('Unknown fixed batch cache encoding')
+        return table
+
+    def prepare(self, batch):
+        if not hasattr(self, '_program_identity') or self._program_identity[1] is None:
+            from demiflow.execution.contracts.dataflow_errors import DataflowError
+            raise DataflowError('FENCED', 'Fixed batch cache lacks the original model binding')
+        packed = self._pack(batch, self.max_input_bytes)
+        identity = {'domain': 'fixed-batch-raw-cache-v1', 'version': self.version,
+            'namespace': self.store.namespace, 'program_digest': self._program_identity[0],
+            'model_identity': self._program_identity[1], 'parameters': self.prediction_parameters,
+            'inputs': self.prediction_inputs, 'batch_format': self.batch_format, 'input': packed}
+        return batch, hashlib.sha256(encode(identity, self.max_input_bytes)).hexdigest()
+
+    def attach(self, batch, result):
+        return iter(result.chunks) if type(result) is _FixedBatchChunks else result
+
+    def cached(self, key):
+        cached = self.store.get(key, _with_origin=True)
+        if not cached['hit']:
+            return cached
+        packed = cached['value']
+        result = self._unpack(packed)
+        if hasattr(self, '_cache_owner') and self._requires_state_replay(cached.get('origin'), packed):
+            return {'hit': False, 'value': result, 'packed': packed, 'state_replay': True}
+        if selected(self.cache_when, result):
+            return {**cached, 'value': result}
+        if cached.get('origin') is not None:
+            origin = json.loads(cached['origin'])
+            if origin.get('owner') != getattr(self, '_cache_owner', None):
+                from demiflow.execution.contracts.dataflow_errors import DataflowError
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'Cannot replace another cache state owner')
+        return {'hit': False, 'value': None, 'rejected_hit': True}
+
+    def save(self, key, result, prior):
+        packed = self._pack(result, self.store.max_value_bytes)
+        admitted = selected(self.cache_when, result)
+        replay = prior.get('state_replay', False)
+        if replay and (not admitted or packed != prior['packed']):
+            from demiflow.execution.contracts.dataflow_errors import DataflowError
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Fixed batch state replay differs from original result')
+        if admitted:
+            origin = self._cache_origin(packed, replayable=not prior.get('rejected_hit', False)) if hasattr(self, '_cache_owner') else None
+            self.store.put_many([(key, packed)], _origin=origin, _origin_only=replay)
+
+    async def __call__(self, batch):
+        token = self._input_holding.set(self._holding(batch, self.max_input_bytes))
+        try:
+            return await self._call_fixed(batch)
+        finally:
+            self._input_holding.reset(token)
+
+    async def _call_fixed(self, batch):
+        # Validate complete output before saving: a rejected cardinality/schema
+        # is an unconfirmed failure and must not become a future cache hit.
+        from demiflow.operators.arrow_batches import batch_to_rows, validate_prediction_row_schema
+        def count_rows(value, *, output=False):
+            count = 0
+            iterator = batch_to_rows(value, self.batch_format)
+            try:
+                for row in iterator:
+                    count += 1
+                    if count > self.expected_rows:
+                        raise ValueError('Fixed batch exceeds its original membership')
+                    if output:
+                        validate_prediction_row_schema(row, self.prediction_output_schema)
+            finally:
+                iterator.close()
+            return count
+        if not selected(self.when, batch):
+            return batch
+        count = count_rows(batch)
+        if not count:
+            raise ValueError('Fixed batch cache requires a nonempty original batch')
+        value, key = self.prepare(batch)
+        with self.lock(key) as handle:
+            deadline = time.monotonic() + self.wait_timeout_s
+            while True:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('fixed batch cache lock wait exceeded')
+                    await asyncio.sleep(.02)
+            cached = await self._io(self.cached, key)
+            if cached['hit']:
+                return self.attach(batch, cached['value'])
+            result = self.call(value)
+            if inspect.isawaitable(result):
+                result = await result
+            if isinstance(result, Iterator):
+                # Exhaust once under the original row scope. Keep each raw
+                # batch and its schema; a row-list reconstruction would erase
+                # Arrow/pandas types and change attachment after a cache hit.
+                chunks, seen, held = [], 0, 0
+                encoded_bytes = len(encode({'kind': 'batches', 'body': []}, self.store.max_value_bytes))
+                iterator = result
+                try:
+                    for chunk in iterator:
+                        size = count_rows(chunk, output=True)
+                        if seen + size > count:
+                            raise ValueError('Fixed batch result changes its original cardinality')
+                        seen += size
+                        token = self._input_holding.set(self._input_holding.get() + held)
+                        try:
+                            packed = self._pack(chunk, self.store.max_value_bytes)
+                            encoded_bytes += len(encode(packed, self.store.max_value_bytes)) + bool(chunks)
+                            if encoded_bytes > self.store.max_value_bytes:
+                                raise ValueError('Fixed batch cache exceeds its original byte bound')
+                            del packed
+                            held += self._holding(chunk, self.store.max_value_bytes)
+                            self._admit(held)
+                            chunks.append(chunk)
+                        finally:
+                            self._input_holding.reset(token)
+                finally:
+                    close = getattr(iterator, 'close', None)
+                    if close is not None:
+                        close()
+                result = _FixedBatchChunks(chunks)
+            if count_rows(iter(result.chunks) if type(result) is _FixedBatchChunks else result, output=True) != count:
+                raise ValueError('Fixed batch result changes its original cardinality')
+            projected = self.attach(batch, result)
+            await self._io(self.save, key, result, cached)
+            return projected

@@ -13,7 +13,7 @@ from demiflow.execution.operator_bindings.material_result import invoke_material
 from demiflow.execution.operator_bindings.state import freeze_state, restore_state
 from demiflow.execution.operator_bindings.work import resolve_operator_adapter
 from test_runtime_v3_k import spec
-from test_shared_map_cache import bound_group
+from test_module_10_shared_state_fixture import bound_group
 
 
 @pytest.mark.parametrize('external', [False, True])

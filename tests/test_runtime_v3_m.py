@@ -661,6 +661,7 @@ def make_services(*, limits=None, programs=None, action_id='action-1', fence='fe
     port = FakeDriverJournal(store, limits=limits)
     services = RuntimeServices(
         store=store, journal=port, bounds=make_bounds(),
+        host_source_domains=(), host_store_domains=('test-store',),
         assignment=make_contract("WorkerAssignment", action_id=action_id, fence=fence, bounds=make_bounds()),
         clock_ms=lambda: 0, check_stop=lambda: None, constants={},
         programs=programs or {})
@@ -791,8 +792,14 @@ def test_m001():
     assert spec.configuration['model']['name'] == 'mock-model'
     assert spec.configuration['content_hash'] == pack.content_hash
 
-    emb_op = EmbeddingMapOp(callable=CallableSpec.create(lambda rows: rows),
-                            inputs={'text': 'text'}, model_contract={'name': 'm'})
+    from demiflow.embeddings.flow_contract import freeze_declaration
+    emb_model = EmbeddingModel('fixture', 'rev-1', 3, 'http://127.0.0.1:1/v1')
+    emb_actor = EmbeddingActor(model=emb_model, inputs={'text': 'text'}, output='embedding',
+        call_output=None, error_output=None, concurrency=1, label=None,
+        options={}, max_requests=None, service=None, request_gate=None)
+    freeze_declaration(emb_actor)
+    emb_op = EmbeddingMapOp(callable=CallableSpec.create(emb_actor.__call__),
+        inputs={'text': 'text'}, output='embedding', model_contract=emb_model.contract())
     assert model_plan.build_model_factory(emb_op, program_ref=None, bounds=bounds).kind == 'embedding'
     agent_op = AgentMapOp(callable=CallableSpec.create(lambda row: row),
                           environment=OperatorEnvironment(runtime='codex', operators=()),
@@ -883,7 +890,13 @@ def test_m006(tmp_path):
     from demiflow.data.plan import CallableSpec
     from demiflow.execution.operator_bindings.dataflow_model_factory import CacheFactory
     from demiflow.execution.kernels.dataflow import make_kernel
-    from test_unified_map_cache import _bind
+    def _bind(actor):
+        from demiflow.execution.kernels.task_scope import snapshot_resident_function, restore_resident_function
+        from demiflow.execution.kernels.operator_state import snapshot_auto_state, restore_auto_state
+        actor.bind_checkpoint_cache('b' * 64, program_digest='a' * 64,
+            snapshot_function=snapshot_resident_function, restore_function=restore_resident_function,
+            snapshot_instance=snapshot_auto_state, restore_instance=restore_auto_state)
+        return actor
     calls = []
     def compute(n):
         calls.append(n)
@@ -1106,11 +1119,8 @@ def test_m017(prompt_server):
     actor._runtime.native_recovery = recovery
     actor._runtime.coordinator.bind_execution(action.context, 'node-1')
     actor._runtime.coordinator._native_group_journal = True
-    set_row_scope(RowScope(occurrence='occ-1'))
-    try:
+    with set_row_scope(RowScope(occurrence='occ-1')):
         row = asyncio.run(actor({'item': {'n': 1}}))
-    finally:
-        set_row_scope(None)
     assert row['answer'] == 'ok'
     assert len(prompt_server['requests']) == 1
     ops = [c.operation for c in port.commands]
@@ -1153,11 +1163,8 @@ def test_m019():
                            options={}, max_requests=None, service=None, request_gate=None)
     action = journal.make_native_action_view(services, node_id='node-emb')
     recovery = RemoteEmbeddingRecovery(actor, action, 'node-emb', services=services)
-    set_row_scope(RowScope(occurrence='occ-batch'))
-    try:
+    with set_row_scope(RowScope(occurrence='occ-batch')):
         request = recovery.scope_request(req({'input': ['a', 'b']}))
-    finally:
-        set_row_scope(None)
     recovery.verify_request_membership(request)
     command = port.commands[-1]
     assert command.operation == 'bind_membership'
@@ -1165,11 +1172,8 @@ def test_m019():
     assert command.options['membership_key'] == identity(
         ['embedding-request-membership', request['native_occurrence']])
     # the same occurrence with different batch membership is rejected
-    set_row_scope(RowScope(occurrence='occ-batch'))
-    try:
+    with set_row_scope(RowScope(occurrence='occ-batch')):
         other = recovery.scope_request(req({'input': ['a', 'c']}))
-    finally:
-        set_row_scope(None)
     with pytest.raises(DataflowError) as changed:
         recovery.verify_request_membership(other)
     assert changed.value.code == 'INCOMPATIBLE_HISTORY'
@@ -1248,13 +1252,12 @@ def test_m021():
         assert not hasattr(actor, 'coordinator')  # no Prompt coordinator needed
 
         async def drive():
+            from demiflow.execution.operator_bindings.work import bind_tasks
+            bind_tasks(actor, create_task=asyncio.create_task)
             await actor.astart()
             assert isinstance(actor._journal, _BorrowedJournal)
-            set_row_scope(RowScope(occurrence='occ-emb'))
-            try:
+            with set_row_scope(RowScope(occurrence='occ-emb')):
                 rows = await actor([{'text': 'a'}, {'text': 'b'}])
-            finally:
-                set_row_scope(None)
             await actor.aclose()
             return rows
 
@@ -1373,11 +1376,8 @@ def test_m025(prompt_server):
     actor._runtime.coordinator.bind_execution(action.context, 'node-1')
     actor._runtime.coordinator._native_group_journal = True
     prompt_server['fail_first'] = 1
-    set_row_scope(RowScope(occurrence='occ-retry'))
-    try:
+    with set_row_scope(RowScope(occurrence='occ-retry')):
         row = asyncio.run(actor({'item': {'n': 1}}))
-    finally:
-        set_row_scope(None)
     assert row['answer'] == 'ok'
     assert len(prompt_server['requests']) == 2  # one 500, one retried 200
     ops = [c.operation for c in port.commands]
@@ -1434,11 +1434,8 @@ def test_m027(prompt_server):
     actor._runtime.coordinator.bind_execution(action.context, 'node-1')
     actor._runtime.coordinator._native_group_journal = True
     prompt_server['fail_first'] = 1
-    set_row_scope(RowScope(occurrence='occ-trace'))
-    try:
+    with set_row_scope(RowScope(occurrence='occ-trace')):
         result, trace = asyncio.run(actor._runtime.call_with_trace('enrich', {'payload': {'n': 1}}))
-    finally:
-        set_row_scope(None)
     assert result == {'result': 'ok'}
     # the recovery journal was passed to the factory before bind_client
     client = actor._runtime._clients[pack.prompt_definitions['enrich'].model]

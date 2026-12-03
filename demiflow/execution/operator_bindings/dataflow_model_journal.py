@@ -184,8 +184,8 @@ class RemotePromptJournal(PromptJournalPort):
             if reply.value is not None:
                 raise DataflowError('INTERNAL_PROTOCOL', 'Native journal reply carries both value and value_ref')
             return self._read(reply.value_ref)
-        from demiflow.execution.contracts.dataflow_codec import _thaw_json
-        return _thaw_json(reply.value)
+        from demiflow.execution.contracts.dataflow import thaw_json
+        return thaw_json(reply.value)
 
     # -- the nine narrow methods ----------------------------------------------
     def lookup(self, request: Mapping) -> Mapping | None:
@@ -342,6 +342,17 @@ class RemotePrivateEmbeddingJournal(RemotePromptJournal):
         # The driver derives ceilings and the stable action/node/key admission.
         # No caller-supplied path, charge or native request reservation crosses.
         return bool(self._rpc(self._command('reserve', request)))
+
+    def reserve_http_retry(self, request, **kwargs):
+        # The same batch/part identity as reserve, never CALL_RESERVATION.
+        expected = {'expected_attempt', 'expected_status', 'max_attempts'}
+        if (set(kwargs) != expected or type(kwargs['expected_attempt']) is not int
+                or type(kwargs['max_attempts']) is not int
+                or not 1 <= kwargs['expected_attempt'] < kwargs['max_attempts'] <= 6
+                or type(kwargs['expected_status']) is not int
+                or not 400 <= kwargs['expected_status'] <= 599):
+            raise DataflowError('INVALID_CONTRACT', 'Invalid bounded private embedding retry')
+        return self._reserve_budget(self._command('reserve_http_retry', request, options=kwargs))
 
 
 _PRIVATE_EMBEDDING_SCOPE = ContextVar('private_embedding_original_request_scope', default=None)

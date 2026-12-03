@@ -209,6 +209,8 @@ def operator_owner_facts(declaration):
 
 def instantiate_operator_adapter(declaration, spec, *, shared=False):
     """Resolve the trusted raw-result adapter; None retains ordinary binding."""
+    if 'prediction_cache' in spec.configuration:
+        return _instantiate_prediction_cache(declaration, spec)
     if declaration.target is not CacheFactory:
         return None
     args = declaration.constructor_args
@@ -282,14 +284,14 @@ def native_model_declaration(operation):
         return CallableSpec.create(LanceLookup, fn_constructor_kwargs=lookup_declaration(actor, target))
     if type(actor) is VectorSearch:
         from demiflow.data.plan import VectorSearchOp
-        from demiflow.execution.compiler_support.dataflow_native import describe_operator
+        from .passive_facts import operator_identity_facts
         from demiflow.execution.seal.program_identity import describe
         from demiflow.execution.contracts.dataflow_errors import DataflowError
         if type(operation) is not VectorSearchOp:
             raise DataflowError('INVALID_CONTRACT', 'Vector search requires its typed declaration')
         # Keep the original complete declaration guard, including unsupported
         # native options. The identity projection never re-enters a factory.
-        describe_operator(operation, projection='operation_identity', describe_value=describe)
+        operator_identity_facts(operation, projection='operation_identity', describe_value=describe)
         from demiflow.lance.flow_contract import vector_search_declaration
         return CallableSpec.create(VectorSearch, fn_constructor_kwargs=vector_search_declaration(actor))
     from demiflow.collect.search_contract import is_native_search_actor, search_facts
@@ -378,3 +380,58 @@ def native_environment_names(spec, *, depth=0):
     if len(names) > 128 or any(type(name) is not str or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,255}', name) for name in names):
         raise DataflowError('INVALID_CONTRACT', 'Native environment names must be bounded identifiers')
     return tuple(sorted(set(names)))
+
+
+_PREDICTION_CACHE_ARGUMENT = '__demiflow_fixed_batch_cache__'
+
+
+def prediction_cache_declaration(declaration, cache):
+    """Keep the original predictor class; seal cache callbacks in its program.
+
+    Return (CallableSpec, JSON configuration fields). The worker's original
+    model binding replaces only constructor_kwargs; this existing call_kwargs
+    carrier survives that binding and is consumed by our trusted adapter before
+    ordinary callback argument forwarding. No callback enters KernelSpec JSON.
+    """
+    from demiflow.data.result_cache import normalize_cache_configuration
+    if cache is None:
+        return declaration, {}
+    if (type(declaration) is not CallableSpec or not declaration.is_class
+            or declaration.call_args or declaration.call_kwargs):
+        raise DataflowError('INVALID_CONTRACT', 'Fixed batch cache requires the original predictor class')
+    options = normalize_cache_configuration(cache)
+    predicates = {key: options.pop(key) for key in ('when', 'cache_when') if options.get(key) is not None}
+    options.pop('when', None)
+    options.pop('cache_when', None)
+    return replace(declaration, call_kwargs={_PREDICTION_CACHE_ARGUMENT: predicates}), {
+        'prediction_cache': {'schema': 'demiflow.fixed_batch_raw_cache.v1',
+                             'options': options, 'predicates': sorted(predicates)}}
+
+
+def _instantiate_prediction_cache(declaration, spec):
+    from collections.abc import Mapping
+    from demiflow.data.result_cache import CachedFixedBatch, normalize_cache_configuration
+    from demiflow.execution.contracts.dataflow import thaw_json
+    config = spec.configuration['prediction_cache']
+    if (spec.kind != 'MapBatchesOp' or 'predict_step' not in spec.configuration
+            or not declaration.is_class or declaration.call_args
+            or set(declaration.call_kwargs) != {_PREDICTION_CACHE_ARGUMENT}
+            or not isinstance(config, Mapping) or set(config) != {'schema', 'options', 'predicates'}
+            or config['schema'] != 'demiflow.fixed_batch_raw_cache.v1'
+            or spec.configuration['execution_contract']['batch_membership'] != 'fixed'
+            or spec.configuration['execution_contract']['output_cardinality'] != 'one'):
+        raise DataflowError('INVALID_CONTRACT', 'Cache requires its original complete fixed predictor batch')
+    predicates = declaration.call_kwargs[_PREDICTION_CACHE_ARGUMENT]
+    if (not isinstance(predicates, Mapping) or sorted(predicates) != list(config['predicates'])
+            or set(predicates) - {'when', 'cache_when'}
+            or any(not callable(value) for value in predicates.values())
+            or set(declaration.constructor_kwargs) != {'model', 'inputs', 'parameters'}):
+        raise DataflowError('FENCED', 'Prediction cache lost its original model or callback binding')
+    options = normalize_cache_configuration({**thaw_json(config['options']), **predicates})
+    directory, version = options.pop('cache_dir'), options.pop('version')
+    return CachedFixedBatch(declaration.instantiate(), directory, version, **options,
+        batch_format=spec.configuration.get('batch_format', 'default'),
+        parameters=declaration.constructor_kwargs['parameters'],
+        inputs=declaration.constructor_kwargs['inputs'],
+        expected_rows=spec.configuration['batch_size'],
+        output_schema=spec.configuration['predict_output_schema'])

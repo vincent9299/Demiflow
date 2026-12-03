@@ -130,8 +130,8 @@ class RequestClientRuntime:
                 raise DataflowError('INVALID_CONTRACT', 'HTTP timeout must be finite and positive')
             timeout = min(timeout, timeout_s)
         deadline = asyncio.get_running_loop().time() + timeout
-        from demiflow.execution.kernels.async_instance import CALLBACK_DEADLINE
-        callback_deadline = CALLBACK_DEADLINE.get()
+        from demiflow.execution.kernels.async_instance import current_callback_deadline
+        callback_deadline = current_callback_deadline()
         if callback_deadline is not None:
             deadline = min(deadline, callback_deadline)
         context = self.sender.request_context(gate=self.gate, deadline=deadline)

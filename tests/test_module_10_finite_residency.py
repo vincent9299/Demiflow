@@ -16,7 +16,7 @@ from demiflow.execution.kernels.operator import (
 )
 from demiflow.execution.kernels.block_partition import partition_records
 from demiflow.execution.operator_bindings.operator_residency import finite_input_residency
-from demiflow.execution.worker.checkpoint_budget import _closed_row_sizes
+from demiflow.execution.worker.checkpoint_budget import closed_record_sizes
 from demiflow.operators.ordering import sort_windows, sort_workspace_floor
 from demiflow.planning.dataflow_compile import compile_kernel_spec
 from demiflow.planning.dataflow_policy import resolve_runtime_policy
@@ -27,7 +27,7 @@ def setup(rows=3):
     spec = compile_kernel_spec(RepartitionOp(num_blocks=2), program_ref=None, bounds=bounds)
     spec = replace(spec, configuration={**_thaw_json(spec.configuration), 'occurrence_id': 'a' * 64})
     payload = len(_encode_payload({'id': 2**63 - 1}, max_bytes=bounds.max_row_bytes))
-    _, body, codec, _ = _closed_row_sizes(bounds=replace(bounds, max_row_bytes=payload), policy=policy)
+    _, body, codec, _ = closed_record_sizes(bounds=replace(bounds, max_row_bytes=payload), policy=policy)
     facts = dict(main=dict(rows=rows, payload_bytes=payload, material_bytes=body + codec,
         record_bytes=finite_spool_record_bound(bounds=bounds, policy=policy, payload_bytes=payload)))
     return spec, facts, bounds, policy
@@ -91,7 +91,7 @@ def test_complete_membership_and_original_format_proof_are_required():
 
 def test_algorithm_or_unknown_source_never_inherits_plain_repartition_proof():
     _, facts, bounds, policy = setup()
-    for operation in (SortOp(('id',)), RepartitionOp(2, shuffle=True),
+    for operation in (RepartitionOp(2, shuffle=True),
                       RepartitionOp(2, shuffle=True, keys=('id',))):
         spec = compile_kernel_spec(operation, program_ref=None, bounds=bounds)
         assert finite_input_residency(spec, input_bounds=facts, bounds=bounds,
@@ -108,3 +108,54 @@ def test_sort_floor_is_for_execution_window_not_original_total_grant():
     assert windows['execution_bytes'] < floor
     with pytest.raises(DataflowError, match='run metadata'):
         sort_windows(bounds, windows['execution_bytes'])
+
+
+@pytest.mark.parametrize('wide', [False, True])
+def test_positive_storage_proof_runs_real_sort_and_retains_all_input(wide):
+    from demiflow.execution.kernels.ordering import build_sort_runs, merge_sort_runs, sort_with_body_references
+    from test_runtime_v3_k import FakeStore
+    _, facts, bounds, policy = setup(3)
+    grant = 256 * 1024**2
+    bounds = replace(bounds, max_resident_bytes=grant)
+    spec = compile_kernel_spec(SortOp(('id',)), program_ref=None, bounds=bounds)
+    spec = replace(spec, configuration={**_thaw_json(spec.configuration),
+        'wide_body_refs': wide, 'occurrence_id': 'a' * 64})
+    proof = finite_input_residency(spec, input_bounds=facts, bounds=bounds,
+        memory_bytes=grant, policy=policy)
+    assert proof is not None and proof['storage_bytes'] > 0
+    windows = finite_spool_windows(spec, bounds=bounds, memory_bytes=grant)
+    assert proof['resident_bytes'] == sum(windows.values()) <= grant
+    class MeteredStore(FakeStore):
+        peak = 0
+        written = 0
+        def put(self, chunks, **kwargs):
+            ref = super().put(chunks, **kwargs)
+            self.written += ref.size_bytes
+            # Include an unpublished duplicate as well as all completed bytes.
+            self.peak = max(self.peak, self.written + ref.size_bytes)
+            return ref
+    store = MeteredStore()
+    services = SimpleNamespace(bounds=replace(bounds, max_resident_bytes=
+        windows['port_bytes'] + windows['codec_bytes']), store=store, check_stop=lambda: None)
+    port = _SpoolPort('main', services, 1, memory_bytes=windows['port_bytes'], allow_spill=False)
+    for i in (2, 0, 1):
+        value = {'id': i}
+        port.push(Record(hashlib.sha256(str(i).encode()).hexdigest(), {'index': i}, None,
+            value, len(_encode_payload(value, max_bytes=bounds.max_row_bytes)), i))
+    port.finish()
+    execution = SimpleNamespace(bounds=replace(bounds, max_resident_bytes=windows['execution_bytes']),
+        store=store, check_stop=lambda: None)
+    if wide:
+        _, metadata, window = sort_windows(execution.bounds, windows['execution_bytes'])
+        result = sort_with_body_references(port.records(), spec=spec, services=execution,
+            rows=3, window=window, retain=lambda value: None, metadata_bytes=metadata)
+    else:
+        runs = build_sort_runs(port.records(), spec=spec, services=execution)
+        assert len(runs) == 1
+        result = merge_sort_runs(runs, spec=spec, services=execution)
+    assert [record.inline['id'] for record in result] == [0, 1, 2]
+    assert 0 < store.peak <= proof['storage_bytes']
+    assert port.count == 3 and port.retained_resident_bytes <= windows['port_bytes']
+    assert finite_input_residency(spec, input_bounds=facts,
+        bounds=replace(bounds, max_spill_bytes=proof['storage_bytes'] - 1),
+        memory_bytes=grant, policy=policy) is None

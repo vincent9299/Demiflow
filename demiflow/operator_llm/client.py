@@ -773,11 +773,12 @@ class AsyncOperatorLLMClient:
     async def _exchange_batch(self, source):
         from .systemone_batch import BatchTransport, BatchCallContext, encode_payload
         from demiflow.execution.worker.row_scope import current_row_scope
-        from demiflow.execution.kernels.async_instance import CALLBACK_DEADLINE
+        from demiflow.execution.kernels.async_instance import current_callback_deadline
         scope = current_row_scope()
         deadline = asyncio.get_running_loop().time() + self.options.get('timeout_s', 120)
-        if CALLBACK_DEADLINE.get() is not None:
-            deadline = min(deadline, CALLBACK_DEADLINE.get())
+        callback_deadline = current_callback_deadline()
+        if callback_deadline is not None:
+            deadline = min(deadline, callback_deadline)
         started = time.monotonic() if self._retain_call_output else None
         sender = self._request_sender
         if sender is not None:
@@ -804,10 +805,8 @@ class AsyncOperatorLLMClient:
 
     async def _settle_batch_member(self, source, result, error, *, scope, request_started, started=None):
         """Confirm exactly this original row once, under its captured scope."""
-        from demiflow.execution.worker.row_scope import current_row_scope, set_row_scope
-        previous = current_row_scope()
-        set_row_scope(scope)
-        try:
+        from demiflow.execution.worker.row_scope import set_row_scope
+        with set_row_scope(scope):
             if error is not None:
                 metadata = {**(getattr(error, 'call', None) or {}),
                     'transport': 'systemone_batch', 'request_sent': request_started,
@@ -835,8 +834,6 @@ class AsyncOperatorLLMClient:
             if not self.journal:
                 response.raise_for_status()
             return record, refs
-        finally:
-            set_row_scope(previous)
 
     async def _send_batch(self, dispatch):
         payloads = dispatch.prepare()
@@ -959,9 +956,9 @@ class AsyncOperatorLLMClient:
         if self._request_sender is None:
             return None
         import asyncio
-        from demiflow.execution.kernels.async_instance import CALLBACK_DEADLINE
+        from demiflow.execution.kernels.async_instance import current_callback_deadline
         deadline = asyncio.get_running_loop().time() + self.options.get('timeout_s', 120)
-        current = CALLBACK_DEADLINE.get()
+        current = current_callback_deadline()
         if current is not None:
             deadline = min(deadline, current)
         return self._request_sender.request_context(gate=self._request_gate, deadline=deadline)

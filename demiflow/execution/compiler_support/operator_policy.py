@@ -669,3 +669,25 @@ def compile_operator_spec(callable_spec, *, logical_node_id, occurrence_id,
     }
     value["spec_id"] = operator_contract.spec_id(value)
     return operator_contract.validate_operator_spec(value)
+
+
+def operator_lifecycle_facts(target, *, after_construct=False):
+    """Inspect the actual semantic owner without binding a descriptor or hook.
+
+    A factory/managed adapter whose resulting type is not yet known has an
+    explicit deferred fact. The worker rechecks it after its one construction.
+    Function attributes never become actor lifecycle hooks.
+    """
+    names = ('start', 'astart', 'astop', 'close', 'aclose')
+    owner = target.__self__ if type(target) is types.MethodType else target
+    if (issubclass(type(owner), type)
+            and (type(owner) is not type or _class_attribute(owner, '__new__') is not object.__new__)):
+        after_construct = True
+    if after_construct:
+        hooks = dict.fromkeys(names)
+    elif owner is None or type(owner) in (types.FunctionType, types.BuiltinFunctionType):
+        hooks = dict.fromkeys(names, False)
+    else:
+        hooks = {name: _declared_state_method(owner, name) for name in names}
+    return {'schema': 'demiflow.operator_lifecycle.v1',
+            'resolution': 'after_construct' if after_construct else 'static', 'hooks': hooks}

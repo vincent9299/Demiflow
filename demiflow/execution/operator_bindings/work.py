@@ -157,6 +157,10 @@ def bind_work(instance, spec: KernelSpec, *, occurrence: str, services: RuntimeS
         instance.bind_state(state_binding(), services.bounds.max_state_bytes)
 
     if isinstance(instance, CacheCall):
+        from demiflow.data.result_cache import CachedFixedBatch
+        if type(instance) is CachedFixedBatch:
+            from demiflow.execution.contracts.dataflow import stage_resident_bytes
+            instance.bind_runtime_window(services.bounds, stage_resident_bytes(services.assignment))
         state = state_binding()
         restriction = instance.validate_runtime_state(state.parallelism)
         if restriction is not None:

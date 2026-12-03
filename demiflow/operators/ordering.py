@@ -435,6 +435,67 @@ def sort_workspace_floor(bounds):
     return floor
 
 
+def closed_sort_run_bound(*, rows, payload_bytes, record_bytes, material_bytes,
+                          key_count, bounds, grant):
+    """Prove the existing one-run sort, including its optional body extent.
+
+    The caller proves closed original Records and retains the complete input
+    separately. A key token emits one tag and at most two uint64 child lengths
+    per visited node; a leaf's content is no longer than its encoded input.
+    Each such node consumes at least one input byte. This is a grammar bound,
+    not an average compression/heap factor. Unknown/multi-run cases stay None.
+    """
+    from demiflow.execution.contracts.record_codec import (
+        dumps_row, frozen_payload_memory_bound, metadata_structure_bound,
+    )
+    from demiflow.execution.contracts.dataflow import ArtifactRef
+    _, metadata, window = sort_windows(bounds, grant)
+    if not rows:
+        return 0
+    if min(payload_bytes, record_bytes, material_bytes, key_count) <= 0:
+        return None
+    token_per_byte = 2 + 2 * struct.calcsize('>Q')
+    key_token = token_per_byte * payload_bytes
+    position_token = token_per_byte * record_bytes
+    key = tuple((0, b'') for _ in range(key_count))
+    provenance = (b'', 2**63 - 1, 'f' * 64)
+    saved = {'record_id': 'f' * 64, 'sequence': 2**63 - 1, 'document': b''}
+    def encoded(value):
+        return len(dumps_row({'value': value}, max_bytes=bounds.max_control_bytes))
+    def base64_bytes(size):
+        return 4 * ((size + 2) // 3)
+    key_wire = encoded(key) + key_count * base64_bytes(key_token)
+    provenance_wire = encoded(provenance) + base64_bytes(position_token)
+    saved_wire = len(dumps_row(saved, max_bytes=bounds.max_control_bytes)) + base64_bytes(record_bytes)
+    # The wide-body carrier is smaller than a document only for sufficiently
+    # large bodies. Reserve its exact metadata even for a tiny source proof.
+    extent_saved = {'record_id': 'f' * 64, 'sequence': 2**63 - 1,
+                    'offset': 2**63 - 1, 'length': record_bytes, 'sha256': b'f' * 32}
+    saved_wire = max(saved_wire, len(dumps_row(extent_saved, max_bytes=bounds.max_control_bytes)))
+    wire = 12 + key_wire + provenance_wire + saved_wire
+    tokens = key_count * key_token + position_token
+    retained = retained_frame_bytes(key, provenance, b'') + tokens + wire
+    # Bound all original decode/encode phases together: frozen and decoded
+    # payloads, tagged trees, JSON strings, UTF-8/base64 buffers and joined frame.
+    native, tree = frozen_payload_memory_bound(wire)
+    codec = material_bytes + retained + 2 * native + 3 * tree + 6 * wire
+    if (rows * retained > window.run_bytes or wire + SORT_FRAME_OVERHEAD > window.frame_bytes
+            or codec > window.codec_bytes
+            or retained + window.read_chunk_bytes > window.merge_reader_bytes):
+        return None
+    receipt = ArtifactRef('f' * 64, 2**63 - 1, 's' * 128,
+                          '\U0010ffff' * 1024, 'application/x-demiflow-record-v1')
+    # Initial, current, owned, pending receipt and container copies coexist.
+    if 8 * metadata_structure_bound(dict(digest=receipt.digest, size_bytes=receipt.size_bytes,
+            store_id=receipt.store_id, key=receipt.key, media_type=receipt.media_type)) > metadata:
+        return None
+    # Exactly one run: no merge output is created. Keep original optional body
+    # extent plus the final run and a full unpublished duplicate of each; input
+    # checkpoints retain their separate worker reservations, never this grant.
+    storage = 2 * rows * (wire + record_bytes)
+    return storage if storage <= min(bounds.max_spill_bytes, 2**63 - 1) else None
+
+
 def sort_windows(bounds, grant):
     """Original build/merge subwindows of an already admitted grant."""
     metadata = grant // 16

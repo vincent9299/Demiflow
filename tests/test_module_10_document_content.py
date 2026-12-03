@@ -135,8 +135,7 @@ def test_receipt_call_exports_only_selected_material_after_authenticating_tail(t
             original(material)
         monkeypatch.setattr(material_result, 'add_material', observe)
         previous = current_row_scope()
-        set_row_scope(RowScope('actual-receipt-call', material_refs=(ref,)))
-        try:
+        with set_row_scope(RowScope('actual-receipt-call', material_refs=(ref,))):
             invoke = lambda instance, value: instance(value)
             if invalid_tail:
                 with pytest.raises(DataflowError, match='receipt fields'):
@@ -146,6 +145,4 @@ def test_receipt_call_exports_only_selected_material_after_authenticating_tail(t
                 result = material_result.invoke_material_result(invoke, reader, row)
                 assert result.value['result'] == first
                 assert result.material_refs == (selected,) and emitted == [selected]
-        finally:
-            set_row_scope(previous)
         store.close()
