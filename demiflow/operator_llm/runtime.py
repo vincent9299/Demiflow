@@ -375,7 +375,8 @@ class AsyncOperatorLLMRuntime(OperatorLLMRuntime):
                         native_journal = journal
                 # Set business retention before an owned HTTP client builds
                 # its options and request identity; overrides remain untouched.
-                native_options = {'retain_call_output': self._retain_call_output}
+                native_options = {'retain_call_output': self._retain_call_output,
+                                  'create_task': self._create_service_task}
                 if native_journal is not None:
                     native_options['native_journal'] = native_journal
                 client = (create_async_operator_llm_client(prompt.model,self.options,**native_options)
@@ -384,7 +385,6 @@ class AsyncOperatorLLMRuntime(OperatorLLMRuntime):
                     recovery.bind_client(client)
                 from .client import AsyncOperatorLLMClient
                 if type(client) is AsyncOperatorLLMClient:
-                    client._create_service_task = self._create_service_task
                     client._diagnostics = self._diagnostics
                     client._request_sender = self._request_sender
                     client._request_gate = self.request_gate

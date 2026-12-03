@@ -271,7 +271,10 @@ class _BatchCapabilityNeeded(Exception):
 class AsyncOperatorLLMClient:
     """Async HTTP with optional durable request/response journaling."""
     def __init__(self, model: PromptModel, options=None, max_requests=None, *, native_journal=None,
-                 retain_call_output: bool = True) -> None:
+                 retain_call_output: bool = True, create_task=None) -> None:
+        """Keep the original task factory for owned batching work; None is standalone."""
+        if create_task is not None and not callable(create_task):
+            raise TypeError('create_task must be the original callable task owner or None')
         import httpx
         from urllib.parse import quote
         from .journal import PromptJournal
@@ -283,7 +286,7 @@ class AsyncOperatorLLMClient:
         self._diagnostics = None
         self._request_sender = None
         self._batch_binding = None
-        self._create_service_task = None
+        self._create_service_task = create_task
         self._request_gate = None
         self._batch_capabilities = {}
         self._batch_capability_lock = asyncio.Lock()
@@ -1100,7 +1103,10 @@ class AsyncOperatorLLMClient:
 
 
 def create_async_operator_llm_client(model: PromptModel, options=None, max_requests=None, *, native_journal=None,
-                                     retain_call_output: bool = True):
+                                     retain_call_output: bool = True, create_task=None):
+    """Construct the selected client, passing its original task owner to HTTP batching."""
+    if create_task is not None and not callable(create_task):
+        raise TypeError('create_task must be the original callable task owner or None')
     from .http_options import validate_prompt_options
     validate_prompt_options(options)
     from .response_records import response_record_policy
@@ -1132,4 +1138,4 @@ def create_async_operator_llm_client(model: PromptModel, options=None, max_reque
         from .offline import OfflinePromptClient
         return OfflinePromptClient(model, options)
     return AsyncOperatorLLMClient(model,options,max_requests, native_journal=native_journal,
-                                  retain_call_output=retain_call_output)
+                                  retain_call_output=retain_call_output, create_task=create_task)
