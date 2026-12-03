@@ -2155,16 +2155,23 @@ class OperatorKernel:
             positions['task'] = dict(batch_rows=self._task_rows, input_frontier=self._task_frontier,
                                     ordinal=self._task_ordinal, origin=self._task_origin)
         self._validate_image_positions(positions, code='BUDGET_EXCEEDED')
-        if _pure_image_spec(self._spec):
-            calls = self._calls
-            if (calls is not None and (calls.pending or list(calls.slots) != [0]
-                    or not calls.execution_slots.callbacks_idle(self._occurrence))):
-                raise _err('CAPACITY_PENDING', 'Pure image awaits actual controlled callback and child exit')
-            if (self._ports or self._batch or self._groups or self._group_base
-                    or self._worker_scope or self._shared_actor is not None or self._finish_cursor is not None
-                    or self.aggregate_state is not None or self._recovery_rows is not None
-                    or self._batch_deadline is not None or self._timer_deadline is not None):
-                raise _err('CAPACITY_PENDING', 'Pure image requires its actual drained state')
+        calls = self._calls
+        callbacks_idle = (calls is None or calls.execution_slots is None
+                          or calls.execution_slots.callbacks_idle(self._occurrence))
+        if calls is not None and not calls.pending and not callbacks_idle:
+            # The parent may have delivered END while an actual descendant
+            # still holds its permit. No pending input image represents it.
+            raise _err('CAPACITY_PENDING', 'Snapshot awaits actual callback child exit')
+        drained = (not (self._ports or self._batch or self._groups or self._group_base
+                or self._worker_scope or self._shared_actor is not None or self._finish_cursor is not None
+                or self.aggregate_state is not None or self._recovery_rows is not None
+                or self._batch_deadline is not None or self._timer_deadline is not None)
+            and (calls is None or not calls.pending and list(calls.slots) == [0]
+                and callbacks_idle))
+        # A small pure image is an optional representation, not permission to
+        # omit engine state. An otherwise safe partial image uses the original
+        # full codec below, within the same sealed image/capture ceilings.
+        if _pure_image_spec(self._spec) and drained:
             image = {'schema_version': PURE_IMAGE_VERSION, 'kind': self._spec.kind,
                 'occurrence_id': self._occurrence, 'partition_id': self._partition_id,
                 'config_digest': _hash_id([_canonical(self._spec.configuration)]),
