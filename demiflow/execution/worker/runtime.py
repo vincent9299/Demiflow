@@ -281,9 +281,11 @@ class WorkerRuntime:
             self._admit_open = True
             return {"kind": "Activated", "state": self.state}
         if kind == "Assign":
-            self.plan_revision = apply_assignment(self.plan_revision, payload["assignment"])
+            self.admit_business_input(now_ms=now_ms)
+            revision = apply_assignment(self.plan_revision, payload["assignment"])
+            self._v3_ensure_executor().run()
+            self.plan_revision = revision
             self.assignment = payload["assignment"]
-            self._v3_ensure_executor().start_work_service()
             return {"kind": "Assigned", "plan_revision": self.plan_revision}
         if kind in ("Quiesce", "Drain"):
             self._drain(payload)
@@ -346,6 +348,7 @@ class WorkerRuntime:
         check_grant(self.grant, controller_epoch=self.controller_epoch,
                     allocation_id=self.allocation_id, boot_id=self.boot_id, now_ms=now_ms)
         # Physical activation never opens readers or starts user code.
+        self._v3_ensure_executor().start()
 
     def _drain(self, payload):
         self._admit_open = False

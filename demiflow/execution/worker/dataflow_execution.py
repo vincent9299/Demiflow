@@ -163,6 +163,7 @@ class DataflowWorkerExecutor:
         self._frame_workspace = FrameWorkspace(frame_bytes, self._wake_frame_workspace)
         self._business_active = False
         self._admit_open = False
+        self._instance_activated = False
         self._closed = False
         self._closing = False
         self._physical_close_cancelled = None
@@ -653,6 +654,23 @@ class DataflowWorkerExecutor:
 
     # ---- B004 start ----
     def start(self) -> None:
+        """Activate the validated physical instance without opening a work.
+
+        K3 Activate checks the original grant; user constructors, readers and
+        state restoration remain on the later authorized work service path.
+        """
+        with self._control_lock:
+            if (self._state not in ('loaded', 'restored') or self._work_binding is not None
+                    or self._cancel_event.is_set()):
+                raise _dataflow_error('FENCED', 'Physical activation requires an idle loaded instance')
+        self._check_grant()
+        with self._control_lock:
+            if (self._state not in ('loaded', 'restored') or self._work_binding is not None
+                    or self._cancel_event.is_set()):
+                raise _dataflow_error('FENCED', 'Physical activation lost its original idle instance')
+            self._instance_activated = True
+
+    def _start_current_work(self) -> None:
         from demiflow.execution.sources.snapshots import open_source_reader
         pass
         from demiflow.execution.exchange.dataflow_channels import open_channels
@@ -762,7 +780,15 @@ class DataflowWorkerExecutor:
                 self._state = "started"
 
     def run(self):
-        """Begin the runner after its logical work has been authorized."""
+        """Open one work-command service after the original K3 Assign."""
+        with self._work_condition:
+            if not self._instance_activated or self._cancel_event.is_set():
+                raise _dataflow_error('FENCED', 'Work command service requires physical activation')
+            self.start_work_service()
+            self._admit_open = True
+
+    def _run_current_work(self):
+        """Begin only the runner owned by the current authorized work."""
         if threading.current_thread() is not self._work_start_thread:
             raise _dataflow_error('FENCED', 'The original work service owns runner startup')
         with source_run_scope(self._source_run):
@@ -912,8 +938,8 @@ class DataflowWorkerExecutor:
             self._execution_slots.bind_work(work, assignment_epoch=epoch)
         if restore_ref is not None:
             self._restore_work(restore_ref, work=work)
-        self.start()
-        self.run()
+        self._start_current_work()
+        self._run_current_work()
 
     def _allocate_work_output(self, work, epoch, size_bytes, *, alignment, deadline_ms):
         """Use the actual current work grant and observed outbound topology."""
