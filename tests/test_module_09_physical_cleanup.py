@@ -88,6 +88,47 @@ def test_failed_peer_close_keeps_original_pump_store_and_owner_for_retry():
             worker.close()
 
 
+@pytest.mark.parametrize('fail_cleanup', [False, True])
+def test_load_failure_closes_actual_acquired_peer_outside_control_lock(monkeypatch, fail_cleanup):
+    from demiflow.execution.seal import plan
+    worker, closed = executor()
+    worker._state = 'constructed'
+    stage = NS(stage_id='stage', occurrences=())
+    assignment = NS(action_id='action', plan_id='plan', plan_revision=0, sealed=object(), stages=(stage,),
+        capture_cohort=(), request_bindings=None, inputs=(), outputs=())
+    worker._services.programs = {}
+    worker._services.request_bindings = None
+    worker._services.with_source_snapshots = lambda snapshots: worker._services
+    physical = NS(plan_id='plan', plan_revision=0, stages=(stage,), sources=(), chunk_policies={})
+    monkeypatch.setattr(plan, 'load_sealed_dataflow', lambda *a, **k: (NS(), physical, {'programs': {}}))
+    monkeypatch.setattr(worker, '_validate_assignment', lambda value: None)
+    monkeypatch.setattr(worker, '_prepare_factories', lambda *a: None)
+    monkeypatch.setattr(worker, '_prepare_execution_slots', lambda *a: None)
+    primary = RuntimeError('transport setup failed after acquisition')
+    peer = Peer(worker, fail_first=fail_cleanup)
+    paths = []
+    def prepare(value):
+        worker._peer = peer
+        paths.append(worker._cache)
+        raise primary
+    monkeypatch.setattr(worker, '_prepare_transport', prepare)
+    try:
+        with pytest.raises(RuntimeError) as error:
+            worker.load(assignment)
+        assert error.value is primary and worker._peer is peer
+        if fail_cleanup:
+            assert 'load cleanup remains pending' in primary.__notes__[0]
+            assert worker._state == 'cleanup_failed' and paths[0].exists()
+            assert not worker._closed and closed == []
+            worker.close()
+        assert worker._closed and closed == ['store'] and not paths[0].exists()
+        assert not worker._work_start_thread.is_alive()
+        assert peer.release_thread is worker._work_start_thread
+    finally:
+        if not worker._closed:
+            worker.close()
+
+
 def test_failed_kernel_detach_is_not_bypassed_by_pool_close():
     worker, closed = executor()
     pool_calls, kernel_calls = [], []

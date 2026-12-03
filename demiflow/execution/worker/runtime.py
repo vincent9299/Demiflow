@@ -71,7 +71,7 @@ def _decode_v3_assignment(config):
     return decode_wire(raw, type_name="WorkerAssignment", bounds=bounds)
 
 
-def _build_v3_executor(config, *, control, peer_bind_host):
+def _build_v3_executor(config, *, control, peer_bind_host, retain_executor=None):
     """Assemble the unified v3 executor from a sealed launch payload (H027/B001/B002)."""
     from .dataflow_execution import DataflowWorkerExecutor
     assignment = _decode_v3_assignment(config)
@@ -115,6 +115,8 @@ def _build_v3_executor(config, *, control, peer_bind_host):
         mailbox = ControlMailbox(bounds=services.bounds, check_stop=services.check_stop)
     executor = DataflowWorkerExecutor(services=services, mailbox=mailbox)
     executor._owned_services_cache = Path(owned_cache) if owned_cache is not None else None
+    if retain_executor is not None:
+        retain_executor(executor)
     executor.load(assignment)
     return executor
 
@@ -155,6 +157,7 @@ class WorkerRuntime:
         self._draining = False
         self._v3_config = launch_spec.get("dataflow_v3")
         self._v3_executor = None
+        self._v3_load_failed = False
         # v3 workers never open the driver RunJournal database; limits and
         # the code pin come from the sealed launch payload and are mandatory
         # (no silent empty default — finite-resource premise I08 / code-pin).
@@ -249,9 +252,19 @@ class WorkerRuntime:
         raise ProtocolError("INVALID_SPEC", "unhandled worker command: " + str(kind))
 
     def _v3_ensure_executor(self):
+        if getattr(self, '_v3_load_failed', False):
+            raise DataflowError('FENCED', 'Original executor load failed; physical cleanup is required')
         if self._v3_executor is None:
-            self._v3_executor = _build_v3_executor(self._v3_config or {}, control=self._control,
-                                                   peer_bind_host=self._peer_bind_host)
+            def retain(executor):
+                # Publish the actual owner before any fallible load/cleanup.
+                # Later host close must still reach a partly loaded instance.
+                self._v3_executor = executor
+            try:
+                self._v3_executor = _build_v3_executor(self._v3_config or {}, control=self._control,
+                    peer_bind_host=self._peer_bind_host, retain_executor=retain)
+            except BaseException:
+                self._v3_load_failed = True
+                raise
         return self._v3_executor
 
     def _verify(self, ref):
