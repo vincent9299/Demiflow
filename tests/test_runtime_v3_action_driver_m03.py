@@ -1,5 +1,6 @@
 """Action ownership survives failures and one poll shares one bounded budget."""
 from collections import deque
+from contextlib import contextmanager
 from types import SimpleNamespace
 import time
 
@@ -13,13 +14,40 @@ from demiflow.execution.pipeline.local_kernel import local_execution
 from demiflow.execution.pipeline.run_context import RunContext
 
 
+@contextmanager
+def prepared(tmp_path, dataset, *, limits=None, options=None):
+    from demiflow.execution.pipeline.run_context import RunContext
+    from demiflow.execution.executors.dataflow_api import make_action_request
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
+    from demiflow.execution.action_driver.services import make_driver_services
+    from demiflow.planning.dataflow_policy import resolve_runtime_policy
+    from test_runtime_v3_real_seams import PreparationOnly
+    with pytest.raises(PreparationOnly):
+        with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 2,
+                'max_scratch_bytes': 64 * 1024**2, 'max_state_bytes': 1024**2,
+                'max_control_bytes': 1024**2, 'max_row_bytes': 4096, 'max_batch_bytes': 4096,
+                **(limits or {})}) as run:
+            request = make_action_request(dataset._executor, dataset._source, dataset._plan,
+                kind='take_all', arguments={'max_rows': 100, 'max_bytes': 1048576})
+            policy, bounds = resolve_runtime_policy({'fusion': False, 'max_active_workers': 8, **(options or {})},
+                run.limits, provider='local')
+            services = make_driver_services(request.action, policy=policy, bounds=bounds,
+                deployment=request.worker_host_ref.control)
+            execution = DataflowExecution(request, services=services)
+            try:
+                execution.prepare()
+                yield execution
+            finally:
+                execution.close()
+            raise PreparationOnly()
+
+
 def test_external_prepare_proves_original_domain_before_worker_start(tmp_path, monkeypatch):
     from dataclasses import asdict
     from demiflow.objects import LocalObjectStore
     from demiflow.execution.storage import owned_content
     from demiflow.execution.contracts.dataflow import ExternalContent
     from demiflow.execution.journal.run_journal import RunJournal
-    from test_checkpoint_work_window import prepared
     from test_module_15_external_challenge import external_reader
 
     root = tmp_path / 'external'
@@ -117,7 +145,6 @@ def test_source_custody_cleanup_attempts_independent_roots_and_retains_unknown_o
 
 def test_close_settles_original_driver_io_before_retiring_worker_binding(tmp_path, monkeypatch):
     from demiflow.execution.storage import staging
-    from test_checkpoint_work_window import prepared
 
     calls = []
     with prepared(tmp_path, data.range(1), options={'max_active_workers': 1}) as ex:
@@ -312,7 +339,7 @@ def test_driver_metadata_uses_original_sdk_observer_once_after_close(monkeypatch
     monkeypatch.setattr(services, 'resolve_action_runtime', lambda request: (policy, limits))
     if entry == 'prepare':
         execution.prepare = outcome
-        monkeypatch.setattr(services, 'admitted_worker_host', lambda request: None)
+        monkeypatch.setattr(services, 'admitted_worker_host', lambda request: SimpleNamespace(control=object()))
         monkeypatch.setattr(driver, 'make_driver_services', lambda *args, **kwargs: object())
         monkeypatch.setattr(driver, 'DataflowExecution', lambda *args, **kwargs: execution)
         invoke = lambda: driver.execute_action(request, policy=policy, bounds=limits)
@@ -1132,7 +1159,7 @@ def _whole_driver(stages, exchanges=()):
     execution._action = SimpleNamespace(action_id='action')
     execution._graph = SimpleNamespace(sources=())
     execution._node_metrics = {}
-    execution._control_residency = SimpleNamespace(reserve_retained=lambda value: None)
+    execution._control_residency = SimpleNamespace(reserve_retained=lambda value, **kwargs: None)
     execution._physical = SimpleNamespace(stages=tuple(stages), splits=(),
         exchanges=tuple(exchanges), plan_revision=1, chunk_policies={})
     execution._restore_image = None
@@ -2328,7 +2355,6 @@ def test_original_driver_source_saver_binds_live_w_and_keeps_same_store(tmp_path
 
 
 def test_builtin_source_registers_original_run_authority_without_object_controls(tmp_path):
-    from test_checkpoint_work_window import prepared
     with prepared(tmp_path, data.range(3), options={'max_active_workers': 1, 'worker_mode': 'thread'}) as ex:
         assert ex._graph.sources and not any('control_declaration_id' in node.kernel.configuration
                                              for node in ex._graph.nodes)
@@ -2410,7 +2436,6 @@ def test_source_recovery_checks_original_run_and_selected_prefix_in_owner_order(
 
 
 def test_original_run_recovery_refusal_precedes_any_worker_or_source_lease(tmp_path, monkeypatch):
-    from test_checkpoint_work_window import prepared
     calls = []
     def unresolved(context):
         calls.append(context)
@@ -2422,3 +2447,211 @@ def test_original_run_recovery_refusal_precedes_any_worker_or_source_lease(tmp_p
             ex.start()
         assert calls == [ex._action.context]
         assert not ex._endpoints and not ex.services.execution_shares._source_works
+
+
+def test_original_admitted_deployment_is_passed_explicitly_to_resource_assembly(tmp_path, monkeypatch):
+    from demiflow.execution.action_driver import services
+    admitted, assembled = [], []
+    authenticate, assemble = services.admitted_worker_host, services.driver_resources
+    primary = ValueError('stop after original preparation')
+    def authenticate_host(request):
+        host = authenticate(request)
+        admitted.append(host.control)
+        return host
+    def assemble_resources(action, policy, **kwargs):
+        assert kwargs['deployment'] is admitted[-1]
+        assembled.append(kwargs['deployment'])
+        return assemble(action, policy, **kwargs)
+    def stop(execution):
+        raise primary
+    monkeypatch.setattr(services, 'admitted_worker_host', authenticate_host)
+    monkeypatch.setattr(services, 'driver_resources', assemble_resources)
+    monkeypatch.setattr(driver.DataflowExecution, 'start', stop)
+    with pytest.raises(ValueError) as caught:
+        with RunContext.start(tmp_path / 'run'), local_execution():
+            data.range(1).take_all(max_rows=1, max_bytes=4096)
+    assert caught.value is primary
+    assert len(assembled) == 1 and all(value is assembled[0] for value in admitted)
+
+
+@pytest.mark.parametrize('checkpoint_due', [False, True])
+def test_pump_resolves_consumed_progress_and_cut_before_any_work_dispatch(monkeypatch, checkpoint_due):
+    from demiflow.execution.action_driver import chunk_domains
+    ex = driver.DataflowExecution.__new__(driver.DataflowExecution)
+    calls = []
+    ex._closed = ex._cancelled = ex._waiting_for_fit = ex._stopping = False
+    ex._started = True
+    ex._state, ex._pending_events, ex._confirmed_rows = 'running', 0, 0
+    ex._terminal = SimpleNamespace(drain_releases=lambda: calls.append('borrowers'))
+    ex._poll_completed_save = lambda: None
+    ex._check_stop = lambda: None
+    ex._renew_workers = lambda: calls.append('renew')
+    ex._poll_control = lambda deadline: (calls.append('poll') or 1, 0)
+    ex._retry_source_windows = lambda: calls.append('existing-source-credit')
+    ex._chunk_domains = {'original': {}}
+    ex._advance_chunk_frontier = lambda domain: calls.append('consumed-progress')
+    ex._checkpoint_progress = lambda: 3
+    ex._checkpoint_pending_work_count = lambda: 1
+    ex._checkpoint_at = time.monotonic()
+    ex._physical = SimpleNamespace(policy=object())
+    def due(**kwargs):
+        assert calls[-1] == 'consumed-progress' and kwargs['progress_rows'] == 3
+        calls.append('checkpoint-policy')
+        return checkpoint_due
+    ex._checkpoint = SimpleNamespace(should_checkpoint=due)
+    ex.request_checkpoint = lambda: calls.append('request-cut')
+    ex._advance_cut = lambda: calls.append('advance-cut')
+    ex._dispatch_pending_whole = lambda: calls.append('dispatch-whole')
+    monkeypatch.setattr(chunk_domains, 'dispatch_pending', lambda value: calls.append('dispatch-chunk'))
+    ex._pump_once(deadline_ms=1)
+    assert calls == ['borrowers', 'renew', 'poll', 'existing-source-credit',
+                     'consumed-progress', 'checkpoint-policy'] + (
+                         ['request-cut'] if checkpoint_due else []) + [
+                     'advance-cut', 'dispatch-whole', 'dispatch-chunk']
+
+
+@pytest.mark.parametrize('terminal_remains_open', [False, True])
+def test_deferred_cleanup_failure_cannot_skip_other_original_exit_owners(monkeypatch, terminal_remains_open):
+    import threading
+    from demiflow.execution.hosts import thread
+    calls, owners = [], []
+    class Deferred:
+        def __init__(self, *, target, args, **kwargs):
+            self.target, self.args = target, args
+        def start(self):
+            pass
+        def is_alive(self):
+            return True
+    monkeypatch.setattr(threading, 'Thread', Deferred)
+    monkeypatch.setattr(thread, 'live_thread_units', lambda provider: [object()])
+    ex = driver.DataflowExecution.__new__(driver.DataflowExecution)
+    ex._policy = SimpleNamespace(provider='local', worker_mode='thread')
+    ex._services = SimpleNamespace(resources=SimpleNamespace(provider=object()))
+    ex._action = SimpleNamespace(context=SimpleNamespace(
+        quarantine_worker=lambda owner, **kwargs: owners.append(owner)))
+    ex._scheduler = SimpleNamespace(physical_exit_confirmed=False)
+    terminal_error = OSError('original terminal mapping still open')
+    def terminal_close():
+        calls.append('terminal')
+        if calls.count('terminal') == 1 or terminal_remains_open:
+            raise terminal_error
+    ex._terminal = SimpleNamespace(close=terminal_close)
+    def drain():
+        calls.append('drain')
+        raise OSError('original worker drain needs reconciliation')
+    endpoint = SimpleNamespace(closed=lambda: False, drain=lambda **kwargs: drain(),
+        retire_transport_readers=lambda **kwargs: calls.append('transport'))
+    ex._endpoints = {'original': endpoint}
+    ex._endpoint_drain_order = lambda: (endpoint,)
+    def observe(value):
+        calls.append('observations')
+    ex._drain_worker_observations = observe
+    def scheduler_close(**kwargs):
+        calls.append('actual-exit')
+        ex._scheduler.physical_exit_confirmed = True
+    ex._scheduler.close = scheduler_close
+    ex._close_owned_handles = lambda **kwargs: calls.append('owned-handles')
+    assert ex._defer_live_thread_cleanup() is True
+    owner, = owners
+    if terminal_remains_open:
+        with pytest.raises(OSError) as caught:
+            owner.target(*owner.args)
+        assert caught.value is terminal_error and ex._deferred_cleanup_error is terminal_error
+    else:
+        owner.target(*owner.args)
+    assert calls == ['terminal', 'drain', 'observations', 'transport', 'actual-exit',
+                     'terminal', 'observations'] + ([] if terminal_remains_open else ['owned-handles'])
+    assert ex._endpoints['original'] is endpoint
+
+
+def test_completed_custody_cleanup_visits_all_roots_and_retains_failed_original_owner():
+    from test_runtime_v3_c import make
+    ex = driver.DataflowExecution.__new__(driver.DataflowExecution)
+    first, second = make('ArtifactRef'), make('ArtifactRef', digest='b' * 64, key='other')
+    calls = []
+    failure = OSError('original completion root is still owned')
+    def release(ref, *, owner):
+        assert owner == 'original-owner'
+        calls.append(ref)
+        if len(calls) == 1:
+            raise failure
+        return SimpleNamespace(present=None, charged_bytes=0)
+    ex._store = SimpleNamespace(release_closure=release)
+    completion = SimpleNamespace(chunk=None, sinks={'a': first, 'b': second})
+    item = dict(completion=completion, ref='original-inline', owner='original-owner', hold_released=False)
+    with pytest.raises(OSError) as caught:
+        ex._release_completion_custody(item)
+    assert caught.value is failure and calls == [first, second] and not item['hold_released']
+    ex._release_completion_custody(item)
+    assert calls == [first, second, first, second] and item['hold_released']
+
+
+def test_cleanup_control_errors_preserve_primary_without_skipping_received_siblings():
+    ex = driver.DataflowExecution.__new__(driver.DataflowExecution)
+    events = [SimpleNamespace(kind='progress', work_id=str(i)) for i in range(3)]
+    ex._polled_events, ex._control_residency = deque(events), None
+    calls = []
+    primary, additional = KeyboardInterrupt('original interrupted cleanup'), OSError('other original cleanup')
+    def validate(event):
+        calls.append(event.work_id)
+        if event is events[0]:
+            raise primary
+        if event is events[1]:
+            raise additional
+    ex._validate_event = validate
+    ex._handle_event = lambda event: calls.append('handled-' + event.work_id)
+    assert ex._settle_polled_controls() is primary
+    assert calls == ['0', '1', '2', 'handled-2']
+    assert any('other original cleanup' in note for note in primary.__notes__)
+    assert not ex._polled_events
+
+
+def test_capture_control_budget_refusal_precedes_any_checkpoint_record():
+    from demiflow.execution.action_driver.checkpoint_capture import CaptureRound
+    from demiflow.execution.action_driver.control_residency import DriverControlResidency, _RETAINED_FIELDS
+    from demiflow.execution.scheduler.control_budget import ControlBudget
+    from test_runtime_v3_c import make
+    ex = SimpleNamespace(_action=SimpleNamespace(action_id='action'), _polled_events=deque(),
+                         _restore_image=None)
+    for field in _RETAINED_FIELDS:
+        setattr(ex, field, {})
+    budget = ControlBudget(capacity_bytes=1 << 20, completion_bytes=1 << 18)
+    ex._control_residency = DriverControlResidency(ex, budget)
+    ex._freeze_capture_progress = lambda: pytest.fail('Capture began without control room')
+    work = make('PartitionWork')
+    owner = ('allocation', 'boot', 1)
+    # Other live control owners consume the original room. No persistence or
+    # physical owner is acquired merely because capture wants to make progress.
+    hold = budget.acquire(('other',), budget.capacities['control'] - budget.usage()['control'] - 1,
+                          lane='control')
+    assert hold is not None
+    with pytest.raises(DataflowError, match='original control owner'):
+        CaptureRound(ex, {work.work_id: work}, {work.work_id: owner})
+    hold.release()
+    ex._control_residency.close()
+    assert not any(budget.usage().values())
+
+
+def test_capture_and_storage_round_metadata_remains_charged_until_final_retirement():
+    from demiflow.execution.action_driver.checkpoint_storage import StoragePauseRound
+    from demiflow.execution.action_driver.control_residency import DriverControlResidency, _RETAINED_FIELDS
+    from demiflow.execution.scheduler.control_budget import ControlBudget
+    ex = SimpleNamespace(_action=SimpleNamespace(action_id='action'), _polled_events=deque())
+    for field in _RETAINED_FIELDS:
+        setattr(ex, field, {})
+    budget = ControlBudget(capacity_bytes=1 << 20, completion_bytes=1 << 18)
+    residency = DriverControlResidency(ex, budget)
+    before = residency.retained_bytes()
+    pause = StoragePauseRound.__new__(StoragePauseRound)
+    pause.generation = {'revision': 1, 'confirmed_commit_id': 'original'}
+    pause.pause_id, pause.bindings = 'pause', (('allocation', 'boot', 'work', 1, 1),)
+    pause.commands = {'allocation': {'kind': 'checkpoint_storage_pause', 'work_id': 'work'}}
+    pause.resume_commands = {'allocation': {'kind': 'checkpoint_storage_resume', 'work_id': 'work'}}
+    pause.sent = pause.resume_sent = pause.quiesced = pause.resumed = {'allocation'}
+    pause.result = {'removed': 1, 'blocked': 0}
+    residency.reserve_retained(pause.control_state())
+    ex._last_storage_pause = pause
+    assert residency.retained_bytes() > before
+    assert residency._retained.size >= residency._base + residency.retained_bytes()
+    residency.close()
+    assert ex._last_storage_pause is None and not any(budget.usage().values())

@@ -15,6 +15,11 @@ from ..contracts.recovery_contract import identity
 class StoragePauseRound:
     def __init__(self, execution, generation):
         self.execution = execution
+        control = getattr(execution, '_control_residency', None)
+        if control is not None:
+            # Original identity/command/receipt tables coexist through resume.
+            # Reserve their closed representation before recording the pause.
+            control.reserve_retained((generation, tuple(execution._scheduler.leases.values())), copies=12)
         self.generation = generation
         self.pause_id = identity(['checkpoint-storage-pause', execution._run_id(),
             execution._action.action_id, execution._attempt(), secrets.token_hex(16)])
@@ -46,6 +51,12 @@ class StoragePauseRound:
             execution._action.action_id, pause_id=self.pause_id, expected_revision=generation['revision'],
             confirmed_commit_id=generation['confirmed_commit_id'], bindings=self.bindings,
             bounds=execution._bounds)
+
+    def control_state(self):
+        """Keep original pause/resume commands and receipts on driver budget."""
+        return (self.generation, self.pause_id, self.bindings, self.commands,
+                self.sent, self.resume_sent, self.resume_commands,
+                self.quiesced, self.resumed, self.result)
 
     def abort(self, failure=None):
         from .dataflow import _retain_cleanup_error

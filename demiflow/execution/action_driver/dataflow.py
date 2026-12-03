@@ -83,9 +83,9 @@ def execute_action(request: ActionRequest, *, policy: RuntimePolicy, bounds: Bou
         capture.intercept(request, policy=policy, bounds=bounds)
     preparation_deadline = time.monotonic() + min(bounds.timeout_ms, policy.control_timeout_ms) / 1000
     from .services import admitted_worker_host
-    admitted_worker_host(request)
+    host = admitted_worker_host(request)
     configuration = request.action.context.execution
-    services = make_driver_services(request.action, policy=policy, bounds=bounds,
+    services = make_driver_services(request.action, policy=policy, bounds=bounds, deployment=host.control,
         exchange_shared_min_bytes=configuration.exchange_shared_min_bytes if configuration is not None else 1 << 20,
         deadline=preparation_deadline)
     execution = None
@@ -1863,7 +1863,7 @@ class DataflowExecution:
                 try:
                     self._drain_worker_observations(endpoint)
                 except BaseException as observation_error:
-                    error.add_note('Final observations also failed: ' + str(observation_error))
+                    _retain_cleanup_error(error, observation_error, 'Final observations also failed: ')
                 raise
             else:
                 self._drain_worker_observations(endpoint)
@@ -1958,7 +1958,6 @@ class DataflowExecution:
         deadline = time.monotonic() + deadline_ms / 1000.0
         events, replies = self._poll_control(deadline)
         self._retry_source_windows()
-        self._dispatch_pending_whole()
         for domain in self._chunk_domains:
             self._advance_chunk_frontier(domain)
         progress = self._checkpoint_progress()
@@ -1971,6 +1970,12 @@ class DataflowExecution:
                 policy=self._physical.policy):
             self.request_checkpoint()
         self._advance_cut()
+        # Resolve current progress and checkpoint pressure before authorizing
+        # any new work. Both dispatchers retain the original cut/stop gates.
+        self._dispatch_pending_whole()
+        if self._chunk_domains:
+            from .chunk_domains import dispatch_pending
+            dispatch_pending(self)
         if not events and not replies:
             pause = min(.002, deadline_ms / 1000)
             next_share_wakeup = getattr(self._services.journal_service, 'next_request_share_wakeup', None)
@@ -2235,12 +2240,12 @@ class DataflowExecution:
                 if (self._control_residency is not None
                         and (event.kind in EXECUTION_SHARE_EVENTS or event.kind not in JOURNAL_EVENT_KINDS)):
                     self._control_residency.finish_event(event)
-            except Exception as error:
+            except BaseException as error:
                 if (event.kind == 'work_released' and isinstance(error, DataflowError)
                         and error.code == 'CAPACITY_PENDING' and error.retryable):
                     self._polled_events.append(event)
-                elif first_error is None:
-                    first_error = error
+                else:
+                    first_error = _retain_cleanup_error(first_error, error)
         return first_error
 
     def _checkpoint_pending_work_count(self):
@@ -3010,10 +3015,16 @@ class DataflowExecution:
         # Inline completion is not a durable object. Only its actual final
         # sink roots were retained; peer bodies keep their original owner.
         roots = (ref,) if type(ref) is ArtifactRef else tuple(value.sinks.values())
+        failure = None
         for root in roots:
-            reply = store.release_closure(root, owner=item['owner'])
-            if reply.present is not None or reply.charged_bytes != 0:
-                raise DataflowError('UNKNOWN_EFFECT', 'Driver completion hold cleanup is not confirmed')
+            try:
+                reply = store.release_closure(root, owner=item['owner'])
+                if reply.present is not None or reply.charged_bytes != 0:
+                    raise DataflowError('UNKNOWN_EFFECT', 'Driver completion hold cleanup is not confirmed')
+            except BaseException as exc:
+                failure = _retain_cleanup_error(failure, exc, 'Completion root cleanup also failed: ')
+        if failure is not None:
+            raise failure
         item['hold_released'] = True
 
     def _release_completed_hold(self, item):
@@ -4173,7 +4184,7 @@ class DataflowExecution:
             from demiflow.execution.contracts.recovery_contract import RecoveryContractError
             isolated = RecoveryContractError('Native writer is isolated while draining; run lease is retained')
             if cleanup_error is not None:
-                isolated.add_note('Original cleanup: ' + str(cleanup_error))
+                _retain_cleanup_error(isolated, cleanup_error, 'Original cleanup: ')
             raise isolated
         self._close_owned_handles(physical_closed=physical_closed,
                                   cleanup_error=cleanup_error, deadline_ms=deadline_ms)
@@ -4252,30 +4263,45 @@ class DataflowExecution:
         def finish():
             try:
                 while not self._scheduler.physical_exit_confirmed:
+                    # One failed borrower/observation must not prevent the
+                    # other original endpoints and scheduler from reconciling
+                    # their actual exit. No work is started in this loop.
+                    operations = []
+                    if self._terminal is not None:
+                        operations.append(self._terminal.close)
+                    for endpoint in self._endpoint_drain_order():
+                        def drain(endpoint=endpoint):
+                            if not endpoint.closed():
+                                endpoint.drain(deadline_ms=250, progress=self._progress_cleanup_controls)
+                        operations.extend((drain,
+                            lambda endpoint=endpoint: self._drain_worker_observations(endpoint),
+                            lambda endpoint=endpoint: endpoint.retire_transport_readers(deadline_ms=250)))
+                    operations.append(lambda: self._scheduler.close(deadline_ms=250))
+                    for operation in operations:
+                        try:
+                            operation()
+                        except Exception:
+                            # Retry the same physical owner after its bounded
+                            # attempt. A timeout is never an exit receipt.
+                            pass
+                    if not self._scheduler.physical_exit_confirmed:
+                        time.sleep(.01)
+                # Physical worker exit alone does not prove that our own
+                # terminal mapping has closed. Keep the original owners if
+                # this last close fails, and let RunContext see the failure.
+                cleanup_error = None
+                operations = []
+                if self._terminal is not None:
+                    operations.append(self._terminal.close)
+                operations.extend(lambda endpoint=endpoint: self._drain_worker_observations(endpoint)
+                                  for endpoint in self._endpoints.values())
+                for operation in operations:
                     try:
-                        if self._terminal is not None:
-                            self._terminal.close()
-                        for endpoint in self._endpoint_drain_order():
-                            try:
-                                if not endpoint.closed():
-                                    endpoint.drain(deadline_ms=250, progress=self._progress_cleanup_controls)
-                                self._drain_worker_observations(endpoint)
-                                endpoint.retire_transport_readers(deadline_ms=250)
-                            except Exception:
-                                # Real borrower exit may occur after the first
-                                # deadline. Keep the same shell and pair proof.
-                                pass
-                        # Repeat reconciliation of the original ABANDON intent;
-                        # no replacement allocation or execution is admitted.
-                        self._scheduler.close(deadline_ms=250)
-                    except Exception:
-                        if not self._scheduler.physical_exit_confirmed:
-                            time.sleep(.01)
-                for endpoint in self._endpoints.values():
-                    try:
-                        self._drain_worker_observations(endpoint)
-                    except Exception:
-                        pass
+                        operation()
+                    except BaseException as exc:
+                        cleanup_error = _retain_cleanup_error(cleanup_error, exc)
+                if cleanup_error is not None:
+                    raise cleanup_error
                 self._close_owned_handles(physical_closed=True, deadline_ms=1000,
                                           wait_for_service=True)
             except BaseException as exc:

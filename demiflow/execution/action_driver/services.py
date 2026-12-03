@@ -99,7 +99,8 @@ def _domain_proof_callbacks(action, store, bounds, *, deadline):
 
 
 def make_driver_services(action: "RunAction", *, policy: RuntimePolicy, bounds: Bounds,
-                         exchange_shared_min_bytes: int = 1 << 20, deadline=None) -> DriverServices:
+                         deployment, exchange_shared_min_bytes: int = 1 << 20, deadline=None) -> DriverServices:
+    """Assemble original owners from the explicitly authenticated deployment."""
     from .dataflow import _retain_cleanup_error
     if not isinstance(policy, RuntimePolicy):
         raise DataflowError("INVALID_CONTRACT", "policy must be a RuntimePolicy")
@@ -126,7 +127,7 @@ def make_driver_services(action: "RunAction", *, policy: RuntimePolicy, bounds: 
             _, physical, _ = load_dataflow(run.directory, action.action_id, store=store, bounds=bounds)
             policy = replace(policy, worker_mode=physical.policy.worker_mode)
         resources, job_resources, job_gpu = driver_resources(action, policy,
-            deployment=run.worker_host.control, store=store, bounds=bounds, deadline=deadline)
+            deployment=deployment, store=store, bounds=bounds, deadline=deadline)
         binding = store_reclamation_binding(store, provider=resources.provider)
         binding_key = identity(['artifact-reclamation-binding-v1', store.store_id])
         original_binding = run.journal.source_binding(binding_key)

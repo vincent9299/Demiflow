@@ -53,7 +53,10 @@ class DriverControlResidency:
         return self.budget.acquire(('driver', self.action_id, self._serial), size, lane=lane)
 
     def retained_bytes(self):
-        return owned_control_memory(tuple(getattr(self.execution, field) for field in _RETAINED_FIELDS),
+        values = tuple(getattr(self.execution, field) for field in _RETAINED_FIELDS)
+        rounds = tuple(getattr(self.execution, field, None) for field in (
+            '_capture_round', '_storage_pause_round', '_last_storage_pause'))
+        return owned_control_memory((values, tuple(value.control_state() for value in rounds if value is not None)),
                                     maximum=self.budget.capacity_bytes, unique=True)
 
     def frame_admission(self, endpoint):
@@ -268,6 +271,10 @@ class DriverControlResidency:
                 setattr(self.execution, field, None)
             else:
                 getattr(self.execution, field).clear()
+        # Actual I/O and final metadata delivery were proved by the caller.
+        # Drop the local orchestration copies before releasing their charge.
+        for field in ('_capture_round', '_storage_pause_round', '_last_storage_pause'):
+            setattr(self.execution, field, None)
         self._received_values.clear()
         self._frame_consumers.clear()
         self._event_frames.clear()

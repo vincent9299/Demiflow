@@ -28,6 +28,15 @@ class CaptureRound:
     """Only volatile orchestration; 13/15 still own registration and publication."""
     def __init__(self, execution, works, owners, *, completed=None, residency=None, chunk_frontiers=None, final=False):
         self.execution = execution
+        control = getattr(execution, '_control_residency', None)
+        if control is not None:
+            # Each local unit can retain one request over the same original
+            # membership. Include both that worst-case membership product and
+            # the fixed routing/index containers before begin records a cut.
+            # Payloads received later still use the original event admission.
+            control.reserve_retained((works, owners, completed or {}, residency,
+                chunk_frontiers, getattr(execution._restore_image, 'completed_work', {})),
+                copies=16 + 2 * len(works))
         execution._freeze_capture_progress()
         self.chunk = chunk_frontiers is not None
         completed = completed or {}
@@ -83,6 +92,15 @@ class CaptureRound:
             self.groups[anchor] = tuple(members)
             for key in members:
                 self.anchor_by_work[key] = anchor
+
+    def control_state(self):
+        """Closed value projection of this driver's retained capture metadata."""
+        return (self.cut, tuple((key, value.capture_id, value.request)
+                    for key, value in self.registrations.items()),
+                self.captured, self.saved, self.released, self.boundary_digests,
+                self.completed, self.inline_completed, self.saver_requests,
+                self.completion_frontiers, self.sent, self.registered,
+                self.anchor_by_work, self.groups, self.work_order, self.downstream)
 
     def _register(self, anchor):
         """Freeze this unit only when its downstream boundary is available."""

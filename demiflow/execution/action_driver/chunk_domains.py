@@ -375,40 +375,6 @@ def advance(ex, domain_id):
         return
     _retire_confirmed_memory(ex, domain_id)
     _retire_confirmed_durable(ex, domain_id)
-    from demiflow.execution.contracts.dataflow import ReadyWork
-    # Feed the one bounded scheduler queue across domains. A blocked domain
-    # cannot hide another domain's head, and no local ready-min becomes a head.
-    for candidate_state in ex._chunk_domains.values():
-        for position, entry in sorted(candidate_state['ready'].items()):
-            if not entry['source_accepted']:
-                _source_accept(ex, entry)
-            work = entry['work']
-            stage = next(stage for stage in ex._physical.stages if stage.stage_id == work.stage_id)
-            try:
-                ex._scheduler.enqueue(ReadyWork(work=work, resident_bytes=max(
-                    stage.resident_bytes, stage.profile.requests['memory_bytes'])))
-            except DataflowError as error:
-                if error.code != 'CAPACITY_PENDING':
-                    raise
-                break
-    # Bound one control turn even when newly arrived completions make more work.
-    for _ in range(ex._bounds.max_pending_events):
-        if ex._cut is not None or ex._checkpoint_requested or ex._stopping:
-            break
-        frontiers = capture_frontiers(ex)
-        choice = ex._scheduler.choose(now_ms=ex._services.clock_ms(), chunk_frontiers=frontiers)
-        if choice.work is None:
-            break
-        ready, work = choice.work, choice.work.work
-        if work is None or work.chunk is None:
-            # Whole/source admission owns its complete memory cohort. Preserve
-            # the selected demand for that same pump path, never reinterpret it.
-            ex._scheduler.enqueue(ready)
-            break
-        from demiflow.execution.hosts.endpoints import _startup_deadline
-        if not dispatch_ready(ex, ready, frontiers=frontiers,
-                startup_deadline=_startup_deadline(ex._policy.control_timeout_ms)):
-            break
     progress = ex._terminal.publication_progress()
     if progress is not None:
         publication_state, _ = _publication_owner(ex, progress[0])
@@ -469,6 +435,46 @@ def advance(ex, domain_id):
         ex.request_checkpoint()
     # Retained output remains in W until the original ACK and actual body exit.
 
+
+def dispatch_pending(ex):
+    """Authorize ready chunks only after this turn's checkpoint decision."""
+    if (ex._cut is not None or ex._checkpoint_requested or ex._stopping
+            or ex._cancelled or ex._publication_future is not None):
+        return
+    from demiflow.execution.contracts.dataflow import ReadyWork
+    # Feed the one bounded scheduler queue across domains. A blocked domain
+    # cannot hide another domain's head, and no local ready-min becomes a head.
+    for candidate_state in ex._chunk_domains.values():
+        for position, entry in sorted(candidate_state['ready'].items()):
+            if not entry['source_accepted']:
+                _source_accept(ex, entry)
+            work = entry['work']
+            stage = next(stage for stage in ex._physical.stages if stage.stage_id == work.stage_id)
+            try:
+                ex._scheduler.enqueue(ReadyWork(work=work, resident_bytes=max(
+                    stage.resident_bytes, stage.profile.requests['memory_bytes'])))
+            except DataflowError as error:
+                if error.code != 'CAPACITY_PENDING':
+                    raise
+                break
+    # Bound one control turn even when newly arrived completions make more work.
+    for _ in range(ex._bounds.max_pending_events):
+        if ex._cut is not None or ex._checkpoint_requested or ex._stopping:
+            break
+        frontiers = capture_frontiers(ex)
+        choice = ex._scheduler.choose(now_ms=ex._services.clock_ms(), chunk_frontiers=frontiers)
+        if choice.work is None:
+            break
+        ready, work = choice.work, choice.work.work
+        if work is None or work.chunk is None:
+            # Whole/source admission owns its complete memory cohort. Preserve
+            # the selected demand for that same pump path, never reinterpret it.
+            ex._scheduler.enqueue(ready)
+            break
+        from demiflow.execution.hosts.endpoints import _startup_deadline
+        if not dispatch_ready(ex, ready, frontiers=frontiers,
+                startup_deadline=_startup_deadline(ex._policy.control_timeout_ms)):
+            break
 
 def next_phase(ex):
     """Select an existing sealed group with actual ready input; grant nothing."""
