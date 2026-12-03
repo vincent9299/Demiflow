@@ -103,7 +103,7 @@ def worker_env(tmp_path, *, rows=None, queue_depth=None):
             driver.journal_service.register_worker(lease, stage.occurrences, business_enabled=False, program_loading=True)
             transport = DirectTransport(driver)
             try:
-                host = next(host for host in driver.hosts if host.host_id == lease.host_id)
+                host = next(host for host in execution._services.hosts if host.host_id == lease.host_id)
                 services = make_runtime_services(assignment, transport=transport, cache=tmp_path / 'services-cache',
                                                  host_source_domains=host.source_domains)
             finally:

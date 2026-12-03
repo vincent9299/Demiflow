@@ -2684,6 +2684,8 @@ class WorkerGraphRunner:
             prefetched, release = staged['borrowed'], staged['release']
         borrowed = prefetched
         records = None
+        count = 0
+        admission_complete = False
         previous_input_hold = getattr(self, '_frame_input_hold_bytes', 0)
         try:
             if prefetched is not None and staged is None:
@@ -2752,7 +2754,19 @@ class WorkerGraphRunner:
                 self._consumed_deliveries[command['delivery_id']] = spec.channel_id
             self._remember_checkpoint_block(payload, output=False)
             self._receiver_admission.complete(command)
+            admission_complete = True
             release.admit(count)
+        except BaseException as primary:
+            if count and not admission_complete and (memory or consumed is None):
+                # A failed later callback does not erase the earlier actual
+                # handoffs. Report that prefix without granting admission or
+                # checkpoint success, once per failed block rather than once
+                # per row in the bounded control outbox.
+                try:
+                    release.progress(count)
+                except BaseException as progress:
+                    primary.add_note(f'Original consumed prefix notification remains pending: {progress!r}')
+            raise
         finally:
             try:
                 if records is not None:
