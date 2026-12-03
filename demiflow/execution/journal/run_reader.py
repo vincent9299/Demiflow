@@ -1291,11 +1291,23 @@ class _ReadonlyJournal:
                 yield reader.db
             self.check_read()
 
-    def _one(self, table, column='document', *, where='', args=(), maximum=MAX_DOCUMENT_BYTES):
+    def _one(self, table, column='document', *, where='', args=(), maximum=MAX_DOCUMENT_BYTES, bounds=None):
         # This helper is private; its fixed callers own all SQL identifiers.
         with self._connection() as db:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
                 return None
+            if bounds is not None:
+                from .recovery_read_budget import preflight, deadline_scope
+                from demiflow.execution.contracts.dataflow_errors import DataflowError
+                if not db.in_transaction:
+                    db.execute('BEGIN')
+                try:
+                    with deadline_scope(db, self.deadline):
+                        preflight(db, [('SELECT ' + column + ' AS value FROM ' + table + where, args)],
+                                  bounds=bounds, maximum=maximum, max_documents=1)
+                except DataflowError as exc:
+                    raise RunReadError(str(exc), code=('resource_limit' if exc.code == 'BUDGET_EXCEEDED'
+                        else 'invalid_request' if exc.code == 'INVALID_CONTRACT' else None)) from exc
             row = db.execute('SELECT ' + _json_column(column, maximum) + ' FROM ' + table + where + ' LIMIT 2', args).fetchall()
             if len(row) > 1:
                 raise RunReadError('Ambiguous native document')
@@ -1334,11 +1346,11 @@ class _ReadonlyJournal:
                 db.execute('BEGIN')
             return state_refs(db, action_id, commit_id)
 
-    def recovery_identity(self):
-        return self._one('runtime_identity')
+    def recovery_identity(self, *, bounds=None):
+        return self._one('runtime_identity', bounds=bounds)
 
-    def source_binding(self, action_id):
-        return self._one('runtime_sources', where=' WHERE action_id=?', args=(action_id,))
+    def source_binding(self, action_id, *, bounds=None):
+        return self._one('runtime_sources', where=' WHERE action_id=?', args=(action_id,), bounds=bounds)
 
     def execution_status(self):
         with self._connection() as db:
@@ -1827,12 +1839,17 @@ def read_runtime_owner(journal):
 
 
 def require_gc_resource_cleanup(journal):
-    """Require confirmation of the original physical resource allocations."""
+    """Delegate the original resource gate inside this same read snapshot."""
     from demiflow.execution.contracts.errors import UnprovenGC
+    from demiflow.resources.contracts import ResourceError
+    from demiflow.execution.hosts.run_state import RunResourceState
     with journal._connection() as db:
-        if db.execute("SELECT 1 FROM sqlite_master WHERE name='resource_allocations'").fetchone():
-            if db.execute("SELECT 1 FROM resource_allocations WHERE cleanup!='CONFIRMED' LIMIT 1").fetchone():
-                raise UnprovenGC('Original resource cleanup is not confirmed for every allocation')
+        if not db.in_transaction:
+            db.execute('BEGIN')
+        try:
+            RunResourceState.require_gc_resource_cleanup(db)
+        except ResourceError as error:
+            raise UnprovenGC('Original resource cleanup is unproven: ' + str(error)) from error
 
 
 def gc_root_documents(journal, *, max_document_bytes, bounds):

@@ -22,6 +22,12 @@ def inputs(*, failure=None, completion='complete', observer=True):
         _failure=failure, _state='succeeded' if failure is None else 'cancelled',
         _terminal_result=Value(completion=completion), _confirmed_rows=3,
         retire_control_observations=lambda: retired.append(True))
+    execution.execution_metadata=lambda:dict(action_id='action-1',dag_id='dag',plan_id='plan',
+        state=execution._state,status=('cancelled' if isinstance(failure,asyncio.CancelledError) else 'failed')
+            if failure is not None else 'closed_early' if completion=='terminal_satisfied' else 'complete',
+        confirmed_rows=3,completion=completion,failure_type=None if failure is None else
+            type(failure).__module__+'.'+type(failure).__qualname__,diagnostics_availability='disabled')
+    execution.flush_observations=lambda:None
     return request, execution, retired
 
 
@@ -78,7 +84,7 @@ def test_force_cannot_wait_for_or_refund_blocked_original_exporter(tmp_path, mon
         action_id='action-1', occurrences=('node',), probabilities=(('callback_timing', 1.),))
     owner = DriverDiagnostics(telemetry, hold)
     request, execution, retired = inputs()
-    execution._driver_diagnostics = owner
+    execution.flush_observations = owner.request_flush
     try:
         assert telemetry.submit_samples(action_id='action-1', allocation_id='allocation',
             boot_id='boot', work_id='work', assignment_epoch=1,

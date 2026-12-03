@@ -641,7 +641,11 @@ def committed_graph_metrics(graph, physical, image, store, *, bounds, live_rows=
         if ref is None:
             continue
         from demiflow.execution.storage.reading import read_json_artifact
-        frontier = read_json_artifact(store, ref, max_bytes=bounds.max_state_bytes)
+        from demiflow.execution.contracts.control_memory import owned_control_memory
+        retained = owned_control_memory((graph, physical, image, owners, wanted, result, live_rows),
+                                        maximum=bounds.max_resident_bytes, unique=True)
+        frontier = read_json_artifact(store, ref, max_bytes=bounds.max_state_bytes,
+                                     bounds=bounds, retained=retained)
         if frontier.get('schema') not in ('demiflow.worker-frontier.v3', 'demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6'):
             raise DataflowError('CORRUPT_ARTIFACT', 'graph contribution has an unknown frontier')
         if frontier['schema'] in ('demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6'):
@@ -671,9 +675,7 @@ def record_execution_metadata(request, execution, *, initialize: bool = False,
         raise TypeError('Metadata initialization and force flags must be bool')
     try:
         if force:
-            diagnostics = getattr(execution, '_driver_diagnostics', None)
-            if diagnostics is not None:
-                diagnostics.request_flush()
+            execution.flush_observations()
         return _record_execution_metadata(request, execution)
     finally:
         if not initialize:
@@ -686,37 +688,31 @@ def _record_execution_metadata(request, execution):
     """Retain the SDK result identity and original completion, without a report ledger."""
     if request.observe is None:
         return
-    graph, physical = execution._graph, execution._physical
-    failure = getattr(execution, '_failure', None)
-    if failure is not None:
-        import asyncio
-        status = 'cancelled' if isinstance(failure, asyncio.CancelledError) else 'failed'
-    elif execution._state == 'succeeded':
-        result = execution._terminal_result
-        status = 'closed_early' if result is not None and result.completion == 'terminal_satisfied' else 'complete'
-    else:
-        status = execution._state
-    diagnostics = {'state': execution._state, 'status': status, 'engine': 'dataflow_v3',
-        'dag_id': graph.dag_id if graph is not None else None,
-        'plan_id': physical.plan_id if physical is not None else None,
-        'action_id': request.action.action_id}
-    if failure is not None:
-        diagnostics['failure_type'] = type(failure).__module__ + '.' + type(failure).__qualname__
+    original = execution.execution_metadata()
+    if original['action_id'] != request.action.action_id:
+        raise DataflowError('FENCED', 'Execution metadata belongs to another original action')
+    diagnostics = {key:original[key] for key in ('state','status','dag_id','plan_id','action_id')}
+    diagnostics['engine'] = 'dataflow_v3'
+    if original['failure_type'] is not None:
+        diagnostics['failure_type'] = original['failure_type']
     return dict(source_name=type(request.source).__name__, stages=(),
-        rows_output=execution._confirmed_rows, diagnostics=diagnostics, run_ref=request.action.context.ref)
+        rows_output=original['confirmed_rows'], diagnostics=diagnostics, run_ref=request.action.context.ref)
 
 
-def observe_stream_progress(execution, stats):
-    """Project actual node observations and return their current progress total."""
+def observe_stream_progress(execution, stats, *, labels):
+    """Consume one borrowed 03 snapshot and explicitly supplied sealed labels.
+
+    The caller obtains labels through observation_labels and owns their original
+    control hold. None denotes absent labels; missing metric bases remain
+    unknown. Callback exceptions and final observation retirement stay with
+    the original caller.
+    """
     from demiflow.execution.journal.dataflow_operator_observations import stream_observations
-    stream_observations(execution, stats)
-    total = 0
-    for node in execution._graph.nodes:
-        counters = [value for (occ, _), value in execution._node_metrics.items()
-                    if occ == node.occurrence_id]
-        if not counters:
-            continue
-        rows_in = sum(value['rows_input'] for value in counters if value['rows_input'] is not None)
-        rows_out = sum(value['rows_output'] for value in counters)
-        total += rows_in + rows_out
-    return total - getattr(execution, '_restored_metric_output_baseline', 0)
+    with execution.observation_snapshot(labels=labels) as snapshot:
+        stream_observations(snapshot, stats)
+        total = 0
+        for node in snapshot['graph'].nodes:
+            for (occurrence, _), value in snapshot['node_metrics'].items():
+                if occurrence == node.occurrence_id:
+                    total += (value['rows_input'] or 0) + value['rows_output']
+        return total - snapshot['restored_metric_output_baseline']

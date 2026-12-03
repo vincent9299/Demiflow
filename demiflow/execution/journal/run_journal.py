@@ -309,6 +309,8 @@ class RunJournal:
                                  ('material_store_id', 'TEXT'), ('material_digest', 'TEXT')):
             if name not in columns:
                 db.execute('ALTER TABLE runtime_artifacts ADD COLUMN ' + name + ' ' + definition)
+        from .owned_content_facts import migrate as migrate_owned_content
+        migrate_owned_content(db)
         from demiflow.execution.journal.recovery_generations import migrate
         migrate(db)
         from demiflow.execution.journal.artifact_closures import migrate as migrate_closures
@@ -889,6 +891,8 @@ class RunJournal:
                 if db.execute('SELECT 1 FROM action_events LIMIT 1').fetchone():
                     raise RecoveryContractError('Historical execution requires read-only migration')
                 db.execute('INSERT INTO runtime_identity VALUES (1,?)', (raw,))
+                from .child_process_facts import initialize as initialize_child_inventory
+                initialize_child_inventory(db, configuration['run_id'])
             state = json.loads(db.execute('SELECT document FROM execution_state').fetchone()[0])
             attempt = state['attempt']
             previous_owner = db.execute('SELECT attempt,fence FROM runtime_owner').fetchone()
@@ -933,6 +937,38 @@ class RunJournal:
                 precheck(db=db)  # Original in-process grant check; no external operation.
             self._check_execution_owner(db, fence, readonly=True)
             yield db
+
+    def check_execution_owner(self, fence):
+        """Check the original owner in a read snapshot without publishing."""
+        with self._execution_read(fence):
+            pass
+
+    def optional_material_index_capacity(self, fence):
+        """Read the fixed protected index reservation; never create or grow it."""
+        from demiflow.execution.storage.optional_index import INDEX_NAME
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        with self._execution_read(fence) as db:
+            row = db.execute('SELECT bytes,protected FROM runtime_artifacts WHERE path=?',
+                             (INDEX_NAME,)).fetchone()
+            if row is None:
+                return None
+            if row[1] != 1 or type(row[0]) is not int or not 65536 < row[0] < 2**63:
+                raise DataflowError('FENCED', 'Optional material index lost its finite protected reservation')
+            return row[0]
+
+    def validate_checkpoint_publication(self, fence, *, action_id, cut_key, bounds):
+        """Check an existing open cut; each later staging write rechecks it."""
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        with self._execution_read(fence) as db:
+            root, _ = self._checkpoint_root(db, fence, cut_key, bounds, open_only=True)
+            if root['action_id'] != action_id:
+                raise DataflowError('FENCED', 'Checkpoint publication belongs to another action')
+
+    def require_checkpoint_gc_ready(self, fence, *, action_id, pause_id, bounds, staging=False):
+        """Read the original pause proof under the caller's publication/root lease."""
+        from .checkpoint_gc import require_ready
+        with self._execution_read(fence) as db:
+            require_ready(db, fence, action_id, pause_id, bounds, staging=staging)
 
     def _check_execution_owner(self, db, fence, *, readonly=False):
         from demiflow.execution.contracts.recovery_contract import RecoveryContractError
@@ -1326,8 +1362,9 @@ class RunJournal:
     def release_materialized_closure_owner(self, ref, *, owner, retain_operation_id):
         """Retire one original driver handle's closure after execution has ended.
 
-        The exact retained root and operation are the capability. This path has
-        no worker RPC, publication, storage refund or physical deletion power.
+        The original relation issues a bounded local capability for that closure
+        and its proved dependencies. Only 14 verifies and removes physical bodies;
+        the three original transactions recheck the same capability and holds.
         """
         from dataclasses import asdict
         from demiflow.execution.contracts.dataflow_errors import DataflowError
@@ -1338,6 +1375,8 @@ class RunJournal:
         root = document(asdict(ref)).decode()
         release = identity(['materialized-closure-release-v1', retain_operation_id, owner, asdict(ref)])
         from .artifact_closures import retire_owner, drain
+        from .materialized_release import issue
+        deadline = min(time.monotonic() + 5, self._maintenance_deadline or float('inf'))
         with self._transaction() as db:
             row = db.execute('SELECT root_document,worker_origin,status,release_operation_id,'
                 'pending_commit_id,recovery_role FROM runtime_artifact_closures '
@@ -1349,7 +1388,8 @@ class RunJournal:
             if row[2] not in ('complete', 'releasing', 'released'):
                 raise DataflowError('UNKNOWN_EFFECT', 'Incomplete materialized closure remains held')
             retire_owner(db, retain_operation_id, release)
-        drain(self)
+            authority = issue(self, db, retain_operation_id, deadline=deadline)
+        drain(self, deadline=deadline, materialized_release=authority)
 
     def artifact_owners(self, ref, *, limit, cursor=None):
         """Bounded keyset page of pins for one ref; a failed page raises, never empty."""
@@ -1700,23 +1740,28 @@ class RunJournal:
             target_identity=target_identity, provider=provider, store_identity=store_identity,
             host_id=host_id, bounds=bounds)
 
-    def record_request_sender(self, fence, binding, *, provider_uid=None):
+    def request_child_process_page(self, fence, *, allocation_id, after=None, limit=32, bounds):
+        """Read a complete-count, revision-bound page of original child members."""
+        from .child_process_facts import page
+        return page(self, fence, allocation_id=allocation_id, after=after, limit=limit, bounds=bounds)
+
+    def record_request_sender(self, fence, binding, *, bounds, provider_uid=None):
         """Record one authenticated physical sender before its first share grant.
 
         Repeated logical works retain the same allocation birth. The original
         resource row and its run coverage count change in one fenced transaction.
         """
         from .request_sender_history import record_admission
-        record_admission(self, fence, binding, provider_uid=provider_uid)
+        record_admission(self, fence, binding, provider_uid=provider_uid, bounds=bounds)
 
-    def request_senders_exited(self, *, run_id, prior_attempt):
+    def request_senders_exited(self, *, run_id, prior_attempt, bounds):
         """Verify every admitted earlier sender against original physical exit facts.
 
         Missing or legacy coverage never grants permission. This does not prove
         a paid response or checkpoint; their original authorities still decide.
         """
         from .request_sender_history import prior_senders_exited
-        return prior_senders_exited(self, run_id=run_id, prior_attempt=prior_attempt)
+        return prior_senders_exited(self, run_id=run_id, prior_attempt=prior_attempt, bounds=bounds)
 
     def bind_source(self, fence, action_id, binding):
         from demiflow.execution.contracts.recovery_contract import document, RecoveryContractError
@@ -1979,13 +2024,15 @@ class RunJournal:
                 db.execute("UPDATE runtime_reservations SET amount=amount+? WHERE name='artifact_staging_bytes' AND reservation_id=?", (remaining, target))
             db.execute("UPDATE runtime_reservations SET amount=0 WHERE name='artifact_staging_bytes' AND reservation_id=?", (cut_key,))
 
-    def retire_checkpoint_storage(self, fence, *, cut_key, bounds, contributions=None):
+    def retire_checkpoint_storage(self, fence, *, cut_key, bounds, contributions=None, gap_receipts=None):
         """Retire a closed candidate after authenticated saver-end contributions.
 
         13 supplies authenticated contributions after the actual persistence
         call and temporary I/O exit, or verifies original natural completion
         that won the race before capture. A resident saver thread may stay alive.
-        This method rechecks registered owners
+        Material-only gap_receipts map original capture IDs to 13-authenticated
+        checkpoint_gap_saved events, never synthetic business contributions.
+        This method rechecks registered owners, exact selected ranges
         and original storage/commit facts; empty staging alone is never that ACK.
         Missing or failed saves retain their immutable purposes and unknown holds.
         """
@@ -2000,20 +2047,37 @@ class RunJournal:
             if not closed:
                 return False
             closed_key = checkpoint_closed_key(root['action_id'], root['cut_id'])
+            from .recovery_read_budget import preflight
+            preflight(db, [('SELECT document AS value FROM runtime_sources WHERE checkpoint_cut_key=? AND action_id NOT IN (?,?)',
+                           (cut_key, cut_key, closed_key))], bounds=bounds, maximum=bounds.max_control_bytes,
+                      max_documents=bounds.max_pending_events)
             rows = db.execute('SELECT action_id,document FROM runtime_sources WHERE checkpoint_cut_key=? AND action_id NOT IN (?,?)',
                               (cut_key, cut_key, closed_key)).fetchall()
             if contributions is None:
                 contributions = {}
             if not isinstance(contributions, Mapping) or len(contributions) > bounds.max_pending_events:
                 raise DataflowError('INVALID_CONTRACT', 'Saver completion requires a bounded capture mapping')
-            if set(contributions) != {key for key, _ in rows}:
+            gap_receipts = {} if gap_receipts is None else gap_receipts
+            if not isinstance(gap_receipts, Mapping) or len(gap_receipts) > bounds.max_pending_events:
+                raise DataflowError('INVALID_CONTRACT', 'Gap receipts require a bounded original capture mapping')
+            if set(contributions) & set(gap_receipts):
+                raise DataflowError('FENCED', 'Capture cannot be both business and material-only')
+            if set(contributions) | set(gap_receipts) != {key for key, _ in rows}:
                 return False
             units = {unit['unit_id']: unit for unit in root['logical_units']}
             remaining = bounds.max_control_bytes
             for key, raw in rows:
                 capture = decode_checkpoint_capture_binding(raw.encode(), bounds=bounds)
-                if capture['role'] != 'business':
-                    return False  # Material-only gap closure requires its original future saved-gap proof.
+                if capture['role'] == 'material_only':
+                    if key not in gap_receipts:
+                        return False
+                    from .checkpoint_gap_receipts import validate_saved
+                    remaining -= validate_saved(root, capture, key, gap_receipts[key], bounds=bounds)
+                    if remaining < 0:
+                        raise DataflowError('BUDGET_EXCEEDED', 'Saver-ended receipts exceed original control envelope')
+                    continue
+                if key not in contributions:
+                    return False
                 receipts = contributions[key]
                 if type(receipts) is not tuple:
                     raise DataflowError('INVALID_CONTRACT', 'Saver contributions require an immutable tuple')
@@ -2161,12 +2225,15 @@ class RunJournal:
         from demiflow.execution.journal.recovery_generations import advance
         return advance(self, fence, action_id, expected_previous, confirmed_commit_id)
 
-    def recovery_generation(self, action_id):
+    def recovery_generation(self, action_id, *, bounds=None, deadline=None):
         """Read the current original generation without interpreting artifact bytes."""
         from demiflow.execution.journal.recovery_generations import current
+        from .recovery_read_budget import check_deadline, deadline_scope
+        check_deadline(deadline)
         with self._connection() as db:
-            db.execute('BEGIN')
-            return current(db, action_id)
+            with deadline_scope(db, deadline):
+                db.execute('BEGIN')
+                return current(db, action_id, bounds=bounds, deadline=deadline)
 
     def recovery_state_refs(self, action_id, commit_id):
         """Return original native state refs still required by successful generations."""
@@ -2174,6 +2241,12 @@ class RunJournal:
         with self._connection() as db:
             db.execute('BEGIN')
             return state_refs(db, action_id, commit_id)
+
+    def native_recovery_commit_page(self, fence, action_id, *, after_sequence, bounds, deadline):
+        """Read the next whole original fact inside the caller's remaining budget."""
+        from .commit_pages import native_recovery_commit_page
+        return native_recovery_commit_page(self, fence, action_id, after_sequence=after_sequence,
+                                           bounds=bounds, deadline=deadline)
 
     def execution_commit(self, commit_id):
         with self._connection() as db:
@@ -2255,8 +2328,10 @@ class RunJournal:
             if pending:
                 with self.execution_guard(fence) as db:
                     for path in pending:
-                        row = db.execute('SELECT protected,reference_commit_id FROM runtime_artifacts WHERE path=?',
+                        row = db.execute('SELECT protected,reference_commit_id,external_reclamation IS NOT NULL FROM runtime_artifacts WHERE path=?',
                                          (path,)).fetchone()
+                        if row is not None and row[2]:
+                            raise RecoveryContractError('Artifact has an original pending physical reclamation')
                         if row is None or row[0]:
                             continue
                         if row[1] not in (None, commit_id):
@@ -2269,6 +2344,9 @@ class RunJournal:
                 if row is not None and row[1] == raw:
                     return False
                 raise RecoveryContractError('Commit cannot be prepared in its current state')
+            if db.execute('SELECT 1 FROM runtime_artifacts WHERE reference_commit_id=? '
+                          'AND external_reclamation IS NOT NULL LIMIT 1', (commit_id,)).fetchone():
+                raise RecoveryContractError('Prepared artifact has an original pending physical reclamation')
             db.execute('UPDATE runtime_artifacts SET protected=1 WHERE reference_commit_id=?', (commit_id,))
             db.execute("UPDATE runtime_commits SET status='prepared',prepared=?,publication_dispatches='[]' WHERE commit_id=?", (raw, commit_id))
         # Only this caller performed the transition. Ordinary callbacks still
@@ -2913,8 +2991,11 @@ class RunJournal:
                 allocations.append((str(relative) + '.staging', None))
             delta = 0
             for name, owner in allocations:
-                previous = db.execute('SELECT commit_id,bytes,checkpoint_cut_key FROM runtime_artifacts WHERE path=?', (name,)).fetchone()
+                previous = db.execute('SELECT commit_id,bytes,checkpoint_cut_key,external_reclamation IS NOT NULL '
+                                      'FROM runtime_artifacts WHERE path=?', (name,)).fetchone()
                 if previous is not None:
+                    if previous[3]:
+                        raise RecoveryContractError('Artifact has an original pending physical reclamation')
                     if previous[0] != owner:
                         raise RecoveryContractError('Artifact owner differs')
                     if (cut_key is not None or previous[2] is not None) and previous[1] != size:
@@ -2946,9 +3027,12 @@ class RunJournal:
             raise RecoveryContractError('Invalid artifact byte reservation')
         with self.execution_guard(fence) as db:
             for name in (path, path + '.staging') if atomic else (path,):
-                original = db.execute('SELECT bytes,checkpoint_cut_key FROM runtime_artifacts WHERE path=?', (name,)).fetchone()
+                original = db.execute('SELECT bytes,checkpoint_cut_key,external_reclamation IS NOT NULL '
+                                      'FROM runtime_artifacts WHERE path=?', (name,)).fetchone()
                 if original is None:
                     raise RecoveryContractError('Artifact byte reservation has no registered owner')
+                if original[2]:
+                    raise RecoveryContractError('Artifact has an original pending physical reclamation')
                 if original[1] is not None and original[0] != size:
                     raise RecoveryContractError('Checkpoint immutable artifact cannot change its original reservation')
                 db.execute('UPDATE runtime_artifacts SET bytes=? WHERE path=?', (size, name))
@@ -3142,9 +3226,9 @@ class RunJournal:
         name = self._owned_content_fact(ref, fact)
         with self.execution_guard(fence) as db:
             self._artifact_path(db, name)
-            row = db.execute('SELECT bytes,material_store_id,material_digest FROM runtime_artifacts WHERE path=?',
+            row = db.execute('SELECT bytes,material_store_id,material_digest,external_reclamation IS NOT NULL FROM runtime_artifacts WHERE path=?',
                              (name,)).fetchone()
-            if row is None or row[0] != fact['bytes'] or row[1:] not in (
+            if row is None or row[3] or row[0] != fact['bytes'] or row[1:3] not in (
                     (None, None), (ref.store_id, ref.digest)):
                 raise DataflowError('FENCED', 'Owned material lacks its original file registration')
             self._require_artifact_not_reclaiming(db, ref.store_id, ref.digest)
@@ -3153,6 +3237,55 @@ class RunJournal:
                 raise DataflowError('FENCED', 'Owned material descriptor has no original storage charge')
             db.execute('UPDATE runtime_artifacts SET material_store_id=?,material_digest=? WHERE path=?',
                        (ref.store_id, ref.digest, name))
+
+    def register_engine_owned_content(self, fence, *, action_id, resource, reference,
+                                      fact, content_identity, artifact_store_id, bounds):
+        """Bind a typed run-owned body to its original charged private file.
+
+        14 must retain the actual full-content/namespace observation through
+        this original short transaction. A URI, proposed root or retention
+        label is insufficient. Existing descriptor registrations remain intact.
+        """
+        from .owned_content_facts import register
+        return register(self, fence, action_id=action_id, resource=resource,
+            reference=reference, fact=fact, content_identity=content_identity,
+            artifact_store_id=artifact_store_id, bounds=bounds)
+
+    def engine_owned_content_binding(self, reference, *, bounds):
+        """Read the bounded original run-owned file binding without file I/O.
+
+        The reference must exactly match the registered immutable content and
+        root. A pending original reclamation cannot be borrowed as live data.
+        """
+        from .owned_content_facts import binding
+        return binding(self, reference, bounds=bounds)
+
+    def engine_owned_reclamation_status(self, reference, *, retiring_closure, bounds):
+        """Read the original body intent or exact former closure deletion receipt."""
+        from .owned_content_facts import reclamation_status
+        return reclamation_status(self, reference, retiring_closure=retiring_closure, bounds=bounds)
+
+    def prepare_engine_owned_reclamation(self, fence, reference, *, retiring_closure, bounds, materialized_release=None):
+        """Reserve only the verified original last-held body for physical cleanup."""
+        from .owned_content_facts import prepare_reclamation
+        return prepare_reclamation(self, fence, reference, retiring_closure=retiring_closure, bounds=bounds, materialized_release=materialized_release)
+
+    def confirm_engine_owned_quarantine(self, fence, reference, *, operation_id, retiring_closure, bounds, materialized_release=None):
+        """Persist 14's exact quarantine before unlink, in a short original transaction."""
+        from .owned_content_facts import confirm_quarantine
+        return confirm_quarantine(self, fence, reference, operation_id=operation_id,
+                                  retiring_closure=retiring_closure, bounds=bounds, materialized_release=materialized_release)
+
+    def finish_engine_owned_reclamation(self, fence, reference, *, operation_id, retiring_closure, bounds, materialized_release=None):
+        """Settle the original physical charge after 14 proves the durable deletion."""
+        from .owned_content_facts import finish_reclamation
+        return finish_reclamation(self, fence, reference, operation_id=operation_id,
+                                  retiring_closure=retiring_closure, bounds=bounds, materialized_release=materialized_release)
+
+    def engine_owned_reclamation_page(self, *, after=None, limit=32, bounds):
+        """Read a bounded page of pending original body reclamations for recovery."""
+        from .owned_content_facts import reclamation_page
+        return reclamation_page(self, after=after, limit=limit, bounds=bounds)
 
     def inspect_owned_content(self, ref, *, fact):
         """Resolve only the authenticated registration; this grants no retention."""
@@ -3172,22 +3305,38 @@ class RunJournal:
         document. The publication lease prevents an owner switch during unlink.
         """
         from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+        from demiflow.execution.seal.sealed_plans import sealed_read_bounds
+        from .owned_content_facts import orphan_reference
+        bounds = sealed_read_bounds()
+        from .artifact_closures import drain
+        deadline = self._maintenance_deadline or time.monotonic() + bounds.timeout_ms / 1000
+        drain(self, fence=fence, deadline=deadline)
         after, removed = '', 0
         while True:
             self._check_maintenance_deadline()
             with self._connection() as db:
                 rows = db.execute("SELECT path FROM runtime_artifacts AS a WHERE protected=0 AND path>? AND NOT EXISTS (SELECT 1 FROM runtime_commits AS c WHERE c.commit_id=a.commit_id AND c.prepared IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM artifact_owner o WHERE o.store_id=a.material_store_id AND o.digest=a.material_digest) ORDER BY path LIMIT 64", (after,)).fetchall()
-                paths = [(name, self._artifact_path(db, name)) for (name,) in rows]
+                paths = [(name, self._artifact_path(db, name), orphan_reference(db, name, bounds)) for (name,) in rows]
             if not paths:
                 self._check_maintenance_deadline()
                 return removed
+            for _, _, owned in paths:
+                if owned is not None:
+                    from demiflow.execution.storage.owned_content import reclaim_engine_owned_content
+                    deadline = self._maintenance_deadline
+                    if deadline is None:
+                        deadline = time.monotonic() + bounds.timeout_ms / 1000
+                    removed += int(bool(reclaim_engine_owned_content(self, fence, owned[0],
+                                       retiring_closure=owned[1], deadline=deadline)))
+            ordinary = [(name, path) for name, path, owned in paths if owned is None]
             with self.publication_guard(fence):
-                for name, path in paths:
+                for name, path in ordinary:
                     self._check_maintenance_deadline()
                     from demiflow.execution.storage.gc import unlink_unprotected_artifact
                     removed += unlink_unprotected_artifact(path)
                 with self.execution_guard(fence) as db:
-                    db.executemany('DELETE FROM runtime_artifacts WHERE path=? AND protected=0', rows)
+                    db.executemany('DELETE FROM runtime_artifacts WHERE path=? AND protected=0 '
+                                   'AND external_identity IS NULL', [(name,) for name, _ in ordinary])
             after = rows[-1][0]
 
     def finish_execution(self, fence, status):

@@ -131,9 +131,9 @@ def _normalize_external(facts, bounds, maximum):
     for fact in facts:
         if (not isinstance(fact, Mapping) or set(fact) != {'reference', 'physical_version', 'role'}
                 or fact['role'] != 'material' or type(fact['reference']) is not ExternalContent
-                or fact['reference'].provider != 'local_sha256_v1'
-                or fact['reference'].retention != 'provider_persistent'):
-            raise DataflowError('FENCED', 'External closure lacks its original persistent provider observation')
+                or (fact['reference'].provider, fact['reference'].retention) not in (
+                    ('local_sha256_v1', 'provider_persistent'), ('run_owned_sha256_v1', 'engine_owned'))):
+            raise DataflowError('FENCED', 'External closure lacks its original provider observation')
         ref, version = fact['reference'], fact['physical_version']
         if (not isinstance(version, Mapping) or set(version) != {'dev', 'ino', 'size', 'mtime_ns', 'ctime_ns'}
                 or any(type(v) is not int or not 0 <= v < 2**63 for v in version.values())
@@ -161,12 +161,18 @@ def _check_external(db, values, bounds, *, journal=None):
     from .artifact_domains import _external_binding, _external_key, _external_maximum, _source
     for value in values:
         ref = decode_record_material_reference(value['reference'])
-        fact = _external_binding(db, _external_key(ref.provider, ref.domain), _external_maximum(bounds))
-        sealed = _source(db, fact['action_id'] + '-dataflow-sealed', bounds.max_control_bytes)
-        if (fact['proof'] != asdict(ref.domain) or fact['provider'] != ref.provider
-                or fact['store_identity']['store_id'] != ref.store_id
-                or sealed is None or identity(sealed) != fact['sealed_digest']):
-            raise DataflowError('FENCED', 'External dependency lost its original sealed provider provenance')
+        if ref.provider == 'run_owned_sha256_v1':
+            from .owned_content_facts import read
+            fact, _ = read(db, ref, bounds=bounds)
+            if fact['physical_version'] != value['physical_version']:
+                raise DataflowError('FENCED', 'Owned dependency changed its original registered version')
+        else:
+            fact = _external_binding(db, _external_key(ref.provider, ref.domain), _external_maximum(bounds))
+            sealed = _source(db, fact['action_id'] + '-dataflow-sealed', bounds.max_control_bytes)
+            if (fact['proof'] != asdict(ref.domain) or fact['provider'] != ref.provider
+                    or fact['store_identity']['store_id'] != ref.store_id
+                    or sealed is None or identity(sealed) != fact['sealed_digest']):
+                raise DataflowError('FENCED', 'External dependency lost its original sealed provider provenance')
         if journal is not None:
             from demiflow.execution.storage.owned_content import external_content_version_here
             observed = external_content_version_here(journal.directory, reference=ref)
@@ -582,24 +588,55 @@ def retirement_page(journal, db, operation_id):
             db.execute("UPDATE runtime_artifact_closures SET closure_state='retiring',"
                 "retirement=COALESCE(retirement,?) WHERE operation_id=? AND status='released'", (retirement, child))
     if not dependencies:
+        from .owned_content_facts import retiring_member
+        pending = retiring_member(db, operation_id)
+        if pending is not None:
+            return pending
         # Persistent bytes remain with their original provider. Retiring this
         # last relation grants no unlink and never refunds the challenge U.
         db.execute("UPDATE runtime_artifact_closures SET closure_state='retired',external_count=0,"
                    'external_dependencies=NULL WHERE operation_id=?', (operation_id,))
 
 
-def drain(journal, *, fence=None, deadline=None):
-    """Consume the durable retirement queue in finite original transactions."""
+def drain(journal, *, fence=None, deadline=None, materialized_release=None):
+    """Consume only this release's proven queue, or the original fenced queue."""
+    from .materialized_release import validate, for_member
+    if (fence is None) == (materialized_release is None):
+        raise DataflowError('FENCED', 'Closure retirement requires one original cleanup authority')
     deadline = time.monotonic() + 5 if deadline is None else deadline
+    if materialized_release is not None:
+        deadline = min(deadline, materialized_release._deadline)
     for _ in range(MAXIMUM * 3):
         if time.monotonic() >= deadline:
             raise DataflowError('DEADLINE_EXCEEDED', 'Closure retirement remains safely held')
         with journal.execution_guard(fence) if fence is not None else journal._transaction() as db:
+            clause, args = '', ()
+            if materialized_release is not None:
+                validate(journal, db, materialized_release)
+                clause = ' AND c.operation_id IN (SELECT key FROM json_each(?))'
+                args = (document(dict(materialized_release._scope), 4 * 1024**2).decode(),)
             row = db.execute("SELECT c.operation_id FROM runtime_artifact_closures c WHERE c.status='released' "
                 "AND (c.closure_state='retiring' OR (c.closure_state='live' AND EXISTS "
                 '(SELECT 1 FROM runtime_artifact_closure_members m WHERE m.operation_id=c.operation_id '
-                'AND m.owner=c.owner))) ORDER BY c.operation_id LIMIT 1').fetchone()
+                'AND m.owner=c.owner)))' + clause + ' ORDER BY c.operation_id LIMIT 1', args).fetchone()
             if row is None:
                 return
-            retirement_page(journal, db, row[0])
+            if materialized_release is not None:
+                validate(journal, db, materialized_release, operation=row[0])
+            owned = retirement_page(journal, db, row[0])
+            authority = None
+            if owned is not None and materialized_release is not None:
+                from demiflow.execution.seal.sealed_plans import sealed_read_bounds
+                authority = for_member(journal, db, materialized_release, row[0], owned, sealed_read_bounds())
+        if owned is not None:
+            # No I/O while holding the SQL writer. The provider keeps its original
+            # publication lease and forwards the same local capability/deadline.
+            from .owned_content_facts import retire_member
+            from demiflow.execution.storage.owned_content import reclaim_engine_owned_content
+            kwargs = {} if authority is None else {'materialized_release': authority}
+            reclaim_engine_owned_content(journal, fence, owned, retiring_closure=row[0], deadline=deadline, **kwargs)
+            with journal.execution_guard(fence) if fence is not None else journal._transaction() as db:
+                if authority is not None:
+                    validate(journal, db, authority, operation=row[0], reference=owned, bounds=sealed_read_bounds())
+                retire_member(db, row[0], owned)
     raise DataflowError('BUDGET_EXCEEDED', 'Closure retirement exceeds original bounded membership')

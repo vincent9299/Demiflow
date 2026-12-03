@@ -7,12 +7,12 @@ import pytest
 
 from demiflow.execution.contracts.errors import UnprovenGC
 from demiflow.execution.journal.run_reader import gc_owner_publications, gc_root_documents
-from test_module_15_typed_closures import stored, put, hold, release
+from test_module_15_typed_closures import stored, put, hold, release, record_leaf
 
 
 def test_evidence_dependency_survives_without_promoting_its_members(tmp_path):
     with stored(tmp_path) as (journal, store, bounds):
-        leaf = put(store, b'material is independently reclaimable')
+        leaf = record_leaf(store, 'material is independently reclaimable')
         root = put(store, json.dumps(dict(ref=asdict(leaf), count=1, bytes=leaf.size_bytes)).encode(), 'application/json')
         hold(journal, root, bounds, 'first-evidence', role='evidence')
         hold(journal, root, bounds, 'next-evidence', role='evidence')

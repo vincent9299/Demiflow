@@ -40,8 +40,11 @@ def stage_binding(journal, directory, parent, node, report_digest):
         projection = read_sealed_projection(directory, parent, store=store, bounds=bounds,
             _reader=journal, _max_carrier_bytes=bounds.max_control_bytes,
             _deadline=getattr(journal, '_deadline', None))
+        from demiflow.execution.contracts.control_memory import owned_control_memory
+        retained = owned_control_memory((seal, original, ref, bridge, projection),
+                                        maximum=bounds.max_resident_bytes, unique=True)
         sealed_bridge = read_json_artifact(store, projection['sealed'].identity_bridge_ref,
-                                          max_bytes=1024 * 1024)
+                                          max_bytes=1024 * 1024, bounds=bounds, retained=retained)
         if bridge != sealed_bridge or journal.source_binding(parent + '-identity-bridge') != ref:
             raise RecoveryContractError('Native stage report bridge differs from its original sealed carrier')
     finally:

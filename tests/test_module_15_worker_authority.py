@@ -133,6 +133,9 @@ def test_sender_exit_coordinates_bound_provider_metadata_before_fetch(field):
             assert all(type(value) not in (str, bytes) or len(value) <= 128 for value in row)
             return row
         db.row_factory = bounded
-        assert not _coordinates(db, dict(allocation_id='allocation', action_id='action'), exited=True)
+        from demiflow.planning.dataflow_policy import resolve_runtime_policy
+        _,bounds=resolve_runtime_policy({}, {}, provider='local')
+        with pytest.raises(DataflowError):
+            _coordinates(db, dict(allocation_id='allocation', action_id='action'), exited=True,bounds=bounds)
     finally:
         db.close()

@@ -76,6 +76,7 @@ class DriverJournalService:
 
     def __init__(self, action: "RunAction", *, store: "ArtifactStore", bounds: "Bounds", request_shares=None):
         self._action = action
+        self._worker_host = getattr(action.context, "worker_host", None)
         self._store = store
         self._bounds = bounds
         self._journal = action.context.journal
@@ -207,6 +208,44 @@ class DriverJournalService:
                 raise DataflowError('FENCED', 'Control account must precede original request admission')
             self._control_budget = budget
 
+    def bind_control_ingress(self, ingress):
+        """Bind the original action receiver; claim_event transfers the same hold.
+
+        None means the event is not held by this receiver and is rejected.
+        False means temporary capacity: ingress retains its original ownership.
+        A successful claim removes ingress ownership and hands that hold to this
+        service until the real handler and reply consumers have exited.
+        """
+        with self._lock:
+            if (getattr(ingress, 'action_id', None) != self._action.action_id
+                    or getattr(ingress, 'budget', None) is not self._control_budget
+                    or self._control_budget is None
+                    or not callable(getattr(ingress, 'claim_event', None))
+                    or not callable(getattr(ingress, 'discard_event', None))):
+                raise DataflowError('FENCED', 'Ingress must own this action and the same control account')
+            if self._control_ingress is ingress:
+                return
+            if (self._closed or self._control_ingress is not None or self._control_holds
+                    or self._pending_payloads or self._control_inline):
+                raise DataflowError('FENCED', 'Control ingress cannot replace an admitted owner')
+            self._control_ingress = ingress
+
+    def unbind_control_ingress(self, ingress):
+        """Unbind only after actual service exit and all transferred holds retire."""
+        with self._lock:
+            if self._control_ingress is not ingress:
+                if self._control_ingress is None and getattr(self, '_retired_ingress', lambda: None)() is ingress:
+                    return
+                raise DataflowError('FENCED', 'Control ingress is not the original bound owner')
+            if (not self._physically_stopped_locked() or self._control_holds or self._control_failures
+                    or self._pending_payloads or self._control_inline or self._completed
+                    or self._control_pending_execution or self._control_inline_executing):
+                raise DataflowError('CAPACITY_PENDING', 'Original control binding still owns live work or holds',
+                                    retryable=True)
+            import weakref
+            self._retired_ingress = weakref.ref(ingress)
+            self._control_ingress = None
+
     def _reserve_control_locked(self, event):
         if self._control_budget is None:
             return True
@@ -238,6 +277,8 @@ class DriverJournalService:
                 if self._control_ingress is not None else None)
         if hold is False:
             return False
+        if hold is None and self._control_ingress is not None:
+            raise DataflowError('FENCED', 'Control event lacks its original ingress hold')
         if hold is None:
             hold = self._control_budget.acquire(
                 ('journal', self._action.action_id, event.operation_id), demand.peak_bytes, lane=lane)
@@ -335,7 +376,7 @@ class DriverJournalService:
     @staticmethod
     def _closing_cleanup(event):
         """Selection only: original work/owner authentication still runs below."""
-        return (event.kind == 'request_share_return' or event.kind == 'artifact'
+        return (event.kind in {'request_share_return', 'request_share_cancel', 'child_process_retired'} or event.kind == 'artifact'
                 and isinstance(event.payload, Mapping) and event.payload.get('kind') in ARTIFACT_CLEANUP_KINDS)
 
     def _discard_closed_control_queue_locked(self):
@@ -512,6 +553,10 @@ class DriverJournalService:
                     if ((work is None and (business_enabled or program_loading))
                             or (work is not None and assignment_epoch <= last['assignment_epoch'])):
                         raise DataflowError('FENCED', 'New work must advance the original released assignment epoch')
+                from .child_process_facts import cover_allocation
+                cover_allocation(db, run_id=self._action.context.ref.run_id, attempt=self._action.context.attempt,
+                    fence=self._fence, action_id=self._action.action_id, allocation_id=lease.allocation_id,
+                    boot_id=lease.boot_id, bounds=self._bounds, prior_binding=old)
                 if old != binding:
                     if old is None or old['work_id'] is None:
                         require_unpaused(db, self._action.action_id)
@@ -601,16 +646,15 @@ class DriverJournalService:
             if registered is None or registered.boot_id != lease.boot_id:
                 raise DataflowError('FENCED', 'Reply cleanup differs from this worker birth')
             row = self._require_confirmed_worker_cleanup(lease.allocation_id)
-            observation = json.loads(row[2])
-            evidence = observation.get('evidence_ref')
+            evidence = row['exit_evidence_ref']
             # The allocation has a single registered birth. Some host
             # providers attach exit evidence without copying boot_id into the
             # resource observation, since it already belongs to this allocation.
-            if (observation.get('boot_id') not in (None, registered.boot_id)
+            if (row['boot_id'] not in (None, registered.boot_id)
                     or not evidence or evidence.startswith('never-spawned:')
-                    or any(self._pending_payloads[completed.reply.operation_id].scope_id != row[1]
+                    or any(self._pending_payloads[completed.reply.operation_id].scope_id != row['scope_id']
                            for completed in replies)
-                    or any(event.scope_id != row[1] for event in inline)):
+                    or any(event.scope_id != row['scope_id'] for event in inline)):
                 raise DataflowError('FENCED', 'Reply cleanup lacks original worker exit evidence')
             self._completed = [completed for completed in self._completed
                                if (completed.allocation_id, completed.boot_id) != owner]
@@ -626,30 +670,11 @@ class DriverJournalService:
                 self._drain_reply_waitable_locked()
 
     def _worker_allocation(self, allocation_id):
-        from demiflow.resources.contracts import MAX_DOCUMENT_BYTES
-        from demiflow.execution.contracts.record_codec import admit_workspace, raw_workspace
-        maximum = min(MAX_DOCUMENT_BYTES, self._bounds.max_control_bytes, self._bounds.max_state_bytes)
+        from .resource_fact_ports import resource_fact
         with self._journal._connection() as db:
             db.execute('BEGIN')
-            sizes = db.execute('SELECT typeof(document),length(CAST(document AS BLOB)),'
-                'typeof(cleanup),length(CAST(cleanup AS BLOB)),typeof(scope_id),length(CAST(scope_id AS BLOB)) '
-                'FROM resource_allocations WHERE allocation_id=?', (allocation_id,)).fetchone()
-            if sizes is None:
-                return None
-            if sizes[0] != 'text' or sizes[2] != 'text' or sizes[4] != 'text':
-                raise DataflowError('FENCED', 'Original worker allocation has invalid typed metadata')
-            if not all(type(size) is int and 0 < size <= maximum for size in sizes[1::2]):
-                raise DataflowError('BUDGET_EXCEEDED', 'Original worker allocation exceeds its read bound')
-            raw_size = sum(sizes[1::2])
-            admit_workspace(4096 + 6 * raw_size, self._bounds)
-            valid = db.execute('SELECT CASE WHEN json_valid(document) THEN json_type(document) END '
-                               'FROM resource_allocations WHERE allocation_id=?', (allocation_id,)).fetchone()
-            if valid != ('object',):
-                raise DataflowError('FENCED', 'Original worker allocation is not a closed observation')
-            row = db.execute('SELECT cleanup, scope_id, document FROM resource_allocations WHERE allocation_id=?',
-                             (allocation_id,)).fetchone()
-            admit_workspace(4096 + 6 * raw_size + 3 * raw_workspace(row[2].encode(), typed=False), self._bounds)
-            return row
+            return resource_fact('read_worker_resource_fact', db,
+                                 allocation_id=allocation_id, bounds=self._bounds)
 
     def _worker_binding(self, allocation_id, *, db=None):
         from contextlib import nullcontext
@@ -716,13 +741,12 @@ class DriverJournalService:
     def _require_confirmed_worker_cleanup(self, allocation_id, *, scope=None):
         self._check_grant()
         row = self._worker_allocation(allocation_id)
-        if row is None or row[0] != 'CONFIRMED':
+        if row is None or not row['cleanup_confirmed']:
             raise DataflowError('INVALID_CONTRACT', 'Worker cleanup is not confirmed')
         if scope is not None:
-            observation = json.loads(row[2])
-            evidence = observation.get('evidence_ref')
-            if (row[1] != scope.binding.scope_id or observation.get('provider_uid') != scope.provider_uid
-                    or observation.get('boot_id') not in (None, scope.binding.holder[1])
+            evidence = row['exit_evidence_ref']
+            if (row['scope_id'] != scope.binding.scope_id or row['provider_uid'] != scope.provider_uid
+                    or row['boot_id'] not in (None, scope.binding.holder[1])
                     or not evidence or evidence.startswith('never-spawned:')):
                 raise DataflowError('FENCED', 'Worker cleanup has no proof of the original sender birth and scope')
         return row
@@ -817,10 +841,10 @@ class DriverJournalService:
         # Its already-confirmed K3 registration binds that identity to the
         # Worker boot, which some providers also report in the allocation.
         row = self._worker_allocation(owner[0])
-        observation = json.loads(row[2]) if row is not None else {}
-        provider_uid = observation.get('provider_uid')
-        if (row is None or row[1] != scope_id or row[0] == 'CONFIRMED' or not provider_uid
-                or observation.get('phase') != 'RUNNING' or observation.get('boot_id') not in (None, owner[1])):
+        provider_uid = row['provider_uid'] if row is not None else None
+        if (row is None or row['scope_id'] != scope_id or not row['running'] or not row['scope_open']
+                or row['run_id'] != run.ref.run_id or row['authority_ref'] != self._fence
+                or not provider_uid or row['boot_id'] not in (None, owner[1])):
             raise DataflowError('FENCED', 'Worker request scope has no original live provider identity')
         with self._lock:
             shares = self._request_share_worker(binding, admit=True)
@@ -844,6 +868,26 @@ class DriverJournalService:
             shares.register_sender(binding)
             self._worker_request_scopes[owner] = expected
 
+    def child_process_intent(self, event, *, intent_id, occurrence_id):
+        """Persist one current work's child intent before any physical spawn."""
+        from .child_process_authority import intent
+        return intent(self, event, intent_id=intent_id, occurrence_id=occurrence_id)
+
+    def child_process_birth(self, event, *, intent_id, birth):
+        """Verify the original host birth and return its durable execution ACK."""
+        from .child_process_authority import birth as record_birth
+        return record_birth(self, event, intent_id=intent_id, birth=birth)
+
+    def bind_child_request_scope(self, event, *, intent_id, occurrence_id):
+        """Rebind one drained original child to the current sealed work policy."""
+        from .child_process_authority import rebind
+        return rebind(self, event, intent_id=intent_id, occurrence_id=occurrence_id)
+
+    def child_process_retired(self, event, *, intent_id, exit_proof):
+        """Verify and persist terminal evidence; retire only that original child."""
+        from .child_process_authority import retired
+        return retired(self, event, intent_id=intent_id, exit_proof=exit_proof)
+
     def _worker_request_scope(self, event):
         scope = self._worker_request_scopes.get((event.allocation_id, event.boot_id))
         if (scope is None or event.work_id is None or event.scope_id != scope.binding.scope_id
@@ -860,28 +904,41 @@ class DriverJournalService:
             RequestShareRequest, decode_worker_request_share, encode_request_share_reply,
         )
 
-        occurrence, command = decode_worker_request_share(event.kind, payload, bounds=self._bounds)
+        decoded = decode_worker_request_share(event.kind, payload, bounds=self._bounds)
+        # Original v1 codec returned two values; the v2 codec preserves legacy
+        # envelopes explicitly while returning the child routing coordinate.
+        if len(decoded) == 2:
+            occurrence, command = decoded
+            child_intent = None
+        else:
+            child_intent, occurrence, command = decoded
         with self._lock:
-            scope = self._worker_request_scope(event)
-            binding = scope.binding
             admit = type(command) is RequestShareRequest
+            if child_intent is None:
+                scope = self._worker_request_scope(event)
+                binding = scope.binding
+            else:
+                from .child_process_authority import request_binding
+                binding = request_binding(self, event, child_intent, occurrence=occurrence,
+                                          cleanup=event.kind == 'request_share_return')
+                scope = None
             if admit:
-                if command.identity.policy_ref not in scope.policy_refs.get(occurrence, ()):
+                if command.identity.policy_ref not in (scope.policy_refs.get(occurrence, ()) if scope is not None else binding.policy_refs):
                     raise DataflowError('FENCED', 'Worker request policy differs from its sealed occurrence')
                 self._check_model_admission()
             elif (event.work_id, event.assignment_epoch) != (binding.work_id, binding.assignment_epoch):
                 binding = replace(binding, work_id=event.work_id, assignment_epoch=event.assignment_epoch)
             shares = self._request_share_worker(binding, admit=admit)
-            reply = shares.dispatch_authenticated(binding, command)
+            reply = shares.dispatch_authenticated(binding, command, control_budget=self._control_budget)
         return {'result': encode_request_share_reply(reply, bounds=self._bounds) if admit else None}
 
     def request_share(self, binding, command):
-        from demiflow.execution.contracts.request_shares import RequestShareReturn
+        from demiflow.execution.contracts.request_shares import RequestShareRequest
 
         self._check_grant()
         with self._lock:
-            shares = self._request_share_worker(binding, admit=type(command) is not RequestShareReturn)
-            return shares.dispatch_authenticated(binding, command)
+            shares = self._request_share_worker(binding, admit=type(command) is RequestShareRequest)
+            return shares.dispatch_authenticated(binding, command, control_budget=self._control_budget)
 
     def poll_request_share_reclaims(self, *, max_replies):
         if self._request_shares is None or self._closed:
@@ -907,20 +964,21 @@ class DriverJournalService:
             return
         with self._lock:
             scope = self._worker_request_scopes.get(binding.holder)
-            if scope is not None:
-                if (scope.binding.sender_id != binding.sender_id or scope.binding.scope_id != binding.scope_id
+            if scope is not None and scope.binding.sender_id == binding.sender_id:
+                if (scope.binding.scope_id != binding.scope_id
                         or scope.binding.quota_epoch != binding.quota_epoch or scope.binding.fence != binding.fence):
                     raise DataflowError('FENCED', 'Lost request control differs from its original physical sender')
                 binding = scope.binding
+            else:
+                from .child_process_facts import binding_for_sender
+                binding = binding_for_sender(self._journal, self._fence, binding, bounds=self._bounds)
             self._request_shares.fence_sender(binding)
 
     def discard_prepared_worker(self, lease):
         """Drop a staged grant only before submission or after confirmed exit."""
         self._check_grant()
-        with self._journal._connection() as db:
-            row = db.execute("SELECT cleanup FROM resource_allocations WHERE allocation_id=?",
-                                  (lease.allocation_id,)).fetchone()
-        if row is not None and row[0] != 'CONFIRMED':
+        row = self._worker_allocation(lease.allocation_id)
+        if row is not None and not row['cleanup_confirmed']:
             raise DataflowError('FENCED', 'Submitted workers require confirmed retirement')
         self._forget_worker(lease)
 
@@ -1258,7 +1316,7 @@ class DriverJournalService:
         artifact_kind = payload.get('kind') if event.kind == 'artifact' else None
         if event.kind == 'artifact' and type(artifact_kind) is not str:
             raise DataflowError('INVALID_CONTRACT', 'Artifact RPC requires a closed command kind')
-        cleanup = (artifact_kind in ARTIFACT_CLEANUP_KINDS or event.kind == 'request_share_return'
+        cleanup = (artifact_kind in ARTIFACT_CLEANUP_KINDS or event.kind in {'request_share_return', 'request_share_cancel', 'child_process_retired'}
                    or execution_cleanup and event.kind == 'execution_share_return')
         lease = self._leases.get(event.allocation_id)
         if (lease is None or lease.boot_id != event.boot_id
@@ -1309,7 +1367,15 @@ class DriverJournalService:
             if capture:
                 pass  # Only this original capture's five staging operations.
             elif event.kind == 'request_share_return':
-                self._worker_request_scope(event)
+                if payload.get('child_intent_id') is None:
+                    self._worker_request_scope(event)
+                else:
+                    from .child_process_authority import request_binding
+                    request_binding(self, event, payload['child_intent_id'], cleanup=True)
+            elif event.kind == 'child_process_retired':
+                from .child_process_facts import read_member
+                with self._journal._execution_read(self._fence) as original:
+                    read_member(original, event, payload['intent_id'], self._bounds)
             elif execution_cleanup and event.kind == 'execution_share_return':
                 # 03's synchronous callback asks 07 to match the ORIGINAL held
                 # grant and work before retiring it, under this same lock.
@@ -1402,6 +1468,9 @@ class DriverJournalService:
             inner_id = event.operation_id if event.work_id is None else payload.get('operation_id')
             if event.kind in REQUEST_SHARE_EVENTS:
                 value = self._dispatch_worker_request_share(event, payload)
+            elif event.kind in {'child_process_intent', 'child_process_birth', 'bind_child_request_scope', 'child_process_retired'}:
+                extra = {key: payload[key] for key in ('occurrence_id', 'birth', 'exit_proof') if key in payload}
+                value = getattr(self, event.kind)(event, intent_id=payload['intent_id'], **extra)
             elif event.kind == "effect":
                 reply = self.effect(_effect_command(payload), lease=None)
                 value = {"operation_id": reply.operation_id, "status": reply.status,
@@ -1428,8 +1497,8 @@ class DriverJournalService:
                     reply = self.native_request(command, lease=lease, event=event)
                 else:
                     reply = self.native_request(command, lease=lease)
-                from demiflow.execution.contracts.dataflow_codec import _thaw_json
-                value = {"operation_id": reply.operation_id, "value": _thaw_json(reply.value), "value_ref": _ref_to_json(reply.value_ref)}
+                from demiflow.execution.contracts.dataflow import thaw_json
+                value = {"operation_id": reply.operation_id, "value": thaw_json(reply.value), "value_ref": _ref_to_json(reply.value_ref)}
             elif event.kind == "read_action":
                 value = self._read_action(payload.get("action_id"))
             elif event.kind == "restrict_recovery":
@@ -1623,7 +1692,8 @@ class DriverJournalService:
                     if partition not in lease.partition_ids:
                         raise DataflowError('FENCED', 'Native operation has no authenticated work partition')
             if command.operation == 'batch_membership':
-                return batch_membership_request(self, command, request, partition_id=partition)
+                return batch_membership_request(self, command, request, partition_id=partition,
+                    work_id=event.work_id if event is not None else None)
             if self._graph_write is None:
                 raise DataflowError('FENCED', 'Action declares no graph writer')
             return self._graph_write.request(command, request, lease=lease, partition_id=partition,
@@ -1731,47 +1801,78 @@ def bind_batch_contracts(service, graph, physical):
         declared[node.occurrence_id] = {'max_batch': batches[0], 'partitions': partitions}
     service._batch_nodes = declared
 
-def batch_membership_request(service,command,record,*,partition_id=None):
-    declared=getattr(service,'_batch_nodes',{}).get(command.node_id)
-    value=dict(record)
-    if (declared is None or command.options or command.reservation is not None or command.value_ref is not None
-            or set(value)!={'schema','partition','ordinal','members'} or value['schema']!=SCHEMA
-            or value['partition'] not in declared['partitions']
-            or type(value['ordinal']) is not int
-            or not 0<=value['ordinal']<service._action.context.limits['max_commits']):
-        raise DataflowError('INVALID_CONTRACT','Batch membership differs from its sealed native owner')
+def batch_membership_request(service, command, record, *, partition_id=None, work_id=None):
+    from demiflow.execution.contracts.dataflow_kinds import (
+        validate_native_batch_membership, native_batch_key, native_batch_operation_id,
+        NATIVE_BATCH_LEGACY_SCHEMA, NATIVE_BATCH_SCHEMA,
+    )
+    from demiflow.execution.contracts.dataflow import thaw_json
+    declared = getattr(service, '_batch_nodes', {}).get(command.node_id)
+    if (declared is None or command.action_id != service._action.action_id or command.options
+            or command.reservation is not None or command.value_ref is not None):
+        raise DataflowError('INVALID_CONTRACT', 'Batch membership differs from its sealed native owner')
+    legacy = record.get('schema') == NATIVE_BATCH_LEGACY_SCHEMA
+    value = thaw_json(validate_native_batch_membership(record, bounds=service._bounds,
+        max_members=declared['max_batch'], allow_legacy=legacy and record.get('members') is None))
+    if (value['partition'] not in declared['partitions']
+            or value['ordinal'] >= service._action.context.limits['max_commits']):
+        raise DataflowError('INVALID_CONTRACT', 'Batch membership exceeds its original partition/ordinal bound')
     if partition_id is not None and value['partition'] != partition_id:
         raise DataflowError('FENCED', 'Batch membership differs from its authenticated work partition')
-    members=value['members']
-    operation=identity([SCHEMA,command.action_id,command.node_id,value['partition'],value['ordinal'],
-                        'read' if members is None else 'bind'])
-    if operation!=command.operation_id:
-        raise DataflowError('INVALID_CONTRACT','Batch membership operation identity differs')
-    key=identity([SCHEMA,command.action_id,command.node_id,value['partition'],value['ordinal']])
-    journal=service._journal
-    existing=journal.source_binding(key, memory_admission=service.control_memory_port())
+    members = value['members']
+    if legacy:
+        operation = identity([NATIVE_BATCH_LEGACY_SCHEMA, command.action_id, command.node_id,
+                              value['partition'], value['ordinal'], 'read'])
+        key = identity([NATIVE_BATCH_LEGACY_SCHEMA, command.action_id, command.node_id,
+                        value['partition'], value['ordinal']])
+    else:
+        if work_id is None or partition_id is None or value['work_id'] != work_id:
+            raise DataflowError('FENCED', 'Batch membership needs its original authenticated stable work')
+        coordinates = dict(action_id=command.action_id, node_id=command.node_id, work_id=work_id,
+                           partition=partition_id, ordinal=value['ordinal'])
+        operation = native_batch_operation_id(**coordinates, operation='read' if members is None else 'bind')
+        key = native_batch_key(**coordinates)
+    if operation != command.operation_id:
+        raise DataflowError('INVALID_CONTRACT', 'Batch membership operation identity differs')
+    journal = service._journal
+    existing = journal.source_binding(key, memory_admission=service.control_memory_port())
     if members is None:
-        return NativeJournalReply(command.operation_id,existing['members'] if existing else None,None)
-    if type(members) is not list or not 1<=len(members)<=declared['max_batch']:
-        raise DataflowError('INVALID_CONTRACT','Native batch membership count exceeds its declaration')
-    for item in members:
-        if type(item) is not list or len(item)!=2:
-            raise DataflowError('INVALID_CONTRACT','Native batch member lacks its payload identity')
-        identifier(item[0]);identifier(item[1])
-        if len(item[1])!=64:raise DataflowError('INVALID_CONTRACT','Native batch member digest is invalid')
-    fact={'schema':SCHEMA,'action':command.action_id,'node':command.node_id,**value}
-    raw=document(fact,service._bounds.max_control_bytes).decode()
-    limits=service._action.context.limits
+        if existing is not None:
+            expected = dict(schema=value['schema'], action=command.action_id, node=command.node_id,
+                            **{name: item for name, item in value.items() if name != 'schema'})
+            expected['members'] = existing.get('members')
+            if existing != expected:
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'Original batch read has another scope')
+            if legacy:
+                # The original v1 durable ledger admitted arbitrary identifier
+                # record IDs. Preserve that exact read grammar; no v1 bind or
+                # continuation is admitted through this historical projection.
+                old_members=existing['members']
+                if type(old_members) is not list or not 1<=len(old_members)<=declared['max_batch']:
+                    raise DataflowError('INCOMPATIBLE_HISTORY','Original legacy batch count is invalid')
+                for item in old_members:
+                    if type(item) is not list or len(item)!=2:
+                        raise DataflowError('INCOMPATIBLE_HISTORY','Original legacy member lacks its payload identity')
+                    identifier(item[0]);identifier(item[1])
+                    if len(item[1])!=64:
+                        raise DataflowError('INCOMPATIBLE_HISTORY','Original legacy payload identity is invalid')
+            else:
+                validate_native_batch_membership({name: existing[name] for name in value},
+                    bounds=service._bounds, max_members=declared['max_batch'])
+        return NativeJournalReply(command.operation_id, existing['members'] if existing else None, None)
+    fact = dict(action=command.action_id, node=command.node_id, **value)
+    raw = document(fact, service._bounds.max_control_bytes).decode()
+    limits = service._action.context.limits
     with journal.execution_guard(service._fence) as db:
-        old=db.execute('SELECT document FROM runtime_sources WHERE action_id=?',(key,)).fetchone()
-        if old is not None and old[0]!=raw:
-            raise DataflowError('INCOMPATIBLE_HISTORY','Native batch changed original record membership or payload')
-        journal.reserve_budgets_in_transaction(db,key,{
-            'native_batch_count':(1,limits['max_commits']),
-            'native_batch_records':(len(members),limits['max_output_rows']*service._bounds.max_nodes),
-            'native_batch_metadata':(len(raw.encode()),limits['max_control_bytes'])})
-        db.execute('INSERT OR IGNORE INTO runtime_sources(action_id,document) VALUES (?,?)',(key,raw))
-    return NativeJournalReply(command.operation_id,members,None)
+        old = db.execute('SELECT document FROM runtime_sources WHERE action_id=?', (key,)).fetchone()
+        if old is not None and old[0] != raw:
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Native batch changed original record membership or payload')
+        journal.reserve_budgets_in_transaction(db, key, {
+            'native_batch_count': (1, limits['max_commits']),
+            'native_batch_records': (len(members), limits['max_output_rows'] * service._bounds.max_nodes),
+            'native_batch_metadata': (len(raw.encode()), limits['max_control_bytes'])})
+        db.execute('INSERT OR IGNORE INTO runtime_sources(action_id,document) VALUES (?,?)', (key, raw))
+    return NativeJournalReply(command.operation_id, members, None)
 
 
 _PRIVATE_STORAGE_PREFIX = 'private-sqlite-'

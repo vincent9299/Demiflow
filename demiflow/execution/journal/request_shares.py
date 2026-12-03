@@ -26,11 +26,21 @@ class _Sender:
     last_sequence: int = 0
     last_digest: str | None = None
     last_reply: object = None
-    waiting: set[str] = field(default_factory=set)
-    waiting_operation: str | None = None
+    waits: OrderedDict = field(default_factory=OrderedDict)
+    grants: dict = field(default_factory=dict)
+
+
+@dataclass
+class _Wait:
+    identity: object
+    keys: frozenset
+    operation_id: str
+    wait_id: str | None
+    size: int
+    hold: object = None
+    budget: object = None
     wake_pending: bool = False
     wake_sent: bool = False
-    grants: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -97,6 +107,8 @@ class RequestShareState:
         self._closing = False
         self._closed = False
         self._lock = threading.Lock()
+        self._waiting_bytes = 0
+        self._waiting_count = 0
 
     def begin_close(self):
         """Stop new admission while original senders still own their shares."""
@@ -186,26 +198,52 @@ class RequestShareState:
         sender.last_reply = result
         return result
 
-    def _clear_waiting(self, sender, except_keys=()):
-        for key in sender.waiting - set(except_keys):
-            quota = self._quotas[key]
-            quota.waiters.pop(sender.binding.sender_id, None)
-            self._wake_waiters(quota)
-        sender.waiting.intersection_update(except_keys)
-        sender.waiting_operation = None
-        sender.wake_pending = sender.wake_sent = False
+    def _drop_wait(self, sender, key):
+        wait = sender.waits.pop(key, None)
+        if wait is None:
+            return
+        self._waiting_bytes -= wait.size
+        self._waiting_count -= 1
+        if wait.hold is not None:
+            wait.hold.release()
+        for quota_key in wait.keys:
+            if not any(quota_key in other.keys for other in sender.waits.values()):
+                quota = self._quotas[quota_key]
+                quota.waiters.pop(sender.binding.sender_id, None)
+                self._wake_waiters(quota)
+
+    def _clear_waiting(self, sender):
+        for key in tuple(sender.waits):
+            self._drop_wait(sender, key)
 
     def _wake_waiters(self, quota):
         if self._closing:
             return
         for sender_id in quota.waiters:
             sender = self._senders[sender_id]
-            if sender.active and sender.waiting_operation is not None and not sender.wake_sent:
-                sender.wake_pending = True
+            if sender.active:
+                for wait in sender.waits.values():
+                    if not wait.wake_sent and any(self._quotas[key] is quota for key in wait.keys):
+                        wait.wake_pending = True
 
-    def cancel_wait(self, binding):
+    def cancel_wait(self, binding, command=None):
+        """Retire one v2 wait, or the original work's entire wait set."""
         with self._lock:
-            self._clear_waiting(self._sender(binding, current_work=True))
+            sender = self._sender(binding, current_work=True)
+            if command is None:
+                self._clear_waiting(sender)
+                return
+            from demiflow.execution.contracts.request_shares import RequestShareCancel
+            if type(command) is not RequestShareCancel or (command.sender_id, command.quota_epoch) != (
+                    binding.sender_id, binding.quota_epoch):
+                raise _fenced('Wait cancellation differs from its original sender and epoch')
+            sequence, digest, replay = self._receipt(sender, binding, command)
+            if replay:
+                return sender.last_reply
+            self._drop_wait(sender, command.wait_id)
+            # This one original sequence is also a bounded retirement watermark:
+            # an unseen wait may only start at its own current operation ID.
+            return self._save_receipt(sender, sequence, digest, None)
 
     def fence_sender(self, binding):
         """Stop further grant admission. A disconnected sender is still charged."""
@@ -252,6 +290,23 @@ class RequestShareState:
             now = self._clock()
             self._retire(sender, now)
             self._advance(now)
+
+    def require_child_sender_drained(self, binding):
+        """A child work handoff cannot reuse still-held HTTP shares."""
+        with self._lock:
+            sender = self._sender(binding, current_work=True)
+            if sender.grants or sender.waits:
+                raise DataflowError('CAPACITY_PENDING', 'Original child sender has live shares or waits', retryable=True)
+
+    def confirm_child_sender_exit(self, binding):
+        """Idempotent only after the caller's original durable child exit proof."""
+        self._check_binding(binding)
+        with self._lock:
+            if binding.sender_id not in self._senders:
+                return
+            sender = self._sender(binding, current_work=False)
+            self._retire(sender, self._clock())
+            self._advance(self._clock())
 
     def confirm_holder_exit(self, holder):
         """The original worker retirement path returns all senders of the exact boot."""
@@ -352,7 +407,7 @@ class RequestShareState:
                 return None
             now = self._clock()
             self._advance(now)
-            if any(sender.wake_pending and (action_id is None or action_id == sender.binding.action_id)
+            if any(any(wait.wake_pending for wait in sender.waits.values()) and (action_id is None or action_id == sender.binding.action_id)
                    for sender in self._senders.values()):
                 return now
             return self._wakeup(now, self._quotas, action_id=action_id)
@@ -388,28 +443,75 @@ class RequestShareState:
                 return ()
             self._advance(self._clock())
             for sender in self._senders.values():
-                if not sender.wake_pending or (action_id is not None and sender.binding.action_id != action_id):
+                if action_id is not None and sender.binding.action_id != action_id:
                     continue
-                results.append((sender.binding, RequestShareWakeup(self.quota_epoch, sender.waiting_operation)))
-                sender.wake_pending, sender.wake_sent = False, True
-                if len(results) >= min(max_replies, self._bounds.max_pending_events):
-                    break
+                for wait in sender.waits.values():
+                    if not wait.wake_pending:
+                        continue
+                    extra = {} if wait.wait_id is None else {
+                        'wait_id': wait.wait_id, 'schema': 'demiflow.request_share_wakeup.v2'}
+                    message = RequestShareWakeup(self.quota_epoch, wait.operation_id, **extra)
+                    results.append((sender.binding, message))
+                    wait.wake_pending, wait.wake_sent = False, True
+                    if len(results) >= min(max_replies, self._bounds.max_pending_events):
+                        return tuple(results)
         return tuple(results)
 
-    def _wait(self, sender, keys, now, operation_id):
-        self._clear_waiting(sender, keys)
-        for key in keys:
-            self._quotas[key].waiters.setdefault(sender.binding.sender_id, None)
-        sender.waiting.update(keys)
-        sender.waiting_operation = operation_id
+    def _wait_key(self, sender, command):
+        key = getattr(command, 'wait_id', None)
+        old = sender.waits.get(key)
+        if key is None:
+            if any(other is not None for other in sender.waits):
+                raise _fenced('Legacy single-wait control cannot replace versioned waits')
+        elif None in sender.waits:
+            raise _fenced('Versioned waits cannot replace a legacy single wait')
+        elif old is None and key != command.operation_id:
+            raise _fenced('Retired or unseen request wait cannot restart at a later operation')
+        if old is not None and key is not None and old.identity != command.identity:
+            raise _fenced('Request wait changed its full original identity')
+        return key
+
+    def _wait(self, sender, keys, now, command, key, budget):
+        from demiflow.execution.contracts.control_memory import owned_control_memory
+        from demiflow.execution.contracts.record_codec import admit_workspace
+        old = sender.waits.get(key)
+        if old is not None and old.budget is not budget:
+            raise _fenced('Request wait cannot change its original action control owner')
+        keys = frozenset(keys)
+        size = 512 + owned_control_memory((vars(sender.binding), vars(command.identity), tuple(keys),
+                                          command.operation_id, key), maximum=self._bounds.max_control_bytes)
+        total = self._waiting_bytes + size - (old.size if old is not None else 0)
+        if self._waiting_count + int(old is None) > self._bounds.max_pending_events or total > self._bounds.max_control_bytes:
+            raise DataflowError('BUDGET_EXCEEDED', 'Request waits exceed the original control window')
+        admit_workspace(total, self._bounds)
+        hold = old.hold if old is not None else None
+        if budget is not None:
+            if hold is None:
+                hold = budget.acquire(('request-wait', sender.binding.sender_id, 'legacy' if key is None else key), size)
+                if hold is None:
+                    raise DataflowError('CAPACITY_PENDING', 'Original control account cannot retain request wait', retryable=True)
+            elif size > hold.size and not hold.grow(size - hold.size):
+                raise DataflowError('CAPACITY_PENDING', 'Original control account cannot grow request wait', retryable=True)
+            elif size < hold.size:
+                hold.shrink_to(size)
+        self._waiting_bytes = total
+        self._waiting_count += int(old is None)
+        sender.waits[key] = _Wait(command.identity, keys, command.operation_id, key, size, hold, budget)
+        for quota_key in keys:
+            self._quotas[quota_key].waiters.setdefault(sender.binding.sender_id, None)
+        if old is not None:
+            for quota_key in old.keys - keys:
+                if not any(quota_key in wait.keys for wait in sender.waits.values()):
+                    self._quotas[quota_key].waiters.pop(sender.binding.sender_id, None)
+                    self._wake_waiters(self._quotas[quota_key])
         self._advance(now)
         relevant = self._wakeup(now, keys)
         retry = None
         if relevant is not None and relevant > now:
             retry = min(2**63 - 1, max(1, math.ceil((relevant - now) * 1000)))
-        return ShareWait('cooldown' if any(self._quotas[key].cooling for key in keys) else 'capacity', retry)
+        return ShareWait('cooldown' if any(self._quotas[item].cooling for item in keys) else 'capacity', retry)
 
-    def _lease(self, binding, command):
+    def _lease(self, binding, command, control_budget=None):
         if command.identity.policy_ref not in binding.policy_refs:
             raise _fenced('Request sender work does not authorize this policy')
         matching = self.keys.matching(command.identity)
@@ -427,6 +529,7 @@ class RequestShareState:
             sequence, digest, replay = self._receipt(sender, binding, command)
             if replay:
                 return sender.last_reply
+            wait_key = self._wait_key(sender, command)
             now = self._clock()
             self._advance(now)
             waiting = []
@@ -448,7 +551,7 @@ class RequestShareState:
                 else:
                     new[key] = size
             if waiting:
-                reply = self._wait(sender, waiting, now, command.operation_id)
+                reply = self._wait(sender, waiting, now, command, wait_key, control_budget)
                 return self._save_receipt(sender, sequence, digest, reply)
             for index, (key, (concurrency, rate)) in enumerate(new.items(), self._next_grant):
                 limit = matching[key].rate
@@ -456,7 +559,7 @@ class RequestShareState:
                                          key, concurrency, rate, limit.period_s if limit is not None else None)
             reply = tuple(result[key] for key in sorted(result))
             encode_request_share_reply(reply, bounds=self._bounds)
-            self._clear_waiting(sender)
+            self._drop_wait(sender, wait_key)
             for key in new:
                 grant = result[key]
                 may_yield = now + grant.period_s / grant.rate_shares if grant.rate_shares is not None else None
@@ -497,15 +600,23 @@ class RequestShareState:
                 self._wake_waiters(quota)
             return self._save_receipt(sender, sequence, digest, None)
 
-    def dispatch_authenticated(self, binding, command):
+    def dispatch_authenticated(self, binding, command, *, control_budget=None):
         """The caller supplies a binding obtained from the original authority, never from the payload."""
         self._check_binding(binding)
-        if type(command) not in (RequestShareRequest, RequestShareReturn):
+        if control_budget is not None:
+            from demiflow.execution.scheduler.control_budget import ControlBudget
+            if type(control_budget) is not ControlBudget:
+                raise DataflowError('INVALID_CONTRACT', 'Waits require the original action control account')
+        from demiflow.execution.contracts import request_shares as contract
+        cancel_type = getattr(contract, 'RequestShareCancel', None)
+        if type(command) not in (RequestShareRequest, RequestShareReturn, cancel_type):
             raise DataflowError('INVALID_CONTRACT', 'Unknown request share authority command')
         if (command.sender_id, command.quota_epoch) != (binding.sender_id, binding.quota_epoch):
             raise _fenced('Request share payload does not match its original sender and epoch')
         if type(command) is RequestShareRequest:
-            return self._lease(binding, command)
+            return self._lease(binding, command, control_budget)
+        if type(command) is cancel_type:
+            return self.cancel_wait(binding, command)
         return self._return(binding, command)
 
 

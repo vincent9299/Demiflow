@@ -481,6 +481,9 @@ def external_content_binding(journal, reference, *, bounds):
     """Locate the exact original persistent dependency; never inspect a URI."""
     from dataclasses import asdict
     from demiflow.execution.contracts.dataflow import ExternalContent, _freeze_json
+    if type(reference) is ExternalContent and reference.provider == 'run_owned_sha256_v1':
+        from .owned_content_facts import binding
+        return binding(journal, reference, bounds=bounds)
     if type(reference) is not ExternalContent or reference.retention != 'provider_persistent':
         raise DataflowError('FENCED', 'External dependency requires its original persistent provider')
     maximum = _external_maximum(bounds)
