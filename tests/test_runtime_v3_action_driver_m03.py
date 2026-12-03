@@ -572,6 +572,18 @@ def test_whole_completion_can_share_original_pending_map_with_inline_chunk():
     assert accepted == [work.work_id, work.work_id]
 
 
+def test_late_completion_after_actual_release_does_not_reenter_source_grants_or_worker():
+    execution = object.__new__(driver.DataflowExecution)
+    execution._capture_round = None
+    execution._pending_completions = {'original-work': {'released': True}}
+    execution._seal_completed_source_window = lambda completion: pytest.fail(
+        'An already released completion must not seal its retired source grant again')
+    # No current endpoint belongs to this released work; it may now serve a
+    # different assignment. The adopted release already proves receipt.
+    execution._endpoints = {}
+    execution._send_completion_accepted('original-work')
+
+
 def test_unknown_exit_retains_original_endpoints_and_control_service():
     execution = object.__new__(driver.DataflowExecution)
     endpoint = object()

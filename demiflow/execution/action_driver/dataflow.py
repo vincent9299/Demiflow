@@ -2892,6 +2892,8 @@ class DataflowExecution:
             return
         from demiflow.execution.contracts.checkpoint import artifact_json
         item = self._pending_completions[work_id]
+        if item['released']:
+            return  # A duplicate completion cannot rebind an already reused shell.
         value = item['completion']
         endpoint = self._endpoints[value.allocation_id]
         work = self._works[work_id]
