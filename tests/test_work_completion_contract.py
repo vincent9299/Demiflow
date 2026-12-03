@@ -506,6 +506,9 @@ def test_whole_final_requires_authenticated_work_completion_and_prepared_fault_r
             driver._completed_save = None
             driver._graph_write = None
             driver._chunk_domains = {}
+            driver._source_windows = {}
+            driver._source_done = set()
+            driver._source_credit_needs_rotation = False
             driver._endpoints, driver._current_worker_observations = {}, {}
             driver._active_worker_allocations = set()
             driver._control_observations_delivered = False
