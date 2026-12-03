@@ -106,3 +106,77 @@ def test_new_source_media_does_not_weaken_compute_completed_identity():
                           value.partition_id, (value.sources[0].split_id,), ())
     with pytest.raises(d.DataflowError, match='independent work'):
         completed_identity(work, value, bounds=bounds())
+
+
+def source_contribution():
+    value = source_completion()
+    return d.CutContribution(cut_id='d' * 64, participant_id=value.participant_id,
+        boot_id=value.boot_id, sources=value.sources, operator_states={}, channels={},
+        buffers=(), effects=(), sinks={}, final=False, schema='demiflow.dataflow_cut_contribution.v6',
+        work_id=value.work_id, allocation_id=value.allocation_id, assignment_epoch=value.assignment_epoch,
+        chunk=None, completion_ref=make('ArtifactRef', key='completion', media_type=d.WORK_COMPLETION_MEDIA),
+        local_boundary_ref=make('ArtifactRef', key='local', media_type=local.LOCAL_BOUNDARY_MEDIA_V3))
+
+
+def test_source_completion_crosses_original_cut_contribution_and_recovery_entries(monkeypatch):
+    from test_chunk_cut_contract import cut
+    value, contribution = source_completion(), source_contribution()
+    work = d.PartitionWork('demiflow.partition_work.v1', value.work_id, value.stage_id,
+                          value.partition_id, (value.sources[0].split_id,), ())
+    request = cut(work, work_assignments={work.work_id: (value.allocation_id, value.boot_id, value.assignment_epoch)},
+                  handoff_completions={value.work_id: contribution.completion_ref})
+    roots = {contribution.completion_ref, contribution.local_boundary_ref}
+    roots.update(value.sources[0].pending_refs)
+    if value.sources[0].lease_ref is not None:
+        roots.add(value.sources[0].lease_ref)
+    image = d.RecoveryImage(commit_id='f' * 64, cut=request, contributions=(contribution,),
+        confirmed_sinks={}, source_vector=value.sources, schema='demiflow.dataflow_recovery_image.v6',
+        completed_work={value.work_id: contribution.completion_ref}, chunk_frontiers={},
+        resume_work_ids=(), material_roots=tuple(roots), evidence_refs=(), drained_outputs=())
+    frames = []
+    for item in (contribution, request, image):
+        name = type(item).__name__
+        raw = wire.encode_wire(item, type_name=name, bounds=bounds())
+        frame = json.loads(raw)
+        assert frame['schema'] == 'demiflow.runtime_wire.v6'
+        assert wire.decode_wire(raw, type_name=name, bounds=bounds()) == item
+        frames.append((name, frame['payload']))
+    assert wire.recovery_image_roots(image, bounds=bounds())[0] == image.material_roots
+    with pytest.raises(d.DataflowError, match='resumable'):
+        replace(image, resume_work_ids=(work.work_id,))
+    def forbidden(*args, **kwargs):
+        raise AssertionError('pure source contribution validation constructed DTO')
+    monkeypatch.setattr(wire, '_construct_payload', forbidden)
+    monkeypatch.setattr(d.CutContribution, '__init__', forbidden)
+    for name, payload in frames:
+        wire.validate_dataflow_record(payload, type_name=name, bounds=bounds())
+
+
+@pytest.mark.parametrize('kind', ['missing_source', 'two_sources', 'not_eof', 'state', 'channels',
+                                  'buffers', 'effects', 'sinks', 'missing_boundary', 'whole_boundary',
+                                  'wrong_completion_media', 'old_schema'])
+def test_source_completed_contribution_refuses_incomplete_or_mixed_roles_at_both_entries(kind):
+    value = source_contribution()
+    ref = make('ArtifactRef')
+    changes = {
+        'missing_source': dict(sources=()),
+        'two_sources': dict(sources=(value.sources[0], replace(value.sources[0], split_id='e' * 64))),
+        'not_eof': dict(sources=(replace(value.sources[0], end_of_input=False),)),
+        'state': dict(operator_states={'op': ref}), 'channels': dict(channels={'channel': asdict(ref)}),
+        'buffers': dict(buffers=(ref,)), 'effects': dict(effects=(ref,)), 'sinks': dict(sinks={'sink': ref}),
+        'missing_boundary': dict(local_boundary_ref=None),
+        'whole_boundary': dict(local_boundary_ref=replace(value.local_boundary_ref, media_type=local.LOCAL_BOUNDARY_MEDIA_V4)),
+        'wrong_completion_media': dict(completion_ref=ref),
+        'old_schema': dict(schema='demiflow.dataflow_cut_contribution.v5'),
+    }[kind]
+    with pytest.raises(d.DataflowError):
+        replace(value, **changes)
+    payload = json.loads(wire.encode_wire(value, type_name='CutContribution', bounds=bounds()))['payload']
+    for key, changed in changes.items():
+        if key == 'sources': changed = [cursor_json(cursor) for cursor in changed]
+        elif key in ('buffers', 'effects'): changed = [asdict(item) for item in changed]
+        elif key in ('operator_states', 'sinks'): changed = {name: asdict(item) for name, item in changed.items()}
+        elif key in ('local_boundary_ref', 'completion_ref') and changed is not None: changed = asdict(changed)
+        payload[key] = changed
+    with pytest.raises(d.DataflowError):
+        wire.validate_dataflow_record(payload, type_name='CutContribution', bounds=bounds())
