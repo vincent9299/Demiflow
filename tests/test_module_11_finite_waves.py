@@ -88,7 +88,7 @@ def test_actual_consumer_does_not_turn_missing_ranges_into_producer_custody(tmp_
             prove(items, items[4], completed, boundaries)
 
 
-def active_sealed(store, *, total=4, include_consumer=True):
+def active_sealed(store, *, total=4, include_consumer=True, sealed=True):
     """Build real original channel/frontier artifacts without natural EOF proof."""
     from demiflow.execution.contracts.dataflow import CutContribution
     from demiflow.execution.contracts.recovery_contract import identity, document
@@ -99,16 +99,24 @@ def active_sealed(store, *, total=4, include_consumer=True):
     doc, = channels.read_completion_frontiers(completed, physical=physical, store=store, bounds=bounds).values()
     member, = channels.channel_producer_completions(doc['channel_state'])
     state = channels.open_channels((spec,), services=SimpleNamespace(store=store, bounds=bounds, check_stop=lambda: None))
-    state.register_completion(spec.channel_id, member)
+    if sealed:
+        state.register_completion(spec.channel_id, member)
     # Sent producer EOI is in the worker frontier. Input channel EOI stays empty.
     refs = channels.snapshot_channels(state, cut=request, store=store)
     assert state.eoi_partitions(spec.channel_id) == ()
     frontier = dict(schema='demiflow.worker-frontier.v6', nodes=[], splits=[], inputs=[],
         finished_ports=[], closed_inputs=[], closed_outputs=[], durable_deliveries={},
-        emitted_eoi=[spec.edge_id], metrics={}, event_sequence=1, consumed_deliveries={},
+        emitted_eoi=[spec.edge_id] if sealed else [], metrics={}, event_sequence=1, consumed_deliveries={},
         memory_frontiers={}, transport_tails={}, finite_reads={})
     raw = document(frontier)
     frontier_ref = store.put(iter((raw,)), max_bytes=len(raw), media_type='application/json')
+    states = {identity(['worker-frontier', work.partition_id]): frontier_ref}
+    if not sealed:
+        from demiflow.execution.storage.segments import block_totals
+        _, size = block_totals(store, member.manifest_ref, bounds)
+        raw = document(dict(ref=asdict(member.manifest_ref), count=total, bytes=size))
+        states[identity(['finite-spool', spec.channel_id])] = store.put(iter((raw,)),
+            max_bytes=len(raw), media_type='application/json')
     boundary = fixture()[-1][work.work_id]
     boundary.update(schema=contract.LOCAL_BOUNDARY_SCHEMA_V2,
                     prefix=dict(inputs=[], outputs=[], output_positions=[]))
@@ -118,7 +126,7 @@ def active_sealed(store, *, total=4, include_consumer=True):
     raw = contract.encode_local_boundary(boundary, bounds=bounds)
     boundary_ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=contract.LOCAL_BOUNDARY_MEDIA_V2)
     contribution = CutContribution(request.cut_id, completed.participant_id, completed.boot_id,
-        (), {identity(['worker-frontier', work.partition_id]): frontier_ref},
+        (), states,
         {key: asdict(ref) for key, ref in refs.items()}, (), (), {}, False,
         schema='demiflow.dataflow_cut_contribution.v5', work_id=work.work_id,
         allocation_id=completed.allocation_id, assignment_epoch=completed.assignment_epoch,
@@ -128,6 +136,49 @@ def active_sealed(store, *, total=4, include_consumer=True):
         delivery_evidence=evidence(boundaries, request, graph, bounds), terminal_evidence={},
         active_contributions={work.work_id: contribution})
     return boundaries, contribution, frontier, args
+
+
+@pytest.mark.parametrize('total', [0, 4])
+def test_nonfinal_open_finite_output_uses_original_spool_without_seal_or_eoi(tmp_path, total):
+    with store_fixture(tmp_path) as (_, store, _):
+        boundaries, contribution, frontier, args = active_sealed(store, total=total,
+            include_consumer=False, sealed=False)
+        proof = prove_local_boundaries(boundaries, **args)
+        assert not proof.completed_digests and not frontier['emitted_eoi']
+        assert set(proof.boundary_digests) == {contribution.work_id}
+        with pytest.raises(DataflowError, match='successful producer'):
+            prove_local_boundaries(boundaries, **dict(args, cut=replace(args['cut'], final=True),
+                active_contributions={contribution.work_id: replace(contribution, final=True)}))
+
+
+@pytest.mark.parametrize('fault', ['consumer', 'missing', 'count', 'bytes', 'logical', 'body'])
+def test_open_finite_output_cannot_claim_consumer_or_unproved_spool(tmp_path, fault):
+    import json
+    from demiflow.execution.contracts.recovery_contract import identity, document
+    with store_fixture(tmp_path) as (_, store, _):
+        boundaries, contribution, frontier, args = active_sealed(store,
+            include_consumer=fault == 'consumer', sealed=False)
+        key = identity(['finite-spool', args['physical'].exchanges[0].channel_id])
+        states = dict(contribution.operator_states)
+        if fault == 'missing':
+            states.pop(key)
+        elif fault in ('count', 'bytes', 'body'):
+            ref = states[key]
+            value = json.loads(b''.join(store.read(ref, max_bytes=ref.size_bytes)))
+            if fault == 'body':
+                value['ref']['digest'] = 'f' * 64
+            else:
+                value[fault] += 1
+            raw = document(value)
+            states[key] = store.put(iter((raw,)), max_bytes=len(raw), media_type='application/json')
+        elif fault == 'logical':
+            output = boundaries[contribution.work_id]['outputs'][0]
+            output.update(rows=5, end_output=5)
+            output['output_id'] = contract.checkpoint_output_id(output, work_id=contribution.work_id, bounds=args['bounds'])
+        contribution = replace(contribution, operator_states=states)
+        args['active_contributions'] = {contribution.work_id: contribution}
+        with pytest.raises(DataflowError):
+            prove_local_boundaries(boundaries, **args)
 
 
 @pytest.mark.parametrize('total,include_consumer', [(4, True), (0, True), (4, False)])
