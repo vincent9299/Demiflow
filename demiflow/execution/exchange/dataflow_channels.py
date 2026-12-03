@@ -1044,6 +1044,26 @@ def _completion_specs(completion, physical, bounds):
     specs = {spec.channel_id: spec for spec in physical.exchanges
              if bool(stage_partitions.intersection(spec.producer_partitions))
              != bool(stage_partitions.intersection(spec.consumer_partitions))}
+    if any(spec.chunk_domain_id is not None for spec in specs.values()):
+        # An independent SourceChunkReader owns its source cursor and domain
+        # handoffs, not ordinary routed channel ledgers. Authenticate this
+        # exact sealed source role before excluding its domain output edges.
+        source = next((item for item in physical.sources
+                       if stage.occurrences == (item.source_id,)), None)
+        policies = [policy for policy in physical.chunk_policies.values()
+                    if source is not None and policy.occurrences[0] == source.source_id]
+        split = next((item for item in physical.splits if len(completion.sources) == 1
+                      and item.split_id == completion.sources[0].split_id), None)
+        policy = policies[0] if len(policies) == 1 else None
+        if (completion.chunk is not None or source is None or policy is None or split is None
+                or split.source_id != source.source_id or split.split_id not in policy.source_split_ids
+                or completion.completion_reason != 'source_exhausted'
+                or completion.operator_states or completion.buffers or completion.effects or completion.sinks
+                or any(spec.chunk_domain_id != policy.domain_id or spec.mode != policy.handoff_mode
+                       or partition not in spec.producer_partitions
+                       or stage_partitions.intersection(spec.consumer_partitions) for spec in specs.values())):
+            _fail('FENCED', 'Domain source completion differs from its independent sealed source work')
+        specs = {}
     if specs.keys() != completion.channels.keys():
         _fail("CORRUPT_ARTIFACT", "channel completion must cover every owned input and output")
     return specs
