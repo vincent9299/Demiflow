@@ -16,7 +16,7 @@ def test_original_k3_assign_requires_activation_before_any_state_or_service_chan
         before = runtime.plan_revision, runtime.assignment
         try:
             with pytest.raises(ProtocolError, match='requires activation'):
-                runtime._execute('Assign', {'assignment': control}, int(time.time()*1000))
+                runtime._execute('Assign', {'assignment': {}}, int(time.time()*1000))
             assert (runtime.plan_revision, runtime.assignment) == before
             assert runtime._v3_executor is None
         finally:
