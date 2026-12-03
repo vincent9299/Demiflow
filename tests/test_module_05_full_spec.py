@@ -146,3 +146,78 @@ def test_chunk_seal_rejects_rows_that_differ_from_cursor_span():
     wrapper._start, wrapper._rows = start, 3
     with pytest.raises(DataflowError, match='sequence span'):
         wrapper._seal()
+
+
+# -- second round: remaining in-module alignment ---------------------------------
+
+def test_binary_file_content_is_proven_before_open_returns(tmp_path):
+    path = tmp_path / 'b.bin'
+    path.write_bytes(b'payload')
+    plan = FileSource('binary_files', (str(path),), {})
+    store = FakeStore()
+    snapshot = make_snapshot(plan, store)
+    split = first_split(snapshot, plan)
+    services = make_services(store, plan, snapshot.source_id)
+    path.write_bytes(b'changed')
+    with pytest.raises(DataflowError) as caught:
+        source.open_source_reader(snapshot, split, cursor=None, services=services)
+    assert caught.value.code == 'SOURCE_CHANGED'
+    path.write_bytes(b'payload')
+    reader = source.open_source_reader(snapshot, split, cursor=None, services=services)
+    assert reader._input is not None  # proven descriptor handed to read_binary_row
+    assert [dict(r.inline)['bytes'] for r in drain(reader)] == [b'payload']
+    reader.close()
+
+
+def test_native_row_without_held_backing_is_rejected():
+    from demiflow.execution.contracts.dataflow import BufferRowRef
+    reader = sr.RangeReader.__new__(sr.RangeReader)
+    reader._native_source_block = None
+    row = BufferRowRef.__new__(BufferRowRef)
+    object.__setattr__(row, 'block', object())
+    with pytest.raises(DataflowError, match='not held by its original owner'):
+        reader.measured_row_size(row)
+
+
+def test_arrow_block_conversion_is_admitted_before_to_pylist():
+    import pyarrow as pa
+    peaks = []
+    rows = list(sr._block_rows(pa.table({'a': [1, 2, 3]}), max_rows=10, max_bytes=1 << 20,
+                               admit=peaks.append))
+    assert rows == [{'a': 1}, {'a': 2}, {'a': 3}] and len(peaks) == 3 and min(peaks) > 0
+    def refuse(peak):
+        raise DataflowError('BUDGET_EXCEEDED', 'grant exhausted')
+    with pytest.raises(DataflowError, match='grant exhausted'):
+        list(sr._block_rows(pa.table({'a': [1]}), max_rows=10, max_bytes=1 << 20, admit=refuse))
+
+
+def test_verify_rejects_sql_or_iterable_capability_claims():
+    snapshot = NS(source_id='a' * 64, kind='sql', replay='seek', immutable_identity={'snapshot_id': None},
+                  finite=True, manifest_ref=None)
+    split = SourceSplit(identity(['a' * 64, {'partition': '0'}]), 'a' * 64, {'partition': '0'},
+                        {'snapshot_id': None, 'partition': '0', 'last_key': None}, None, 'test-source-domain')
+    with pytest.raises(DataflowError):
+        source._verify_split_positions(snapshot, 'sql', split)
+    iterable = NS(source_id='a' * 64, kind='iterable', replay='seek', immutable_identity={}, finite=True)
+    with pytest.raises(DataflowError):
+        source._verify_split_positions(iterable, 'iterable', split)
+
+
+def test_failed_setup_closes_reader_and_keeps_original_error(tmp_path):
+    plan = RangeSource(4)
+    store = FakeStore()
+    snapshot = make_snapshot(plan, store)
+    split = first_split(snapshot, plan)
+    services = make_services(store, RangeSource(9), snapshot.source_id)
+    reader = sr.RangeReader(snapshot, services=services)
+    with pytest.raises(DataflowError) as caught:
+        reader.open(split, None)
+    assert caught.value.code == 'SOURCE_CHANGED' and reader._closed and not reader._opened
+
+
+def test_chunk_wrapped_reader_refuses_whole_batch_scan():
+    reader = sr.LanceReader.__new__(sr.LanceReader)
+    reader._closed, reader._opened, reader._chunk_services_base = False, True, None
+    reader._chunk_wrapped, reader._eoi = True, False
+    with pytest.raises(DataflowError, match='chunk boundary'):
+        reader.next_arrow_batch(1, 1)

@@ -147,6 +147,9 @@ class SourceChunkReader:
         if proof is None or proof[0] > policy.source_cursor_metadata_bytes or proof[1] > policy.source_record_metadata_bytes:
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Source lacks its sealed chunk metadata proof')
         self.reader, self.split, self.policy, self.services = reader, split, policy, services
+        # The wrapped reader may only advance through next_chunk's per-record
+        # boundary; whole-batch native scans are refused from now on.
+        reader._chunk_wrapped = True
         self.split_ordinal, self.next_chunk_ordinal = split_ordinal, next_chunk_ordinal
         self.consumed_through, self._put_peer = consumed_through, put_peer
         self._ready, self._unsent, self._ready_records = {}, [], {}

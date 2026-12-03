@@ -221,6 +221,23 @@ class _BaseReader:
     def retained_bytes(self):
         return self.buffered_bytes + self.pending_record_bytes
 
+    def _admit_decode(self, peak):
+        """Admit a decoder/conversion peak that already includes this reader's holding.
+
+        Within a Worker the original shared frame call composes it with every
+        other admitted owner of the same grant; standalone readers use the
+        assignment's resident grant. Neither path creates another budget.
+        """
+        from demiflow.execution.contracts.record_codec import admit_workspace
+        bounds = self._services.bounds
+        shared = getattr(self, '_shared_frame_call', None)
+        if shared is not None:
+            shared(admit_workspace, peak, bounds, _frame_source_reader_growth=self)
+            return
+        admit_workspace(peak, bounds,
+                        resident_bytes=stage_resident_bytes(getattr(self._services, 'assignment', None)),
+                        retained=self.retained_bytes - self.buffered_bytes)
+
     def bind_chunk_services(self, services: RuntimeServices | None) -> None:
         """Bind one durable source scope before any write; detach preserves type.
 
@@ -238,6 +255,11 @@ class _BaseReader:
             schema = self._schemas._output[0]
             if schema is None and self._schema_ref is not None:
                 schema = self._schemas.read(self._schema_ref)
+            if schema is not None:
+                # At most one schema value survives detach, within the
+                # original <=64KiB schema/control bound.
+                from demiflow.execution.contracts.record_schema import encode_schema
+                encode_schema(schema, bounds=self._services.bounds)
             self._chunk_schema = schema
             self._schema_ref = None
             self._schemas._input = self._schemas._output = (None, None)
@@ -262,9 +284,18 @@ class _BaseReader:
     # -- lifecycle ---------------------------------------------------------
     def open(self, split: SourceSplit, cursor: SourceCursor | None) -> None:
         self._open_position(split, cursor)
-        self._setup(split)
-        validate_source_control(self._snapshot, self._offset, self._next_sequence,
-                                history=cursor is not None)
+        try:
+            self._setup(split)
+            validate_source_control(self._snapshot, self._offset, self._next_sequence,
+                                    history=cursor is not None)
+        except BaseException as error:
+            # A failed setup closes whatever it already created and keeps the
+            # original error; the reader never becomes pullable.
+            try:
+                self.close()
+            except BaseException as cleanup:
+                error.add_note('Source setup cleanup failed: ' + type(cleanup).__name__)
+            raise
         self._opened = True
 
     def restore_chunk_position(self, split: SourceSplit, cursor: SourceCursor) -> None:
@@ -449,6 +480,12 @@ class _BaseReader:
         """
         from demiflow.execution.contracts.dataflow import BufferRowRef
         if type(row) is BufferRowRef:
+            # The complete backing must already be held: either this reader's
+            # own native source window or a block sealed from this work's 09
+            # output allocation. Any other native row has no proven owner.
+            output, self._output_block = getattr(self, '_output_block', None), None
+            if row.block is not self._native_source_block and (output is None or output() is not row.block):
+                raise DataflowError('INVALID_CONTRACT', 'Native source row backing is not held by its original owner')
             if self._measure_row_copies:
                 from demiflow.execution.contracts.record_codec import admit_workspace, metadata_bytes
                 shell = sys.getsizeof(row) + (metadata_bytes(row.field_map) if row.field_map is not None else 0)
@@ -784,23 +821,6 @@ class FileReader(_BaseReader):
     def _hold_decode(self, size):
         self._decode_hold = size
 
-    def _admit_decode(self, peak):
-        """Admit a decoder peak that already includes this reader's holding.
-
-        Within a Worker the original shared frame call composes it with every
-        other admitted owner of the same grant; standalone readers use the
-        assignment's resident grant. Neither path creates another budget.
-        """
-        from demiflow.execution.contracts.record_codec import admit_workspace
-        bounds = self._services.bounds
-        shared = getattr(self, '_shared_frame_call', None)
-        if shared is not None:
-            shared(admit_workspace, peak, bounds, _frame_source_reader_growth=self)
-            return
-        admit_workspace(peak, bounds,
-                        resident_bytes=stage_resident_bytes(getattr(self._services, 'assignment', None)),
-                        retained=self.retained_bytes - self.buffered_bytes)
-
     def _format_io(self):
         from demiflow.execution.contracts.record_codec import resident_limit
         from .file_formats import read_chunk
@@ -881,10 +901,11 @@ class FileReader(_BaseReader):
         # stream from _setup; every other format opens its own descriptor.
         _close_source_handles(self, ('_iter', '_input'))
         path = self._paths[self._file_index]
-        if self._format not in ('csv', 'binary_files'):
+        if self._format != 'csv':
             # Prove content now, before open() returns or any row is decoded;
-            # the decoder then reads only this descriptor. CSV/binary prove
-            # their own descriptor in open_csv_split/read_binary_row.
+            # the decoder then reads only this descriptor (binary_files fills
+            # its output buffer from it and re-checks the same FD). CSV proves
+            # its split stream in open_csv_split.
             self._input = self._verified_input(path)
         self._iter = self._file_rows(path)
         try:
@@ -973,7 +994,9 @@ class FileReader(_BaseReader):
             return
         if fmt == "binary_files":
             from .binary_rows import read_binary_row
-            yield read_binary_row(self, path, display_path=display_path, chunk=chunk)
+            box = [read_binary_row(self, path, display_path=display_path, chunk=chunk)]
+            self._note_output_block(box[0])
+            yield box.pop()
             return
         if fmt == "csv":
             if any(options.get(key) is not None for key in
@@ -1181,7 +1204,19 @@ class FileReader(_BaseReader):
         # Pillow decodes from the very descriptor whose content was proven.
         with self._take_input(path) as stream:
             box = [read_image_row(self, stream, display_path=self._display_paths[self._file_index])]
+        self._note_output_block(box[0])
         yield box.pop()
+
+    def _note_output_block(self, row):
+        """Remember, without owning, a block sealed from this work's 09 output.
+
+        Only a weak reference is kept: the reader must not become another
+        holder of the output allocation, whose publication requires that the
+        work keeps no alias besides the row itself.
+        """
+        import weakref
+        from demiflow.execution.contracts.dataflow import BufferRowRef
+        self._output_block = weakref.ref(row.block) if type(row) is BufferRowRef else None
 
     def _close_stream(self) -> None:
         _close_source_handles(self, ('_iter', '_input', '_stream'))
@@ -1329,6 +1364,8 @@ class LanceReader(_BaseReader):
         from demiflow.lance.storage import open_lance_dataset
         from demiflow.lance.model import LanceScanSpec
         query = self._plan.query
+        if self._chunk_services_base is not None or getattr(self, '_chunk_wrapped', False):
+            return False  # Chunked sources keep the per-record boundary.
         if (type(query) is not LanceScanSpec or self._global or self._replay_pending
                 or self._offset.get('arrow_batch') is not None
                 or query.version != self._version or self._version != self._snapshot.immutable_identity['version']):
@@ -1380,6 +1417,9 @@ class LanceReader(_BaseReader):
         """Advance to the next unread source row only for the returned contiguous slice."""
         from demiflow.execution.contracts.record_codec import _value_upper, row_upper
         self._check_open()
+        if self._chunk_services_base is not None or getattr(self, '_chunk_wrapped', False):
+            # Chunked sources advance only through the per-record chunk boundary.
+            raise DataflowError('FENCED', 'Chunked source cannot bypass its record chunk boundary')
         if self._eoi:
             return None
         if (type(max_rows) is not int or type(max_bytes) is not int
@@ -1798,7 +1838,8 @@ class TaskReader(_BaseReader):
                 except StopIteration:
                     return
                 rows = _block_rows(block, max_rows=self._services.bounds.max_output_rows,
-                                   max_bytes=self._services.bounds.max_batch_bytes)
+                                   max_bytes=self._services.bounds.max_batch_bytes,
+                                   admit=self._admit_decode)
                 try:
                     while True:
                         next_count = source_control_integer(emitted, 'Task emitted rows', advance=1)
@@ -1888,8 +1929,13 @@ def _precheck_factory(factory: Any) -> None:
 
 
 
-def _block_rows(block: Any, *, max_rows: int, max_bytes: int) -> Iterator[Any]:
-    """Convert an already received finite block without materializing all rows."""
+def _block_rows(block: Any, *, max_rows: int, max_bytes: int, admit=None) -> Iterator[Any]:
+    """Convert an already received finite block without materializing all rows.
+
+    ``admit`` receives each Arrow row conversion peak (the received block's
+    real buffers plus that Python row) before slice(1).to_pylist allocates,
+    so the conversion stays within the reader's original grant.
+    """
     if type(max_rows) is not int or max_rows <= 0 or type(max_bytes) is not int or max_bytes <= 0:
         raise DataflowError('INVALID_CONTRACT', 'Source block needs positive finite row/byte bounds')
     from demiflow.execution.contracts.record_codec import _typed_shape
@@ -1920,7 +1966,19 @@ def _block_rows(block: Any, *, max_rows: int, max_bytes: int) -> Iterator[Any]:
         row_limit(block.num_rows)
         if block.get_total_buffer_size() > max_bytes:
             raise DataflowError('BUDGET_EXCEEDED', 'Source Arrow backing exceeds the block byte bound')
-        rows = (block.slice(index, 1).to_pylist()[0] for index in range(block.num_rows))
+        held = block.get_total_buffer_size()
+        def arrow_rows():
+            from demiflow.execution.outputs.row_memory import arrow_row_bound
+            batches = block.to_batches() if isinstance(block, pa.Table) else (block,)
+            for batch in batches:
+                for index in range(batch.num_rows):
+                    part = batch.slice(index, 1)
+                    if admit is not None:
+                        admit(held + arrow_row_bound(part, 0) + 256)
+                    box = [part.to_pylist()[0]]
+                    del part
+                    yield box.pop()
+        rows = arrow_rows()
     elif type(block).__module__.split('.')[0] == 'pandas':
         import pandas as pd
         if not isinstance(block, pd.DataFrame):

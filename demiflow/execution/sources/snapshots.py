@@ -1000,6 +1000,15 @@ def _verify_split_positions(snapshot, kind, split):
         if (type(fragments) not in (list, tuple) or len(set(fragments)) != len(fragments)
                 or any(type(f) is not int or f < 0 for f in fragments)):
             bad('Lance split fragments are not unique native fragment ids')
+    elif kind == 'sql':
+        # The built-in DB-API reader has only direct attempt reads or a
+        # complete spool; no sealed text can claim a seek capability.
+        if (snapshot.replay not in ('attempt_only', 'durable_spool')
+                or facts.get('snapshot_id') is not None or facts.get('keyset')):
+            bad('SQL snapshot claims a capability its reader does not have')
+    elif kind == 'iterable':
+        if snapshot.replay != 'attempt_only' or snapshot.finite is not False:
+            bad('Iterable source snapshot claims replay it cannot provide')
     elif kind == 'datasource':
         for name in ('task_index', 'task_count', 'planning_parallelism', 'start_position'):
             if name not in locator:
