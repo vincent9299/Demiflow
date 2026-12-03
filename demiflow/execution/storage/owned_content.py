@@ -506,6 +506,84 @@ def bind_external_content(store, *, spec, services, occurrence):
     return make_reference
 
 
+def bind_external_publication_content(content_store, *, action, parent_action_id,
+                                      occurrence, target_identity, artifact_store, bounds):
+    """Bind an original write child to its already prepared persistent domain.
+
+    12 calls this once before business preparation. The actual Driver host
+    comes from 08's original run carrier; 15 authenticates its parent, target
+    and occurrence. This narrow maker retains that one operation deadline.
+    """
+    import time
+    from collections.abc import Mapping
+    from dataclasses import asdict
+    from demiflow.objects import (LocalObjectStore, ObjectRef, local_content_declaration,
+                                  inspect_local_content)
+    from ..contracts.dataflow import DomainProof, ExternalContent, thaw_json
+    from ..contracts.record_codec import admit_workspace, metadata_bytes
+    from ..hosts.configuration import current_publication_host
+    from ..hosts.store_capabilities import external_content_namespace
+    from .staging import _command_deadline
+
+    if type(content_store) is not LocalObjectStore:
+        raise DataflowError('FENCED', 'Publication requires its exact declared content provider')
+    deadline = _command_deadline(action, bounds)
+    run = action.context
+
+    def check():
+        run.check_stop()
+        if time.monotonic() >= deadline:
+            raise DataflowError('DEADLINE_EXCEEDED', 'Publication exhausted its original preparation deadline')
+
+    check()
+    original = local_content_declaration(content_store,
+        dict(root=str(content_store.directory), relocations=(), layout='sha256_prefix2'))
+    retained = 4 * metadata_bytes(original) + 4096
+    admit_workspace(retained, bounds)
+    host_id = current_publication_host(worker_host=run.worker_host, deadline=deadline)
+    result = run.journal.external_publication_binding(run.fence,
+        parent_action_id=parent_action_id, scope_action_id=action.action_id,
+        occurrence_id=occurrence, target_identity=target_identity,
+        provider=original['provider'], store_identity=thaw_json(original['store_identity']),
+        host_id=host_id, bounds=bounds)
+    if (not isinstance(result, Mapping) or set(result) != {'provider', 'store_identity', 'proof'}
+            or result['provider'] != original['provider']
+            or result['store_identity'] != original['store_identity']):
+        raise DataflowError('FENCED', 'Publication lost its original provider binding')
+    retained += 4 * metadata_bytes(result)
+    admit_workspace(retained + 65536, bounds)
+    proof = DomainProof(**result['proof'])
+    if not proof.durable or proof.host_id != host_id or proof.store_id != original['store_identity']['store_id']:
+        raise DataflowError('FENCED', 'Publication proof differs from its actual original Driver')
+    with artifact_store.file_slots(3):
+        if external_content_namespace(original['store_identity'], deadline=deadline) != proof.namespace_digest:
+            raise DataflowError('FENCED', 'Publication lost its prepared physical namespace')
+    check()
+
+    def make_reference(object_ref, size_bytes):
+        check()
+        if (type(object_ref) is not ObjectRef or type(size_bytes) is not int or not 0 <= size_bytes < 2**63
+                or LocalObjectStore.recovery_identity(content_store) != dict(original['store_identity'])
+                or current_publication_host(worker_host=run.worker_host, deadline=deadline) != host_id):
+            raise DataflowError('FENCED', 'Published material differs from its original provider or Driver')
+        reference = ExternalContent('external_content', original['provider'], proof.store_id,
+            asdict(object_ref), size_bytes, proof, original['retention'])
+        admit_workspace(retained + 4 * metadata_bytes(reference) + 65536, bounds)
+        with artifact_store.file_slots(5):
+            if external_content_namespace(original['store_identity'], deadline=deadline) != proof.namespace_digest:
+                raise DataflowError('FENCED', 'Published material lost its original physical namespace')
+            try:
+                inspect_local_content(content_store, object_ref, expected_size=size_bytes, check_stop=check)
+            except (OSError, ValueError) as exc:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Published material failed full-byte inspection') from exc
+            if external_content_namespace(original['store_identity'], deadline=deadline) != proof.namespace_digest:
+                raise DataflowError('FENCED', 'Published material namespace changed during inspection')
+        check()
+        return reference
+
+    return make_reference
+
+
 def inspect_external_content(journal, reference, *, store, bounds, deadline, check):
     """Inspect only a persistent provider authenticated by its original journal.
 

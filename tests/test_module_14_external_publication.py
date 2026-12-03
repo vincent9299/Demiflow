@@ -1,5 +1,6 @@
 """Actual sealed writes acquire their persistent domain before business I/O."""
-from dataclasses import asdict
+from dataclasses import asdict, replace
+from pathlib import Path
 
 import pytest
 
@@ -88,3 +89,65 @@ def test_published_write_destination_is_never_recreated_on_retry(tmp_path):
                 pytest.fail('Published destination was recreated')
         assert not physical.exists()
         assert execution._action.context.journal.storage_usage() == before
+
+
+def publication_maker(execution, *, bounds=None, target=None):
+    from demiflow.objects import LocalObjectStore
+    from demiflow.execution.pipeline.run_context import RunAction
+    from demiflow.execution.storage.owned_content import bind_external_publication_content
+    node, declaration, scope = write_scope(execution)
+    run = execution._action.context
+    action = RunAction(run, 'original-publication', scope)
+    store = LocalObjectStore(**{key: value for key, value in declaration['store_identity'].items()
+                               if key != 'layout'})
+    maker = bind_external_publication_content(store, action=action,
+        parent_action_id=execution._action.action_id, occurrence=node.occurrence_id,
+        target_identity=scope['target'] if target is None else target,
+        artifact_store=execution._store, bounds=bounds or execution._bounds)
+    return store, maker
+
+
+def test_publication_maker_uses_actual_driver_and_original_scope_without_gc(tmp_path):
+    target = target_at(tmp_path / 'library')
+    with prepared(tmp_path, data.from_items([{'value': 1}]).write(target, mode='append'),
+                  options={'max_active_workers': 1}) as execution:
+        from demiflow.execution.storage.owned_content import inspect_external_content
+        assert execution._store.reclamation_binding is None
+        store, maker = publication_maker(execution)
+        raw = b'original publication content'
+        object_ref = store.put(raw, max_bytes=len(raw))
+        slots = execution._store.open_file_slots
+        typed = maker(object_ref, len(raw))
+        assert typed.provider == 'local_sha256_v1' and typed.retention == 'provider_persistent'
+        assert typed.domain.host_id == 'local'
+        version = inspect_external_content(execution._action.context.journal, typed,
+            store=execution._store, bounds=execution._bounds, deadline=execution._preparation_deadline,
+            check=execution._action.context.check_stop)
+        assert version['size'] == len(raw) and execution._store.open_file_slots == slots
+        assert not Path(target.library.index_path).exists()
+
+
+def test_publication_maker_rejects_foreign_target_before_business_io(tmp_path):
+    target = target_at(tmp_path / 'library')
+    with prepared(tmp_path, data.from_items([{'value': 1}]).write(target, mode='append'),
+                  options={'max_active_workers': 1}) as execution:
+        files = set((tmp_path / 'library' / 'objects').rglob('*'))
+        with pytest.raises(DataflowError):
+            publication_maker(execution, target={'foreign': 'target'})
+        assert set((tmp_path / 'library' / 'objects').rglob('*')) == files
+        assert not Path(target.library.index_path).exists()
+
+
+def test_publication_maker_preserves_its_one_original_deadline(tmp_path, monkeypatch):
+    import time
+    target = target_at(tmp_path / 'library')
+    with prepared(tmp_path, data.from_items([{'value': 1}]).write(target, mode='append'),
+                  options={'max_active_workers': 1}) as execution:
+        store, maker = publication_maker(execution, bounds=replace(execution._bounds, timeout_ms=500))
+        raw = b'original content'
+        object_ref = store.put(raw, max_bytes=len(raw))
+        expired = time.monotonic() + 1
+        with monkeypatch.context() as fault:
+            fault.setattr(time, 'monotonic', lambda: expired)
+            with pytest.raises(DataflowError, match='DEADLINE_EXCEEDED'):
+                maker(object_ref, len(raw))
