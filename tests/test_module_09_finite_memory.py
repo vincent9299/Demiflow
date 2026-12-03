@@ -67,6 +67,36 @@ def memory_port(*, memory=1024 * 1024, spill=False, segment_rows=2):
     return _SpoolPort('main', service, segment_rows, memory_bytes=memory, allow_spill=spill)
 
 
+def test_recovery_row_restore_installs_both_ports_and_cursors_atomically(monkeypatch):
+    from types import SimpleNamespace
+    from demiflow.execution.kernels.recovery_rows import RecoveryRows
+    from test_runtime_v3_k import rec
+    port = memory_port()
+    kernel = SimpleNamespace(_services=port._services, _recovery_services=port._services,
+        _finite_windows={'recovery_input_bytes': port._memory_bytes, 'recovery_output_bytes': port._memory_bytes})
+    original = RecoveryRows(kernel)
+    original.inputs.push(rec({'input': 1}))
+    original.inputs.finish()
+    original.outputs.push(rec({'output': 1}))
+    original.outputs.finish()
+    original.prepared = True
+    image = original.snapshot()
+    restored = RecoveryRows(kernel)
+    empty = restored.inputs, restored.outputs
+    monkeypatch.setattr(port._services.store, 'release', lambda *a, **k: pytest.fail('unadopted image released'))
+    with pytest.raises(DataflowError, match='cursor'):
+        restored.restore(dict(image, output_cursor=2))
+    assert (restored.inputs, restored.outputs) == empty
+    assert not restored.prepared and not restored.input_cursor and not restored.output_cursor
+    assert not restored.inputs.count and not restored.outputs.count
+    restored.restore(image)
+    assert restored.prepared and restored.inputs.count == restored.outputs.count == 1
+    assert list(restored.inputs.records()) == list(original.inputs.records())
+    assert list(restored.outputs.records()) == list(original.outputs.records())
+    with pytest.raises(DataflowError, match='already own'):
+        restored.restore(image)
+
+
 def test_memory_takeover_and_eoi_keep_original_records_without_encoding_or_io(monkeypatch):
     from test_runtime_v3_k import rec
     from demiflow.execution.contracts import state_codec
