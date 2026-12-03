@@ -1,0 +1,268 @@
+"""Original 09 capture lifecycle with actual 11 gap and 16 control codecs."""
+from dataclasses import asdict, replace
+from types import SimpleNamespace as NS
+import threading
+import time
+
+import pytest
+
+from demiflow.execution.contracts.dataflow import Record, TransferBlock, thaw_json
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.recovery_contract import identity
+from demiflow.execution.contracts.record_codec import encode_frame, RECORD_FRAMES_MEDIA_TYPE
+from demiflow.execution.contracts.transport import transfer_document
+from demiflow.execution.contracts import checkpoint_control as control, checkpoint_gap_control as gap_control
+from demiflow.execution.exchange.gap_capture import GapCapture
+from demiflow.execution.worker.gap_handoff import GapHandoff, input_boundary
+from demiflow.execution.worker.dataflow_execution import DataflowWorkerExecutor
+from demiflow.execution.worker.frame_workspace import FrameWorkspace
+from demiflow.execution.worker.snapshot import capture_snapshot, persist_snapshot
+from test_runtime_v3_c import make
+from test_runtime_v3_x import make_bounds
+from test_d14_gap_capture import FakeStore, frame_call
+
+
+def fixture():
+    from demiflow.execution.contracts import local_boundary as boundary
+    from demiflow.execution.contracts.dataflow_codec import wire_digest
+    bounds = make_bounds()
+    store = FakeStore()
+    work = make('PartitionWork')
+    lease = make('WorkerLease', stage_id=work.stage_id, partition_ids=(work.partition_id,))
+    spec = make('ExchangeSpec', edge_id='e'*64, producer_partitions=('upstream',),
+                consumer_partitions=(work.partition_id,), route_epoch=1)
+    assignment = make('WorkerAssignment', schema='demiflow.dataflow_assignment.v8', bounds=bounds, lease=lease, attempt=1,
+        stages=(make('StageSpec', stage_id=work.stage_id, partitions=(work.partition_id,),
+            resident_bytes=bounds.max_resident_bytes),), inputs=(spec,))
+    from demiflow.execution.contracts.record_codec import _typed_shape
+    rows = tuple(Record(identity(['original-row', i]), {'index': i}, None, {'x': i},
+        _typed_shape({'x': i}, bounds.max_row_bytes)[0], i, None) for i in range(4))
+    raw = b''.join(encode_frame(record, bounds) for record in rows)
+    ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=RECORD_FRAMES_MEDIA_TYPE)
+    block = TransferBlock('demiflow.transfer_block.v1', '1'*64, 4,
+        sum(row.encoded_bytes for row in rows), ref, None)
+    stream = dict(kind='edge', edge_id=spec.edge_id, producer_partition='upstream',
+        target_partition=work.partition_id, route_epoch=1)
+    value = dict(delivery_id='f'*64, **{k: v for k, v in stream.items() if k != 'kind'},
+        first_route_sequence=0, last_route_sequence=3, block=transfer_document(block, bounds=bounds))
+    descriptor = dict(delivery_id='f'*64, block_id=block.block_id, first_route_sequence=0,
+        last_route_sequence=3, row_count=4, rows=[[1, 3]])
+    selected = dict(kind='edge', through_route=0, blocks=[descriptor])
+    gap = dict(**{k: v for k, v in stream.items() if k != 'kind'},
+        downstream_boundary='d'*64, start_range=selected)
+    coords = dict(plan_revision=assignment.plan_revision, stage_id=work.stage_id, partition_id=work.partition_id)
+    root = boundary.checkpoint_storage_key(assignment.action_id, 'a'*64)
+    capture_id = boundary.checkpoint_gap_capture_key(root, **coords,
+        **{k: v for k, v in gap.items() if k != 'start_range'}, work_id=work.work_id,
+        allocation_id=lease.allocation_id, boot_id=lease.boot_id, assignment_epoch=2)
+    binding = dict(schema='demiflow.checkpoint_capture.v1', cut_key=root, cut_id='a'*64,
+        unit_id=boundary.checkpoint_logical_unit_id(**coords), plan_revision=assignment.plan_revision,
+        role='material_only', request_digest='c'*64, completed=[], gap=gap,
+        works=[dict(work_id=work.work_id, work_digest=wire_digest(work, 'PartitionWork', bounds),
+            allocation_id=lease.allocation_id, boot_id=lease.boot_id, assignment_epoch=2, allocation_scope_id=None)])
+    wire = control.checkpoint_capture_command(None, capture_id=capture_id, role='material_only',
+        work_id=work.work_id, assignment_epoch=2, deadline_ms=10000,
+        gap_binding=None, native_binding=binding, bounds=bounds)
+    command = control.decode_checkpoint_capture_command(wire, bounds=bounds)
+    return NS(bounds=bounds, store=store, work=work, assignment=assignment, rows=rows,
+        stream=stream, value=value, selected=selected, command=command, wire=wire)
+
+
+class Handle:
+    pass
+
+
+def business(f):
+    empty = dict(kind='edge', through_route=0, blocks=[])
+    gap = GapCapture(cut_id=f.command.cut_id, capture_id='b'*64, work_id=f.work.work_id,
+        assignment_epoch=2, stream=f.stream, downstream_boundary='d'*64,
+        processed=empty, pending=empty, bounds=f.bounds)
+    h = Handle()
+    h.command = NS(cut_id=f.command.cut_id, capture_id='b'*64, assignment_epoch=2)
+    h.work, h.services, h.boundary_digest, h.gaps = f.work, NS(bounds=f.bounds), 'd'*64, (gap,)
+    h.inputs = (dict(stream=f.stream, coverage=empty),)
+    h.pending_inputs = ()
+    h.charges = []
+    h.admit_gap_metadata = lambda key, size: h.charges.append((key, size))
+    h.handoff = GapHandoff(h, require_sets=True)
+    return h
+
+
+def saved_fragment(f):
+    gap = GapCapture(cut_id=f.command.cut_id, capture_id=f.command.capture_id, work_id=f.work.work_id,
+        assignment_epoch=2, stream=f.stream, downstream_boundary='d'*64, selected=f.selected, bounds=f.bounds)
+    gap.adopt(f.value, None)
+    gap.persist(store=f.store, owner=f.command.capture_id, frame_call=frame_call)
+    result = gap.snapshot()
+    gap.close()
+    return result
+
+
+def adoption(f, h):
+    return gap_control.checkpoint_gap_adopt(cut_id=h.command.cut_id, capture_id=h.command.capture_id,
+        work_id=h.work.work_id, assignment_epoch=2, boundary_digest=h.boundary_digest,
+        material_capture_id=f.command.capture_id, binding_digest=identity(thaw_json(f.command.native_binding)),
+        gap=saved_fragment(f), bounds=f.bounds)
+
+
+def closed_set(f, command, *, members=None):
+    return dict(schema='demiflow.checkpoint_saver_set.v1', stream=f.stream, boundary_digest='d'*64,
+        members=members if members is not None else [dict(capture_id=command['material_capture_id'],
+            binding_digest=command['binding_digest'], gap_digest=command['gap_digest'])], closed=True)
+
+
+@pytest.mark.parametrize('set_first', [False, True])
+def test_adoption_ack_requires_actual_saver_and_exact_closed_membership(set_first):
+    f = fixture()
+    h = business(f)
+    command = adoption(f, h)
+    if set_first:
+        assert h.handoff.close_sets([closed_set(f, command)])
+    assert h.handoff.accept(command)
+    assert not h.handoff.take_notices()
+    with pytest.raises(DataflowError, match='CAPACITY_PENDING'):
+        h.handoff.require_complete()
+    h.handoff.apply()
+    notices = h.handoff.take_notices()
+    assert len(notices) == 1 and notices[0] == gap_control.checkpoint_gap_adopted(command, bounds=f.bounds)
+    if not set_first:
+        with pytest.raises(DataflowError, match='not closed'):
+            h.handoff.require_complete()
+        h.handoff.close_sets([closed_set(f, command)])
+    h.handoff.require_complete()
+    assert not h.handoff.accept(command)
+    assert h.handoff.take_notices() == notices
+    with pytest.raises(DataflowError, match='cannot change'):
+        h.handoff.close_sets([closed_set(f, command, members=[])])
+    bad = dict(command, binding_digest='0'*64)
+    with pytest.raises(DataflowError, match='changed its fragment'):
+        h.handoff.accept(bad)
+    with pytest.raises(DataflowError, match='outside the closed'):
+        h.handoff.accept(dict(command, material_capture_id='0'*64))
+    # Input projection is the same fixed safe point, independent of late fragments.
+    frozen = input_boundary(h)
+    assert thaw_json(frozen)['streams'][0]['processed']['blocks'] == []
+    assert len(h.charges) > 0
+    h.gaps[0].close()
+
+
+def test_capture_control_capacity_failure_preserves_old_inbox():
+    f = fixture()
+    h = business(f)
+    command = adoption(f, h)
+    h.admit_gap_metadata = lambda *a: (_ for _ in ()).throw(DataflowError('CAPACITY_PENDING', 'original P full'))
+    with pytest.raises(DataflowError, match='original P full'):
+        h.handoff.accept(command)
+    h.handoff.apply()
+    assert not h.handoff.take_notices()
+    h.admit_gap_metadata = lambda *a: None
+    assert h.handoff.accept(command)
+    h.gaps[0].close()
+
+
+@pytest.mark.parametrize('late', [False, True])
+def test_material_capture_saves_selected_rows_without_business_callbacks_and_retries_after_work_end(late):
+    f = fixture()
+    scopes, closed = [], []
+    # The in-memory store is an explicit IO fixture. Selection, codec, gap
+    # persistence, snapshot and physical workspace are production implementations.
+    f.store.allocation_scope_id = None
+    f.store.with_journal = lambda journal: f.store
+    def scoped(scope, **kwargs):
+        scopes.append((scope, kwargs))
+        return f.store
+    f.store.scoped = scoped
+    f.store.close = lambda: closed.append(True)
+    services = NS(bounds=f.bounds, assignment=f.assignment, store=f.store, journal=object(),
+        work=f.work, assignment_epoch=2)
+    notices = []
+    executor = DataflowWorkerExecutor(services=services, mailbox=NS(send=notices.append))
+    executor.assignment = f.assignment
+    executor._physical, executor._graph = NS(), NS()
+    executor._frame_workspace = FrameWorkspace(f.bounds.max_resident_bytes, lambda why: None)
+    runner = NS(e=executor, services=services, bounds=f.bounds, _work_binding=(f.work, 2),
+        _condition=threading.RLock(), _frame_call=frame_call,
+        _step_lock=threading.Lock(), _inputs_sealed=True, wake=lambda: None,
+        _checkpoint_ingress={} if late else {'original': dict(payload=f.value, borrowed=None, processing=False)})
+    executor._runner, executor._work_binding = runner, runner._work_binding
+    entered, proceed = threading.Event(), threading.Event()
+    original_read = f.store.read
+    def delayed_read(*args, **kwargs):
+        entered.set()
+        assert proceed.wait(3)
+        yield from original_read(*args, **kwargs)
+    f.store.read = delayed_read
+    executor._request_checkpoint_capture(f.wire)
+    assert not notices and executor._checkpoint_handle is None
+    executor._pump_checkpoint()
+    handle = executor._checkpoint_handle
+    assert handle.command.cut is None and not handle.images and not handle.source_captures
+    assert scopes[0][1]['checkpoint_capture_id'] == f.command.capture_id
+    assert gap_control.decode_checkpoint_capture_installed(notices[-1],
+        command=f.command, bounds=f.bounds)['capture_id'] == f.command.capture_id
+    if late:
+        until = time.monotonic() + 2
+        while not executor._checkpoint_waiting and time.monotonic() < until:
+            executor._checkpoint_dirty.wait(.01)
+            executor._checkpoint_dirty.clear()
+            executor._pump_checkpoint()
+        assert executor._checkpoint_waiting == 'gap' and not executor._checkpoint_saved
+        assert not entered.is_set()
+        executor._capture_delivery_gap(f.value, None)
+        executor._pump_checkpoint()
+    assert entered.wait(1)
+    services.work, services.assignment_epoch = None, None
+    executor._work_binding = None  # Original handle remains bound after logical release.
+    proceed.set()
+    until = time.monotonic() + 3
+    while not executor._checkpoint_saved and time.monotonic() < until:
+        executor._checkpoint_dirty.wait(.01)
+        executor._checkpoint_dirty.clear()
+        executor._pump_checkpoint()
+    executor._checkpoint_saver.stop(deadline=time.monotonic()+2)
+    assert executor._checkpoint_saved
+    saved = handle.saved['gap']
+    assert saved['coverage'] == f.command.gap_binding['start_range']
+    assert persist_snapshot(handle) is saved
+    assert sum(m['frame_end']-m['frame_start'] for m in saved['recovery']['materials']) == 2
+    executor._request_checkpoint_capture(f.wire)
+    assert notices[-1].kind == 'checkpoint_gap_saved'
+    assert control.decode_checkpoint_gap_saved(notices[-1], bounds=f.bounds)['gap'] == saved
+    executor._checkpoint_release_requested = '9'*64
+    old_close = f.store.close
+    def fail_close():
+        raise OSError('original store close pending')
+    f.store.close = fail_close
+    with pytest.raises(OSError, match='close pending'):
+        executor._release_checkpoint_handle()
+    assert executor._checkpoint_handle is handle
+    assert executor._frame_workspace.query() < f.bounds.max_resident_bytes
+    assert not any(n.kind == 'checkpoint_released' for n in notices)
+    f.store.close = old_close
+    executor._release_checkpoint_handle()
+    assert notices[-1].kind == 'checkpoint_released'
+    assert notices[-1].work_id == f.work.work_id and notices[-1].assignment_epoch == 2
+    assert executor._checkpoint_handle is None and len(closed) == 1
+    assert executor._frame_workspace.query() == f.bounds.max_resident_bytes
+    with pytest.raises(DataflowError, match='Retired capture'):
+        executor._request_checkpoint_capture(f.wire)
+    assert len(scopes) == 1
+
+
+def test_captured_event_uses_same_frozen_input_ranges_without_new_business_reads():
+    f = fixture()
+    h = business(f)
+    h.command.cut = NS(cut_id=h.command.cut_id)
+    h.work_binding = h.work, 2
+    h.source_window_usage = ()
+    h.output_frontier = lambda: dict(work_id=h.work.work_id, outputs=[])
+    notices = []
+    executor = DataflowWorkerExecutor(services=NS(bounds=f.bounds, assignment=f.assignment, store=f.store),
+        mailbox=NS(send=notices.append))
+    executor.assignment = f.assignment
+    executor._emit_checkpoint_captured(h)
+    assert notices[0].schema == 'demiflow.dataflow_event.v8'
+    result = control.decode_checkpoint_captured(notices[0], bounds=f.bounds)
+    assert result['input_boundary'] == input_boundary(h)
+    assert result['source_window_usage'] == ()
+    h.gaps[0].close()

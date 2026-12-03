@@ -270,6 +270,7 @@ class SnapshotHandle:
     save_roots: list = field(default_factory=list, compare=False, repr=False)
     prepared_sinks: object = field(default_factory=lambda: MappingProxyType({}), kw_only=True)
     prepared_sink_bytes: int = field(default=0, kw_only=True)
+    gap_handoff: object = field(default=None, kw_only=True)
 
     @property
     def work_binding(self):
@@ -746,6 +747,9 @@ def _capture_snapshot(runner, command, *, deadline, captures):
     from demiflow.execution.contracts.worker_frontier import worker_frontier_roots
     from demiflow.execution.exchange.gap_capture import GapCapture
     e, services, bounds = runner.e, runner.services, runner.bounds
+    if command.role == 'material_only':
+        from .material_capture import capture_material
+        return capture_material(runner, command, deadline=deadline, captures=captures)
     from demiflow.execution.exchange.boundary_prefix import has_prefix
     from demiflow.execution.contracts.chunk_checkpoint import CUT_SCHEMA
     chunk_mode = command.cut.schema == CUT_SCHEMA
@@ -758,8 +762,6 @@ def _capture_snapshot(runner, command, *, deadline, captures):
     if chunk_mode:
         from demiflow.execution.contracts.checkpoint_control import validate_checkpoint_capture_owner
         validate_checkpoint_capture_owner(command, assignment=e.assignment, work=work, assignment_epoch=epoch)
-    if command.role != 'business':
-        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Material-only capture requires the original registered gap receiver')
     if any(not kernel.checkpoint_ready for kernel in e._kernels.values()):
         raise DataflowError('CAPACITY_PENDING', 'Capture awaits original kernel semantic safe point')
     window = getattr(runner, '_checkpoint_window', None)
@@ -942,6 +944,9 @@ def _capture_snapshot(runner, command, *, deadline, captures):
         source_window_usage=source_usage, prepared_sinks=prepared_sinks, prepared_sink_bytes=prepared_sink_bytes)
     from functools import partial
     _bind_gap_admission(handle)
+    from .gap_handoff import GapHandoff
+    object.__setattr__(handle, 'gap_handoff', GapHandoff(handle,
+        require_sets=getattr(e, '_checkpoint_saver_sets_required', False)))
     object.__setattr__(captured_services, 'check_stop', partial(_check_deadline, deadline))
     # The original step lock still excludes all source reads. Only after the
     # complete capture has been admitted do we stop the grant whose exact use
@@ -1034,7 +1039,18 @@ def persist_snapshot(handle):
     handle.check_deadline()
     services, command = handle.services, handle.command
     store, bounds = services.store, services.bounds
+    if command.role == 'material_only':
+        gap, = handle.gaps
+        if 'gap' not in handle.saved:
+            gap.persist(store=store, owner=command.capture_id, frame_call=handle.frame_call)
+            handle.saved['gap'] = gap.snapshot()
+        if handle.saved['gap'] is None:
+            raise DataflowError('FENCED', 'Selected material capture cannot save an empty gap')
+        return handle.saved['gap']
     _apply_completed_frontiers(handle)
+    if handle.gap_handoff is not None:
+        handle.gap_handoff.apply()
+        handle.gap_handoff.require_complete()
     states = handle.saved.get('states')
     if states is None:
         states = snapshot_kernel_images(handle.images, store=store, bounds=bounds,
