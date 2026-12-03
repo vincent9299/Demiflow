@@ -16,12 +16,12 @@ from test_runtime_v3_d import make_record, make_adapter, SINK_ID
 
 
 @contextmanager
-def saved_boundary(tmp_path, *, rows=(), legacy_manifest=False):
-    with _bound_worker(tmp_path) as (store, service, lease, work, _, _):
+def saved_boundary(tmp_path, *, rows=(), legacy_manifest=False, storage_bytes=1 << 20):
+    with _bound_worker(tmp_path) as (store, service, lease, work, _, worker_store):
         coordinator = _coordinator(store, service, work)
         bounds = coordinator._physical.bounds
         graph = coordinator._boundary_graph()
-        cut = coordinator.begin(final=False, checkpoint_storage_bytes=1 << 20, **_membership(work, lease))
+        cut = coordinator.begin(final=False, checkpoint_storage_bytes=storage_bytes, **_membership(work, lease))
         registration = coordinator.register_capture(cut.cut_id,
             logical_unit=(work.stage_id, work.partition_id), works={work.work_id: work},
             assignments={work.work_id: (lease.allocation_id, lease.boot_id, 3)}, completed={})
@@ -56,7 +56,12 @@ def saved_boundary(tmp_path, *, rows=(), legacy_manifest=False):
             work_id=work.work_id, plan_revision=0, inputs=[], outputs=[output],
             pending_inputs=[], gaps=[], state_ids=[])
         raw = contract.encode_local_boundary(boundary, bounds=bounds)
-        ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=contract.LOCAL_BOUNDARY_MEDIA)
+        saver_store = worker_store.scoped(None, bounds=bounds, checkpoint_id=cut.cut_id,
+                                         checkpoint_capture_id=registration.capture_id)
+        try:
+            ref = saver_store.put(iter((raw,)), max_bytes=len(raw), media_type=contract.LOCAL_BOUNDARY_MEDIA)
+        finally:
+            saver_store.close()
         contribution = replace(_contribution({'cut_id': cut.cut_id}, lease, work),
             schema='demiflow.dataflow_cut_contribution.v5', sinks={SINK_ID: sink}, local_boundary_ref=ref)
         digest = contract.local_boundary_digest(**{key: boundary[key] for key in
