@@ -1972,3 +1972,46 @@ def test_public_actions_reuse_one_run_source_window_across_real_captures(tmp_pat
     for action in actions:
         assert any(binding[0] == action and int(grant_id) > 1 for binding, grant_id in issued)
         assert any(binding[0] == action for binding, grant_id, commit in confirmed)
+
+
+@pytest.mark.parametrize('has_image', [False, True])
+@pytest.mark.parametrize('failure', [None, 'run', 'action'])
+def test_source_recovery_checks_original_run_and_selected_prefix_in_owner_order(has_image, failure):
+    image, calls = object() if has_image else None, []
+    ex = object.__new__(driver.DataflowExecution)
+    ex._restore_image = image
+    def run():
+        calls.append('run')
+        if failure == 'run':
+            raise DataflowError('CAPACITY_PENDING', 'original prior custody unresolved')
+    def selected(value):
+        assert value is image
+        calls.append('action')
+        if failure == 'action':
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'original source usage absent')
+    ex._action = SimpleNamespace(context=SimpleNamespace(confirm_source_window_recovery=run))
+    ex._checkpoint = SimpleNamespace(assert_source_window_recovery=selected)
+    order = ['action', 'run'] if has_image else ['run', 'action']
+    if failure is None:
+        ex._assert_source_window_recovery()
+        assert calls == order
+    else:
+        with pytest.raises(DataflowError) as caught:
+            ex._assert_source_window_recovery()
+        assert caught.value.code == ('CAPACITY_PENDING' if failure == 'run' else 'INCOMPATIBLE_HISTORY')
+        assert calls == order[:order.index(failure) + 1]
+
+
+def test_original_run_recovery_refusal_precedes_any_worker_or_source_lease(tmp_path, monkeypatch):
+    from test_checkpoint_work_window import prepared
+    calls = []
+    def unresolved(context):
+        calls.append(context)
+        raise DataflowError('CAPACITY_PENDING', 'original prior run custody unresolved')
+    # This is a refusal seam for the 01 provider, never an invented success.
+    monkeypatch.setattr(RunContext, 'confirm_source_window_recovery', unresolved, raising=False)
+    with prepared(tmp_path, data.range(3), options={'max_active_workers': 1, 'worker_mode': 'thread'}) as ex:
+        with pytest.raises(DataflowError, match='original prior run custody unresolved'):
+            ex.start()
+        assert calls == [ex._action.context]
+        assert not ex._endpoints and not ex.services.execution_shares._source_works

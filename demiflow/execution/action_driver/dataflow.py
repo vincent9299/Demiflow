@@ -1411,6 +1411,8 @@ class DataflowExecution:
         # This runner keeps its participants alive through the same cut. Never
         # promise phased residency then leave an unstarted participant forever
         # pending. Check before any business activation.
+        if self._graph.sources:
+            self._assert_source_window_recovery()
         self._configure_phases()
         if self._durable_residency is None:
             self._restore_completed_channels()
@@ -1418,6 +1420,19 @@ class DataflowExecution:
         self._started = True
         self._state = "running"
         self._checkpoint_at = time.monotonic()
+
+    def _assert_source_window_recovery(self):
+        """Authenticate selected progress and run custody before any source lease.
+
+        13 owns original material evidence; 01 owns the entry snapshot and the
+        same run's 07 gate. Confirmed result reads returned earlier in start.
+        """
+        image = self._restore_image
+        if image is not None:
+            self._checkpoint.assert_source_window_recovery(image)
+        self._action.context.confirm_source_window_recovery()
+        if image is None:
+            self._checkpoint.assert_source_window_recovery(None)
 
     def _configure_phases(self):
         from demiflow.execution.scheduler.residency import pack_finite_phases
