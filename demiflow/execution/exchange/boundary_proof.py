@@ -239,7 +239,8 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
     if not isinstance(completed_evidence, Mapping):
         _fail('completed evidence must retain its original work membership', 'FENCED')
     modern_completed = {key for key, value in completed_evidence.items()
-                        if type(value) is WorkCompletion and value.schema == 'demiflow.work_completion.v2'}
+                        if type(value) is WorkCompletion and value.chunk is None
+                        and value.schema in ('demiflow.work_completion.v2', 'demiflow.work_completion.v3')}
     if (not isinstance(boundaries, Mapping)
             or not (set(boundaries) & set(completed_evidence)) <= modern_completed
             or not set(cut.work_specs) <= set(boundaries) | set(completed_evidence)

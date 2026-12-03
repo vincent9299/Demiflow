@@ -35,7 +35,8 @@ def persist_completion_boundary(*, work, inputs, outputs, pending_inputs, gaps,
 
 def _completed_boundary_facts(completion, *, work, graph, physical, store, bounds):
     """Authenticate original natural facts locally; cross-work proof stays 13/11."""
-    from demiflow.execution.contracts.dataflow import WorkCompletion, WORK_COMPLETION_SCHEMA_V2
+    from demiflow.execution.contracts.dataflow import (
+        WorkCompletion, WORK_COMPLETION_SCHEMA_V2, WORK_COMPLETION_SCHEMA_V3)
     from demiflow.execution.contracts.local_boundary import (
         COMPLETED_BOUNDARY_MEDIA, decode_completed_boundary, checkpoint_source_version,
         checkpoint_stream_id, checkpoint_block_matches)
@@ -43,7 +44,8 @@ def _completed_boundary_facts(completion, *, work, graph, physical, store, bound
     from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
     from .dataflow_channels import read_completion_frontiers, completion_has_exact_coverage, _completion_specs
     from .streams import exchange_stream_targets
-    if (type(completion) is not WorkCompletion or completion.schema != WORK_COMPLETION_SCHEMA_V2
+    if (type(completion) is not WorkCompletion
+            or completion.schema not in (WORK_COMPLETION_SCHEMA_V2, WORK_COMPLETION_SCHEMA_V3)
             or work.chunk is not None or completion.chunk is not None
             or (completion.work_id, completion.stage_id, completion.partition_id)
                != (work.work_id, work.stage_id, work.partition_id)
