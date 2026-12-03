@@ -115,6 +115,43 @@ def test_source_custody_cleanup_attempts_independent_roots_and_retains_unknown_o
     assert all(entry['source_hold_released'] for entry in entries)
 
 
+def test_close_settles_original_driver_io_before_retiring_worker_binding(tmp_path, monkeypatch):
+    from demiflow.execution.storage import staging
+    from test_checkpoint_work_window import prepared
+
+    calls = []
+    with prepared(tmp_path, data.range(1), options={'max_active_workers': 1}) as ex:
+        control = ex.services.journal_service
+        original_close = control.close
+        original_stopped = control.physically_stopped
+        original_recover = staging.recover_staging
+        lease = object()
+        def close(**kwargs):
+            original_close(**kwargs)
+            assert original_stopped()
+            calls.append('io-exited')
+        def discard_replies(actual):
+            assert actual is lease and original_stopped()
+            assert calls == ['io-exited']
+            calls.append('replies-retired')
+        def discard_prepared():
+            assert calls == ['io-exited', 'replies-retired']
+            calls.append('binding-retired')
+        def recover(action, **kwargs):
+            assert action is ex._action and original_stopped()
+            assert calls == ['io-exited', 'replies-retired', 'binding-retired']
+            original_recover(action, **kwargs)
+            calls.append('staging-reconciled')
+        monkeypatch.setattr(control, 'close', close)
+        monkeypatch.setattr(control, 'discard_exited_worker_replies', discard_replies)
+        monkeypatch.setattr(staging, 'recover_staging', recover)
+        ex._endpoints['original'] = SimpleNamespace(_assignment=SimpleNamespace(lease=lease),
+            discard_prepared=discard_prepared, _events=deque())
+        ex._close_owned_handles(physical_closed=True, deadline_ms=1000)
+        assert ex._control_physically_closed and not ex._endpoints
+        assert calls == ['io-exited', 'replies-retired', 'binding-retired', 'staging-reconciled']
+
+
 def test_constructor_failure_closes_both_real_service_owners(tmp_path, monkeypatch):
     acquired, closed = [], []
     make = driver.make_driver_services
