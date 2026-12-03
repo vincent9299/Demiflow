@@ -51,7 +51,8 @@ def complete_input_bounds(graph, occurrence, snapshots, splits, *, bounds, polic
     inputs = {edge.input_port: edge.producer for edge in edges}
     if len(inputs) != len(edges) or set(inputs) != {port.name for port in node.kernel.inputs}:
         return None
-    counts = {}
+    from demiflow.execution.compiler_support.capabilities import closed_range_record_bounds
+    proved = {}
     for port, producer in inputs.items():
         source, snapshot = nodes.get(producer), sources.get(producer)
         if (source is None or source.kind != 'source' or source.kernel.kind != 'range'
@@ -81,11 +82,47 @@ def complete_input_bounds(graph, occurrence, snapshots, splits, *, bounds, polic
             cursor = locator['end']
         if cursor != count:
             return None
-        counts[port] = count
-    from demiflow.execution.compiler_support.capabilities import closed_range_record_bounds
-    record, material = closed_range_record_bounds(bounds=bounds, policy=policy)
-    return MappingProxyType({port: MappingProxyType(dict(rows=count, record_bytes=record, material_bytes=material))
-                             for port, count in counts.items()})
+        sizes = closed_range_record_bounds(snapshot, bounds=bounds, policy=policy)
+        if sizes is None:
+            return None
+        record, material, payload = sizes
+        proved[port] = MappingProxyType(dict(rows=count, record_bytes=record,
+                                             material_bytes=material, payload_bytes=payload))
+    return MappingProxyType(proved)
+
+
+def complete_input_residency(graph, occurrence, stage, snapshots, splits, *, bounds, policy):
+    """Prove the full input and finish work inside this exact sealed grant.
+
+    The original Worker subtracts task-load and resident-instance costs before
+    splitting its finite input windows. This query uses that same working
+    grant; neither source bounds nor a returned proof grant more resources.
+    """
+    if occurrence not in stage.occurrences:
+        raise _error('INVALID_CONTRACT', 'Finite input must use its original stage owner')
+    inputs = complete_input_bounds(graph, occurrence, snapshots, splits, bounds=bounds, policy=policy)
+    if inputs is None:
+        return None
+    kernel = next(node.kernel for node in graph.nodes if node.occurrence_id == occurrence)
+    selected = (stage.kernel_memory_bytes or {}).get(occurrence, kernel.profile.requests['memory_bytes'])
+    kernel = kernel.with_memory_bytes(selected, sealed_bounds=bounds)
+    costs = tuple(kernel.configuration.get(name, 0) for name in ('task_load_bytes', 'instance_resident_bytes'))
+    if (any(type(cost) is not int or not 0 <= cost < 2**63 for cost in costs)
+            or sum(costs) >= selected):
+        raise _error('INVALID_CONTRACT', 'Finite input has no original positive working grant')
+    working = selected - sum(costs)
+    from demiflow.execution.compiler_support.capabilities import finite_input_residency
+    proof = finite_input_residency(kernel, input_bounds=inputs, bounds=bounds,
+                                   memory_bytes=working, policy=policy)
+    if proof is None:
+        return None
+    if (not isinstance(proof, Mapping) or set(proof) != {'resident_bytes', 'storage_bytes'}
+            or any(type(value) is not int or not 0 <= value < 2**63 for value in proof.values())
+            or not 0 < proof['resident_bytes'] <= working):
+        raise _error('INVALID_CONTRACT', 'Finite input owner returned an invalid residency proof')
+    # No independent kernel-spool storage grant exists on the first candidate.
+    # Original durable producer quotas cannot be spent a second time here.
+    return proof if proof['storage_bytes'] == 0 else None
 
 
 class CodecWindow(NamedTuple):
