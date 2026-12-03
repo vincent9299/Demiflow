@@ -9,17 +9,9 @@ from test_chunk_scope_custody import closed_scope, command
 
 @contextmanager
 def original_closed_scope(tmp_path, monkeypatch):
-    import test_chunk_scope_accounting as fixtures
-    prepare = fixtures.prepared
-    def two_workers(*args, options, **kwargs):
-        # With one admitted worker the actual planner now keeps whole on a
-        # tie. Request two through normal preparation so it can prove a real
-        # durable chunk pipeline; no candidate, grant or domain is substituted.
-        return prepare(*args, options={**options, 'max_active_workers': 2}, **kwargs)
-    with monkeypatch.context() as patch:
-        patch.setattr(fixtures, 'prepared', two_workers)
-        with closed_scope(tmp_path, monkeypatch) as value:
-            yield value
+    # The shared fixture now requests its actual two-worker chunk candidate.
+    with closed_scope(tmp_path, monkeypatch) as value:
+        yield value
 
 
 def release_receivers(execution, scope, receivers):

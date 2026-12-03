@@ -129,6 +129,19 @@ def closed_scope(tmp_path, monkeypatch):
         yield ex, scope, receivers
 
 
+@contextmanager
+def original_collector(execution, item):
+    from demiflow.execution.storage import gc
+    from demiflow.execution.storage.lease import collector_domain
+    run = execution._action.context
+    deadline = gc._maintenance_deadline(run, execution._bounds)
+    assert deadline is not None
+    with collector_domain(run.journal, store_id=item['store_id'], bounds=execution._bounds,
+                          deadline=deadline, allocation_scope_id=item['allocation_scope_id']) as (view, binding, host):
+        with view.file_slots(3):
+            yield binding, host, deadline
+
+
 def test_actual_closed_scope_retains_receivers_and_gc_uses_original_charge(tmp_path, monkeypatch):
     from demiflow.execution.storage import gc
     from demiflow.execution.storage.lease import object_lease_proof
@@ -142,10 +155,10 @@ def test_actual_closed_scope_retains_receivers_and_gc_uses_original_charge(tmp_p
         assert rows and all(set(row) == {'store_id','digest','bytes','charge_id','mode','allocation_scope_id','root_revision'} for row in rows)
         item = rows[0]
         before = run.journal.storage_usage()
-        binding = gc._reclamation_binding(run.journal, item['store_id'])
         target = run.directory / '.dataflow-store' / item['store_id'] / 'objects' / item['digest']
-        with gc._chunk_object(run.journal, item, path=target, binding=binding) as lease:
-            proof = object_lease_proof(lease, binding=binding, creator_host='local')
+        with original_collector(ex, item) as (binding, host, deadline), \
+                gc._chunk_object(run.journal, item, path=target, binding=binding) as lease:
+            proof = object_lease_proof(lease, binding=binding, creator_host=host)
             with pytest.raises(DataflowError, match='closed revision'):
                 run.journal.prepare_dataflow_gc(run.fence, store_id=item['store_id'], digest=item['digest'],
                     size=item['bytes'], charge_id=item['charge_id'], inode=lease.inode, mode='chunk_object',
@@ -156,7 +169,8 @@ def test_actual_closed_scope_retains_receivers_and_gc_uses_original_charge(tmp_p
             pending, = run.journal.dataflow_gc_intents(mode='chunk_object', action_id=ex._action.action_id)
             assert pending['gc_id'] == gc_id and not run.journal.pending_dataflow_gc(mode='run_exclusive')
             assert run.journal.pending_dataflow_gc(mode='chunk_object')
-            gc._reconcile(run.journal, run.fence, pending, object_lease=lease)
+            gc._reconcile(run.journal, run.fence, pending, object_lease=lease,
+                          deadline=deadline, bounds=ex._bounds)
         assert run.journal.storage_usage() == before - item['bytes']
         assert run.journal.finish_dataflow_gc(run.fence, gc_id, physical_proof=proof) == 0
         assert not target.exists()
@@ -165,7 +179,7 @@ def test_actual_closed_scope_retains_receivers_and_gc_uses_original_charge(tmp_p
 @pytest.mark.parametrize('fault', ['after_rename', 'after_quarantine', 'after_unlink'])
 def test_original_tombstone_survives_physical_crash_without_double_refund(tmp_path, monkeypatch, fault):
     from demiflow.execution.storage import gc
-    from demiflow.execution.storage.lease import object_lease_proof, shared_access
+    from demiflow.execution.storage.lease import object_lease_proof
     from demiflow.execution.journal.run_reader import gc_object_page
     with closed_scope(tmp_path, monkeypatch) as (ex, scope, receivers):
         run = ex._action.context
@@ -173,10 +187,10 @@ def test_original_tombstone_survives_physical_crash_without_double_refund(tmp_pa
             command(ex, None, scope, 'release_closure', ref, owner)
         item = gc_object_page(run.journal, after=('', ''), mode='chunk_object', action_id=ex._action.action_id)[0]
         before = run.journal.storage_usage()
-        binding = gc._reclamation_binding(run.journal, item['store_id'])
         target = run.directory / '.dataflow-store' / item['store_id'] / 'objects' / item['digest']
-        with gc._chunk_object(run.journal, item, path=target, binding=binding) as lease:
-            proof = object_lease_proof(lease, binding=binding, creator_host='local')
+        with original_collector(ex, item) as (binding, host, deadline), \
+                gc._chunk_object(run.journal, item, path=target, binding=binding) as lease:
+            proof = object_lease_proof(lease, binding=binding, creator_host=host)
             gc_id = run.journal.prepare_dataflow_gc(run.fence, store_id=item['store_id'], digest=item['digest'],
                 size=item['bytes'], charge_id=item['charge_id'], inode=lease.inode, mode='chunk_object',
                 allocation_scope_id=scope, root_revision=item['root_revision'], physical_proof=proof)
@@ -187,7 +201,8 @@ def test_original_tombstone_survives_physical_crash_without_double_refund(tmp_pa
             with monkeypatch.context() as patch:
                 patch.setattr(gc, '_fault', crash)
                 with pytest.raises(OSError, match='physical crash'):
-                    gc._reconcile(run.journal, run.fence, pending, object_lease=lease)
+                    gc._reconcile(run.journal, run.fence, pending, object_lease=lease,
+                                  deadline=deadline, bounds=ex._bounds)
         assert run.journal.storage_usage() == before
         pending, = run.journal.dataflow_gc_intents(mode='chunk_object', action_id=ex._action.action_id)
         if fault == 'after_unlink':
@@ -195,7 +210,8 @@ def test_original_tombstone_survives_physical_crash_without_double_refund(tmp_pa
             # A missing provider witness still cannot turn absence into a refund.
             with pytest.raises(DataflowError, match='physical proof'):
                 run.journal.finish_dataflow_gc(run.fence, gc_id, physical_proof=None)
-        gc._reconcile(run.journal, run.fence, pending)
+        gc._reconcile(run.journal, run.fence, pending,
+                      deadline=gc._maintenance_deadline(run, ex._bounds))
         assert run.journal.storage_usage() == before - item['bytes']
         assert not run.journal.pending_dataflow_gc(mode='chunk_object')
         assert run.journal.finish_dataflow_gc(run.fence, gc_id, physical_proof=proof) == 0
@@ -210,7 +226,6 @@ def test_live_reader_pending_publication_and_late_pin_block_original_gc(tmp_path
         for ref, owner in receivers:
             command(ex, None, scope, 'release_closure', ref, owner)
         item = gc_object_page(run.journal, after=('', ''), mode='chunk_object', action_id=ex._action.action_id)[0]
-        binding = gc._reclamation_binding(run.journal, item['store_id'])
         target = run.directory / '.dataflow-store' / item['store_id'] / 'objects' / item['digest']
         ref = ArtifactRef(item['digest'], item['bytes'], item['store_id'], item['digest'], 'application/octet-stream')
         before = run.journal.storage_usage()
@@ -218,7 +233,8 @@ def test_live_reader_pending_publication_and_late_pin_block_original_gc(tmp_path
         try:
             assert next(reader)
             with pytest.raises(DataflowError, match='live physical lease'):
-                with gc._chunk_object(run.journal, item, path=target, binding=binding):
+                with original_collector(ex, item) as (binding, host, deadline), \
+                        gc._chunk_object(run.journal, item, path=target, binding=binding):
                     pytest.fail('Reader body still holds its actual object SH')
         finally:
             reader.close()
@@ -231,8 +247,9 @@ def test_live_reader_pending_publication_and_late_pin_block_original_gc(tmp_path
                 max(1, ref.size_bytes)), bounds=ex._bounds)
             apply_artifact_command(ex._action, ArtifactCommand(identity([reservation,'prepare']), 'prepare_staging', ref,
                 reservation, ref.size_bytes), bounds=ex._bounds)
-            with gc._chunk_object(run.journal, item, path=target, binding=binding) as lease:
-                proof = object_lease_proof(lease, binding=binding, creator_host='local')
+            with original_collector(ex, item) as (binding, host, deadline), \
+                gc._chunk_object(run.journal, item, path=target, binding=binding) as lease:
+                proof = object_lease_proof(lease, binding=binding, creator_host=host)
                 args = dict(store_id=item['store_id'], digest=item['digest'], size=item['bytes'],
                     charge_id=item['charge_id'], inode=lease.inode, mode='chunk_object',
                     allocation_scope_id=scope, root_revision=item['root_revision'], physical_proof=proof)
@@ -242,15 +259,17 @@ def test_live_reader_pending_publication_and_late_pin_block_original_gc(tmp_path
             # collector releases EX before that read can actually finish.
             apply_artifact_command(ex._action, ArtifactCommand(identity([reservation,'settle']), 'settle_staging', ref,
                 reservation, ref.size_bytes), bounds=ex._bounds)
-            with gc._chunk_object(run.journal, item, path=target, binding=binding) as lease:
+            with original_collector(ex, item) as (binding, host, deadline), \
+                gc._chunk_object(run.journal, item, path=target, binding=binding) as lease:
                 args['inode'] = lease.inode
-                args['physical_proof'] = object_lease_proof(lease, binding=binding, creator_host='local')
+                args['physical_proof'] = object_lease_proof(lease, binding=binding, creator_host=host)
                 gc_id = run.journal.prepare_dataflow_gc(run.fence, **args)
                 with pytest.raises(DataflowError, match='reclamation claim'):
                     run.journal.bind_artifact_owner(run.fence, ref, owner='late-reader', operation_id='a'*64)
                 assert run.journal.storage_usage() == before
                 pending, = run.journal.dataflow_gc_intents(mode='chunk_object')
-                gc._reconcile(run.journal, run.fence, pending, object_lease=lease)
+                gc._reconcile(run.journal, run.fence, pending, object_lease=lease,
+                              deadline=deadline, bounds=ex._bounds)
             assert run.journal.storage_usage() == before - item['bytes']
         finally:
             pending_path.unlink(missing_ok=True)
@@ -323,8 +342,11 @@ def test_incomplete_producer_custody_retires_only_after_actual_original_process_
                 return original(*args, **kwargs)
             with monkeypatch.context() as fault:
                 fault.setattr(chunk_custody,'complete',interrupted)
-                with pytest.raises(OSError,match='cut before complete custody'):
+                with pytest.raises(DataflowError, match='typed closure') as failed:
                     command(ex,binding,scope,'retain_closure',ref,owner)
+                assert failed.value.code == 'CORRUPT_ARTIFACT'
+                assert isinstance(failed.value.__cause__, OSError)
+                assert str(failed.value.__cause__) == 'cut before complete custody'
             with run.journal._connection() as db:
                 assert db.execute("SELECT status FROM runtime_artifact_closures WHERE owner=?",(owner,)).fetchone() == ('registering',)
                 count = db.execute('SELECT count(*) FROM runtime_artifact_closure_members WHERE owner=?',(owner,)).fetchone()[0]
