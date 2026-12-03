@@ -48,6 +48,9 @@ def test_overlapping_cuts_retire_exact_grants_once_and_leave_new_use_unchanged()
     second = use.freeze(cut_id='second')
     assert [value.grant.grant_id for value in second] == ['9', '10']
     assert second[0] is first[0]
+    with pytest.raises(DataflowError, match='metadata bound'):
+        use.install(SourceWindowGrant('11', 4, 512))
+    use.acknowledge('first')
     use.install(SourceWindowGrant('11', 4, 512))
     use.accept(row(19))
     before = use.available()
@@ -142,3 +145,54 @@ def test_actual_record_above_smaller_hard_window_remains_reader_owned_before_ack
         assert reader._rows and reader.reader._pending_record is not None
         assert use.available() == (1, 1)
         assert not reader._ready
+
+
+@pytest.mark.parametrize('matches', [[], [1, 4], [1, 2, 3, 4]])
+def test_actual_pinned_probe_charges_all_source_rows_once(tmp_path, matches):
+    """The real fast caller includes negatives and never charges hydration twice."""
+    import pyarrow as pa
+    lance = pytest.importorskip('lance')
+    from demiflow.data.sources import LanceSource
+    from demiflow.lance.model import LanceScanSpec
+    from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
+    from test_module_05_native_followthrough import fixture, collect, source
+
+    path = tmp_path / 'original.lance'
+    lance.write_dataset(pa.table({'k': [1, 2, 3, 4], 'payload': [9, 99999, None, -1]}), str(path))
+    snapshot, split, services = fixture(LanceSource(LanceScanSpec(uri=str(path), batch_size=4)))
+    ordinary = source.open_source_reader(snapshot, split, cursor=None, services=services)
+    try:
+        records = collect(ordinary)
+    finally:
+        ordinary.close()
+    expected_bytes = sum(record.encoded_bytes for record in records)
+    reader = source.open_source_reader(snapshot, split, cursor=None, services=services)
+    scan = reader.pinned_keys('k', positions=True)
+    runner = WorkerGraphRunner.__new__(WorkerGraphRunner)
+    runner.bounds = services.bounds
+    runner._source_window = SourceWindowUse(bounds=services.bounds, admit=lambda size: None)
+    runner._source_window.install(SourceWindowGrant('1', 4, expected_bytes))
+    runner._join_probe = (split.split_id, 'build-edge', 'join', scan)
+    runner._join_probe_values = pa.array(matches, type=pa.int64())
+    runner._source_quantum, runner._source_rows_since_cut = 4, 0
+    runner._publication_overlap, runner._async_capture = True, False
+    runner._track_input_progress = False
+    runner._metrics = {snapshot.source_id: {'rows_output': 0}}
+    runner._dirty_metrics = set()
+    runner._note_input = lambda occurrence, count: None
+    outputs = []
+    def accept(occurrence, record):
+        outputs.append(record)
+        runner._metrics[occurrence]['rows_output'] += 1
+    runner._output = accept
+    try:
+        assert runner._advance_join_probe(snapshot.source_id, split.split_id)
+        assert [dict(record.inline) for record in outputs] == [
+            dict(record.inline) for record in records if record.inline['k'] in matches]
+        usage, = runner._source_window.freeze()
+        assert (usage.consumed_rows, usage.consumed_bytes) == (4, expected_bytes)
+        assert reader._next_sequence == 4
+        assert runner._metrics[snapshot.source_id]['rows_output'] == 4
+    finally:
+        scan.close()
+        reader.close()
