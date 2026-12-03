@@ -53,8 +53,8 @@ def _roles(db, action_id, commit_id, maximum):
     for role, raw, status, op, count in rows:
         if role not in ('material', 'evidence') or status != 'complete':
             raise RecoveryContractError('Current recovery generation has incomplete material roles')
-        if db.execute('SELECT count(*) FROM runtime_artifact_closure_members WHERE operation_id=?',
-                      (op,)).fetchone()[0] != count:
+        from .artifact_closures import complete as complete_closure
+        if not complete_closure(db, op):
             raise RecoveryContractError('Current recovery generation lost its original closure')
         values.append(dict(role=role, reference=json.loads(raw)))
     return values
@@ -117,15 +117,18 @@ def associate_pending(journal, fence, action_id, cut_id, commit_id, bounds):
         fact = db.execute('SELECT action_id,status FROM runtime_commits WHERE commit_id=?', (commit_id,)).fetchone()
         if fact != (action_id, 'pending'):
             raise RecoveryContractError('Candidate holds require their original pending intent')
-        rows = db.execute('SELECT operation_id,root_document,status,worker_origin,pending_commit_id,pending_operation_id '
+        rows = db.execute('SELECT operation_id,root_document,status,worker_origin,pending_commit_id,pending_operation_id,allocation_scope_id '
                           "FROM runtime_artifact_closures WHERE owner=? AND status!='released' LIMIT ?",
                           (cut_id, maximum + 1)).fetchall()
         if len(rows) > maximum or sum(len(r[1].encode()) for r in rows) > bounds.max_control_bytes:
             raise RecoveryContractError('Candidate hold association exceeds original bounds')
-        for op, raw, status, origin, previous, prior_association in rows:
+        from .artifact_closures import complete as complete_closure
+        for op, raw, status, origin, previous, prior_association, scope in rows:
             if status != 'complete' or origin is not None or previous not in (None, commit_id):
                 raise RecoveryContractError('Candidate hold lacks an immutable complete driver closure')
-            association = identity(['pending-cut-hold-v1', action_id, cut_id, commit_id, None, json.loads(raw)])
+            if not complete_closure(db, op):
+                raise RecoveryContractError('Candidate hold lost its original complete membership')
+            association = identity(['pending-cut-hold-v1', action_id, cut_id, commit_id, scope, json.loads(raw)])
             if prior_association not in (None, association):
                 raise RecoveryContractError('Candidate association identity changed')
             db.execute('UPDATE runtime_artifact_closures SET pending_commit_id=?,pending_operation_id=? '
@@ -186,12 +189,30 @@ def _read_image(journal, action_id, commit_id, prepared):
 def _associated(db, action_id, commit_id, image, roots):
     # Both final material and audit-only completion must have had a real complete
     # candidate hold before publication. The downgrade cannot erase this proof.
+    from .artifact_closures import complete as complete_closure
+    maximum = db.execute("SELECT json_extract(document,'$.limits.max_control_bytes') FROM runtime_identity").fetchone()[0]
+    size = db.execute('SELECT COALESCE(sum(length(CAST(root_document AS BLOB))),0) '
+        "FROM runtime_artifact_closures WHERE owner=? AND status!='released'", (image.cut.cut_id,)).fetchone()[0]
+    if size > maximum:
+        raise RecoveryContractError('Pending-cut association exceeds original control byte bound')
+    candidates = db.execute('SELECT operation_id,root_document,status,worker_origin,pending_commit_id,'
+        'pending_operation_id,allocation_scope_id FROM runtime_artifact_closures '
+        "WHERE owner=? AND status!='released' LIMIT ?", (image.cut.cut_id, _MAX_ROOTS + 1)).fetchall()
+    if len(candidates) > _MAX_ROOTS:
+        raise RecoveryContractError('Pending-cut root set exceeds the original artifact bound')
+    for op, raw, status, origin, pending, association, scope in candidates:
+        expected = identity(['pending-cut-hold-v1', action_id, image.cut.cut_id, commit_id, scope, json.loads(raw)])
+        if (status != 'complete' or origin is not None or pending != commit_id or association != expected
+                or not complete_closure(db, op)):
+            raise RecoveryContractError('Pending-cut full material set lacks its complete original association')
     for ref in roots:
-        row = db.execute('SELECT status,pending_operation_id FROM runtime_artifact_closures '
+        row = db.execute('SELECT status,pending_operation_id,allocation_scope_id,operation_id FROM runtime_artifact_closures '
             'WHERE store_id=? AND digest=? AND key=? AND owner=? AND pending_commit_id=?',
             (ref.store_id, ref.digest, ref.key, image.cut.cut_id, commit_id)).fetchone()
-        expected = identity(['pending-cut-hold-v1', action_id, image.cut.cut_id, commit_id, None, asdict(ref)])
-        if row is None or row[0] != 'complete' or row[1] != expected:
+        expected = identity(['pending-cut-hold-v1', action_id, image.cut.cut_id, commit_id,
+                             row[2] if row else None, asdict(ref)])
+        from .artifact_closures import complete as complete_closure
+        if row is None or row[0] != 'complete' or row[1] != expected or not complete_closure(db, row[3]):
             raise RecoveryContractError('Recovery root lacks its original complete pending-cut association')
 
 
@@ -213,18 +234,10 @@ def _retire_roles(db, action_id, commit_id, *, revision, successor):
                      'WHERE recovery_action_id=? AND recovery_commit_id=?', (action_id, commit_id)).fetchall()
     if len(rows) > _MAX_ROOTS:
         raise RecoveryContractError('Previous recovery roles exceed their bound')
-    owners = set()
+    from .artifact_closures import retire_owner
     for op, owner in rows:
-        from .checkpoint_gc import mark_retired_members
-        mark_retired_members(db, op, action_id=action_id, revision=revision, commit_id=successor)
-        db.execute('DELETE FROM runtime_artifact_closure_members WHERE operation_id=?', (op,))
-        db.execute("UPDATE runtime_artifact_closures SET status='released',release_operation_id=? WHERE operation_id=?",
-                   (identity(['recovery-role-retire-v1', op]), op))
-        owners.add(owner)
-    for owner in owners:
-        db.execute('DELETE FROM artifact_owner WHERE owner=? AND direct=0 AND NOT EXISTS '
-            '(SELECT 1 FROM runtime_artifact_closure_members m WHERE m.owner=artifact_owner.owner '
-            'AND m.store_id=artifact_owner.store_id AND m.digest=artifact_owner.digest AND m.key=artifact_owner.key)', (owner,))
+        retire_owner(db, op, identity(['recovery-role-retire-v1', op]),
+                     retirement=dict(action_id=action_id, revision=revision, commit_id=successor))
 
 
 def _retire_state(db, previous):
@@ -246,6 +259,8 @@ def _retire_state(db, previous):
 
 def advance(journal, fence, action_id, expected_previous, confirmed_commit_id):
     """Verify bytes, hold new roles, then CAS on the original action and fence."""
+    from .artifact_closures import drain
+    drain(journal, fence=fence)
     with journal.execution_guard(fence) as db:
         latest = current(db, action_id)
         row = db.execute('SELECT status,prepared,recovery_generation_revision FROM runtime_commits '
@@ -272,8 +287,6 @@ def advance(journal, fence, action_id, expected_previous, confirmed_commit_id):
     if decoded is None:
         raise RecoveryContractError('Legacy recovery schema cannot retire material roles')
     image, bounds, material, evidence, _ = decoded
-    from demiflow.execution.storage.gc import journal_material_closure_members
-    from demiflow.execution.storage.objects import readonly_run_store
     deadline = time.monotonic() + min(bounds.timeout_ms / 1000, journal.recovery_identity()['limits']['timeout_s'])
     with journal.execution_guard(fence) as db:
         _associated(db, action_id, confirmed_commit_id, image, (*material, *evidence))
@@ -282,16 +295,8 @@ def advance(journal, fence, action_id, expected_previous, confirmed_commit_id):
     for role, refs in (('material', material), ('evidence', evidence)):
         owner = identity(['recovery-role-v1', action_id, confirmed_commit_id, role])
         for ref in refs:
-            if role == 'material':
-                members = journal_material_closure_members(journal, bounds, (ref,), deadline=deadline)
-            else:
-                store = readonly_run_store(journal.directory, store_id=ref.store_id, bounds=bounds)
-                for _ in store.read(ref, max_bytes=max(1, ref.size_bytes)):
-                    if time.monotonic() >= deadline:
-                        raise RecoveryContractError('Recovery evidence exceeded original deadline')
-                members = (ref,)
             op = identity(['recovery-role-hold-v1', owner, asdict(ref)])
-            journal.retain_artifact_closure(fence, ref, owner=owner, operation_id=op, members=members)
+            journal.retain_artifact_closure(fence, ref, owner=owner, operation_id=op, bounds=bounds, role=role)
             with journal.execution_guard(fence) as db:
                 db.execute('UPDATE runtime_artifact_closures SET recovery_role=?,recovery_action_id=?,recovery_commit_id=? '
                            'WHERE operation_id=?', (role, action_id, confirmed_commit_id, op))
@@ -331,5 +336,17 @@ def advance(journal, fence, action_id, expected_previous, confirmed_commit_id):
         if expected_previous is not None:
             _retire_roles(db, action_id, expected_previous, revision=revision, successor=confirmed_commit_id)
             _retire_state(db, expected_previous)
+        # Only this exact ACKed commit may retire its original full candidate
+        # holds. The evidence downgrade and owner retirement share this CAS.
+        from .artifact_closures import retire_owner, drain
+        candidates = db.execute('SELECT operation_id,owner,root_document FROM runtime_artifact_closures '
+            'WHERE pending_commit_id=? LIMIT ?', (confirmed_commit_id, _MAX_ROOTS + 1)).fetchall()
+        if len(candidates) > _MAX_ROOTS or any(owner != image.cut.cut_id for _, owner, _ in candidates):
+            raise RecoveryContractError('Current candidate association exceeds its exact original cut')
+        for op, owner, raw_ref in candidates:
+            # The original root-store release later replays this same receipt.
+            retire_owner(db, op, identity(['release_closure', json.loads(raw_ref), owner, None]),
+                         retirement=dict(action_id=action_id, revision=revision, commit_id=confirmed_commit_id))
+    drain(journal, fence=fence, deadline=deadline)
     return dict(action_id=action_id, previous_commit_id=expected_previous,
                 confirmed_commit_id=confirmed_commit_id, revision=revision)

@@ -303,6 +303,8 @@ class RunJournal:
                 db.execute('ALTER TABLE runtime_artifacts ADD COLUMN ' + name + ' ' + definition)
         from demiflow.execution.journal.recovery_generations import migrate
         migrate(db)
+        from demiflow.execution.journal.artifact_closures import migrate as migrate_closures
+        migrate_closures(db)
         object_columns = {r[1] for r in db.execute('PRAGMA table_info(runtime_dataflow_objects)')}
         if 'charge_id' not in object_columns:
             db.execute('ALTER TABLE runtime_dataflow_objects ADD COLUMN charge_id TEXT')
@@ -1007,18 +1009,21 @@ class RunJournal:
                     'SELECT members_digest,member_count FROM runtime_artifact_closures '
                     "WHERE operation_id=? AND root_document=? AND owner=? AND worker_origin=? "
                     "AND status='released' AND release_operation_id=? "
-                    'AND NOT EXISTS (SELECT 1 FROM runtime_artifact_closure_members WHERE operation_id=?)',
-                    (producer_operation, root, owner, origin, release_operation, producer_operation)).fetchone()
+                    'AND NOT EXISTS (SELECT 1 FROM runtime_artifact_closure_members WHERE operation_id=? AND owner=?)',
+                    (producer_operation, root, owner, origin, release_operation, producer_operation, owner)).fetchone()
                 if producer is None:
                     raise DataflowError('FENCED', 'Work has no exact released producer completion closure')
                 digest, store_id, key = self._artifact_ref_key(completion_ref)
-                if not db.execute(
-                        'SELECT 1 FROM runtime_artifact_closures c WHERE c.store_id=? AND c.digest=? AND c.key=? '
+                candidates = db.execute(
+                        'SELECT operation_id,closure_schema,members_digest,member_count FROM runtime_artifact_closures c '
+                        'WHERE c.store_id=? AND c.digest=? AND c.key=? '
                         "AND c.root_document=? AND c.worker_origin IS NULL AND c.status='complete' "
-                        'AND c.members_digest=? AND c.member_count=? AND c.member_count > 0 '
-                        'AND (SELECT count(*) FROM runtime_artifact_closure_members WHERE operation_id=c.operation_id) '
-                        '= c.member_count',
-                        (store_id, digest, key, root, *producer)).fetchone():
+                        "AND (c.closure_role='material' OR c.closure_role IS NULL) AND c.member_count>0 LIMIT 16385",
+                        (store_id, digest, key, root)).fetchall()
+                from .artifact_closures import complete as complete_closure, SCHEMA
+                if len(candidates) > _MAX_ARTIFACT_OWNERS or not any(
+                        (schema == SCHEMA or (digest, count) == producer) and complete_closure(db, op)
+                        for op, schema, digest, count in candidates):
                     raise DataflowError('FENCED', 'Work completion has no live driver handoff')
             if db.execute(
                     'SELECT 1 FROM runtime_dataflow_staging s WHERE s.worker_origin=? AND NOT EXISTS '
@@ -1169,85 +1174,13 @@ class RunJournal:
             self._check_artifact_pin_origin(origin, row[1])
             return True
 
-    def retain_artifact_closure(self, fence, ref, *, owner, operation_id, members, binding=None,
-                                allocation_scope_id=None, chunk_root=None, bounds=None):
-        """Register a verified typed closure on the original owner and GC ledger."""
-        from dataclasses import asdict
-        from demiflow.execution.contracts.dataflow_errors import DataflowError
-        from demiflow.execution.contracts.recovery_contract import document, identifier, identity
-        digest, store_id, key = self._artifact_ref_key(ref)
-        identifier(owner)
-        identifier(operation_id)
-        root = document(asdict(ref)).decode()
-        entries = sorted({(part.store_id, part.digest, part.key, part.size_bytes) for part in members})
-        if len(entries) > _MAX_ARTIFACT_OWNERS or (store_id, digest, key, ref.size_bytes) not in entries:
-            raise DataflowError('INVALID_CONTRACT', 'Artifact closure lacks its root or exceeds the owner bound')
-        member_digest = identity(entries)
-        from demiflow.execution.journal.chunk_custody import prepare as prepare_chunk, complete as complete_chunk
-        chunk_context = prepare_chunk(self, allocation_scope_id, chunk_root, bounds=bounds)
-
-        with self.execution_guard(fence) as db:
-            origin = self._artifact_worker_origin(db, binding)
-            complete_chunk(self, db, scope_id=allocation_scope_id, context=chunk_context, origin=origin,
-                           owner=owner, ref=ref, operation_id=operation_id, seal=False)
-            if origin is not None and not db.execute(
-                    'SELECT 1 FROM runtime_dataflow_staging s JOIN runtime_dataflow_settlements d USING(reservation_id) '
-                    'WHERE s.worker_origin=? AND d.store_id=? AND d.digest=? AND s.publication=?',
-                    (origin, store_id, digest, root)).fetchone():
-                raise DataflowError('FENCED', 'Worker can retain only an original closure it produced')
-            previous = db.execute('SELECT operation_id,root_document,worker_origin,members_digest,member_count,status,allocation_scope_id '
-                'FROM runtime_artifact_closures WHERE store_id=? AND digest=? AND key=? AND owner=?',
-                (store_id, digest, key, owner)).fetchone()
-            expected = (operation_id, root, origin, member_digest, len(entries))
-            if previous is not None:
-                if (previous[:5] != expected or previous[5] not in {'registering', 'complete'}
-                        or previous[6] != allocation_scope_id):
-                    raise DataflowError('FENCED', 'Artifact closure differs from its original owner or operation')
-                if previous[5] == 'complete':
-                    return
-            else:
-                if db.execute('SELECT 1 FROM runtime_artifact_closures WHERE operation_id=?', (operation_id,)).fetchone():
-                    raise DataflowError('INVALID_CONTRACT', 'Artifact closure operation belongs to another root')
-                if db.execute('SELECT count(*) FROM runtime_artifact_closures').fetchone()[0] >= _MAX_ARTIFACT_OWNERS:
-                    raise DataflowError('BUDGET_EXCEEDED', 'Artifact closure receipt count exceeds the owner bound')
-                active_members = db.execute('SELECT count(*) FROM runtime_artifact_closure_members').fetchone()[0]
-                if active_members + len(entries) > _MAX_ARTIFACT_OWNERS:
-                    raise DataflowError('BUDGET_EXCEEDED', 'Run artifact closure membership exceeds the owner bound')
-                db.execute('INSERT INTO runtime_artifact_closures(operation_id,store_id,digest,key,owner,root_document,worker_origin,members_digest,member_count,status,release_operation_id,allocation_scope_id) VALUES (?,?,?,?,?,?,?,?,?,\'registering\',NULL,?)',
-                           (operation_id, store_id, digest, key, owner, root, origin, member_digest, len(entries), allocation_scope_id))
-
-        for offset in range(0, len(entries), 64):
-            with self.execution_guard(fence) as db:
-                self._artifact_worker_origin(db, binding)
-                status = db.execute('SELECT status FROM runtime_artifact_closures WHERE operation_id=?',
-                                    (operation_id,)).fetchone()[0]
-                if status == 'complete':
-                    return
-                if status != 'registering':
-                    raise DataflowError('FENCED', 'Artifact closure cannot add members after release')
-                for part_store, part_digest, part_key, part_bytes in entries[offset:offset + 64]:
-                    self._require_artifact_not_reclaiming(db, part_store, part_digest)
-                    if db.execute('SELECT bytes FROM runtime_dataflow_objects WHERE store_id=? AND digest=?',
-                                  (part_store, part_digest)).fetchone() != (part_bytes,):
-                        raise DataflowError('CORRUPT_ARTIFACT', 'Artifact closure member lacks its original charge')
-                    db.execute('INSERT OR IGNORE INTO runtime_artifact_closure_members VALUES (?,?,?,?,?)',
-                               (operation_id, part_store, part_digest, part_key, owner))
-                    self._closure_owner(db, part_store, part_digest, part_key, owner)
-                if db.execute('SELECT count(*) FROM artifact_owner').fetchone()[0] > _MAX_ARTIFACT_OWNERS:
-                    raise DataflowError('BUDGET_EXCEEDED', 'Artifact owner pin count exceeds budget')
-                if db.execute('SELECT count(*) FROM runtime_artifact_closure_members').fetchone()[0] > _MAX_ARTIFACT_OWNERS:
-                    raise DataflowError('BUDGET_EXCEEDED', 'Run artifact closure membership exceeds the owner bound')
-
-        with self.execution_guard(fence) as db:
-            self._artifact_worker_origin(db, binding)
-            count = db.execute('SELECT count(*) FROM runtime_artifact_closure_members WHERE operation_id=?',
-                               (operation_id,)).fetchone()[0]
-            if count != len(entries) or not db.execute(
-                    "UPDATE runtime_artifact_closures SET status='complete' WHERE operation_id=? "
-                    "AND status IN ('registering','complete')", (operation_id,)).rowcount:
-                raise DataflowError('UNKNOWN_EFFECT', 'Artifact closure has not completed its original membership')
-            complete_chunk(self, db, scope_id=allocation_scope_id, context=chunk_context, origin=origin,
-                           owner=owner, ref=ref, operation_id=operation_id)
+    def retain_artifact_closure(self, fence, ref, *, owner, operation_id, allocation_scope_id=None,
+                                bounds, pending_commit_id=None, binding=None, role="material"):
+        """Verify and register typed material on the original owner/GC ledger."""
+        from .artifact_closures import retain
+        return retain(self, fence, ref, owner=owner, operation_id=operation_id,
+            allocation_scope_id=allocation_scope_id, bounds=bounds,
+            pending_commit_id=pending_commit_id, binding=binding, role=role)
 
     def closure_scope(self, ref, *, owner):
         """Read the exact complete owner's recorded scope; absence is not None."""
@@ -1258,11 +1191,12 @@ class RunJournal:
         identifier(owner)
         expected = document(asdict(ref))
         with self._connection() as db:
-            rows = db.execute('SELECT substr(CAST(root_document AS BLOB),1,8193),status,allocation_scope_id '
+            rows = db.execute('SELECT substr(CAST(root_document AS BLOB),1,8193),status,allocation_scope_id,operation_id '
                 'FROM runtime_artifact_closures WHERE store_id=? AND digest=? AND key=? AND owner=? LIMIT 2',
                 (store_id, digest, key, owner)).fetchall()
-        if len(rows) != 1 or rows[0][:2] != (expected, 'complete'):
-            raise DataflowError('FENCED', 'Closure scope requires its exact complete original owner and root')
+            from .artifact_closures import complete
+            if len(rows) != 1 or rows[0][:2] != (expected, 'complete') or not complete(db, rows[0][3]):
+                raise DataflowError('FENCED', 'Closure scope requires its exact complete original owner and root')
         return rows[0][2]
 
     def retire_artifact_scope(self, fence, allocation_scope_id, *, owner, transfer_operation_id, binding=None):
@@ -1335,33 +1269,18 @@ class RunJournal:
             self._check_artifact_pin_origin(origin, closure[2])
             if closure[4] not in (None, operation_id):
                 raise DataflowError('FENCED', 'Artifact release differs from the original operation')
-            if closure[3] == 'released':
-                return
             if closure[3] == 'registering':
                 raise DataflowError('UNKNOWN_EFFECT', 'Incomplete artifact membership remains held')
             closure_id = closure[0]
+            if closure[3] != 'released' and db.execute('SELECT 1 FROM runtime_artifact_closures '
+                    'WHERE operation_id=? AND pending_commit_id IS NOT NULL', (closure_id,)).fetchone():
+                raise DataflowError('UNKNOWN_EFFECT', 'Pending-cut material awaits its original recovery generation CAS')
             if db.execute('SELECT 1 FROM runtime_artifact_closures WHERE release_operation_id=? AND operation_id<>?',
                           (operation_id, closure_id)).fetchone():
                 raise DataflowError('INVALID_CONTRACT', 'Artifact release operation belongs to another root')
-            db.execute("UPDATE runtime_artifact_closures SET status='releasing',release_operation_id=? WHERE operation_id=?",
-                       (operation_id, closure_id))
-
-        while True:
-            with self.execution_guard(fence) as db:
-                self._artifact_worker_origin(db, binding, cleanup=True)
-                page = db.execute('SELECT digest,store_id,key,owner FROM runtime_artifact_closure_members '
-                                  'WHERE operation_id=? ORDER BY store_id,digest,key LIMIT 64', (closure_id,)).fetchall()
-                if not page:
-                    db.execute("UPDATE runtime_artifact_closures SET status='released' WHERE operation_id=?", (closure_id,))
-                    return
-                for member in page:
-                    db.execute('DELETE FROM runtime_artifact_closure_members WHERE operation_id=? '
-                               'AND digest=? AND store_id=? AND key=? AND owner=?', (closure_id, *member))
-                    from demiflow.execution.journal.chunk_scopes import has_owner
-                    if not has_owner(db, member):
-                        db.execute('DELETE FROM artifact_owner WHERE digest=? AND store_id=? AND key=? AND owner=? AND direct=0 '
-                                   'AND NOT EXISTS (SELECT 1 FROM runtime_artifact_closure_members '
-                                   'WHERE digest=? AND store_id=? AND key=? AND owner=?)', (*member, *member))
+            from .artifact_closures import retire_owner, drain
+            retire_owner(db, closure_id, operation_id)
+        drain(self, fence=fence)
 
     def release_materialized_owner(self, ref, *, owner, pin_operation_id):
         """Drop one driver's handle pin after its execution scope has ended.
@@ -1392,40 +1311,24 @@ class RunJournal:
         from dataclasses import asdict
         from demiflow.execution.contracts.dataflow_errors import DataflowError
         from demiflow.execution.contracts.recovery_contract import document, identifier, identity
-        from demiflow.execution.journal.chunk_scopes import has_owner
         digest, store_id, key = self._artifact_ref_key(ref)
         identifier(owner)
         identifier(retain_operation_id)
         root = document(asdict(ref)).decode()
         release = identity(['materialized-closure-release-v1', retain_operation_id, owner, asdict(ref)])
-        while True:
-            with self._transaction() as db:
-                row = db.execute('SELECT root_document,worker_origin,status,release_operation_id,'
-                    'pending_commit_id,recovery_role FROM runtime_artifact_closures '
-                    'WHERE operation_id=? AND store_id=? AND digest=? AND key=? AND owner=?',
-                    (retain_operation_id, store_id, digest, key, owner)).fetchone()
-                if (row is None or row[0] != root or row[1] is not None
-                        or row[3] not in (None, release) or row[4:] != (None, None)):
-                    raise DataflowError('FENCED', 'Materialized closure release lacks its original driver capability')
-                if row[2] == 'released':
-                    return
-                if row[2] not in ('complete', 'releasing'):
-                    raise DataflowError('UNKNOWN_EFFECT', 'Incomplete materialized closure remains held')
-                db.execute("UPDATE runtime_artifact_closures SET status='releasing',release_operation_id=? "
-                           'WHERE operation_id=?', (release, retain_operation_id))
-                page = db.execute('SELECT digest,store_id,key,owner FROM runtime_artifact_closure_members '
-                    'WHERE operation_id=? ORDER BY store_id,digest,key LIMIT 64', (retain_operation_id,)).fetchall()
-                for member in page:
-                    db.execute('DELETE FROM runtime_artifact_closure_members WHERE operation_id=? '
-                               'AND digest=? AND store_id=? AND key=? AND owner=?', (retain_operation_id, *member))
-                    if not has_owner(db, member):
-                        db.execute('DELETE FROM artifact_owner WHERE digest=? AND store_id=? AND key=? AND owner=? '
-                            'AND direct=0 AND NOT EXISTS (SELECT 1 FROM runtime_artifact_closure_members '
-                            'WHERE digest=? AND store_id=? AND key=? AND owner=?)', (*member, *member))
-                if len(page) < 64:
-                    db.execute("UPDATE runtime_artifact_closures SET status='released' WHERE operation_id=?",
-                               (retain_operation_id,))
-                    return
+        from .artifact_closures import retire_owner, drain
+        with self._transaction() as db:
+            row = db.execute('SELECT root_document,worker_origin,status,release_operation_id,'
+                'pending_commit_id,recovery_role FROM runtime_artifact_closures '
+                'WHERE operation_id=? AND store_id=? AND digest=? AND key=? AND owner=?',
+                (retain_operation_id, store_id, digest, key, owner)).fetchone()
+            if (row is None or row[0] != root or row[1] is not None
+                    or row[3] not in (None, release) or row[4:] != (None, None)):
+                raise DataflowError('FENCED', 'Materialized closure release lacks its original driver capability')
+            if row[2] not in ('complete', 'releasing', 'released'):
+                raise DataflowError('UNKNOWN_EFFECT', 'Incomplete materialized closure remains held')
+            retire_owner(db, retain_operation_id, release)
+        drain(self)
 
     def artifact_owners(self, ref, *, limit, cursor=None):
         """Bounded keyset page of pins for one ref; a failed page raises, never empty."""
