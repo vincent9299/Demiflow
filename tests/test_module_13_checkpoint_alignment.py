@@ -517,3 +517,54 @@ def test_repeated_registration_finishes_interrupted_completion_adoption(tmp_path
             assert pending.saved_captures[original.capture_id] == (value,)
         finally:
             coordinator.close()
+
+
+@pytest.mark.parametrize('fault', [None, 'foreign_attempt', 'wrong_digest', 'unregistered', 'finalized'])
+def test_driver_completed_store_requires_exact_registered_inline_completion(fault):
+    import threading
+    from types import SimpleNamespace as NS
+    from demiflow.execution.contracts.dataflow_codec import wire_digest
+    from test_chunk_contract import work, done, policy
+    from test_chunk_cut_contract import cut
+    from test_runtime_v3_x import make_bounds
+    bounds, completed = make_bounds(), done()
+    original = replace(work(completed.chunk), source_split_ids=())
+    request = cut(original, handoff_completions={original.work_id: completed},
+        work_assignments={original.work_id: (completed.allocation_id, completed.boot_id, completed.assignment_epoch)})
+    pending = checkpoint._PendingCut(request)
+    pending.storage_key = 'original-cut-purpose'
+    capture_id = 'e' * 64
+    pending.captures[capture_id] = checkpoint.CaptureRegistration(capture_id, 'business', request,
+        (original.stage_id, original.partition_id), frozenset((original.work_id,)))
+    proof = dict(kind='inline', digest=wire_digest(completed, 'WorkCompletion', bounds))
+    binding = {'completed': [dict(work_id=original.work_id, completion=proof)]}
+    observed, borrowed = [], object()
+    def borrow(key):
+        observed.append(key)
+        return borrowed
+    coordinator = object.__new__(checkpoint.DataflowCheckpointCoordinator)
+    coordinator._closed, coordinator._fence = False, completed.fence
+    coordinator._lock = threading.RLock()
+    coordinator._action = NS(action_id=completed.action_id, context=NS(
+        ref=NS(run_id=completed.run_id), attempt=completed.attempt, fence=completed.fence,
+        journal=NS(source_binding=lambda key: binding if key == capture_id else None)))
+    coordinator._physical = NS(plan_id=completed.plan_id, bounds=bounds,
+        chunk_policies={completed.chunk.domain_id: policy()})
+    coordinator._pending, coordinator._store = {request.cut_id: pending}, NS(for_checkpoint=borrow)
+    if fault == 'foreign_attempt':
+        completed = replace(completed, attempt=completed.attempt + 1)
+    elif fault == 'wrong_digest':
+        proof['digest'] = '0' * 64
+    elif fault == 'unregistered':
+        pending.captures.clear()
+    elif fault == 'finalized':
+        pending.chunk_projection = object()
+    if fault is not None:
+        with pytest.raises(DataflowError, match='FENCED'):
+            coordinator.completed_capture_store(capture_id, completion=completed)
+        assert not observed
+    else:
+        assert coordinator.completed_capture_store(capture_id, completion=completed) is borrowed
+        assert coordinator.completed_capture_store(capture_id, completion=completed) is borrowed
+        assert observed == [pending.storage_key]
+        assert not pending.contributions and not pending.captured_events and not pending.driver_completed

@@ -194,7 +194,8 @@ class _PendingCut:
     __slots__ = ("request", "contributions", "digests", "boots", "aborted", "residency", "inherited",
                  "completion_contributions", "owned_refs", "uncertain_refs", "pending_receipts",
                  "storage_key", "logical_units", "captures", "initial_request",
-                 "saved_captures", "publication_store", "captured_events", "local_boundaries", "boundary_digests", "chunk_projection", "drained_outputs", "preparation_uncertain")
+                 "saved_captures", "publication_store", "captured_events", "driver_completed",
+                 "local_boundaries", "boundary_digests", "chunk_projection", "drained_outputs", "preparation_uncertain")
 
     def __init__(self, request: CutRequest):
         self.request = request
@@ -215,6 +216,7 @@ class _PendingCut:
         self.saved_captures = {}
         self.publication_store = None
         self.captured_events = {}
+        self.driver_completed = {}
         self.local_boundaries = {}
         self.boundary_digests = {}
         self.chunk_projection = None
@@ -808,6 +810,87 @@ class DataflowCheckpointCoordinator:
                     pending.saved_captures[capture_id] = tuple(
                         self.contribute_completion(cut_id, completed[work_id]) for work_id in sorted(completed))
             return registration
+
+    def _registered_memory_completion(self, capture_id, completion):
+        from demiflow.execution.contracts.dataflow import WorkCompletion
+        from demiflow.execution.contracts.dataflow_codec import wire_digest
+        self._check_open()
+        pending = next((value for value in self._pending.values() if capture_id in value.captures), None)
+        capture = pending.captures[capture_id] if pending is not None else None
+        policy = (self._physical.chunk_policies.get(completion.chunk.domain_id)
+                  if type(completion) is WorkCompletion and completion.chunk is not None else None)
+        if (pending is None or pending.aborted or capture.role != 'business'
+                or type(completion) is not WorkCompletion or completion.chunk is None
+                or completion.work_id not in capture.work_ids
+                or policy is None or policy.handoff_mode != 'memory_incremental'
+                or completion.sources or completion.operator_states or completion.buffers or completion.effects):
+            raise DataflowError('FENCED', 'Driver save requires an original registered memory completion')
+        self._validate_completion_owner(capture.request, completion)
+        if capture.request.handoff_completions.get(completion.work_id) != completion:
+            raise DataflowError('FENCED', 'Driver save changed its immutable completed handoff')
+        binding = self._action.context.journal.source_binding(capture_id)
+        proof = next((member['completion'] for member in binding['completed']
+                      if member['work_id'] == completion.work_id), None) if binding is not None else None
+        if (proof is None or proof['kind'] != 'inline'
+                or proof['digest'] != wire_digest(completion, 'WorkCompletion', self._physical.bounds)):
+            raise DataflowError('FENCED', 'Driver save has no original inline completion registration')
+        return pending, capture
+
+    def completed_capture_store(self, capture_id, *, completion):
+        """Borrow this exact registered completion's existing driver P view.
+
+        03 keeps its original completion and single saver alive through actual
+        I/O exit. The coordinator owns the borrowed view's close/retirement.
+        """
+        with self._lock:
+            pending, _ = self._registered_memory_completion(capture_id, completion)
+            if pending.preparation_uncertain or pending.chunk_projection is not None:
+                raise DataflowError('FENCED', 'Completed material cannot start after candidate finalization')
+            if pending.publication_store is None:
+                pending.publication_store = self._store.for_checkpoint(pending.storage_key)
+            return pending.publication_store
+
+    def contribute_completed_boundary(self, capture_id, completion, *, boundary_ref):
+        """Adopt an original driver save only after 03 observed real saver exit.
+
+        The original inline completion remains unchanged. Its reliable output
+        projection is created later by the existing candidate finalizer.
+        """
+        from demiflow.execution.contracts.chunk_checkpoint import CONTRIBUTION_SCHEMA
+        from demiflow.execution.exchange.local_capture import read_saved_boundary
+        with self._lock:
+            pending, capture = self._registered_memory_completion(capture_id, completion)
+            prior = pending.contributions.get(completion.participant_id)
+            if prior is not None:
+                if (pending.driver_completed.get(completion.work_id) != completion
+                        or prior.local_boundary_ref != boundary_ref):
+                    raise DataflowError('FENCED', 'Completed driver save changed its adopted boundary')
+                return prior
+            if pending.preparation_uncertain or pending.chunk_projection is not None:
+                raise DataflowError('FENCED', 'Completed material arrived after candidate finalization')
+            value = CutContribution(schema=CONTRIBUTION_SCHEMA, cut_id=pending.request.cut_id,
+                participant_id=completion.participant_id, boot_id=completion.boot_id,
+                sources=(), operator_states={}, channels={}, buffers=(), effects=(), sinks=completion.sinks,
+                final=pending.request.final, work_id=completion.work_id,
+                allocation_id=completion.allocation_id, assignment_epoch=completion.assignment_epoch,
+                local_boundary_ref=boundary_ref, chunk=completion.chunk)
+            self._validate_contribution_bounds(value)
+            local, digest = read_saved_boundary(value, work=capture.request.work_specs[completion.work_id],
+                graph=self._boundary_graph(), physical=self._physical, store=self._store,
+                bounds=self._physical.bounds, completion=completion)
+            document({**{key: thaw_json(item) for key, item in pending.local_boundaries.items()},
+                      completion.work_id: thaw_json(local)}, self._physical.bounds.max_state_bytes)
+            old = pending.local_boundaries.get(completion.work_id)
+            if old is not None and (old != local or pending.boundary_digests[completion.work_id] != digest):
+                raise DataflowError('FENCED', 'Completed driver save changed its original local facts')
+            pending.local_boundaries[completion.work_id] = local
+            pending.boundary_digests[completion.work_id] = digest
+            self._contribute(value)
+            pending.driver_completed[completion.work_id] = completion
+            saved = {item.work_id: item for item in pending.saved_captures.get(capture_id, ())}
+            saved[completion.work_id] = value
+            pending.saved_captures[capture_id] = tuple(saved[key] for key in sorted(saved))
+            return value
 
     def _close_storage(self, pending):
         if pending.storage_key is not None:
