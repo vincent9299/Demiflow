@@ -1,5 +1,8 @@
 """Saved control scalars are checked before terminal or runner state adoption."""
 import copy
+from collections import deque
+from dataclasses import replace
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -7,6 +10,7 @@ import pytest
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import document, identity
 from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
+from demiflow.execution.worker.frame_workspace import FrameWorkspace
 from test_runtime_v3_artifact_accounting import store_fixture
 from test_worker_frontier_materials import frontier
 
@@ -20,11 +24,136 @@ def _runner(store, value):
     runner._restore_contribution = object()
     runner._metrics = {'node': {'rows_output': 0}}
     runner.bounds = store._bounds
-    runner.services = SimpleNamespace(store=store)
+    runner.services = SimpleNamespace(store=store, bounds=runner.bounds, assignment=None, check_stop=lambda: None)
     runner.e = SimpleNamespace(_event_sequence=0, _input_specs=(),
-        _restored_states={identity(['worker-frontier', 'p']): ref})
+        _restored_states={identity(['worker-frontier', 'p']): ref}, _kernels={}, _readers={},
+        _frame_workspace=FrameWorkspace(runner.bounds.max_resident_bytes, lambda _: None))
+    runner._condition, runner._queue = threading.Condition(), deque()
+    runner._peer = SimpleNamespace(retained_bytes=0)
+    runner._checkpoint_window = None
+    runner._checkpoint_metadata_bytes = runner._wake_generation = 0
     runner._restore_terminal = lambda: pytest.fail('invalid frontier reached terminal restoration')
     return runner
+
+
+def test_frontier_read_respects_actual_original_physical_owners_before_io(tmp_path, monkeypatch):
+    with store_fixture(tmp_path) as (_, store, _):
+        runner = _runner(store, frontier())
+        workspace = runner.e._frame_workspace
+        assert workspace.hold_queue(workspace.limit - 1)
+        monkeypatch.setattr(store, 'read', lambda *a, **k: pytest.fail('read before physical admission'))
+        with pytest.raises(DataflowError, match='Physical codec'):
+            runner._read_restore_frontier()
+        assert runner._metrics == {'node': {'rows_output': 0}}
+        workspace.release_queue(workspace.limit - 1)
+
+
+def test_state_document_is_not_silently_narrowed_to_the_row_frame_limit(tmp_path):
+    from demiflow.execution.worker.snapshot import read_worker_frontier
+    from demiflow.execution.contracts.record_codec import line_limit
+    with store_fixture(tmp_path) as (_, store, _):
+        value = frontier()
+        value['nodes'] = ['x' * 12000]
+        runner = _runner(store, value)
+        runner.bounds = runner.services.bounds = replace(runner.bounds,
+            max_control_bytes=1024, max_row_bytes=1024, max_state_bytes=32768)
+        ref = next(iter(runner.e._restored_states.values()))
+        assert ref.size_bytes > line_limit(runner.bounds)
+        assert read_worker_frontier(ref, services=runner.services, frame_call=runner._frame_call) == value
+
+
+def test_frontier_json_expansion_is_admitted_before_parse(tmp_path, monkeypatch):
+    from demiflow.execution.worker.snapshot import read_worker_frontier
+    from demiflow.execution.contracts import record_codec
+    with store_fixture(tmp_path) as (_, store, _):
+        runner = _runner(store, {'values': [0] * 5000})
+        runner.e._frame_workspace.limit = 100000
+        ref = next(iter(runner.e._restored_states.values()))
+        original_loads = record_codec.json.loads
+        def check_loads(raw, *args, **kwargs):
+            if raw.startswith(b'{"values":'):
+                pytest.fail('frontier parse before admission')
+            return original_loads(raw, *args, **kwargs)
+        with monkeypatch.context() as patch:
+            patch.setattr(record_codec.json, 'loads', check_loads)
+            with pytest.raises(DataflowError, match='Physical codec'):
+                read_worker_frontier(ref, services=runner.services, frame_call=runner._frame_call)
+
+
+@pytest.mark.parametrize('fault', ['truncated', 'long', 'digest'])
+def test_legacy_frontier_read_rejects_corruption_and_closes_original_reader(tmp_path, fault):
+    from demiflow.execution.worker.snapshot import read_worker_frontier
+    with store_fixture(tmp_path) as (_, store, _):
+        runner = _runner(store, frontier())
+        ref = next(iter(runner.e._restored_states.values()))
+        raw = b''.join(store.read(ref, max_bytes=runner.bounds.max_state_bytes))
+        body = raw[:-1] if fault == 'truncated' else raw + b' ' if fault == 'long' else b' ' + raw[1:]
+        closed = []
+        def read(*args, **kwargs):
+            try:
+                yield body
+            finally:
+                closed.append(True)
+        runner.services.store = SimpleNamespace(read=read)
+        with pytest.raises(DataflowError, match='Worker frontier'):
+            read_worker_frontier(ref, services=runner.services, frame_call=runner._frame_call)
+        assert closed == [True] and runner._metrics['node']['rows_output'] == 0
+
+
+def test_v7_keeps_original_transport_tail_checks():
+    from demiflow.execution.worker.transport import validate_restored_transport_frontier
+    value = frontier()
+    value['schema'] = 'demiflow.worker-frontier.v7'
+    value['source_window_usage'] = []
+    value['transport_tails'] = {'edge': {'consumer': 2}}
+    spec = SimpleNamespace(edge_id='edge', channel_id='channel', producer_partitions=('p',),
+        consumer_partitions=('consumer',), mode='memory_incremental')
+    validate_restored_transport_frontier(value, outputs=(spec,), partition='p', routing={'channel': 3})
+    with pytest.raises(DataflowError, match='sealed routing facts'):
+        validate_restored_transport_frontier(value, outputs=(spec,), partition='p', routing={'channel': 2})
+
+
+def test_executor_reads_registered_v7_frontier_through_original_workspace(tmp_path):
+    from demiflow.execution.contracts.dataflow import CutContribution
+    from demiflow.execution.contracts.dataflow_codec import compute_participant_id, encode_wire
+    from test_whole_work_release import _worker
+    with store_fixture(tmp_path) as (run, store, port):
+        executor, _, _, _, _, _, _, _ = _worker(run, store, port)
+        executor._runner._dirty_metrics = set()
+        from demiflow.execution.worker.mailbox import ControlMailbox
+        executor._mailbox = ControlMailbox(bounds=store._bounds, check_stop=lambda: None)
+        work, epoch = executor._work_binding
+        executor._services.work, executor._services.assignment_epoch = work, epoch
+        executor._services.assignment = executor.assignment
+        try:
+            value = frontier()
+            value['schema'] = 'demiflow.worker-frontier.v7'
+            del value['metrics']['node']['rows_input']
+            value['source_window_usage'] = []
+            raw = document(value)
+            state = store.put(iter((raw,)), max_bytes=len(raw), media_type='application/json')
+            contribution = CutContribution(cut_id=identity('original restore cut'),
+                participant_id=compute_participant_id(work.stage_id, work.partition_id),
+                boot_id='old-boot', allocation_id='old-allocation', work_id=work.work_id,
+                assignment_epoch=epoch, sources=(),
+                operator_states={identity(['worker-frontier', work.partition_id]): state},
+                channels={}, buffers=(), effects=(), sinks={}, final=False,
+                schema='demiflow.dataflow_cut_contribution.v4')
+            raw = encode_wire(contribution, type_name='CutContribution', bounds=store._bounds)
+            ref = store.put(iter((raw,)), max_bytes=len(raw), media_type='application/x-demiflow-cut-contribution-v4')
+            executor._work_restore_ref = ref
+            workspace = executor._frame_workspace
+            assert workspace.hold_queue(workspace.limit - 1)
+            with pytest.raises(DataflowError, match='Physical codec'):
+                executor._restore_work(ref, work=work)
+            assert executor._restore_contribution is None
+            workspace.release_queue(workspace.limit - 1)
+            executor._restore_work(ref, work=work)
+            assert executor._restore_contribution == contribution
+            assert workspace._business_depth == 0 and workspace._business_peak == 0
+        finally:
+            executor._work_start_thread = None
+            executor.close()
 
 
 @pytest.mark.parametrize('version', [3, 5, 6, 7])

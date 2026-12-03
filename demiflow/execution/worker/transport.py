@@ -21,7 +21,8 @@ def validate_restored_transport_frontier(frontier, *, outputs, partition, routin
     if type(frontier) is not dict:
         raise DataflowError('INCOMPATIBLE_HISTORY', 'Worker transport frontier is missing')
     schema = frontier.get('schema')
-    if schema not in ('demiflow.worker-frontier.v3', 'demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6'):
+    if schema not in ('demiflow.worker-frontier.v3', 'demiflow.worker-frontier.v5',
+                      'demiflow.worker-frontier.v6', 'demiflow.worker-frontier.v7'):
         raise DataflowError('INCOMPATIBLE_HISTORY', 'Unknown worker transport frontier version')
     if schema == 'demiflow.worker-frontier.v3':
         if 'transport_tails' in frontier:

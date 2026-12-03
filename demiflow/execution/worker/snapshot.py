@@ -22,6 +22,57 @@ from demiflow.execution.contracts.recovery_contract import document, identity
 from demiflow.execution.storage.block_capture import restore_record_blocks
 
 
+def read_worker_frontier(ref, *, services, frame_call):
+    """Read the original state-sized frontier within its existing codec grant.
+
+    A worker frontier has the state bound, not the row-frame bound. Admit the
+    original read buffer and final bytes before I/O, then use the shared JSON
+    decoder's measured parse admission before constructing the metadata tree.
+    """
+    from demiflow.execution.contracts.record_codec import decode_metadata, read_chunk_bytes
+    from demiflow.execution.storage.objects import RunArtifactStore
+    bounds, store, size = services.bounds, services.store, ref.size_bytes
+    if type(size) is not int or not 0 <= size <= bounds.max_state_bytes:
+        raise DataflowError('BUDGET_EXCEEDED', 'Worker frontier exceeds its original state byte bound')
+    services.check_stop()
+    chunk_size = min(size, read_chunk_bytes(bounds, stage_resident_bytes(services.assignment)))
+    options = {'chunk_bytes': max(1, chunk_size)} if isinstance(store, RunArtifactStore) else {}
+    if not options:
+        chunk_size = size  # Legacy stores may return the whole original body.
+    frame_call(admit_workspace, 2 * size + 2 * chunk_size + 512, bounds)
+    output = bytearray(size)
+    destination = memoryview(output)
+    digest, offset = hashlib.sha256(), 0
+    chunks = store.read(ref, max_bytes=bounds.max_state_bytes, **options)
+    primary = None
+    try:
+        for chunk in chunks:
+            services.check_stop()
+            if type(chunk) is not bytes or offset + len(chunk) > size:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Worker frontier differs from its reference size')
+            destination[offset:offset + len(chunk)] = chunk
+            digest.update(chunk)
+            offset += len(chunk)
+        chunk = None
+        if offset != size or digest.hexdigest() != ref.digest:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Worker frontier length or digest differs')
+        raw = bytes(output)
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        try:
+            close = getattr(chunks, 'close', None)
+            if close is not None:
+                close()
+        except BaseException as cleanup:
+            if primary is None:
+                raise
+            primary.add_note(f'Original worker frontier read cleanup failed: {cleanup!r}')
+    del destination, output, chunks
+    return frame_call(decode_metadata, raw, bounds)
+
+
 def _freeze(value):
     if isinstance(value, dict):
         return MappingProxyType({key: _freeze(item) for key, item in value.items()})

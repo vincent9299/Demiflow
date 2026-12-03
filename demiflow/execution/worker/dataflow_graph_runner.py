@@ -922,7 +922,8 @@ class WorkerGraphRunner:
         ref = self.e._restored_states.get(identity(['worker-frontier', self.partition]))
         if ref is None:
             raise DataflowError('INCOMPATIBLE_HISTORY', 'partial recovery lacks worker completion frontier')
-        value = json.loads(b''.join(self.services.store.read(ref, max_bytes=self.bounds.max_state_bytes)))
+        from .snapshot import read_worker_frontier
+        value = read_worker_frontier(ref, services=self.services, frame_call=self._frame_call)
         if type(value) is not dict or value.get('schema') not in (
                 'demiflow.worker-frontier.v3', 'demiflow.worker-frontier.v5',
                 'demiflow.worker-frontier.v6', 'demiflow.worker-frontier.v7'):

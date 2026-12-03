@@ -670,19 +670,32 @@ class DataflowWorkerExecutor:
         frontier_ref = self._restored_states.get(identity(['worker-frontier', work.partition_id]))
         if frontier_ref is None:
             raise _dataflow_error('INCOMPATIBLE_HISTORY', 'Recovery lacks its original worker transport frontier')
-        frontier = json.loads(b''.join(services.store.read(frontier_ref,
-            max_bytes=services.bounds.max_state_bytes)))
-        if frontier.get('schema') in ('demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6',
-                                      'demiflow.worker-frontier.v7'):
-            from demiflow.execution.contracts.worker_frontier import worker_frontier_roots
-            worker_frontier_roots(frontier, bounds=services.bounds)
-        validate_restored_transport_frontier(frontier, outputs=self._output_specs,
-            partition=work.partition_id, routing=self._channels.routing.values())
-        if self._restored_boundary is not None:
-            from demiflow.execution.exchange.checkpoint_restore import restore_confirmed_output_credit
-            self._restored_checkpoint_deliveries = restore_confirmed_output_credit(self._channels,
-                contribution=contribution, boundary=self._restored_boundary, work=work,
-                outputs=self._output_specs, frontier=frontier)
+        from .snapshot import read_worker_frontier
+        from demiflow.execution.contracts.record_codec import metadata_bytes
+        from demiflow.execution.contracts.dataflow import stage_resident_bytes
+        # The same physical window already includes live bodies from earlier
+        # work. Restore cannot treat an idle business runner as free memory.
+        retained = (self._peer.retained_bytes + self._channels.resident_bytes
+            + metadata_bytes((raw, vars(contribution), channel_refs, self._restored_cursors,
+                              self._restored_states, self._restored_boundary)))
+        self._frame_workspace.observe_business(retained)
+        def restore_frame(function, *args, **kwargs):
+            services.check_stop()
+            return function(*args, resident_bytes=stage_resident_bytes(self.assignment),
+                            retained=retained, **kwargs)
+        with self._frame_workspace.business_scope():
+            frontier = read_worker_frontier(frontier_ref, services=services, frame_call=restore_frame)
+            if type(frontier) is dict and frontier.get('schema') in (
+                    'demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6', 'demiflow.worker-frontier.v7'):
+                from demiflow.execution.contracts.worker_frontier import worker_frontier_roots
+                worker_frontier_roots(frontier, bounds=services.bounds)
+            validate_restored_transport_frontier(frontier, outputs=self._output_specs,
+                partition=work.partition_id, routing=self._channels.routing.values())
+            if self._restored_boundary is not None:
+                from demiflow.execution.exchange.checkpoint_restore import restore_confirmed_output_credit
+                self._restored_checkpoint_deliveries = restore_confirmed_output_credit(self._channels,
+                    contribution=contribution, boundary=self._restored_boundary, work=work,
+                    outputs=self._output_specs, frontier=frontier)
         self._restore_contribution = contribution
 
     # ---- B004 start ----
