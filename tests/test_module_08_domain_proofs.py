@@ -9,6 +9,67 @@ from demiflow.execution.hosts import domain_probe
 from test_runtime_v3_artifact_accounting import consumed, store_fixture
 
 
+def _declared_binding(store, provider, hosts):
+    from demiflow.execution.contracts.recovery_contract import identity
+    from demiflow.execution.storage.lease import protocol_identity
+    root = dict(schema='demiflow.shared_posix_reclamation.v1', provider_id=provider,
+        store_id=store.store_id, host_ids=sorted(hosts), root_v2=list(protocol_identity(store.root)),
+        object_identity='root_nonce_inode_digest_v1', semantics={name: True for name in (
+            'stable_cross_host_identifiers', 'coherent_flock', 'atomic_link', 'atomic_rename', 'durable_fsync')})
+    protocol = 'shared-posix-object-lease-v1'
+    return dict(reclamation_protocol=protocol, root_identity=root, capability_digest=identity([protocol, root]))
+
+
+def test_actual_native_collector_proves_local_participation_without_execution_capacity(tmp_path):
+    from contextlib import closing
+    from demiflow.execution.contracts.dataflow import HostDescriptor
+    from demiflow.execution.contracts.recovery_contract import identity
+    from demiflow.execution.action_driver.services import _domain_proof_callbacks
+    from demiflow.execution.hosts.configuration import _prepare_host_domain
+    from demiflow.execution.hosts.domain_probe import _OriginalCollectorProbe
+    from demiflow.execution.storage.objects import RunArtifactStore
+    from demiflow.resources.process_observation import machine_identity
+    actual = identity(['demiflow-native-host-v1', machine_identity()])
+    with store_fixture(tmp_path) as (run, base, port):
+        binding = _declared_binding(base, 'native_remote', (actual,))
+        with closing(RunArtifactStore(root=base.root, store_id=base.store_id, journal=port,
+                bounds=base._bounds, reclamation_binding=binding)) as store:
+            host = HostDescriptor(actual, 'native_remote', '0' * 64, (store.store_id,), {}, ())
+            deadline = time.monotonic() + 5
+            read, record = _domain_proof_callbacks(port._action, store, store._bounds, deadline=deadline)
+            verified = _prepare_host_domain(host, probe=_OriginalCollectorProbe(host, store.reclamation_binding),
+                store=store, bounds=store._bounds, deadline=deadline, provider=None,
+                read_domain_proof=read, record_domain_proof=record, shared_memory=False)
+            challenge, proof = read(host)
+            assert proof.host_id == actual and proof.online_reclamation
+            assert proof.root_identity == store.reclamation_binding['root_identity']
+            assert not verified.logical_resources and not verified.isolation_capabilities
+            assert not verified.shared_memory and consumed(run) == challenge.size_bytes == 32
+            assert not list(store._staging.iterdir())
+        base.close()
+
+
+def test_declared_reclamation_refuses_missing_actual_collector_before_any_probe(tmp_path):
+    from contextlib import closing
+    from demiflow.execution.hosts.configuration import driver_hosts
+    from demiflow.execution.storage.objects import RunArtifactStore
+    from demiflow.planning.dataflow_policy import resolve_runtime_policy
+    with store_fixture(tmp_path) as (run, base, port):
+        binding = _declared_binding(base, 'local', ('another-declared-host',))
+        policy, _ = resolve_runtime_policy({}, run.limits, provider='local')
+        with closing(RunArtifactStore(root=base.root, store_id=base.store_id, journal=port,
+                bounds=base._bounds, reclamation_binding=binding)) as store:
+            def uncalled(*args):
+                pytest.fail('No proof/challenge may precede original collector membership')
+            with pytest.raises(DataflowError, match='Actual collector'):
+                driver_hosts(port._action, policy, store, store._bounds, deadline_ms=2000,
+                             read_domain_proof=uncalled, record_domain_proof=uncalled)
+            with run.journal._connection() as db:
+                assert db.execute("SELECT consumed FROM runtime_budgets WHERE name='artifact_staging_bytes'").fetchone() is None
+            assert not list(store._staging.iterdir())
+        base.close()
+
+
 def test_driver_reuses_durable_original_host_fact_after_unknown_record_reply(tmp_path):
     from dataclasses import replace
     from demiflow.execution.action_driver.services import _domain_proof_callbacks

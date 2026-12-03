@@ -1312,12 +1312,15 @@ class WorkerGraphRunner:
             # Only unmatched rows advance as a projection. Matched rows advance
             # as their original records, charged exactly once against source credit.
             charged = ((count - len(matched)) * charged + count - 1) // count
+            self._next_metric(source, 'rows_output', count)
+            if self._track_input_progress:
+                self._next_metric(join, 'rows_input', count)
             for record in scan.matched_records(fragment, offset, batch, matched):
                 charged += record.encoded_bytes
                 if credit and self._unconfirmed_bytes + charged > credit['bytes']:
                     raise DataflowError('BUDGET_EXCEEDED', 'join probe exceeds unconfirmed source bytes')
                 self._output(source, record)
-            self._metrics[source]['rows_output'] += count-len(matched)
+            self._metrics[source]['rows_output'] = self._next_metric(source, 'rows_output', count-len(matched))
             self._note_input(join, count-len(matched))
             self._dirty_metrics.update((source, join))
             self._source_rows_since_cut += count
@@ -1353,6 +1356,9 @@ class WorkerGraphRunner:
         validate_row_sizes(batch, row_budget)
         if not batch.num_rows:
             return
+        self._next_metric(terminal_occurrence, 'rows_output', batch.num_rows)
+        if self._track_input_progress:
+            self._next_metric(terminal_occurrence, 'rows_input', batch.num_rows)
         if self._terminal_schema_ref is None:
             self._terminal_schema_ref = RecordSchemas(self.services).put(batch.schema)
             self._set_terminal_columns(batch.schema, schema=True)
@@ -1424,7 +1430,7 @@ class WorkerGraphRunner:
                     offset += prefix
                     prefix = min(prefix, len(native) - offset)
             self._note_input(terminal_occurrence, count)
-            self._metrics[terminal_occurrence]['rows_output'] += count
+            self._metrics[terminal_occurrence]['rows_output'] = self._next_metric(terminal_occurrence, 'rows_output', count)
             self._dirty_metrics.add(terminal_occurrence)
             native = packed = None
             self._arrow_output_records = ()
@@ -1845,6 +1851,16 @@ class WorkerGraphRunner:
         return {'occurrence_id': occ, 'partition_id': self.partition,
                 'metrics': metrics}
 
+    @staticmethod
+    def _check_metric(value):
+        if type(value) is not int or not 0 <= value < 2**63:
+            raise DataflowError('BUDGET_EXCEEDED', 'Progress counters exceed their original int63 bound')
+        return value
+
+    def _next_metric(self, occurrence, name, count):
+        current = self._check_metric(self._metrics[occurrence][name])
+        return self._check_metric(current + self._check_metric(count))
+
     def _flush_metrics(self):
         for occ in sorted(self._dirty_metrics):
             event = self.e._event('progress', payload=self._metrics_payload(occ),
@@ -1864,7 +1880,7 @@ class WorkerGraphRunner:
             maximum = self._direct_collection[1]
             raise ValueError(f'Dataset contains more than the take_all limit of {maximum} rows')
 
-        self._metrics[occurrence]['rows_output'] += 1
+        self._metrics[occurrence]['rows_output'] = self._next_metric(occurrence, 'rows_output', 1)
         self._dirty_metrics.add(occurrence)
         for edge in self._outgoing.get(occurrence, ()):
             if edge.edge_id in self._closed_outputs:
@@ -2969,7 +2985,7 @@ class WorkerGraphRunner:
 
     def _note_input(self, occurrence, count):
         if self._track_input_progress:
-            self._metrics[occurrence]['rows_input'] += count
+            self._metrics[occurrence]['rows_input'] = self._next_metric(occurrence, 'rows_input', count)
 
     def _push_node(self, occ, port, record):
         self._note_input(occ, 1)
@@ -3018,6 +3034,7 @@ class WorkerGraphRunner:
                     encoded_bytes=_row_bytes(row, max_bytes=self.bounds.max_row_bytes))
             if self._limit is not None and self._terminal_rows >= self._limit:
                 return
+            next_output = self._next_metric(occ, 'rows_output', 1)
             if record.inline is not None and not isinstance(record.inline, Mapping):
                 # Unknown columns alone do not prove a value collection: a
                 # historical payload_ref can also defer table metadata.
@@ -3037,7 +3054,7 @@ class WorkerGraphRunner:
             self._terminal_blocks.append_parts(record, chunks, size=size)
             self._terminal_bytes += size
             self._terminal_rows += 1
-            self._metrics[occ]['rows_output'] += 1
+            self._metrics[occ]['rows_output'] = next_output
             if (self._work_binding[0].chunk is None
                     and self._terminal_spec.kind in ('take', 'take_all', 'iter_rows', 'iter_batches')):
                 self._publish(record, validated_raw=raw)
@@ -3134,10 +3151,13 @@ class WorkerGraphRunner:
 
     def _region_member_inputs(self, occurrence, inputs):
         if self._track_input_progress:
-            self._metrics[occurrence]['rows_input'] = inputs
+            self._metrics[occurrence]['rows_input'] = self._check_metric(inputs)
         self._dirty_metrics.add(occurrence)
 
     def _region_member_completed(self, occurrence, outputs, inputs):
+        outputs = self._check_metric(outputs)
+        if self._track_input_progress:
+            inputs = self._check_metric(inputs)
         if self._track_input_progress:
             self._metrics[occurrence]['rows_input'] = inputs
         self._metrics[occurrence]['rows_output'] = outputs

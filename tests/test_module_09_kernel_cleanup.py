@@ -166,3 +166,37 @@ def test_counters_fail_before_call_or_output_frontier_changes(field, value, code
         assert instance.native_call_ordinal == value
     else:
         assert kernel._task_frontier == value
+
+
+def test_semantic_snapshot_permission_cannot_supply_missing_invocation_proof(monkeypatch):
+    from demiflow.execution.kernels.operator import OperatorKernel
+    from demiflow.execution.operator_bindings import state
+    kernel = OperatorKernel.__new__(OperatorKernel)
+    kernel._instances = [None]
+    kernel._spec = SimpleNamespace(configuration={'execution_contract': {'snapshot_mode': 'none'}})
+    queried = []
+    monkeypatch.setattr(state, 'snapshot_ready', lambda *a, **k: queried.append(k) or True)
+    assert not kernel.can_snapshot_pending and not queried
+    kernel._spec.configuration['execution_contract']['pending_image'] = {'snapshot_pending': False}
+    assert not kernel.can_snapshot_pending and not queried
+    kernel._spec.configuration['execution_contract']['pending_image']['snapshot_pending'] = True
+    assert kernel.can_snapshot_pending and queried == [{'spec': kernel._spec, 'pending': True}]
+
+
+def test_unsupported_snapshot_marks_original_restriction_and_keeps_call_alive(monkeypatch):
+    from demiflow.execution.kernels.operator import OperatorKernel
+    from demiflow.execution.operator_bindings import state
+    kernel = OperatorKernel.__new__(OperatorKernel)
+    kernel._instances = [None]
+    kernel._spec = SimpleNamespace(configuration={'execution_contract': {
+        'snapshot_mode': 'versioned', 'pending_image': {'snapshot_pending': True}}})
+    kernel._occurrence = 'original'
+    kernel.recovery_restriction = None
+    restricted = []
+    kernel._services = SimpleNamespace(journal=SimpleNamespace(restrict_recovery=restricted.append))
+    def unsupported(*a, **k):
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'No registered versioned state snapshot')
+    monkeypatch.setattr(state, 'snapshot_ready', unsupported)
+    assert not kernel.can_snapshot_pending and not kernel.can_snapshot_pending
+    assert restricted == ['original'] and 'versioned' in kernel.recovery_restriction
+    assert kernel._instances == [None]

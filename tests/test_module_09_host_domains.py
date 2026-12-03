@@ -82,3 +82,36 @@ def test_progress_uses_only_original_enabled_counters():
         runner._metrics_payload('node')
     runner._metrics['node']['rows_input'] = 5
     assert runner._metrics_payload('node')['metrics'] == {'rows_input': 5, 'rows_output': 3}
+
+
+@pytest.mark.parametrize('invalid', [True, -1, 2**63, 1.0])
+def test_progress_updates_reject_invalid_values_before_other_counters_change(invalid):
+    from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
+    runner = WorkerGraphRunner.__new__(WorkerGraphRunner)
+    runner._track_input_progress = True
+    runner._metrics = {'node': {'rows_input': 4, 'rows_output': 7}}
+    runner._dirty_metrics = set()
+    runner._finish_node = lambda *a: pytest.fail('invalid region was completed')
+    for outputs, inputs in ((invalid, 9), (9, invalid)):
+        with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
+            runner._region_member_completed('node', outputs, inputs)
+        assert runner._metrics['node'] == {'rows_input': 4, 'rows_output': 7}
+        assert not runner._dirty_metrics
+    with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
+        runner._note_input('node', invalid)
+    assert runner._metrics['node']['rows_input'] == 4
+
+
+def test_progress_overflow_cannot_publish_or_consume_another_input():
+    from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
+    runner = WorkerGraphRunner.__new__(WorkerGraphRunner)
+    runner._track_input_progress = True
+    runner._metrics = {'node': {'rows_input': 2**63 - 1, 'rows_output': 2**63 - 1}}
+    runner._direct_collection = None
+    runner._dirty_metrics = set()
+    with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
+        runner._output('node', object())
+    with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
+        runner._note_input('node', 1)
+    assert runner._metrics['node'] == {'rows_input': 2**63 - 1, 'rows_output': 2**63 - 1}
+    assert not runner._dirty_metrics

@@ -80,7 +80,7 @@ def collector_domain(journal, *, store_id, bounds, deadline,
     """
     import math
     from contextlib import closing
-    from ..contracts.dataflow import ArtifactRef, Bounds
+    from ..contracts.dataflow import ArtifactRef, Bounds, _json_map
     from ..contracts.dataflow_codec import decode_wire_document
     from ..contracts.errors import UnprovenGC
     from ..contracts.record_codec import admit_workspace
@@ -130,7 +130,36 @@ def collector_domain(journal, *, store_id, bounds, deadline,
                     check_time()
             lease.check()
             check_time()
-            yield store, binding, host
+            # This is the existing thread's physical-lease scope, not a second
+            # registry of durable facts. SQL consumers re-read their own fact.
+            previous = getattr(_LOCAL, 'collectors', {})
+            key = (str(store.root), store_id, host)
+            fact = _json_map(fact, 'Original collector domain fact')
+            _LOCAL.collectors = {**previous, key: (lease, deadline, fact)}
+            try:
+                yield store, binding, host
+            finally:
+                _LOCAL.collectors = previous
+
+
+def collector_fact_here(root, *, store_id, host_id):
+    """Project this thread's original verified fact while its root is held.
+
+    Nested JSON is frozen. Journal consumers compare their transaction's
+    original document with thaw_json(result); this getter does no SQL or I/O
+    discovery and never invents a new observation deadline.
+    """
+    root = Path(root).absolute()
+    entry = getattr(_LOCAL, 'collectors', {}).get((str(root), store_id, host_id))
+    if entry is None:
+        raise DataflowError('FENCED', 'No original collector observation is held here')
+    lease, deadline, fact = entry
+    if time.monotonic() >= deadline:
+        raise DataflowError('DEADLINE_EXCEEDED', 'Collector exhausted its original maintenance deadline')
+    if not shared_here(root, lease.identity):
+        raise DataflowError('FENCED', 'Collector lost its original root lease')
+    lease.check()
+    return fact
 
 
 class ObjectFileLease:

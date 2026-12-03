@@ -64,3 +64,21 @@ def test_domain_fact_rejects_oversize_and_foreign_original_identity(tmp_path):
                 action_id='action', max_bytes=65536)
         with pytest.raises(UnprovenGC, match='original source identity'):
             list(gc_root_documents(journal, max_document_bytes=65536, bounds=bounds))
+
+
+def test_scope_lookup_returns_only_its_original_bounded_action(tmp_path):
+    with stored(tmp_path) as (journal, store, bounds):
+        with journal.execution_guard('fence') as db:
+            db.execute("INSERT INTO runtime_artifact_scopes VALUES ('scope','action','domain',0,0,'{}',"
+                "'physical','capability',0,0,1000,'closed',1,NULL)")
+        before = journal.path.read_bytes()
+        assert journal.artifact_scope_action('scope') == 'action'
+        assert journal.path.read_bytes() == before
+        # Locating the sealed action does not invent an unrecorded host proof.
+        with pytest.raises(UnprovenGC, match='no recorded'):
+            journal.artifact_domain_proof(store_id=store.store_id, host_id='local',
+                allocation_scope_id='scope', max_bytes=65536)
+        with journal.execution_guard('fence') as db:
+            db.execute("UPDATE runtime_artifact_scopes SET action_id='missing-action'")
+        with pytest.raises(UnprovenGC, match='allocation scope and action'):
+            journal.artifact_scope_action('scope')

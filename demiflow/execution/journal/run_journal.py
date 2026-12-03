@@ -1599,6 +1599,12 @@ class RunJournal:
             return read(db, store_id=store_id, host_id=host_id, action_id=action_id,
                         allocation_scope_id=allocation_scope_id, max_bytes=max_bytes)
 
+    def artifact_scope_action(self, allocation_scope_id):
+        """Locate the original action for a scope's sealed history read."""
+        from .artifact_domains import scope_action
+        with self._connection() as db:
+            return scope_action(db, allocation_scope_id)
+
     def record_request_sender(self, fence, binding, *, provider_uid=None):
         """Record one authenticated physical sender before its first share grant.
 
