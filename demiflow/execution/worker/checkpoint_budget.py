@@ -1229,7 +1229,12 @@ def chunk_snapshot_overhead(graph, stages, *, exchanges, sources, splits,
             row_totals.append(produced)
         source_stage = next(stage.stage_id for stage in stages if graph.sources[0] in stage.occurrences)
         stage_rows[source_stage] += chunk_policy.max_rows
-        input_bytes = chunk_policy.max_rows * max(frame, body, layout.encoded_bytes + layout.backing_bytes)
+        # Input permission describes the actual handoff representation. Memory
+        # SourceChunkReader counts original Record.encoded_bytes, while durable
+        # readers append complete F0 frames. Parent/layout retention and codec
+        # overlap stay in the independent body/material/save proofs below.
+        input_bytes = chunk_policy.max_rows * (bounds.max_row_bytes
+            if chunk_policy.handoff_mode == 'memory_incremental' else frame)
         if input_bytes > chunk_policy.max_input_bytes:
             return None
         block_rows = max(row_totals)

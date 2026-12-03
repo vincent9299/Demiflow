@@ -71,7 +71,10 @@ def test_original_native_graph_requires_sealed_source_in_each_passive_query(tmp_
         assert work_snapshot_bounds(graph, physical.stages, **args)
         proof = chunk_snapshot_overhead(graph, physical.stages, **args)
         assert proof is not None
-        assert proof.input_bytes >= physical.bounds.max_batch_bytes
+        assert proof.input_bytes == cp.max_rows * physical.bounds.max_row_bytes
+        assert proof.chunk_resident_bytes > proof.input_bytes
+        assert proof.material_bytes > proof.input_bytes
+        assert max(m.capture_bytes for _, m in proof.stage_capture_memory) > proof.input_bytes
 
 import pytest
 
