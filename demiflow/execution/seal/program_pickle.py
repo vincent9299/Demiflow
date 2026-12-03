@@ -69,6 +69,7 @@ def load_payload(chunks, *, store, payload_ref, bounds):
     import os
     import time
     from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.execution.contracts.recovery_contract import RecoveryContractError
     from demiflow.resources.contracts import ResourceError
     deadline = time.monotonic() + bounds.timeout_ms / 1000
     def check_deadline():
@@ -120,11 +121,16 @@ def load_payload(chunks, *, store, payload_ref, bounds):
                 return value
             except DataflowError:
                 raise
-            except (ResourceError, OSError, MemoryError):
+            except (ResourceError, RecoveryContractError, OSError, MemoryError):
                 raise
             except Exception as exc:
                 raise DataflowError('CORRUPT_ARTIFACT', 'Program payload failed to load: ' + str(exc)) from exc
     except ResourceError as exc:
+        # Capacity failure is not evidence that an authority/fence failure can
+        # be retried with more scratch. Keep those original control facts.
+        if exc.code not in {'QUOTA_EXCEEDED', 'CAPACITY_PENDING',
+                            'UNSATISFIABLE_CONSTRAINT', 'RESOURCE_QUANTIZATION_EXCEEDS_BUDGET'}:
+            raise
         raise DataflowError('RESOURCE_INFEASIBLE', str(exc)) from exc
 
 
@@ -135,11 +141,15 @@ def load_private_payload(store, ref):
     live windows when resuming a previously admitted stage.
     """
     from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+    from demiflow.resources.contracts import ResourceError
     buffer = bytearray(ref.size_bytes)
     store.read_into(ref, buffer)
     # The original read_into contract returns only after extent and digest
     # verification. Do not scan this full admitted buffer a second time.
     try:
         return cloudpickle.loads(buffer)
+    except (DataflowError, ResourceError, RecoveryContractError, OSError, MemoryError):
+        raise
     except Exception as exc:
         raise DataflowError('CORRUPT_ARTIFACT', 'Program payload failed to load: ' + str(exc)) from exc
