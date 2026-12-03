@@ -108,7 +108,8 @@ class _Consumption:
         if self.owner is not None:
             self.owner.handles[id(handle)] = self.identity
             self.owner.record(self.identity, 'materialized', {'rows': handle.row_count})
-            self.owner.progress((self.identity, self.identity, 0), calls=1, rows_output=handle.row_count)
+            counters = {} if handle.row_count is None else {'rows_output': handle.row_count}
+            self.owner.progress((self.identity, self.identity, 0), calls=1, **counters)
         self.completed = True
 
     def ran(self, result):

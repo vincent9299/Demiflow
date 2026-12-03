@@ -135,8 +135,8 @@ def _execute(root, run_id, run, attempt=None):
                 if errors:
                     registration_failed[0] = True
                     raise RuntimeError('Committed output registration failed: ' + '; '.join(errors))
-        context = NativeExecution(contract=report['native_contract'], nodes=report['nodes'], edges=report['edges'], actions=report['actions'],
-            operators=report['operators'], source_root=source, resource_root=target, work_root=work, limits=manifest['limits'],
+        context = NativeExecution(contract=report['native_contract'], nodes=(), edges=(), actions=report['actions'],
+            operators=(), source_root=source, resource_root=target, work_root=work, limits=manifest['limits'],
             record=record, check_stop=check_stop, observe=None,
             targets=report['binding']['targets'], report_digest=manifest['report_digest'])
         from demiflow.forge.pipeline_policy import native_limits

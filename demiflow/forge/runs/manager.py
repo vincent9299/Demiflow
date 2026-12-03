@@ -550,6 +550,8 @@ def _prepare(root, entry, *, params, outputs=None, new_outputs=True, limits=None
                 _copy_checked(source,target/relative,digest,maximum)
             declaration = platform_declaration(platform_root, platform['limits'])
             ws.write_control(target / 'inspection.json', report, create=True)
+            execution = _execution_seal(report)
+            ws.write_control(target / 'execution-seal.json', execution, create=True)
             ws.write_control(target / 'effective-params.json', effective, create=True)
             if change_scope is not None:
                 ws.write_control(target / 'change-baseline.json', ws.scope_baseline(root, workspace), create=True)
@@ -557,7 +559,7 @@ def _prepare(root, entry, *, params, outputs=None, new_outputs=True, limits=None
                 runtime_contract='demiflow_forge_runtime_v1', native_submission=True, prepare_request_id=prepare_request_id, telemetry_enabled=telemetry,
                 change_scope=change_scope,
                 journal_version=2,
-                created_at=time.time(), report_digest=report['digest'], original_parameters=original,
+                created_at=time.time(), report_digest=report['digest'], execution_digest=execution['digest'], original_parameters=original,
                 parameter_path=str(parameter_path.relative_to(root)) if parameter_path else None,
                 outputs=output_specs, limits=limits, limits_explicit=explicit_limits, workspace=workspace, capacity_domain=capacity_domain, executable_dirs=executable_dirs,
                 observation_instances=observation_instances,
@@ -631,6 +633,44 @@ def _report(target, manifest):
     value = ws.read_control(target / 'inspection.json', 8 * 1024**2)
     if value.get('digest') != manifest['report_digest'] or content_digest({k: v for k, v in value.items() if k != 'digest'}) != value['digest']:
         raise ForgeError('Run inspection digest differs')
+    return value
+
+
+def _execution_seal(report):
+    """Freeze only original execution evidence, separately from presentation.
+
+    Keep the original report identity used by publication receipts. The new
+    digest authenticates the same permissions and source binding; it neither
+    compiles another graph nor grants anything absent from the checked seal.
+    """
+    if report.get('format') != 'demiflow_forge_native_inspection_v1':
+        raise ForgeError('Historical execution records are read-only; prepare a new native run', code='conflict')
+    value = dict(format='demiflow_forge_execution_seal_v1', report_digest=report['digest'],
+                 **{key: copy.deepcopy(report[key]) for key in ('binding', 'native_contract', 'actions')})
+    value['digest'] = content_digest(value)
+    bounded_json(value, 8 * 1024**2)
+    return value
+
+
+def _execution_facts(target, manifest):
+    """Read required immutable facts without opening optional inspection data."""
+    if 'execution_digest' not in manifest:
+        # Historical runs may have only the original combined seal. Read it
+        # unchanged when intact; never rebuild missing permissions from current
+        # source, a newly compiled graph or display metadata.
+        try:
+            return _execution_seal(_report(target, manifest))
+        except (ForgeError, OSError, KeyError, TypeError, ValueError) as exc:
+            raise ForgeError('Original execution evidence is unavailable; confirmed outputs remain readable. '
+                             'Start a new run to continue computing.', code='conflict') from exc
+    value = ws.read_control(target / 'execution-seal.json', 8 * 1024**2)
+    if (type(value) is not dict
+            or set(value) != {'format', 'report_digest', 'binding', 'native_contract', 'actions', 'digest'}
+            or value['format'] != 'demiflow_forge_execution_seal_v1'
+            or value['report_digest'] != manifest['report_digest']
+            or value['digest'] != manifest['execution_digest']
+            or content_digest({key: item for key, item in value.items() if key != 'digest'}) != value['digest']):
+        raise ForgeError('Run execution seal digest or identity differs', code='conflict')
     return value
 
 
@@ -740,7 +780,7 @@ def _require_native_execution(manifest, report):
     """Execution admission is distinct from the original read-only history path."""
     if (manifest.get('format') != FORMAT or manifest.get('native_submission') is not True
             or manifest.get('runtime_contract') != 'demiflow_forge_runtime_v1'
-            or report.get('format') != 'demiflow_forge_native_inspection_v1'):
+            or report.get('format') != 'demiflow_forge_execution_seal_v1'):
         raise ForgeError('Historical execution records are read-only; prepare a new native run', code='conflict')
     from demiflow.execution.host.inspection import validate_native_submission
     try:
@@ -750,7 +790,7 @@ def _require_native_execution(manifest, report):
 
 
 def verify_seal(target, manifest, *, environment=True):
-    report = _report(target, manifest)
+    report = _execution_facts(target, manifest)
     from demiflow.forge.runs.native_resources import verify, validate_capacity
     validate_capacity(manifest)
     verify(target, manifest.get('native_execution'))
@@ -839,7 +879,7 @@ def start(root, run_id, *, expected, expected_attempt=_CURRENT_ATTEMPT, authorit
         other = _lease_owner(root, lease)
         if other is not None and other != run_id and _load(root, other, detail='identity')[1]['state']['status'] in ACTIVE:
             raise ForgeError('Another run is active or needs explicit reconciliation')
-        _require_native_execution(value['manifest'], _report(target, value['manifest']))
+        _require_native_execution(value['manifest'], _execution_facts(target, value['manifest']))
         attempt = value['state'].get('attempt')
         run = RunJournal(target, attempt=attempt)
         from demiflow.forge import index
@@ -1062,7 +1102,7 @@ def _check_basis(root, target, m, *, phase='preflight', authority=None):
         if actual_cmp != expected_env:
             raise ForgeError('Sealed project Python environment changed', code='conflict')
     from demiflow.forge.runs.native_submission import verify_basis
-    verify_basis(root, m, _report(target, m), sealed_packages=historical_modules)
+    verify_basis(root, m, _execution_facts(target, m), sealed_packages=historical_modules)
 
 
 def _output_metadata(uri, version):
@@ -1087,7 +1127,7 @@ def _verified_output(target, manifest, output, *, attempt, recover=False,
             expected_schema_identity=output['schema_identity'],
             expected_checkpoint_node=output.get('checkpoint_node'),
             publication=output.get('publication'), report_digest=manifest['report_digest'],
-            parents=list(_report(target, manifest)['actions']) if recover else None, **options)
+            parents=list(_execution_facts(target, manifest)['actions']) if recover else None, **options)
     return verify_write_receipt(target, output['action_id'], **options)
 
 
@@ -1106,7 +1146,7 @@ def validate_output_targets(value, *, deadline=None):
             from demiflow.execution.host.inspection import admit_graph_write_target, prepare_write_target
             if not admit_graph_write_target(target, output, report_digest=manifest['report_digest'],
                     attempt=value['state'].get('attempt'), deadline=deadline, metadata_reader=_output_metadata):
-                grant = _report(target, manifest)['binding']['targets'][output['uri']]
+                grant = _execution_facts(target, manifest)['binding']['targets'][output['uri']]
                 if prepare_write_target(grant['output']) != grant:
                     raise ForgeError('Write target changed since host preparation')
             continue
@@ -1153,7 +1193,7 @@ def resume(root, run_id, *, expected, expected_attempt, authority=None):
     # History is read-only: this never rewrites source nor creates a replacement
     # successful run; per-action compatibility is enforced by the recovery path.
     target, value = _load(root, run_id)
-    _require_native_execution(value['manifest'], _report(target, value['manifest']))
+    _require_native_execution(value['manifest'], _execution_facts(target, value['manifest']))
     binding = RunJournal(target).recovery_identity()
     if binding is None:
         raise ForgeError('该运行没有统一恢复契约，不能恢复历史；请新建运行。', code='conflict')
@@ -1178,7 +1218,7 @@ def _resume(root, run_id, *, expected, expected_attempt, authority=None):
             raise ForgeError('Run binding or execution attempt changed', code='conflict')
         if state['status'] not in {'cancelled', 'interrupted'} and not (state['status'] == 'failed' and state.get('recoverable') is True):
             raise ForgeError('Only stopped interruptions or identified technical failures can resume')
-        _require_native_execution(manifest, _report(target, manifest))
+        _require_native_execution(manifest, _execution_facts(target, manifest))
         if not execution_stopped(target, state):
             raise ForgeError('Owned execution unit has not stopped')
         if any(process_matches(state.get(name)) for name in ('supervisor', 'worker')):
@@ -1189,7 +1229,7 @@ def _resume(root, run_id, *, expected, expected_attempt, authority=None):
             raise ForgeError('Explicitly reconcile pending cleanup before resuming', code='conflict')
         remaining_limits(manifest['limits'], state)
         from demiflow.execution.host.inspection import action_recovery_facts
-        for action_id in _fact_actions(_report(target, manifest), manifest['outputs']):
+        for action_id in _fact_actions(_execution_facts(target, manifest), manifest['outputs']):
             facts = action_recovery_facts(target, action_id, attempt=expected_attempt,
                                           deadline=operation_budget.current_deadline())
             if facts['recovery_restricted']:
@@ -1227,7 +1267,7 @@ def _resume(root, run_id, *, expected, expected_attempt, authority=None):
             marker = index.begin(root, 'run', run_id)
             interrupted = False
             try:
-                report = _report(target, manifest)
+                report = _execution_facts(target, manifest)
                 operation_budget.check(deadline)
                 with authority.guard(root, 'run_submit'):
                     control.begin_attempt(expected_attempt=expected_attempt,
@@ -1587,7 +1627,7 @@ def compare(root, left, right):
 
 def source(root, run_id, path):
     target, value = _load(root, run_id,detail='identity')
-    report = _report(target, value['manifest'])
+    report = _execution_facts(target, value['manifest'])
     expected = report['binding']['sources'].get(path)
     if expected is None:
         resource = report['binding'].get('resources', {}).get(path, {})

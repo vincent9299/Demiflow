@@ -66,6 +66,10 @@ def aref(key: str | None = None) -> d.ArtifactRef:
 
 
 _WIRE_OVERRIDE = {
+    'QuotaGrant': {'concurrency': 1},
+    'RequestShareReturn': {'return_rate': True},
+    'ExecutionShareReclaim': {'dimensions': ('concurrency',)},
+    'RequestShareReclaim': {'dimensions': ('concurrency', 'rate')},
     'PhysicalDataflow': {'schema': 'demiflow.physical_dataflow.v5'},
     'ChunkPolicy': {'occurrences': (sha('node'),), 'source_split_ids': (sha('split'),),
                     'handoff_mode': 'memory_incremental'},
@@ -89,6 +93,18 @@ _WIRE_OVERRIDE = {
 
 def _min(spec):
     kind = spec[0]
+    if kind in ('share_ident', 'share_target'):
+        return 'id0'
+    if kind == 'share_sequence':
+        return '1'
+    if kind == 'share_holder':
+        return ('allocation', 'boot')
+    if kind == 'share_idents':
+        return ()
+    if kind == 'share_imap':
+        return {}
+    if kind in ('opt_share_ident', 'share_period'):
+        return None
     if kind == 'union':
         return make(spec[1][0])
     if kind in ('unionmap', 'dtomap'):
@@ -192,7 +208,7 @@ def make(type_name, **overrides):
                 kwargs['action_id'], kwargs['plan_revision'], kwargs['stage_id'], kwargs['partition_id'])
         if 'participant_id' not in overrides:
             kwargs['participant_id'] = c.compute_participant_id(kwargs['stage_id'], kwargs['partition_id'])
-    return getattr(d, type_name)(**kwargs)
+    return (c._WIRE_TYPES[type_name][0] if type_name in c._WIRE_TYPES else getattr(d, type_name))(**kwargs)
 
 
 def _check_dto(name, **overrides):
