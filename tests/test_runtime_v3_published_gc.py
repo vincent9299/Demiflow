@@ -65,8 +65,10 @@ def test_old_and_pending_native_state_roots_keep_nested_record_payload_schema_an
                           'document':_encode_record_document(record,max_bytes=4096).decode()})+'\n').encode()
         leaf = put(store,raw,FINITE_RECORDS_MEDIA)
         forest = SegmentForest(store,port._bounds);forest.append(leaf,rows=1);manifest=forest.seal()
-        seal = put(store,{'schema':'demiflow.seal.v3','producers':[{'manifest_ref':asdict(manifest)}]},
-                   'application/vnd.demiflow.seal.v3')
+        from demiflow.execution.contracts.dataflow import ProducerCompletion
+        from demiflow.execution.exchange.dataflow_channels import seal_scope
+        seal = seal_scope('original-seal',
+            (ProducerCompletion('producer', 1, 'succeeded', 0, manifest),), store=store)
         image = put(store,state_codec.dumps({'ports':{'input':{'borrowed':[{'position':0,'input':{
             'seal_ref':seal,'manifest_ref':manifest}}]}},'batch':[record]},max_bytes=65536),
             'application/x-demiflow-kernel-image-v3')
@@ -80,13 +82,14 @@ def test_old_and_pending_native_state_roots_keep_nested_record_payload_schema_an
         output = write_rows([], action_id=port._action.action_id, sink_id='test', work=work,
                             store=store, bounds=port._bounds)
         publication_manifest = combine([output], [work], sink_id='test', store=store, bounds=port._bounds)
+        native_state = json.loads(state_codec.dumps({'operator_states': {'node': image}}, max_bytes=65536))
         old = CommitCoordinator(port._action).commit(1, outputs={'test': (sink, publication_manifest)},
             position=SourcePosition('fixture', 0),
-            states={'dataflow-cut-v3': {'contributions': [{'operator_states': {'node': asdict(image)}}]}})
+            states={'original-kernel-state': native_state})
         assert old['status']=='acked'
-        native = StateArtifacts(run).put('pending-state',{'contributions':[{'operator_states':{'node':asdict(image)}}]})
+        native = StateArtifacts(run).put('pending-state', native_state)
         run.journal.begin_commit(run.fence,port._action.action_id,2,
-            {'position':SourcePosition('fixture',0).to_dict(),'states':{'dataflow-cut-v3':native},'sinks':[]})
+            {'position':SourcePosition('fixture',0).to_dict(),'states':{'original-kernel-state':native},'sinks':[]})
         garbage = put(store,b'never-referenced')
         result=collect(store,port)
         assert result['blocked'] is None and result['bytes'] == garbage.size_bytes + output.size_bytes
@@ -104,7 +107,7 @@ def test_unknown_or_owned_roots_never_become_a_deletion_proof(tmp_path,case):
         if case=='owner':
             store.retain(protected,owner='old-history-owner')
         else:
-            run.journal.bind_source(run.fence,'original-root',{'ref':asdict(protected)})
+            store.retain(protected, owner='original-root')
         if case=='missing_root':
             store._object_path(protected).unlink()  # Corruption in this test's private /tmp namespace.
         before=consumed(run)
@@ -301,7 +304,7 @@ def test_default_metadata_budget_traces_more_than_32_live_roots(tmp_path):
     with store_fixture(tmp_path) as (run,store,port):
         refs=[put(store,('history-'+str(i)).encode()) for i in range(48)]
         for i,ref in enumerate(refs):
-            run.journal.bind_source(run.fence,'historical-root-'+str(i),{'ref':asdict(ref)})
+            store.retain(ref, owner='historical-root-'+str(i))
         garbage=put(store,b'unreferenced')
         result=collect(store,port)
         assert result=={'removed':1,'bytes':garbage.size_bytes,'blocked':None}
@@ -331,7 +334,7 @@ def test_original_store_owner_keeps_lease_without_default_request_writer(tmp_pat
 def test_json_container_amplification_is_rejected_before_decode(tmp_path):
     with store_fixture(tmp_path) as (run,store,port):
         ref=put(store,{'schema':'demiflow.worker-frontier.v3','many':[[] for _ in range(300)]},'application/json')
-        run.journal.bind_source(run.fence,'large-container-root',{'ref':asdict(ref)})
+        store.retain(ref, owner='large-container-root')
         garbage=put(store,b'keep-on-incomplete-scan')
         store.close()
         bounds=replace(port._bounds,max_resident_bytes=128*1024)

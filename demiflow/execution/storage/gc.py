@@ -19,7 +19,7 @@ from ..contracts.record_codec import STATE_MEDIA_TYPE
 from demiflow.execution.contracts.errors import UnprovenGC
 from .lease import exclusive_access, exclusive_here, journal_identity
 from .objects import RunArtifactStore, readonly_run_store, _no_symlink, _sync_directory
-from .segments import MATERIAL_RECORDS_MEDIA, RECORDS_MEDIA, SEGMENTS_MEDIA
+from .segments import MATERIAL_RECORDS_MEDIA, RECORDS_MEDIA, FINITE_RECORDS_MEDIA, SEGMENTS_MEDIA
 
 
 
@@ -587,8 +587,6 @@ class _Trace:
             for ref in sealed_material_refs(value, media_type=carrier, bounds=self.bounds):
                 self.add(ref)
             return
-        if carrier == 'application/x-demiflow-finite-records-v3':
-            return self._state_value(value, depth, store_id=store_id)
         if type(value) is not dict:
             if carrier == 'legacy-root' or carrier in _STRUCTURED or carrier in _LINES:
                 return self._legacy_value(value, depth, store_id=store_id)
@@ -788,7 +786,7 @@ class _Trace:
     def roots(self):
         from demiflow.execution.journal.run_reader import gc_root_documents, gc_owner_publications, gc_recovery_roots
         limit = min(self.bounds.max_control_bytes, self.bounds.max_resident_bytes // 32)
-        for root in gc_root_documents(self.journal, max_document_bytes=limit):
+        for root in gc_root_documents(self.journal, max_document_bytes=limit, bounds=self.bounds):
             self._journal_root(root)
         # Owners require the original typed publication, not an assumed leaf.
         for root in gc_owner_publications(self.journal, maximum=self.maximum):
@@ -1090,7 +1088,7 @@ class _Trace:
                     # A protected opaque leaf may be large; authenticate incrementally.
                     for chunk in self._read(store, ref, max_bytes=max(1, ref.size_bytes)):
                         self.check(len(chunk))
-                elif media in (RECORD_FRAMES_MEDIA_TYPE, RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA):
+                elif media in (RECORD_FRAMES_MEDIA_TYPE, RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA, FINITE_RECORDS_MEDIA):
                     from ..contracts.record_codec import (iter_record_dependencies, read_chunk_bytes, line_limit,
                                                            metadata_bytes, admit_workspace)
                     resident = self.bounds.max_resident_bytes // 4
