@@ -53,11 +53,27 @@ class DriverControlResidency:
         return self.budget.acquire(('driver', self.action_id, self._serial), size, lane=lane)
 
     def retained_bytes(self):
-        values = tuple(getattr(self.execution, field) for field in _RETAINED_FIELDS)
+        values = tuple(getattr(self.execution, field) for field in _RETAINED_FIELDS
+                       if field != '_chunk_gc_cursor')
+        cursor = self.execution._chunk_gc_cursor
+        cursor_shell, cursor_fields = 0, None
+        if cursor is not None:
+            from sys import getsizeof
+            from demiflow.execution.storage.gc import ChunkGCCursor
+            if type(cursor) is not ChunkGCCursor:
+                raise DataflowError('INVALID_CONTRACT', 'Chunk GC must return its original closed cursor')
+            # This local storage DTO is not a wire DTO. Count its exact shell
+            # and backing field allocation without broadening the wire walker
+            # to arbitrary dataclasses or calling an unknown object's methods.
+            cursor_shell = getsizeof(cursor)
+            cursor_fields = object.__getattribute__(cursor, '__dict__')
         rounds = tuple(getattr(self.execution, field, None) for field in (
             '_capture_round', '_storage_pause_round', '_last_storage_pause'))
-        return owned_control_memory((values, tuple(value.control_state() for value in rounds if value is not None)),
-                                    maximum=self.budget.capacity_bytes, unique=True)
+        if cursor_shell >= self.budget.capacity_bytes:
+            raise DataflowError('BUDGET_EXCEEDED', 'Chunk GC cursor exceeds original control room')
+        return cursor_shell + owned_control_memory(
+            (values, cursor_fields, tuple(value.control_state() for value in rounds if value is not None)),
+            maximum=self.budget.capacity_bytes - cursor_shell, unique=True)
 
     def frame_admission(self, endpoint):
         return _FrameAdmission(self, endpoint)

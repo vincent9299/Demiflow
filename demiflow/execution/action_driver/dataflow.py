@@ -692,6 +692,8 @@ class DataflowExecution:
         deadline = _startup_deadline(deadline_ms)
         endpoint = self._endpoints[lease.allocation_id]
         view = endpoint.execution_view()
+        if view.lease != lease:
+            raise DataflowError('FENCED', 'Activation differs from the original endpoint lease')
         if view.activated:
             return
         assignment = view.assignment
@@ -817,9 +819,13 @@ class DataflowExecution:
         source_binding = None if source_view.binding.work is None else source_view.binding.work[:2]
         target_binding = None if target_view.binding.work is None else target_view.binding.work[:2]
         if (source_binding is None or target_binding is None
+                or not source_view.binding.work_started or not target_view.binding.work_started
                 or source_binding[0] not in self._started_works or target_binding[0] not in self._started_works):
             raise DataflowError('CAPACITY_PENDING', 'Transport route awaits its original started work', retryable=True)
         source_work, target_work = self._works[source_binding[0]], self._works[target_binding[0]]
+        if (source_view.binding.work[2] != source_work.partition_id
+                or target_view.binding.work[2] != target_work.partition_id):
+            raise DataflowError('FENCED', 'Transport route differs from the original dispatched partition')
         from ..exchange.streams import exchange_stream_targets
         specs = tuple(spec for spec in source_view.assignment.outputs
             if spec.mode != 'finite_sealed' and spec in target_view.assignment.inputs

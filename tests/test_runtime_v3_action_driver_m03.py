@@ -424,7 +424,8 @@ def test_event_json_arrays_use_public_codec_and_preserve_original_owner(monkeypa
 
 def test_activation_revalidates_original_endpoint_view_before_loading_programs():
     ex = object.__new__(driver.DataflowExecution)
-    view = SimpleNamespace(activated=False, assignment=object())
+    lease = SimpleNamespace(allocation_id='original-allocation')
+    view = SimpleNamespace(activated=False, assignment=object(), lease=lease)
     changed, registered = [], []
     def validate(original):
         assert original is view and changed
@@ -437,9 +438,25 @@ def test_activation_revalidates_original_endpoint_view_before_loading_programs()
         registered.append(kwargs)
     ex._services = SimpleNamespace(journal_service=SimpleNamespace(register_worker=register))
     with pytest.raises(DataflowError, match='original endpoint view changed'):
-        ex._activate(SimpleNamespace(allocation_id='original-allocation'),
+        ex._activate(lease,
             SimpleNamespace(occurrences=('node',)), deadline_ms=1000)
     assert registered == [dict(business_enabled=False, program_loading=True), dict(business_enabled=False)]
+
+
+def test_current_endpoint_start_fact_gates_routes_even_with_old_driver_start_cache():
+    ex = object.__new__(driver.DataflowExecution)
+    producer = SimpleNamespace(allocation_id='producer')
+    receiver = SimpleNamespace(allocation_id='receiver', controller_id=None)
+    def endpoint(transport, work, started):
+        return SimpleNamespace(transport_endpoint=lambda **kw: transport,
+            execution_view=lambda: SimpleNamespace(binding=SimpleNamespace(
+                work=(work, 2, work + '-partition'), work_started=started)),
+            bind_transport_reader=lambda *args, **kw: pytest.fail('Unstarted work received a route'))
+    ex._endpoints = {'producer': endpoint(producer, 'source', True),
+                     'receiver': endpoint(receiver, 'target', False)}
+    ex._started_works = {'source', 'target'}
+    with pytest.raises(DataflowError, match='awaits its original started work'):
+        ex._bind_transport(producer, receiver, deadline_ms=1000)
 
 
 def test_compile_inputs_explicit_none_does_not_consult_ambient_binding(monkeypatch):
