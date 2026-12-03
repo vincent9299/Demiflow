@@ -93,6 +93,7 @@ class WorkerGraphRunner:
         self._done_sent = False
         self._finished = set()
         self._active_outputs = {}
+        self._stopping_nodes = set()
         self._track_input_progress = getattr(executor.assignment, 'track_input_progress', False)
         self._metrics = {occ: ({'rows_input': 0, 'rows_output': 0} if self._track_input_progress else {'rows_output': 0})
                          for occ in executor._node_specs}
@@ -545,6 +546,9 @@ class WorkerGraphRunner:
                 self._finite_input.validate_checkpoint_boundary(self._restored_finite_boundary)
                 self._restored_finite_boundary = None
             self._closed_outputs = set(frontier.get('closed_outputs', ()))
+            self._stopping_nodes = {occ for occ, edges in self._outgoing.items()
+                if edges and occ not in self._finished and occ in self.e._node_specs
+                and all(edge.edge_id in self._closed_outputs for edge in edges)}
             for (occurrence, _), kernel in self.e._kernels.items():
                 cursor = kernel._finish_cursor
                 if cursor is None:
@@ -1229,6 +1233,8 @@ class WorkerGraphRunner:
             # physical lease if that frontier cannot yet drain.
             return WorkerStep(processed=0, blocked=True, end_of_input=False, events=())
         for (occurrence, _), kernel in self.e._kernels.items():
+            if occurrence in self._finished or occurrence in getattr(self, '_stopping_nodes', ()):
+                continue
             if processed >= max_records or time.monotonic() >= deadline:
                 break
             previous = self._enter_node(occurrence)
@@ -1529,6 +1535,8 @@ class WorkerGraphRunner:
             control_pending = self._storage_pause_id is None and bool(self._cut_controls)
         if transport_only and not control_pending and remaining():
             processed += int(self._advance_local_delivery(material_only=True))
+        if remaining():
+            processed += self._advance_stopped_nodes(max_records=max_records-processed, deadline=deadline)
         if self._storage_pause_id is not None:
             drained = self._drain_storage_pause(max_records=max_records-processed,
                 deadline_ms=deadline_ms, _deadline=deadline)
@@ -1537,6 +1545,8 @@ class WorkerGraphRunner:
         for (occurrence, _), kernel in self.e._kernels.items():
             if not remaining():
                 break
+            if occurrence in self._finished or occurrence in getattr(self, '_stopping_nodes', ()):
+                continue
             calls = getattr(kernel, '_calls', None)
             if calls is not None and calls._deferred_restore is not None:
                 reserve = (None if self._checkpoint_window is None else
@@ -1564,6 +1574,8 @@ class WorkerGraphRunner:
             for (occurrence, _), kernel in self.e._kernels.items():
                 if not remaining():
                     break
+                if occurrence in self._finished or occurrence in getattr(self, '_stopping_nodes', ()):
+                    continue
                 from demiflow.execution.operator_bindings.checkpoint import checkpoint_batch_rows
                 from demiflow.execution.worker.checkpoint_window import growth_scope
                 reservation, allow_batch = None, True
@@ -2025,6 +2037,10 @@ class WorkerGraphRunner:
             active_outputs = getattr(self, '_active_outputs', None)
             if active_outputs:
                 retained += metadata_bytes(active_outputs)
+            stopping = getattr(self, '_stopping_nodes', None)
+            if stopping:
+                import sys
+                retained += sys.getsizeof(stopping) + sum(sys.getsizeof(occ) for occ in stopping)
             source_window = getattr(self, '_source_window', None)
             if source_window is not None:
                 retained += source_window.retained_bytes
@@ -3076,7 +3092,7 @@ class WorkerGraphRunner:
             raise DataflowError('INVALID_CONTRACT', 'Unknown prepared transfer format')
 
     def _push(self, occ, port, record):
-        if occ in self._finished:
+        if occ in self._finished or occ in getattr(self, '_stopping_nodes', ()):
             return
         previous = self._enter_node(occ)
         try:
@@ -3218,6 +3234,10 @@ class WorkerGraphRunner:
             self.e._channels.mark_output_stopped(self._exchange[edge_id].channel_id, self.partition)
             self._reported_output_stops.add(edge_id)
         if all(e.edge_id in self._closed_outputs for e in self._outgoing[producer]):
+            if not hasattr(self, '_stopping_nodes'):
+                self._stopping_nodes = set()
+            self._stopping_nodes.add(producer)
+            self._frame_metadata_bytes = None
             for split in self._source_splits:
                 if split.source_id == producer:
                     self._finished_splits.add(split.split_id)
@@ -3361,7 +3381,8 @@ class WorkerGraphRunner:
                 if processed >= max_records or time.monotonic() >= deadline:
                     return processed
                 if (occurrence not in self.e._node_specs or occurrence in self._finished
-                        or occurrence in self._region_members):
+                        or occurrence in self._region_members
+                        or occurrence in getattr(self, '_stopping_nodes', ())):
                     continue
                 node = self.e._node_specs[occurrence]
                 kernel = self.e._kernels[(occurrence, self.partition)] if node.kind != 'terminal' else None
@@ -3465,6 +3486,22 @@ class WorkerGraphRunner:
             if not advanced:
                 return processed
 
+    def _advance_stopped_nodes(self, *, max_records, deadline):
+        processed = 0
+        for occurrence in tuple(getattr(self, '_stopping_nodes', ())):
+            if processed >= max_records or time.monotonic() >= deadline:
+                break
+            kernel = self.e._kernels.get((occurrence, self.partition))
+            calls = getattr(kernel, '_calls', None)
+            if calls is not None and not calls.stop_output():
+                continue
+            self._close_inputs(occurrence)
+            self._finish_node(occurrence)
+            self._stopping_nodes.remove(occurrence)
+            self._frame_metadata_bytes = None
+            processed += 1
+        return processed
+
     def _finish_node(self, occurrence):
         active = getattr(self, '_active_outputs', {}).get(occurrence)
         if active is not None:
@@ -3473,46 +3510,51 @@ class WorkerGraphRunner:
             return
         if occurrence in self._finished:
             return
+        kernel = getattr(self.e, '_kernels', {}).get((occurrence, self.partition))
+        if kernel is not None and kernel.pending_calls:
+            if occurrence in getattr(self, '_stopping_nodes', ()):
+                return
+            raise DataflowError('CAPACITY_PENDING', 'Node completion awaits its original calls', retryable=True)
         self._dirty_metrics.add(occurrence)
         self._flush_metrics()
-        if self.e._node_specs[occurrence].kernel.configuration.get('graph_observe'):
-            payload = self._metrics_payload(occurrence)
-            payload['node_finished'] = True
-            self._send('progress', payload)
         if self._work_binding is not None and self._work_binding[0].chunk is not None:
             self._chunk_closed_ports.update(edge.edge_id for edge in self._outgoing.get(occurrence, ())
                                            if edge.consumer in self.e._node_specs)
-            self._finished.add(occurrence)
-            return  # Current-work EOF is never whole producer-partition EOI.
-        for edge in self._outgoing.get(occurrence, ()):
-            if edge.edge_id in self._closed_outputs:
-                continue
-            if edge.consumer in self.e._node_specs:
-                self._edge_eoi(edge.edge_id, self.partition)
-            elif self._exchange[edge.edge_id].mode == 'finite_sealed':
-                from demiflow.execution.contracts.dataflow import ProducerCompletion
-                spec = self._exchange[edge.edge_id]
-                ref, count = self._seal_finite_producer(spec)
-                self._send('eoi', {'scope': 'finite', 'edge_id': edge.edge_id,
-                    'producer_partition': self.partition, 'manifest_ref': _artifact_json(ref),
-                    'last_sequence': count - 1})
-                self.e._channels.register_completion(spec.channel_id, ProducerCompletion(
-                    partition_id=self.partition, generation=spec.route_epoch, status='succeeded',
-                    manifest_ref=ref, last_sequence=count - 1))
-                self._emitted_eoi.add(edge.edge_id)
-            else:
-                spec = self._exchange[edge.edge_id]
-                self._flush_delivery_blocks(reason='eoi', edge_id=edge.edge_id)
-                for target in spec.consumer_partitions:
-                    self._send('eoi', {'scope': 'edge', 'edge_id': edge.edge_id,
-                        'producer_partition': self.partition, 'target_partition': target,
-                        'route_epoch': spec.route_epoch,
-                        'last_route_sequence': self._transport_tails.get((edge.edge_id, target))})
-                self._emitted_eoi.add(edge.edge_id)
+            # Current-work EOF is never whole producer-partition EOI.
+        else:
+            for edge in self._outgoing.get(occurrence, ()):
+                if edge.edge_id in self._closed_outputs:
+                    continue
+                if edge.consumer in self.e._node_specs:
+                    self._edge_eoi(edge.edge_id, self.partition)
+                elif self._exchange[edge.edge_id].mode == 'finite_sealed':
+                    from demiflow.execution.contracts.dataflow import ProducerCompletion
+                    spec = self._exchange[edge.edge_id]
+                    ref, count = self._seal_finite_producer(spec)
+                    self._send('eoi', {'scope': 'finite', 'edge_id': edge.edge_id,
+                        'producer_partition': self.partition, 'manifest_ref': _artifact_json(ref),
+                        'last_sequence': count - 1})
+                    self.e._channels.register_completion(spec.channel_id, ProducerCompletion(
+                        partition_id=self.partition, generation=spec.route_epoch, status='succeeded',
+                        manifest_ref=ref, last_sequence=count - 1))
+                    self._emitted_eoi.add(edge.edge_id)
+                else:
+                    spec = self._exchange[edge.edge_id]
+                    self._flush_delivery_blocks(reason='eoi', edge_id=edge.edge_id)
+                    for target in spec.consumer_partitions:
+                        self._send('eoi', {'scope': 'edge', 'edge_id': edge.edge_id,
+                            'producer_partition': self.partition, 'target_partition': target,
+                            'route_epoch': spec.route_epoch,
+                            'last_route_sequence': self._transport_tails.get((edge.edge_id, target))})
+                    self._emitted_eoi.add(edge.edge_id)
 
         # A failed flush/seal/send still owns its original output. Retrying
         # must not skip that responsibility because of an early finished bit.
         self._finished.add(occurrence)
+        if self.e._node_specs[occurrence].kernel.configuration.get('graph_observe'):
+            payload = self._metrics_payload(occurrence)
+            payload['node_finished'] = True
+            self._send('progress', payload)
 
     def _finite_buffer(self, spec):
         from demiflow.execution.exchange.segments import finite_buffer

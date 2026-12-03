@@ -98,8 +98,8 @@ def test_nested_demand_completion_waits_for_original_fanout_boundary(failure):
     else:
         value._output('producer', rec({'body': 'original'}))
         assert value._finished == {'producer'}
-        assert events == [('flush', 5), ('progress', {'rows_output': 5, 'node_finished': True}),
-                          ('eoi', 'first'), ('eoi', 'second')]
+        assert events == [('flush', 5), ('eoi', 'first'), ('eoi', 'second'),
+                          ('progress', {'rows_output': 5, 'node_finished': True})]
     assert not value._active_outputs
 
 

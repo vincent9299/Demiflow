@@ -178,6 +178,8 @@ class ConcurrentCalls:
         self._call_lock = threading.RLock()
         self._business_active = set()
         self._output_waits = 0
+        self._output_stopped = False
+        self._stop_errors = {}
         self._restoring = False
         self._deferred_restore = None
         self._input_closed = False
@@ -283,7 +285,7 @@ class ConcurrentCalls:
                 except queue.Full:
                     pass
             if isinstance(value, tuple) and value[0] == 'error':
-                _discard_error_frames(value[1])
+                self._retain_stop_error(slot, value[1])
         def run():
             token = INVOCATION_SCOPE.set(scope)
             ordinal_token = INVOCATION_ORDINAL.set(ordinal)
@@ -440,7 +442,7 @@ class ConcurrentCalls:
                 except queue.Full:
                     pass
             if isinstance(value, tuple) and value[0] == 'error':
-                _discard_error_frames(value[1])
+                self._retain_stop_error(slot, value[1])
 
         try:
             iterator = self._business_iterator(slot, state['compute'])
@@ -624,7 +626,37 @@ class ConcurrentCalls:
         while self.pending:
             yield from self.poll(wait_for=True, max_records=1)
 
+    def _retain_stop_error(self, slot, error):
+        with self._call_lock:
+            if self._output_stopped:
+                # Each original job has at most one execution error and one
+                # close error. Keep the first actual failure, not dropped EOF.
+                previous = self._stop_errors.setdefault(slot, error)
+                if previous is not error:
+                    previous.add_note('Invocation cleanup also failed: ' + str(error))
+                return
+        _discard_error_frames(error)
+
+    def stop_output(self):
+        """Stop unneeded output; return True only after original calls exit.
+
+        This nonblocking cleanup runs on the existing business pump. An active
+        callback or owned child retains its input and permit until real exit;
+        a failure is surfaced before the node can claim successful completion.
+        """
+        self._input_closed = self._output_stopped = True
+        complete = self._close(timeout=0, nonblocking=True)
+        if self._stop_errors:
+            raise next(iter(self._stop_errors.values()))
+        return complete
+
     def close(self, *, timeout):
+        self._close(timeout=timeout, nonblocking=False)
+        for error in self._stop_errors.values():
+            _discard_error_frames(error)
+        self._stop_errors.clear()
+
+    def _close(self, *, timeout, nonblocking):
         self.stop.set()
         with self._call_lock:
             for slot, _, future, _ in self.jobs:
@@ -634,25 +666,29 @@ class ConcurrentCalls:
         self.pool.shutdown(wait=False, cancel_futures=True)
         _, pending = wait(futures, timeout=timeout) if futures else ((), ())
         if pending:
+            if nonblocking:
+                return False
             raise DataflowError('DEADLINE_EXCEEDED', 'Kernel invocations did not drain before actor cleanup')
         # A queued failure may have arrived just before stop. It will never be
         # polled now; removing the queue alone leaves exception/frame cycles.
         # No call can still write these queues after the actual future wait.
-        for _, output, future, metadata in self.jobs:
-            # A delivered error can keep the executor's already-returned
-            # _WorkItem frame through f_back. Its job arguments share this
-            # bookkeeping dict; after real exit it no longer owns input.
-            # Do not touch the user's exception or any independent input view.
-            metadata.clear()
+        for slot, output, future, metadata in self.jobs:
             while True:
                 try:
                     value = output.get_nowait()
                 except queue.Empty:
                     break
                 if isinstance(value, tuple) and value[0] == 'error':
-                    _discard_error_frames(value[1])
+                    self._retain_stop_error(slot, value[1])
             if not future.cancelled() and (error := future.exception()) is not None:
-                _discard_error_frames(error)
+                self._retain_stop_error(slot, error)
+        if (nonblocking and self.execution_slots is not None
+                and not self.execution_slots.callbacks_idle(self.occurrence_id)):
+            return False  # Original async descendants may outlive their waiter.
+        # A returned waiter alone does not retire input held by its actual
+        # descendants. Keep original metadata until the permit owner exits.
+        for _, _, _, metadata in self.jobs:
+            metadata.clear()
         with self._call_lock:
             growth = tuple(self._growth_jobs.values())
             self._growth_jobs.clear()
@@ -660,6 +696,11 @@ class ConcurrentCalls:
             self._call_states.clear()
             self._charges.clear()
             self._deferred_restore = None
+            if nonblocking:
+                # The original slots are free only after every actual owner
+                # exited; a final state image retains valid slot membership.
+                self.slots = deque(range(self.count))
         for _, release in growth:
             release()
         self.bytes_in_flight = 0
+        return True
