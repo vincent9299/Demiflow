@@ -237,23 +237,28 @@ def _run_dataset_action(request: ActionRequest, *, after_prepare=None) -> object
     return delivery
 
 
-def _close_action_delivery(request, handle, *, iterator=None, primary_failure=None):
+def _close_action_delivery(request, handle, *, iterator=None, primary_failure=None,
+                           completed=None):
     """Drain the original delivery and action before publishing final counters."""
     from demiflow.execution.journal.run_telemetry import record_execution_metadata
+    completed = set() if completed is None else completed
     failure = primary_failure
-    for label, cleanup in (
-            ('Delivery cleanup also failed: ', getattr(iterator, 'close', None)),
-            ('Action cleanup also failed: ', handle.close),
-            ('Execution metadata also failed: ', lambda: record_execution_metadata(request, handle._execution))):
-        if cleanup is None:
+    for step, label, cleanup in (
+            ('delivery', 'Delivery cleanup also failed: ', getattr(iterator, 'close', None)),
+            ('action', 'Action cleanup also failed: ', handle.close),
+            ('metadata', 'Execution metadata also failed: ', lambda: record_execution_metadata(request, handle._execution))):
+        if step in completed:
             continue
         try:
-            cleanup()
+            if cleanup is not None:
+                cleanup()
         except BaseException as exc:
             if failure is None:
                 failure = exc
             elif exc is not failure:
                 failure.add_note(label + str(exc))
+        else:
+            completed.add(step)
     if failure is not None and primary_failure is None:
         raise failure
 
@@ -264,6 +269,7 @@ class _ActionDeliveryIterator:
     def __init__(self, iterator, request, handle):
         self._iterator, self._request, self._handle = iterator, request, handle
         self._closed = False
+        self._cleanup_completed = set()
 
     def __iter__(self):
         return self
@@ -284,11 +290,13 @@ class _ActionDeliveryIterator:
         self._close()
 
     def _close(self, *, primary_failure=None):
-        if self._closed:
-            return
+        # Stop business reads at the first close, but retain failed cleanup
+        # duties on the original objects. A later close retries only those
+        # duties; it cannot re-open delivery or invoke another action.
         self._closed = True
         _close_action_delivery(self._request, self._handle, iterator=self._iterator,
-                               primary_failure=primary_failure)
+                               primary_failure=primary_failure,
+                               completed=self._cleanup_completed)
 
 
 class _CompileContext:

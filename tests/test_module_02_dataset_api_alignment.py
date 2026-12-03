@@ -134,6 +134,55 @@ def test_explicit_close_reports_cleanup_failure_and_attempts_every_exit(monkeypa
     assert any('metadata failure' in note for note in caught.value.__notes__)
 
 
+@pytest.mark.parametrize('failed_steps', [('delivery',), ('action',), ('metadata',),
+                                         ('delivery', 'action', 'metadata')])
+@pytest.mark.parametrize('pull_failure', [False, True])
+def test_close_retries_only_failed_cleanup_without_reopening_reads(monkeypatch, failed_steps, pull_failure):
+    from demiflow.execution.journal import run_telemetry
+
+    calls = dict(delivery=0, action=0, metadata=0, reads=0)
+    original = ValueError('original pull failure')
+
+    def finish(step):
+        calls[step] += 1
+        if step in failed_steps and calls[step] == 1:
+            raise RuntimeError(step + ' close failure')
+
+    class Delivery:
+        def __next__(self):
+            calls['reads'] += 1
+            raise original
+
+        def close(self):
+            finish('delivery')
+
+    request = object()
+    handle = SimpleNamespace(close=lambda: finish('action'), _execution=object())
+
+    def record(actual_request, execution):
+        assert actual_request is request and execution is handle._execution
+        finish('metadata')
+
+    monkeypatch.setattr(run_telemetry, 'record_execution_metadata', record)
+    iterator = dataflow_api._ActionDeliveryIterator(Delivery(), request, handle)
+    if pull_failure:
+        with pytest.raises(ValueError) as caught:
+            next(iterator)
+        assert caught.value is original
+        assert all(any(step + ' close failure' in note for note in original.__notes__)
+                   for step in failed_steps)
+    else:
+        with pytest.raises(RuntimeError, match=failed_steps[0] + ' close failure'):
+            iterator.close()
+    with pytest.raises(StopIteration):
+        next(iterator)
+    iterator.close()
+    iterator.close()
+    assert calls == {**{step: 2 if step in failed_steps else 1
+                       for step in ('delivery', 'action', 'metadata')},
+                     'reads': int(pull_failure)}
+
+
 @pytest.mark.parametrize('batches', [False, True])
 @pytest.mark.parametrize('early', [False, True])
 def test_public_iterator_reuses_one_real_action_and_closes_before_metadata(tmp_path, monkeypatch, batches, early):
