@@ -12,7 +12,7 @@ def flow(*, target, stage):
         raise ValueError('Targets must differ')
     schema = pa.schema([('x', pa.int64())])
     result = data.from_items([{'x': 1}, {'x': 2}]).write(
-        LanceWriteSpec(stage, schema=schema, mode='create'), mode='create', commit_scope='batch').write(LanceWriteSpec(target, schema=schema, mode='create'), mode='create').run()
+        LanceWriteSpec(stage, schema=schema, mode='create', commit_scope='batch'), mode='create').write(LanceWriteSpec(target, schema=schema, mode='create'), mode='create').run()
     if not (result.committed_output_rows == 2):
         raise ValueError('Keep all rows')
     return result
