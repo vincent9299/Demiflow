@@ -1011,3 +1011,43 @@ def test_completed_local_boundary_digest_binds_original_completion_without_chang
     assert local.local_boundary_digest(**args) == legacy
     with pytest.raises(d.DataflowError, match='unexpected or missing'):
         local.encode_local_boundary(dict(value, schema=local.LOCAL_BOUNDARY_SCHEMA_V2), bounds=bounds())
+
+
+@pytest.mark.parametrize('chunk_bytes', [1, 7, 1024])
+def test_dependency_stream_accepts_original_nonfinite_business_numbers_without_decoding(chunk_bytes, monkeypatch):
+    from test_runtime_v3_c import sha
+    from demiflow.execution.contracts import record_codec
+    material = _external_material()
+    row = {'values': [float('nan'), float('inf'), -float('inf'), -1, 1.25e-4],
+           'opaque_business_ref': wire.artifact_reference_fields(make('ArtifactRef'))}
+    value = d.Record(sha('nonfinite-business'), {}, None, row,
+        record_codec.row_bytes(row, max_bytes=bounds().max_row_bytes), 0, material_refs=(material,))
+    frame = record_codec.encode_frame(value, bounds())
+    assert b'NaN' in frame and b'Infinity' in frame and b'-Infinity' in frame
+    ended = []
+    def chunks():
+        yield from (frame[i:i + chunk_bytes] for i in range(0, len(frame), chunk_bytes))
+        ended.append(True)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('dependency scanning reconstructed the business payload')
+    monkeypatch.setattr(record_codec, '_decode_value', forbidden)
+    assert list(record_codec.iter_record_dependencies(chunks(), bounds(), max_bytes=len(frame), max_rows=1)) == [
+        ((), (material,), None, True)]
+    assert ended == [True]
+    # The control/config grammar has its separate finite-number rule.
+    with pytest.raises(d.DataflowError):
+        wire._json_config({'control': float('nan')})
+
+
+@pytest.mark.parametrize('replacement', [b'Na', b'NaN0', b'NaNx', b'-NaN', b'+Infinity', b'Infinityx'])
+def test_dependency_stream_rejects_malformed_nonfinite_tokens_and_incomplete_eof(replacement):
+    from test_runtime_v3_c import sha
+    from demiflow.execution.contracts import record_codec
+    row = [float('nan')]
+    value = d.Record(sha('malformed-number'), {}, None, row,
+        record_codec.row_bytes(row, max_bytes=bounds().max_row_bytes), 0)
+    frame = record_codec.encode_frame(value, bounds())
+    for raw in (frame.replace(b'NaN', replacement), frame[:-1], frame + b'NaN\n'):
+        with pytest.raises(d.DataflowError, match='CORRUPT_ARTIFACT'):
+            list(record_codec.iter_record_dependencies((raw[i:i + 1] for i in range(len(raw))),
+                bounds(), max_bytes=len(raw), max_rows=2))
