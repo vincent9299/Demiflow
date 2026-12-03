@@ -174,7 +174,8 @@ def frontier(contribution, partition, store, bounds, *, image=None, physical=Non
     if ref is None or (image is not None and ref not in image.material_roots):
         raise DataflowError('CORRUPT_ARTIFACT', 'parked worker lacks its actual frontier')
     value = json.loads(b''.join(store.read(ref, max_bytes=bounds.max_state_bytes)))
-    if value.get('schema') in ('demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6'):
+    if value.get('schema') in ('demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6',
+                              'demiflow.worker-frontier.v7'):
         from ..contracts.worker_frontier import worker_frontier_roots
         worker_frontier_roots(value, bounds=bounds)
     return value
