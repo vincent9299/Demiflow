@@ -735,6 +735,38 @@ class DriverJournalService:
             self._action.context.record_request_sender_admission(binding)
             shares.register_sender(binding)
 
+    def request_bindings(self, policy_refs: tuple[str, ...]):
+        """Project sealed routing declarations; this does not authorize a sender."""
+        from demiflow.execution.contracts.request_shares import (
+            RequestBindings, check_request_bindings_bounds, project_request_bindings,
+            request_pool_membership,
+        )
+
+        if type(policy_refs) is not tuple:
+            raise DataflowError('INVALID_CONTRACT', 'Request policy references require a canonical tuple')
+        if len(policy_refs) > self._bounds.max_nodes:
+            raise DataflowError('BUDGET_EXCEEDED', 'Request policy projection exceeds the stage bound')
+        for ref in policy_refs:
+            identifier(ref)
+        if policy_refs != tuple(sorted(set(policy_refs))):
+            raise DataflowError('INVALID_CONTRACT', 'Request policy references require a canonical tuple')
+        canonical = policy_refs
+        self._check_grant()
+        with self._lock:
+            if self._closed:
+                raise DataflowError('FENCED', 'Request binding authority is closed')
+            execution = self._action.context.execution
+            if set(canonical) - execution.request_policies.keys():
+                raise DataflowError('FENCED', 'Request policy is outside the sealed run configuration')
+            if canonical:
+                original = RequestBindings(execution.request_policies, execution.request_resources,
+                                           request_pool_membership(execution.request_resources))
+                result = project_request_bindings(original, canonical)
+            else:
+                result = RequestBindings({}, {}, {})
+            check_request_bindings_bounds(result, self._bounds)
+            return result
+
     def bind_worker_request_scope(self, lease, *, scope_id, plan_revision, policy_refs, work_id, assignment_epoch):
         """Bind sealed policies to the registered logical work before dispatch."""
         from demiflow.execution.contracts.request_shares import (

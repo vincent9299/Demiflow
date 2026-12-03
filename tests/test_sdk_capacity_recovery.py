@@ -326,7 +326,7 @@ def test_same_fence_keeps_active_cleanup_claim_and_unconfirmed_backoff(original_
             return db.execute("SELECT status,claimed_epoch,claimed_until_ms FROM resource_intents "
                 "WHERE kind='ensure_absent'").fetchone()
     before = claim()
-    run.journal._claim_execution(run.journal.recovery_identity(), 'setup', recover_resources=True)
+    run.journal._claim_execution(run.journal.recovery_identity(), 'setup', handoff_cleanup=True)
     assert claim() == before and before[0] == 'claimed'
     assert cleanup.claim_operations('setup', before[2] - 1, 1) == []
     assert pool.snapshot()['charged']['cpu_millis'] == 1000
@@ -371,7 +371,7 @@ def test_fence_handoff_reclaims_only_original_closing_absence_claims(original_un
     with run.journal._connection() as db:
         admission = db.execute("SELECT * FROM resource_intents WHERE scope_id='scope-2'").fetchall()
     original_observation = state.read_allocation('scope-1', 'worker')
-    run.journal._claim_execution(configuration, 'replacement', recover_resources=True)
+    run.journal._claim_execution(configuration, 'replacement', handoff_cleanup=True)
     with run.journal._connection() as db:
         assert db.execute("SELECT * FROM resource_intents WHERE scope_id='scope-2'").fetchall() == admission
         assert db.execute("SELECT status FROM resource_intents WHERE kind='ensure_absent'").fetchall() == [('pending',)]
