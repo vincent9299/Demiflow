@@ -1495,19 +1495,34 @@ class OperatorKernel:
 
         from demiflow.operators.grouping import pop_group
         from demiflow.execution.kernels.materials import collect_material_dependencies
-        materials = collect_material_dependencies(self._group_materials.pop(key, ()))
-        row, released = pop_group(key, groups=self._groups, sizes=self._group_bytes,
-            bases=self._group_base, output=self._spec.configuration.get("output", "items"))
+        work = getattr(self._services, 'work', None)
+        if work is None or work.partition_id != self._partition_id:
+            raise _err('FENCED', 'Group output requires its original logical work partition')
+        if type(last) is not bool or key not in self._groups:
+            raise _err('INVALID_CONTRACT', 'Group output requires an existing owned group')
+        _next_control_count(self._emitted, 'group output cursor')
+        materials = collect_material_dependencies(self._group_materials.get(key, ()))
+        # The algorithm sees only this original group's bounded descriptors.
+        # Keep the live maps intact until output construction and admission
+        # both succeed; a failed encoding must not erase pending input/state.
+        row, released = pop_group(key, groups={key: self._groups[key]},
+            sizes={key: self._group_bytes[key]}, bases={key: self._group_base[key]},
+            output=self._spec.configuration.get("output", "items"))
+        if row is None or type(released) is not int or not 0 <= released <= self._group_buffer_bytes:
+            raise _err('CORRUPT_ARTIFACT', 'Group output has invalid retained membership or bytes')
+        record_id = _hash_id(["dataflow-record-v3", 'logical-work-v1', work.work_id,
+                             self._occurrence, self._partition_id, "stream-group", key, self._emitted])
+        out = _output_record(record_id, {"group_key": key}, row, self._emitted, self._services,
+                             material_refs=materials)
+        _OutputBudget(self._spec, self._services, streaming=True).charge(out)
+        self._groups.pop(key)
+        self._group_base.pop(key)
+        self._group_bytes.pop(key)
+        self._group_materials.pop(key, None)
         self._group_buffer_bytes -= released
         self._group_retained_bytes = None
         if not self._groups:
             self._timer_deadline = None
-        if row is None:
-            return
-        record_id = _hash_id(["dataflow-record-v3", self._occurrence, "stream-group", self._emitted])
-        out = _output_record(record_id, {"group_key": key}, row, self._emitted, self._services,
-                             material_refs=materials)
-        _OutputBudget(self._spec, self._services, streaming=True).charge(out)
         yield out
 
     # -- K019 finish --------------------------------------------------------

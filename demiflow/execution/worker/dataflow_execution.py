@@ -1011,7 +1011,7 @@ class DataflowWorkerExecutor:
         from dataclasses import replace
         from demiflow.execution.contracts.chunk_checkpoint import CUT_SCHEMA
         if command.cut.schema == CUT_SCHEMA and command.work_id in command.cut.handoff_completions:
-            return self._request_completed_material_capture(command)
+            raise _dataflow_error('FENCED', 'Completed chunk material belongs to its admitted driver save slot')
         completed = None
         with self._work_condition:
             previous = self._checkpoint_completed
