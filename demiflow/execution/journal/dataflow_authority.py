@@ -765,10 +765,10 @@ class DriverJournalService:
         with self._lock:
             if self._closed:
                 raise DataflowError('FENCED', 'Request binding authority is closed')
-            execution = self._action.context.execution
-            if set(canonical) - execution.request_policies.keys():
-                raise DataflowError('FENCED', 'Request policy is outside the sealed run configuration')
             if canonical:
+                execution = self._action.context.execution
+                if execution is None or set(canonical) - execution.request_policies.keys():
+                    raise DataflowError('FENCED', 'Request policy is outside the sealed run configuration')
                 original = RequestBindings(execution.request_policies, execution.request_resources,
                                            request_pool_membership(execution.request_resources))
                 result = project_request_bindings(original, canonical)
