@@ -112,3 +112,27 @@ def test_worker_forget_remains_retryable_after_original_transaction_rolls_back(t
         assert service._worker_binding('a') is None
     finally:
         service.close(deadline_ms=1000)
+
+
+@pytest.mark.parametrize('field', ['a.scope_id', 'a.cleanup', 's.run_id', 's.state'])
+def test_sender_exit_coordinates_bound_provider_metadata_before_fetch(field):
+    import sqlite3
+    from demiflow.execution.journal.request_sender_history import _coordinates
+    db = sqlite3.connect(':memory:')
+    try:
+        db.executescript('CREATE TABLE resource_allocations(allocation_id,scope_id,cleanup,document);'
+                         'CREATE TABLE resource_scopes(scope_id,run_id,document,state);'
+                         'CREATE TABLE runtime_sources(action_id,document);')
+        wide = 'x' * 2000000
+        scope = wide if field == 'a.scope_id' else 'scope'
+        db.execute('INSERT INTO resource_allocations VALUES (?,?,?,?)',
+                   ('allocation', scope, wide if field == 'a.cleanup' else 'CONFIRMED', '{}'))
+        db.execute('INSERT INTO resource_scopes VALUES (?,?,?,?)',
+                   (scope, wide if field == 's.run_id' else 'run', '{}', wide if field == 's.state' else 'CLOSED'))
+        def bounded(cursor, row):
+            assert all(type(value) not in (str, bytes) or len(value) <= 128 for value in row)
+            return row
+        db.row_factory = bounded
+        assert not _coordinates(db, dict(allocation_id='allocation', action_id='action'), exited=True)
+    finally:
+        db.close()

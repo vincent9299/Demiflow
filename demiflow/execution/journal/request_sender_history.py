@@ -12,6 +12,7 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import document, identifier
 from demiflow.execution.contracts.request_shares import RequestSenderBinding, worker_request_sender_id
 from demiflow.resources.contracts import MAX_DOCUMENT_BYTES
+from .run_reader import _text_column
 
 _ORIGIN = 'request-share-sender-origin'
 _VERSION = 'demiflow.request-share-sender-origin.v2'
@@ -53,7 +54,7 @@ def _column(db):
 
 
 def _same_attempt(db, run_id, attempt):
-    owner = db.execute("SELECT json_extract(document,'$.run_id') FROM runtime_identity").fetchone()
+    owner = db.execute('SELECT ' + _text_column("json_extract(document,'$.run_id')", 128) + ' FROM runtime_identity').fetchone()
     state = db.execute("SELECT json_type(document,'$.attempt'),json_extract(document,'$.attempt') "
                        "FROM execution_state").fetchone()
     return owner == (run_id,) and state == ('integer', attempt)
@@ -74,8 +75,9 @@ def _identity(value):
 def _coordinates(db, value, *, exited):
     """Read one bounded original owner, scope and semantic action at a time."""
     limit = MAX_DOCUMENT_BYTES + 1
-    row = db.execute('SELECT a.scope_id,a.cleanup,substr(CAST(a.document AS BLOB),1,?),'
-        's.run_id,substr(CAST(s.document AS BLOB),1,?),s.state FROM resource_allocations a '
+    row = db.execute('SELECT ' + _text_column('a.scope_id', 128) + ',' + _text_column('a.cleanup', 32) +
+        ',substr(CAST(a.document AS BLOB),1,?),' + _text_column('s.run_id', 128) +
+        ',substr(CAST(s.document AS BLOB),1,?),' + _text_column('s.state', 32) + ' FROM resource_allocations a '
         'LEFT JOIN resource_scopes s ON s.scope_id=a.scope_id WHERE a.allocation_id=?',
         (limit, limit, value['allocation_id'])).fetchone()
     if row is None or row[3] is None:
@@ -171,7 +173,7 @@ def prior_senders_exited(journal, *, run_id, prior_attempt):
         after, count = '', 0
         while True:
             journal._check_maintenance_deadline()
-            row = db.execute('SELECT allocation_id,substr(CAST(request_sender AS BLOB),1,4097) '
+            row = db.execute('SELECT ' + _text_column('allocation_id', 128) + ',substr(CAST(request_sender AS BLOB),1,4097) '
                 'FROM resource_allocations WHERE request_sender IS NOT NULL AND allocation_id>? '
                 'ORDER BY allocation_id LIMIT 1', (after,)).fetchone()
             if row is None:

@@ -69,3 +69,19 @@ def test_latency_above_one_day_uses_finite_overflow_bucket():
     histogram.observe(1e308)
     value = histogram.summary()
     assert value['overflow_count'] == 1 and value['p95_upper_s'] is None
+@pytest.mark.parametrize('line', [
+    '[' * 2000 + '0' + ']' * 2000,
+    '{"event":[],"logger":"demiflow"}',
+    '{"event":"demiflow.dataset.action_progress","logger":"demiflow","rows":' + '1' * 5000 + '}',
+])
+def test_damaged_optional_log_does_not_raise_into_the_observer(line):
+    from demiflow.execution.journal.observation import parse_pipeline_log_observation
+    assert parse_pipeline_log_observation(line, elapsed_ms=0) is None
+
+
+def test_log_overflow_count_is_unavailable_without_losing_original_event():
+    import json
+    from demiflow.execution.journal.observation import parse_pipeline_log_observation
+    value = parse_pipeline_log_observation(json.dumps(dict(event='demiflow.dataset.action_progress',
+        logger='demiflow', rows=10**400, batches=0)), elapsed_ms=1)
+    assert value.rows is None and value.batches == 0
