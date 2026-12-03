@@ -6,6 +6,7 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.kernels.operator import IMAGE_MEDIA_TYPE, OperatorKernel
 from test_module_09_image_positions import full_image_kernel
 from test_runtime_v3_k import InputPort, rec, services, spec
+from test_module_09_restore_authorization import bind_original
 
 
 def image_of(kernel):
@@ -14,7 +15,8 @@ def image_of(kernel):
 
 def store_image(kernel, image):
     raw = state_codec.dumps(image, max_bytes=kernel._services.bounds.max_state_bytes)
-    return kernel._services.store.put(iter((raw,)), max_bytes=len(raw), media_type=IMAGE_MEDIA_TYPE)
+    ref = kernel._services.store.put(iter((raw,)), max_bytes=len(raw), media_type=IMAGE_MEDIA_TYPE)
+    return bind_original(kernel, ref)
 
 
 def original_state(kernel):

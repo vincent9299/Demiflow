@@ -556,9 +556,12 @@ class DataflowWorkerExecutor:
         services = self._services
         from demiflow.execution.storage.reading import read_sealed_chunks
         from demiflow.execution.contracts.chunk_restore import MEDIA, decode_chunk_restore
-        if ref.media_type == MEDIA and (ref != self._work_restore_ref
+        if (ref != self._work_restore_ref
                 or self._work_binding != (work, services.assignment_epoch)
-                or services.work != work or self.assignment.schema not in ('demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10')):
+                or services.work != work):
+            raise _dataflow_error('FENCED', 'Restore lacks its current registered work reference')
+        if ref.media_type == MEDIA and self.assignment.schema not in (
+                'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'):
             raise _dataflow_error('FENCED', 'Chunk restore lacks its current registered work reference')
         raw = b''.join(read_sealed_chunks(services.store, ref, media_type=ref.media_type,
                                           max_bytes=services.bounds.max_control_bytes))
@@ -657,10 +660,12 @@ class DataflowWorkerExecutor:
                     kernel._shared_actor = shared[occ]
                 with self._control_lock:
                     self._kernels[(occ, partition)] = kernel
+                state_ref = self._restored_states.get(occ)
+                if state_ref is not None:
+                    kernel._bind_restore(state_ref, contribution=self._restore_contribution)
                 self._check_finite_stop()
                 kernel.start()
                 self._check_finite_stop()
-                state_ref = self._restored_states.get(occ)
                 if state_ref is not None:
                     kernel.restore(state_ref)
             # Only an explicitly versioned sealed stage may bind this finite

@@ -1051,6 +1051,7 @@ class OperatorKernel:
         self._closed = False
         self._closing = False
         self._restored = False
+        self._restore_binding = None
         self._image: dict[str, Any] | None = None
         self._segment_rows = _segment_rows(services)
         self._ports: dict[str, _SpoolPort] = {
@@ -2304,6 +2305,31 @@ class OperatorKernel:
             mark_restriction=self._mark_recovery_restriction)
 
     # -- K021 restore -------------------------------------------------------
+    def _bind_restore(self, ref, *, contribution):
+        """Project the executor's authenticated contribution onto this kernel.
+
+        This is an internal Worker handoff, not an authentication provider.
+        It retains only the current work/epoch and this occurrence's exact ref.
+        The body (including a pure image) cannot establish that authority.
+        """
+        from demiflow.execution.contracts.dataflow import CutContribution, PartitionWork
+        from demiflow.execution.contracts.chunk_checkpoint import participant
+        work = getattr(self._services, 'work', None)
+        epoch = getattr(self._services, 'assignment_epoch', None)
+        if (type(work) is not PartitionWork or type(contribution) is not CutContribution
+                or type(epoch) is not int or not 0 < epoch <= CONTROL_INT_MAX
+                or work.partition_id != self._partition_id
+                or contribution.work_id != work.work_id
+                or contribution.participant_id != participant(work)
+                or contribution.completion_ref is not None
+                or type(ref) is not ArtifactRef
+                or contribution.operator_states.get(self._occurrence) != ref):
+            raise _err('INCOMPATIBLE_HISTORY', 'Kernel ref lacks its current authenticated work contribution')
+        binding = (work, epoch, ref)
+        if self._restored and self._restore_binding != binding:
+            raise _err('INCOMPATIBLE_HISTORY', 'Restored kernel cannot change its original contribution')
+        self._restore_binding = binding
+
     def restore(self, ref: ArtifactRef | None) -> None:
         if self._closed:
             raise _err("INVALID_CONTRACT", "cannot restore a closed kernel")
@@ -2311,6 +2337,10 @@ class OperatorKernel:
             if self._spec.state != "none":
                 raise _err("INCOMPATIBLE_HISTORY", "stateful kernel cannot restore from an empty ref")
             return
+        binding = self._restore_binding
+        if (binding is None or binding != (getattr(self._services, 'work', None),
+                getattr(self._services, 'assignment_epoch', None), ref)):
+            raise _err('INCOMPATIBLE_HISTORY', 'Kernel ref lacks its current authenticated work contribution')
         limit = self._services.bounds.max_state_bytes
         from demiflow.execution.storage.streams import read_kernel_image
         admit = None
