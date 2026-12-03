@@ -225,6 +225,23 @@ def bind_layouts(graph, stages, exchanges, *, optimize=False, seal_windows=True)
 def validate_layouts(graph, physical):
     """Check the sealed claims against original operations and actual routes."""
     outputs, routed, _ = infer_layouts(graph, physical.stages, physical.exchanges)
+    nodes = {node.occurrence_id: node for node in graph.nodes}
+    channels = {edge.edge_id: edge for edge in physical.exchanges}
+    for edge in graph.edges:
+        selected = channels[edge.edge_id]
+        incoming = nodes[edge.consumer].kernel.configuration.get('graph_route')
+        outgoing = nodes[edge.producer].kernel.configuration.get('graph_route')
+        if incoming is not None:
+            expected = incoming['routing']
+            keys = (('graph_reader',) if expected == 'target' else
+                    tuple(incoming['key_fields']) if expected == 'hash' else ())
+            if selected.routing != expected or selected.keys != keys:
+                raise DataflowError('INVALID_CONTRACT', 'Selected edge differs from declared graph routing')
+        if outgoing is not None:
+            reader = nodes[edge.consumer].kernel.configuration.get('graph_reader')
+            if (reader not in outgoing['reader_ids'] or selected.producer_partitions != (reader,)
+                    or selected.routing != 'forward' or selected.keys):
+                raise DataflowError('INVALID_CONTRACT', 'Selected edge differs from declared graph routing')
     for stage in physical.stages:
         expected = {occ: outputs[occ] for occ in stage.occurrences}
         if (stage.output_distributions != expected

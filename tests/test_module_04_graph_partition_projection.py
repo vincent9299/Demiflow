@@ -1,5 +1,6 @@
 """Explicit graph readers project their own router bucket, without dropping others."""
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -8,7 +9,7 @@ from demiflow.data.sources import ItemsSource
 from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction, CompileInputs
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.planning.dataflow_compile import lower_action
-from demiflow.planning.dataflow_distribution import infer_layouts
+from demiflow.planning.dataflow_distribution import bind_layouts, infer_layouts, validate_layouts
 from demiflow.planning.dataflow_graph_adapter import (
     specialize_graph_exchanges, specialize_graph_stages, translate_graph,
 )
@@ -45,6 +46,8 @@ def test_original_router_reader_projection_is_valid():
     observed = next(node for node in graph.nodes if 'graph_literal_prefix' in node.kernel.configuration)
     prefix = observed.kernel.configuration['graph_literal_prefix']
     assert len(prefix) == 3 and len(set(prefix)) == 3
+    stages, selected = bind_layouts(graph, stages, selected)
+    validate_layouts(graph, SimpleNamespace(stages=stages, exchanges=selected))
 
 
 def test_graph_reader_cannot_borrow_another_router_bucket():
@@ -56,3 +59,22 @@ def test_graph_reader_cannot_borrow_another_router_bucket():
     with pytest.raises(DataflowError, match='original producer'):
         infer_layouts(graph, stages, tuple(replace(edge, producer_partitions=wrong)
             if edge.edge_id == branch.edge_id else edge for edge in exchanges))
+
+
+@pytest.mark.parametrize('change', ['reader_all_buckets', 'route'])
+def test_final_layout_retains_original_graph_routing(change):
+    graph, stages, exchanges = candidate()
+    router = next(node.occurrence_id for node in graph.nodes if 'graph_route' in node.kernel.configuration)
+    if change == 'reader_all_buckets':
+        selected = next(edge.edge_id for edge in graph.edges if edge.producer == router)
+        exchanges = tuple(replace(edge, producer_partitions=('left', 'right'))
+                          if edge.edge_id == selected else edge for edge in exchanges)
+    else:
+        selected = next(edge.edge_id for edge in graph.edges if edge.consumer == router)
+        exchanges = tuple(replace(edge, routing='rebalance')
+                          if edge.edge_id == selected else edge for edge in exchanges)
+    # Consistent derived distribution facts alone do not prove that the route
+    # still implements the declared broadcast and each named reader branch.
+    stages, exchanges = bind_layouts(graph, stages, exchanges)
+    with pytest.raises(DataflowError, match='declared graph routing'):
+        validate_layouts(graph, SimpleNamespace(stages=stages, exchanges=exchanges))
