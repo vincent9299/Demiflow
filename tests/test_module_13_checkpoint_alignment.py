@@ -178,6 +178,58 @@ def test_contribution_control_budget_is_checked_before_digest_or_retention(tmp_p
             coordinator.close()
 
 
+@pytest.mark.parametrize('failure', ['before_release', 'lost_reply', 'unconfirmed_reply'])
+@pytest.mark.parametrize('method', ['abort', 'close'])
+def test_candidate_root_cleanup_continues_and_retries_only_unknown_roots(tmp_path, monkeypatch, failure, method):
+    with saved_boundary(tmp_path, rows=({'value': 4},)) as (
+            coordinator, registration, captured, saved, value, store, service):
+        coordinator.observe_captured(captured)
+        coordinator.contribute_saved(registration.capture_id, value, event=saved)
+        pending = coordinator._pending[value.cut_id]
+        roots = set(pending.owned_refs)
+        assert len(roots) > 1
+        release = type(store).release_closure
+        seen = []
+
+        def interrupted(current, ref, *, owner):
+            seen.append(ref)
+            if len(seen) == 1:
+                if failure != 'before_release':
+                    reply = release(current, ref, owner=owner)
+                    if failure == 'unconfirmed_reply':
+                        return replace(reply, present=True)
+                raise OSError('candidate root release is unknown')
+            return release(current, ref, owner=owner)
+
+        with monkeypatch.context() as broken:
+            broken.setattr(type(store), 'release_closure', interrupted)
+            with pytest.raises(ExceptionGroup, match='cleanup remains owned'):
+                if method == 'abort':
+                    coordinator.abort(value.cut_id, reason='stop')
+                else:
+                    coordinator.close()
+        assert set(seen) == roots
+        unknown = seen[0]
+        assert set(pending.owned_refs) == {unknown}
+        assert value.cut_id in coordinator._pending
+        for ref in roots - {unknown}:
+            assert not service._journal.recoverable_driver_closure(ref, owner=value.cut_id)
+        assert bool(service._journal.recoverable_driver_closure(unknown, owner=value.cut_id)) == (
+            failure == 'before_release')
+        retried = []
+
+        def retry(current, ref, *, owner):
+            retried.append(ref)
+            return release(current, ref, owner=owner)
+
+        with monkeypatch.context() as restored:
+            restored.setattr(type(store), 'release_closure', retry)
+            assert coordinator.close()
+        assert retried == [unknown]
+        assert not coordinator._pending
+        assert not service._journal.recoverable_driver_closure(unknown, owner=value.cut_id)
+
+
 @pytest.mark.parametrize('method', ['abort', 'close'])
 def test_legacy_buffer_cleanup_failure_remains_retryable(tmp_path, monkeypatch, method):
     from demiflow.execution.contracts.dataflow import CutRequest
@@ -785,6 +837,67 @@ def test_chunk_units_freeze_actual_work_and_preserve_terminal_context():
     with pytest.raises(DataflowError, match='retry changed'):
         admit(old, delivery)
     assert len(attempts) == 3
+
+
+def test_natural_completion_preserves_earlier_members_of_same_capture(tmp_path, monkeypatch):
+    from dataclasses import asdict
+    from demiflow.execution.contracts.dataflow import WorkerEvent, WORK_COMPLETION_MEDIA, thaw_json
+    from demiflow.execution.contracts.dataflow_codec import encode_wire
+    from demiflow.execution.contracts.local_boundary import LOCAL_BOUNDARY_MEDIA_V3
+    from test_chunk_contract import done
+    from test_chunk_cut_contract import image
+
+    c, pending, old, current, _, before, _, _, _, _ = _dynamic_chunk_capture_case()
+    completed = (done(old.chunk), done(current.chunk))
+    c._physical.plan_id = completed[0].plan_id
+    with store_fixture(tmp_path) as (_, store, _):
+        c._store = store
+        refs, contributions = {}, {}
+        for value in completed:
+            raw = encode_wire(value, type_name='WorkCompletion', bounds=c._physical.bounds)
+            ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=WORK_COMPLETION_MEDIA)
+            refs[value.work_id] = ref
+            template = image().contributions[0]
+            contributions[ref] = replace(template, work_id=value.work_id,
+                participant_id=value.participant_id, allocation_id=value.allocation_id,
+                boot_id=value.boot_id, assignment_epoch=value.assignment_epoch,
+                sources=(), chunk=value.chunk, completion_ref=ref,
+                local_boundary_ref=replace(template.local_boundary_ref, media_type=LOCAL_BOUNDARY_MEDIA_V3))
+
+        def adopted(owner, cut_id, ref):
+            # Isolate this module's capture retirement bookkeeping after its
+            # completion adoption. Registration and events still authenticate
+            # the real immutable completion bytes and original work owner.
+            assert owner is c and cut_id == pending.request.cut_id
+            return contributions[ref]
+
+        monkeypatch.setattr(checkpoint.DataflowCheckpointCoordinator, 'contribute_completion', adopted)
+        def register():
+            return c.register_capture(pending.request.cut_id,
+                logical_unit=(old.stage_id, old.partition_id),
+                works={old.work_id: old, current.work_id: current},
+                assignments={current.work_id: ('allocation', 'boot', 3)},
+                completed={old.work_id: refs[old.work_id]},
+                chunk_frontiers={before.domain_id: before},
+                handoff_completions={old.work_id: refs[old.work_id]})
+        registration = register()
+        assert pending.saved_captures[registration.capture_id] == (contributions[refs[old.work_id]],)
+        value = completed[1]
+        event = WorkerEvent('demiflow.dataflow_event.v4', 'checkpoint_completed', '1' * 64,
+            value.run_id, value.attempt, value.fence, value.allocation_id, value.boot_id,
+            value.plan_revision, 'scope', 1, None, dict(cut_id=pending.request.cut_id,
+                capture_id=registration.capture_id, completion_ref=asdict(refs[value.work_id])),
+            value.work_id, value.assignment_epoch)
+        for _ in range(2):
+            assert c.contribute_completed_capture(event) is contributions[refs[current.work_id]]
+            assert register() is registration
+            assert {item.work_id: item for item in pending.saved_captures[registration.capture_id]} == {
+                old.work_id: contributions[refs[old.work_id]],
+                current.work_id: contributions[refs[current.work_id]]}
+        before_rejection = pending.saved_captures[registration.capture_id]
+        with pytest.raises(DataflowError, match='FENCED'):
+            c.contribute_completed_capture(replace(event, assignment_epoch=4, payload=thaw_json(event.payload)))
+        assert pending.saved_captures[registration.capture_id] == before_rejection
 
 
 def test_lost_chunk_registration_reply_keeps_exact_request_without_authority():

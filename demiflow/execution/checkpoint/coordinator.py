@@ -1140,7 +1140,7 @@ class DataflowCheckpointCoordinator:
                     for key, ref in sorted(completed.items()) if type(ref) is ArtifactRef
                     and not is_source_completion(completions[key]))
                 if reliable:
-                    pending.saved_captures[capture_id] = reliable
+                    self._record_saved_capture(pending, registration, reliable)
             if not material_only and not global_context:
                 requests = [capture.request for capture in pending.captures.values() if capture.role == 'business']
                 # Downstream registration must not erase the frozen upstream
@@ -1163,8 +1163,8 @@ class DataflowCheckpointCoordinator:
                     # purpose never launches a capture or saver. Retire it with
                     # its real completion contributions, never synthetic saved
                     # events from an idle or already reused physical Worker.
-                    pending.saved_captures[capture_id] = tuple(
-                        self.contribute_completion(cut_id, completed[work_id]) for work_id in sorted(completed))
+                    self._record_saved_capture(pending, registration, tuple(
+                        self.contribute_completion(cut_id, completed[work_id]) for work_id in sorted(completed)))
             return registration
 
     def _registered_memory_completion(self, capture_id, completion):
@@ -1336,9 +1336,7 @@ class DataflowCheckpointCoordinator:
                 pending.completion_contributions[completion.participant_id] = value
             self._contribute(value)
             pending.driver_completed[completion.work_id] = completion
-            saved = {item.work_id: item for item in pending.saved_captures.get(capture_id, ())}
-            saved[completion.work_id] = value
-            pending.saved_captures[capture_id] = tuple(saved[key] for key in sorted(saved))
+            self._record_saved_capture(pending, capture, (value,))
             return value
 
     def _close_storage(self, pending):
@@ -1416,7 +1414,7 @@ class DataflowCheckpointCoordinator:
             # Original retirement needs proof that this purpose has no live
             # writer. A real completion outcome provides that proof without
             # manufacturing a saver event or mutating the immutable binding.
-            pending.saved_captures[capture.capture_id] = (value,)
+            self._record_saved_capture(pending, capture, (value,))
             return value
 
     def contribute_saved(self, capture_id, contribution, *, event=None):
@@ -1471,13 +1469,19 @@ class DataflowCheckpointCoordinator:
                 pending.local_boundaries[contribution.work_id] = boundary
                 pending.boundary_digests[contribution.work_id] = digest
             self._contribute(contribution)
-            previous = {item.work_id: item for item in pending.saved_captures.get(capture_id, ())}
-            if contribution.work_id in previous and previous[contribution.work_id] != contribution:
-                raise DataflowError('FENCED', 'Original saver member changed its completed contribution')
-            previous[contribution.work_id] = contribution
-            if not previous.keys() <= capture.work_ids:
+            self._record_saved_capture(pending, capture, (contribution,))
+
+    def _record_saved_capture(self, pending, capture, contributions):
+        """Accumulate authenticated saver exits without losing earlier members on retry."""
+        saved = {item.work_id: item for item in pending.saved_captures.get(capture.capture_id, ())}
+        for contribution in contributions:
+            key = contribution.work_id
+            if key not in capture.work_ids:
                 raise DataflowError('FENCED', 'Original saver exceeded its registered unit membership')
-            pending.saved_captures[capture_id] = tuple(previous[key] for key in sorted(previous))
+            if key in saved and saved[key] != contribution:
+                raise DataflowError('FENCED', 'Original saver member changed its completed contribution')
+            saved[key] = contribution
+        pending.saved_captures[capture.capture_id] = tuple(saved[key] for key in sorted(saved))
 
     def _prove_local_candidate(self, pending):
         from demiflow.execution.exchange.boundary_proof import prove_local_boundaries
@@ -2696,24 +2700,29 @@ class DataflowCheckpointCoordinator:
         # Called only after the native ACK owns the committed state carrier, or
         # when abandoning this candidate. Other producer/prepared/unknown roots
         # remain in the original journal; a direct unpin cannot stand in here.
+        errors = []
         if pending.request.work_specs is None:
             # Legacy buffers retain their original per-cut owner. A failed
             # cleanup must remain retryable through both abort and close.
-            errors = []
             for ref in {ref for c in pending.contributions.values() for ref in c.buffers}:
                 try:
                     self._store.release(ref, owner=pending.request.cut_id)
                 except Exception as error:
                     errors.append(error)
-            if errors:
-                raise ExceptionGroup('Checkpoint buffer cleanup remains owned', errors)
         for ref in tuple(pending.owned_refs.keys() | pending.uncertain_refs):
-            reply = self._store.release_closure(ref, owner=pending.request.cut_id)
-            if reply.present is not None or reply.charged_bytes != 0:
-                raise DataflowError('UNKNOWN_EFFECT', 'Cut material cleanup is not confirmed')
-            pending.owned_refs.pop(ref, None)
-            pending.uncertain_refs.discard(ref)
-            pending.pending_receipts.pop(ref, None)
+            try:
+                reply = self._store.release_closure(ref, owner=pending.request.cut_id)
+                if reply.present is not None or reply.charged_bytes != 0:
+                    raise DataflowError('UNKNOWN_EFFECT', 'Cut material cleanup is not confirmed')
+                pending.owned_refs.pop(ref, None)
+                pending.uncertain_refs.discard(ref)
+                pending.pending_receipts.pop(ref, None)
+            except Exception as error:
+                # Each root owns an independent release obligation. A failed
+                # reply keeps this root retryable without stranding the rest.
+                errors.append(error)
+        if errors:
+            raise ExceptionGroup('Checkpoint material cleanup remains owned', errors)
 
     def close(self) -> bool:
         """Reconcile unprepared candidates after producers stop; report whether all are clear."""
