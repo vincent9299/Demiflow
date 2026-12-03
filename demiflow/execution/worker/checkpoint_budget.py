@@ -91,18 +91,8 @@ def _block_description(*, output, spec, partition, index=0):
         route_epoch=maximum), block=block)
 
 
-def _closed_row_sizes(*, bounds, policy, block_partition=False, finite_target=None, material_refs=0):
-    """Proved inline source/scalar adapters preserve this closed metadata.
-
-    The scope excludes native Arrow sources; the admitted single-block
-    repartition sidecar is explicit. Ordinary Record construction detaches
-    NumPy parents via freeze_array.
-    Schema refs are original RecordSchemas objects in the declared run store.
-    """
-    from demiflow.execution.contracts.record_codec import (
-        frame_storage_bound, frozen_payload_memory_bound,
-    )
-    from demiflow.execution.contracts.buffer_layout import frozen_row_layout_bound
+def _closed_record_metadata(*, policy, block_partition=False, material_refs=0):
+    """Original source/scalar metadata maxima shared by format proofs."""
     from demiflow.execution.contracts.record_schema import SCHEMA_MEDIA_TYPE
     maximum = 2**63 - 1
     ref = dict(store_id=policy.store_id, key='f' * 64, digest='f' * 64,
@@ -121,6 +111,24 @@ def _closed_row_sizes(*, bounds, policy, block_partition=False, finite_target=No
                  if block_partition else None)
     if partition is not None:
         meta['bp'] = partition
+    return meta
+
+
+def _closed_row_sizes(*, bounds, policy, block_partition=False, finite_target=None, material_refs=0):
+    """Proved inline source/scalar adapters preserve this closed metadata.
+
+    The scope excludes native Arrow sources; the admitted single-block
+    repartition sidecar is explicit. Ordinary Record construction detaches
+    NumPy parents via freeze_array.
+    Schema refs are original RecordSchemas objects in the declared run store.
+    """
+    from demiflow.execution.contracts.record_codec import (
+        frame_storage_bound, frozen_payload_memory_bound,
+    )
+    from demiflow.execution.contracts.buffer_layout import frozen_row_layout_bound
+    maximum = 2**63 - 1
+    meta = _closed_record_metadata(policy=policy, block_partition=block_partition, material_refs=material_refs)
+    ref, partition, materials = meta['s'], meta.get('bp'), meta.get('mr', [])
     metadata = len(document(meta, bounds.max_control_bytes))
     outer_value = dict(record_id='f' * 64, sequence=maximum)
     if finite_target is not None:

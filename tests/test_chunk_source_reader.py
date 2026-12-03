@@ -32,7 +32,7 @@ def memory_source(count, *, rows=2, window=2):
         ('local_ref',), ('records',)))
     services = SimpleNamespace(store=None, bounds=bounds, assignment=None, work=None,
         assignment_epoch=1, check_stop=lambda: None, clock_ms=lambda: 0,
-        programs={source: SimpleNamespace(value=RangeSource(count))})
+        programs={source: SimpleNamespace(value=RangeSource(count))}, host_source_domains=('local',))
     def put(data, **kwargs):
         return peer.put(data, carriers=('local_ref',), deadline_ms=1000, **kwargs)
     reader = open_source_reader(snapshot, split, cursor=None, services=services,

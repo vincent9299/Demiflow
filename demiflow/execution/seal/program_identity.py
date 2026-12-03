@@ -11,6 +11,7 @@ from pathlib import Path
 import types
 import functools
 from contextvars import ContextVar
+from contextlib import contextmanager
 from demiflow.execution.contracts.recovery_contract import code_record
 from demiflow.execution.contracts.recovery_contract import identity, document, RecoveryContractError, MAX_DOCUMENT_BYTES
 
@@ -132,6 +133,44 @@ def _recipe_actor_relation(request, *, bounds):
 _SOURCE_WALK = ContextVar('demiflow_source_identity_walk', default=None)
 
 
+_SOURCE_HASHES = ContextVar('demiflow_program_source_hashes', default=None)
+
+
+@contextmanager
+def _captured_source_identity(sources):
+    # The caller's captured content is also the source_hash of each function
+    # from those files. Keep only identities, never another whole-source copy.
+    hashes = {str(source.path.absolute()): (source.digest, source.size)
+              for source in sources.values()}
+    token = _SOURCE_HASHES.set(hashes)
+    try:
+        yield
+    finally:
+        _SOURCE_HASHES.reset(token)
+
+
+def _function_source_hash(filename):
+    if not filename:
+        return None
+    path = Path(filename)
+    key = str(path.absolute())
+    captured = _SOURCE_HASHES.get()
+    known = captured.get(key) if captured is not None else None
+    if known is not None:
+        digest, size = known
+        if size > 8 * 1024**2:
+            raise RecoveryContractError('Callable source exceeds identity byte budget')
+        return digest
+    if not path.is_file():
+        return None
+    if path.stat().st_size > 8 * 1024**2:
+        raise RecoveryContractError('Callable source exceeds identity byte budget')
+    source = path.read_bytes()
+    if len(source) > 8 * 1024**2:
+        raise RecoveryContractError('Callable source exceeds identity byte budget')
+    return hashlib.sha256(source).hexdigest()
+
+
 def describe(value, depth=0):
     if depth > 32:
         raise RecoveryContractError("Plan identity exceeds depth budget")
@@ -225,13 +264,7 @@ def describe(value, depth=0):
                 item = None
             closure.append(describe(item, depth + 1))
         filename = inspect.getsourcefile(value)
-        source = None
-        source_hash = None
-        if filename and Path(filename).is_file():
-            if Path(filename).stat().st_size > 8 * 1024**2:
-                raise RecoveryContractError("Callable source exceeds identity byte budget")
-            source = Path(filename).read_bytes()
-            source_hash = hashlib.sha256(source).hexdigest()
+        source_hash = _function_source_hash(filename)
         code = identity(code_record(value.__code__))
         return dict(module=value.__module__, name=value.__qualname__, source_hash=source_hash,
                     code=code,
@@ -475,6 +508,8 @@ def operation_identity(operation):
     # through describe would hash long enums/lists and rewrite accepted history.
     # New domains must normalize their own non-JSON configuration at the producer.
     policy = {name: describe(getattr(operation, name)) for name in names if hasattr(operation, name)}
+    if getattr(operation, 'request_policy', None) is not None:
+        policy['request_policy'] = describe(operation.request_policy)
     if getattr(operation, 'stream_options', None) is not None:
         policy['stream_options'] = describe(operation.stream_options)
     return {'native': native, 'policy': policy}

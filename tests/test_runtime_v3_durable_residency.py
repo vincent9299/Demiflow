@@ -323,13 +323,17 @@ def test_last_sealed_sort_keeps_worker_until_a_real_exit(tmp_path, monkeypatch, 
         return value
 
     def rotation(execution, image):
-        retired.append((execution._durable_residency.can_drain_in_place(),
+        retired.append((execution._durable_residency.can_drain_in_place(
+                            active_work_assignments=execution._active_work_assignments(),
+                            completed_work_ids=frozenset(image.completed_work)),
                         execution._phase_drained(execution._current_work_endpoints())))
         return retire(execution, image)
 
     def after_ack(execution):
         image = execution._restore_image
-        if seen and execution._durable_residency.can_drain_in_place():
+        if seen and execution._durable_residency.can_drain_in_place(
+                active_work_assignments=execution._active_work_assignments(),
+                completed_work_ids=frozenset(image.completed_work)):
             assert execution._action.context.journal.execution_commit(image.commit_id)['status'] == 'acked'
             acked.append(image.commit_id)
             if finish == 'restart':

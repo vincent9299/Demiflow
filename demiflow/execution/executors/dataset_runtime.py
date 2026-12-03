@@ -9,6 +9,23 @@ from demiflow.data import execution_contract as actions
 from demiflow.observability import observe_action, observe_batches, observe_rows
 
 
+@contextmanager
+def _selected_executor(executor, source):
+    """Expose the actual SDK port to the original run-scope admission."""
+    from demiflow.execution.executors.base import _validate_declaration_scope
+    from demiflow.execution.pipeline.run_context import current_run
+
+    independent = _validate_declaration_scope(executor, source)
+    if independent and getattr(executor, '_run_context_binding', None) != getattr(
+            current_run(), 'execution_binding', None):
+        # A published materialization owns independent pins. Reading it after
+        # its producing run must not rebind that run's closed SDK port.
+        yield
+    else:
+        with actions._use_executor(executor):
+            yield
+
+
 def execute_action(executor: actions.ExecutionPort, request: actions.ActionSpec) -> actions.ActionResult:
     """Interpret the closed SDK request without retaining additional state."""
     if isinstance(request, actions.Run):
@@ -29,13 +46,13 @@ def execute_action(executor: actions.ExecutionPort, request: actions.ActionSpec)
 def _materialize(executor: actions.ExecutionPort, spec: actions.Materialize):
     from demiflow.execution.pipeline.checked import action
     from demiflow.execution.executors.dataflow_api import make_action_request, run_dataset_action
-    with action("materialize", spec.source, spec.plan) as checked, observe_action("materialize", spec.source, spec.plan, executor) as observer:
+    with _selected_executor(executor, spec.source), action("materialize", spec.source, spec.plan) as checked, observe_action("materialize", spec.source, spec.plan, executor) as observer:
         request = make_action_request(executor, checked.source, checked.plan,
                                       kind="materialize", arguments={})
         handle = run_dataset_action(request)
         checked.materialized(handle)
         known_row_count = getattr(handle, "row_count", None)
-        row_count = int(known_row_count or 0)
+        row_count = None if known_row_count is None else int(known_row_count)
         block_count = len(getattr(handle, "blocks", ()) or ())
         observer.rows = row_count
         observer.batches = block_count
@@ -50,7 +67,7 @@ def _take(executor: actions.ExecutionPort, spec: actions.Take):
     # The Python-row default preserves the original take declaration on resume.
     if spec.format != "rows":
         arguments["format"] = spec.format
-    with action("take", spec.source, spec.plan, arguments=arguments) as checked, \
+    with _selected_executor(executor, spec.source), action("take", spec.source, spec.plan, arguments=arguments) as checked, \
             observe_action("take", spec.source, spec.plan, executor) as observer:
         request = make_action_request(executor, checked.source, checked.plan, kind="take", arguments=arguments)
         value = run_dataset_action(request)
@@ -66,7 +83,7 @@ def _take_all(executor: actions.ExecutionPort, spec: actions.TakeAll):
     from demiflow.execution.pipeline.checked import action
     from demiflow.execution.executors.dataflow_api import make_action_request, run_dataset_action
     arguments = {"max_rows": spec.max_rows, "max_bytes": spec.max_bytes}
-    with action("take_all", spec.source, spec.plan, arguments=arguments) as checked, \
+    with _selected_executor(executor, spec.source), action("take_all", spec.source, spec.plan, arguments=arguments) as checked, \
             observe_action("take_all", spec.source, spec.plan, executor) as observer:
         request = make_action_request(executor, checked.source, checked.plan, kind="take_all", arguments=arguments)
         rows = run_dataset_action(request)
@@ -81,19 +98,19 @@ def _iter_rows(executor: actions.ExecutionPort, spec: actions.IterRows):
     from demiflow.execution.executors.dataflow_api import make_action_request, run_dataset_action
 
     def _scoped():
-        with action("iter_rows", spec.source, spec.plan, arguments={}) as checked:
+        with _selected_executor(executor, spec.source), action("iter_rows", spec.source, spec.plan, arguments={}) as checked:
             request = make_action_request(executor, checked.source, checked.plan,
                                           kind="iter_rows", arguments={})
-            observed = observe_rows(
-                "iter_rows", run_dataset_action(request),
-                checked.source, checked.plan, executor,
-            )
-            try:
-                yield from _checked_delivery(observed, checked, batches=False)
-            except GeneratorExit:
-                # The inner delivery has already closed and confirmed the
-                # actual prefix. Exit the checked action normally after close.
-                pass
+            with _closing_delivery(run_dataset_action(request)) as rows:
+                observed = observe_rows(
+                    "iter_rows", rows, checked.source, checked.plan, executor,
+                )
+                try:
+                    yield from _checked_delivery(observed, checked, batches=False)
+                except GeneratorExit:
+                    # The inner delivery has already closed and confirmed the
+                    # actual prefix. Exit the checked action normally after close.
+                    pass
 
     from demiflow.execution.pipeline.run_context import bind_iteration
     return bind_iteration(_scoped())
@@ -107,7 +124,7 @@ def _iter_batches(executor: actions.ExecutionPort, spec: actions.IterBatches):
     from demiflow.execution.executors.dataflow_api import make_action_request, run_dataset_action
 
     def _scoped():
-        with action("iter_batches", spec.source, spec.plan,
+        with _selected_executor(executor, spec.source), action("iter_batches", spec.source, spec.plan,
                     arguments={"batch_size": size, "batch_format": batch_format,
                                "drop_last": drop_last}) as checked:
             request = make_action_request(executor, checked.source, checked.plan,
@@ -116,17 +133,36 @@ def _iter_batches(executor: actions.ExecutionPort, spec: actions.IterBatches):
                                                      "batch_size": size,
                                                      "batch_format": normalized_format,
                                                      "drop_last": drop_last})
-            batches = run_dataset_action(request)
-            observed = observe_batches(
-                "iter_batches", batches, checked.source, checked.plan, executor,
-            )
-            try:
-                yield from _checked_delivery(observed, checked, batches=True)
-            except GeneratorExit:
-                pass
+            with _closing_delivery(run_dataset_action(request)) as batches:
+                observed = observe_batches(
+                    "iter_batches", batches, checked.source, checked.plan, executor,
+                )
+                try:
+                    yield from _checked_delivery(observed, checked, batches=True)
+                except GeneratorExit:
+                    pass
 
     from demiflow.execution.pipeline.run_context import bind_iteration
     return bind_iteration(_scoped())
+
+
+@contextmanager
+def _closing_delivery(iterator):
+    """Keep ownership even if observation fails before it starts iterating."""
+    failure = None
+    try:
+        yield iterator
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        try:
+            iterator.close()
+        except BaseException as cleanup:
+            if failure is None or isinstance(failure, GeneratorExit):
+                raise
+            if cleanup is not failure:
+                failure.add_note('Dataset delivery cleanup also failed: ' + str(cleanup))
 
 
 def _checked_delivery(iterator, checked, *, batches):
@@ -165,7 +201,7 @@ def _run(executor: actions.ExecutionPort, spec: actions.Run):
     if binding is not None:
         from demiflow.execution.contracts.dataflow import EXECUTION_LIMITS
         arguments[EXECUTION_LIMITS] = {"inflight_rows": binding[1]}
-    with action("run", spec.source, spec.plan, arguments=arguments) as checked:
+    with _selected_executor(executor, spec.source), action("run", spec.source, spec.plan, arguments=arguments) as checked:
         request = make_action_request(executor, checked.source, checked.plan,
                                       kind="run", arguments=arguments)
         from demiflow.execution.executors.plan_capture import current_capture

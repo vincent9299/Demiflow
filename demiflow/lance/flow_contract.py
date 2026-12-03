@@ -39,10 +39,20 @@ def normalize_dataset_write(arguments):
     result['target'] = normalize_write_spec(target['value'])
     if result['mode'] not in {'create', 'append', 'overwrite', 'merge'}:
         raise ValueError('Unsupported native graph write mode')
-    if result['commit_scope'] not in {'whole', 'batch'}:
-        raise ValueError('Unsupported native graph write scope')
-    if result['request_policy'] is not None or result['output_ref'] is not None:
-        raise ValueError('Lance graph write has no request policy or row-reference contract')
+    from .model import LanceWriteSpec
+    from .schema import build_schema
+    from demiflow.execution.outputs.sinks import check_write_declaration
+    fields = dict(result['target']['value'])
+    if fields['schema'] is not None:
+        fields['schema'] = build_schema(fields['schema']['schema_declaration'])
+    target_spec = LanceWriteSpec(**fields)
+    on = result.get('on')
+    keys = (on,) if type(on) is str else tuple(on or ())
+    check_write_declaration(target_spec, mode=result['mode'], on=keys,
+                            when_not_matched=result.get('when_not_matched', 'error'))
+    if result['request_policy'] is not None:
+        raise ValueError('Lance graph write cannot control each native request attempt')
+    result['on'] = list(keys)
     return result
 
 

@@ -59,7 +59,7 @@ class ChunkOutput:
         result = self._held + (self._blocks.retained_bytes if self._blocks is not None else 0)
         if self._sealed is not None:
             root = self._sealed['root_ref']
-            result += metadata_bytes(_project_payload(root, type(root).__name__)) + 256
+            result += metadata_bytes(_project_payload(root, type(root).__name__, bounds=self.runner.bounds)) + 256
         return result
 
     def append(self, record):

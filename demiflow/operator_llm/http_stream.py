@@ -10,7 +10,7 @@ from .errors import PromptStreamError
 
 
 class ChatCompletionStream:
-    def __init__(self, options, *, sampled=True, retain_call_output=True):
+    def __init__(self, options, *, sampled=False, retain_call_output=False):
         self.sampled = sampled
         self.retain_call_output = retain_call_output
         self.max_bytes = options.get('max_response_bytes', 8 * 1024 * 1024)
@@ -30,9 +30,15 @@ class ChatCompletionStream:
         self.last_event = None
         self.last_chunk = None
         self.metrics = dict(bytes_received=0, events_received=0)
-        if self.sampled:
-            self.metrics.update(first_byte_s=None, first_event_s=None,
-                                first_content_s=None, max_body_gap_s=0.0)
+        if sampled:
+            self.begin_sample()
+
+    def begin_sample(self):
+        if self.metrics['bytes_received']:
+            raise PromptStreamError('SSE sampling must be selected before consuming the response')
+        self.sampled = True
+        self.metrics.update(first_byte_s=None, first_event_s=None,
+                            first_content_s=None, max_body_gap_s=0.0)
 
     def feed(self, chunk, elapsed):
         self.metrics['bytes_received'] += len(chunk)
@@ -84,7 +90,8 @@ class ChatCompletionStream:
             return  # comments / heartbeat
         raw = '\n'.join(self.data)
         self.data = []
-        self.last_event = raw
+        if self.retain_call_output:
+            self.last_event = raw
         self.metrics['events_received'] += 1
         if self.metrics['events_received'] > self.max_events:
             raise PromptStreamError('SSE response exceeds max_stream_events')
@@ -100,7 +107,8 @@ class ChatCompletionStream:
         if not isinstance(event, dict):
             raise PromptStreamError('SSE data must contain a JSON object')
         if 'error' in event:
-            self.provider_error = event
+            if self.retain_call_output:
+                self.provider_error = event
             raise PromptStreamError('Provider returned an error inside HTTP 200 SSE')
         for field in ('id', 'model', 'created', 'system_fingerprint'):
             if field in event:
@@ -155,8 +163,13 @@ class ChatCompletionStream:
         return self.body()
 
     def snapshot(self):
-        return {'transport': 'sse', 'stream': dict(self.metrics), 'stream_complete': self.done and self.finish == 'stop',
-                **({'usage': self.usage} if self.usage is not None else {}), 'partial_response': self.body(),
+        return {'transport': 'sse', 'stream': dict(self.metrics),
+                'stream_complete': self.done and self.finish == 'stop'}
+
+    def failure_details(self):
+        if not self.retain_call_output:
+            return {}
+        return {**({'usage': self.usage} if self.usage is not None else {}), 'partial_response': self.body(),
                 'pending_event': '\n'.join(self.data) + self.buffer,
                 'last_event': self.last_event,
                 **({'provider_error': self.provider_error} if self.provider_error is not None else {})}

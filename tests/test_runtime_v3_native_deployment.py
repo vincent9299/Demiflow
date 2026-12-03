@@ -1,6 +1,5 @@
 """Native host admission reaches the ordinary SDK, scheduler and process Worker."""
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
-from contextlib import nullcontext
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -74,11 +73,6 @@ def _configured_hosts(deployment):
                            batch_rows=1, worker_mode='process', memory_bytes=256 << 20)
 
 
-def _legacy_local_options():
-    return _local_execution(workers=1, partitions=1, batch_rows=1,
-                                worker_mode='process', memory_bytes=256 << 20)
-
-
 def test_native_host_deployment_drives_two_actions_through_one_managed_host(tmp_path, monkeypatch):
     deployment, open_local_carrier, children = _managed_host(tmp_path)
     monkeypatch.setattr(remote_session, '_start_transport', open_local_carrier)
@@ -103,8 +97,13 @@ def test_native_host_deployment_drives_two_actions_through_one_managed_host(tmp_
 
     monkeypatch.setattr(NativeHostEndpoint, 'poll', poll_with_slow_host_reply)
     with native_worker_deployments([deployment]), RunContext.start(
-            deployment.shared_root / 'run', limits=_RUN_LIMITS, worker_host_ref=deployment.reference
-    ) as run, _local_execution(workers=2, partitions=1, worker_mode='process', memory_bytes=256 << 20):
+            deployment.shared_root / 'run', limits=_RUN_LIMITS,
+            execution=ExecutionConfig(worker_host_ref=deployment.reference, workers=2, partitions=1,
+                                      worker_mode='process', memory_bytes=256 << 20)
+    ) as run:
+        host = run.worker_host
+        assert host.control is deployment and host.provider == 'native_remote'
+        assert host.execution_binding == run.execution_binding
         rows = data.range(4).map(
             lambda row: {'id': row['id'] + 3, 'pid': os.getpid()},
         ).take_all(max_rows=4, max_bytes=256 << 10)
@@ -120,17 +119,17 @@ def test_native_host_deployment_drives_two_actions_through_one_managed_host(tmp_
             assert physical.policy.provider == 'native_remote'
             assert all(entry['status'] == 'acked' for entry in run.journal.execution_commits(action_id))
         assert physical.exchanges
+        assert run.worker_host is host
         assert len(children) == 1 and children[0].poll() is None
     assert len(children) == 1 and children[0].poll() is not None
     assert len(delayed) == 1
 
 
 _CRASH_WITH_ORIGINAL_WORKER = r'''
-from contextlib import nullcontext
 import json, os, sys
 from pathlib import Path
 from test_runtime_v3_native_deployment import (
-    _configured_hosts, _legacy_local_options, _managed_host, _first_action, _second_action, _RUN_LIMITS,
+    _configured_hosts, _managed_host, _first_action, _second_action, _RUN_LIMITS,
 )
 from demiflow.execution.action_driver.dataflow import DataflowExecution
 from demiflow.execution.hosts import remote_session
@@ -142,10 +141,7 @@ root, fault, input_style = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 deployment, remote_session._start_transport, _ = _managed_host(root)
 reconcile = NativeWorkerProvider.reconcile_claim
 finish_publication = DataflowExecution._finish_publication
-configured = input_style == 'config'
-settings = ({'execution': _configured_hosts(deployment)} if configured
-            else {'worker_host_ref': deployment.reference})
-local_options = nullcontext() if configured else _legacy_local_options()
+settings = {'execution': _configured_hosts(deployment)}
 
 def stop(scope, allocation):
     (root / 'scope.json').write_text(json.dumps({'scope': scope, 'allocation': allocation}))
@@ -167,7 +163,7 @@ def crash_after_cut(execution, image):
 
 with native_worker_deployments([deployment]), RunContext.start(
         deployment.shared_root / 'run', limits=_RUN_LIMITS, **settings
-) as run, local_options:
+) as run:
     if fault == 'before-first-action':
         os._exit(73)
     assert _first_action() == [{'id': 0}, {'id': 1}]
@@ -180,7 +176,7 @@ raise AssertionError('the Driver did not reach the injected crash window')
 '''
 
 
-def _stop_driver(tmp_path, fault, input_style='legacy'):
+def _stop_driver(tmp_path, fault, input_style='stored'):
     project = Path(__file__).resolve().parents[1]
     child = subprocess.run(
         [sys.executable, '-B', '-c', _CRASH_WITH_ORIGINAL_WORKER, str(tmp_path), fault, input_style],
@@ -199,9 +195,7 @@ def test_original_run_can_resume_before_its_first_native_host_contact(tmp_path, 
     run_id = journal.recovery_identity()['run_id']
     assert not list(deployment.bindings_root.iterdir())
 
-    with native_worker_deployments([deployment]), RunContext.resume(RunRef(str(directory), run_id)) as run, (
-        _local_execution(workers=1, partitions=1, batch_rows=1, worker_mode='process', memory_bytes=256 << 20)
-    ):
+    with native_worker_deployments([deployment]), RunContext.resume(RunRef(str(directory), run_id)) as run:
         assert run.attempt == 2
         assert _first_action() == [{'id': 0}, {'id': 1}]
         published = json.loads((deployment.bindings_root / (run_id + '.json')).read_text())
@@ -211,7 +205,7 @@ def test_original_run_can_resume_before_its_first_native_host_contact(tmp_path, 
 
 
 @pytest.mark.parametrize(('fault', 'input_style'), (
-    ('before-send', 'legacy'), ('birth', 'legacy'), ('confirmed-cut', 'legacy'), ('confirmed-cut', 'config'),
+    ('before-send', 'stored'), ('birth', 'stored'), ('confirmed-cut', 'stored'), ('confirmed-cut', 'config'),
 ))
 def test_driver_exit_reconciles_original_allocation_before_action_recovery(tmp_path, monkeypatch, fault, input_style):
     _stop_driver(tmp_path, fault, input_style)
@@ -234,14 +228,14 @@ def test_driver_exit_reconciles_original_allocation_before_action_recovery(tmp_p
         stored = journal.recovery_identity()
         assert stored['worker_host_ref'] == stored['execution']['worker_host_ref'] == deployment.reference
         assert stored['native_host_admission'] == 'journal-origin-v1'
-        with pytest.raises(RecoveryContractError, match='configuration and Worker deployment differ'):
-            RunContext.resume(reference, execution=execution, worker_host_ref='other-host-v1')
+        with pytest.raises(RecoveryContractError, match='Worker deployment changed'):
+            with RunContext.resume(reference, execution=replace(execution, worker_host_ref='other-host-v1')):
+                pytest.fail('changed deployment was admitted')
         assert journal.execution_status()['attempt'] == 1
-        settings = {'execution': execution, 'worker_host_ref': deployment.reference}
+        settings = {'execution': execution}
 
     def resume():
-        local_options = nullcontext() if input_style == 'config' else _legacy_local_options()
-        with native_worker_deployments([deployment]), RunContext.resume(reference, **settings) as run, local_options:
+        with native_worker_deployments([deployment]), RunContext.resume(reference, **settings) as run:
             assert run.attempt == 2
             assert RunResourceState(run.journal).cleanup_complete(worker['scope'])
             assert len(children) == 1 and children[0].poll() is not None
@@ -271,16 +265,19 @@ def test_unconfirmed_host_closure_cannot_mark_a_run_succeeded(tmp_path, monkeypa
 
     monkeypatch.setattr(remote_session.HostSession, 'finish_attempt', reject_closure)
     with pytest.raises(DataflowError, match='host closure is unconfirmed'), native_worker_deployments([deployment]), (
-        RunContext.start(deployment.shared_root / 'run', limits=_RUN_LIMITS, worker_host_ref=deployment.reference)
-    ) as run, _local_execution(workers=1, partitions=1, worker_mode='process', memory_bytes=256 << 20):
+        RunContext.start(deployment.shared_root / 'run', limits=_RUN_LIMITS,
+                         execution=_configured_hosts(deployment))
+    ) as run:
         assert _first_action() == [{'id': 0}, {'id': 1}]
-    assert run.journal.execution_status()['status'] == 'failed'
+    assert run.journal.execution_status()['status'] != 'succeeded'
+    from demiflow.execution.journal.run_reader import read_maintenance_owner
+    assert run._lease is None and read_maintenance_owner(run.journal, run.fence)
     assert len(children) == 1 and children[0].poll() is not None
 
 
 def test_unknown_native_deployment_ref_is_refused_before_run_initialization(tmp_path):
     run = tmp_path / 'run'
     with pytest.raises(DataflowError, match='Worker deployment is unavailable'), RunContext.start(
-            run, worker_host_ref='missing-v1'):
+            run, execution=ExecutionConfig(worker_host_ref='missing-v1')):
         pytest.fail('run accepted an unknown deployment')
     assert not (run / 'run.sqlite').exists()

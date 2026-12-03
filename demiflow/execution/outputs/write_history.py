@@ -1,0 +1,328 @@
+"""Read-only output projections over the original selected journal records.
+
+The journal owns record selection and fences. This module alone understands
+native target and receipt grammars; these helpers never publish or recover a write.
+"""
+from collections.abc import Mapping
+
+from demiflow.execution.contracts.errors import PublicationMismatch
+from demiflow.execution.contracts.record_codec import _json_shape
+
+
+def write_history_target(declaration, *, bounds):
+    """Project the original native location, or None for an opaque custom target."""
+    _json_shape(declaration, bounds.max_state_bytes)
+    if not isinstance(declaration, Mapping):
+        raise PublicationMismatch('Write history has no original declaration')
+    target = declaration.get('sink') if declaration.get('kind') == 'write_table' else declaration.get('target')
+    if isinstance(target, Mapping) and target.get('type') == 'demiflow.lance.model.LanceWriteSpec':
+        from .lance_sink import spec_from_identity
+        spec = spec_from_identity(target)
+        return dict(uri=spec.uri, mode=spec.mode, request_hash=spec.content_hash,
+                    expected_version=spec.expected_version)
+    if isinstance(target, Mapping) and set(target) == {'format', 'path', 'options'}:
+        return dict(uri=target['path'], mode=declaration.get('write_options', {}).get('mode'),
+                    request_hash=None, expected_version=None)
+    return None
+
+
+def create_absence_history_binding(run_id, action_id, declaration, intent, *, recorded=None):
+    """Validate original create-absence history without inspecting a target.
+
+    Only the original ``write_table`` action has the six-field absence marker.
+    Current graph scopes use their own target binding and prepared F facts; an
+    old absence marker cannot grant them a publication or a new attempt intent.
+    ``recorded`` is independently checked against its original declaration,
+    even when the selected current attempt has no eligible intent.
+    """
+    from demiflow.execution.contracts.recovery_contract import document, identifier, RecoveryContractError
+    from demiflow.errors import DemiflowError
+    from .lance_sink import create_target_absent_binding, spec_from_identity
+    identifier(run_id)
+    identifier(action_id)
+    for value in (declaration, intent, recorded):
+        if value is not None:
+            document(value)
+    result = create_target_absent_binding(run_id, action_id, declaration, intent)
+    if recorded is not None:
+        if (type(recorded) is not dict or type(declaration) is not dict
+                or declaration.get('kind') != 'write_table'):
+            raise PublicationMismatch('Create absence has no original native action')
+        try:
+            spec = spec_from_identity(declaration['sink'])
+            expected = create_target_absent_binding(run_id, action_id, declaration,
+                dict(kind='write_table', spec=spec.to_dict(),
+                     request_hash=recorded.get('request_hash'), operation_id=recorded.get('operation_id')))
+        except (KeyError, TypeError, ValueError, RecoveryContractError, DemiflowError) as error:
+            raise PublicationMismatch('Create absence lost its original native declaration') from error
+        if expected is None or recorded != expected:
+            raise PublicationMismatch('Create absence binding differs from original action')
+    return result
+
+
+def _inspect_scoped_history(action, prepared, *, sink_ids, store, bounds, make_context, parent_action_id):
+    from demiflow.execution.contracts.dataflow import thaw_json
+    from demiflow.execution.contracts.recovery_contract import identity, validate_receipt, document
+    from demiflow.execution.journal.dataflow_stage_facts import stream_scope
+    from .material_roots import write_material_roots
+    from .object_sink import is_object_write_preparation, object_rows_for_write_scope
+    from demiflow.execution.pipeline.run_context import RunAction
+
+    declaration = thaw_json(action.declaration)
+    if (parent_action_id is None or parent_action_id == action.action_id
+            or stream_scope(action.context.journal, parent_action_id, action.action_id) != declaration):
+        raise PublicationMismatch('Write inspection lacks its original parent scope')
+    parent = action.context.journal.execution_action(parent_action_id)
+    if parent is None:
+        raise PublicationMismatch('Write inspection lost its original parent action')
+    context = make_context()
+    fact = action.context.journal.execution_commit(context.commit_id)
+    ids = tuple(sink_ids)
+    if (len(ids) != 1 or set(prepared) != set(ids)
+            or context.run_id != action.context.ref.run_id or context.action_id != action.action_id
+            or fact is None or fact['action_id'] != action.action_id or fact['sequence'] != 1
+            or context.commit_id != identity([context.run_id, action.action_id, 1])
+            or tuple(fact['intent']['sinks']) != ids or fact['prepared'] is None
+            or fact['prepared']['sinks'] != prepared):
+        raise PublicationMismatch('Write inspection differs from its original prepared commit')
+    sink_id, = ids
+    original = prepared[sink_id]
+    recorded = fact['receipts'].get(sink_id)
+    if recorded is not None:
+        _json_shape(recorded, bounds.max_state_bytes)
+        validate_receipt(recorded, context, sink_id)
+    # This validates only closed material slots; it never opens input bodies,
+    # adopts caller dictionaries as roots, or reacquires retired ACKed inputs.
+    write_material_roots(declaration=declaration, prepared=original, receipt=recorded, bounds=bounds)
+    row_prepared = original['rows'] if is_object_write_preparation(original) else original
+    if declaration['schema'] == 'demiflow.stream_lance.v3':
+        from .lance_sink import _BatchSink
+        sink = _BatchSink(action, declaration)
+    elif declaration.get('request', {}).get('scope') == 'batch':
+        from .lance_sink import _BatchSink
+        if declaration.get('sink_id') != sink_id:
+            raise PublicationMismatch('Write inspection changed its original participant')
+        sink = _BatchSink(action, declaration, store=store, bounds=bounds, parent_action_id=parent_action_id)
+    elif declaration.get('request', {}).get('scope') == 'whole':
+        target, options = declaration['target'], declaration['options']
+        if row_prepared.get('schema') == 'demiflow.empty-write-selection.v1':
+            from .write_projection import NoEffectSink
+            if options['mode'] in {'create', 'overwrite'}:
+                raise PublicationMismatch('Empty selection cannot replace original target creation')
+            sink = NoEffectSink(action, sink_id)
+        elif target.get('type') == 'demiflow.lance.model.LanceWriteSpec':
+            from .lance_sink import LanceSink, spec_from_identity
+            from .sinks import _check_target_options
+            spec = spec_from_identity(target)
+            _check_target_options(spec, options)
+            sink = LanceSink(action, spec)
+        elif set(target) == {'format', 'path', 'options'}:
+            from .file_sink import PreparedFileInspection
+            if options.get('mode') not in {'create', 'overwrite'} or options.get('commit_scope') != 'whole':
+                raise PublicationMismatch('File inspection differs from its original publication options')
+            sink = PreparedFileInspection(target, check_stop=getattr(action.context, 'check_stop', None))
+        else:
+            # No import or reconstruction of opaque business target factories.
+            # An original callback ACK remains inspectable from its closed
+            # prepared identity and result without querying its external effect.
+            expected = dict(schema='demiflow.callback-write.v1', run_id=context.run_id,
+                action_id=context.action_id, commit_id=context.commit_id, sink_id=sink_id,
+                target=target, scope=declaration)
+            if row_prepared != expected:
+                return None
+            if recorded is None:
+                from demiflow.execution.contracts.recovery_contract import UnresolvedCommit
+                raise UnresolvedCommit('Callback history has no original recorded publication')
+            write_history_summary(declaration=declaration, receipt=recorded, bounds=bounds)
+            # A read-only participant, not a reconstructed business target or
+            # a durable publication implementation. The object envelope below
+            # must still independently prove its original object receipts.
+            class RecordedCallbackInspection:
+                def inspect(self, value, current):
+                    if value != expected or current != context:
+                        raise PublicationMismatch('Callback inspection changed its original preparation')
+                    return recorded
+            sink = RecordedCallbackInspection()
+            sink.sink_id = sink_id
+    else:
+        raise PublicationMismatch('Write inspection has an unknown original scope')
+    native = sink
+    parent = RunAction(action.context, parent_action_id, parent['declaration'])
+    try:
+        sink = object_rows_for_write_scope(parent, action, sink, prepared=original, status=fact['status'])
+        check = getattr(action.context, 'check_stop', lambda: None)
+        check()
+        if recorded is not None and hasattr(sink, 'inspect_recorded'):
+            result = sink.inspect_recorded(original, context, recorded)
+            if sink is not native:
+                # The object wrapper authenticates original object custody.
+                # Its generic recorded-receipt path is not a physical target
+                # inspection for every native rows participant.
+                inspect_recorded = getattr(native, 'inspect_recorded', None)
+                checked = (inspect_recorded(row_prepared, context, recorded)
+                           if inspect_recorded is not None else native.inspect(row_prepared, context))
+                if checked != result:
+                    raise PublicationMismatch('Object write differs from its original native target')
+        else:
+            result = sink.inspect(original, context)
+        if result is not None:
+            validate_receipt(result, context, sink_id)
+            if recorded is not None and document(result) != document(recorded):
+                raise PublicationMismatch('Native inspection differs from its original recorded receipt')
+        check()
+        return result
+    finally:
+        close = getattr(native, 'close', None)
+        if close is not None:
+            import sys
+            original_error = sys.exception()
+            try:
+                close()
+            except BaseException as error:
+                if original_error is None:
+                    raise
+                original_error.add_note('Original history inspection close failed: ' + str(error))
+
+
+def inspect_write_history(action, prepared, *, sink_ids, store, bounds, make_context, parent_action_id=None):
+    """Inspect one original preparation without importing a user sink factory.
+
+    prepared is the original enclosing prepared.sinks mapping. A return value is
+    original native receipt data for legacy actions and a full receipt for
+    original scoped writes. ``parent_action_id`` is required for those scopes
+    and must be selected from the original journal. None is inconclusive
+    evidence, never permission to repeat the write.
+    """
+    _json_shape(action.declaration, bounds.max_state_bytes)
+    _json_shape(prepared, bounds.max_state_bytes)
+    if action.declaration.get('schema') in {'demiflow.write.v1', 'demiflow.stream_lance.v3'}:
+        return _inspect_scoped_history(action, prepared, sink_ids=sink_ids, store=store,
+            bounds=bounds, make_context=make_context, parent_action_id=parent_action_id)
+    if tuple(sink_ids) == ('write_lance',) and set(prepared) == {'write_lance'}:
+        from .sinks import inspect_native_publication
+        return inspect_native_publication(action, prepared['write_lance'], store=store,
+                                          bounds=bounds, make_context=make_context)
+    if tuple(sink_ids) == ('lance',) and set(prepared) == {'lance'}:
+        from .lance_sink import inspect_prepared_write, spec_from_identity
+        spec = spec_from_identity(action.declaration['sink'])
+        original = prepared['lance']
+        receipt = inspect_prepared_write(action, spec, original, make_context=make_context)
+        if receipt is None:
+            return None
+        composite = isinstance(original, Mapping) and {'objects', 'rows'} <= set(original)
+        return receipt['data']['rows'] if composite else receipt['data']
+    return None
+
+
+def verify_write_history_receipt(receipt, declaration, intent, *, expected_uri,
+                                 require_current_head, deadline, metadata_reader, check_deadline):
+    """Verify the original fixed target; return its exact neutral metadata facts."""
+    from demiflow.lance.model import LanceWriteReceipt
+    from .lance_sink import verify_target_write_receipt
+    parsed = LanceWriteReceipt.from_dict(receipt)
+    return verify_target_write_receipt(parsed, declaration, intent, expected_uri=expected_uri,
+        require_current_head=require_current_head, deadline=deadline,
+        metadata_reader=metadata_reader, check_deadline=check_deadline)
+
+
+def write_history_summary(*, declaration, receipt, bounds):
+    """Project a selected original receipt; never inspect, publish or grant ACK.
+
+    The journal authenticates the original scope/commit/sink and its status
+    before calling. Rows count this scope's effect, never the table's total or
+    a carried previous receipt. References remain immutable target facts.
+    """
+    from demiflow.execution.contracts.dataflow import thaw_json
+    from demiflow.execution.contracts.recovery_contract import identifier
+    from demiflow.execution.contracts.write_material import MATERIAL_SCHEMA, material_reference
+    from demiflow.lance.model import LanceWriteReceipt
+    from demiflow.data.datasink import WriteResult, validate_write_result
+
+    if receipt is None:
+        return None
+    for value in (declaration, receipt):
+        _json_shape(value, bounds.max_state_bytes)
+    value = thaw_json(receipt)
+    if (not isinstance(declaration, Mapping) or type(value) is not dict
+            or set(value) != {'commit_id', 'sink_id', 'status', 'data'}
+            or value['status'] != 'committed'):
+        raise PublicationMismatch('Write history requires an original closed committed receipt')
+    identifier(value['commit_id'])
+    identifier(value['sink_id'])
+    target = declaration.get('target', declaration.get('spec', declaration.get('sink')))
+    connector = ('lance' if isinstance(target, Mapping) and
+                 target.get('type') == 'demiflow.lance.model.LanceWriteSpec' else
+                 'file' if isinstance(target, Mapping) and set(target) == {'format', 'path', 'options'} else
+                 'document_library' if isinstance(target, Mapping) and
+                 target.get('schema') == 'demiflow.document-library-target.v1' else 'callback')
+
+    def reference(item):
+        if item is None:
+            return None
+        if type(item) is dict and item.get('schema') == MATERIAL_SCHEMA:
+            material_reference(item)
+            return item
+        if (type(item) is dict and set(item) == {'uri', 'version'} and type(item['uri']) is str
+                and type(item['version']) is int and item['version'] > 0):
+            return item
+        raise PublicationMismatch('Write history reference has an unknown original shape')
+
+    def body(item, depth=0):
+        if type(item) is not dict or depth > bounds.max_depth:
+            raise PublicationMismatch('Write history body has an unknown original shape')
+        if set(item) in ({'native', 'reference', 'request_key', 'no_effect'},
+                         {'native', 'reference', 'request_key'}):
+            legacy = 'no_effect' not in item
+            if legacy and declaration.get('schema') != 'demiflow.stream_lance.v3':
+                raise PublicationMismatch('Historical write wrapper belongs to another original scope')
+            for key in ('request_key', 'no_effect'):
+                if key in item and item[key] != declaration.get(key):
+                    raise PublicationMismatch('Write history changed its original scope facts')
+            held, effect = reference(item['reference']), item.get('no_effect')
+            native = item['native']
+            if effect is not None and (type(effect) is not dict or set(effect) != {
+                    'reason', 'previous_scope_key', 'previous_commit_id', 'previous_sink_id'}
+                    or effect['reason'] not in {'finish', 'empty_selection'}):
+                raise PublicationMismatch('Batch history has an unknown no-effect shape')
+            if native is None:
+                if (not legacy and effect is None or legacy and declaration.get('spec') is not None
+                        or held != declaration.get('reference')):
+                    raise PublicationMismatch('Write history lost its original native receipt')
+                return 0, held, effect
+            if legacy:
+                rows, current, _ = body(native, depth + 1)
+            else:
+                if (type(native) is not dict or set(native) != {'commit_id', 'sink_id', 'status', 'data'}
+                        or native['status'] != 'committed'):
+                    raise PublicationMismatch('Write history native receipt has an invalid closed shape')
+                rows, current, _ = body(native['data'], depth + 1)
+            return (0 if effect is not None else rows), held if effect is not None else current, effect
+        if set(item) == {'no_effect', 'reference'}:
+            if item['no_effect'] != {'reason': 'empty_selection'} or item['reference'] is not None:
+                raise PublicationMismatch('Whole write no-effect receipt has an unknown original shape')
+            return 0, None, item['no_effect']
+        if 'rows' in item and 'objects' in item:
+            return body(item['rows'], depth + 1)
+        if item.get('schema') == MATERIAL_SCHEMA:
+            material_reference(item)
+            return item['rows'], item, None
+        if str(item.get('schema_version', '')).startswith('demiflow_lance_write_receipt_v'):
+            parsed = LanceWriteReceipt.from_dict(item)
+            if parsed.status != 'committed':
+                raise PublicationMismatch('Native history has no committed target version')
+            return parsed.written_rows, dict(uri=parsed.uri, version=parsed.committed_version), (
+                {'reason': 'native_no_effect'} if parsed.effect == 'none' else None)
+        if set(item) == {'path', 'format', 'rows', 'bytes', 'sha256'}:
+            if type(item['rows']) is not int or not 0 <= item['rows'] <= 2**63 - 1:
+                raise PublicationMismatch('File history has an invalid original row count')
+            return item['rows'], None, None
+        if set(item) == {'written_rows', 'failed_rows', 'blocks_written', 'target', 'metadata'}:
+            result = WriteResult(**item)
+            validate_write_result(result)
+            if result.failed_rows:
+                raise PublicationMismatch('Write history includes unsuccessful rows')
+            return result.written_rows, None, None
+        raise PublicationMismatch('Write history needs a registered native receipt grammar')
+
+    rows, ref, no_effect = body(value['data'])
+    return dict(status=value['status'], rows=rows, reference=ref, connector=connector, no_effect=no_effect)

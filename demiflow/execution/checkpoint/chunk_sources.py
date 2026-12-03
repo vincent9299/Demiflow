@@ -30,7 +30,9 @@ def select(coordinator, works, frontiers):
             _fail('source lacks its unique sealed domain')
         domain, = domains
         frontier, original = frontiers.get(domain), image.chunk_frontiers[domain]
-        if (frontier is None or frontier.source_cursors != original.source_cursors
+        def own_cursors(value):
+            return tuple(cursor for cursor in value.source_cursors if cursor.split_id in work.source_split_ids)
+        if (frontier is None or own_cursors(frontier) != own_cursors(original)
                 or frontier.released_position < original.released_position
                 or frontier.released_position > (original.next_split_ordinal, original.next_chunk_ordinal)
                 or value.completion_ref is not None or value.local_boundary_ref is None

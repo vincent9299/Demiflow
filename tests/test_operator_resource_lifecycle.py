@@ -50,7 +50,7 @@ def test_resources_start_before_actor_and_exit_after_actor_on_same_loop(failure)
             loops.append(asyncio.get_running_loop())
             assert not resources.task.done()
             events.append('actor-close')
-            if failure == 'actor-close':
+            if failure == 'actor-close' and events.count('actor-close') == 1:
                 raise ValueError(failure)
 
         async def __call__(self, row):
@@ -70,6 +70,8 @@ def test_resources_start_before_actor_and_exit_after_actor_on_same_loop(failure)
     if failure == 'actor-close':
         with pytest.raises(ValueError, match=failure):
             instance.close()
+        assert thread.is_alive() and not instance._closed and not instance.loop.is_closed()
+        assert not resources.task.done() and 'resource-close' not in events
     else:
         instance.close()
     instance.close()

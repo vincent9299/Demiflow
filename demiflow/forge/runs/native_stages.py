@@ -7,9 +7,9 @@ from demiflow.execution.host.inspection import (
 
 
 def admit_prepared(target, journal, manifest, output):
-    from .manager import _report
+    from .manager import _execution_facts
     try:
-        return admit_prepared_stage(journal, target, parents=_report(target, manifest)['actions'],
+        return admit_prepared_stage(journal, target, parents=_execution_facts(target, manifest)['actions'],
             report_node_id=output['action_id'], uri=output['uri'], schema_identity=output['schema_identity'],
             report_digest=manifest['report_digest'])
     except PreparedPublicationUnresolved as exc:

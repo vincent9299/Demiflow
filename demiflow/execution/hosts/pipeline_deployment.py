@@ -172,12 +172,61 @@ def resolve_pipeline_worker(reference):
 
 
 def resolve_run_worker(reference):
-    """Project an admitted Pipeline binding or the original native SDK binding."""
+    """Return the original installed object, preserving version and namespace."""
     binding = _BINDINGS.get()
     if binding is not None and binding.reference == reference:
-        return binding.provider, binding.native
+        return binding
+    if reference is None:
+        return resolve_pipeline_worker(None)
+    identifier(reference)
     from .native_deployment import resolve_native_deployment
-    return 'native_remote', resolve_native_deployment(reference)
+    return resolve_native_deployment(reference)
+
+
+class _AdmittedWorkerHost:
+    def __init__(self, execution_binding, deployment_ref, provider_hint):
+        if provider_hint not in (None, 'local', 'ray_core', 'native_remote'):
+            raise DataflowError('INVALID_CONTRACT', 'Unsupported Worker host intent')
+        self.execution_binding, self.deployment_ref = execution_binding, deployment_ref
+        self.provider_hint = provider_hint
+        self._entered = False
+        self._connection_scope = None
+        self.reference = None
+
+    def __enter__(self):
+        from demiflow.execution.contracts.dataflow import WorkerHostRef
+        from .ray_connection import connect_ray_core, observe_ray_connection
+        if self._entered:
+            raise DataflowError('FENCED', 'Original Worker host context cannot be entered twice')
+        self._entered = True
+        if self.deployment_ref is None and self.provider_hint == 'ray_core':
+            control = observe_ray_connection()
+            provider = 'ray_core'
+        else:
+            deployment = resolve_run_worker(self.deployment_ref)
+            provider = ('native_remote' if type(deployment) is NativeWorkerDeployment else deployment.provider)
+            if self.provider_hint is not None and self.provider_hint != provider:
+                raise DataflowError('FENCED', 'Worker intent differs from the installed deployment')
+            control = deployment
+            if provider == 'ray_core':
+                self._connection_scope = connect_ray_core(namespace=deployment.namespace, deployment=deployment)
+                control = self._connection_scope.__enter__()
+        self.reference = WorkerHostRef(provider, self.deployment_ref, self.execution_binding, control)
+        return self.reference
+
+    def __exit__(self, exc_type, exc, traceback):
+        if self._connection_scope is not None:
+            return self._connection_scope.__exit__(exc_type, exc, traceback)
+        return False
+
+
+def admitted_worker_host(*, execution_binding, deployment_ref, provider_hint=None):
+    """Return the original explicit host owner; GC never retires its Core job.
+
+    01 holds this context separately through quarantine and unknown cleanup.
+    Only after physical owners and material GC settle does 01 call normal exit.
+    """
+    return _AdmittedWorkerHost(execution_binding, deployment_ref, provider_hint)
 
 
 def admitted_pipeline_worker(request):

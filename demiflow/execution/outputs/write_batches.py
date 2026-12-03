@@ -48,6 +48,8 @@ class GraphWriteBatches:
         self.service, self.node, self.stage, self.edge = service, node, stage, edge
         self.run, self.action = service.run, service.action
         self.store, self.bounds = service.store, service.bounds_for(node)
+        from .write_operator import sealed_write_options
+        self.options = sealed_write_options(thaw_json(node.kernel.configuration))
         self.producer_eoi = set()
         self.material = None
         if node.kernel.configuration['target_kind'] == 'material_batch':
@@ -208,11 +210,8 @@ class GraphWriteBatches:
         from demiflow.execution.pipeline.run_context import RunAction
 
         scope = RunAction(self.run, scope_id, declaration)
-        if self.material is not None:
-            from .material_batches import MaterialBatchSink
-            return scope, MaterialBatchSink(scope, declaration, store=self.store, bounds=self.bounds,
-                                             parent_action_id=self.action.action_id)
-        return scope, _BatchSink(scope, declaration)
+        return scope, _BatchSink(scope, declaration, store=self.store, bounds=self.bounds,
+                                parent_action_id=self.action.action_id)
 
     def request(self, command, body, ref):
         from .sinks import publication_blocks
@@ -235,8 +234,7 @@ class GraphWriteBatches:
             effective = spec or self.target
             declaration = dict(schema=body['schema'], node_id=sink_id, sink_id=sink_id, request=body,
                 request_key=command.request_key, target=(self.material.declaration if self.material else describe(effective)),
-                write_options=(self.material.options if self.material else
-                               dict(mode=effective.mode, commit_scope='batch', request_policy=None)),
+                write_options=self.options,
                 reference=reference, previous_scope=previous, no_effect=no_effect, batch=batch)
             self.run.journal.bind_commit_scope(self.run.fence, operation, self.action.action_id, declaration)
         else:
@@ -306,7 +304,7 @@ class GraphWriteBatches:
                         blocks.close()
         finally:
             if self.material is not None:
-                sink.close()
+                self.service._close_sink(sink)
         if fact['status'] != 'acked':
             raise UnresolvedCommit('Original batch write has no ACKed scope')
         if batch['finish'] and self.material is None and self.service.confirm_output is not None:
@@ -359,8 +357,7 @@ class GraphWriteBatches:
             elif has_native:
                 target = self._next_target(version)
             if (declaration['target'] != describe(target) or declaration['no_effect'] != no_effect
-                    or declaration['reference'] != reference or declaration['write_options'] !=
-                    dict(mode=target.mode, commit_scope='batch', request_policy=None)):
+                    or declaration['reference'] != reference or declaration['write_options'] != self.options):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Completed batch target differs from its sealed CAS chain')
         if not batch['finish']:
             if replay_material:
@@ -387,6 +384,9 @@ class GraphWriteBatches:
             raise DataflowError('UNKNOWN_EFFECT', 'Cannot establish original confirmed batch write') from exc
         except (OSError, ValueError, RecoveryContractError) as exc:
             raise DataflowError('CORRUPT_ARTIFACT', 'Confirmed batch write receipt differs') from exc
+        finally:
+            if self.material is not None:
+                self.service._close_sink(sink)
         native = verified['receipts'][occurrence]['data']['native']
         if no_effect is None:
             selected_rows = batch['rows'] if batch.get('selected') is None else len(batch['selected'])
@@ -406,6 +406,37 @@ class GraphWriteBatches:
             raise DataflowError('CORRUPT_ARTIFACT', 'No-effect scope changed the original publication chain')
         return scope, fact['commit_id'], version, has_native
 
+    def preflight_recovery(self):
+        """Reconcile prepared F scopes without treating the E frontier as zero."""
+        from contextlib import closing
+        from .write_operator import WRITE_SCHEMA
+        from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
+        from demiflow.execution.journal.dataflow_stage_facts import stream_scopes
+
+        partition, = self.stage.partitions
+        work = compute_whole_work_id(self.action.action_id, self.service.execution._physical.plan_revision,
+                                     self.stage.stage_id, partition)
+        previous = None
+        expected = 0
+        finished = pending = False
+        with closing(stream_scopes(self.run.journal, self.run.fence, self.action.action_id,
+                self.node.occurrence_id, max_commits=self.run.limits['max_commits'],
+                max_control_bytes=self.bounds.max_control_bytes, schema=WRITE_SCHEMA,
+                readonly=True)) as entries:
+            for scope, declaration in entries:
+                self.run.check_stop()
+                body = declaration['request']
+                if (finished or pending or body['scope'] != 'batch'
+                        or type(body['ordinal']) is not int or body['ordinal'] != expected):
+                    raise DataflowError('INCOMPATIBLE_HISTORY', 'Original write preflight lacks an ordered prefix')
+                fact = self.run.journal.latest_execution_commit(scope)
+                unresolved = fact is not None and fact['prepared'] is not None and fact['status'] != 'acked'
+                previous = self._verify_finished_scope(scope, declaration, fact, work_id=work,
+                    partition=partition, previous=previous, recover=True, replay_material=unresolved)
+                pending = previous[1] is None
+                finished = declaration['batch']['finish']
+                expected += 1
+
     def verify_recovery(self, image):
         """Reconcile original writes without advancing the parent recovery cut.
 
@@ -416,7 +447,7 @@ class GraphWriteBatches:
         from .write_operator import WRITE_SCHEMA
         from demiflow.execution.checkpoint.commit import CommitCoordinator
         from demiflow.execution.contracts import state_codec
-        from demiflow.execution.contracts.dataflow import RECOVERY_IMAGE_SCHEMA
+        from demiflow.execution.contracts.dataflow import RECOVERY_IMAGE_SCHEMA, RECOVERY_IMAGE_SCHEMA_V7
         from demiflow.execution.contracts.dataflow_codec import compute_participant_id, compute_whole_work_id
         from demiflow.execution.journal.dataflow_stage_facts import stream_scopes
         from demiflow.execution.storage.streams import read_kernel_image
@@ -430,7 +461,8 @@ class GraphWriteBatches:
                                         self.stage.stage_id, partition)
         completion = image.completed_work.get(work_id) if image is not None else None
         if completion is not None and (
-                image.schema != RECOVERY_IMAGE_SCHEMA or not self.service.execution._checkpoint.is_latest_image(image)
+                image.schema not in (RECOVERY_IMAGE_SCHEMA, RECOVERY_IMAGE_SCHEMA_V7)
+                or not self.service.execution._checkpoint.is_latest_image(image)
                 or not any(c.participant_id == participant and c.work_id == work_id
                            and c.completion_ref == completion for c in image.contributions)):
             raise DataflowError('CORRUPT_ARTIFACT', 'Completed write lacks its original ACKed work proof')

@@ -58,7 +58,7 @@ class JobAllocation:
         if not observe_only:
             self.manager.reconcile_once(self.run.fence, deadline, 1)
         status = self.manager.state.read_allocation(self.scope_id, self.key)
-        return observe_job_phase(self.manager.provider, self.scope_id, self.key, status)
+        return observe_job_phase(self.manager.provider, self.scope_id, self.key, status, deadline=deadline)
 
     def retire(self, *, cancelled, timeout_ms):
         scope = self.manager.state.scope(self.scope_id)

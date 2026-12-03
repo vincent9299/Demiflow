@@ -81,8 +81,14 @@ def test_fixed_typed_lance_join_admits_keys_when_right_payload_exceeds_index(tmp
         assert left[0].type == right[0].type == pa.int32()
         result = original(left, right, **kwargs)
         assert result is not None
-        selections.append(len(result[0]))
-        return result
+        pairs, peak = result
+        def counted():
+            count = 0
+            for pair in pairs:
+                count += 1
+                yield pair
+            selections.append(count)
+        return counted(), peak
     monkeypatch.setattr(typed_join, 'typed_join_positions', select)
     with RunContext.start(tmp_path/'run', limits={'memory_bytes':1<<30,'max_row_bytes':8192,'max_batch_bytes':65536}), \
             _local_execution(workers=1, partitions=1, worker_mode='thread', memory_bytes=1<<30):
@@ -252,7 +258,7 @@ def test_csv_shared_batch_cursor_and_projection_keep_authenticated_occurrences(t
         ArrowBatchCache(store, bounds).row(replace(projected, schema_ref=tail[0].schema_ref))
 
 
-def test_typed_join_output_bound_falls_back_on_the_same_finite_inputs(tmp_path, monkeypatch):
+def test_typed_join_key_workspace_bound_falls_back_on_the_same_finite_inputs(tmp_path, monkeypatch):
     opened = []
     original = pacsv.open_csv
     selections = []
@@ -273,9 +279,12 @@ def test_typed_join_output_bound_falls_back_on_the_same_finite_inputs(tmp_path, 
     monkeypatch.setattr(typed_join, 'typed_join_positions', constrained)
     with RunContext.start(tmp_path/'run', limits={'memory_bytes':1<<30}), _local_execution(
             workers=1, partitions=1, worker_mode='thread', memory_bytes=1<<30):
-        left = csv_table(tmp_path/'left.csv', ['k'], [('left'+str(i),) for i in range(300)])
-        right = csv_table(tmp_path/'right.csv', ['k'], [('right'+str(i),) for i in range(300)])
-        assert left.join(right, on='k').take_all(max_rows=1_000_000, max_bytes=1024**3) == []
+        left = csv_table(tmp_path/'left.csv', ['k', 'v'], [('x', 'a'), ('x', 'b'), ('z', 'c')])
+        right = csv_table(tmp_path/'right.csv', ['k', 'r'], [('x', '1'), ('x', '2')])
+        assert left.join(right, on='k', how='left').take_all(max_rows=1_000_000, max_bytes=1024**3) == [
+            {'k': 'x', 'v': 'a', 'r': '1'}, {'k': 'x', 'v': 'a', 'r': '2'},
+            {'k': 'x', 'v': 'b', 'r': '1'}, {'k': 'x', 'v': 'b', 'r': '2'},
+            {'k': 'z', 'v': 'c'}]
     assert len(opened) == 2
     assert selections == [None]
 
@@ -300,3 +309,49 @@ def test_typed_join_failure_is_not_retried_through_a_second_algorithm(tmp_path, 
                 assert not run.journal.execution_commits('action-1')
                 raise
     assert calls == ['inner']
+
+
+@pytest.mark.parametrize('how', ['inner', 'left', 'semi', 'anti'])
+@pytest.mark.parametrize('dtype,left_keys,right_keys,matches', [
+    (pa.float64(), [float('nan'), -0.0, 0.0, None],
+     [0.0, -float('nan'), -0.0, None], {0: [1], 1: [2], 2: [0]}),
+    (pa.list_(pa.int64()), [[None], [], None, [0, None], [0]],
+     [[0], None, [None], [0, None], []], {0: [2], 1: [4], 3: [3], 4: [0]}),
+    (pa.struct([('b', pa.int64()), ('a', pa.string())]),
+     [{'b': None, 'a': 'é'}, None, {'a': None, 'b': None}],
+     [None, {'b': None, 'a': None}, {'a': 'é', 'b': None}], {0: [2], 2: [1]}),
+])
+def test_unproven_typed_keys_keep_complete_canonical_fallback(
+        tmp_path, monkeypatch, how, dtype, left_keys, right_keys, matches):
+    import lance
+    for name, keys in [('left', left_keys), ('right', right_keys)]:
+        lance.write_dataset(pa.table({'k': pa.array(keys, type=dtype),
+            name: list(range(len(keys)))}), str(tmp_path/name))
+    original = typed_join.typed_join_positions
+    def select(left, right, **kwargs):
+        result = original(left, right, **kwargs)
+        assert result is None
+        return result
+    monkeypatch.setattr(typed_join, 'typed_join_positions', select)
+    with RunContext.start(tmp_path/'run', limits={'memory_bytes': 1 << 30,
+            'max_row_bytes': 8192, 'max_batch_bytes': 65536}), _local_execution(
+            workers=1, partitions=1, worker_mode='thread', memory_bytes=1 << 30):
+        rows = data.read_lance(str(tmp_path/'left'), version=1).join(
+            data.read_lance(str(tmp_path/'right'), version=1), on='k', how=how
+        ).take_all(max_rows=100, max_bytes=65536)
+    expected = []
+    for index in range(len(left_keys)):
+        right = matches.get(index, [])
+        if how in ('inner', 'left'):
+            expected.extend((index, member) for member in right)
+            if how == 'left' and not right:
+                expected.append((index, None))
+        elif bool(right) == (how == 'semi'):
+            expected.append((index, None))
+    assert [(row['left'], row.get('right')) for row in rows] == expected
+    # Full left business values survive the fallback, including nested nulls,
+    # signed zeros and NaNs (whose direct Python equality is not reflexive).
+    import json
+    assert [json.dumps(row['k'], sort_keys=True) for row in rows] == [
+        json.dumps(pa.scalar(left_keys[index], type=dtype).as_py(), sort_keys=True)
+        for index, _ in expected]

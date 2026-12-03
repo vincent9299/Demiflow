@@ -13,6 +13,9 @@ class _NoSample:
     def status(self, code):
         pass
 
+    def bind_stream(self, response):
+        pass
+
     def __exit__(self, *exc):
         return False
 
@@ -21,8 +24,8 @@ _NONE = _NoSample()
 
 
 class _RequestSample:
-    def __init__(self, observe):
-        self.observe = observe
+    def __init__(self, observe, elapsed):
+        self.observe, self.elapsed = observe, elapsed
         self.started = time.monotonic_ns()
         self.error = 0
 
@@ -32,30 +35,38 @@ class _RequestSample:
     def status(self, code):
         self.error = int(code >= 400)
 
+    def bind_stream(self, response):
+        # Local response metadata only: reuse this exact actual-send sampling
+        # decision without retaining a callback or business body in the parser.
+        if self.observe is not None:
+            response.extensions['_demiflow_request_sample_start_ns'] = self.started
+
     def __exit__(self, kind, value, traceback):
-        try:
-            import asyncio
-            import httpx
-            error = (self.error if kind is None else
-                     3 if isinstance(value, (asyncio.CancelledError, GeneratorExit)) else
-                     2 if isinstance(value, (TimeoutError, httpx.TimeoutException)) else 1)
-            self.observe(max(0, time.monotonic_ns() - self.started),
-                         error)
-        except Exception:
-            pass
+        elapsed = max(0, time.monotonic_ns() - self.started)
+        if self.elapsed is not None:
+            self.elapsed(elapsed)
+        if self.observe is not None:
+            try:
+                import asyncio
+                import httpx
+                error = (self.error if kind is None else
+                         3 if isinstance(value, (asyncio.CancelledError, GeneratorExit)) else
+                         2 if isinstance(value, (TimeoutError, httpx.TimeoutException)) else 1)
+                self.observe(elapsed, error)
+            except Exception:
+                pass
         return False
 
 
-def request_sample(observations, batch_size=1):
-    """Choose before constructing a timer; never inspect the request or result."""
+def request_sample(observations, batch_size=1, *, elapsed=None):
+    """One actual-send clock shared by explicit control/business and sampling."""
+    observe = None
     if observations is not None:
         try:
             observe = observations.sample('request_timing', batch_size)
-            if observe is not None:
-                return _RequestSample(observe)
         except Exception:
             pass
-    return _NONE
+    return _RequestSample(observe, elapsed) if observe is not None or elapsed is not None else _NONE
 
 
 def bind_model_diagnostics(actor, *, services, node_id):

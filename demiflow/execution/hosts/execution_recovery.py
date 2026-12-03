@@ -146,7 +146,7 @@ class _OriginalRayExit:
 
     def __init__(self, state, binding, deadline):
         if (binding.get('provider') != 'ray_core'
-                or set(binding) - {'provider', 'device_authority'}):
+                or set(binding) - {'provider', 'device_authority', 'ray_cluster_id', 'ray_namespace'}):
             raise ResourceError('INVALID_SPEC', 'unknown original Ray resource binding')
         self.state, self.binding, self.deadline = state, binding, deadline
 
@@ -171,6 +171,9 @@ class _OriginalRayExit:
         if not ray.is_initialized():
             raise ResourceError('PROVIDER_UNAVAILABLE', 'connect to the original Ray Core cluster before recovery')
         cluster = ray._private.worker.global_worker.node.cluster_id.hex()
+        if (self.binding.get('ray_cluster_id', cluster) != cluster
+                or self.binding.get('ray_namespace', placement.get('ray_namespace')) != placement.get('ray_namespace')):
+            raise ResourceError('ARTIFACT_MISMATCH', 'Original Ray scope deployment changed')
         if placement['ray_cluster_id'] != cluster:
             raise ResourceError('ARTIFACT_MISMATCH', 'original Ray cluster differs from the current connection')
         devices = None
@@ -287,13 +290,14 @@ def retained_process_units(journal, *, expected_attempt):
     return tuple(retained)
 
 
-def recover_execution_resources(journal, configuration, fence, *, preserve_jobs=False):
+def recover_execution_resources(journal, configuration, fence, *, preserve_jobs=False, deadline):
     """Called only by an owner claim made while holding the original run lease."""
+    from demiflow.resources.capacity import _check_deadline
+    _check_deadline(deadline, required=True)
     reader = RunResourceState(journal)
     scopes = reader.unfinished_scopes(configuration['run_id'])
     if not scopes:
         return
-    deadline = time.monotonic() + configuration['limits']['cancel_grace_s']
     if journal._maintenance_deadline is not None:
         deadline = min(deadline, journal._maintenance_deadline)
     with ExitStack() as cleanup:

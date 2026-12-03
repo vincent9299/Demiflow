@@ -6,6 +6,7 @@ import ipaddress
 import math
 import re
 from types import MappingProxyType
+from typing import Protocol
 from urllib.parse import urlsplit
 
 from demiflow.secrets import Secret
@@ -523,6 +524,38 @@ class RequestShareReclaim:
         object.__setattr__(self, 'dimensions', tuple(sorted(dimensions)))
 
 
+class RequestAccess(Protocol):
+    """Original current-work callbacks borrowed by the one physical sender.
+
+    This port carries authentication scope, not a transferable credential.
+    It has no wire or checkpoint representation.
+    """
+
+    def check_active(self) -> None: ...
+    def acquire(self, command: RequestShareRequest) -> tuple[QuotaGrant, ...] | ShareWait: ...
+    def release(self, command: RequestShareReturn) -> None: ...
+
+
+class RequestControl(Protocol):
+    """Local admission backed by the existing run authority and physical sender.
+
+    The route is the original identity plus its exact applicable quota map.
+    Deadlines are process-local monotonic values; permits remain opaque tokens
+    owned by that sender until the actual HTTP operation has closed.
+    """
+
+    async def wait_ready(self, access: RequestAccess,
+                         route: tuple[RequestIdentity, Mapping[str, QuotaLimit]],
+                         deadline: float) -> None: ...
+    def try_start(self, access: RequestAccess,
+                  route: tuple[RequestIdentity, Mapping[str, QuotaLimit]],
+                  deadline: float) -> object | None: ...
+    def local_closed(self, permit: object) -> None: ...
+    def reclaim(self, notice: RequestShareReclaim) -> None: ...
+    def attach(self, *, desired_concurrency: int = 1) -> None: ...
+    async def detach(self) -> None: ...
+
+
 def request_control_value(value):
     """Produce canonical plain values without resolving any credential reference."""
     if type(value) is Secret:
@@ -586,10 +619,8 @@ def decode_request_share_payload(kind, payload, *, bounds):
 
 def check_request_bindings_bounds(bindings, bounds):
     _typed(bindings, RequestBindings)
-    count = len(bindings.policies) + len(bindings.resources) + sum(len(item.quotas) for item in bindings.policies.values())
-    if count > bounds.max_nodes:
-        raise DataflowError('BUDGET_EXCEEDED', 'Run request declarations exceed the control bound')
-    _bounded_document(request_control_value(bindings), bounds)
+    from .dataflow_codec import validate_dataflow_record
+    validate_dataflow_record(bindings, type_name='RequestBindings', bounds=bounds)
 
 
 def encode_request_share_reply(reply, *, bounds):

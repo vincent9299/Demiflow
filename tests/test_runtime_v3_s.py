@@ -321,17 +321,24 @@ def make_services(store, plan, source_id, *, journal=None, bounds=None, action_i
         store=store, journal=journal if journal is not None else FakeJournal(),
         bounds=bounds, assignment=make_assignment(action_id, bounds),
         clock_ms=lambda: 0, check_stop=lambda: None, constants={}, programs=programs,
+        host_source_domains=("test-source-domain",),
     )
+
+
+def source_policy():
+    from demiflow.execution.contracts.dataflow import RuntimePolicy
+    return RuntimePolicy('local', 'durable', 1, 4, True, 100, 1000, 65536,
+                         60000, 'test-store', 'checkpoint')
 
 
 def make_snapshot(plan, store, *, action_id="act", bounds=None):
     return ds.snapshot_source(plan, action=SimpleNamespace(action_id=action_id),
-                              store=store, bounds=bounds or make_bounds())
+                              store=store, bounds=bounds or make_bounds(), policy=source_policy())
 
 
 def first_split(snapshot, plan, *, target_partitions=1, bounds=None):
     return ds.plan_source_splits(snapshot, plan, target_partitions=target_partitions,
-                                 bounds=bounds or make_bounds())[0]
+                                 bounds=bounds or make_bounds(), required_domain='test-source-domain')[0]
 
 
 def open_reader(snapshot, split, services, cursor=None):
@@ -434,18 +441,18 @@ def test_s002(tmp_path):
     store = FakeStore()
     snap = make_snapshot(ItemsSource(tuple(range(10))), store)
     plan = ItemsSource(tuple(range(10)))
-    splits_a = ds.plan_source_splits(snap, plan, target_partitions=3, bounds=make_bounds())
-    splits_b = ds.plan_source_splits(snap, plan, target_partitions=3, bounds=make_bounds())
+    splits_a = ds.plan_source_splits(snap, plan, target_partitions=3, bounds=make_bounds(), required_domain='test-source-domain')
+    splits_b = ds.plan_source_splits(snap, plan, target_partitions=3, bounds=make_bounds(), required_domain='test-source-domain')
     assert [s.split_id for s in splits_a] == [s.split_id for s in splits_b]  # stable recovery
     assert len(splits_a) == 3
     assert splits_a[0].start_cursor == {"index": 0}
     covered = [i for s in splits_a for i in range(s.locator["start"], s.locator["end"])]
     assert covered == list(range(10))
     with pytest.raises(DataflowError) as exc:
-        ds.plan_source_splits(snap, plan, target_partitions=0, bounds=make_bounds())
+        ds.plan_source_splits(snap, plan, target_partitions=0, bounds=make_bounds(), required_domain='test-source-domain')
     assert exc.value.code == "INVALID_CONTRACT"
     with pytest.raises(DataflowError) as exc:
-        ds.plan_source_splits(snap, plan, target_partitions=999, bounds=make_bounds(max_partitions=4))
+        ds.plan_source_splits(snap, plan, target_partitions=999, bounds=make_bounds(max_partitions=4), required_domain='test-source-domain')
     assert exc.value.code == "BUDGET_EXCEEDED"
     # manifest is bounded; an oversized file list is rejected, not stuffed whole
     paths = tuple(write_jsonl(tmp_path / f"f{i}.jsonl", ['{"x": 1}']) for i in range(40))
@@ -483,15 +490,16 @@ def test_s004(tmp_path):
     path = write_jsonl(tmp_path / "a.jsonl", ['{"x": 1}'])
     plan = FileSource("jsonl", (path,), {})
     snap = make_snapshot(plan, store)
-    ds.verify_source_snapshot(snap, store=store, bounds=make_bounds())
+    split = first_split(snap, plan)
+    ds.verify_source_snapshot(snap, split, store=store, bounds=make_bounds())
     Path(path).write_text('{"x": 2}\n', encoding="utf-8")  # same path, new content
     with pytest.raises(DataflowError) as exc:
-        ds.verify_source_snapshot(snap, store=store, bounds=make_bounds())
+        ds.verify_source_snapshot(snap, split, store=store, bounds=make_bounds())
     assert exc.value.code == "SOURCE_CHANGED"
     # empty file set is still a legal, complete source
     empty = make_snapshot(FileSource("jsonl", (), {}), store)
-    ds.verify_source_snapshot(empty, store=store, bounds=make_bounds())
     esplit = first_split(empty, FileSource("jsonl", (), {}))
+    ds.verify_source_snapshot(empty, esplit, store=store, bounds=make_bounds())
     reader = open_reader(empty, esplit, make_services(store, FileSource("jsonl", (), {}), empty.source_id))
     assert reader.next_record().status == "eoi"
     reader.close()
@@ -738,7 +746,7 @@ def test_s019(tmp_path):
     p1 = write_jsonl(tmp_path / "b.jsonl", ['{"x": 2}'])
     plan = FileSource("jsonl", (p0, p1), {})
     snap = make_snapshot(plan, store)
-    splits = ds.plan_source_splits(snap, plan, target_partitions=2, bounds=make_bounds())
+    splits = ds.plan_source_splits(snap, plan, target_partitions=2, bounds=make_bounds(), required_domain='test-source-domain')
     services = make_services(store, plan, snap.source_id)
     reader = open_reader(snap, splits[0], services)
     reader.next_record()
@@ -813,7 +821,7 @@ def test_s023(tmp_path):
     plan = LanceSource(LanceVectorSearchSpec(uri=uri, vector=(0.0, 0.0, 0.0, 0.0),
                                              vector_column="vec", top_k=3))
     snap = make_snapshot(plan, store)
-    splits = ds.plan_source_splits(snap, plan, target_partitions=4, bounds=make_bounds())
+    splits = ds.plan_source_splits(snap, plan, target_partitions=4, bounds=make_bounds(), required_domain='test-source-domain')
     assert len(splits) == 1  # global query stays a single global split
     services = make_services(store, plan, snap.source_id)
     reader = open_reader(snap, splits[0], services)
@@ -1035,10 +1043,10 @@ def test_s036():
     def bad_factory():
         yield holder
 
-    store2, plan2, snap2, split2, services2 = _iter_setup(bad_factory)
-    bad = sr.IteratorReader(snap2, services=services2)
+    # 05 now derives the factory identity through 06 describe when the source
+    # is fixed, so the same live-handle closure is refused before any reader.
     with pytest.raises(DataflowError) as exc:
-        bad.open(split2, None)
+        _iter_setup(bad_factory)
     assert exc.value.code == "INVALID_CONTRACT"
 
 

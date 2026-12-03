@@ -176,6 +176,8 @@ def test_http_error_is_durable_and_requires_explicit_recovery(server, tmp_path):
 
 def test_adaptive_gate_bounds_fresh_requests_and_excludes_replay(server, tmp_path, monkeypatch):
     from demiflow.embeddings.runtime import EmbeddingActor
+    from demiflow.execution.pipeline.run_context import ExecutionConfig, RunContext
+    from demiflow.execution.contracts.request_shares import RequestPolicyDeclaration, RequestResourceDeclaration
 
     server['delay'] = .06
     policy = dict(initial_concurrency=1, max_concurrency=3,
@@ -190,9 +192,17 @@ def test_adaptive_gate_bounds_fresh_requests_and_excludes_replay(server, tmp_pat
     monkeypatch.setattr(EmbeddingActor, 'astart', observe_start)
     # Bind the Dataset while entering the provider, then observe the actual
     # worker-owned gates. Existing Datasets retain their original executor.
-    with _local_execution(worker_mode='thread'):
+    base = server['model'].base_url
+    execution = ExecutionConfig(worker_mode='thread', workers=1, partitions=1,
+        request_policies={'adaptive': RequestPolicyDeclaration(egresses=('direct',),
+            services=('replica',), adaptive=policy)},
+        request_resources={
+            'direct': RequestResourceDeclaration('egress', 'direct', egress_identity_kind='entry'),
+            'replica': RequestResourceDeclaration('replica', 'fixture', endpoint=base),
+            'target': RequestResourceDeclaration('target', 'fixture', origins=(base.removesuffix('/v1'),))})
+    with RunContext.start(tmp_path / 'run', execution=execution, limits={'max_requests': 9}):
         ds = node(server, tmp_path, [{'text': str(i)} for i in range(9)],
-                  batch_size=1, concurrency=3, queue_depth=1, request_policy=policy)
+                  batch_size=1, concurrency=3, queue_depth=1, request_policy='adaptive')
         ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(started_gates) == 1
         gate = started_gates[0]

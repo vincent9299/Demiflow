@@ -1,7 +1,8 @@
 """Streaming projection of original Record JSON envelopes, not business values.
 
-Only the bounded envelope fields survive. The complete JSON grammar and string
-escapes still pass validation; no payload string/tree or native value is built.
+Only the bounded envelope fields survive. The original record JSON grammar,
+including its non-finite business numbers, and string escapes pass validation;
+no payload string/tree or native value is built.
 """
 import codecs
 import json
@@ -150,7 +151,7 @@ def _key(reader, maximum):
 
 
 def _skip(reader, depth=0):
-    """Validate one complete JSON value, returning only whether it was null."""
+    """Validate one record JSON value, returning only whether it was null."""
     reader.whitespace()
     byte = reader.peek()
     if byte == 34:
@@ -179,7 +180,10 @@ def _skip(reader, depth=0):
                 return False
             reader.require(44)
             reader.whitespace()
-    for literal in (b'null', b'true', b'false'):
+    # The original record encoder uses allow_nan=True. These exact tokens are
+    # business leaves, not control JSON; projected metadata is still checked
+    # by its original closed decoder after this streaming grammar pass.
+    for literal in (b'null', b'true', b'false', b'NaN', b'Infinity'):
         if byte == literal[0]:
             for expected in literal:
                 reader.require(expected)
@@ -187,6 +191,10 @@ def _skip(reader, depth=0):
     if byte == 45:
         reader.take()
         byte = reader.peek()
+        if byte == 73:
+            for expected in b'Infinity':
+                reader.require(expected)
+            return False
     if byte == 48:
         reader.take()
     elif byte is not None and 49 <= byte <= 57:

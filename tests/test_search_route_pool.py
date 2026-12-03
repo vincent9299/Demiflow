@@ -440,7 +440,7 @@ def test_first_http_reservation_cancellation_and_additional_hops(tmp_path,monkey
             assert all(r['status']=='ok' for r in results)
             assert len(calls)==4 and all(b-a>=.035 for a,b in zip(calls,calls[1:]))
             assert session.http_gate.admitted==4 and session.http_gate.active==0
-            assert all(not r['session'].http_gate.reservations for r in session.routes)
+            assert all(r['session'].http_gate.active == 0 for r in session.routes)
         finally:await session.aclose()
     asyncio.run(run())
 

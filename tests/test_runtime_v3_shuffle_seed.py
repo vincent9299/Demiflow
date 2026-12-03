@@ -144,7 +144,7 @@ def test_actual_operator_owned_spool_fills_old_segment_under_original_budget(tmp
         services = _services(store, port)
         services = replace(services, bounds=replace(services.bounds, max_batch_bytes=1 << 20))
         windows = shuffle_windows(services)
-        legacy = _SpoolPort('legacy', services, 8192)
+        legacy = _SpoolPort('legacy', services, 8192, memory_bytes=services.bounds.max_resident_bytes // 2, allow_spill=True)
         kernel = OperatorKernel(_operator_spec(), services=services, partition_id='p0')
         try:
             kernel.start()

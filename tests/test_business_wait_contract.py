@@ -11,6 +11,7 @@ from demiflow.execution.contracts.operator_execution import business_wait_mode
 from demiflow.planning.dataflow_policy import PREFLIGHT_BOUNDS
 from test_unified_operator_execution import _kernel
 from test_runtime_v3_finite_checkpoint_wait import _driver, _wait, _runner
+from test_runtime_v3_inflight_calls import row
 
 
 @pytest.fixture
@@ -170,7 +171,7 @@ def test_real_concurrent_callback_wait_excludes_output_and_share_queues(controll
             assert time.monotonic() < end
             time.sleep(.005)
     try:
-        list(calls.submit(compute, scope=lambda slot: 'scope'))
+        list(calls.submit(compute, scope=lambda slot: 'a' * 64, input=row(0)))
         if controlled:
             wait_for(lambda: calls._call_states[0]['generation'] == 0)
             assert calls.pending and not calls.business_active and not entered.is_set()
@@ -250,7 +251,7 @@ def test_concurrent_business_failure_keeps_cause_when_iterator_close_also_fails(
     calls = ConcurrentCalls(1, check_stop=lambda: None)
     try:
         with pytest.raises(ValueError) as caught:
-            list(calls.submit(lambda slot: Broken(), scope=lambda slot: 'scope'))
+            list(calls.submit(lambda slot: Broken(), scope=lambda slot: 'a' * 64, input=row(0)))
             while calls.pending:
                 list(calls.poll(wait_for=True))
         assert caught.value is failure

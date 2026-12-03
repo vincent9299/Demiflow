@@ -1,4 +1,5 @@
 """Implicit streaming defaults fit real concurrency without raising run budgets."""
+from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileInputs
 from dataclasses import replace
 import pytest
 from demiflow.data.api import DataAPI
@@ -70,7 +71,7 @@ def test_finite_inputs_still_fit_the_downstream_streaming_component():
                .reduce_by_key('id', lambda acc, row: row))
     action = request(dataset)
     policy, original = resolve_runtime_policy({'max_active_workers': 2}, {}, provider='local')
-    graph = lower_action(action, bounds=original).graph
+    graph = lower_action(action, bounds=original, inputs=CompileInputs()).graph
     selected = physical(graph, policy, original)
     assert selected.bounds == original
     assert any(port.requirement == 'finite_complete' for node in graph.nodes for port in node.kernel.inputs)

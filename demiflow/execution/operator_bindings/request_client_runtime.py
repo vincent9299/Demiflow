@@ -139,9 +139,15 @@ class RequestClientRuntime:
             keepalive=self.concurrency, timeout=timeout, headers={'accept-encoding': 'identity'})
         # Response cookies never become implicit credentials on a later request.
         client.cookies.clear()
+        # Necessary cumulative-budget I/O precedes instantaneous request
+        # admission. A granted rate ticket must reach transport without an
+        # intervening journal RPC or other event-loop suspension.
+        async with asyncio.timeout_at(deadline):
+            await self._reserve()
+        context.check_active()
         async with self.sender.stream(client, method, url, timeout=timeout, headers=actual_headers,
                 content=content, detached=True, route_proxy=proxy, gate=self.gate,
-                request_context=context, before_send=self._reserve,
+                request_context=context,
                 # A raw HTTP resource cannot infer business batch membership
                 # from bytes. Zero preserves that unknown, without body reads.
                 observations=self.observations, sample_rows=0) as response:

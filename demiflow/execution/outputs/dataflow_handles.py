@@ -92,6 +92,9 @@ class RuntimeActionHandle:
         self._lock = threading.Lock()
         self._closed = False
         self._close_called = False
+        self._cleanup_complete = False
+        self._cleanup_running = False
+        self._cancel_sent = False
         self._finished = False
         self._subscription_released = False
         self._subscription_releasing = False
@@ -146,40 +149,49 @@ class RuntimeActionHandle:
 
     def _cleanup(self) -> None:
         with self._lock:
-            if self._closed:
+            if self._cleanup_complete or self._cleanup_running:
                 return
             self._closed = True
-            finished = self._finished
-        if not finished:
+            self._cleanup_running = True
+            self._cleanup_errors.clear()
+            finished = self._finished or self._cancel_sent
+        try:
+            if not finished:
+                try:
+                    reason = 'terminal handle closed before completion'
+                    # Only the original run owner can establish cooperative user
+                    # cancellation. Early handle close/failure/deadline alone cannot.
+                    action = getattr(self._execution.request, 'action', None)
+                    context = getattr(action, 'context', None)
+                    journal = getattr(context, 'journal', None)
+                    if journal is not None and journal.execution_status()['status'] in {'stopping', 'cancelled'}:
+                        from demiflow.execution.contracts.control_errors import COOPERATIVE_RUN_STOP_REASON
+                        reason = COOPERATIVE_RUN_STOP_REASON
+                    self._execution.cancel(reason)
+                    self._cancel_sent = True
+                except Exception as exc:
+                    self._cleanup_errors.append(exc)
+            self._release_subscription()
             try:
-                reason = 'terminal handle closed before completion'
-                # Only the original run owner can establish cooperative user
-                # cancellation. Early handle close/failure/deadline alone cannot.
-                action = getattr(self._execution.request, 'action', None)
-                context = getattr(action, 'context', None)
-                journal = getattr(context, 'journal', None)
-                if journal is not None and journal.execution_status()['status'] in {'stopping', 'cancelled'}:
-                    from demiflow.execution.contracts.control_errors import COOPERATIVE_RUN_STOP_REASON
-                    reason = COOPERATIVE_RUN_STOP_REASON
-                self._execution.cancel(reason)
+                self._execution.close()
             except Exception as exc:
                 self._cleanup_errors.append(exc)
-        self._release_subscription()
-        try:
-            self._execution.close()
-        except Exception as exc:
-            self._cleanup_errors.append(exc)
-        else:
-            # The execution's own close retried the same subscription close.
-            # Only its actual state decides whether the earlier error stands.
-            if (self._subscription_error is not None
-                    and getattr(self._subscription, 'close_pending', True) is False):
-                self._subscription_error = None
-                with self._lock:
-                    self._subscription_released = True
-        if self._subscription_error is not None:
-            if not any(error is self._subscription_error for error in self._cleanup_errors):
-                self._cleanup_errors.append(self._subscription_error)
+            else:
+                # The execution's own close retried the same subscription close.
+                # Only its actual state decides whether the earlier error stands.
+                if (self._subscription_error is not None
+                        and getattr(self._subscription, 'close_pending', True) is False):
+                    self._subscription_error = None
+                    with self._lock:
+                        self._subscription_released = True
+            if self._subscription_error is not None:
+                if not any(error is self._subscription_error for error in self._cleanup_errors):
+                    self._cleanup_errors.append(self._subscription_error)
+            with self._lock:
+                self._cleanup_complete = not self._cleanup_errors and self._subscription_released
+        finally:
+            with self._lock:
+                self._cleanup_running = False
 
     def _check_open(self) -> None:
         if self._closed:
@@ -464,8 +476,9 @@ class RuntimeActionHandle:
         with self._lock:
             if self._close_called:
                 return
-            self._close_called = True
         self._cleanup()
+        with self._lock:
+            self._close_called = self._cleanup_complete
         if self._failure is not None:
             for error in self._cleanup_errors:
                 if error is not self._failure:
@@ -505,6 +518,7 @@ class StoredMaterializedHandle:
         self._manifest_ref = result.result_ref
         self._lock = threading.Lock()
         self._released = False
+        self._closure_owned = False
         self._blocks: tuple["ArtifactRef", ...] = ()
         self._rows = 0
         self._schema = None
@@ -516,8 +530,16 @@ class StoredMaterializedHandle:
         pinned: list["ArtifactRef"] = []
         blocks, pinned_tree_count = (), 0
         try:
-            store.retain(self._manifest_ref, owner=owner)
-            pinned.append(self._manifest_ref)
+            from .manifests import PUBLICATION_MEDIA
+            if self._manifest_ref.media_type == PUBLICATION_MEDIA:
+                # The current typed root owns all material dependencies. Do not
+                # turn the old direct leaf pins into a parallel authority.
+                self._closure_owned = True
+                store.retain_closure(self._manifest_ref, owner=owner)
+                self._count_proof = None
+            else:
+                store.retain(self._manifest_ref, owner=owner)
+                pinned.append(self._manifest_ref)
             manifest = self._read_manifest()
             witness = store.object_signature(self._manifest_ref) if self._count_proof is not None else None
             blocks = tuple(_artifact_ref(entry) for entry in manifest["blocks"])
@@ -525,10 +547,11 @@ class StoredMaterializedHandle:
             if result.rows is not None and result.rows != rows:
                 raise _error("CORRUPT_ARTIFACT", "manifest row count differs from result")
             from demiflow.execution.storage.segments import tree_refs
-            for block in blocks:
-                for ref in tree_refs(store, block, self._bounds):
-                    self._retain_block(ref, witness)
-                    pinned_tree_count += 1
+            if not self._closure_owned:
+                for block in blocks:
+                    for ref in tree_refs(store, block, self._bounds):
+                        self._retain_block(ref, witness)
+                        pinned_tree_count += 1
             if self._verified_frame_rows != rows:
                 self._count_proof = None
             self._blocks = blocks
@@ -538,21 +561,35 @@ class StoredMaterializedHandle:
                 from demiflow.execution.storage.record_schema import RecordSchemas
                 self._declared_schema_ref = _artifact_ref(manifest['schema_ref'])
                 self._declared_schema = RecordSchemas(store=store, bounds=self._bounds).read(self._declared_schema_ref)
-                store.retain(self._declared_schema_ref, owner=owner)
-                pinned.append(self._declared_schema_ref)
-        except Exception:
+                if not self._closure_owned:
+                    store.retain(self._declared_schema_ref, owner=owner)
+                    pinned.append(self._declared_schema_ref)
+        except Exception as original:
+            # Withdraw only what this construction added. A withdrawal that does
+            # not confirm stays visible on the failure: the random owner still
+            # holds those references and is not reported as cleaned.
+            def owed(error):
+                original.add_note('Materialized owner %s is still held after a failed withdrawal: %s'
+                                  % (owner, type(error).__name__))
+            if self._closure_owned:
+                try:
+                    store.release_materialized_closure(self._manifest_ref, owner=owner)
+                except Exception as error:
+                    owed(error)
+                else:
+                    self._closure_owned = False
             from itertools import islice
             from demiflow.execution.storage.segments import tree_refs
             try:
                 for ref in islice((ref for block in blocks for ref in tree_refs(store, block, self._bounds)), pinned_tree_count):
                     store.release(ref, owner=owner)
-            except Exception:
-                pass
+            except Exception as error:
+                owed(error)
             for ref in pinned:
                 try:
                     store.release(ref, owner=owner)
-                except Exception:
-                    pass
+                except Exception as error:
+                    owed(error)
             raise
 
     def _retain_block(self, ref, witness):
@@ -659,7 +696,7 @@ class StoredMaterializedHandle:
             if self._manifest_ref.media_type != PUBLICATION_MEDIA:
                 raise _error('CORRUPT_ARTIFACT', 'Materialized v4 output has a different media type')
         if isinstance(manifest, dict) and manifest.get("schema") in ("demiflow.dataflow_sink_publication.v3", PUBLICATION_SCHEMA):
-            current = manifest['manifest'] if manifest['schema'] == PUBLICATION_SCHEMA else None
+            current = manifest['manifest']
             manifest = {"schema": MANIFEST_SCHEMA,
                         "blocks": [p["data_ref"] for p in manifest["manifest"]["partitions"]],
                         "rows": manifest["manifest"]["total_rows"],
@@ -705,6 +742,7 @@ class StoredMaterializedHandle:
         self._declared_schema = RecordSchemas(store=self._store,
             bounds=self._bounds).read(self._declared_schema_ref)
         self._owner, self._released, self._lock = None, False, threading.Lock()
+        self._closure_owned = False
 
     @property
     def declared_schema(self):
@@ -745,12 +783,24 @@ class StoredMaterializedHandle:
         from .output_schema import project_row
         from demiflow.execution.storage.record_schema import RecordSchemas
         from demiflow.execution.storage.arrow_payload import ArrowBatchCache
-        from demiflow.execution.contracts.record_codec import decode_document, is_arrow_record, _decode_payload
+        from demiflow.execution.contracts.record_codec import (decode_document, is_arrow_record, _decode_payload,
+            admit_workspace, raw_workspace, metadata_bytes)
         from demiflow.execution.contracts.dataflow import thaw_record_value
+        from .row_memory import thaw_bound, arrow_row_bound
         schemas = RecordSchemas(store=self._store, bounds=self._bounds)
         reader = PublishedRecordReader(dict(manifest=manifest), store=self._store, bounds=self._bounds)
         arrow = ArrowBatchCache(self._store, self._bounds)
         count = 0
+
+        def cached():
+            if arrow.ref is None:
+                return 0
+            return arrow.ref.size_bytes + arrow.batch.get_total_buffer_size() + metadata_bytes(arrow.header)
+
+        def admit(amount):
+            # The frame reader's window, the authenticated Arrow batch and this
+            # row's conversion coexist; they are admitted together, before it.
+            admit_workspace(amount, self._bounds, retained=reader.buffered_bytes + cached())
 
         def present(row, schema, materials):
             if self._declared_schema is not None:
@@ -771,7 +821,7 @@ class StoredMaterializedHandle:
                     break
                 if isinstance(unit, PublishedArrowRows):
                     reader.pop_batch()
-                    for row in unit.values():
+                    for row in unit.values(retained=lambda: reader.buffered_bytes):
                         count += 1
                         if count > self._rows:
                             raise _error('CORRUPT_ARTIFACT', 'materialized row count differs')
@@ -783,13 +833,30 @@ class StoredMaterializedHandle:
                                          retained=reader.buffered_bytes)
                 del raw, unit
                 if is_arrow_record(record):
-                    row = arrow.row(record)
+                    if arrow.ref != record.payload_ref:
+                        # Authentication and native decode of the next batch use
+                        # the cache's original 32x read reserve beside the old one.
+                        admit(32 * record.payload_ref.size_bytes)
+                    batch, index = arrow.locate(record)
+                    admit(arrow_row_bound(batch, index))
+                    row = batch.slice(index, 1).to_pylist()[0]
+                    del batch
                 elif record.inline is not None:
+                    admit(thaw_bound(record.inline, self._bounds))
                     row = thaw_record_value(record.inline)
                 elif record.payload_ref is not None:
-                    maximum = self._bounds.max_row_bytes
-                    row = _decode_payload(b''.join(self._store.read(record.payload_ref, max_bytes=maximum)),
-                                          max_bytes=maximum)
+                    ref = record.payload_ref
+                    if ref.size_bytes > self._bounds.max_row_bytes:
+                        raise _error('BUDGET_EXCEEDED', 'materialized payload exceeds the row byte budget')
+                    admit(2 * ref.size_bytes)
+                    chunks = self._store.read(ref, max_bytes=max(1, ref.size_bytes))
+                    try:
+                        payload = b''.join(chunks)
+                    finally:
+                        chunks.close()
+                    admit(raw_workspace(payload))
+                    row = _decode_payload(payload, max_bytes=self._bounds.max_row_bytes)
+                    del payload
                 else:
                     raise _error('CORRUPT_ARTIFACT', 'materialized record has no payload')
                 count += 1
@@ -800,8 +867,11 @@ class StoredMaterializedHandle:
             if count != self._rows:
                 raise _error('CORRUPT_ARTIFACT', 'materialized row count differs')
         finally:
-            reader.close()
-            arrow.close()
+            # Both exits are owed; the reader's failed close cannot skip the cache.
+            try:
+                reader.close()
+            finally:
+                arrow.close()
 
     def _iter_rows(self, *, with_schema=False, with_materials=False) -> Iterator[object]:
         current = self._read_manifest().get('output_manifest')
@@ -820,6 +890,13 @@ class StoredMaterializedHandle:
         try:
             for ref in (leaf for block in self._blocks
                         for leaf in segment_refs(self._store, block, self._bounds)):
+                # The original materialized.v3 writer used this exact pickle
+                # row-stream media. Unknown material is never guessed to be
+                # executable pickle; typed publication generations use their
+                # own PublishedRecordReader above, including native Arrow.
+                if ref.media_type not in (RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA,
+                                          'application/x-pickle-row-stream'):
+                    raise _error('CORRUPT_ARTIFACT', 'Unknown historical materialized row format')
                 stream = (frame_stream(self._store.read(ref, max_bytes=max(1, ref.size_bytes),
                     chunk_bytes=read_chunk_bytes(self._bounds)), self._bounds)
                     if ref.media_type in (RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA) else
@@ -878,7 +955,10 @@ class StoredMaterializedHandle:
         with self._lock:
             if self._released:
                 return
-            if self._owner is not None:
+            if self._owner is not None and self._closure_owned:
+                self._store.release_materialized_closure(self._manifest_ref, owner=self._owner)
+                self._closure_owned = False
+            elif self._owner is not None:
                 release = getattr(self._store, 'release_materialized', self._store.release)
                 from demiflow.execution.storage.segments import tree_refs
                 for block in self._blocks:

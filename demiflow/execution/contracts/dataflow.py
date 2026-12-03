@@ -15,6 +15,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping
 
 import ipaddress
+import inspect
 import math
 import re
 from collections.abc import Mapping as _RuntimeMapping
@@ -35,6 +36,7 @@ from typing import (
 
 from .write_result import WriteResult
 from .worker_process import WorkerProcessControl
+from .request_shares import RequestBindings, RequestControl
 from demiflow.resources.contracts import ResourceProfile
 
 from .dataflow_errors import DATAFLOW_ERROR_CODES, DataflowError
@@ -87,7 +89,7 @@ _DURABILITIES = frozenset({"ephemeral", "durable"})
 _EFFECT_KINDS = frozenset({"lookup", "reserve", "mark_sent", "confirm", "unknown", "release_unsent"})
 _EFFECT_STATUSES = frozenset({"absent", "reserved", "sent", "confirmed", "unknown", "unsent"})
 JOURNAL_EVENT_KINDS = frozenset({
-    "effect", "artifact", "reserve", "read_action", "read_configuration", "check_grant",
+    "effect", "artifact", "reserve", "read_action", "check_grant",
     "restrict_recovery", "native_request",
 }) | REQUEST_SHARE_EVENTS | EXECUTION_SHARE_EVENTS
 _EVENT_KINDS = JOURNAL_EVENT_KINDS | frozenset({
@@ -108,11 +110,12 @@ _SCOPE_CONDITIONS = frozenset({"input_eoi", "terminal_limit"})
 NATIVE_JOURNAL_OPERATIONS = frozenset({
     "lookup", "reserve", "reserve_http_retry", "response", "failed",
     "references", "media_references", "bind_membership", "stage_image", "offline_lookup", "batch_membership", "write",
-    "resource_budget", "optional_document",
+    "resource_budget", "optional_document", "external_content_binding",
 })
 _PROGRAM_KINDS = frozenset({"source", "callable", "aggregate", "sink", "native"})
 _ACTION_PROGRAM_KINDS = frozenset({"aggregate", "sink"})
 _EXECUTION_STATES = frozenset({"preparing", "running", "draining", "succeeded", "failed", "cancelled"})
+CONTROL_INT_MAX = 2**63 - 1
 _ACTION_KINDS = frozenset({"take", "take_all", "iter_rows", "iter_batches", "materialize", "run"})
 
 
@@ -150,7 +153,8 @@ def _opt_text(value, label: str, *, max_len: int = 256):
 
 def _int(value, label: str, *, minimum: int = 0, maximum: int | None = None) -> int:
     if type(value) is not int or value < minimum or (maximum is not None and value > maximum):
-        raise _err(label + " must be an integer >= " + str(minimum))
+        limit = " >= " + str(minimum) if maximum is None else " in " + str(minimum) + ".." + str(maximum)
+        raise _err(label + " must be an integer" + limit)
     return value
 
 
@@ -226,10 +230,8 @@ def _json_scalar(value, label: str):
 def _tuple(value, label: str, check) -> tuple:
     if type(value) not in (tuple, list):
         raise _err(label + " must be a tuple or list")
-    items = tuple(value)
-    for index, item in enumerate(items):
-        check(item, label + "[" + str(index) + "]")
-    return items
+    return tuple(check(item, label + "[" + str(index) + "]")
+                 for index, item in enumerate(value))
 
 
 def _ref(value, label: str):
@@ -268,7 +270,7 @@ def _int_map(value, label: str) -> Mapping[str, int]:
     frozen = {}
     for key, item in value.items():
         _ident(key, label + " key")
-        frozen[key] = _int(item, label + "." + key)
+        frozen[key] = _int(item, label + "." + key, maximum=CONTROL_INT_MAX)
     return MappingProxyType(frozen)
 
 
@@ -418,7 +420,7 @@ class ArtifactRef:
 
     def __post_init__(self):
         _sha256(self.digest, "ArtifactRef.digest")
-        _int(self.size_bytes, "ArtifactRef.size_bytes")
+        _int(self.size_bytes, "ArtifactRef.size_bytes", maximum=CONTROL_INT_MAX)
         _ident(self.store_id, "ArtifactRef.store_id")
         _artifact_key(self.key, "ArtifactRef.key")
         _text(self.media_type, "ArtifactRef.media_type")
@@ -448,7 +450,7 @@ class Bounds:
             "max_state_bytes", "max_pending_events", "max_open_files", "max_output_rows",
             "timeout_ms",
         ):
-            _int(getattr(self, name), "Bounds." + name, minimum=1)
+            _int(getattr(self, name), "Bounds." + name, minimum=1, maximum=CONTROL_INT_MAX)
 
 
 @dataclass(frozen=True)
@@ -487,7 +489,7 @@ class KernelSpec:
         _enum(self.effect, "KernelSpec.effect", _KERNEL_EFFECTS)
         _enum(self.resource_role, "KernelSpec.resource_role", _RESOURCE_ROLES)
         _profile(self.profile, "KernelSpec.profile")
-        _int(self.output_bound_bytes, "KernelSpec.output_bound_bytes")
+        _int(self.output_bound_bytes, "KernelSpec.output_bound_bytes", maximum=CONTROL_INT_MAX)
         _bool(self.mergeable, "KernelSpec.mergeable")
         validate_execution_contract(self)
         if 'local_read_roots' in self.configuration:
@@ -519,7 +521,7 @@ class KernelSpec:
             # The 04 physical proof admits this floor only for actual sealed
             # same_host_shared inputs (validate_native_windows).
             minimum = native
-        _int(memory_bytes, 'kernel memory window', minimum=1)
+        _int(memory_bytes, 'kernel memory window', minimum=1, maximum=CONTROL_INT_MAX)
         if not minimum <= memory_bytes <= preferred:
             raise _err('physical codec window exceeds declared range')
         config = thaw_json(self.configuration)
@@ -620,7 +622,7 @@ class ValueEdge:
         if self.kind == "fixed_dataset" and self.step is None and self.output_port == "dataset":
             return
         if self.kind == "model_manifest" and self.output_port == "manifest":
-            _int(self.step, "ValueEdge.step", minimum=1)
+            _int(self.step, "ValueEdge.step", minimum=1, maximum=CONTROL_INT_MAX)
             return
         raise _err("invalid value edge type, selector or output port")
 
@@ -705,7 +707,7 @@ class SourceSplit:
         object.__setattr__(self, "locator", _json_map(self.locator, "SourceSplit.locator"))
         object.__setattr__(self, "start_cursor", _json_map(self.start_cursor, "SourceSplit.start_cursor"))
         if self.estimated_bytes is not None:
-            _int(self.estimated_bytes, "SourceSplit.estimated_bytes")
+            _int(self.estimated_bytes, "SourceSplit.estimated_bytes", maximum=CONTROL_INT_MAX)
         _ident(self.required_domain, "SourceSplit.required_domain")
 
 
@@ -723,11 +725,8 @@ class SourceCursor:
         frozen = _json_map(self.offset, "SourceCursor.offset")
         if not frozen:
             raise _err("SourceCursor.offset must not be empty")
-        for key, value in frozen.items():
-            if type(value) is int and value < 0:
-                raise _err("SourceCursor.offset." + key + " must be nonnegative")
         object.__setattr__(self, "offset", frozen)
-        _int(self.next_sequence, "SourceCursor.next_sequence")
+        _int(self.next_sequence, "SourceCursor.next_sequence", maximum=CONTROL_INT_MAX)
         _bool(self.end_of_input, "SourceCursor.end_of_input")
         _opt_ref(self.lease_ref, "SourceCursor.lease_ref")
         object.__setattr__(self, "pending_refs", _ref_tuple(self.pending_refs, "SourceCursor.pending_refs"))
@@ -742,30 +741,82 @@ class BlockPartition:
 
     def __post_init__(self):
         _sha256(self.occurrence_id, "BlockPartition.occurrence_id")
-        _int(self.index, "BlockPartition.index")
-        _int(self.count, "BlockPartition.count", minimum=1)
+        _int(self.index, "BlockPartition.index", maximum=CONTROL_INT_MAX)
+        _int(self.count, "BlockPartition.count", minimum=1, maximum=CONTROL_INT_MAX)
         if self.index >= self.count:
             raise _err("BlockPartition.index must be below count")
+
+
+@dataclass(frozen=True)
+class ExternalContent:
+    """A typed material dependency; actual access and custody belong to 14.
+
+    The original URI/digest and DomainProof describe content and observed
+    reachability. They do not authenticate a provider or prove a physical
+    incarnation. No I/O or secret/provider resolution occurs in this value.
+    """
+    kind: str
+    provider: str
+    store_id: str
+    object_ref: Mapping[str, str]
+    size_bytes: int
+    domain: DomainProof
+    retention: str
+
+    def __post_init__(self):
+        from urllib.parse import urlsplit
+        if type(self.kind) is not str or self.kind != 'external_content':
+            raise _err('ExternalContent requires its explicit kind')
+        _ident(self.provider, 'ExternalContent.provider')
+        _ident(self.store_id, 'ExternalContent.store_id')
+        if not isinstance(self.object_ref, _RuntimeMapping) or set(self.object_ref) != {'uri', 'sha256'}:
+            raise _err('ExternalContent.object_ref requires only uri and sha256')
+        uri = _text(self.object_ref['uri'], 'ExternalContent.object_ref.uri', max_len=4096)
+        if any(ord(char) < 32 or ord(char) == 127 for char in uri):
+            raise _err('ExternalContent URI contains control characters')
+        try:
+            if not urlsplit(uri).scheme:
+                raise ValueError('missing scheme')
+        except ValueError as exc:
+            raise _err('ExternalContent URI requires an explicit valid scheme') from exc
+        _sha256(self.object_ref['sha256'], 'ExternalContent.object_ref.sha256')
+        object.__setattr__(self, 'object_ref', MappingProxyType(dict(self.object_ref)))
+        _int(self.size_bytes, 'ExternalContent.size_bytes', maximum=CONTROL_INT_MAX)
+        if (type(self.domain) is not DomainProof or not self.domain.durable
+                or self.domain.store_id != self.store_id):
+            raise _err('ExternalContent requires its original durable store domain')
+        _enum(self.retention, 'ExternalContent.retention', {'provider_persistent', 'engine_owned'})
+
+    def __hash__(self):
+        # Equality includes every field. This smaller hash is only a bounded
+        # in-process collection key and never a content/permission identity.
+        return hash((self.provider, self.store_id, self.object_ref['uri'], self.object_ref['sha256']))
 
 
 MAX_RECORD_MATERIAL_REFS = 64
 
 
 def validate_record_material_refs(refs):
-    """The native artifact subset of the material sidecar."""
+    """Closed material dependencies, without granting access or retention."""
     if type(refs) is not tuple:
-        raise _err("Record.material_refs must be a tuple of ArtifactRef")
+        raise _err('Record.material_refs must be a tuple of material references')
     if len(refs) > MAX_RECORD_MATERIAL_REFS:
-        raise _budget_err("Record.material_refs exceeds its reference budget")
+        raise _budget_err('Record.material_refs exceeds its reference budget')
     seen = {}
     for ref in refs:
-        if type(ref) is not ArtifactRef or ref.key != ref.digest:
-            raise _err("Record.material_refs requires content-addressed ArtifactRef")
-        previous = seen.setdefault((ref.store_id, ref.digest), ref.size_bytes)
+        if type(ref) is ArtifactRef and ref.key == ref.digest:
+            key = ('artifact', ref.store_id, ref.digest)
+        elif type(ref) is ExternalContent:
+            domain = ref.domain
+            key = ('external', ref.provider, ref.store_id, ref.object_ref['uri'], ref.object_ref['sha256'],
+                   domain.host_id, domain.namespace_digest, domain.challenge_digest, ref.retention)
+        else:
+            raise _err('Record.material_refs requires content-addressed ArtifactRef or exact ExternalContent')
+        previous = seen.setdefault(key, ref.size_bytes)
         if previous != ref.size_bytes:
-            raise _err("Record.material_refs has conflicting artifact sizes")
+            raise _err('Record.material_refs has conflicting material sizes')
     if len(set(refs)) != len(refs):
-        raise _err("Record.material_refs contains duplicate references")
+        raise _err('Record.material_refs contains duplicate references')
     return refs
 
 
@@ -773,7 +824,7 @@ def validate_record_material_refs(refs):
 class MaterialOutput:
     """In-process result from an adapter with a sealed material-output capability."""
     value: object
-    material_refs: tuple[ArtifactRef, ...] = ()
+    material_refs: tuple[ArtifactRef | ExternalContent, ...] = ()
 
     def __post_init__(self):
         validate_record_material_refs(self.material_refs)
@@ -806,7 +857,7 @@ class Record:
     sequence: int
     schema_ref: ArtifactRef | None = None
     block_partition: BlockPartition | None = None
-    material_refs: tuple[ArtifactRef, ...] = ()
+    material_refs: tuple[ArtifactRef | ExternalContent, ...] = ()
     _transport_hold: object | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self):
@@ -816,8 +867,8 @@ class Record:
         _exactly_one(self.payload_ref, self.inline, "Record payload")
         if self.inline is not None:
             object.__setattr__(self, "inline", _record_value(self.inline, "Record.inline"))
-        _int(self.encoded_bytes, "Record.encoded_bytes")
-        _int(self.sequence, "Record.sequence")
+        _int(self.encoded_bytes, "Record.encoded_bytes", maximum=CONTROL_INT_MAX)
+        _int(self.sequence, "Record.sequence", maximum=CONTROL_INT_MAX)
         _opt_ref(self.schema_ref, "Record.schema_ref")
         if self.block_partition is not None and type(self.block_partition) is not BlockPartition:
             raise _err("Record.block_partition must be a BlockPartition")
@@ -835,7 +886,7 @@ class SourcePoll:
 
     def __post_init__(self):
         _enum(self.status, "SourcePoll.status", _POLL_STATUSES)
-        _int(self.retry_after_ms, "SourcePoll.retry_after_ms")
+        _int(self.retry_after_ms, "SourcePoll.retry_after_ms", maximum=CONTROL_INT_MAX)
         if self.status == "record":
             if not isinstance(self.record, Record):
                 raise _err("SourcePoll.record status requires a Record")
@@ -908,26 +959,26 @@ class StageSpec:
         object.__setattr__(self, "occurrences", _str_tuple(self.occurrences, "StageSpec.occurrences"))
         object.__setattr__(self, "partitions", _str_tuple(self.partitions, "StageSpec.partitions"))
         _profile(self.profile, "StageSpec.profile")
-        _int(self.replica_min, "StageSpec.replica_min", minimum=1)
-        _int(self.replica_target, "StageSpec.replica_target", minimum=1)
-        _int(self.replica_max, "StageSpec.replica_max", minimum=1)
+        _int(self.replica_min, "StageSpec.replica_min", minimum=1, maximum=CONTROL_INT_MAX)
+        _int(self.replica_target, "StageSpec.replica_target", minimum=1, maximum=CONTROL_INT_MAX)
+        _int(self.replica_max, "StageSpec.replica_max", minimum=1, maximum=CONTROL_INT_MAX)
         if not self.replica_min <= self.replica_target <= self.replica_max:
             raise _err("StageSpec replicas must satisfy min<=target<=max")
-        _int(self.resident_bytes, "StageSpec.resident_bytes")
-        _int(self.output_bytes, "StageSpec.output_bytes")
-        _int(self.state_bytes, "StageSpec.state_bytes")
+        _int(self.resident_bytes, "StageSpec.resident_bytes", maximum=CONTROL_INT_MAX)
+        _int(self.output_bytes, "StageSpec.output_bytes", maximum=CONTROL_INT_MAX)
+        _int(self.state_bytes, "StageSpec.state_bytes", maximum=CONTROL_INT_MAX)
         object.__setattr__(self, "kernel_refs", _ref_tuple(self.kernel_refs, "StageSpec.kernel_refs"))
         if self.kernel_memory_bytes is not None:
             windows = _json_map(self.kernel_memory_bytes, "StageSpec.kernel_memory_bytes")
             if not windows or not windows.keys() <= set(self.occurrences):
                 raise _err("kernel memory windows must name assigned occurrences")
             for value in windows.values():
-                _int(value, "kernel memory window", minimum=1)
+                _int(value, "kernel memory window", minimum=1, maximum=CONTROL_INT_MAX)
             object.__setattr__(self, "kernel_memory_bytes", windows)
         if any(value is not None for value in (self.instance_resident_bytes, self.work_buffer_bytes,
                                                self.output_distributions)):
-            _int(self.instance_resident_bytes, 'StageSpec.instance_resident_bytes')
-            _int(self.work_buffer_bytes, 'StageSpec.work_buffer_bytes')
+            _int(self.instance_resident_bytes, 'StageSpec.instance_resident_bytes', maximum=CONTROL_INT_MAX)
+            _int(self.work_buffer_bytes, 'StageSpec.work_buffer_bytes', maximum=CONTROL_INT_MAX)
             if self.resident_bytes != self.instance_resident_bytes + self.work_buffer_bytes:
                 raise _err('StageSpec resident budget differs from instance plus work windows')
             if (not isinstance(self.output_distributions, _RuntimeMapping)
@@ -965,12 +1016,12 @@ class ExchangeSpec:
         object.__setattr__(self, "consumer_partitions", _str_tuple(self.consumer_partitions, "ExchangeSpec.consumer_partitions"))
         _enum(self.mode, "ExchangeSpec.mode", _MODES)
         _enum(self.routing, "ExchangeSpec.routing", _ROUTINGS)
-        object.__setattr__(self, "keys", _str_tuple(self.keys, "ExchangeSpec.keys"))
+        object.__setattr__(self, "keys", _tuple(self.keys, "ExchangeSpec.keys", _text))
         _opt_text(self.scope_id, "ExchangeSpec.scope_id")
-        _int(self.route_epoch, "ExchangeSpec.route_epoch")
-        _int(self.credit_rows, "ExchangeSpec.credit_rows", minimum=1)
-        _int(self.credit_bytes, "ExchangeSpec.credit_bytes", minimum=1)
-        _int(self.storage_bytes, "ExchangeSpec.storage_bytes")
+        _int(self.route_epoch, "ExchangeSpec.route_epoch", maximum=CONTROL_INT_MAX)
+        _int(self.credit_rows, "ExchangeSpec.credit_rows", minimum=1, maximum=CONTROL_INT_MAX)
+        _int(self.credit_bytes, "ExchangeSpec.credit_bytes", minimum=1, maximum=CONTROL_INT_MAX)
+        _int(self.storage_bytes, "ExchangeSpec.storage_bytes", maximum=CONTROL_INT_MAX)
         _ident(self.read_domain, "ExchangeSpec.read_domain")
         _text(self.reason, "ExchangeSpec.reason", max_len=1024)
         _enum(self.transport_requirement, 'ExchangeSpec.transport_requirement', {'any', 'same_process', 'same_host_shared'})
@@ -987,17 +1038,21 @@ class ExchangeSpec:
                 raise _err('Chunk exchanges use their domain budget, without a finite scope or edge storage')
 
 
-def _native_limits(value):
+def _validate_native_limits(value):
     allowed = {'memory_bytes', 'max_rss_bytes', 'max_scratch_bytes', 'max_row_bytes',
                'batch_rows', 'threads', 'partitions', 'timeout_s', 'admission_timeout_s',
                'cgroup_headroom_bytes'}
     if not isinstance(value, _RuntimeMapping) or set(value) - allowed:
         raise _err('unknown native resource limit')
     for key, amount in value.items():
-        valid = (type(amount) in (int, float) and math.isfinite(amount) and amount > 0
-                 if key.endswith('_s') else type(amount) is int and amount > 0)
+        valid = (type(amount) in (int, float) and math.isfinite(amount) and 0 < amount <= CONTROL_INT_MAX
+                 if key.endswith('_s') else type(amount) is int and 0 < amount <= CONTROL_INT_MAX)
         if not valid:
             raise _err('native resource limit must be finite and positive: ' + key)
+
+
+def _native_limits(value):
+    _validate_native_limits(value)
     return _json_map(value, 'native_limits')
 
 
@@ -1021,13 +1076,13 @@ class RuntimePolicy:
     def __post_init__(self):
         _enum(self.provider, "RuntimePolicy.provider", WORKER_PROVIDERS)
         _enum(self.durability, "RuntimePolicy.durability", _DURABILITIES)
-        _int(self.default_partitions, "RuntimePolicy.default_partitions", minimum=1)
-        _int(self.max_replicas, "RuntimePolicy.max_replicas", minimum=1)
+        _int(self.default_partitions, "RuntimePolicy.default_partitions", minimum=1, maximum=CONTROL_INT_MAX)
+        _int(self.max_replicas, "RuntimePolicy.max_replicas", minimum=1, maximum=CONTROL_INT_MAX)
         _bool(self.fusion, "RuntimePolicy.fusion")
-        _int(self.checkpoint_rows, "RuntimePolicy.checkpoint_rows", minimum=1)
-        _int(self.checkpoint_interval_ms, "RuntimePolicy.checkpoint_interval_ms", minimum=1)
-        _int(self.fairness_quantum_bytes, "RuntimePolicy.fairness_quantum_bytes", minimum=1)
-        _int(self.control_timeout_ms, "RuntimePolicy.control_timeout_ms", minimum=1)
+        _int(self.checkpoint_rows, "RuntimePolicy.checkpoint_rows", minimum=1, maximum=CONTROL_INT_MAX)
+        _int(self.checkpoint_interval_ms, "RuntimePolicy.checkpoint_interval_ms", minimum=1, maximum=CONTROL_INT_MAX)
+        _int(self.fairness_quantum_bytes, "RuntimePolicy.fairness_quantum_bytes", minimum=1, maximum=CONTROL_INT_MAX)
+        _int(self.control_timeout_ms, "RuntimePolicy.control_timeout_ms", minimum=1, maximum=CONTROL_INT_MAX)
         _ident(self.store_id, "RuntimePolicy.store_id")
         _enum(self.required_recovery, "RuntimePolicy.required_recovery", _RECOVERIES)
         if self.worker_mode is not None:
@@ -1035,7 +1090,7 @@ class RuntimePolicy:
             if self.provider != "local":
                 raise _err("thread worker mode requires the local provider")
         if self.max_active_workers is not None:
-            _int(self.max_active_workers, "RuntimePolicy.max_active_workers", minimum=1)
+            _int(self.max_active_workers, "RuntimePolicy.max_active_workers", minimum=1, maximum=CONTROL_INT_MAX)
         if self.native_limits is not None:
             object.__setattr__(self, 'native_limits', _native_limits(self.native_limits))
 
@@ -1052,9 +1107,9 @@ class ResidencyPlan:
     def __post_init__(self):
         groups = _tuple(self.simultaneous_groups, "ResidencyPlan.simultaneous_groups", lambda v, l: _str_tuple(v, l))
         object.__setattr__(self, "simultaneous_groups", groups)
-        _int(self.control_reserved_bytes, "ResidencyPlan.control_reserved_bytes")
-        _int(self.consumer_reserved_slots, "ResidencyPlan.consumer_reserved_slots")
-        _int(self.required_spill_bytes, "ResidencyPlan.required_spill_bytes")
+        _int(self.control_reserved_bytes, "ResidencyPlan.control_reserved_bytes", maximum=CONTROL_INT_MAX)
+        _int(self.consumer_reserved_slots, "ResidencyPlan.consumer_reserved_slots", maximum=CONTROL_INT_MAX)
+        _int(self.required_spill_bytes, "ResidencyPlan.required_spill_bytes", maximum=CONTROL_INT_MAX)
         object.__setattr__(self, 'execution_progress', freeze_execution_progress(self.execution_progress))
         object.__setattr__(self, 'execution_group_progress', freeze_execution_progress(self.execution_group_progress))
 
@@ -1068,7 +1123,7 @@ class FiniteScope:
 
     def __post_init__(self):
         _ident(self.scope_id, "FiniteScope.scope_id")
-        _int(self.generation, "FiniteScope.generation")
+        _int(self.generation, "FiniteScope.generation", maximum=CONTROL_INT_MAX)
         object.__setattr__(self, "membership", _str_tuple(self.membership, "FiniteScope.membership"))
         if len(self.membership) != len(set(self.membership)):
             raise _err("FiniteScope.membership must be unique")
@@ -1110,7 +1165,7 @@ class PhysicalDataflow:
         object.__setattr__(self, 'chunk_policies', MappingProxyType(dict(self.chunk_policies)))
         _sha256(self.dag_id, "PhysicalDataflow.dag_id")
         _sha256(self.plan_id, "PhysicalDataflow.plan_id")
-        _int(self.plan_revision, "PhysicalDataflow.plan_revision")
+        _int(self.plan_revision, "PhysicalDataflow.plan_revision", maximum=CONTROL_INT_MAX)
         object.__setattr__(self, "stages", _tuple(self.stages, "PhysicalDataflow.stages", lambda v, l: _is_stage(v, l)))
         object.__setattr__(self, "exchanges", _tuple(self.exchanges, "PhysicalDataflow.exchanges", lambda v, l: _is_exchange(v, l)))
         if not isinstance(self.residency, ResidencyPlan):
@@ -1204,8 +1259,6 @@ class SealedExecution:
         object.__setattr__(self, "source_refs", _ref_tuple(self.source_refs, "SealedExecution.source_refs"))
         _ref(self.constants_ref, "SealedExecution.constants_ref")
 
-
-CONTROL_INT_MAX = 2**63 - 1
 
 
 def _chunk_int(value, label, minimum=0):
@@ -1385,12 +1438,15 @@ class PartitionWork:
 
 WORK_CHUNK_MEDIA = "application/x-demiflow-work-chunk-v1"
 WORK_COMPLETION_MEDIA = "application/x-demiflow-work-completion-v1"
+WORK_COMPLETION_SCHEMA_V2 = 'demiflow.work_completion.v2'
+CUT_CONTRIBUTION_SCHEMA_V7 = 'demiflow.dataflow_cut_contribution.v7'
+RECOVERY_IMAGE_SCHEMA_V7 = 'demiflow.dataflow_recovery_image.v7'
 
 
 @dataclass(frozen=True)
 class WorkCompletion:
     """A finished logical work and its held evidence, never a commit receipt."""
-    schema: Literal["demiflow.work_completion.v1"]
+    schema: Literal["demiflow.work_completion.v1", "demiflow.work_completion.v2"]
     run_id: str
     action_id: str
     attempt: int
@@ -1412,10 +1468,18 @@ class WorkCompletion:
     sinks: Mapping[str, ArtifactRef]
     completion_reason: Literal["source_exhausted", "terminal_satisfied", "chunk_exhausted"]
     chunk: WorkChunk | None = None
+    boundary_ref: ArtifactRef | None = None
 
     def __post_init__(self):
-        if self.schema != "demiflow.work_completion.v1" or (self.chunk is not None and type(self.chunk) is not WorkChunk):
+        if self.schema not in ("demiflow.work_completion.v1", WORK_COMPLETION_SCHEMA_V2) or (self.chunk is not None and type(self.chunk) is not WorkChunk):
             raise _err("WorkCompletion requires a supported schema and typed chunk")
+        if self.schema == WORK_COMPLETION_SCHEMA_V2:
+            from .local_boundary import COMPLETED_BOUNDARY_MEDIA
+            if (self.chunk is not None or type(self.boundary_ref) is not ArtifactRef
+                    or self.boundary_ref.media_type != COMPLETED_BOUNDARY_MEDIA):
+                raise _err('Whole completion v2 requires its original completed boundary')
+        elif self.boundary_ref is not None:
+            raise _err('Historical completion cannot infer a completed boundary')
         for name in ('run_id', 'action_id', 'fence', 'stage_id', 'partition_id',
                      'allocation_id', 'boot_id', 'participant_id'):
             _ident(getattr(self, name), 'WorkCompletion.' + name)
@@ -1442,7 +1506,7 @@ class WorkCompletion:
         if self.completion_reason == 'source_exhausted' and any(not c.end_of_input for c in self.sources):
             raise _err('Whole source exhaustion requires actual source EOF cursors')
         states = _ref_map(self.operator_states, 'WorkCompletion.operator_states')
-        if states:
+        if states and self.schema != WORK_COMPLETION_SCHEMA_V2:
             raise _err('A finished work cannot carry resumable operator state')
         object.__setattr__(self, 'operator_states', states)
         if not isinstance(self.channels, _RuntimeMapping):
@@ -1594,7 +1658,7 @@ class ReadyWork:
         self.__post_init__()
 
     def __post_init__(self):
-        _int(self.resident_bytes, "ReadyWork.resident_bytes")
+        _int(self.resident_bytes, "ReadyWork.resident_bytes", maximum=CONTROL_INT_MAX)
         if self.work is not None:
             if not isinstance(self.work, PartitionWork) or self._preparation is not None:
                 raise _err('ReadyWork requires one immutable PartitionWork')
@@ -1655,12 +1719,12 @@ class WorkerLease:
         _ident(self.host_id, "WorkerLease.host_id")
         _text(self.endpoint_ref, "WorkerLease.endpoint_ref", max_len=1024)
         _ref(self.grant_ref, "WorkerLease.grant_ref")
-        _int(self.expires_at_ms, "WorkerLease.expires_at_ms")
+        _int(self.expires_at_ms, "WorkerLease.expires_at_ms", maximum=CONTROL_INT_MAX)
 
 
 @dataclass(frozen=True)
 class WorkerAssignment:
-    schema: Literal["demiflow.dataflow_assignment.v3", "demiflow.dataflow_assignment.v4", "demiflow.dataflow_assignment.v5", "demiflow.dataflow_assignment.v6", "demiflow.dataflow_assignment.v7", "demiflow.dataflow_assignment.v8", "demiflow.dataflow_assignment.v9"]
+    schema: Literal["demiflow.dataflow_assignment.v3", "demiflow.dataflow_assignment.v4", "demiflow.dataflow_assignment.v5", "demiflow.dataflow_assignment.v6", "demiflow.dataflow_assignment.v7", "demiflow.dataflow_assignment.v8", "demiflow.dataflow_assignment.v9", "demiflow.dataflow_assignment.v10"]
     run_id: str
     action_id: str
     attempt: int
@@ -1684,31 +1748,41 @@ class WorkerAssignment:
     diagnostic_buffer_bytes: int = 0
     capture_cohort: tuple[str, ...] = ()
     track_input_progress: bool = False
+    request_bindings: RequestBindings | None = None
 
     def __post_init__(self):
+        if not isinstance(self.bounds, Bounds):
+            raise _err('WorkerAssignment.bounds must be a Bounds')
+        if self.schema == 'demiflow.dataflow_assignment.v10':
+            if type(self.request_bindings) is not RequestBindings:
+                raise _err('Assignment v10 requires explicit original request bindings')
+            from .request_shares import check_request_bindings_bounds
+            check_request_bindings_bounds(self.request_bindings, self.bounds)
+        elif self.request_bindings is not None:
+            raise _err('Historical assignments cannot acquire inferred request bindings')
         cohort = _str_tuple(self.capture_cohort, "WorkerAssignment.capture_cohort")
         if cohort != tuple(sorted(set(cohort))) or len(cohort) > self.bounds.max_partitions:
             raise _err("capture cohort must be bounded unique canonical partitions")
         if type(self.track_input_progress) is not bool or (self.track_input_progress
-                and self.schema not in ('demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9')):
+                and self.schema not in ('demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10')):
             raise _err('input progress requires a bool in assignment v8')
-        if cohort and self.schema not in ("demiflow.dataflow_assignment.v7", "demiflow.dataflow_assignment.v8", "demiflow.dataflow_assignment.v9"):
+        if cohort and self.schema not in ("demiflow.dataflow_assignment.v7", "demiflow.dataflow_assignment.v8", "demiflow.dataflow_assignment.v9", "demiflow.dataflow_assignment.v10"):
             raise _err("capture cohort requires assignment v7")
         object.__setattr__(self, "capture_cohort", cohort)
         from .diagnostics import diagnostic_selection
         object.__setattr__(self, 'diagnostics', diagnostic_selection(self.diagnostics, self.diagnostic_buffer_bytes))
-        if self.schema not in ('demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9') and self.diagnostics:
+        if self.schema not in ('demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10') and self.diagnostics:
             raise _err('diagnostic deployment configuration requires assignment v6')
         if self.model_bindings is not None:
             object.__setattr__(self, "model_bindings", _json_map(self.model_bindings, "WorkerAssignment.model_bindings"))
         version = "v4" if self.model_bindings is not None else "v3"
-        if self.schema not in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9') and self.schema != "demiflow.dataflow_assignment." + version:
+        if self.schema not in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10') and self.schema != "demiflow.dataflow_assignment." + version:
             raise _err("assignment model bindings differ from its schema")
         _int(self.exchange_shared_min_bytes, 'WorkerAssignment.exchange_shared_min_bytes', minimum=1, maximum=2**63 - 1)
-        if self.schema not in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9'):
+        if self.schema not in ('demiflow.dataflow_assignment.v5', 'demiflow.dataflow_assignment.v6', 'demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'):
             if self.exchange_shared_min_bytes != 1 << 20 or self.chunk_policies is not None:
                 raise _err('transport configuration requires explicit assignment v5')
-        if self.schema == 'demiflow.dataflow_assignment.v9':
+        if self.schema in ('demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'):
             if not isinstance(self.chunk_policies, _RuntimeMapping):
                 raise _err('assignment v9 requires its typed chunk policy map')
             if len(self.chunk_policies) > self.bounds.max_pending_events:
@@ -1723,10 +1797,10 @@ class WorkerAssignment:
                 raise _err('nonempty assignment chunk policies require explicit assignment v9')
         _ident(self.run_id, "WorkerAssignment.run_id")
         _ident(self.action_id, "WorkerAssignment.action_id")
-        _int(self.attempt, "WorkerAssignment.attempt")
+        _int(self.attempt, "WorkerAssignment.attempt", maximum=CONTROL_INT_MAX)
         _ident(self.fence, "WorkerAssignment.fence")
         _sha256(self.plan_id, "WorkerAssignment.plan_id")
-        _int(self.plan_revision, "WorkerAssignment.plan_revision")
+        _int(self.plan_revision, "WorkerAssignment.plan_revision", maximum=CONTROL_INT_MAX)
         if not isinstance(self.lease, WorkerLease):
             raise _err("WorkerAssignment.lease must be a WorkerLease")
         if not isinstance(self.sealed, SealedExecution):
@@ -1734,7 +1808,7 @@ class WorkerAssignment:
         object.__setattr__(self, "stages", _tuple(self.stages, "WorkerAssignment.stages", _is_stage))
         object.__setattr__(self, "inputs", _tuple(self.inputs, "WorkerAssignment.inputs", _is_exchange))
         object.__setattr__(self, "outputs", _tuple(self.outputs, "WorkerAssignment.outputs", _is_exchange))
-        if self.schema != 'demiflow.dataflow_assignment.v9' and any(
+        if self.schema not in ('demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10') and any(
                 item.chunk_domain_id is not None for item in (*self.inputs, *self.outputs)):
             raise _err('Chunk exchange assignment requires the complete D14 activation protocol')
         object.__setattr__(self, "source_splits", _tuple(self.source_splits, "WorkerAssignment.source_splits", _is_split))
@@ -1744,7 +1818,7 @@ class WorkerAssignment:
         if self.native_limits is not None:
             object.__setattr__(self, 'native_limits', _native_limits(self.native_limits))
 
-        if self.schema == 'demiflow.dataflow_assignment.v9':
+        if self.schema in ('demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'):
             from .chunk_assignment import validate_chunk_assignment
             validate_chunk_assignment(self)
 
@@ -1765,9 +1839,9 @@ class CutRequest:
 
     def __post_init__(self):
         _sha256(self.cut_id, "CutRequest.cut_id")
-        _int(self.sequence, "CutRequest.sequence")
-        _int(self.plan_revision, "CutRequest.plan_revision")
-        _int(self.route_epoch, "CutRequest.route_epoch")
+        _int(self.sequence, "CutRequest.sequence", maximum=CONTROL_INT_MAX)
+        _int(self.plan_revision, "CutRequest.plan_revision", maximum=CONTROL_INT_MAX)
+        _int(self.route_epoch, "CutRequest.route_epoch", maximum=CONTROL_INT_MAX)
         object.__setattr__(self, "participants", _str_tuple(self.participants, "CutRequest.participants"))
         if len(self.participants) != len(set(self.participants)):
             raise _err("CutRequest.participants must be unique")
@@ -1859,13 +1933,20 @@ class CutContribution:
             return
         from .chunk_checkpoint import CONTRIBUTION_SCHEMA
         chunk_version = self.schema == CONTRIBUTION_SCHEMA
-        if (self.schema not in ('demiflow.dataflow_cut_contribution.v4', 'demiflow.dataflow_cut_contribution.v5', CONTRIBUTION_SCHEMA)
+        if (self.schema not in ('demiflow.dataflow_cut_contribution.v4', 'demiflow.dataflow_cut_contribution.v5', CONTRIBUTION_SCHEMA, CUT_CONTRIBUTION_SCHEMA_V7)
                 or (self.chunk is not None and (not chunk_version or type(self.chunk) is not WorkChunk))):
             raise _err('Unsupported work contribution schema')
         _sha256(self.work_id, 'CutContribution.work_id')
         _ident(self.allocation_id, 'CutContribution.allocation_id')
         _int(self.assignment_epoch, 'CutContribution.assignment_epoch', minimum=1, maximum=2**63-1)
         _opt_ref(self.completion_ref, 'CutContribution.completion_ref')
+        if self.schema == CUT_CONTRIBUTION_SCHEMA_V7:
+            from .local_boundary import LOCAL_BOUNDARY_MEDIA_V4
+            if (type(self.completion_ref) is not ArtifactRef or self.completion_ref.media_type != WORK_COMPLETION_MEDIA
+                    or type(self.local_boundary_ref) is not ArtifactRef
+                    or self.local_boundary_ref.media_type != LOCAL_BOUNDARY_MEDIA_V4):
+                raise _err('Completed whole contribution requires original completion and local v4 boundary')
+            return
         if self.completion_ref is not None and self.operator_states:
             raise _err('Completion contribution cannot carry resumable operator state')
         if self.schema == 'demiflow.dataflow_cut_contribution.v5' or chunk_version and self.local_boundary_ref is not None:
@@ -1930,8 +2011,10 @@ class RecoveryImage:
             if completed or self.resume_work_ids or self.material_roots or self.evidence_refs:
                 raise _err('Historical RecoveryImage cannot carry inferred work or artifact roles')
             return
-        if self.schema != RECOVERY_IMAGE_SCHEMA or self.cut.work_specs is None:
+        if self.schema not in (RECOVERY_IMAGE_SCHEMA, RECOVERY_IMAGE_SCHEMA_V7) or self.cut.work_specs is None:
             raise _err('Current RecoveryImage requires a logical-work cut')
+        if self.schema == RECOVERY_IMAGE_SCHEMA_V7 and self.cut.schema != 'demiflow.dataflow_cut_request.v4':
+            raise _err('Whole recovery v7 requires its original whole-work cut')
         ids = _str_tuple(self.resume_work_ids, 'RecoveryImage.resume_work_ids')
         object.__setattr__(self, 'resume_work_ids', ids)
         material, evidence = canonical_recovery_roots(self.material_roots, self.evidence_refs)
@@ -1943,8 +2026,11 @@ class RecoveryImage:
         participants = set()
         work_ids = set()
         from .dataflow_codec import compute_participant_id
+        contribution_versions = (('demiflow.dataflow_cut_contribution.v5', CUT_CONTRIBUTION_SCHEMA_V7)
+            if self.schema == RECOVERY_IMAGE_SCHEMA_V7 else
+            ('demiflow.dataflow_cut_contribution.v4', 'demiflow.dataflow_cut_contribution.v5'))
         for contribution in self.contributions:
-            if contribution.schema not in ('demiflow.dataflow_cut_contribution.v4', 'demiflow.dataflow_cut_contribution.v5'):
+            if contribution.schema not in contribution_versions:
                 raise _err('Current RecoveryImage cannot inherit participant-only contributions')
             if contribution.participant_id in participants or contribution.work_id in work_ids:
                 raise _err('RecoveryImage repeats a participant or logical work')
@@ -2065,10 +2151,29 @@ class EffectReply:
         _opt_ref(self.receipt_ref, "EffectReply.receipt_ref")
 
 
+def _validate_worker_event_binding(schema, kind, payload):
+    """Check passive event/work shape; original journal/host authority is separate."""
+    physical_only = {'ready', 'closed'}
+    if schema == 'demiflow.dataflow_event.v3':
+        # Storage observations describe the actual physical lease even while
+        # idle. A real startup failure likewise has no invented business work.
+        if kind in physical_only | {'idle', 'failure', 'check_grant'} | STORAGE_CHECKPOINT_EVENTS:
+            return
+        if (kind == 'artifact' and isinstance(payload, _RuntimeMapping)
+                and payload.get('kind') in {'begin_staging', 'grow_staging', 'inspect', 'release_staging'}):
+            return
+        raise _err('Business WorkerEvent requires its original work and assignment epoch')
+    if schema == 'demiflow.dataflow_event.v4' and kind in physical_only:
+        raise _err('Physical WorkerEvent cannot acquire a business work identity')
+    # Runner idle describes the quiet frontier of its frozen original work.
+    # It keeps that work/epoch even after the physical executor is rebound.
+    # 03 authenticates the current owner and activity generation separately.
+
+
 @dataclass(frozen=True)
 class WorkerEvent:
-    schema: Literal["demiflow.dataflow_event.v3", "demiflow.dataflow_event.v4", "demiflow.dataflow_event.v5"]
-    kind: Literal["ready", "work_started", "work_finished", "work_released", "chunk_ready", "progress", "cut", "effect", "artifact", "reserve", "read_action", "read_configuration", "restrict_recovery", "check_grant", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_pressure", "checkpoint_captured", "checkpoint_saved", "checkpoint_gap_saved", "checkpoint_released", "checkpoint_completed", "checkpoint_storage_quiesced", "checkpoint_storage_resumed"]
+    schema: Literal["demiflow.dataflow_event.v3", "demiflow.dataflow_event.v4", "demiflow.dataflow_event.v5", "demiflow.dataflow_event.v6"]
+    kind: Literal["ready", "work_started", "work_finished", "work_released", "chunk_ready", "progress", "cut", "effect", "artifact", "reserve", "read_action", "restrict_recovery", "check_grant", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_pressure", "checkpoint_captured", "checkpoint_saved", "checkpoint_gap_saved", "checkpoint_released", "checkpoint_completed", "checkpoint_storage_quiesced", "checkpoint_storage_resumed"]
     operation_id: str
     run_id: str
     attempt: int
@@ -2084,29 +2189,30 @@ class WorkerEvent:
     assignment_epoch: int | None = None
 
     def __post_init__(self):
-        if self.schema in ("demiflow.dataflow_event.v4", "demiflow.dataflow_event.v5"):
+        if self.schema in ("demiflow.dataflow_event.v4", "demiflow.dataflow_event.v5", "demiflow.dataflow_event.v6"):
             _sha256(self.work_id, "WorkerEvent.work_id")
-            _int(self.assignment_epoch, "WorkerEvent.assignment_epoch", minimum=1)
+            _int(self.assignment_epoch, "WorkerEvent.assignment_epoch", minimum=1, maximum=CONTROL_INT_MAX)
         elif (self.schema != "demiflow.dataflow_event.v3" or self.work_id is not None
                 or self.assignment_epoch is not None or self.kind in {"work_started", "work_finished", "work_released"}):
             raise _err("WorkerEvent work identity differs from its schema")
         from .chunk_control import CHUNK_EVENT_SCHEMA, CHUNK_EVENT_KINDS, validate_chunk_event_shape
         _enum(self.kind, "WorkerEvent.kind",
-              CHUNK_EVENT_KINDS if self.schema == CHUNK_EVENT_SCHEMA else _EVENT_KINDS)
+              {'checkpoint_completed'} if self.schema == 'demiflow.dataflow_event.v6'
+              else CHUNK_EVENT_KINDS if self.schema == CHUNK_EVENT_SCHEMA else _EVENT_KINDS)
         _sha256(self.operation_id, "WorkerEvent.operation_id")
         _ident(self.run_id, "WorkerEvent.run_id")
-        _int(self.attempt, "WorkerEvent.attempt")
+        _int(self.attempt, "WorkerEvent.attempt", maximum=CONTROL_INT_MAX)
         _ident(self.fence, "WorkerEvent.fence")
         _ident(self.allocation_id, "WorkerEvent.allocation_id")
         _ident(self.boot_id, "WorkerEvent.boot_id")
-        _int(self.plan_revision, "WorkerEvent.plan_revision")
+        _int(self.plan_revision, "WorkerEvent.plan_revision", maximum=CONTROL_INT_MAX)
         _ident(self.scope_id, "WorkerEvent.scope_id")
-        _int(self.controller_epoch, "WorkerEvent.controller_epoch")
+        _int(self.controller_epoch, "WorkerEvent.controller_epoch", maximum=CONTROL_INT_MAX)
         _opt_ref(self.payload_ref, "WorkerEvent.payload_ref")
         _exactly_one(self.payload_ref, self.payload, "WorkerEvent payload")
         from .checkpoint_control import validate_checkpoint_event_shape
         validate_checkpoint_event_shape(self.kind, self.payload, work_id=self.work_id,
-                                        assignment_epoch=self.assignment_epoch)
+                                        assignment_epoch=self.assignment_epoch, event_schema=self.schema)
         from .checkpoint_storage_control import validate_checkpoint_storage_event_shape
         validate_checkpoint_storage_event_shape(self.kind, self.payload)
         if self.payload is not None:
@@ -2114,6 +2220,7 @@ class WorkerEvent:
             from .transport import validate_event_transport
             validate_event_transport(self.kind, self.payload, work_id=self.work_id,
                                      assignment_epoch=self.assignment_epoch)
+        _validate_worker_event_binding(self.schema, self.kind, self.payload)
         validate_chunk_event_shape(self.schema, self.kind, self.payload, self.payload_ref, identity=vars(self))
         if self.schema == CHUNK_EVENT_SCHEMA:
             return
@@ -2147,20 +2254,34 @@ class TerminalResult:
     write_receipts: Mapping[str, Mapping[str, Json]]
 
     def __post_init__(self):
-        _ident(self.kind, "TerminalResult.kind")
-        if self.rows is not None:
-            _int(self.rows, "TerminalResult.rows")
-        object.__setattr__(self, "scalar", _json_scalar(self.scalar, "TerminalResult.scalar"))
-        _opt_ref(self.result_ref, "TerminalResult.result_ref")
-        _write_result(self.write_result, "TerminalResult.write_result")
-        _bool(self.complete, "TerminalResult.complete")
-        _enum(self.completion, "TerminalResult.completion", _COMPLETIONS)
-        if self.complete != (self.completion in {"source_exhausted", "terminal_satisfied"}):
-            raise _err("TerminalResult completion and complete disagree")
-        if self.kind in {"take", "take_all", "iter_rows", "iter_batches", "materialize", "run"}:
-            if self.scalar is not None or self.write_result is not None:
-                raise _err("Consumer actions do not return legacy scalar or write results")
-        object.__setattr__(self, "write_receipts", _result_write_receipts(self.write_receipts))
+        _enum(self.kind, "TerminalResult.kind", _ACTION_KINDS)
+        _terminal_result_facts(self)
+
+
+@dataclass(frozen=True)
+class _HistoricalTerminalResult(TerminalResult):
+    """Original result fields for reading only; absent from the wire whitelist."""
+    write_receipts: Mapping[str, Mapping[str, Json]] = field(default_factory=dict, init=False)
+
+    def __post_init__(self):
+        _terminal_result_facts(self)
+
+
+def _terminal_result_facts(value):
+    """Keep the original read checks without promoting old action kinds."""
+    _ident(value.kind, "TerminalResult.kind")
+    if value.rows is not None:
+        _int(value.rows, "TerminalResult.rows", maximum=CONTROL_INT_MAX)
+    object.__setattr__(value, "scalar", _json_scalar(value.scalar, "TerminalResult.scalar"))
+    _opt_ref(value.result_ref, "TerminalResult.result_ref")
+    _write_result(value.write_result, "TerminalResult.write_result")
+    _bool(value.complete, "TerminalResult.complete")
+    _enum(value.completion, "TerminalResult.completion", _COMPLETIONS)
+    if value.complete != (value.completion in {"source_exhausted", "terminal_satisfied"}):
+        raise _err("TerminalResult completion and complete disagree")
+    if value.kind in _ACTION_KINDS and (value.scalar is not None or value.write_result is not None):
+        raise _err("Consumer actions do not return legacy scalar or write results")
+    object.__setattr__(value, "write_receipts", _result_write_receipts(value.write_receipts))
 
 
 def _validate_result_write_receipts(value):
@@ -2351,9 +2472,11 @@ class EncodedRecord:
             raise _err("EncodedRecord.data must be bytes")
         _opt_ref(self.ref, "EncodedRecord.ref")
         _exactly_one(self.data, self.ref, "EncodedRecord payload")
-        _int(self.encoded_bytes, "EncodedRecord.encoded_bytes")
-        _int(self.decoded_upper_bytes, "EncodedRecord.decoded_upper_bytes")
-        _int(self.sequence, "EncodedRecord.sequence")
+        _int(self.encoded_bytes, "EncodedRecord.encoded_bytes", maximum=CONTROL_INT_MAX)
+        if self.data is not None and self.encoded_bytes != len(self.data):
+            raise _err("EncodedRecord.encoded_bytes must equal its inline byte length")
+        _int(self.decoded_upper_bytes, "EncodedRecord.decoded_upper_bytes", maximum=CONTROL_INT_MAX)
+        _int(self.sequence, "EncodedRecord.sequence", maximum=CONTROL_INT_MAX)
 
 
 @dataclass(frozen=True)
@@ -2379,10 +2502,10 @@ class ProducerCompletion:
 
     def __post_init__(self):
         _ident(self.partition_id, "ProducerCompletion.partition_id")
-        _int(self.generation, "ProducerCompletion.generation")
+        _int(self.generation, "ProducerCompletion.generation", maximum=CONTROL_INT_MAX)
         _enum(self.status, "ProducerCompletion.status", _PRODUCER_STATUSES)
         # No record was emitted by an empty producer: its last index is -1.
-        _int(self.last_sequence, "ProducerCompletion.last_sequence", minimum=-1)
+        _int(self.last_sequence, "ProducerCompletion.last_sequence", minimum=-1, maximum=CONTROL_INT_MAX)
         _ref(self.manifest_ref, "ProducerCompletion.manifest_ref")
 
 
@@ -2398,8 +2521,8 @@ class CreditLease:
         _sha256(self.operation_id, "CreditLease.operation_id")
         _ident(self.channel_id, "CreditLease.channel_id")
         _ident(self.reader_id, "CreditLease.reader_id")
-        _int(self.rows, "CreditLease.rows")
-        _int(self.size_bytes, "CreditLease.size_bytes")
+        _int(self.rows, "CreditLease.rows", maximum=CONTROL_INT_MAX)
+        _int(self.size_bytes, "CreditLease.size_bytes", maximum=CONTROL_INT_MAX)
 
 
 @dataclass(frozen=True)
@@ -2413,7 +2536,7 @@ class AggregateState:
         _ident(self.kind, "AggregateState.kind")
         _text(self.schema_version, "AggregateState.schema_version")
         _ref(self.state_ref, "AggregateState.state_ref")
-        _int(self.count, "AggregateState.count")
+        _int(self.count, "AggregateState.count", maximum=CONTROL_INT_MAX)
 
 
 @dataclass(frozen=True)
@@ -2492,7 +2615,7 @@ class WorkerStep:
     events: tuple[WorkerEvent, ...]
 
     def __post_init__(self):
-        _int(self.processed, "WorkerStep.processed")
+        _int(self.processed, "WorkerStep.processed", maximum=CONTROL_INT_MAX)
         _bool(self.blocked, "WorkerStep.blocked")
         _bool(self.end_of_input, "WorkerStep.end_of_input")
         object.__setattr__(self, "events", _tuple(self.events, "WorkerStep.events", lambda v, l: _is_event(v, l)))
@@ -2512,8 +2635,8 @@ class ExecutionStatus:
 
     def __post_init__(self):
         _enum(self.state, "ExecutionStatus.state", _EXECUTION_STATES)
-        _int(self.pending_events, "ExecutionStatus.pending_events")
-        _int(self.confirmed_rows, "ExecutionStatus.confirmed_rows")
+        _int(self.pending_events, "ExecutionStatus.pending_events", maximum=CONTROL_INT_MAX)
+        _int(self.confirmed_rows, "ExecutionStatus.confirmed_rows", maximum=CONTROL_INT_MAX)
 
 
 @dataclass(frozen=True)
@@ -2526,7 +2649,7 @@ class NodeObservation:
 
     def __post_init__(self):
         _sha256(self.occurrence_id, "NodeObservation.occurrence_id")
-        _int(self.attempt, "NodeObservation.attempt")
+        _int(self.attempt, "NodeObservation.attempt", maximum=CONTROL_INT_MAX)
         _sha256(self.plan_id, "NodeObservation.plan_id")
         _bool(self.observed, "NodeObservation.observed")
         object.__setattr__(self, "metrics", _json_map(self.metrics, "NodeObservation.metrics"))
@@ -2542,6 +2665,9 @@ class RuntimeServices:
     check_stop: Callable[[], None]
     constants: Mapping[str, Json]
     programs: Mapping[str, LoadedProgram]
+    # Original admitted host facts, supplied by the host through the worker.
+    # An explicit empty tuple grants no source access; there is no local default.
+    host_source_domains: tuple[str, ...]
 
     # Installed by the worker host. SQL and all relational semantics belong
     # to the operator; this one port supervises the process under the grant.
@@ -2569,9 +2695,26 @@ class RuntimeServices:
     # Original work-scoped producer buffer port; never a wire grant.
     output_buffer: Callable[..., object] | None = None
 
+    # Passive original stage closure and one physical sender, never wire authority.
+    request_bindings: RequestBindings | None = None
+    request_control: RequestControl | None = None
+
     def __post_init__(self):
         if not isinstance(self.bounds, Bounds):
             raise _err("RuntimeServices.bounds must be a Bounds")
+        domains = self.host_source_domains
+        if type(domains) is not tuple or len(domains) > self.bounds.max_nodes:
+            raise _err('RuntimeServices.host_source_domains requires a bounded tuple')
+        for domain in domains:
+            _ident(domain, 'RuntimeServices.host_source_domains member')
+        if domains != tuple(sorted(set(domains))):
+            raise _err('RuntimeServices.host_source_domains must be unique and sorted')
+        if self.execution_slots is not None:
+            # Shape only: 09 still binds the actual admitted physical owner.
+            # Static lookup never executes a property or a dynamic user hook.
+            for name in ('try_begin', 'finish', 'callbacks_idle'):
+                if not callable(inspect.getattr_static(self.execution_slots, name, None)):
+                    raise _err('RuntimeServices.execution_slots requires its declared callable ports')
         if type(self.peer_bind_host) is not str:
             raise _err("RuntimeServices.peer_bind_host must be an IPv4 address")
         try:
@@ -2582,6 +2725,16 @@ class RuntimeServices:
             raise _err("RuntimeServices.peer_bind_host requires an advertised unicast address")
         if not isinstance(self.assignment, WorkerAssignment):
             raise _err("RuntimeServices.assignment must be a WorkerAssignment")
+        if self.assignment.schema == 'demiflow.dataflow_assignment.v10':
+            if (type(self.request_bindings) is not RequestBindings
+                    or self.request_bindings != self.assignment.request_bindings):
+                raise _err('Runtime services must retain the assignment request bindings')
+            has_quota = (any(policy.quotas for policy in self.request_bindings.policies.values())
+                         or any(resource.limit is not None for resource in self.request_bindings.resources.values()))
+            if not has_quota and self.request_control is not None:
+                raise _err('A request declaration without quotas has no sender control')
+        elif self.request_bindings is not None or self.request_control is not None:
+            raise _err('Historical runtime services cannot infer new request authority')
         self._validate_work_view()
         object.__setattr__(self, "constants", _json_map(self.constants, "RuntimeServices.constants"))
         if not isinstance(self.programs, _RuntimeMapping):
@@ -2622,11 +2775,12 @@ class RuntimeServices:
                 raise _err('RuntimeServices.work is outside the physical service range')
             if self.work.chunk is not None:
                 from .chunk_work import validate_chunk_work
-                if self.assignment.schema != 'demiflow.dataflow_assignment.v9':
+                if self.assignment.schema not in ('demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10'):
                     raise _err('RuntimeServices chunk work requires its explicit deployed domain')
                 validate_chunk_work(self.work, action_id=self.assignment.action_id,
                     plan_revision=self.assignment.plan_revision, stages=self.assignment.stages,
-                    splits=self.assignment.source_splits, policies=self.assignment.chunk_policies)
+                    splits=self.assignment.source_splits, policies=self.assignment.chunk_policies,
+                    bounds=self.assignment.bounds)
             else:
                 from .dataflow_codec import compute_whole_work_id
                 if self.work.work_id != compute_whole_work_id(self.assignment.action_id,
@@ -2661,8 +2815,9 @@ class RuntimeServices:
         The other fields were validated when this value was built and are shared
         unchanged; rebuilding it would validate its frozen constants a second time.
         """
+        frozen = _source_snapshots(snapshots)
         bound = copy(self)
-        object.__setattr__(bound, "source_snapshots", _source_snapshots(snapshots))
+        object.__setattr__(bound, "source_snapshots", frozen)
         return bound
 
     def with_journal(self, journal, *, store=None):
@@ -2729,7 +2884,7 @@ class ScheduleChoice:
     def __post_init__(self):
         if self.work is not None and not isinstance(self.work, ReadyWork):
             raise _err("ScheduleChoice.work must be a ReadyWork")
-        _int(self.retry_after_ms, "ScheduleChoice.retry_after_ms")
+        _int(self.retry_after_ms, "ScheduleChoice.retry_after_ms", maximum=CONTROL_INT_MAX)
         if self.work is None and self.retry_after_ms <= 0:
             raise _err("ScheduleChoice.work=None must be a bounded wait (retry_after_ms>0)")
         _opt_text(self.reason, "ScheduleChoice.reason", max_len=1024)
@@ -2763,7 +2918,7 @@ class ArtifactCommand:
         _enum(self.kind, "ArtifactCommand.kind", _ARTIFACT_KINDS)
         _opt_ref(self.ref, "ArtifactCommand.ref")
         _ident(self.owner, "ArtifactCommand.owner")
-        _int(self.size_bytes, "ArtifactCommand.size_bytes")
+        _int(self.size_bytes, "ArtifactCommand.size_bytes", maximum=CONTROL_INT_MAX)
         if self.allocation_scope_id is not None:
             _sha256(self.allocation_scope_id, "ArtifactCommand.allocation_scope_id")
         if self.transfer_operation_id is not None:
@@ -2783,8 +2938,8 @@ class ArtifactCommand:
                     or set(proposal) != {"domain_id", "split_ordinal", "chunk_ordinal", "start"}):
                 raise _err("Invalid artifact scope proposal fields")
             _sha256(proposal["domain_id"], "ArtifactCommand.scope_proposal.domain_id")
-            _int(proposal["split_ordinal"], "ArtifactCommand.scope_proposal.split_ordinal")
-            _int(proposal["chunk_ordinal"], "ArtifactCommand.scope_proposal.chunk_ordinal")
+            _int(proposal["split_ordinal"], "ArtifactCommand.scope_proposal.split_ordinal", maximum=CONTROL_INT_MAX)
+            _int(proposal["chunk_ordinal"], "ArtifactCommand.scope_proposal.chunk_ordinal", maximum=CONTROL_INT_MAX)
             from .dataflow_codec import decode_artifact_reference
 
             start = thaw_json(proposal["start"])
@@ -2812,7 +2967,7 @@ class ArtifactReply:
         _sha256(self.operation_id, "ArtifactReply.operation_id")
         if self.present is not None:
             _bool(self.present, "ArtifactReply.present")
-        _int(self.charged_bytes, "ArtifactReply.charged_bytes")
+        _int(self.charged_bytes, "ArtifactReply.charged_bytes", maximum=CONTROL_INT_MAX)
 
 
 @dataclass(frozen=True)
@@ -2830,7 +2985,8 @@ class ControlReply:
         if self.payload is not None:
             object.__setattr__(self, "payload", _json_map(self.payload, "ControlReply.payload"))
         _opt_ref(self.payload_ref, "ControlReply.payload_ref")
-        if self.error_code is not None and self.error_code not in DATAFLOW_ERROR_CODES:
+        if self.error_code is not None and (type(self.error_code) is not str
+                or self.error_code not in DATAFLOW_ERROR_CODES):
             raise _err("ControlReply.error_code must be a closed dataflow error code")
         if self.status == "error":
             if self.error_code is None:
@@ -2873,6 +3029,11 @@ def resource_budget_operation_id(action_id, node_id, scope_id, step, sequence):
 
 
 def _resource_budget_options(command, options):
+    _validate_resource_budget_options(options, request_key=command.request_key,
+        operation_id=command.operation_id, action_id=command.action_id, node_id=command.node_id)
+
+
+def _validate_resource_budget_options(options, *, request_key, operation_id, action_id, node_id):
     step = options.get("step")
     if type(step) is not str or step not in _RESOURCE_BUDGET_FIELDS:
         raise _err("Invalid resource_budget step")
@@ -2880,13 +3041,13 @@ def _resource_budget_options(command, options):
         raise _err("Invalid resource_budget step fields")
     scope = _sha256(options["scope_id"], "resource_budget.scope_id")
     sequence = _int(options["sequence"], "resource_budget.sequence", minimum=1, maximum=2**31-1)
-    if scope != command.request_key or command.operation_id != resource_budget_operation_id(
-            command.action_id, command.node_id, scope, step, sequence):
+    if scope != request_key or operation_id != resource_budget_operation_id(
+            action_id, node_id, scope, step, sequence):
         raise _err("resource_budget control identity differs")
     if step == "open":
         record = _sha256(options["record_id"], "resource_budget.record_id")
         digest = _sha256(options["declaration_digest"], "resource_budget.declaration_digest")
-        if scope != resource_budget_scope(command.action_id, command.node_id, record, digest):
+        if scope != resource_budget_scope(action_id, node_id, record, digest):
             raise _err("resource_budget scope identity differs")
     for name in _RESOURCE_BUDGET_FIELDS[step] - {"declaration_digest", "record_id", "stage_id"}:
         _int(options[name], "resource_budget." + name,
@@ -2900,23 +3061,59 @@ def _optional_document_options(options):
     # The operator owns the meaning of the opaque documents and arguments.
     if (set(options) != {'schema', 'method', 'input_document', 'value_document', 'arguments'}
             or options['schema'] != 'demiflow.optional_document.v1'
-            or options['method'] not in {'read', 'store'}
+            or type(options['method']) is not str or options['method'] not in {'read', 'store'}
             or not isinstance(options['arguments'], Mapping) or len(options['arguments']) > 4):
         raise _err('Optional document fields are not closed')
     _text(options['input_document'], 'Optional document input', max_len=16 * 1024**2)
+    documents = [options['input_document']]
     if options['method'] == 'read':
         if options['value_document'] is not None:
             raise _err('Optional document read cannot carry a value')
     else:
         _text(options['value_document'], 'Optional document value', max_len=16 * 1024**2)
-        if len(options['input_document']) + len(options['value_document']) > 16 * 1024**2:
-            raise _err('Optional documents exceed their finite wire maximum')
+        documents.append(options['value_document'])
+    size = 0
+    for value in documents:
+        if value.isascii():
+            size += len(value)
+            if size > 16 * 1024**2:
+                raise _err('Optional documents exceed their finite wire maximum')
+            continue
+        for char in value:
+            code = ord(char)
+            if 0xD800 <= code <= 0xDFFF:
+                raise _err('Optional documents must contain valid UTF-8 text')
+            size += 1 if code < 128 else 2 if code < 2048 else 3 if code < 65536 else 4
+            if size > 16 * 1024**2:
+                raise _err('Optional documents exceed their finite wire maximum')
+
+
+def _validate_external_binding_query(options, *, request_key, operation_id, action_id, node_id):
+    """Validate passive query coordinates; the original journal authenticates their owner."""
+    from .recovery_contract import identity
+    if set(options) != {'provider', 'store_identity'} or options['provider'] != 'local_sha256_v1':
+        raise _err('External binding query requires its closed provider and store identity')
+    store = options['store_identity']
+    if (not isinstance(store, Mapping)
+            or set(store) != {'directory', 'read_domain', 'domain_id', 'store_id', 'layout'}
+            or store['layout'] != 'sha256_prefix2'
+            or type(store['directory']) is not str or not store['directory']
+            or store['read_domain'] not in ('host', 'shared')):
+        raise _err('External binding query has an unknown store identity shape')
+    _ident(store['store_id'], 'External binding store_id')
+    if store['read_domain'] == 'shared':
+        _ident(store['domain_id'], 'External binding domain_id')
+    elif store['domain_id'] is not None:
+        raise _err('Host domain identity must come from the original provider')
+    if (request_key != identity(['external-content-binding-query-v1', options['provider'], thaw_json(store)])
+            or operation_id != identity(['external-content-binding-query-v1', action_id, node_id, request_key])):
+        raise _err('External binding query differs from its original request identity')
 
 
 @dataclass(frozen=True)
 class NativeJournalCommand:
     operation_id: str
-    operation: Literal["lookup", "reserve", "reserve_http_retry", "response", "failed", "references", "media_references", "bind_membership", "stage_image", "offline_lookup", "batch_membership", "write", "resource_budget", "optional_document"]
+    operation: Literal["lookup", "reserve", "reserve_http_retry", "response", "failed", "references", "media_references", "bind_membership", "stage_image", "offline_lookup", "batch_membership", "write", "resource_budget", "optional_document", "external_content_binding"]
     action_id: str
     node_id: str
     request_key: str
@@ -2931,9 +3128,13 @@ class NativeJournalCommand:
         _ident(self.action_id, "NativeJournalCommand.action_id")
         _ident(self.node_id, "NativeJournalCommand.node_id")
         _text(self.request_key, "NativeJournalCommand.request_key", max_len=512)
-        if self.operation in {"resource_budget", "optional_document"}:
+        if self.operation in {"resource_budget", "optional_document", "external_content_binding"}:
             if self.request_ref is not None or self.value_ref is not None or self.reservation is not None:
                 raise _err(self.operation + " carries only its closed options")
+        elif self.operation == "write":
+            _ref(self.request_ref, "NativeJournalCommand.request_ref")
+            if self.value_ref is not None or self.reservation is not None or self.options:
+                raise _err("write carries only its original request_ref and empty options")
         elif self.reservation is None:
             _ref(self.request_ref, "NativeJournalCommand.request_ref")
         _opt_ref(self.value_ref, "NativeJournalCommand.value_ref")
@@ -2944,6 +3145,9 @@ class NativeJournalCommand:
             _optional_document_options(self.options)
         elif self.operation == "resource_budget":
             _resource_budget_options(self, self.options)
+        elif self.operation == 'external_content_binding':
+            _validate_external_binding_query(self.options, request_key=self.request_key,
+                operation_id=self.operation_id, action_id=self.action_id, node_id=self.node_id)
         elif self.reservation is not None:
             from .request_budget import validate_budget_command
             validate_budget_command(self)
@@ -2961,7 +3165,7 @@ def _freeze_reservation(value):
         _ident(key, "NativeJournalCommand.reservation charge key")
         if type(amount) not in (tuple, list) or len(amount) != 2:
             raise _err("NativeJournalCommand.reservation charge must be an (amount, limit) pair")
-        frozen[key] = (_int(amount[0], "reservation amount"), _int(amount[1], "reservation limit"))
+        frozen[key] = (_int(amount[0], "reservation amount", maximum=CONTROL_INT_MAX), _int(amount[1], "reservation limit", maximum=CONTROL_INT_MAX))
     return (reservation_id, MappingProxyType(frozen))
 
 
@@ -3111,17 +3315,14 @@ class ActionExecutionInputs:
     native_resources_inherited: bool = False
     limits: Mapping[str, Json] | None = None
     explicit_limits: frozenset[str] = frozenset()
-    worker_host_ref: str | None = None
 
     def __post_init__(self):
         for name in ("workers", "memory_bytes", "batch_rows", "block_size", "partitions", "default_partitions"):
             value = getattr(self, name)
             if value is not None:
-                _int(value, "ActionExecutionInputs." + name, minimum=0 if name == "batch_rows" else 1)
+                _int(value, "ActionExecutionInputs." + name, minimum=0 if name == "batch_rows" else 1, maximum=CONTROL_INT_MAX)
         if self.worker_mode is not None:
             _enum(self.worker_mode, "ActionExecutionInputs.worker_mode", ("process", "thread"))
-        if self.worker_host_ref is not None:
-            _ident(self.worker_host_ref, "ActionExecutionInputs.worker_host_ref")
         _bool(self.worker_mode_explicit, "ActionExecutionInputs.worker_mode_explicit")
         _bool(self.native_resources_inherited, "ActionExecutionInputs.native_resources_inherited")
         if self.worker_mode_explicit and self.worker_mode is None:
@@ -3156,6 +3357,34 @@ def validate_take_all(max_rows, max_bytes):
         raise ValueError("Dataset.take_all max_bytes must be a positive integer")
 
 
+@dataclass(frozen=True, eq=False)
+class WorkerHostRef:
+    """Borrow the original admitted host; equal fields never create authority.
+
+    01 publishes one instance from 08's actual control after run admission.
+    03 verifies that same object and complete original execution binding before
+    borrowing the control. This local value has no wire or history format.
+    """
+    provider: Provider
+    deployment_ref: str | None
+    execution_binding: tuple[str, int, str, str]
+    control: object
+
+    def __post_init__(self):
+        _enum(self.provider, 'WorkerHostRef.provider', WORKER_PROVIDERS)
+        if self.deployment_ref is not None:
+            _ident(self.deployment_ref, 'WorkerHostRef.deployment_ref')
+        binding = self.execution_binding
+        if type(binding) is not tuple or len(binding) != 4:
+            raise _err('WorkerHostRef requires its original four-part execution binding')
+        _ident(binding[0], 'WorkerHostRef.run_id')
+        _int(binding[1], 'WorkerHostRef.attempt', minimum=1, maximum=CONTROL_INT_MAX)
+        _ident(binding[2], 'WorkerHostRef.fence')
+        _sha256(binding[3], 'WorkerHostRef.configuration_identity')
+        if self.control is None or type(self.control) in (str, bytes, bool, int, float, dict, list, tuple, MappingProxyType) or callable(self.control):
+            raise _err('WorkerHostRef requires the original admitted host control object')
+
+
 @dataclass(frozen=True)
 class ActionRequest:
     """Driver-local action declaration, execution inputs and observation endpoint."""
@@ -3165,7 +3394,7 @@ class ActionRequest:
     arguments: Mapping[str, Json]
     sink: Datasink | None
     programs: tuple[ActionProgram, ...]
-    provider: Provider
+    worker_host_ref: WorkerHostRef
     action: RunAction
     execution: ActionExecutionInputs = ActionExecutionInputs()
     observe: Callable[[ExecutionMetadata], None] | None = None
@@ -3184,7 +3413,8 @@ class ActionRequest:
         if self.sink is not None or self.programs:
             raise _err("Consumer actions cannot carry terminal sink or aggregate programs; declare operators")
         object.__setattr__(self, "programs", _tuple(self.programs, "ActionRequest.programs", lambda v, l: _is_action_program(v, l)))
-        _enum(self.provider, "ActionRequest.provider", WORKER_PROVIDERS)
+        if type(self.worker_host_ref) is not WorkerHostRef:
+            raise _err('ActionRequest requires its original admitted WorkerHostRef')
         if not isinstance(self.execution, ActionExecutionInputs):
             raise _err("ActionRequest.execution must be ActionExecutionInputs")
         if self.observe is not None and not callable(self.observe):
@@ -3266,7 +3496,6 @@ class WorkerJournalPort(Protocol):
     def reserve(self, operation_id: str, amounts: Mapping[str, int]) -> None: ...
     def read_action(self, action_id: str) -> Mapping[str, Json]: ...
     def restrict_recovery(self, occurrence_id: str) -> None: ...
-    def read_configuration(self) -> Mapping[str, Json]: ...
     def check_grant(self) -> None: ...
 
 
@@ -3276,19 +3505,30 @@ class HostEndpoint(Protocol):
     def worker_identity(self) -> tuple[str, str]: ...
 
     def deliver_reply(self, reply: ControlReply) -> None: ...
-    def activate(self, assignment: WorkerAssignment) -> None: ...
+    def prepare(self, assignment: WorkerAssignment, *, deadline_ms: int,
+                recovery_image: RecoveryImage | None = None) -> None:
+        """Prepare the original assignment within the remaining admission time."""
+        ...
+    def activate(self, assignment: WorkerAssignment, *, deadline_ms: int) -> None:
+        """Start the admitted instance shell within the same remaining deadline."""
+        ...
     def assign_work(self, work: PartitionWork, *, assignment_epoch: int,
                     restore_ref: ArtifactRef | None = None) -> None:
         """Send one exact logical dispatch; only work_started proves admission."""
         ...
     def poll(self, *, max_events: int, deadline_ms: int) -> tuple[WorkerEvent, ...]: ...
-    def request_cut(self, request: CutRequest) -> None: ...
     def request_capture(self, command: Mapping[str, Json]) -> None: ...
     def send_checkpoint_frontier(self, command: Mapping[str, Json]) -> None: ...
     def acknowledge_checkpoint_release(self, event: WorkerEvent) -> None: ...
     def acknowledge_completed_capture(self, event: WorkerEvent, *, completion_ref: ArtifactRef) -> None: ...
     def request_checkpoint_storage(self, command: Mapping[str, Json]) -> None: ...
     def acknowledge_checkpoint_storage_resumed(self, event: WorkerEvent) -> None: ...
+    def begin_stop(self, *, reason: str, cancel: bool, deadline: float) -> None:
+        """Send once under the original monotonic deadline, without awaiting receipt."""
+        ...
+    def finish_stop(self, *, deadline: float, progress=None) -> None:
+        """Consume that stop receipt; timeout retains its owner and original budget."""
+        ...
     def cancel(self, reason: str, *, deadline_ms: int) -> None: ...
     def closed(self) -> bool: ...
 
@@ -3471,7 +3711,9 @@ class PromptJournalPort(ABC):
     @abstractmethod
     def response(self, request, record): raise NotImplementedError
     @abstractmethod
-    def failed(self, request, error, elapsed): raise NotImplementedError
+    def failed(self, request, error, elapsed: float | None = None):
+        """Retain actual failure; None means duration was not measured."""
+        raise NotImplementedError
     @abstractmethod
     def references(self, request): raise NotImplementedError
     @abstractmethod

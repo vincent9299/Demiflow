@@ -40,7 +40,7 @@ def write_lance(
     if spec.mode == 'merge':
         from .mutate import merge_lance
         return merge_lance(spec, batches, _source_row_count=_source_row_count,
-                           limits=limits, key_storage=_merge_key_storage)
+                           limits=limits, key_storage=_merge_key_storage, check_stop=check_stop)
     if spec.schema is not None:
         batches = (table.cast(spec.schema) for table in _normalize_tables(batches))
     if spec.expected_version is None or spec.mode == "overwrite":

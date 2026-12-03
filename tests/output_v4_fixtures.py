@@ -94,14 +94,23 @@ def checkpoint_fixture(run, action, *, with_sources=False, seal=True):
         physical = replace(physical, plan_id=compute_physical_digest(physical))
     if seal:
         seal_dataflow(action, graph, physical, store=store)
-    works = [whole_work(action.action_id, partition=p, stage=stage.stage_id,
-                       revision=physical.plan_revision,
-                       splits=tuple(split.split_id for i, split in enumerate(physical.splits)
-                                    if split.source_id in stage.occurrences and stage.partitions[i % len(stage.partitions)] == p))
-             for stage in physical.stages for p in stage.partitions]
+    works = sealed_whole_works(action.action_id, physical)
     coordinator = DataflowCheckpointCoordinator(action, physical, store=store)
     return SimpleNamespace(run=run, ctx=run, action=action, store=store, graph=graph,
                            physical=physical, works=works, coord=coordinator)
+
+
+def sealed_whole_works(action_id, physical):
+    """Derive whole work from the original stage and per-source split table."""
+    by_source = {}
+    for split in physical.splits:
+        by_source.setdefault(split.source_id, []).append(split)
+    return [whole_work(action_id, partition=partition, stage=stage.stage_id,
+                      revision=physical.plan_revision,
+                      splits=tuple(split.split_id for source in stage.occurrences
+                                   for index, split in enumerate(by_source.get(source, ()))
+                                   if stage.partitions[index % len(stage.partitions)] == partition))
+            for stage in physical.stages for partition in stage.partitions]
 
 
 def begin(env, *, final=False, works=None):

@@ -12,12 +12,14 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 _RETAINED_FIELDS = (
     '_works', '_completed_frontier_coordinates', '_phase_work_assignments',
-    '_chunk_domains', '_chunk_metric_origins',
+    '_chunk_domains', '_chunk_metric_origins', '_restored_chunk_metric_rows',
+    '_restored_window_frontiers', '_unavailable_node_metric_bases',
     '_work_restore_refs', '_started_works', '_pending_completions', '_last_released_work',
-    '_lease_by_operation', '_contributions', '_node_metrics', '_graph_finished',
+    '_lease_by_operation', '_whole_pending', '_terminal_stop_progress', '_contributions', '_node_metrics', '_graph_finished',
     '_observed_workers', '_current_worker_observations', '_last_checkpoint_outputs',
     '_checkpoint_finite_wait', '_checkpoint_wait_sequence', '_checkpoint_pressure_sequences',
-    '_checkpoint_deferred', '_completed_stages', '_source_done', '_idle', '_done',
+    '_completed_stages', '_source_done', '_idle', '_done',
+    '_publication_ack_summaries',
 )
 
 
@@ -255,6 +257,8 @@ class DriverControlResidency:
 
     def close(self):
         """Called after the original queues/readers are dropped, not cancellation."""
+        if self.execution is None:
+            return
         self.execution._polled_events.clear()
         for field in _RETAINED_FIELDS:
             getattr(self.execution, field).clear()
@@ -262,11 +266,26 @@ class DriverControlResidency:
         self._frame_consumers.clear()
         self._event_frames.clear()
         self._finished_frames.clear()
+        errors = []
         for values in (self._events, self._frames, self._raw, self._auxiliary):
-            for hold in values.values():
-                hold.release()
-            values.clear()
-        self._retained.release()
+            for key, hold in tuple(values.items()):
+                try:
+                    hold.release()
+                except BaseException as exc:
+                    errors.append(exc)
+                else:
+                    del values[key]
+        if not self._retained.released:
+            try:
+                self._retained.release()
+            except BaseException as exc:
+                errors.append(exc)
+        if errors:
+            failure, *additional = errors
+            for exc in additional:
+                if exc is not failure:
+                    failure.add_note('Control owner release also failed: ' + str(exc))
+            raise failure
         self.execution = None
 
 

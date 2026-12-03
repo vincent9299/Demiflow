@@ -52,6 +52,21 @@ def _capacity(db, key):
     return row[0]
 
 
+def remaining(db):
+    """Unused P on original plan/cut purposes, excluding their real allocations."""
+    columns = {r[1] for r in db.execute('PRAGMA table_info(runtime_sources)')}
+    kinds = [name for name in ('checkpoint_plan_key', 'checkpoint_cut_key') if name in columns]
+    if not kinds:
+        return 0  # Old reservations remain occupied U; no inferred P purpose.
+    predicate = ' OR '.join('s.action_id=s.' + name for name in kinds)
+    value = db.execute('SELECT COALESCE(sum(r.amount),0) FROM runtime_reservations r '
+        'JOIN runtime_sources s ON s.action_id=r.reservation_id '
+        "WHERE r.name='artifact_staging_bytes' AND (" + predicate + ')').fetchone()[0]
+    if type(value) is not int or not 0 <= value < 2**63:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Original checkpoint remaining storage is invalid')
+    return value
+
+
 def reserve(journal, fence, action_id, *, physical_digest):
     """Reserve the sealed P before business dispatch, once on the original ledger."""
     key, raw, facts, bounds = _sealed(journal, action_id, physical_digest)
@@ -108,29 +123,41 @@ def ensure(journal, fence, action_id, *, physical_digest):
         return False
 
 
-def cut_plan(journal, value):
+def cut_plan(journal, value, *, bounds=None):
     """Read a sealed plan outside the SQLite writer transaction."""
     marker = journal.source_binding(value['action_id'] + '-dataflow-sealed')
     if marker is None:
+        if value['reserved_bytes'] is None:
+            raise DataflowError('FENCED', 'Unreserved capture requires its original sealed physical plan')
         return None
     from demiflow.execution.seal.sealed_plans import load_execution_plan
     sealed = load_execution_plan(journal.directory, value['action_id'],
         _max_carrier_bytes=journal.recovery_identity()['limits']['max_control_bytes'])
     physical = sealed.get('physical')
-    if physical is None or physical.checkpoint_storage_bytes is None:
+    if physical is None:
+        if value['reserved_bytes'] is None:
+            raise DataflowError('FENCED', 'Unreserved capture lacks its original physical plan')
         return None
     if (physical.plan_id != value['physical_digest'] or physical.plan_id != value['plan_id']
             or physical.plan_revision != value['plan_revision']
             or physical.checkpoint_storage_bytes != value['reserved_bytes']):
         raise DataflowError('FENCED', 'Cut differs from its original sealed P and plan')
+    if value['reserved_bytes'] is None:
+        if value['schema'] != 'demiflow.checkpoint_storage.v2' or bounds != physical.bounds:
+            raise DataflowError('FENCED', 'Unreserved capture differs from its original physical bounds')
+    coordinates = {(stage.stage_id, partition) for stage in physical.stages for partition in stage.partitions}
+    if any((unit['stage_id'], unit['partition_id']) not in coordinates for unit in value['logical_units']):
+        raise DataflowError('FENCED', 'Checkpoint logical unit is outside its original sealed physical plan')
     return sealed['facts']
 
 
 def borrow_cut(journal, db, value, cut_key, facts):
-    """Transfer the exact admitted plan P; return None only for original legacy plans."""
+    """Transfer admitted plan P when present; ordinary capture creates no P."""
     if facts is None:
         return None
     _check(db, value['action_id'], facts)
+    if value['reserved_bytes'] is None:
+        return None  # The original purpose grants capture, never an estimated P.
     key = identity(['checkpoint-plan-reservation-v1', value['run_id'], value['action_id'], value['physical_digest']])
     row = db.execute('SELECT document FROM runtime_sources WHERE action_id=? AND checkpoint_plan_key=?', (key, key)).fetchone()
     if row is None:
@@ -152,6 +179,8 @@ def refund_target(db, cut_key):
     if row is None:
         return None
     root, plan_key = json.loads(row[0]), row[1]
+    if root['reserved_bytes'] is None:
+        return None  # Ordinary captures refund actual U, never create a P pool.
     if (root['attempt'], root['fence']) != db.execute('SELECT attempt,fence FROM runtime_owner').fetchone():
         return None
     closed = db.execute('SELECT 1 FROM runtime_sources WHERE action_id=?',
@@ -162,6 +191,18 @@ def refund_target(db, cut_key):
                                          (root['action_id'],)).fetchone():
         return plan_key
     return None
+
+
+def unreserved_capture(db, cut_key):
+    """Classify an already authenticated original purpose, not a missing grant."""
+    if cut_key is None:
+        return False
+    row = db.execute('SELECT json_extract(document,\'$.schema\'),'
+        'json_type(document,\'$.reserved_bytes\'),checkpoint_plan_key FROM runtime_sources '
+        'WHERE action_id=? AND checkpoint_cut_key=?', (cut_key, cut_key)).fetchone()
+    if row is None:
+        raise DataflowError('FENCED', 'Checkpoint charge lost its original capture purpose')
+    return row == ('demiflow.checkpoint_storage.v2', 'null', None)
 
 
 def release(journal, db, action_id):

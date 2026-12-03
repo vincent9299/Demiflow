@@ -202,6 +202,15 @@ class Transfer:
             return
         routing = self.request_route
         control = routing.control
+        if control is None:
+            routing.access.check_active()
+            await authorize_cost()
+            async with gate.enter():
+                routing.access.check_active()
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('Request admission deadline expired')
+                yield None
+            return
         await control.wait_ready(routing.access, route, deadline)
         await authorize_cost()
         while True:

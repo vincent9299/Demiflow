@@ -118,11 +118,14 @@ class RunResourceState:
 
     @staticmethod
     def _ensure_tables(db):
-        db.executescript(_SCHEMA)
+        # This fixed DDL has no embedded semicolons. executescript() commits
+        # the caller's transaction, separating the fence check from its writes.
+        for statement in _SCHEMA.split(';'):
+            if statement.strip():
+                db.execute(statement)
 
     def _existing_cleanup_tables(self, db):
         if self.cleanup_only:
-            # executescript would commit the already-fenced transaction.
             # Recovery never creates a resource namespace or runs DDL.
             if not self._tables_exist(db):
                 raise ResourceError('INVALID_SPEC', 'original resource namespace is unavailable')
@@ -464,22 +467,42 @@ class RunResourceState:
 
     def read_allocation(self, scope_id, allocation_id):
         """Exact original-journal observation, independent of history pagination."""
-        identifier(scope_id)
-        identifier(allocation_id)
-        with self.journal._connection() as db:
-            row = db.execute("SELECT document FROM resource_allocations WHERE scope_id=? AND allocation_id=?",
-                             (scope_id, allocation_id)).fetchone()
-        return None if row is None else json.loads(row[0])
+        original = self.read_allocation_identity(scope_id, allocation_id)
+        return None if original is None else original['observation']
 
     def read_allocation_identity(self, scope_id, allocation_id):
         """Read original immutable ownership and its latest bounded observation."""
         identifier(scope_id)
         identifier(allocation_id)
+        column = self._document_column('document', bounded=True)
         with self.journal._connection() as db:
-            row = db.execute('SELECT spec_hash,document FROM resource_allocations '
+            row = db.execute(f'SELECT substr(CAST(spec_hash AS BLOB),1,65),{column} FROM resource_allocations '
                              'WHERE scope_id=? AND allocation_id=?',
                              (scope_id, allocation_id)).fetchone()
-        return None if row is None else {'spec_hash': row[0], 'observation': json.loads(row[1])}
+        if row is None:
+            return None
+        if len(row[0]) != 64 or any(char not in b'0123456789abcdef' for char in row[0]):
+            raise ResourceError('ARTIFACT_MISMATCH', 'Original allocation spec identity is invalid')
+        observation = validate_observation(self._read_document(row[1], bounded=True))
+        if observation['allocation_id'] != allocation_id:
+            raise ResourceError('ARTIFACT_MISMATCH', 'Original allocation observation differs from its recorded identity')
+        return {'spec_hash': row[0].decode('ascii'), 'observation': observation}
+
+    def read_allocation_request(self, scope_id, allocation_id):
+        """Read the original accepted request, never reconstruct it from a phase."""
+        identifier(scope_id)
+        identifier(allocation_id)
+        column = self._document_column('spec', bounded=True)
+        with self.journal._connection() as db:
+            row = db.execute(f'SELECT spec_hash,{column} FROM resource_allocations '
+                             'WHERE scope_id=? AND allocation_id=?', (scope_id, allocation_id)).fetchone()
+        if row is None:
+            return None
+        original = self._read_document(row[1], bounded=True)
+        if (type(original) is not dict or original.get('scope_id') != scope_id
+                or original.get('allocation_id') != allocation_id or original.get('spec_hash') != row[0]):
+            raise ResourceError('ARTIFACT_MISMATCH', 'Original allocation request differs from its recorded identity')
+        return original
 
     def confirmed_work_exit(self, *, run_id, fence, allocation_id, boot_id, registered_boot, _db=None):
         """Read the closed original scope and real exit receipt for this work allocation."""

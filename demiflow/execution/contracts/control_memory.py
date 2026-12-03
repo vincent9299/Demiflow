@@ -10,6 +10,8 @@ import math
 import sys
 from types import MappingProxyType
 
+from demiflow.resources.contracts import _plain_mapping
+
 from .dataflow import WorkerEvent
 from .dataflow_errors import DataflowError
 
@@ -58,6 +60,8 @@ def json_memory(value, *, maximum):
         elif kind in (bool, float, type(None)):
             pass
         elif kind in (dict, MappingProxyType):
+            if _plain_mapping(item) is None:
+                raise DataflowError('INVALID_CONTRACT', 'Control memory requires a builtin mapping backing')
             size += 128 * len(item)
             for key, child in item.items():
                 if type(key) is not str:
@@ -114,7 +118,7 @@ def control_completion(kind, payload):
     """
     if kind in {'request_share_return', 'execution_share_return'}:
         return True
-    if type(payload) not in (dict, MappingProxyType):
+    if _plain_mapping(payload) is None:
         return False
     if kind == 'artifact':
         from .dataflow_kinds import ARTIFACT_CLEANUP_KINDS
@@ -191,7 +195,13 @@ def owned_control_memory(value, *, maximum, unique=False, retained_only=False):
     from .dataflow_codec import _WIRE_TYPES
     from demiflow.resources.contracts import ResourceProfile
     from .request_budget import RequestBudgetDeclaration
-    allowed = {entry[0] for entry in _WIRE_TYPES.values()} | {ResourceProfile, RequestBudgetDeclaration}
+    from .dataflow import ExternalContent
+    from .execution_shares import SourceWindowGrant, SourceWindowUsage
+    from demiflow.secrets import Secret
+    allowed = {entry[0] for entry in _WIRE_TYPES.values()} | {
+        ResourceProfile, RequestBudgetDeclaration, ExternalContent, Secret,
+        SourceWindowGrant, SourceWindowUsage,
+    }
     nodes = 0
     if type(unique) is not bool:
         raise ValueError('Control residency mode must be explicit')
@@ -234,19 +244,21 @@ def owned_control_memory(value, *, maximum, unique=False, retained_only=False):
             if not math.isfinite(item):
                 raise DataflowError('INVALID_CONTRACT', 'Control metadata requires finite numbers')
         elif kind in (dict, MappingProxyType):
-            if seen is None:
-                size += 128 * len(item)
-            elif kind is MappingProxyType:
-                # Frozen platform documents own a fresh immutable backing dict.
-                # Its allocation is hidden by the proxy, so retain its closed
-                # table bound rather than the proxy shell alone.
-                size += 256 + 128 * len(item)
-            if kind is dict:
+            backing = _plain_mapping(item)
+            if backing is None:
+                raise DataflowError('UNSUPPORTED_CAPABILITY', 'Control owner has unknown mapping backing')
+            if kind is MappingProxyType:
+                # Inspect and charge the actual builtin table, including sparse
+                # capacity. Shared backing is counted once in unique mode.
+                size += visit(backing, depth)
+            else:
+                if seen is None:
+                    size += 128 * len(item)
                 size = max(size, sys.getsizeof(item) + (128 if seen is not None else 0))
-            for key, child in item.items():
-                size += visit(key, depth + 1) + visit(child, depth + 1)
-                if size > maximum:
-                    break
+                for key, child in item.items():
+                    size += visit(key, depth + 1) + visit(child, depth + 1)
+                    if size > maximum:
+                        break
         elif kind in (tuple, list, set, frozenset):
             if seen is None:
                 size += 128 * len(item)
