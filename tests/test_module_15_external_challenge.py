@@ -1,5 +1,7 @@
 """Original sealed declarations and U/L/P admission precede external writes."""
 
+from contextlib import contextmanager
+
 import pytest
 
 from demiflow import data
@@ -7,7 +9,57 @@ from demiflow.objects import LocalObjectStore, ReadLocalObject
 from demiflow.execution.contracts.dataflow import thaw_json
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.errors import ExecutionBudgetExceeded
-from test_checkpoint_work_window import prepared
+
+
+class _BeforeExternalPublication(Exception):
+    """Stop the real preparation after sealing, before any provider I/O."""
+
+
+@contextmanager
+def sealed_before_external_publication(tmp_path, dataset):
+    """Exercise journal admission against the original seal, before publication.
+
+    The normal driver now publishes during prepare. Stop at that exact call;
+    this component fixture does not substitute a successful provider proof.
+    """
+    from demiflow.execution.pipeline.run_context import RunContext
+    from demiflow.execution.executors.dataflow_api import make_action_request
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
+    from demiflow.execution.action_driver.services import make_driver_services
+    from demiflow.execution.storage import owned_content
+    from demiflow.planning.dataflow_policy import resolve_runtime_policy
+    from test_runtime_v3_real_seams import PreparationOnly
+
+    def stop_before_publication(*args, **kwargs):
+        raise _BeforeExternalPublication()
+
+    with pytest.raises(PreparationOnly):
+        with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 2,
+                'max_scratch_bytes': 64 * 1024**2, 'max_state_bytes': 1024**2,
+                'max_control_bytes': 1024**2, 'max_row_bytes': 4096,
+                'max_batch_bytes': 4096}) as run:
+            request = make_action_request(dataset._executor, dataset._source, dataset._plan,
+                kind='take_all', arguments={'max_rows': 100, 'max_bytes': 1048576})
+            policy, bounds = resolve_runtime_policy({'fusion': False, 'max_active_workers': 1},
+                run.limits, provider='local')
+            services = make_driver_services(request.action, policy=policy, bounds=bounds)
+            execution = DataflowExecution(request, services=services)
+            try:
+                with pytest.MonkeyPatch.context() as patch:
+                    patch.setattr(owned_content, 'prepare_external_bindings', stop_before_publication)
+                    with pytest.raises(_BeforeExternalPublication):
+                        execution.prepare()
+                assert execution._sealed is not None and not execution._prepared
+                # Admit a real original P so the capacity test includes another
+                # reservation; no fake charge or altered sealed plan is needed.
+                if execution._physical.checkpoint_storage_bytes is not None:
+                    request.action.context.journal.reserve_checkpoint_plan(
+                        request.action.context.fence, request.action.action_id,
+                        physical_digest=execution._physical.plan_id)
+                yield execution
+            finally:
+                execution.close()
+            raise PreparationOnly()
 
 
 def external_reader(root):
@@ -26,8 +78,7 @@ def original(execution):
 
 def test_original_nonce_replays_without_io_and_arbitrary_declaration_cannot_admit(tmp_path):
     root = tmp_path / 'provider'
-    with prepared(tmp_path, data.range(1).map(external_reader(root)),
-                  options={'max_active_workers': 1}) as execution:
+    with sealed_before_external_publication(tmp_path, data.range(1).map(external_reader(root))) as execution:
         journal, fence = execution._action.context.journal, execution._action.context.fence
         arguments = original(execution)
         before = journal.storage_usage()
@@ -53,8 +104,7 @@ def test_original_nonce_replays_without_io_and_arbitrary_declaration_cannot_admi
 def test_external_intent_and_charge_roll_back_when_original_combined_capacity_is_short(tmp_path):
     from demiflow.execution.journal.artifact_domains import _challenge_key
     root = tmp_path / 'provider'
-    with prepared(tmp_path, data.range(1).map(external_reader(root)),
-                  options={'max_active_workers': 1}) as execution:
+    with sealed_before_external_publication(tmp_path, data.range(1).map(external_reader(root))) as execution:
         journal, fence = execution._action.context.journal, execution._action.context.fence
         arguments = original(execution)
         # Fill the original storage budget, including its existing P. The
@@ -76,8 +126,7 @@ def test_external_intent_and_charge_roll_back_when_original_combined_capacity_is
 def test_original_writer_custody_spans_physical_permission_and_keeps_unknown_charge(tmp_path):
     import sqlite3
     root = tmp_path / 'provider'
-    with prepared(tmp_path, data.range(1).map(external_reader(root)),
-                  options={'max_active_workers': 1}) as execution:
+    with sealed_before_external_publication(tmp_path, data.range(1).map(external_reader(root))) as execution:
         journal, fence = execution._action.context.journal, execution._action.context.fence
         arguments = original(execution)
         intent = journal.prepare_external_challenge(fence, **arguments)
