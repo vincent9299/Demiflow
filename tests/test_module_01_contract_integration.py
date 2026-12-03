@@ -7,7 +7,9 @@ is claimed by these focused tests.
 from contextvars import Context
 from dataclasses import replace
 import hashlib
+import gc
 import threading
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -58,7 +60,7 @@ def test_C01_actual_public_delivery_retains_original_scope_and_retry(tmp_path, m
         for _ in range(2):
             with pytest.raises(OSError, match='retains delivery'):
                 iterator.close()
-            assert request.action.compilation_context() is not None
+            assert request.action.record['result'] is None
             assert iterator in run._cleanup_owners
             with pytest.raises(StopIteration):
                 next(iterator)
@@ -70,7 +72,7 @@ def test_C01_actual_public_delivery_retains_original_scope_and_retry(tmp_path, m
             outer.__exit__(None, None, None)
         elif seen and hasattr(seen[0].action.context, '_drain_finalizer'):
             seen[0].action.context._drain_finalizer.join(5)
-    assert delivery.closes == 3
+    assert delivery.closes >= 3
     assert run._lease is None and not run._cleanup_owners
     assert run.journal.execution_status()['status'] == 'succeeded'
 
@@ -194,3 +196,66 @@ def test_D16_sender_actual_journal_preserves_incomplete_recovery(tmp_path):
             resumed.get_request_shares(bounds=resumed._run_control_bounds)
             assert resumed.journal.request_senders_exited(run_id=resumed.ref.run_id,
                 prior_attempt=original.attempt, bounds=resumed._run_control_bounds) is False
+
+
+@pytest.mark.parametrize('kind', ['iter_rows', 'iter_batches'])
+@pytest.mark.parametrize('business_failure', [False, True])
+def test_C01_3_implicit_failed_public_iterator_is_followed_after_user_drops_it(monkeypatch, kind, business_failure):
+    from demiflow.execution.executors import dataflow_api
+    from demiflow.execution.pipeline.run_context import current_action
+    import pyarrow as pa
+    ready, closed, requests = threading.Event(), threading.Event(), []
+    original_failure = ValueError('original business failure')
+    class Delivery:
+        reads = 0
+        def __iter__(self):
+            return self
+        def __next__(self):
+            self.reads += 1
+            if business_failure:
+                raise original_failure
+            return {'x': 1} if kind == 'iter_rows' else pa.table({'x': [1]})
+        def close(self):
+            assert current_action() is requests[0].action
+            assert requests[0].action.context._lease is not None
+            if not ready.is_set():
+                raise OSError('original delivery is pending')
+            closed.set()
+    delivery = Delivery()
+    monkeypatch.setattr(dataflow_api, 'run_dataset_action',
+                        lambda request: (requests.append(request) or delivery))
+    iterator = getattr(data.range(3), kind)()
+    if business_failure:
+        with pytest.raises(ValueError) as error:
+            next(iterator)
+        assert error.value is original_failure
+    else:
+        next(iterator)
+    run = requests[0].action.context
+    retained = weakref.ref(iterator)
+    try:
+        with pytest.raises(OSError, match='delivery is pending'):
+            iterator.close()
+        del iterator
+        gc.collect()
+        assert retained() is not None and run._lease is not None
+        follower = run._drain_finalizer
+        with pytest.raises(RecoveryContractError, match='outside its original'):
+            requests[0].action.compilation_context()
+        with pytest.raises(RecoveryContractError, match='draining'):
+            with run.action({'kind': 'run'}):
+                pytest.fail('Cleanup cannot start new work')
+        ready.set()
+        assert closed.wait(2), 'Original implicit run must follow its retained cleanup'
+        run._drain_finalizer.join(5)
+        assert run._drain_finalizer is follower
+        assert not run._drain_finalizer.is_alive() and run._lease is None
+        assert not run._cleanup_owners and delivery.reads == len(requests) == 1
+        assert run.journal.execution_status()['status'] == ('failed' if business_failure else 'succeeded')
+    finally:
+        ready.set()
+        original = retained()
+        if original is not None:
+            original.close()
+        if hasattr(run, '_drain_finalizer'):
+            run._drain_finalizer.join(5)

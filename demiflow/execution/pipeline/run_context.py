@@ -1046,7 +1046,7 @@ class RunContext:
             self._execution_control_ready = True
             iterator = _ITERATION_OWNER.get()
             if iterator is not None:
-                iterator._register_run(self)
+                iterator._register_run(self, owns_run=True)
             return self
         except BaseException as failure:
             self._execution_control_ready = False
@@ -1248,8 +1248,18 @@ class RunContext:
                 finally:
                     self._drain_failure = failure
 
-            self._drain_finalizer = threading.Thread(target=drain_owned_resources,
-                name='demiflow-owned-writer-drain', daemon=True)
+            with self._lifecycle_lock:
+                existing_drain = getattr(self, '_drain_finalizer', None)
+                if existing_drain is not None and existing_drain.is_alive():
+                    # An implicit iterator's first failed close already started
+                    # this same follower. Return through its original scopes;
+                    # the iterator's successful close resumes finalization.
+                    self._drain_resume = drain_owned_resources
+                    if exc is None and failure is not None:
+                        raise failure
+                    return False
+                self._drain_finalizer = threading.Thread(target=drain_owned_resources,
+                    name='demiflow-owned-writer-drain', daemon=True)
             try:
                 self._drain_finalizer.start()
             except BaseException as error:
@@ -1273,6 +1283,38 @@ class RunContext:
         if exc is None and failure is not None:
             raise failure
         return False
+
+    def _follow_implicit_cleanup(self, iterator):
+        """Activate this run's original follower before a lazy scope can exit.
+
+        A failed delivery must retain its checked/action scopes, so __exit__
+        has not necessarily run yet. The same bounded registry and finalizer
+        continue its original close; no read, action or resource is recreated.
+        When those scopes really exit, __exit__ hands its final gates back to
+        this follower instead of starting a second one.
+        """
+        with self._lifecycle_lock:
+            if (not self.active or self._closing or iterator not in self._cleanup_owners
+                    or not iterator._owns_run):
+                return
+            existing = getattr(self, '_drain_finalizer', None)
+            if existing is not None and existing.is_alive():
+                return
+            self._draining = True
+            self._execution_control_ready = False
+            def follow_original_close():
+                while True:
+                    try:
+                        iterator.close()
+                        return
+                    except BaseException as error:
+                        # Keep only one failure, not an unbounded retry log.
+                        if getattr(self, '_drain_failure', None) is None:
+                            self._drain_failure = error
+                    threading.Event().wait(0.05)
+            self._drain_finalizer = threading.Thread(target=follow_original_close,
+                name='demiflow-owned-writer-drain', daemon=True)
+            self._drain_finalizer.start()
 
     def quarantine_worker(self, worker, *, check_complete=None):
         if not isinstance(worker, threading.Thread) or check_complete is not None and not callable(check_complete):
@@ -1511,7 +1553,7 @@ class RunAction:
 
     def _check_compilation_context(self):
         run = self.context
-        if (not self._compilation_open or not run.active or run._closing
+        if (not self._compilation_open or not run.active or run._closing or run._draining
                 or self._compilation_binding != run.execution_binding
                 or self._compilation_owner is not None and self._compilation_owner.active != self.action_id):
             raise RecoveryContractError('Compilation is outside its original action/run scope')
@@ -1599,6 +1641,7 @@ class _ContextIterator:
         self._operating = False
         self._rows = None
         self._run = None
+        self._owns_run = False
         try:
             self._rows = iter(rows)
             run = current_run()
@@ -1611,7 +1654,7 @@ class _ContextIterator:
                 failure.add_note('Iterator initialization cleanup also failed: ' + str(cleanup_error))
             raise
 
-    def _register_run(self, run):
+    def _register_run(self, run, *, owns_run=False):
         with run._lifecycle_lock:
             if self._run is not None:
                 if self._run() is not run:
@@ -1622,6 +1665,7 @@ class _ContextIterator:
             if len(run._cleanup_owners) >= 1024:
                 raise RecoveryContractError('Run iterator registration exceeds its bounded metadata')
             self._run = weakref.ref(run)
+            self._owns_run = owns_run
             run._cleanup_owners.add(self)
 
     def _in_context(self, operation):
@@ -1669,7 +1713,17 @@ class _ContextIterator:
             self._closed = True
             close = getattr(self._rows, 'close', None)
             if close is not None:
-                self._in_context(close)
+                try:
+                    self._in_context(close)
+                except BaseException as error:
+                    run = self._run() if self._run is not None else None
+                    if run is not None and self._owns_run:
+                        try:
+                            run._follow_implicit_cleanup(self)
+                        except BaseException as follower_error:
+                            if follower_error is not error:
+                                error.add_note('Original implicit cleanup follower failed: ' + str(follower_error))
+                    raise
             # A failure retains the exact rows/context and run registration.
             # A normal return is the original provider's completion/handoff
             # contract, never a guess based on a terminated generator/thread.
