@@ -201,17 +201,11 @@ class LanceSink(Datasink):
                 stream.flush()
                 os.fsync(stream.fileno())
                 self.run.reserve_artifact_bytes(path, stream.tell())
-        except BaseException as exc:
+        except BaseException:
+            # Preparation only stages a local IPC file; nothing was published to
+            # the target, so the original failure is kept as it is and never
+            # reported as an indeterminate target commit.
             path.unlink(missing_ok=True)
-            from demiflow.errors import InvalidLanceRequest
-            # The native writer consumes the first nonempty input before its
-            # write-error boundary. Preserve failures before that point.
-            if rows and isinstance(exc, (RuntimeError,)) and not isinstance(exc, (RecoveryContractError, InvalidLanceRequest, LanceWriteConflict)):
-                from demiflow._compat.error_transport import error_from_exception
-                raise LanceWriteError(LanceWriteReceipt(request_hash=self.spec.content_hash, uri=self.spec.uri,
-                    expected_version=self.spec.expected_version, committed_version=None, input_rows=rows,
-                    written_rows=None, schema_hash=schema_hash(schema) if schema is not None else None,
-                    status='indeterminate', error=error_from_exception(exc))) from exc
             raise
         self.run.reserve('output_rows', rows, ceiling=self.run.limits['max_output_rows'],
             reservation_id=identity({'commit': context.commit_id, 'sink': self.sink_id,
@@ -264,7 +258,8 @@ class LanceSink(Datasink):
                     status="committed", data=native.to_dict())
 
     def _marker(self, context):
-        return self.root / (context.commit_id + ".receipt.json")
+        from demiflow.execution.contracts.recovery_contract import identifier
+        return self.root / (identifier(context.commit_id) + ".receipt.json")
 
     def inspect(self, prepared, context):
         import json
@@ -385,14 +380,16 @@ class LanceSink(Datasink):
                 def original_batches():
                     previous_bytes = 0
                     while stream.tell() < prepared['bytes']:
-                        reader = pa.ipc.open_stream(stream)
-                        for batch in reader:
-                            if inferred_schema is not None:
-                                from .write_schema import cast_inferred_nullable
-                                batch = cast_inferred_nullable(batch, inferred_schema, self.run.limits,
-                                                               retained_bytes=previous_bytes)
-                                previous_bytes = batch.get_total_buffer_size()
-                            yield batch
+                        # Each staged IPC segment's reader is closed when its
+                        # batches are consumed or the native writer stops early.
+                        with pa.ipc.open_stream(stream) as reader:
+                            for batch in reader:
+                                if inferred_schema is not None:
+                                    from .write_schema import cast_inferred_nullable
+                                    batch = cast_inferred_nullable(batch, inferred_schema, self.run.limits,
+                                                                   retained_bytes=previous_bytes)
+                                    previous_bytes = batch.get_total_buffer_size()
+                                yield batch
                 receipt = write_lance(effective, original_batches(), limits=self.run.limits, check_stop=self.run.check_stop,
                     operation_id=context.commit_id if effective.mode != "merge" else None,
                     _source_row_count=(prepared['rows'] if effective.mode == 'merge' and self.exact_merge_source else None),
@@ -408,6 +405,17 @@ class LanceSink(Datasink):
     def abort(self, prepared, context):
         if self.inspect(prepared, context) is None and 'publication' not in prepared:
             self._path(prepared).unlink(missing_ok=True)
+            if 'schema_merge' in prepared:
+                # The target is proven unpublished: this preparation's own
+                # staged new-field files go too. Their run storage charge stays
+                # registered; deleting here refunds nothing.
+                import shutil
+                relative = Path(prepared['schema_merge']['stage'])
+                stage = self.run.directory / relative
+                if (relative.is_absolute() or '..' in relative.parts or stage.parent != self.root
+                        or any(p.is_symlink() for p in (stage, *stage.parents))):
+                    raise RecoveryContractError('Lance schema merge stage escapes its original owner')
+                shutil.rmtree(stage, ignore_errors=False) if stage.exists() else None
 
 
 def spec_from_identity(value):
@@ -433,10 +441,12 @@ def verify_target_write_receipt(parsed, declaration, intent, *, expected_uri,
                                 require_current_head, deadline, metadata_reader, check_deadline):
     """Verify this target's original receipt; the caller owns historical selection."""
     from demiflow.lance.preview import snapshot_metadata
+    mode = None
     if declaration is not None:
         if declaration.get('kind') != 'write_table':
             raise PublicationMismatch('Output is not an original native write action')
-        request_hash = spec_from_identity(declaration['sink']).content_hash
+        declared = spec_from_identity(declaration['sink'])
+        request_hash, mode = declared.content_hash, declared.mode
         if intent is not None and intent.get('request_hash') != request_hash:
             raise PublicationMismatch('Write observation differs from original declaration')
     elif intent is not None:
@@ -449,7 +459,16 @@ def verify_target_write_receipt(parsed, declaration, intent, *, expected_uri,
     actual = (metadata_reader or snapshot_metadata)(expected_uri, parsed.committed_version)
     _validate_metadata(actual, parsed.committed_version)
     check_deadline(deadline)
-    if actual['schema_hash'] != parsed.schema_hash or actual['row_count'] != parsed.written_rows:
+    if actual['schema_hash'] != parsed.schema_hash:
+        raise PublicationMismatch('Committed table differs from receipt')
+    if mode in ('append', 'merge'):
+        # written_rows counts this write only; the table also holds its earlier
+        # rows. Without the original target total the receipt can prove only
+        # that the fixed version holds at least the rows this write added.
+        added = parsed.written_rows if mode == 'append' else (parsed.merge_stats or {}).get('inserted_rows', 0)
+        if actual['row_count'] < added:
+            raise PublicationMismatch('Committed table holds fewer rows than this write added')
+    elif actual['row_count'] != parsed.written_rows:
         raise PublicationMismatch('Committed table differs from receipt')
     if require_current_head:
         if inspect_lance(expected_uri).resolved_version != parsed.committed_version:

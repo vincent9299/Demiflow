@@ -105,15 +105,6 @@ def _native_schema(value):
     return LanceSchema._from_protos(value['metadata'], *[bytes.fromhex(raw) for raw in value['fields']])
 
 
-def _key(row, names, maximum):
-    from demiflow.execution.contracts import state_codec
-
-    values = tuple(row[name] for name in names)
-    if any(value is None for value in values):
-        raise InvalidLanceRequest('Graph schema merge keys may not be null')
-    return state_codec.dumps(values, max_bytes=maximum)
-
-
 def _check_box(batch, maximum):
     # Only the validated primitive key/payload types reach here. Charge the
     # Arrow batch plus upper bounds for scalar boxes and their copied buffers.
@@ -121,8 +112,39 @@ def _check_box(batch, maximum):
         raise InvalidLanceRequest('Lance merge key or value batch exceeds the admitted byte window')
 
 
-def _source_payloads(connection, source, spec, additions, limits):
-    from demiflow.execution.contracts import state_codec
+def _keys_full():
+    return ExecutionBudgetExceeded('max_scratch_bytes', 'Lance merge keys exceed their disk budget')
+
+
+def _scratch_keys(directory, name, quota):
+    """One private index file; every index of this preparation shares one scratch quota."""
+    from contextlib import contextmanager
+
+    @contextmanager
+    def storage(maximum):
+        path = Path(directory) / name
+
+        def reserve(size):
+            quota[name] = max(size, quota.get(name, 0))
+            if size > maximum or sum(quota.values()) > maximum:
+                raise _keys_full()
+        try:
+            yield path, reserve
+        finally:
+            path.unlink(missing_ok=True)
+            quota.pop(name, None)
+    return storage
+
+
+def _index_options(limits):
+    cache = max(8192, min(8 * 1024**2, limits['max_batch_bytes'] // 4))
+    return dict(max_cache_bytes=cache, max_disk_bytes=limits['scratch_bytes'],
+                max_key_bytes=min(limits['max_row_bytes'], cache),
+                max_resident_bytes=limits['max_batch_bytes'], full_error=_keys_full)
+
+
+def _source_payloads(index, source, spec, limits):
+    """Admit every staged source row into the one typed key and payload index."""
     count = 0
     with source.open('rb') as stream:
         length = os.fstat(stream.fileno()).st_size
@@ -132,72 +154,94 @@ def _source_payloads(connection, source, spec, additions, limits):
                     raise InvalidLanceRequest('Staged Lance patch differs from its original Arrow schema')
                 for batch in reader:
                     _check_box(batch, limits['max_batch_bytes'])
-                    rows = batch.to_pylist()
-                    try:
-                        connection.executemany('INSERT INTO patch VALUES (?, ?)', (
-                            (_key(row, spec.on, limits['max_row_bytes']),
-                             state_codec.dumps(tuple(row[name] for name in additions.names),
-                                               max_bytes=limits['max_row_bytes']))
-                            for row in rows))
-                    except sqlite3.IntegrityError as exc:
-                        raise InvalidLanceRequest('Duplicate source merge key') from exc
-                    count += len(rows)
-                    if count > limits['max_output_rows']:
+                    if count + batch.num_rows > limits['max_output_rows']:
                         raise InvalidLanceRequest('Lance patch row count exceeds its admitted budget')
+                    index.check(batch, spec.on)
+                    count += batch.num_rows
     return count
 
 
-def _target_keys(connection, target, spec, limits):
-    count = 0
-    scanner = target.scanner(columns=list(spec.on), batch_size=limits['batch_rows'],
-                             batch_readahead=1, fragment_readahead=1)
-    for batch in scanner.to_batches():
-        _check_box(batch, limits['max_batch_bytes'])
-        rows = batch.to_pylist()
-        try:
-            connection.executemany('INSERT INTO originals VALUES (?)',
-                ((_key(row, spec.on, limits['max_row_bytes']),) for row in rows))
-        except sqlite3.IntegrityError as exc:
-            raise InvalidLanceRequest('Duplicate target merge key') from exc
-        count += batch.num_rows
+def _target_keys(target, spec, limits, scratch, quota, index):
+    """Prove the fixed target's live keys unique with the shared bounded key scan.
+
+    Each proven key batch also marks its source rows matched, so absent source
+    keys are known before any fragment sidecar is staged.
+    """
+    from .mutate import _target_keys as scan_target_keys
+    import sys
+
+    def matched(batch):
+        for start in range(0, batch.num_rows, 512):
+            group = batch.slice(start, 512)
+            index.mark_matched(zip(*[group.column(name).to_pylist() for name in spec.on]))
+
+    count = scan_target_keys(target, spec.on, key_storage=_scratch_keys(scratch, 'target-keys.sqlite', quota),
+        index_options=dict(_index_options(limits), max_keys=sys.maxsize,
+                           null_error='Graph schema merge keys may not be null',
+                           duplicate_error='Duplicate target merge key'),
+        batch_rows=limits['batch_rows'], window=limits['max_batch_bytes'] // 8, observe=matched)
     if count != target.count_rows():
         raise InvalidLanceRequest('Original Lance live key count differs from its fixed snapshot')
     return count
 
 
-def _value_columns(connection, keys, key_fields, additions, limits):
-    from demiflow.execution.contracts import state_codec
-
+def _value_columns(index, keys, key_fields, additions, limits):
+    """New-column values for one native key batch, in that batch's own row order."""
     _check_box(keys, limits['max_batch_bytes'])
-    rows = keys.to_pylist()
-    columns = [[] for _ in additions]
-    retained = 8 * keys.nbytes + len(rows) * (256 + 192 * keys.num_columns)
-    for row in rows:
-        key = _key(row, key_fields, limits['max_row_bytes'])
-        stored = connection.execute(
-            'SELECT value FROM patch JOIN originals USING (key) WHERE key=?', (key,)).fetchone()
-        if stored is not None:
-            raw, = stored
-            retained += 8 * len(raw) + 128 * len(columns)
-            if retained > limits['max_batch_bytes']:
-                raise InvalidLanceRequest('Lance merge payload window exceeds the admitted byte budget')
-            values = state_codec.loads(raw, max_bytes=limits['max_row_bytes'])
+    maximum = limits['max_batch_bytes']
+    # Key boxes, stored IPC payloads, their decoded batches and the Arrow
+    # output coexist; each addition is admitted before it is built.
+    retained = 8 * keys.nbytes + keys.num_rows * (256 + 192 * keys.num_columns)
+    outputs = []
+    for start in range(0, keys.num_rows, 512):
+        group = keys.slice(start, 512)
+        values = list(zip(*[group.column(name).to_pylist() for name in key_fields]))
+        if any(value is None for row in values for value in row):
+            raise InvalidLanceRequest('Graph schema merge keys may not be null')
+        if retained >= maximum:
+            raise InvalidLanceRequest('Lance merge payload window exceeds the admitted byte budget')
+        payloads = index.payload_rows(values, max_bytes=maximum - retained)
+        positions, hits = [], []
+        for raw in payloads:
+            if raw is None:
+                positions.append(None)
+                retained += 64 * len(additions)
+            else:
+                positions.append(len(hits))
+                retained += 8 * len(raw) + 128 * len(additions)
+                if retained > maximum:
+                    raise InvalidLanceRequest('Lance merge payload window exceeds the admitted byte budget')
+                hits.append(pa.ipc.read_record_batch(pa.py_buffer(raw), additions))
+        if retained > maximum:
+            raise InvalidLanceRequest('Lance merge null window exceeds the admitted byte budget')
+        if hits:
+            found = pa.Table.from_batches(hits, schema=additions)
+            outputs.append(found.take(pa.array(positions, type=pa.int64())))
         else:
-            values = (None,) * len(columns)
-            retained += 64 * len(columns)
-            if retained > limits['max_batch_bytes']:
-                raise InvalidLanceRequest('Lance merge null window exceeds the admitted byte budget')
-        for output, value in zip(columns, values):
-            output.append(value)
-    result = pa.RecordBatch.from_arrays([pa.array(values, type=field.type)
-                                         for field, values in zip(additions, columns)], schema=additions)
-    if retained + result.get_total_buffer_size() > limits['max_batch_bytes']:
+            outputs.append(pa.Table.from_arrays([pa.nulls(len(positions), type=field.type)
+                                                 for field in additions], schema=additions))
+        retained += outputs[-1].get_total_buffer_size()
+        if retained > maximum:
+            raise InvalidLanceRequest('Lance merge Arrow result exceeds the admitted byte budget')
+        del payloads, hits
+    if not outputs:
+        return pa.RecordBatch.from_arrays([pa.nulls(0, type=field.type) for field in additions], schema=additions)
+    table = outputs[0] if len(outputs) == 1 else pa.concat_tables(outputs)
+    table = table.combine_chunks()
+    if retained + table.get_total_buffer_size() > maximum:
         raise InvalidLanceRequest('Lance merge Arrow result exceeds the admitted byte budget')
-    return result
+    batches = table.to_batches()
+    if len(batches) != 1 or batches[0].num_rows != keys.num_rows:
+        if keys.num_rows == 0:
+            return pa.RecordBatch.from_arrays([pa.nulls(0, type=field.type) for field in additions], schema=additions)
+        raise InvalidLanceRequest('Lance merge values differ from their native key batch')
+    return batches[0]
 
 
 def prepare_schema_merge(request):
     """Specialist subprocess entry. It can write only locally staged clone artifacts."""
+    from .mutate import _UniqueMergeKeys
+
     _supported_lance()
     limits = request['limits']
     pa.set_cpu_count(1)
@@ -209,40 +253,34 @@ def prepare_schema_merge(request):
     additions = added_columns(spec, target.schema)
     stage = Path(request['stage'])
     source = Path(request['source'])
+    if limits['scratch_bytes'] // 4096 < 16:
+        raise InvalidLanceRequest('Lance schema merge has insufficient scratch space')
     with tempfile.TemporaryDirectory(prefix='demiflow-lance-schema-keys-') as scratch:
-        connection = sqlite3.connect(str(Path(scratch) / 'keys.sqlite'), check_same_thread=False)
+        # The source key/payload index and the target key proof coexist under
+        # one scratch quota; the target proof is deleted before staging.
+        quota = {}
+        index = _UniqueMergeKeys(payload_schema=additions, **_index_options(limits),
+            max_keys=limits['max_output_rows'] + 1, storage=_scratch_keys(scratch, 'source-keys.sqlite', quota),
+            null_error='Graph schema merge keys may not be null',
+            duplicate_error='Duplicate source merge key')
         try:
-            connection.execute('PRAGMA journal_mode=OFF')
-            connection.execute('PRAGMA synchronous=OFF')
-            connection.execute('PRAGMA temp_store=FILE')
-            connection.execute('PRAGMA mmap_size=0')
-            connection.execute('PRAGMA page_size=4096')
-            pages = limits['scratch_bytes'] // 4096
-            if pages < 16:
-                raise InvalidLanceRequest('Lance schema merge has insufficient scratch space')
-            connection.execute('PRAGMA max_page_count=' + str(pages))
-            cache = min(8192, limits['max_batch_bytes'] // 8192)
-            connection.execute('PRAGMA cache_size=-' + str(max(8, cache)))
-            connection.execute('CREATE TABLE patch (key BLOB PRIMARY KEY, value BLOB) WITHOUT ROWID')
-            connection.execute('CREATE TABLE originals (key BLOB PRIMARY KEY) WITHOUT ROWID')
-            input_rows = _source_payloads(connection, source, spec, additions, limits)
-            target_rows = _target_keys(connection, target, spec, limits)
-            updated, = connection.execute('SELECT count(*) FROM patch JOIN originals USING (key)').fetchone()
+            input_rows = _source_payloads(index, source, spec, limits)
+            target_rows = _target_keys(target, spec, limits, scratch, quota, index)
             if input_rows != request['source_rows']:
                 raise InvalidLanceRequest('Lance staged source row count changed')
-            if input_rows != updated and spec.when_not_matched == 'error':
+            if index.unmatched_rows() and spec.when_not_matched == 'error':
                 raise InvalidLanceRequest('Patch keys are absent from the original Lance target')
-            return _stage_fragments(target, spec, additions, stage, connection, limits,
-                                    input_rows, target_rows, updated)
+            return _stage_fragments(target, spec, additions, stage, index, limits,
+                                    input_rows, target_rows)
         except sqlite3.OperationalError as error:
             if getattr(error, 'sqlite_errorcode', None) == sqlite3.SQLITE_FULL:
-                raise ExecutionBudgetExceeded('max_scratch_bytes', 'Lance merge keys exceed their disk budget') from error
+                raise _keys_full() from error
             raise
         finally:
-            connection.close()
+            index.close()
 
 
-def _stage_fragments(target, spec, additions, stage, connection, limits, input_rows, target_rows, updated):
+def _stage_fragments(target, spec, additions, stage, index, limits, input_rows, target_rows):
     original = target.get_fragments()
     if not original or len(original) > limits['max_fragments']:
         raise InvalidLanceRequest('Original Lance fragment membership cannot be prepared within the admitted bound')
@@ -257,7 +295,7 @@ def _stage_fragments(target, spec, additions, stage, connection, limits, input_r
     control = 0
 
     def values(batch):
-        return _value_columns(connection, batch, spec.on, additions, limits)
+        return _value_columns(index, batch, spec.on, additions, limits)
 
     for base, fragment in zip(original, stage_fragments):
         before = fragment.metadata.to_json()
@@ -285,6 +323,10 @@ def _stage_fragments(target, spec, additions, stage, connection, limits, input_r
     expected = pa.schema([*target.schema, *additions], metadata=target.schema.metadata)
     if not expected.equals(selected_schema.to_pyarrow(), check_metadata=True):
         raise InvalidLanceRequest('Lance native merge changed the declared output schema')
+    # Every live target key has now looked up the source index exactly once.
+    updated = input_rows - index.unmatched_rows()
+    if input_rows != updated and spec.when_not_matched == 'error':
+        raise InvalidLanceRequest('Patch keys are absent from the original Lance target')
     body = {'schema': _native_schema_metadata(selected_schema, maximum=limits['max_control_bytes']),
             'fragments': fragments, 'schema_hash': schema_hash(expected), 'base': target.version,
             'target_rows': target_rows, 'rows': input_rows, 'updated': updated}

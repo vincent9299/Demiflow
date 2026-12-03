@@ -42,10 +42,20 @@ class PublishedRecordReader:
     def __init__(self, publication, *, store, bounds, retained=None):
         self._store, self._bounds = store, bounds
         self._chunk_bytes = min(4096, bounds.max_row_bytes, max(1, bounds.max_resident_bytes // 32))
+        # The caller authenticated this publication on its own path. This
+        # cursor still refuses a shape it could only misread; that grants no
+        # publication or consumption authority.
+        manifest = publication.get('manifest') if type(publication) is dict else None
+        partitions = manifest.get('partitions') if type(manifest) is dict else None
+        if (type(partitions) not in (list, tuple)
+                or manifest.get('schema_ref') is not None and type(manifest['schema_ref']) is not dict
+                or any(type(part) is not dict or type(part.get('rows')) is not int or part['rows'] < 0
+                       or type(part.get('data_ref')) is not dict for part in partitions)):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Terminal replay publication has an invalid shape')
         self._frames = self._read_frames(publication)
         # A read-window boundary only: actual EOF and artifact authentication
         # still run after these rows leave the caller's prefetched window.
-        self.remaining_rows = sum(part['rows'] for part in publication['manifest']['partitions'])
+        self.remaining_rows = sum(part['rows'] for part in partitions)
         self._arrow_record = None
         self._pending = None
         self._stream = None
@@ -94,23 +104,44 @@ class PublishedRecordReader:
                                 frame_call=self._codec_call, on_retained=self._retain_index)
                        if root.media_type == SEGMENTS_MEDIA
                        else iter(((root, 0, partition['rows']),)))
-            for arrow, leaves in groupby(entries, key=lambda item: item[0].media_type == ARROW_STREAM_MEDIA):
-                if arrow:
-                    if schema_ref is None:
-                        raise DataflowError('CORRUPT_ARTIFACT', 'terminal Arrow results require their original schema')
-                    if schemas is None:
-                        schemas = RecordSchemas(store=self._store, bounds=self._bounds)
-                    for ref, offset, rows in leaves:
-                        self._workspace(6 * ref.size_bytes + 65536)
-                        # v4 concatenates original works. A record's original
-                        # sequence is independent of this cumulative row offset.
-                        yield PublishedArrowRows(ref, rows=rows, first=None if scoped_sequences else offset, schema_ref=ArtifactRef(**schema_ref),
-                                                 schemas=schemas, nullable_projection=scoped_sequences)
-                else:
-                    def chunks():
-                        for ref, _, _ in leaves:
-                            yield from self._store.read(ref, max_bytes=max(1, ref.size_bytes), chunk_bytes=self._chunk_bytes)
-                    yield from self._record_lines(chunks())
+            try:
+                for arrow, leaves in groupby(entries, key=lambda item: item[0].media_type == ARROW_STREAM_MEDIA):
+                    if arrow:
+                        if schema_ref is None:
+                            raise DataflowError('CORRUPT_ARTIFACT', 'terminal Arrow results require their original schema')
+                        if schemas is None:
+                            schemas = RecordSchemas(store=self._store, bounds=self._bounds)
+                        for ref, offset, rows in leaves:
+                            self._workspace(6 * ref.size_bytes + 65536)
+                            # v4 concatenates original works. A record's original
+                            # sequence is independent of this cumulative row offset.
+                            yield PublishedArrowRows(ref, rows=rows, first=None if scoped_sequences else offset, schema_ref=ArtifactRef(**schema_ref),
+                                                     schemas=schemas, nullable_projection=scoped_sequences)
+                    else:
+                        def chunks(leaves=leaves):
+                            for ref, _, _ in leaves:
+                                leaf = self._store.read(ref, max_bytes=max(1, ref.size_bytes), chunk_bytes=self._chunk_bytes)
+                                try:
+                                    yield from leaf
+                                finally:
+                                    leaf.close()
+                        source = chunks()
+                        lines = self._record_lines(source)
+                        try:
+                            yield from lines
+                        finally:
+                            # An early close ends the frame cursor, then the
+                            # leaf stream and its store lease, in that order.
+                            try:
+                                lines.close()
+                            finally:
+                                source.close()
+            finally:
+                # The segment index walk holds its own stream/lease; an outer
+                # early close must end it here rather than through collection.
+                close = getattr(entries, 'close', None)
+                if close is not None:
+                    close()
 
     def _record_lines(self, chunks):
         from demiflow.execution.contracts.record_codec import decode_frame, document_limit, line_limit, raw_workspace

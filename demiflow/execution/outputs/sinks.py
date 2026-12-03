@@ -395,11 +395,17 @@ class _DataflowArtifactSink(Datasink):
         try:
             if any(p.is_symlink() for p in (marker, *marker.parents)):
                 raise UnresolvedCommit("Sink receipt path contains a symlink")
-            raw = marker.read_bytes()
+            # A receipt is one control document. Read at most that bound plus
+            # one byte, so a damaged oversized marker is never loaded whole.
+            limit = self._bounds.max_control_bytes
+            with marker.open('rb') as stream:
+                raw = stream.read(limit + 1)
         except FileNotFoundError:
             return None
         except OSError as exc:
             raise UnresolvedCommit("Sink receipt is inaccessible") from exc
+        if len(raw) > limit:
+            raise UnresolvedCommit("Sink receipt is corrupt")
         try:
             value = json.loads(raw)
         except ValueError as exc:
@@ -413,10 +419,26 @@ class _DataflowArtifactSink(Datasink):
         if existing is not None:
             return existing
         receipt = self._expected_receipt(prepared, context)
-        atomic_bytes(self._marker(context), document(receipt))
-        if getattr(self, '_checkpoint', None) is not None:
-            marker = self._marker(context)
-            self._action.context.release_temporaries([marker.with_name(marker.name + '.staging')])
+        raw = document(receipt, self._bounds.max_control_bytes)
+        marker = self._marker(context)
+        run = self._action.context
+        staging = marker.with_name(marker.name + '.staging')
+        checkpoint = getattr(self, '_checkpoint', None)
+        if checkpoint is None:
+            # The final file and its atomic staging file are both charged to
+            # the run's storage before either byte is written; prepare's
+            # zero-byte ownership record is not that registration. The same
+            # owner's allocation is idempotent, so a recovery whose staging
+            # record was already released registers it again with real bytes.
+            run.allocate_artifact(marker, commit_id=context.commit_id, size=len(raw))
+        # A checkpoint cut reserved these exact immutable bytes at prepare.
+        atomic_bytes(marker, raw)
+        if checkpoint is not None:
+            run.release_temporaries([staging])
+        else:
+            # The rename is confirmed: only the vanished staging file's bytes
+            # are settled; a failed write above keeps both reservations.
+            run.reserve_artifact_bytes(staging, 0)
         return receipt
 
     def abort(self, prepared, context: WriteContext):

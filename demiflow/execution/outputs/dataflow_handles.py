@@ -540,19 +540,25 @@ class StoredMaterializedHandle:
                 self._declared_schema = RecordSchemas(store=store, bounds=self._bounds).read(self._declared_schema_ref)
                 store.retain(self._declared_schema_ref, owner=owner)
                 pinned.append(self._declared_schema_ref)
-        except Exception:
+        except Exception as original:
+            # Withdraw only what this construction added. A withdrawal that does
+            # not confirm stays visible on the failure: the random owner still
+            # holds those references and is not reported as cleaned.
+            def owed(error):
+                original.add_note('Materialized owner %s is still held after a failed withdrawal: %s'
+                                  % (owner, type(error).__name__))
             from itertools import islice
             from demiflow.execution.storage.segments import tree_refs
             try:
                 for ref in islice((ref for block in blocks for ref in tree_refs(store, block, self._bounds)), pinned_tree_count):
                     store.release(ref, owner=owner)
-            except Exception:
-                pass
+            except Exception as error:
+                owed(error)
             for ref in pinned:
                 try:
                     store.release(ref, owner=owner)
-                except Exception:
-                    pass
+                except Exception as error:
+                    owed(error)
             raise
 
     def _retain_block(self, ref, witness):
@@ -745,12 +751,24 @@ class StoredMaterializedHandle:
         from .output_schema import project_row
         from demiflow.execution.storage.record_schema import RecordSchemas
         from demiflow.execution.storage.arrow_payload import ArrowBatchCache
-        from demiflow.execution.contracts.record_codec import decode_document, is_arrow_record, _decode_payload
+        from demiflow.execution.contracts.record_codec import (decode_document, is_arrow_record, _decode_payload,
+            admit_workspace, raw_workspace, metadata_bytes)
         from demiflow.execution.contracts.dataflow import thaw_record_value
+        from .row_memory import thaw_bound, arrow_row_bound
         schemas = RecordSchemas(store=self._store, bounds=self._bounds)
         reader = PublishedRecordReader(dict(manifest=manifest), store=self._store, bounds=self._bounds)
         arrow = ArrowBatchCache(self._store, self._bounds)
         count = 0
+
+        def cached():
+            if arrow.ref is None:
+                return 0
+            return arrow.ref.size_bytes + arrow.batch.get_total_buffer_size() + metadata_bytes(arrow.header)
+
+        def admit(amount):
+            # The frame reader's window, the authenticated Arrow batch and this
+            # row's conversion coexist; they are admitted together, before it.
+            admit_workspace(amount, self._bounds, retained=reader.buffered_bytes + cached())
 
         def present(row, schema, materials):
             if self._declared_schema is not None:
@@ -771,7 +789,7 @@ class StoredMaterializedHandle:
                     break
                 if isinstance(unit, PublishedArrowRows):
                     reader.pop_batch()
-                    for row in unit.values():
+                    for row in unit.values(retained=lambda: reader.buffered_bytes):
                         count += 1
                         if count > self._rows:
                             raise _error('CORRUPT_ARTIFACT', 'materialized row count differs')
@@ -783,13 +801,30 @@ class StoredMaterializedHandle:
                                          retained=reader.buffered_bytes)
                 del raw, unit
                 if is_arrow_record(record):
-                    row = arrow.row(record)
+                    if arrow.ref != record.payload_ref:
+                        # Authentication and native decode of the next batch use
+                        # the cache's original 32x read reserve beside the old one.
+                        admit(32 * record.payload_ref.size_bytes)
+                    batch, index = arrow.locate(record)
+                    admit(arrow_row_bound(batch, index))
+                    row = batch.slice(index, 1).to_pylist()[0]
+                    del batch
                 elif record.inline is not None:
+                    admit(thaw_bound(record.inline, self._bounds))
                     row = thaw_record_value(record.inline)
                 elif record.payload_ref is not None:
-                    maximum = self._bounds.max_row_bytes
-                    row = _decode_payload(b''.join(self._store.read(record.payload_ref, max_bytes=maximum)),
-                                          max_bytes=maximum)
+                    ref = record.payload_ref
+                    if ref.size_bytes > self._bounds.max_row_bytes:
+                        raise _error('BUDGET_EXCEEDED', 'materialized payload exceeds the row byte budget')
+                    admit(2 * ref.size_bytes)
+                    chunks = self._store.read(ref, max_bytes=max(1, ref.size_bytes))
+                    try:
+                        payload = b''.join(chunks)
+                    finally:
+                        chunks.close()
+                    admit(raw_workspace(payload))
+                    row = _decode_payload(payload, max_bytes=self._bounds.max_row_bytes)
+                    del payload
                 else:
                     raise _error('CORRUPT_ARTIFACT', 'materialized record has no payload')
                 count += 1
@@ -800,8 +835,11 @@ class StoredMaterializedHandle:
             if count != self._rows:
                 raise _error('CORRUPT_ARTIFACT', 'materialized row count differs')
         finally:
-            reader.close()
-            arrow.close()
+            # Both exits are owed; the reader's failed close cannot skip the cache.
+            try:
+                reader.close()
+            finally:
+                arrow.close()
 
     def _iter_rows(self, *, with_schema=False, with_materials=False) -> Iterator[object]:
         current = self._read_manifest().get('output_manifest')

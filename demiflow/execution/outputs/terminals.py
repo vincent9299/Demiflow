@@ -197,8 +197,15 @@ def iterate_rows(handle: "ActionHandle") -> "Iterator[Row]":
             if isinstance(handle, RuntimeActionHandle):
                 yield from records
             else:
+                confirm = getattr(handle, 'mark_consumed', None)
                 for record in records:
-                    yield _record_row(record, handle)
+                    row = _record_row(record, handle)
+                    # Only a successfully converted row is this end's delivery.
+                    if confirm is not None:
+                        confirm(1)
+                    del record
+                    yield row
+                    del row
         except GeneratorExit:
             # records.close() commits the bounded delivered prefix. Do not
             # cancel the execution before that native drain can run.
@@ -210,7 +217,12 @@ def iterate_rows(handle: "ActionHandle") -> "Iterator[Row]":
             _failed_cleanup(handle, records, original)
             raise
         else:
-            records.close()
+            try:
+                records.close()
+            except BaseException as original:
+                # The inner reader's failed exit must not strand the handle.
+                _failed_cleanup(handle, None, original)
+                raise
             handle.close()
 
     return gen()
@@ -261,10 +273,10 @@ def iterate_batches(
     byte budget fails instead of silently shrinking the requested batch size."""
     if batch_format not in _BATCH_FORMATS:
         raise _error("INVALID_CONTRACT", "unsupported batch format", context={"batch_format": batch_format})
-    if batch_size is not None and (
-        isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0
-    ):
+    if batch_size is not None and (type(batch_size) is not int or batch_size <= 0):
         raise _error("INVALID_CONTRACT", "batch_size must be a positive integer or None")
+    if type(drop_last) is not bool:
+        raise _error("INVALID_CONTRACT", "drop_last must be a boolean")
     size = batch_size if batch_size is not None else _DEFAULT_BATCH_SIZE
 
     def gen():
@@ -964,10 +976,12 @@ def deliver_action_result(request, handle, *, bounds):
     if request.kind == "take_all":
         return collect_rows(handle, limit=arguments["max_rows"], max_bytes=arguments["max_bytes"],
                             bounds=bounds, verify_complete=True)
-    result = handle.result()
     if request.kind == "materialize":
-        return materialized_handle(result, execution=handle._execution)
-    return result
+        return materialized_handle(handle.result(), execution=handle._execution)
+    # run is projected by run_result from the driver's one stream action; no
+    # second projection or start branch exists here.
+    raise _error("INVALID_CONTRACT", "action kind has no result delivery",
+                 context={"kind": request.kind})
 
 
 def graph_result(graph, physical, committed, observations, facts, result_ref, *, workers):
@@ -1024,14 +1038,22 @@ def result_schema_ref(result, *, services):
     return ref
 
 
-def published_result(kind, publication, *, result_ref, source_exhausted,
-                     write_receipts=None, completion=None):
-    """Deliver the public result from an already confirmed original publication."""
+def published_result(kind, publication, *, result_ref, completion=None,
+                     write_receipts=None, source_exhausted=None):
+    """Deliver the public result from an already confirmed original publication.
+
+    Rows are the manifest's actual total; an empty manifest is a legal result
+    and no scalar is inferred from a partition. The driver's completion is the
+    only termination fact. ``source_exhausted`` is the driver's previous
+    spelling of that same fact and is read only while completion is omitted.
+    """
     from demiflow.execution.contracts.dataflow import TerminalResult
     rows = publication['manifest']['total_rows']
-    completion = completion or ('source_exhausted' if source_exhausted else 'terminal_satisfied')
-    return TerminalResult(kind=kind, rows=rows,
-        scalar=rows if kind == 'count' else publication['manifest']['partitions'][0].get('scalar'),
+    if completion is None:
+        if type(source_exhausted) is not bool:
+            raise _error('INVALID_CONTRACT', 'published result requires the driver completion')
+        completion = 'source_exhausted' if source_exhausted else 'terminal_satisfied'
+    return TerminalResult(kind=kind, rows=rows, scalar=None,
         result_ref=result_ref, write_result=None,
         complete=completion in {'source_exhausted', 'terminal_satisfied'},
         completion=completion, write_receipts=write_receipts if write_receipts is not None else {})
