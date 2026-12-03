@@ -1630,7 +1630,7 @@ def _latest_stream_lance_scope(journal, parent, node):
 
 def action_recovery_facts(directory, action_id, *, attempt=None, deadline=None):
     """Journal-only recovery eligibility; never proof that a target is absent."""
-    from demiflow.execution.outputs.lance_sink import create_target_absent_binding
+    from demiflow.execution.outputs.write_history import create_absence_history_binding
     _check_deadline(deadline)
     # The readonly protocol shares this single transaction for the entire fact.
     with read_run(directory, deadline=deadline) as reader:
@@ -1641,19 +1641,12 @@ def action_recovery_facts(directory, action_id, *, attempt=None, deadline=None):
         facts, _, _ = reader._output_selection(selected, action_id)
         native = journal.execution_action(action_id)
         identity = journal.recovery_identity()
-        binding = (create_target_absent_binding(identity['run_id'], action_id, native['declaration'], facts.get('intent'))
-                   if native is not None and identity is not None else None)
         absence = journal.source_binding(action_id + '-create-target-absent')
-        if absence is not None:
-            from demiflow.execution.outputs.lance_sink import spec_from_identity
-            if native is None or identity is None or type(absence) is not dict:
-                raise PublicationMismatch('Create absence has no original native action')
-            spec = spec_from_identity(native['declaration']['sink'])
-            recorded = create_target_absent_binding(identity['run_id'], action_id, native['declaration'],
-                dict(kind='write_table', spec=spec.to_dict(), request_hash=absence.get('request_hash'),
-                     operation_id=absence.get('operation_id')))
-            if recorded is None or absence != recorded:
-                raise PublicationMismatch('Create absence binding differs from original action')
+        if absence is not None and (native is None or identity is None):
+            raise PublicationMismatch('Create absence has no original native action')
+        binding = (create_absence_history_binding(identity['run_id'], action_id,
+            native['declaration'], facts.get('intent'), recorded=absence)
+            if native is not None and identity is not None else None)
         restricted = journal.source_binding(action_id + '-state-recovery-restriction')
         return dict(action_id=action_id, attempt=selected, current_attempt=current,
                     revision=(reader.document('execution_state', 65536) or {}).get('revision', 0),
@@ -1669,7 +1662,7 @@ def read_maintenance_snapshot(journal, expected_attempt, expected_revision, *, t
     import json
     from demiflow.errors import ExecutionConflict
     from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES
-    from demiflow.execution.outputs.lance_sink import create_target_absent_binding
+    from demiflow.execution.outputs.write_history import create_absence_history_binding
     with read_run(journal.directory, deadline=journal._maintenance_deadline) as reader:
         state = reader.document('execution_state', 65536)
         if (state is None or state.get('attempt') != expected_attempt
@@ -1717,10 +1710,12 @@ def read_maintenance_snapshot(journal, expected_attempt, expected_revision, *, t
                 if 'attempt' in columns else None)
             committed = reader.has_table('runtime_commits') and reader.db.execute(
                 'SELECT 1 FROM runtime_commits WHERE action_id=? LIMIT 1', (action_id,)).fetchone()
-            if not committed:
-                binding = create_target_absent_binding(configuration['run_id'], action_id, declaration, intent)
             recorded = document('runtime_sources', 'document', ' WHERE action_id=?',
                                 (action_id + '-create-target-absent',))
+            eligible = create_absence_history_binding(configuration['run_id'], action_id,
+                declaration, intent, recorded=recorded)
+            if not committed:
+                binding = eligible
             if binding is not None and recorded is not None and recorded != binding:
                 raise RecoveryContractError('Fixed source binding differs')
         else:
@@ -1874,6 +1869,152 @@ def gc_recovery_roots(journal, *, max_document_bytes):
             if len(json.dumps(values).encode()) > max_document_bytes:
                 raise UnprovenGC('Recovery root projection exceeds the original control bound')
         yield from values
+
+
+def native_recovery_ids(journal, fence, *, bounds, parent_action_id=None):
+    """Enumerate original actions or their native commit scopes, never just ACKs.
+
+    This is a passive identity projection for the original recovery owners.
+    Each commit still needs its original coordinator and material inspection;
+    enumeration cannot grant a source window or declare a run reconciled.
+    """
+    from demiflow.execution.contracts.dataflow import Bounds
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.execution.contracts.record_codec import admit_workspace
+    from demiflow.execution.contracts.recovery_contract import identifier
+    if type(bounds) is not Bounds:
+        raise DataflowError('INVALID_CONTRACT', 'Recovery enumeration requires original bounds')
+    if parent_action_id is not None:
+        identifier(parent_action_id)
+    with journal._execution_read(fence) as db:
+        if parent_action_id is None:
+            table, column, where, arguments, maximum = 'runtime_actions', 'action_id', '', (), 1024
+        else:
+            if not db.execute('SELECT 1 FROM runtime_actions WHERE action_id=?', (parent_action_id,)).fetchone():
+                raise DataflowError('FENCED', 'Recovery scope enumeration has no original native action')
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_commit_scopes'").fetchone():
+                return (parent_action_id,)
+            table, column = 'runtime_commit_scopes', 'scope_id'
+            where, arguments = ' WHERE parent_action_id=?', (parent_action_id,)
+            maximum = db.execute("SELECT json_extract(document,'$.limits.max_commits') FROM runtime_identity").fetchone()[0]
+        count, size, widest, bad = db.execute('SELECT count(*),COALESCE(sum(length(CAST(' + column +
+            ' AS BLOB))),0),COALESCE(max(length(CAST(' + column + " AS BLOB))),0),"
+            "COALESCE(sum(typeof(" + column + ")!='text'),0) FROM " + table + where, arguments).fetchone()
+        byte_limit = min(bounds.max_control_bytes, bounds.max_state_bytes)
+        if bad or widest > 128:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Original recovery identity is malformed or too wide')
+        if count > maximum or size + 256 * (count + 1) > byte_limit:
+            raise DataflowError('BUDGET_EXCEEDED', 'Recovery identity projection exceeds its original metadata bound')
+        admit_workspace(4096 + size * 8 + 512 * (count + 1), bounds,
+                        resident_bytes=bounds.max_resident_bytes // 16)
+        rows = db.execute('SELECT ' + column + ' FROM ' + table + where +
+                          ' ORDER BY ' + column + ' LIMIT ?', (*arguments, maximum + 1)).fetchall()
+        result = tuple(identifier(row[0]) for row in rows)
+        if parent_action_id is not None:
+            if parent_action_id in result:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Native child scope aliases its original action')
+            result = (parent_action_id, *result)
+        return result
+
+
+# Fixed passive projections, never caller-selected SQL or a second custody table.
+# Keep original JSON as recorded text for the owning material/effect decoder.
+_RECOVERY_MATERIAL = {
+    'captures': ('runtime_sources', 'action_id',
+        'document checkpoint_cut_key checkpoint_plan_key', 'checkpoint_cut_key IS NOT NULL'),
+    'closures': ('runtime_artifact_closures', 'operation_id',
+        'store_id digest key owner root_document worker_origin status allocation_scope_id '
+        'pending_commit_id pending_operation_id recovery_role recovery_action_id recovery_commit_id '
+        'closure_schema closure_role closure_revision closure_state retirement', ''),
+    'closure_dependencies': ('runtime_artifact_closure_dependencies', 'operation_id dependency_id',
+        'dependency_revision', ''),
+    'closure_members': ('runtime_artifact_closure_members', 'operation_id store_id digest key', 'owner', ''),
+    'owners': ('artifact_owner', 'digest store_id key owner', 'operation_id direct worker_origin', ''),
+    'scopes': ('runtime_artifact_scopes', 'scope_id',
+        'action_id domain_id split_ordinal chunk_ordinal start_document physical_digest capability_digest '
+        'peak_bytes unused_bytes ceiling status revision chunk_document', ''),
+    'producers': ('runtime_artifact_scope_producers', 'scope_id stage_id birth_index',
+        'worker_origin owner status transfer_operation_id resume_commit_id resume_revision', ''),
+    'scope_members': ('runtime_artifact_scope_members', 'scope_id store_id digest key owner',
+        'worker_origin bytes charge_id transferred status takeover_operation_id takeover_commit_id', ''),
+    'scope_roots': ('runtime_artifact_scope_roots', 'scope_id owner', 'root_document operation_id', ''),
+    'staging': ('runtime_dataflow_staging', 'reservation_id',
+        'store_id device inode initial_bytes publication worker_origin allocation_scope_id '
+        'physical_proof checkpoint_cut_key checkpoint_capture_id',
+        'NOT EXISTS (SELECT 1 FROM runtime_dataflow_settlements d '
+        'WHERE d.reservation_id=runtime_dataflow_staging.reservation_id)'),
+    'private_artifacts': ('runtime_artifacts', 'path',
+        'commit_id protected bytes reference_commit_id checkpoint_cut_key material_store_id material_digest', ''),
+    'gc': ('runtime_dataflow_gc', 'gc_id',
+        'store_id digest bytes charge_id device inode status mode allocation_scope_id root_revision physical_proof',
+        "status!='done'"),
+    'effects': ('runtime_effects', 'action_id effect_id', 'document', ''),
+    'workers': ('runtime_worker_bindings', 'allocation_id', 'revision document', ''),
+}
+_RECOVERY_INTEGER_FIELDS = frozenset(('direct', 'birth_index', 'resume_revision', 'bytes',
+    'transferred', 'device', 'inode', 'initial_bytes', 'protected', 'root_revision',
+    'closure_revision', 'dependency_revision', 'split_ordinal', 'chunk_ordinal', 'peak_bytes',
+    'unused_bytes', 'ceiling', 'revision'))
+
+
+def native_recovery_material_page(journal, fence, *, kind, bounds, after=(), limit=32):
+    """Bounded original-run inventory, including rows with no surviving parent.
+
+    A page conveys no adoption, physical exit, cleanup, or source grant. The run
+    owner consumes all pages before admitting source work, resolves obligations
+    with their original owners, and rechecks the resulting original facts.
+    Missing historical fields/tables are explicit unknowns, never empty proof.
+    """
+    from demiflow.execution.contracts.dataflow import Bounds
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.execution.contracts.record_codec import admit_workspace
+    if (type(kind) is not str or kind not in _RECOVERY_MATERIAL or type(bounds) is not Bounds
+            or type(limit) is not int or not 1 <= limit <= 32 or type(after) is not tuple):
+        raise DataflowError('INVALID_CONTRACT', 'Recovery material page requires a closed kind and bounded page')
+    table, key_fields, value_fields, condition = _RECOVERY_MATERIAL[kind]
+    keys, fields = key_fields.split(), (key_fields + ' ' + value_fields).split()
+    if after and (len(after) != len(keys) or any(
+            type(value) is not (int if key in _RECOVERY_INTEGER_FIELDS else str)
+            or type(value) is str and (not value or len(value) > 8192)
+            or type(value) is int and not 0 <= value < 2**63 for key, value in zip(keys, after))):
+        raise DataflowError('INVALID_CONTRACT', 'Recovery cursor differs from its original identity fields')
+    with journal._execution_read(fence) as db:
+        if not db.execute('SELECT 1 FROM sqlite_master WHERE type=\'table\' AND name=?', (table,)).fetchone():
+            return dict(available=False, missing_columns=tuple(fields), items=(), next_after=None)
+        existing = {row[1] for row in db.execute('PRAGMA table_info(' + table + ')')}
+        missing = tuple(field for field in fields if field not in existing)
+        if any(key in missing for key in keys):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Original material inventory has no complete row identity')
+        # Schema gaps must stay visible instead of filtering all old rows out.
+        if kind == 'captures' and 'checkpoint_cut_key' in missing:
+            return dict(available=False, missing_columns=missing, items=(), next_after=None)
+        clauses = [condition] if condition else []
+        params = ()
+        if after:
+            clauses.append('(' + ','.join(keys) + ') > (' + ','.join('?' for _ in keys) + ')')
+            params = after
+        where = ' WHERE ' + ' AND '.join(clauses) if clauses else ''
+        projection = ','.join(field if field in existing else 'NULL AS ' + field for field in fields)
+        page = 'SELECT ' + projection + ' FROM ' + table + where + ' ORDER BY ' + ','.join(keys) + ' LIMIT ?'
+        sizes = '+'.join('COALESCE(length(CAST(' + field + ' AS BLOB)),0)' for field in fields)
+        invalid = '+'.join('(typeof(' + field + ") NOT IN ('null','" +
+            ('integer' if field in _RECOVERY_INTEGER_FIELDS else 'text') + "'))" for field in fields)
+        invalid += '+' + '+'.join('(' + key + ' IS NULL)' for key in keys)
+        # This SELECT returns only numeric sizes/types, before SQLite transfers
+        # any potentially hostile TEXT/BLOB or JSON value into Python.
+        count, size, bad = db.execute('SELECT count(*),COALESCE(sum(' + sizes + '),0),'
+            'COALESCE(sum(' + invalid + '),0) FROM (' + page + ')', (*params, limit + 1)).fetchone()
+        if bad:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Original material inventory has an invalid scalar field')
+        run_limit = db.execute("SELECT json_extract(document,'$.limits.max_control_bytes') FROM runtime_identity").fetchone()[0]
+        if size + 256 * len(fields) * (count + 1) > min(run_limit, bounds.max_control_bytes, bounds.max_state_bytes):
+            raise DataflowError('BUDGET_EXCEEDED', 'Original material inventory exceeds its control byte bound')
+        admit_workspace(4096 + size * 8 + 256 * len(fields) * (count + 1), bounds,
+                        resident_bytes=bounds.max_resident_bytes // 16)
+        rows = db.execute(page, (*params, limit)).fetchall()
+        return dict(available=True, missing_columns=missing,
+            items=tuple(dict(zip(fields, row)) for row in rows),
+            next_after=tuple(rows[-1][:len(keys)]) if count > limit else None)
 
 
 def read_confirmed_write_material(run_ref, reference, *, max_bytes, memory_admission, deadline=None):

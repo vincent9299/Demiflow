@@ -131,10 +131,3 @@ class NativeWorkerProvider:
             return session.worker_pull(prepared.scope_id, allocation, prepared.lease.boot_id, deadline=deadline)
         return session.worker_pull(prepared.scope_id, allocation, prepared.lease.boot_id, deadline=deadline,
                                    admission=admission)
-
-    def request_cut(self, allocation, request, *, deadline):
-        prepared, _ = self._allocation(allocation)
-        bounds = Bounds(**prepared.launch_context['bounds'])
-        self.send(allocation, {'type': 'cut_request',
-            'wire': encode_wire(request, type_name='CutRequest', bounds=bounds).decode()},
-            deadline=deadline)

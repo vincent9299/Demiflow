@@ -17,11 +17,11 @@ from collections.abc import Mapping
 from itertools import islice
 from dataclasses import asdict
 
-from demiflow.execution.contracts.dataflow import ArtifactRef, CutContribution, TransferBlock, WorkerStep
+from demiflow.execution.contracts.dataflow import ArtifactRef, TransferBlock, WorkerStep
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.operator_execution import business_wait_mode
 from demiflow.execution.contracts.record_codec import _encode_record_document, _decode_record_document
-from demiflow.execution.exchange.dataflow_channels import reserve_credit, _route_record_document, snapshot_channels
+from demiflow.execution.exchange.dataflow_channels import reserve_credit, _route_record_document
 from demiflow.execution.exchange.dataflow_transport import read_peer, read_peer_many, MAX_PEER_BATCH, peer_batch_limit
 from demiflow.execution.contracts.dataflow_codec import artifact_reference_fields as _artifact_json, sink_non_mapping_values as _manifest_non_mapping_values, RECORDS_MEDIA, MANIFEST_MEDIA
 from demiflow.execution.contracts.recovery_contract import document
@@ -756,29 +756,6 @@ class WorkerGraphRunner:
             raise DataflowError('FENCED', 'Saved consumption differs from the original input channels')
         return value
 
-    def _send_cut(self, request):
-        from demiflow.execution.contracts.dataflow_codec import encode_wire
-        from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES
-        raw = encode_wire(self.snapshot(request), type_name='CutContribution', bounds=self.bounds)
-        # A cut contribution contains bounded control metadata and references.
-        # Its durable owner is the coordinator. Leave ample room for escaping
-        # and the host envelope; the full event still goes through the wire codec.
-        limit = min(self.bounds.max_control_bytes, MAX_DOCUMENT_BYTES)
-        if len(raw) <= limit // 4:
-            event = self.e._event('cut', payload={'contribution': raw.decode('utf-8')},
-                                  work_binding=self._work_binding or (None, None))
-            try:
-                encoded = encode_wire(event, type_name='WorkerEvent', bounds=self.bounds)
-            except DataflowError as exc:
-                if exc.code != 'BUDGET_EXCEEDED':
-                    raise
-            else:
-                if len(encoded) <= limit:
-                    self.e._mailbox.send(event)
-                    return
-        ref = self.services.store.put(iter([raw]), max_bytes=len(raw), media_type='application/json')
-        self._send('cut', ref=ref)
-
     def _checkpoint_wait_notification(self):
         # Called under the same lock as pause/activity admission. This is live
         # control evidence only: no state, cursor or recovery promise is made.
@@ -920,6 +897,8 @@ class WorkerGraphRunner:
 
     def receive(self, command):
         kind = command['kind']
+        if kind == 'cut':
+            raise DataflowError('FENCED', 'A new boundary requires its original registered checkpoint_capture')
         # The inbound carrier keeps its envelope. This queue owns a shallow
         # command and can retire consumed locator fields without changing the
         # producer's block or the caller's command.
@@ -984,49 +963,14 @@ class WorkerGraphRunner:
                 self._paused = True
                 self._checkpoint_wait_requested = True
                 self._idle_sent = False
-            elif kind == 'resume':
-                self._restore_output_holds(command)
-                self._source_checkpoint_paused = False
-                if 'durable_peers_live' in command:
-                    live = command['durable_peers_live']
-                    if type(live) is not bool or live and self._park_mode:
-                        raise DataflowError('INVALID_CONTRACT', 'invalid durable peer residency')
-                    # The sole driver sends this only after activating every
-                    # stage in the one admitted cohort. Live peers replenish
-                    # the original channel/aggregate credits through real ACKs;
-                    # no worst-case parked byte window needs a forced cut.
-                    # Original credit checks and unconfirmed source bounds are
-                    # unchanged. Absent/parked peers keep the conservative cap.
-                    self._source_quantum = (self._source_live_quantum
-                        if live else self._source_park_quantum)
-                observation_rows = command.get('observation_rows', 0)
-                if type(observation_rows) is not int or observation_rows < 0:
-                    raise DataflowError('INVALID_CONTRACT', 'invalid progress observation interval')
-                self._observation_rows = observation_rows
-                credit = command.get('source_credit')
-                if credit is not None:
-                    if (type(credit) is not dict or set(credit) != {'rows', 'bytes'}
-                            or any(type(v) is not int or v < 0 for v in credit.values())):
-                        raise DataflowError('INVALID_CONTRACT', 'invalid unconfirmed source credit')
-                    self._source_credit = credit
-                self._publication_overlap = command.get('publishing', False)
-                self._park_requested = False
-                self._source_rows_since_cut = 0
-                self._consumed_deliveries.clear()
-                self._paused = False
-                self._checkpoint_wait_requested = False
-                self._checkpoint_wait_signature = None
-                self._idle_sent = False
-                self._cut = None
-                self._frame_metadata_bytes = None
-                self._sealed_cut = None
-            elif kind == 'receipt' or kind == 'cut' and (
-                    self._sealed_cut is not None or getattr(self, '_inputs_sealed', False)):
+            elif kind in ('resume', 'receipt'):
                 if len(self._cut_controls) >= 2:
                     raise DataflowError('BUDGET_EXCEEDED', 'worker cut control queue exceeds its bound')
-                # An active cut stays in the original FIFO so earlier data
-                # drains first. Only a recut of an already sealed frontier
-                # bypasses next-generation input. Receipts are control only.
+                # Resume is a business safe-point command. It must not mutate
+                # source permission while an original callback/capture runs,
+                # or overtake a previously received cut receipt.
+                # Registered capture has its own original physical slot;
+                # these commands neither allocate a capture nor run storage.
                 self._cut_controls.append(command)
                 self._frame_metadata_bytes = None
                 self._idle_sent = False
@@ -1048,6 +992,45 @@ class WorkerGraphRunner:
         # pause. Conversely, mailbox backpressure must not hold this lock.
         if notice is not None:
             self._send('checkpoint_wait', notice)
+
+    def _resume_business(self, command):
+        """Apply original resume facts under the same lock as a business step."""
+        with self._condition:
+            self._restore_output_holds(command)
+            self._source_checkpoint_paused = False
+            if 'durable_peers_live' in command:
+                live = command['durable_peers_live']
+                if type(live) is not bool or live and self._park_mode:
+                    raise DataflowError('INVALID_CONTRACT', 'invalid durable peer residency')
+                # The sole driver sends this only after activating every
+                # stage in the one admitted cohort. Live peers replenish
+                # the original channel/aggregate credits through real ACKs;
+                # no worst-case parked byte window needs a forced cut.
+                # Original credit checks and unconfirmed source bounds are
+                # unchanged. Absent/parked peers keep the conservative cap.
+                self._source_quantum = (self._source_live_quantum
+                    if live else self._source_park_quantum)
+            observation_rows = command.get('observation_rows', 0)
+            if type(observation_rows) is not int or observation_rows < 0:
+                raise DataflowError('INVALID_CONTRACT', 'invalid progress observation interval')
+            self._observation_rows = observation_rows
+            credit = command.get('source_credit')
+            if credit is not None:
+                if (type(credit) is not dict or set(credit) != {'rows', 'bytes'}
+                        or any(type(v) is not int or v < 0 for v in credit.values())):
+                    raise DataflowError('INVALID_CONTRACT', 'invalid unconfirmed source credit')
+                self._source_credit = credit
+            self._publication_overlap = command.get('publishing', False)
+            self._park_requested = False
+            self._source_rows_since_cut = 0
+            self._consumed_deliveries.clear()
+            self._paused = False
+            self._checkpoint_wait_requested = False
+            self._checkpoint_wait_signature = None
+            self._idle_sent = False
+            self._cut = None
+            self._frame_metadata_bytes = None
+            self._sealed_cut = None
 
     def _receive_queued_input(self, command):
         from .receiver_admission import QueuedInput
@@ -1579,7 +1562,9 @@ class WorkerGraphRunner:
                 self._checkpoint_window.undo_empty(value)
             reservation = None
         if command:
-            if command['kind'] in {'source_chunk_accepted', 'source_chunk_consumed'}:
+            if command['kind'] == 'resume':
+                self._resume_business(command)
+            elif command['kind'] in {'source_chunk_accepted', 'source_chunk_consumed'}:
                 from .source_chunks import receive_source_chunk
                 receive_source_chunk(self, command)
             elif command['kind'] == 'data':
@@ -1605,15 +1590,6 @@ class WorkerGraphRunner:
                     if node.kind == 'terminal':
                         self._finish_node(occ)
                         self._close_inputs(occ)
-            elif command['kind'] == 'cut':
-                self._source_checkpoint_paused = False
-                # An idle event may have raced with resume. The cut itself
-                # freezes admission before waiting for actual local obligations.
-                self._paused = True
-                self._park_requested = False
-                self._idle_sent = False
-                self._cut = command['request']
-                self._frame_metadata_bytes = None
             elif command['kind'] == 'receipt':
                 if 'capture_id' in command:
                     self.install_checkpoint_prefix(command['next_prefix'])
@@ -1745,11 +1721,6 @@ class WorkerGraphRunner:
                 self._idle_sent = True
             idle_generation = getattr(self, '_activity_generation', 0)
             wait_notice = self._checkpoint_wait_notification()
-            snapshot_request = self._cut if quiet and (self._paused or done) else None
-            if snapshot_request is not None:
-                # Freeze under the same lock that admits new input, BEFORE
-                # snapshot I/O or a mailbox send can release this thread.
-                self._sealed_cut = snapshot_request.cut_id
         if wait_notice is not None:
             self._send('checkpoint_wait', wait_notice)
         if notify_done and (self._work_binding is None or self._work_binding[0].chunk is None):
@@ -1767,10 +1738,6 @@ class WorkerGraphRunner:
             self._flush_metrics()
             self._send('idle', {'done': done, 'activity_generation': idle_generation,
                 'source_done': set(self.e._readers) <= self._finished_splits})
-        if snapshot_request is not None and self._cut is snapshot_request:
-            self._send_cut(snapshot_request)
-            self._cut = None
-            self._frame_metadata_bytes = None
         if self.e._checkpoint_command is not None and self.e._checkpoint_handle is None:
             self._flush_delivery_blocks(reason='pause')
         processed += int(self.e._capture_checkpoint_at_boundary(self))
@@ -3588,70 +3555,6 @@ class WorkerGraphRunner:
         del capture, channels, frontier
         from demiflow.execution.contracts.record_codec import admit_workspace
         self._frame_call(admit_workspace, 0, self.bounds)
-        return result
-
-    def snapshot(self, request):
-        binding_fields = {}
-        if request.schema == 'demiflow.dataflow_cut_request.v4':
-            binding = self._work_binding
-            if binding is None:
-                raise DataflowError('FENCED', 'A work cut requires the original runner binding')
-            work, epoch = binding
-            lease = self.e.assignment.lease
-            if (request.work_specs.get(work.work_id) != work or request.work_assignments.get(work.work_id)
-                    != (lease.allocation_id, lease.boot_id, epoch) or request.plan_revision != self.e.assignment.plan_revision):
-                raise DataflowError('FENCED', 'Snapshot belongs to another original work owner')
-            binding_fields = {'schema': 'demiflow.dataflow_cut_contribution.v4', 'work_id': work.work_id,
-                              'allocation_id': lease.allocation_id, 'assignment_epoch': epoch}
-        if ((self._queue and self._sealed_cut != request.cut_id)
-                or (self._credits and not self._parkable_credits())):
-            raise DataflowError('INVALID_CONTRACT', 'cut requires drained inputs and acknowledged deliveries')
-        for reader in self.e._readers.values():
-            reader.acknowledge_output()
-        # The cut already froze this work and drained its original deliveries.
-        # Persist the terminal body before constructing sibling state/reference
-        # tables, so its streaming encoder does not retain those future tables.
-        # The resulting durable sink refs stay owned until the same contribution.
-        sinks = self._terminal_manifests(final=request.final, retained=())
-        from demiflow.execution.kernels.image_pack import snapshot_kernel_images
-        images = {key[0]: kernel.snapshot() for key, kernel in self.e._kernels.items()}
-        states = snapshot_kernel_images(images, store=self.services.store, bounds=self.bounds, partition_id=self.partition)
-        del images
-        from demiflow.execution.contracts.recovery_contract import identity
-        for spec in self.e._output_specs:
-            if spec.mode == 'finite_sealed':
-                ref, count = self._seal_finite_producer(spec)
-                raw = document({'ref': _artifact_json(ref), 'count': count,
-                                'bytes': self._finite_buffer(spec).bytes})
-                states[identity(['finite-spool', spec.channel_id])] = self.services.store.put(
-                    iter([raw]), max_bytes=len(raw), media_type='application/json')
-        frontier_value = {'schema': 'demiflow.worker-frontier.v6',
-            **({'fixed_key_batches': True} if self._fixed_key_exclusion is not None else {}),
-            'nodes': sorted(self._finished), 'splits': sorted(self._finished_splits),
-            'inputs': [list(x) for x in sorted(self._finished_inputs)],
-            'finished_ports': sorted(self._finished_ports),
-            'closed_inputs': sorted(self._closed_inputs), 'closed_outputs': sorted(self._closed_outputs),
-            'durable_deliveries': self._credit_payloads, 'emitted_eoi': sorted(self._emitted_eoi),
-            'metrics': {occ: {'rows_output': value['rows_output']} for occ, value in self._metrics.items()}, 'event_sequence': self.e._event_sequence,
-            'consumed_deliveries': self._consumed_deliveries,
-            'memory_frontiers': self._memory_frontiers,
-            'transport_tails': self._transport_tail_document(),
-            'finite_reads': self._finite_input.snapshot()}
-        from demiflow.execution.contracts.worker_frontier import worker_frontier_roots
-        worker_frontier_roots(frontier_value, bounds=self.bounds)
-        frontier = document(frontier_value, self.bounds.max_state_bytes)
-        states[identity(['worker-frontier', self.partition])] = self.services.store.put(
-            iter([frontier]), max_bytes=len(frontier), media_type='application/json')
-        del frontier, frontier_value
-        refs = snapshot_channels(self.e._channels, cut=request, store=self.services.store)
-        result = CutContribution(cut_id=request.cut_id, participant_id=self.e._participant_ids()[0],
-            boot_id=self.e.assignment.lease.boot_id,
-            sources=tuple(r.snapshot() for r in self.e._readers.values()),
-            operator_states=states, channels={k: _artifact_json(v) for k, v in refs.items()},
-            buffers=tuple(refs.values()), effects=tuple(self.e._effect_refs), sinks=sinks, final=request.final,
-            **binding_fields)
-        self.e._snapshot_contributions[request.cut_id] = result
-        self._cut_credit[request.cut_id] = (self._unconfirmed_rows, self._unconfirmed_bytes)
         return result
 
     def await_work_release(self, *, deadline):

@@ -89,3 +89,87 @@ def test_staging_recovery_keeps_occupation_when_any_original_clock_expires(tmp_p
                 assert store.open_file_slots == slots
             finally:
                 run.deadline, run.started = saved
+
+
+@pytest.mark.parametrize('foreign_device', (False, True))
+def test_original_owner_exit_claim_spans_recovery_refund(tmp_path, monkeypatch, foreign_device):
+    from demiflow.execution.contracts.dataflow import ArtifactCommand
+    from demiflow.execution.storage.staging import (
+        StagingLease, staging_paths, apply_artifact_command, recover_staging, staging_claim_here)
+    with original_source(tmp_path, monkeypatch) as (ex, binding, scope, proposal, _):
+        run, store = ex._action.context, ex.services.store
+        before, slots = run.journal.storage_usage(), store.open_file_slots
+        reservation = identity(['actual-exited-source', scope])
+        owner, pending = staging_paths(store.root, store.store_id, reservation)
+        writer = StagingLease.create(owner)
+        try:
+            apply_artifact_command(ex._action, ArtifactCommand(reservation, 'begin_staging', None,
+                store.store_id, 64, allocation_scope_id=scope, scope_proposal=proposal),
+                bounds=ex._bounds, binding=binding)
+            pending.write_bytes(b'original partial body')
+            assert recover_staging(ex._action, bounds=ex._bounds)['unknown'] == 1
+            assert run.journal.storage_usage() == before + 64 and pending.exists()
+        finally:
+            writer.close()
+        if foreign_device:
+            # Device numbers are local observations, not stable shared-fs identity.
+            # This checks replay comparison, not a claim of two physical hosts.
+            with run.journal.execution_guard(run.fence) as db:
+                db.execute('UPDATE runtime_dataflow_staging SET device=device+1 WHERE reservation_id=?', (reservation,))
+        original, observed = run.journal.settle_dataflow_staging, []
+        def settle(*args, **kwargs):
+            proof = staging_claim_here(store.root, store_id=store.store_id, reservation_id=reservation)
+            assert proof['owner_inode'] == owner.stat().st_ino and not pending.exists()
+            assert proof['creator_host'] == 'local'
+            with pytest.raises(TypeError):
+                proof['owner_inode'] = 0
+            observed.append(proof)
+            return original(*args, **kwargs)
+        monkeypatch.setattr(run.journal, 'settle_dataflow_staging', settle)
+        result = recover_staging(ex._action, bounds=ex._bounds)
+        assert result['reconciled'] == 1 and result['unknown'] == 0 and observed
+        assert run.journal.storage_usage() == before
+        assert not owner.exists() and not pending.exists()
+        assert store.open_file_slots == slots
+        with pytest.raises(DataflowError, match='No original staging'):
+            staging_claim_here(store.root, store_id=store.store_id, reservation_id=reservation)
+
+
+def test_recovery_refund_rechecks_original_domain_in_its_actual_sql_transaction(tmp_path, monkeypatch):
+    from demiflow.execution.contracts.dataflow import ArtifactCommand
+    from demiflow.execution.storage.staging import (
+        StagingLease, staging_paths, apply_artifact_command, recover_staging)
+    with original_source(tmp_path, monkeypatch) as (ex, binding, scope, proposal, _):
+        run, store = ex._action.context, ex.services.store
+        before = run.journal.storage_usage()
+        reservation = identity(['actual-domain-loss-before-refund', scope])
+        owner, pending = staging_paths(store.root, store.store_id, reservation)
+        writer = StagingLease.create(owner)
+        try:
+            apply_artifact_command(ex._action, ArtifactCommand(reservation, 'begin_staging', None,
+                store.store_id, 64, allocation_scope_id=scope, scope_proposal=proposal),
+                bounds=ex._bounds, binding=binding)
+            pending.write_bytes(b'original partial body')
+        finally:
+            writer.close()
+        source_key = identity(['artifact-domain-proof-v1', ex._action.action_id, store.store_id, 'local'])
+        actual_settle = run.journal.settle_dataflow_staging
+        def settle(*args, **kwargs):
+            # The real physical owner was already claimed and its pending body
+            # removed. Losing authority now must still preserve its reservation.
+            assert owner.exists() and not pending.exists()
+            with run.journal.execution_guard(run.fence) as db:
+                original, = db.execute('SELECT document FROM runtime_sources WHERE action_id=?', (source_key,)).fetchone()
+                db.execute('DELETE FROM runtime_sources WHERE action_id=?', (source_key,))
+            try:
+                return actual_settle(*args, **kwargs)
+            finally:
+                with run.journal.execution_guard(run.fence) as db:
+                    db.execute('INSERT INTO runtime_sources(action_id,document) VALUES(?,?)', (source_key, original))
+        with monkeypatch.context() as fault:
+            fault.setattr(run.journal, 'settle_dataflow_staging', settle)
+            result = recover_staging(ex._action, bounds=ex._bounds)
+        assert result['unknown'] == 1 and result['reconciled'] == 0
+        assert run.journal.storage_usage() == before + 64 and owner.exists() and not pending.exists()
+        assert recover_staging(ex._action, bounds=ex._bounds)['reconciled'] == 1
+        assert run.journal.storage_usage() == before and not owner.exists()

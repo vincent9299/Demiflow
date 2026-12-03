@@ -3,7 +3,7 @@
 One DataflowWorkerExecutor serves both Local and Ray Core hosts. It owns the
 assignment, kernel/reader/channel tables, a bounded local cut/buffer view, a
 finite inflight ledger and the services/mailbox ports. Control and business
-threads are separated: the control methods (request_cut/accept_receipt/cancel)
+threads are separated: the control methods (receive/accept_receipt/cancel)
 only touch lock-protected bounded state and never run user code, while step()
 runs kernels on the business thread owned by the host. The executor never holds
 a driver HostEndpoint or RunJournal and never commits a snapshot.
@@ -1852,31 +1852,6 @@ class DataflowWorkerExecutor:
                 return WorkerStep(processed=0, blocked=True, end_of_input=False, events=())
         with source_run_scope(self._source_run):
             return runner.step(max_records=max_records, deadline_ms=deadline_ms)
-
-    # ---- B006 request_cut ----
-    def request_cut(self, request):
-        if request.plan_revision != self.assignment.plan_revision:
-            raise _dataflow_error("FENCED", "cut revision differs from assignment")
-        with self._control_lock:
-            if self._work_binding is None:
-                raise _dataflow_error('FENCED', 'Cut requires an active work runner')
-            if not set(self._participant_ids()).issubset(request.participants):
-                raise _dataflow_error("FENCED", "Cut excludes the current work participant")
-            work, epoch = self._work_binding
-            lease = self.assignment.lease
-            if (request.work_specs is None or request.work_specs.get(work.work_id) != work
-                    or request.work_assignments.get(work.work_id) != (lease.allocation_id, lease.boot_id, epoch)):
-                raise _dataflow_error('FENCED', 'Cut differs from the original work binding')
-            runner = getattr(self, '_runner', None)
-            if runner is None:
-                raise _dataflow_error('FENCED', 'Cut requires an active work runner')
-        runner.receive({"kind": "cut", "request": request})
-
-    # ---- B007 snapshot ----
-    def snapshot(self, request):
-        pass
-        with source_run_scope(self._source_run):
-            return self._runner.snapshot(request)
 
     # ---- B008 accept_receipt ----
     def accept_receipt(self, commit_id: str, *, cut_id: str) -> None:

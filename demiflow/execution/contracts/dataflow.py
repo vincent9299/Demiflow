@@ -110,7 +110,7 @@ _SCOPE_CONDITIONS = frozenset({"input_eoi", "terminal_limit"})
 NATIVE_JOURNAL_OPERATIONS = frozenset({
     "lookup", "reserve", "reserve_http_retry", "response", "failed",
     "references", "media_references", "bind_membership", "stage_image", "offline_lookup", "batch_membership", "write",
-    "resource_budget", "optional_document",
+    "resource_budget", "optional_document", "external_content_binding",
 })
 _PROGRAM_KINDS = frozenset({"source", "callable", "aggregate", "sink", "native"})
 _ACTION_PROGRAM_KINDS = frozenset({"aggregate", "sink"})
@@ -3088,10 +3088,32 @@ def _optional_document_options(options):
                 raise _err('Optional documents exceed their finite wire maximum')
 
 
+def _validate_external_binding_query(options, *, request_key, operation_id, action_id, node_id):
+    """Validate passive query coordinates; the original journal authenticates their owner."""
+    from .recovery_contract import identity
+    if set(options) != {'provider', 'store_identity'} or options['provider'] != 'local_sha256_v1':
+        raise _err('External binding query requires its closed provider and store identity')
+    store = options['store_identity']
+    if (not isinstance(store, Mapping)
+            or set(store) != {'directory', 'read_domain', 'domain_id', 'store_id', 'layout'}
+            or store['layout'] != 'sha256_prefix2'
+            or type(store['directory']) is not str or not store['directory']
+            or store['read_domain'] not in ('host', 'shared')):
+        raise _err('External binding query has an unknown store identity shape')
+    _ident(store['store_id'], 'External binding store_id')
+    if store['read_domain'] == 'shared':
+        _ident(store['domain_id'], 'External binding domain_id')
+    elif store['domain_id'] is not None:
+        raise _err('Host domain identity must come from the original provider')
+    if (request_key != identity(['external-content-binding-query-v1', options['provider'], thaw_json(store)])
+            or operation_id != identity(['external-content-binding-query-v1', action_id, node_id, request_key])):
+        raise _err('External binding query differs from its original request identity')
+
+
 @dataclass(frozen=True)
 class NativeJournalCommand:
     operation_id: str
-    operation: Literal["lookup", "reserve", "reserve_http_retry", "response", "failed", "references", "media_references", "bind_membership", "stage_image", "offline_lookup", "batch_membership", "write", "resource_budget", "optional_document"]
+    operation: Literal["lookup", "reserve", "reserve_http_retry", "response", "failed", "references", "media_references", "bind_membership", "stage_image", "offline_lookup", "batch_membership", "write", "resource_budget", "optional_document", "external_content_binding"]
     action_id: str
     node_id: str
     request_key: str
@@ -3106,7 +3128,7 @@ class NativeJournalCommand:
         _ident(self.action_id, "NativeJournalCommand.action_id")
         _ident(self.node_id, "NativeJournalCommand.node_id")
         _text(self.request_key, "NativeJournalCommand.request_key", max_len=512)
-        if self.operation in {"resource_budget", "optional_document"}:
+        if self.operation in {"resource_budget", "optional_document", "external_content_binding"}:
             if self.request_ref is not None or self.value_ref is not None or self.reservation is not None:
                 raise _err(self.operation + " carries only its closed options")
         elif self.operation == "write":
@@ -3123,6 +3145,9 @@ class NativeJournalCommand:
             _optional_document_options(self.options)
         elif self.operation == "resource_budget":
             _resource_budget_options(self, self.options)
+        elif self.operation == 'external_content_binding':
+            _validate_external_binding_query(self.options, request_key=self.request_key,
+                operation_id=self.operation_id, action_id=self.action_id, node_id=self.node_id)
         elif self.reservation is not None:
             from .request_budget import validate_budget_command
             validate_budget_command(self)
@@ -3492,7 +3517,6 @@ class HostEndpoint(Protocol):
         """Send one exact logical dispatch; only work_started proves admission."""
         ...
     def poll(self, *, max_events: int, deadline_ms: int) -> tuple[WorkerEvent, ...]: ...
-    def request_cut(self, request: CutRequest) -> None: ...
     def request_capture(self, command: Mapping[str, Json]) -> None: ...
     def send_checkpoint_frontier(self, command: Mapping[str, Json]) -> None: ...
     def acknowledge_checkpoint_release(self, event: WorkerEvent) -> None: ...

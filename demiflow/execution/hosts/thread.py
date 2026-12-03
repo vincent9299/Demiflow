@@ -177,9 +177,6 @@ class DataflowThreadConnector:
         _startup_remaining(deadline)
         self._host(allocation_id).deliver_control_reply(reply)
 
-    def request_cut(self, allocation_id, request, *, deadline):
-        _startup_remaining(deadline)
-        self._host(allocation_id).request_cut(request)
 
     def abort(self, allocation_id):
         self.retire(allocation_id)

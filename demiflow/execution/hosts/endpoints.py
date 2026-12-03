@@ -22,7 +22,7 @@ from demiflow.execution.hosts.worker_bootstrap import LocalControlConnector
 from demiflow.execution.hosts.transport_identity import control_transport_endpoint
 
 if TYPE_CHECKING:
-    from demiflow.execution.contracts.dataflow import Bounds, ControlReply, CutRequest, DriverServices, WorkerAssignment, WorkerEvent, WorkerLease
+    from demiflow.execution.contracts.dataflow import Bounds, ControlReply, DriverServices, WorkerAssignment, WorkerEvent, WorkerLease
 
 
 def _startup_deadline(deadline_ms):
@@ -116,12 +116,6 @@ class DataflowLocalConnector(LocalControlConnector):
         payload["extra_env"]["PYTHONPATH"] = root + (os.pathsep + inherited if inherited else "")
         return payload
 
-    def request_cut(self, allocation_id: str, request: "CutRequest", *, deadline) -> None:
-        from demiflow.execution.hosts.worker_bootstrap import send_message
-        bounds = self._bounds_by_allocation[allocation_id]
-        with _socket_deadline(self.driver_socks[allocation_id], deadline):
-            send_message(self.driver_socks[allocation_id], {"type": "cut_request", "wire":
-                encode_wire(request, type_name="CutRequest", bounds=bounds).decode()})
 
     def deliver_control_reply(self, allocation_id: str, reply: "ControlReply", *, deadline) -> None:
         from demiflow.execution.hosts.worker_bootstrap import send_message
@@ -148,8 +142,6 @@ class _EndpointBase:
         self._control_residency = getattr(services.journal_service, '_control_ingress', None)
         self._frame_admission = (None if self._control_residency is None
                                  else self._control_residency.frame_admission(self))
-        self._pending: dict[str, "CutRequest"] = {}
-        self._cuts: dict[str, "CutRequest"] = {}
         self._checkpoint_captures = {}
         self._checkpoint_capture_sizes = {}
         self._checkpoint_capture_releases = {}
@@ -703,13 +695,10 @@ class _EndpointBase:
                 if (work_id, epoch) != binding:
                     raise DataflowError('FENCED', 'Completion control differs from the current work')
             elif kind == 'receipt':
-                cut = self._cuts.get(command.get('cut_id'))
-                legacy = cut is not None and (cut.work_assignments or {}).get(work_id) == (
-                    self._allocation_id, self._boot_id, epoch)
                 capture = self._checkpoint_captures.get(command.get('capture_id'))
                 original = (capture is not None and capture.cut.cut_id == command.get('cut_id')
                             and (capture.work_id, capture.assignment_epoch) == (work_id, epoch))
-                if not legacy and not original:
+                if not original:
                     raise DataflowError('FENCED', 'Receipt differs from the original worker cut')
             return command
         if kind not in ('data', 'finite_input', 'edge_eoi', 'input_drained',
@@ -845,24 +834,6 @@ class _EndpointBase:
         self._events = remaining
         return tuple(observed)
 
-    def request_cut(self, request: "CutRequest") -> None:
-        self.flush_business()
-        if not self._activated:
-            raise DataflowError("FENCED", "cut requested before activation")
-        existing = self._cuts.get(request.cut_id)
-        if existing is not None:
-            if existing != request:
-                raise DataflowError("INVALID_CONTRACT", "conflicting cut identity")
-            return
-        if len(self._cuts) >= self._services.bounds.max_pending_events:
-            raise DataflowError('BUDGET_EXCEEDED', 'Original pending cut window is full')
-        binding = self._work_binding
-        if (not self._work_started or binding is None
-                or (request.work_assignments or {}).get(binding[0]) != (
-                    self._allocation_id, self._boot_id, binding[1])):
-            raise DataflowError('FENCED', 'Cut does not own this worker\'s original active work')
-        self._cuts[request.cut_id] = request
-        self._connector.request_cut(self._allocation_id, request, deadline=self._operation_deadline())
 
     def request_capture(self, command) -> None:
         """Send only a registered immutable capture on this original connection."""
@@ -1625,9 +1596,6 @@ class WorkerProtocolModel:
             self.plan_revision = apply_assignment(self.plan_revision, payload["assignment"])
             self.assignment = payload["assignment"]
             return {"kind": "Assigned", "plan_revision": self.plan_revision}
-        if kind == "CheckpointRequest":
-            return {"kind": "CheckpointAck", "state_refs": [], "inflight_desc": [],
-                    "channel_cuts": []}
         if kind in ("Quiesce", "Drain"):
             if self.state == "ACTIVATED":
                 self.state = next_worker_state(self.state, "DRAINING")
