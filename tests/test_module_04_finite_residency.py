@@ -105,18 +105,20 @@ def test_sort_floor_contains_the_actual_algorithm_window_without_enlarging_bound
                             bounds=replace(bounds, max_resident_bytes=floor - 1))
 
 
-def test_real_finite_memory_repartition_keeps_every_original_row(tmp_path):
+@pytest.mark.parametrize('partitions', [1, 4])
+def test_real_finite_memory_repartition_keeps_every_original_row(tmp_path, partitions):
     from demiflow import data
     from demiflow.execution.pipeline.run_context import ExecutionConfig, RunContext
     from demiflow.execution.seal.sealed_plans import load_execution_plan
     with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(
-            workers=4, partitions=1, worker_mode='thread')) as run:
+            workers=8, partitions=partitions, worker_mode='thread')) as run:
         result = data.range(16).repartition(num_blocks=1).take_all(max_rows=16, max_bytes=1 << 20)
         sealed = load_execution_plan(run.directory, 'action-1')
     graph, physical = sealed['graph'], sealed['physical']
     assert sorted(row['id'] for row in result) == list(range(16))
     occurrence, = (node.occurrence_id for node in graph.nodes if node.kernel.kind == 'RepartitionOp')
     incoming = {edge.edge_id for edge in graph.edges if edge.consumer == occurrence}
+    assert len(physical.splits) == partitions
     assert any(edge.edge_id in incoming for edge in physical.exchanges)
     assert all(edge.mode == 'memory_incremental' and 'complete_input_residency;' in edge.reason
                for edge in physical.exchanges if edge.edge_id in incoming)
