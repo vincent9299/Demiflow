@@ -208,7 +208,21 @@ def physical_values(graph, stages):
                        for edge in graph.value_edges)
 
 
-def relax_model_exchanges(graph, stages, exchanges, residency, *, policy, bounds, hosts, source_domains):
+def validate_model_delivery(physical):
+    """Recheck model readiness and preserve complete-input barriers in cohorts."""
+    from demiflow.execution.scheduler.residency import finite_phases, exchange_stage_owners
+    phases = finite_phases(physical)
+    cohorts = {stage: index for index, group in enumerate(phases) for stage in group}
+    for exchange, producer, consumer in exchange_stage_owners(physical):
+        if (exchange.mode == 'finite_sealed' and producer != consumer
+                and cohorts[producer] == cohorts[consumer]):
+            raise DataflowError('RESOURCE_INFEASIBLE',
+                                'Model row cohort crosses an unproved complete-input barrier')
+    return phases
+
+
+def relax_model_exchanges(graph, stages, exchanges, residency, *, policy, bounds, hosts, source_domains,
+                          protected_edges=()):
     """Prove model readiness separately from ordinary incremental row delivery.
 
     The original scheduler's passive dependency calculation detects a model
@@ -220,7 +234,6 @@ def relax_model_exchanges(graph, stages, exchanges, residency, *, policy, bounds
         return stages, exchanges, residency
     from types import SimpleNamespace
     from .dataflow_place import solve_residency, _seal_whole_replica_targets
-    from demiflow.execution.scheduler.residency import finite_phases
     from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
     from demiflow.execution.contracts.dataflow import sealed_execution_ceilings
     nodes = {node.occurrence_id: node for node in graph.nodes}
@@ -232,6 +245,8 @@ def relax_model_exchanges(graph, stages, exchanges, residency, *, policy, bounds
         target = nodes[edge.consumer].kernel
         port = next(port for port in target.inputs if port.name == edge.input_port)
         if (exchange.mode == 'finite_sealed' and port.requirement == 'incremental'
+                and exchange.reason.startswith('finite_sealed/')
+                and exchange.edge_id not in protected_edges
                 and any(nodes[occ].kernel.configuration.get('predict_step') is not None
                         for occ in (edge.producer, edge.consumer))):
             candidates.append(index)
@@ -241,8 +256,8 @@ def relax_model_exchanges(graph, stages, exchanges, residency, *, policy, bounds
             storage_bytes=0, reason='model_value_ready;' + exchanges[index].reason)
         proposed = tuple(proposed)
         try:
-            finite_phases(SimpleNamespace(stages=stages, exchanges=proposed, jobs=jobs,
-                                          value_edges=values, chunk_policies={}))
+            validate_model_delivery(SimpleNamespace(stages=stages, exchanges=proposed, jobs=jobs,
+                                                    value_edges=values, chunk_policies={}))
             placed = solve_residency(stages, proposed, hosts=hosts, bounds=bounds,
                 source_domains=source_domains, max_active_workers=policy.max_active_workers,
                 max_cpu_millis=sealed_execution_ceilings(graph).get('cpu_millis'),

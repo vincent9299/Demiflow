@@ -1064,8 +1064,8 @@ def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow,
         raise _error("INVALID_CONTRACT", "every sealed exchange needs a complete finite scope")
 
     if graph.jobs:
-        from demiflow.execution.scheduler.residency import finite_phases
-        finite_phases(physical)  # A model cannot wait on its own live row cohort.
+        from .dataflow_training import validate_model_delivery
+        validate_model_delivery(physical)
 
     if physical.constants_ref is None:
         raise _error("INVALID_CONTRACT", "physical plan lacks constants_ref")
@@ -1967,7 +1967,8 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
                                  source_domains=source_domains, _preserve_chunk_sources=_preserve_chunk_sources)
     from .dataflow_training import relax_model_exchanges
     stages, exchanges, residency = relax_model_exchanges(graph, stages, exchanges, residency,
-        policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
+        policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains,
+        protected_edges=ordered_material)
     from .dataflow_graph_adapter import pack_graph_residency
     exchanges, residency = pack_graph_residency(graph, stages, exchanges, residency,
         requested=graph_requested_exchanges, hosts=hosts, bounds=bounds, policy=policy, source_domains=source_domains)

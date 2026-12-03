@@ -32,3 +32,20 @@ def test_shared_training_source_cannot_wait_for_its_own_model_in_memory_cohort()
     assert all(e.mode == 'finite_sealed' for e in physical.exchanges if e.edge_id in incoming)
     assert all(e.mode == 'memory_incremental' for e in physical.exchanges if e.edge_id in outgoing)
     assert finite_phases(physical)
+
+
+def test_model_relaxation_preserves_ordered_branch_material_and_full_cohort_progress():
+    from demiflow.planning.dataflow_training import validate_model_delivery
+    from demiflow.planning.dataflow_place import _ordered_union_material_edges
+    owner = object()
+    train = Dataset(ItemsSource(({'x': 'train'},)), LogicalPlan(), owner)
+    holdout = Dataset(ItemsSource(({'x': 'holdout'},)), LogicalPlan(), owner)
+    fit = train.fit(recipe=recipe())
+    first = holdout.map_batches(fit.select(steps=[2]))
+    second = holdout.map_batches(fit.select(steps=[4]))
+    graph = capture(first.union(second, ordered=True)).graph
+    physical = place(graph)
+    required = _ordered_union_material_edges(graph, physical.sources)
+    ordered = [e for e in physical.exchanges if e.edge_id in required]
+    assert ordered and all(e.mode == 'finite_sealed' for e in ordered)
+    assert validate_model_delivery(physical)
