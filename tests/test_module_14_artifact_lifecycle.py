@@ -111,6 +111,44 @@ def test_partial_frame_is_never_published_or_reused(tmp_path):
         store.close()
 
 
+@pytest.mark.parametrize('captured', [False, True])
+def test_tail_close_unknown_reply_keeps_original_recovery_owner(tmp_path, monkeypatch, captured):
+    from test_runtime_v3_artifact_accounting import consumed
+    from demiflow.execution.storage.block_capture import capture_record_blocks
+    from demiflow.execution.storage.staging import recover_staging
+    with store_fixture(tmp_path) as (run, store, port):
+        blocks = RecordBlocks(store, port._bounds, 'p', check_stop=None, reconcile_tail=True)
+        blocks.append(make('Record'), b'row\n')
+        stream, file = blocks._tail, blocks._tail._file
+        saved = capture_record_blocks(blocks, bounds=port._bounds) if captured else None
+        if saved is not None:
+            blocks.close()
+            assert file.fd is not None and saved.tail.prefix.read() == b'row\n'
+        before = consumed(run)
+        original = port.artifact
+        calls = []
+        def unknown(command):
+            if command.kind == 'release_staging':
+                calls.append(command)
+                raise RuntimeError('original settlement response unknown')
+            return original(command)
+        monkeypatch.setattr(port, 'artifact', unknown)
+        owner = saved if saved is not None else blocks
+        with pytest.raises(RuntimeError, match='settlement response unknown'):
+            owner.close()
+        assert file.fd is None and file.lease is None
+        assert not file.path.exists() and file.owner.is_file()
+        assert consumed(run) == before and before > 0
+        if saved is None:
+            assert blocks._tail is stream
+        owner.close()
+        assert len(calls) == 1 and consumed(run) == before
+        monkeypatch.setattr(port, 'artifact', original)
+        recover_staging(port._action, bounds=port._bounds)
+        assert consumed(run) == 0 and not file.owner.exists()
+        store.close()
+
+
 def test_sealed_reader_cancel_releases_actual_store_leases(tmp_path):
     with store_fixture(tmp_path) as (_, store, _):
         ref = store.put(iter([b'x' * 100000]), max_bytes=100000, media_type=RECORDS_MEDIA)
