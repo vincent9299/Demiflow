@@ -41,6 +41,7 @@ from demiflow.resources.contracts import ResourceProfile, ResourceError
 from .dataflow import CONTROL_INT_MAX
 from .dataflow import thaw_json as _thaw_json, AggregateState, ArtifactCommand, ArtifactRef, ArtifactReply, Bounds, CapabilityReport, CompletedControl, ControlReply, CreditLease, CutContribution, CutRequest, DataLocation, DataflowGraph, FitJobNode, FitJobStage, ValueEdge, DomainProof, EffectCommand, EffectReply, ExchangeSpec, ExecutionStatus, FiniteScope, GraphEdge, GraphNode, HistoricalBinding, HostDescriptor, InputPort, KernelSpec, NativeJournalCommand, NativeJournalReply, NodeObservation, OperatorDefinition, PhysicalDataflow, ProducerCompletion, ReadyWork, Record, BlockPartition, RecoveryImage, ResidencyPlan, RoutedRecord, RuntimePolicy, ScheduleChoice, SealedExecution, SourceCursor, SourceDefinition, SourcePoll, SourceSnapshot, SourceSplit, StageSpec, TerminalDefinition, TerminalResult, WorkerAssignment, WorkerEvent, WorkerLease, WorkerStep, _artifact_key
 from .dataflow import JOURNAL_EVENT_KINDS, NATIVE_JOURNAL_OPERATIONS, WORKER_PROVIDERS, PartitionWork, RECOVERY_IMAGE_SCHEMA, WorkCompletion, canonical_recovery_roots
+from .dataflow import WORK_COMPLETION_SCHEMA_V2, CUT_CONTRIBUTION_SCHEMA_V7, RECOVERY_IMAGE_SCHEMA_V7
 from .dataflow import RunResult, _validate_result_write_receipts, WorkChunk, ChunkFrontier, ChunkPolicy, DrainedDomainOutput
 from .recovery_contract import RunRef
 from .dataflow_errors import DATAFLOW_ERROR_CODES, DataflowError
@@ -907,6 +908,8 @@ def _wire_fields(type_name, payload, *, wire_schema=None, _history=False):
                 ('root_identity', _OJM), ('capability_digest', _OS))
     if type_name == 'ExchangeSpec' and 'chunk_domain_id' in payload:
         return (*original, ('chunk_domain_id', _S))
+    if type_name == 'WorkCompletion' and payload.get('schema') == WORK_COMPLETION_SCHEMA_V2:
+        return (('schema', ('lit', WORK_COMPLETION_SCHEMA_V2)), *original[1:], ('boundary_ref', _R))
     if type_name in ('PartitionWork', 'WorkCompletion') and payload.get('chunk') is not None:
         overrides = {'chunk': _dto('WorkChunk')}
         if type_name == 'PartitionWork':
@@ -955,18 +958,18 @@ def _wire_fields(type_name, payload, *, wire_schema=None, _history=False):
                 ("drained_outputs", _dtos('DrainedDomainOutput')), ("model_bindings", _OJM))
     work_schema = {'CutRequest': 'demiflow.dataflow_cut_request.v4',
                    'CutContribution': 'demiflow.dataflow_cut_contribution.v4'}.get(type_name)
-    if type_name == 'CutContribution' and payload.get('schema') == 'demiflow.dataflow_cut_contribution.v5':
-        work_schema = 'demiflow.dataflow_cut_contribution.v5'
+    if type_name == 'CutContribution' and payload.get('schema') in ('demiflow.dataflow_cut_contribution.v5', CUT_CONTRIBUTION_SCHEMA_V7):
+        work_schema = payload['schema']
     if work_schema is not None and payload.get('schema') == work_schema:
         extra = (("work_assignments", _JM), ("work_specs", ("dtomap", "PartitionWork")),
                  ("chunk_frontiers", _JM), ("handoff_completions", _RM)) if type_name == 'CutRequest' else (
                  ("work_id", _S), ("allocation_id", _I), ("assignment_epoch", _i(1, maximum=CONTROL_INT_MAX)),
-                 ("chunk", ("lit", None)), ("completion_ref", _OR))
-        if work_schema == 'demiflow.dataflow_cut_contribution.v5':
+                 ("chunk", ("lit", None)), ("completion_ref", _R if work_schema == CUT_CONTRIBUTION_SCHEMA_V7 else _OR))
+        if work_schema in ('demiflow.dataflow_cut_contribution.v5', CUT_CONTRIBUTION_SCHEMA_V7):
             extra += (("local_boundary_ref", _R),)
         return (("schema", ("lit", work_schema)), *original, *extra)
-    if type_name == 'RecoveryImage' and payload.get('schema') == RECOVERY_IMAGE_SCHEMA:
-        return (("schema", ("lit", RECOVERY_IMAGE_SCHEMA)), *original,
+    if type_name == 'RecoveryImage' and payload.get('schema') in (RECOVERY_IMAGE_SCHEMA, RECOVERY_IMAGE_SCHEMA_V7):
+        return (("schema", ("lit", payload['schema'])), *original,
                 ("completed_work", _RM), ("chunk_frontiers", _JM), ("resume_work_ids", _STRS),
                 ("material_roots", _RS), ("evidence_refs", _RS), ("drained_outputs", _STRS),
                 ("model_bindings", _OJM))
@@ -982,6 +985,10 @@ def _wire_fields(type_name, payload, *, wire_schema=None, _history=False):
 
 
 def _frame_schema(type_name, payload):
+    if (type_name, payload.get('schema')) in {
+            ('WorkCompletion', WORK_COMPLETION_SCHEMA_V2),
+            ('CutContribution', CUT_CONTRIBUTION_SCHEMA_V7), ('RecoveryImage', RECOVERY_IMAGE_SCHEMA_V7)}:
+        return 'demiflow.runtime_wire.v8'
     if type_name == 'WorkerEvent' and payload.get('schema') == 'demiflow.dataflow_event.v6':
         return 'demiflow.runtime_wire.v8'
     if type_name == 'WorkerAssignment' and payload.get('schema') == 'demiflow.dataflow_assignment.v10':
@@ -1503,6 +1510,10 @@ def _payload_participant(work):
 
 def _cross_workcompletion(p):
     chunk = p.get('chunk')
+    if p['schema'] == WORK_COMPLETION_SCHEMA_V2:
+        from .local_boundary import COMPLETED_BOUNDARY_MEDIA
+        if chunk is not None or p['boundary_ref']['media_type'] != COMPLETED_BOUNDARY_MEDIA:
+            raise _err('Whole completion v2 requires its original completed boundary')
     expected = (compute_whole_work_id(p['action_id'], p['plan_revision'], p['stage_id'], p['partition_id'])
         if chunk is None else compute_chunk_work_id(p['action_id'], p['plan_revision'], p['stage_id'],
             p['partition_id'], chunk['domain_id'], chunk['split_ordinal'], chunk['chunk_ordinal']))
@@ -1513,7 +1524,7 @@ def _cross_workcompletion(p):
         raise _err('Work completion repeats a source cursor')
     if p['completion_reason'] == 'source_exhausted' and any(not cursor['end_of_input'] for cursor in sources):
         raise _err('Whole source exhaustion requires actual source EOF cursors')
-    if p['operator_states']:
+    if p['operator_states'] and p['schema'] != WORK_COMPLETION_SCHEMA_V2:
         raise _err('Finished work cannot carry resumable operator state')
     for value in p['channels'].values():
         if chunk is None:
@@ -1575,6 +1586,13 @@ def _cross_cutcontribution(p):
         return
     chunk_version = schema == 'demiflow.dataflow_cut_contribution.v6'
     completion, boundary = p['completion_ref'], p.get('local_boundary_ref')
+    if schema == CUT_CONTRIBUTION_SCHEMA_V7:
+        from .dataflow import WORK_COMPLETION_MEDIA
+        from .local_boundary import LOCAL_BOUNDARY_MEDIA_V4
+        if (p.get('chunk') is not None or completion is None or completion['media_type'] != WORK_COMPLETION_MEDIA
+                or boundary is None or boundary['media_type'] != LOCAL_BOUNDARY_MEDIA_V4):
+            raise _err('Completed whole contribution requires original completion and local v4 boundary')
+        return
     if completion is not None and p['operator_states']:
         raise _err('Completion contribution cannot carry resumable operator state')
     if schema == 'demiflow.dataflow_cut_contribution.v5' or chunk_version and boundary is not None:
@@ -1750,11 +1768,13 @@ def _cross_recoveryimage(p):
     from .transport import reject_runtime_transport
     from .dataflow import WORK_COMPLETION_MEDIA
     reject_runtime_transport(p)
-    if p.get('schema') not in (RECOVERY_IMAGE_SCHEMA, IMAGE_SCHEMA):
+    if p.get('schema') not in (RECOVERY_IMAGE_SCHEMA, IMAGE_SCHEMA, RECOVERY_IMAGE_SCHEMA_V7):
         return
     material, evidence = _canonical_root_values(p)
     chunk_version = p['schema'] == IMAGE_SCHEMA
     cut = p['cut']
+    if p['schema'] == RECOVERY_IMAGE_SCHEMA_V7 and cut.get('schema') != 'demiflow.dataflow_cut_request.v4':
+        raise _err('Whole recovery v7 requires its original whole-work cut')
     if chunk_version:
         if cut.get('schema') != CUT_SCHEMA or p['chunk_frontiers'] != cut['chunk_frontiers']:
             raise _err('Chunk image requires its exact original cut and frontier')
@@ -1774,10 +1794,13 @@ def _cross_recoveryimage(p):
             raise _err('Whole recovery image requires its original logical-work cut')
         roots, finished, consumed = set(), {}, set()
     seen, participants, active, resumable, whole_finished = set(), set(), set(), set(), {}
+    contribution_versions = ((CONTRIBUTION_SCHEMA,) if chunk_version else
+        ('demiflow.dataflow_cut_contribution.v5', CUT_CONTRIBUTION_SCHEMA_V7)
+        if p['schema'] == RECOVERY_IMAGE_SCHEMA_V7 else
+        ('demiflow.dataflow_cut_contribution.v4', 'demiflow.dataflow_cut_contribution.v5'))
     for item in p['contributions']:
         key = item.get('work_id')
-        if (item.get('schema') not in ((CONTRIBUTION_SCHEMA,) if chunk_version else
-                ('demiflow.dataflow_cut_contribution.v4', 'demiflow.dataflow_cut_contribution.v5'))
+        if (item.get('schema') not in contribution_versions
                 or key in seen or item['participant_id'] in participants):
             raise _err('Recovery image repeats work or carries incompatible contributions')
         seen.add(key)
@@ -2617,7 +2640,7 @@ def decode_wire_document(frame: dict, *, type_name: str, bounds: Bounds) -> obje
 
 
 def recovery_image_roots(image, *, bounds: Bounds) -> tuple[tuple[ArtifactRef, ...], tuple[ArtifactRef, ...]]:
-    """Read material/evidence roles from the explicit reliable v5/v6 shapes."""
+    """Read material/evidence roles from the explicit reliable v5/v6/v7 shapes."""
     from .chunk_checkpoint import IMAGE_SCHEMA
     from types import MappingProxyType
     _check_bounds(bounds)
@@ -2630,7 +2653,7 @@ def recovery_image_roots(image, *, bounds: Bounds) -> tuple[tuple[ArtifactRef, .
         payload = _Projection(bounds, emit=True).json(image, 1)
     else:
         raise _err('RecoveryImage root extraction requires a DTO or its closed payload')
-    if payload.get('schema') not in (RECOVERY_IMAGE_SCHEMA, IMAGE_SCHEMA):
+    if payload.get('schema') not in (RECOVERY_IMAGE_SCHEMA, IMAGE_SCHEMA, RECOVERY_IMAGE_SCHEMA_V7):
         raise DataflowError('INCOMPATIBLE_HISTORY', 'Recovery image has no v5 artifact roles')
     frame = dict(schema=_frame_schema('RecoveryImage', payload), type='RecoveryImage', payload=payload)
     _measure_document(frame, bounds)
