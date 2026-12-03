@@ -8,6 +8,7 @@ this host never opens a driver RunJournal or restores legacy worker authority.
 
 import json
 import threading
+from contextlib import contextmanager
 from typing import Mapping
 from demiflow.execution.contracts.dataflow import WorkerEvent, EffectCommand, EffectReply, ArtifactCommand, ArtifactReply, NativeJournalCommand, NativeJournalReply
 from demiflow.execution.contracts.recovery_contract import identifier, identity
@@ -716,6 +717,8 @@ class WorkerJournalClient:
         self._share_waits = {}
         self._share_sequence = 0
         self._share_operation = None
+        self._child_controls = {}
+        self._child_lifecycle_lock = threading.Lock()
         self._sender_control_setup = threading.Lock()
         self._sender_control = None
         self._sender_bindings = None
@@ -855,7 +858,7 @@ class WorkerJournalClient:
         wire_id = event.operation_id
         deadline_ms = self._bounds.timeout_ms
         with root._lock:
-            if self._work_closed and not capture and kind not in {'request_share_return', 'execution_share_return'}:
+            if self._work_closed and not capture and kind not in {'request_share_return', 'execution_share_return', 'child_process_retired'}:
                 raise DataflowError('FENCED', 'Worker journal work view has closed')
             if root._action_id is not None:
                 from demiflow.execution.contracts.dataflow_kinds import (
@@ -868,7 +871,7 @@ class WorkerJournalClient:
                         and kind != 'check_grant'):
                     raise DataflowError('FENCED', 'Worker journal business needs an original work view')
                 if (self._work_binding is not None and self._work_binding != root._active_work and not capture
-                        and kind not in {'request_share_return', 'execution_share_return'}):
+                        and kind not in {'request_share_return', 'execution_share_return', 'child_process_retired'}):
                     raise DataflowError('FENCED', 'Worker journal work view is no longer active')
             if wire_id in root._pending:
                 raise DataflowError('INVALID_CONTRACT', 'Worker journal operation is already pending')
@@ -896,7 +899,7 @@ class WorkerJournalClient:
         if reply.status != "ok":
             raise DataflowError("UNKNOWN_EFFECT", "journal command did not complete")
         from demiflow.execution.contracts.dataflow import thaw_record_value
-        if kind in {'execution_share_return', 'execution_demand'} and reply.payload is None:
+        if kind in {'execution_share_return', 'execution_demand', 'child_process_retired'} and reply.payload is None:
             return None
         return thaw_record_value(reply.payload) if reply.payload is not None else {}
 
@@ -1109,7 +1112,7 @@ class WorkerJournalClient:
         from demiflow.execution.contracts.control_memory import owned_control_memory
         if len(waits) > self._bounds.max_pending_events:
             raise DataflowError('BUDGET_EXCEEDED', 'Request waits exceed the original pending control bound')
-        size = owned_control_memory((waits, operation), maximum=self._bounds.max_control_bytes,
+        size = owned_control_memory((waits, operation, self._root._child_controls), maximum=self._bounds.max_control_bytes,
                                     unique=True, retained_only=True)
         if size > self._bounds.max_control_bytes:
             raise DataflowError('BUDGET_EXCEEDED', 'Request waits exceed the original control memory bound')
@@ -1189,6 +1192,173 @@ class WorkerJournalClient:
             receiver = root._request_share_wakeup
         if receiver is not None:
             receiver(wakeup if wakeup.schema is not None else wakeup.operation_id)
+
+    def _check_child_work(self, occurrence_id):
+        root = self._root
+        with root._lock:
+            assignment = root._grant_assignment
+            if (self._work_binding is None or self._work_binding != root._active_work or self._work_closed
+                    or assignment is None or occurrence_id not in {
+                        occurrence for stage in assignment.stages
+                        if stage.stage_id == self._lease.stage_id for occurrence in stage.occurrences}):
+                raise DataflowError('FENCED', 'Child lifecycle requires its original current occurrence')
+        self.check_lease()
+
+    @contextmanager
+    def _child_serial(self):
+        lock = self._root._child_lifecycle_lock
+        if not lock.acquire(blocking=False):
+            raise DataflowError('CAPACITY_PENDING', 'Original child lifecycle control is still pending')
+        try:
+            yield
+        finally:
+            lock.release()
+
+    def _child_payload(self, kind, intent_id, **fields):
+        from demiflow.execution.contracts.worker_process import (
+            encode_child_process_control, validate_child_process_control,
+        )
+        operation = identity(['worker-child-lifecycle-v1', kind, intent_id, self._work_binding])
+        payload = encode_child_process_control(kind, operation_id=operation, intent_id=intent_id,
+                                              bounds=self._bounds, **fields)
+        grant = self._grant()
+        validate_child_process_control(kind, payload, identity={
+            **{key: grant[key] for key in ('run_id', 'attempt', 'fence', 'scope_id')},
+            'allocation_id': self._lease.allocation_id, 'boot_id': self._lease.boot_id})
+        return operation, payload
+
+    def _child_request(self, kind, intent_id, **fields):
+        operation, payload = self._child_payload(kind, intent_id, **fields)
+        return self._request(kind, operation, payload)
+
+    def _admit_child_controls(self, children):
+        from demiflow.execution.contracts.control_memory import owned_control_memory
+        if len(children) > self._bounds.max_pending_events:
+            raise DataflowError('BUDGET_EXCEEDED', 'Child owners exceed the original control member bound')
+        root = self._root
+        amount = owned_control_memory((children, root._share_waits, root._share_operation),
+            maximum=self._bounds.max_control_bytes, unique=True, retained_only=True)
+        if amount > self._bounds.max_control_bytes:
+            raise DataflowError('BUDGET_EXCEEDED', 'Child owners exceed the original control memory')
+
+    def child_process_intent(self, *, intent_id, occurrence_id):
+        """Record one actual creation intent before 08 opens any physical tree."""
+        self._check_child_work(occurrence_id)
+        self._child_payload('child_process_intent', intent_id, occurrence_id=occurrence_id)
+        root = self._root
+        with self._child_serial():
+            with root._lock:
+                prior = root._child_controls.get(intent_id)
+                if prior is not None and (prior['origin'], prior['occurrence']) != (
+                        self._work_binding, occurrence_id):
+                    raise DataflowError('FENCED', 'Child intent changed its original work or occurrence')
+                if prior is None:
+                    # Validate the closed identifier before retaining a control owner.
+                    identifier(intent_id)
+                    prior = dict(origin=self._work_binding, work=self._work_binding,
+                        occurrence=occurrence_id, intent_ack=False, birth=None, reply=None)
+                    candidate = {**root._child_controls, intent_id: prior}
+                    self._admit_child_controls(candidate)
+                    root._child_controls = candidate
+            reply = self._child_request('child_process_intent', intent_id, occurrence_id=occurrence_id)
+            if not isinstance(reply, Mapping) or reply != {'intent_id': intent_id}:
+                raise DataflowError('UNKNOWN_EFFECT', 'Child creation intent has no matching durable receipt')
+            with root._lock:
+                root._child_controls[intent_id] = {**prior, 'intent_ack': True}
+            return reply
+
+    def _install_child_reply(self, intent_id, reply, *, birth, occurrence_id):
+        from demiflow.execution.contracts.worker_process import (
+            decode_child_process_reply, child_process_birth_digest, encode_child_process_fact,
+        )
+        from demiflow.execution.contracts.request_shares import child_request_sender_id
+        value = decode_child_process_reply(reply, bounds=self._bounds)
+        grant = self._grant()
+        sender = child_request_sender_id(run_id=grant['run_id'], quota_epoch=grant['attempt'],
+            scope_id=grant['scope_id'], allocation_id=self._lease.allocation_id,
+            boot_id=self._lease.boot_id, intent_id=intent_id, birth=birth)
+        if (value['intent_id'] != intent_id or value['birth_digest'] != child_process_birth_digest(birth)
+                or value['sender_id'] != sender):
+            raise DataflowError('FENCED', 'Child ACK differs from its original actual birth')
+        binding = value['request_binding']
+        if binding is not None:
+            expected = dict(run_id=grant['run_id'], quota_epoch=grant['attempt'], fence=grant['fence'],
+                scope_id=grant['scope_id'], action_id=self._root._action_id, sender_id=sender,
+                work_id=self._work_binding[0], assignment_epoch=self._work_binding[1])
+            refs = self._request_policy_refs
+            if (any(binding[key] != item for key, item in expected.items())
+                    or tuple(binding['holder']) != (self._lease.allocation_id, self._lease.boot_id)
+                    or refs is None or set(binding['policy_refs']) != set(refs.get(occurrence_id, ()))):
+                raise DataflowError('FENCED', 'Child ACK changed its original sealed work request scope')
+        root = self._root
+        with root._lock:
+            prior = root._child_controls[intent_id]
+            candidate = {**root._child_controls, intent_id: {**prior, 'work': self._work_binding,
+                'occurrence': occurrence_id, 'birth': encode_child_process_fact(birth, bounds=self._bounds), 'reply': value}}
+            self._admit_child_controls(candidate)
+            root._child_controls = candidate
+        return value
+
+    def child_process_birth(self, *, intent_id, birth):
+        from demiflow.execution.contracts.worker_process import ChildProcessBirth, encode_child_process_fact
+        if type(birth) is not ChildProcessBirth or birth.intent_id != intent_id:
+            raise DataflowError('INVALID_CONTRACT', 'Child birth requires its original typed fact')
+        self._child_payload('child_process_birth', intent_id, birth=birth)
+        fact = encode_child_process_fact(birth, bounds=self._bounds)
+        root = self._root
+        with self._child_serial():
+            with root._lock:
+                prior = root._child_controls.get(intent_id)
+                if (prior is None or not prior['intent_ack'] or prior['origin'] != self._work_binding
+                        or prior['birth'] is not None and prior['birth'] != fact):
+                    raise DataflowError('FENCED', 'Child birth lacks its original confirmed creation intent')
+                occurrence = prior['occurrence']
+            self._check_child_work(occurrence)
+            with root._lock:
+                candidate = {**root._child_controls, intent_id: {**prior, 'birth': fact}}
+                self._admit_child_controls(candidate)
+                root._child_controls = candidate
+            reply = self._child_request('child_process_birth', intent_id, birth=birth)
+            return self._install_child_reply(intent_id, reply, birth=birth, occurrence_id=occurrence)
+
+    def bind_child_request_scope(self, *, intent_id, occurrence_id):
+        self._check_child_work(occurrence_id)
+        from demiflow.execution.contracts.worker_process import decode_child_process_fact
+        root = self._root
+        with self._child_serial():
+            with root._lock:
+                prior = root._child_controls.get(intent_id)
+                if prior is None or prior['birth'] is None or prior['reply'] is None:
+                    raise DataflowError('FENCED', 'Child rebind lacks its original physical birth')
+                if prior['work'] != self._work_binding and prior['work'][1] >= self._work_binding[1]:
+                    raise DataflowError('FENCED', 'Child rebind cannot reopen an earlier work')
+                if any(key[0] == prior['reply']['sender_id'] for key in root._share_waits):
+                    raise DataflowError('CAPACITY_PENDING', 'Original child request waits have not drained')
+            # 15 verifies actual old-request drain before issuing this new binding.
+            reply = self._child_request('bind_child_request_scope', intent_id, occurrence_id=occurrence_id)
+            return self._install_child_reply(intent_id, reply,
+                birth=decode_child_process_fact(prior['birth'], bounds=self._bounds),
+                                             occurrence_id=occurrence_id)
+
+    def child_process_retired(self, *, intent_id, exit_proof):
+        """The exact original child retains cleanup authority after work revocation."""
+        from demiflow.execution.contracts.worker_process import (
+            ChildExitProof, child_process_birth_digest, decode_child_process_fact)
+        if type(exit_proof) is not ChildExitProof:
+            raise DataflowError('INVALID_CONTRACT', 'Child retirement requires its original typed exit proof')
+        root = self._root
+        with self._child_serial():
+            with root._lock:
+                prior = root._child_controls.get(intent_id)
+                if (prior is None or exit_proof.intent_id != intent_id
+                        or prior['birth'] is not None and exit_proof.birth_digest !=
+                           child_process_birth_digest(decode_child_process_fact(prior['birth'], bounds=self._bounds))):
+                    raise DataflowError('FENCED', 'Child retirement differs from its original owner')
+            result = self._child_request('child_process_retired', intent_id, exit_proof=exit_proof)
+            if result is not None:
+                raise DataflowError('UNKNOWN_EFFECT', 'Child retirement has no matching empty receipt')
+            with root._lock:
+                root._child_controls.pop(intent_id)
 
     def read_action(self, action_id: str) -> Mapping[str, object]:
         identifier(action_id)
