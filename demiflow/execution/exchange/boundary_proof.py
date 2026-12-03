@@ -545,7 +545,7 @@ def _prove_boundary_set(boundaries, *, cut, physical, graph, store, bounds, term
                     original = prior_proof.open_blocks.get(stream, {}).get(block['delivery_id'])
                     if original is None or not contract.checkpoint_block_matches(original, block):
                         _fail('old unprocessed block differs from its original ACK range', 'FENCED')
-    finite_results = finite.prove()
+    finite_results = finite.prove(participating_partitions=frozenset(by_partition), final=cut.final)
     for key, end_output in finite_logical.items():
         result, spec = finite_results[key], specs[key[0]]
         counts = tuple(result.target_rows.values())
