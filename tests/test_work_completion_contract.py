@@ -136,7 +136,7 @@ def test_cut_freezes_logical_work_and_owner_for_wire_and_original_checkpoint():
     raw = encode_wire(cut, type_name='CutRequest', bounds=make_bounds())
     assert json.loads(raw)['schema'] == 'demiflow.runtime_wire.v5'
     assert decode_wire(raw, type_name='CutRequest', bounds=make_bounds()) == cut
-    assert cut_from_json(cut_json(cut)) == cut
+    assert cut_from_json(cut_json(cut, bounds=make_bounds())) == cut
     with pytest.raises(DataflowError, match='participants differ'):
         replace(cut, participants=('other-participant',))
     with pytest.raises(DataflowError, match='work specs and owner'):
@@ -153,7 +153,7 @@ def test_completion_contribution_binds_original_evidence_to_one_cut():
     contribution = CutContribution(cut.cut_id, value.participant_id, value.boot_id, (), {}, {}, (), (), {}, True,
         schema='demiflow.dataflow_cut_contribution.v4', work_id=value.work_id,
         allocation_id=value.allocation_id, assignment_epoch=value.assignment_epoch, completion_ref=ref)
-    assert contribution_from_json(contribution_json(contribution)) == contribution
+    assert contribution_from_json(contribution_json(contribution, bounds=make_bounds())) == contribution
     assert decode_wire(encode_wire(contribution, type_name='CutContribution', bounds=make_bounds()),
                        type_name='CutContribution', bounds=make_bounds()) == contribution
     with pytest.raises(DataflowError, match='resumable operator state'):

@@ -10,7 +10,7 @@ from demiflow.execution.contracts.dataflow import WorkerEvent, thaw_json
 from demiflow.execution.contracts.dataflow_codec import artifact_reference_fields, encode_wire
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import identity
-from test_checkpoint_capture_registration import _coordinator, _contribution
+from test_checkpoint_capture_registration import _coordinator, _contribution, _membership
 from test_release_work_authority import _bound_worker
 from test_runtime_v3_d import make_record, make_adapter, SINK_ID
 
@@ -21,7 +21,7 @@ def saved_boundary(tmp_path, *, rows=(), legacy_manifest=False):
         coordinator = _coordinator(store, service, work)
         bounds = coordinator._physical.bounds
         graph = coordinator._boundary_graph()
-        cut = coordinator.begin(final=False, checkpoint_storage_bytes=1 << 20)
+        cut = coordinator.begin(final=False, checkpoint_storage_bytes=1 << 20, **_membership(work, lease))
         registration = coordinator.register_capture(cut.cut_id,
             logical_unit=(work.stage_id, work.partition_id), works={work.work_id: work},
             assignments={work.work_id: (lease.allocation_id, lease.boot_id, 3)}, completed={})

@@ -538,9 +538,8 @@ class DataflowCheckpointCoordinator:
                    for s in self._physical.splits)
 
     # -- D002 -------------------------------------------------------------
-    def begin(self, *, final: bool, participants=None, residency=None,
-              work_specs=None, work_assignments=None, completed_work=None,
-              chunk_frontiers=None, handoff_completions=None, logical_units=None,
+    def begin(self, *, final: bool, work_specs, work_assignments, completed_work,
+              chunk_frontiers, handoff_completions, participants=None, residency=None, logical_units=None,
               checkpoint_storage_bytes=None, inherited_sources=()) -> CutRequest:
         """Freeze a candidate's actual work membership and original owner triples.
 
@@ -548,8 +547,8 @@ class DataflowCheckpointCoordinator:
         Confirmed work comes only from the immediate prior ACK and keeps its
         original contribution. An empty active set can only publish a final
         cut whose entire work set was already confirmed.
-        Omitting all five maps reads the historical participant-only contract;
-        it never infers a work or authorizes a completion from an old snapshot.
+        Historical participant-only cuts remain readable through the historical
+        decoders; they do not authorize a new execution candidate.
         """
         with self._lock:
             self._check_open()
@@ -560,44 +559,32 @@ class DataflowCheckpointCoordinator:
                                     "final cut requires end-of-input evidence for every source")
             if self._pending:
                 raise DataflowError('CAPACITY_PENDING', 'A checkpoint candidate is still owned')
+            from collections.abc import Mapping
+            if any(not isinstance(value, Mapping) for value in
+                   (work_specs, work_assignments, completed_work, chunk_frontiers, handoff_completions)):
+                raise DataflowError('INVALID_CONTRACT', 'Cut requires all explicit logical work maps')
             from demiflow.execution.contracts.chunk_checkpoint import CUT_SCHEMA, participant
-            chunk_cut = bool(getattr(self._physical, 'chunk_policies', None)) and work_specs is not None
+            chunk_cut = bool(self._physical.chunk_policies)
             selected = ((tuple(participant(work) for work in work_specs.values()) if chunk_cut else self._participants)
                         if participants is None else tuple(participants))
             if len(set(selected)) != len(selected) or not chunk_cut and not set(selected) <= set(self._participants):
                 raise DataflowError("INVALID_CONTRACT", "invalid active cut participant set")
             sequence = self._sequence + 1
-            cut_id = identity(["dataflow-cut-v3", self._action.action_id,
-                               self._physical.plan_revision, self._route_epoch, sequence])
-            work_fields = {}
-            maps = (work_specs, work_assignments, completed_work, chunk_frontiers, handoff_completions)
+            cut_id = _whole_cut_id(self._action.context.ref.run_id,
+                self._action.action_id, self._action.context.attempt, self._fence,
+                self._physical.plan_revision, self._route_epoch, sequence)
             if logical_units is not None and checkpoint_storage_bytes is None:
                 raise DataflowError('INVALID_CONTRACT', 'Logical cut scope requires an explicit planned P')
-            if checkpoint_storage_bytes is not None:
-                cut_id = _whole_cut_id(self._action.context.ref.run_id,
-                    self._action.action_id, self._action.context.attempt, self._fence,
-                    self._physical.plan_revision, self._route_epoch, sequence)
-            if any(value is not None for value in maps):
-                if any(value is None for value in maps):
-                    raise DataflowError('INVALID_CONTRACT', 'Cut requires all logical work maps')
-                if not set(completed_work) <= set(work_specs):
-                    raise DataflowError('INVALID_CONTRACT', 'Completed work is outside the candidate membership')
-                work_fields = dict(schema=CUT_SCHEMA if chunk_cut else 'demiflow.dataflow_cut_request.v4',
-                    work_specs=work_specs, work_assignments=work_assignments,
-                    chunk_frontiers=chunk_frontiers, handoff_completions=handoff_completions)
-                cut_id = _whole_cut_id(self._action.context.ref.run_id,
-                    self._action.action_id, self._action.context.attempt, self._fence,
-                    self._physical.plan_revision, self._route_epoch, sequence)
-            elif not selected:
-                raise DataflowError("INVALID_CONTRACT", "invalid active cut participant set")
-            elif selected != self._participants and residency is None:
-                raise DataflowError("INVALID_CONTRACT", "partial participants require a residency proof")
+            if not set(completed_work) <= set(work_specs):
+                raise DataflowError('INVALID_CONTRACT', 'Completed work is outside the candidate membership')
+            work_fields = dict(schema=CUT_SCHEMA if chunk_cut else 'demiflow.dataflow_cut_request.v4',
+                work_specs=work_specs, work_assignments=work_assignments,
+                chunk_frontiers=chunk_frontiers, handoff_completions=handoff_completions)
             request = CutRequest(cut_id=cut_id, sequence=sequence,
                                  plan_revision=self._physical.plan_revision,
                                  route_epoch=self._route_epoch,
                                  participants=selected, final=final, **work_fields)
-            if work_fields:
-                self._validate_work_membership(request)
+            self._validate_work_membership(request)
             pending = _PendingCut(request)
             if inherited_sources:
                 if not chunk_cut:
@@ -605,15 +592,12 @@ class DataflowCheckpointCoordinator:
                 pending.inherited = tuple(inherited_sources)
                 from .chunk_sources import validate
                 validate(self, pending)
-            if work_fields and not chunk_cut:
+            if not chunk_cut:
                 pending.inherited = self._inherit_whole_participants(request, residency)
             if residency is not None:
                 document(residency, self._physical.bounds.max_state_bytes)
                 import copy
                 pending.residency = copy.deepcopy(residency)
-                if not work_fields and self._last_image is not None:
-                    pending.inherited = tuple(c for c in self._last_image.contributions
-                                              if c.participant_id not in selected)
             self._pending[cut_id] = pending
             self._sequence = sequence
             try:
@@ -640,8 +624,10 @@ class DataflowCheckpointCoordinator:
         from demiflow.execution.contracts.dataflow_codec import compute_participant_id, compute_physical_digest
         from demiflow.execution.contracts.local_boundary import checkpoint_logical_unit_id, checkpoint_storage_key
         coordinates = {(stage.stage_id, partition) for stage in self._physical.stages for partition in stage.partitions}
+        inherited_units = self._final_inherited_units(pending)
         selected = (tuple((stage, partition) for stage, partition in sorted(coordinates)
-                    if compute_participant_id(stage, partition) in pending.request.participants)
+                    if compute_participant_id(stage, partition) in pending.request.participants
+                    or (stage, partition) in inherited_units)
                     if logical_units is None else tuple(logical_units))
         if (not selected or any(type(unit) is not tuple or len(unit) != 2 or unit not in coordinates for unit in selected)
                 or len(selected) != len(set(selected))):
@@ -673,6 +659,22 @@ class DataflowCheckpointCoordinator:
             raise DataflowError('FENCED', 'Checkpoint storage registration returned another owner')
         pending.logical_units = {unit['unit_id']: unit for unit in units}
 
+    def _final_inherited_units(self, pending):
+        """An empty final publication owns only the preceding ACK's closed units."""
+        from demiflow.execution.contracts.dataflow_codec import compute_participant_id
+        request = pending.initial_request
+        if request.schema != 'demiflow.dataflow_cut_request.v4' or not request.final or request.participants:
+            return frozenset()
+        prior = self._last_image
+        if (prior is None or not pending.inherited or any(value not in prior.contributions
+                or prior.completed_work.get(value.work_id) != value.completion_ref
+                or value.completion_ref is None for value in pending.inherited)):
+            raise DataflowError('FENCED', 'Empty final publication lacks original ACKed completion scope')
+        participants = {value.participant_id for value in pending.inherited}
+        return frozenset((stage.stage_id, partition) for stage in self._physical.stages
+                         for partition in stage.partitions
+                         if compute_participant_id(stage.stage_id, partition) in participants)
+
     def register_capture(self, cut_id, *, logical_unit, works, assignments, completed,
                          material_only=False, gap_binding=None):
         """Fix one actual work set before sending its immutable local capture request.
@@ -693,6 +695,8 @@ class DataflowCheckpointCoordinator:
             pending = self._pending.get(cut_id)
             if pending is None or pending.aborted or pending.storage_key is None:
                 raise DataflowError('FENCED', 'Capture has no original registered candidate')
+            if self._final_inherited_units(pending):
+                raise DataflowError('FENCED', 'Already confirmed final scope cannot acquire a new capture')
             if type(logical_unit) is not tuple or len(logical_unit) != 2:
                 raise DataflowError('INVALID_CONTRACT', 'Capture requires its original stage and partition')
             stage, partition = logical_unit
@@ -1422,7 +1426,7 @@ class DataflowCheckpointCoordinator:
                 from demiflow.execution.contracts.dataflow_codec import compute_participant_id
                 required = {(unit['stage_id'], unit['partition_id'])
                             for unit in pending.logical_units.values()}
-                if registered != required:
+                if registered | self._final_inherited_units(pending) != required:
                     raise DataflowError('INVALID_CONTRACT', 'Cut logical scope lacks registered captures')
             request = pending.request
             inherited_members = {c.participant_id for c in pending.inherited}
