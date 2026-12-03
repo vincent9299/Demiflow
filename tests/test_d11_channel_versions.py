@@ -25,7 +25,7 @@ def test_durable_frames_complete_wrap_and_restore_with_explicit_versions(tmp_pat
         ref=store.put(iter((raw,)),max_bytes=len(raw),media_type=RECORD_FRAMES_MEDIA_TYPE)
         block=TransferBlock('demiflow.transfer_block.v1',key,1,record.encoded_bytes,ref,None)
         payload=dict(delivery_id=key,producer_partition='p1',target_partition='p2',edge_id=spec.edge_id,
-            route_epoch=spec.route_epoch,block=transfer_document(block),first_route_sequence=0,last_route_sequence=0)
+            route_epoch=spec.route_epoch,block=transfer_document(block, bounds=store._bounds),first_route_sequence=0,last_route_sequence=0)
         work=_completion(physical,{})
         refs=exchange.snapshot_channels(state,cut=None,store=store,work_id=work.work_id,
             frontier=dict(_frontier(emitted=(spec.edge_id,),durable={key:payload}),transport_tails={spec.edge_id:{'p2':0}}))

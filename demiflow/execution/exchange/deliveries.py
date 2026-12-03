@@ -291,10 +291,9 @@ class DeliveryExchange:
     def _park_owner(self, key):
         return identity(['exchange-park', self._physical.plan_id, key])
 
-    @staticmethod
-    def _payload_document(payload, block):
+    def _payload_document(self, payload, block):
         from ..contracts.transport import transfer_document
-        return copy.deepcopy(dict(payload, block=transfer_document(block)) if block is not None else dict(payload))
+        return copy.deepcopy(dict(payload, block=transfer_document(block, bounds=self._bounds)) if block is not None else dict(payload))
 
     def terminal(self, key, producer, *, payload, work_id, assignment_epoch, receiver):
         block = validate_terminal_payload(payload)

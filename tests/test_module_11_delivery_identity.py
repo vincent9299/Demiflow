@@ -53,7 +53,7 @@ def payload_for(store, spec, name='one', sequence=0):
     block = TransferBlock('demiflow.transfer_block.v1', key, 1, row.encoded_bytes, ref, None)
     return dict(delivery_id=key, producer_partition='p', target_partition='c', edge_id=spec.edge_id,
                 route_epoch=spec.route_epoch, first_route_sequence=sequence, last_route_sequence=sequence,
-                block=transfer_document(block))
+                block=transfer_document(block, bounds=store._bounds))
 
 
 def route(original, payload, *, parking=False, target=True):
@@ -246,7 +246,7 @@ def test_peer_credit_reader_release_and_actual_producer_release_remain_distinct(
     block = TransferBlock('demiflow.transfer_block.v1', key, 1, value.encoded_bytes, None, locator)
     payload = dict(delivery_id=key, producer_partition='p', target_partition='c', edge_id=spec.edge_id,
                    route_epoch=spec.route_epoch, first_route_sequence=0, last_route_sequence=0,
-                   block=transfer_document(block))
+                   block=transfer_document(block, bounds=store._bounds))
     case = exchange, spec, store, producer, consumer
     try:
         route(case, payload)
