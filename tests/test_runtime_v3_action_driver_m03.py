@@ -750,3 +750,55 @@ def test_result_uses_its_original_sealed_sink_and_keeps_historical_identity(monk
         with pytest.raises(DataflowError) as caught:
             execution._prepare_sinks(SimpleNamespace(nodes=invalid))
         assert caught.value.code == 'INVALID_CONTRACT' and prepared == []
+
+
+def test_host_proof_callbacks_reuse_original_fenced_fact_and_bound_sql_read(monkeypatch):
+    import sqlite3
+    from contextlib import closing
+    from dataclasses import fields, replace
+    from demiflow.execution.action_driver import services
+    from demiflow.execution.contracts.dataflow import ArtifactRef, Bounds, DomainProof
+    from demiflow.execution.contracts.recovery_contract import document
+    from demiflow.execution.journal.run_journal import RunJournal
+    bounds = Bounds(**{field.name: (1 << 20 if field.name == 'max_resident_bytes' else 4096)
+                       for field in fields(Bounds)})
+    now = [10.0]
+    monkeypatch.setattr(services.time, 'monotonic', lambda: now[0])
+    with closing(sqlite3.connect(':memory:')) as db:
+        db.execute('CREATE TABLE runtime_sources(action_id TEXT PRIMARY KEY, document TEXT)')
+        writes = []
+
+        def bind(fence, key, value):
+            writes.append((fence, key, value))
+            db.execute('INSERT OR IGNORE INTO runtime_sources VALUES(?,?)', (key, document(value).decode()))
+
+        journal = SimpleNamespace(bind_source=bind,
+            source_binding=lambda key, **kwargs: RunJournal._control_document(
+                db, 'runtime_sources', action_id=key, **kwargs))
+        action = SimpleNamespace(action_id='action', context=SimpleNamespace(journal=journal, fence='fence'))
+        store, host = SimpleNamespace(store_id='store'), SimpleNamespace(host_id='host')
+        read, record = services._domain_proof_callbacks(action, store, bounds, deadline=11.0)
+        challenge = ArtifactRef('a' * 64, 32, 'store', 'challenge', 'application/octet-stream')
+        proof = DomainProof('host', 'store', challenge.digest, 'b' * 64, True)
+        assert read(host) is None
+        record(host, challenge, proof)
+        assert read(host) == (challenge, proof)
+        record(host, challenge, proof)
+        assert writes[0] == writes[1] and writes[0][0] == 'fence'
+        assert writes[0][2]['proof']['type'] == 'DomainProof'
+        with pytest.raises(DataflowError) as changed:
+            record(host, challenge, replace(proof, namespace_digest='c' * 64))
+        assert changed.value.code == 'INCOMPATIBLE_HISTORY' and len(writes) == 2
+        with pytest.raises(DataflowError) as mismatched:
+            record(host, challenge, replace(proof, host_id='another'))
+        assert mismatched.value.code == 'FENCED' and len(writes) == 2
+        # The original journal probes byte length before returning the SQL
+        # text. An oversized or corrupt fact cannot reach a JSON decoder.
+        db.execute('UPDATE runtime_sources SET document=?', ('x' * (bounds.max_control_bytes + 1),))
+        with pytest.raises(DataflowError) as oversized:
+            read(host)
+        assert oversized.value.code == 'BUDGET_EXCEEDED'
+        now[0] = 11.01
+        with pytest.raises(DataflowError) as late:
+            record(host, challenge, proof)
+        assert late.value.code == 'DEADLINE_EXCEEDED' and len(writes) == 2
