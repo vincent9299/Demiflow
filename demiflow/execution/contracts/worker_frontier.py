@@ -10,6 +10,7 @@ from .transport import validate_transfer_payload
 
 WORKER_FRONTIER_V5 = 'demiflow.worker-frontier.v5'
 WORKER_FRONTIER_V6 = 'demiflow.worker-frontier.v6'
+WORKER_FRONTIER_V7 = 'demiflow.worker-frontier.v7'
 _FIELDS = frozenset({'schema', 'nodes', 'splits', 'inputs', 'finished_ports',
     'closed_inputs', 'closed_outputs', 'durable_deliveries', 'emitted_eoi',
     'metrics', 'event_sequence', 'consumed_deliveries', 'memory_frontiers',
@@ -50,7 +51,7 @@ def _counters(value):
 
 
 def worker_frontier_roots(value, *, bounds):
-    """Validate v5/v6 and return only declared block and finite-input ArtifactRefs.
+    """Validate v5/v6/v7 and return only declared block and finite-input ArtifactRefs.
 
     Unknown fields, live peers and reference-shaped business dictionaries do
     not create material ownership. Every nested item shares the original
@@ -59,9 +60,17 @@ def worker_frontier_roots(value, *, bounds):
     from .dataflow_codec import _walk_budget
     document(value, bounds.max_state_bytes)
     _walk_budget(value, bounds.max_depth)
-    if (type(value) is not dict or value.get('schema') not in (WORKER_FRONTIER_V5, WORKER_FRONTIER_V6)
-            or set(value) not in (_FIELDS, _FIELDS | {'fixed_key_batches'})):
+    current = type(value) is dict and value.get('schema') == WORKER_FRONTIER_V7
+    fields = _FIELDS | {'source_window_usage'} if current else _FIELDS
+    if (type(value) is not dict or value.get('schema') not in (WORKER_FRONTIER_V5, WORKER_FRONTIER_V6, WORKER_FRONTIER_V7)
+            or set(value) not in (fields, fields | {'fixed_key_batches'})):
         _bad('unknown fields or schema')
+    if current:
+        from .execution_shares import _validate_source_window_usage
+        usage = value['source_window_usage']
+        if type(usage) is not list or len(usage) > bounds.max_pending_events:
+            raise DataflowError('BUDGET_EXCEEDED', 'Source usage exceeds original pending-event bound')
+        _validate_source_window_usage(usage)
     if 'fixed_key_batches' in value and value['fixed_key_batches'] is not True:
         _bad('fixed-key marker must be explicit true')
     for name in ('nodes', 'splits', 'finished_ports', 'closed_inputs', 'closed_outputs', 'emitted_eoi'):
@@ -103,3 +112,16 @@ def worker_frontier_roots(value, *, bounds):
         for position in state['positions'].values():
             _integer(position)
     return tuple(refs)
+
+
+def worker_frontier_source_window_usage(value, *, bounds):
+    """Read explicit source facts after the original full frontier validation.
+
+    The checkpoint owner still authenticates this frontier's state member,
+    original work/source cursors and actual ACK. Older absence is unknown.
+    """
+    worker_frontier_roots(value, bounds=bounds)
+    if value['schema'] != WORKER_FRONTIER_V7:
+        raise DataflowError('INCOMPATIBLE_HISTORY', 'Original frontier has no source window usage proof')
+    from .execution_shares import decode_source_window_usage
+    return decode_source_window_usage(value['source_window_usage'], bounds=bounds)

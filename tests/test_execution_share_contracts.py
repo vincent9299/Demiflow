@@ -14,6 +14,7 @@ from demiflow.execution.contracts.execution_shares import (
     encode_execution_share_payload, encode_execution_share_reply, execution_cohort_id,
     decode_worker_execution_share_notice, encode_worker_execution_share_notice,
     SourceWindowGrant, SourceWindowUsage, decode_source_window_grant, encode_source_window_grant,
+    decode_source_window_usage, encode_source_window_usage,
 )
 from demiflow.execution.contracts.request_shares import ShareWait, RequestShareReturn, request_control_value
 from test_runtime_v3_c import bounds, make, sha
@@ -82,6 +83,23 @@ def test_source_usage_original_grant_is_included_in_bounded_control_residency():
     # Supporting resident accounting does not register a second runtime wire.
     with pytest.raises(DataflowError):
         encode_wire(usage, type_name='SourceWindowUsage', bounds=bounds())
+
+
+def test_durable_source_usage_rejects_duplicate_grants_overuse_and_unknown_fields():
+    values = (SourceWindowUsage(SourceWindowGrant('1', 4, 1024), 2, 512),
+              SourceWindowUsage(SourceWindowGrant('2', 4, 1024), 0, 0))
+    payload = encode_source_window_usage(values, bounds=bounds())
+    assert decode_source_window_usage(json.loads(json.dumps(payload)), bounds=bounds()) == values
+    for malformed in ([payload[0], payload[0]], [{**payload[0], 'consumed_bytes': 1025}],
+                      [{**payload[0], 'consumed_rows': True}], [{**payload[0], 'cut_id': sha('cut')}],
+                      [{**payload[0], 'grant': {**payload[0]['grant'], 'schema': 'invented'}}]):
+        with pytest.raises(DataflowError):
+            decode_source_window_usage(malformed, bounds=bounds())
+    for operation in (lambda: encode_source_window_usage(values, bounds=bounds(max_pending_events=1)),
+                      lambda: decode_source_window_usage(payload, bounds=bounds(max_pending_events=1)),
+                      lambda: decode_source_window_usage(payload, bounds=bounds(max_control_bytes=1))):
+        with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
+            operation()
 
 
 def test_compilation_borrows_frozen_ids_and_preserves_alias_replay():
