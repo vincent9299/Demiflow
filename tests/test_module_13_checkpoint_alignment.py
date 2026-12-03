@@ -859,3 +859,51 @@ def test_active_capture_completion_uses_same_driver_save_and_immutable_registrat
         c.observe_captured(captured)
     with pytest.raises(DataflowError, match='original driver saver binding'):
         c.contribute_completed_capture(event)
+
+
+@pytest.mark.parametrize('fault', [None, 'logical_budget', 'record_id', 'source_position'])
+def test_reliable_source_proof_checks_actual_records_beyond_forest_statistics(fault):
+    from demiflow.execution.checkpoint.chunk_projection import _Material
+    from demiflow.execution.contracts.dataflow import SourceSnapshot, SourceSplit, SourceCursor, WorkChunk
+    from demiflow.execution.contracts.recovery_contract import identity
+    from demiflow.execution.contracts.record_codec import frame_parts
+    from demiflow.execution.storage.segments import SegmentForest, RECORDS_MEDIA
+    from test_runtime_v3_s import FakeStore, make_bounds
+    from test_runtime_v3_d import make_graph, make_physical, make_record
+    from test_chunk_contract import policy
+    bounds, store = make_bounds(), FakeStore()
+    graph = make_graph('action')
+    physical = make_physical('action', graph, store, partitions=('source',), bounds=bounds)
+    source = physical.stages[0].occurrences[0]
+    snapshot = SourceSnapshot(source, 'range', {'count': 2}, True, 'seek', None)
+    locator = dict(start=0, end=2)
+    split = SourceSplit(identity([source, locator]), source, locator, {'next': 0}, None, 'local')
+    position = {'next': 1 if fault == 'source_position' else 0}
+    record = replace(make_record(0, {'id': 0}, bounds), source_position=position,
+        record_id='e' * 64 if fault == 'record_id' else identity([source, split.split_id, position]))
+    size, parts = frame_parts(record, bounds)
+    try:
+        ref = store.put(parts, max_bytes=size, media_type=RECORDS_MEDIA)
+    finally:
+        parts.close()
+    forest = SegmentForest(store, bounds)
+    forest.append(ref, rows=1)
+    root = forest.seal()
+    cp = policy(occurrences=(source,), source_split_ids=(split.split_id,),
+                max_input_bytes=1 if fault == 'logical_budget' else record.encoded_bytes)
+    assert forest.bytes > cp.max_input_bytes  # Reliable representation legitimately grows.
+    start = SourceCursor(split.split_id, {'next': 0}, 0, False, None, ())
+    chunk = WorkChunk('demiflow.work_chunk.v1', cp.domain_id, 0, 0, root, start,
+        replace(start, offset={'next': 1}, next_sequence=1), 1, forest.bytes, False)
+    physical = replace(physical, schema='demiflow.physical_dataflow.v7', sources=(snapshot,), splits=(split,),
+        checkpoint_storage_bytes=65536, chunk_policies={cp.domain_id: cp})
+    proof = _Material(store, bounds)
+    if fault is None:
+        proof.source(chunk, physical=physical, retained=())
+        assert len(proof.verified_sources) == 1
+        proof.source(chunk, physical=physical, retained=())
+        assert len(proof.verified_sources) == 1
+    else:
+        with pytest.raises(DataflowError, match='logical bytes|range or identity|ordered range'):
+            proof.source(chunk, physical=physical, retained=())
+        assert not proof.verified_sources

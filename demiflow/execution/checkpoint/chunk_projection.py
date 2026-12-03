@@ -32,6 +32,32 @@ class _Material:
     """Bounded proof of actual reliable frames; never resolves a live locator."""
     def __init__(self, store, bounds):
         self.store, self.bounds, self.checked, self.origins = store, bounds, {}, {}
+        self.verified_sources = set()
+
+    def source(self, chunk, *, physical, retained):
+        """Prove actual source records as well as their saved frame envelope."""
+        from demiflow.execution.contracts.chunk_work import validate_chunk_representation
+        from demiflow.execution.contracts.control_memory import owned_control_memory
+        from demiflow.execution.sources.chunk_capture import verify_chunk_source_material
+        policy = physical.chunk_policies.get(chunk.domain_id)
+        validate_chunk_representation(chunk, policy=policy, bounds=self.bounds)
+        if self.actual(chunk.input_ref)[:2] != (chunk.row_count, chunk.encoded_bytes):
+            _fail('saved source counts differ from its actual frames')
+        key = wire_digest(chunk, 'WorkChunk', self.bounds)
+        if key in self.verified_sources:
+            return
+        split = next((value for value in physical.splits if value.split_id == chunk.start_cursor.split_id), None)
+        snapshot = next((value for value in physical.sources if split is not None
+                         and value.source_id == split.source_id), None)
+        if (split is None or snapshot is None or chunk.split_ordinal >= len(policy.source_split_ids)
+                or policy.source_split_ids[chunk.split_ordinal] != split.split_id):
+            _fail('source material lost its original sealed snapshot or split', 'FENCED')
+        held = owned_control_memory((physical, retained, chunk, self.checked, self.origins, self.verified_sources),
+            maximum=self.bounds.max_resident_bytes, unique=True)
+        verify_chunk_source_material(chunk, policy=policy, snapshot=snapshot, split=split,
+            store=self.store, bounds=self.bounds, resident_bytes=self.bounds.max_resident_bytes,
+            retained_bytes=held)
+        self.verified_sources.add(key)
 
     def actual(self, ref):
         if type(ref) is not ArtifactRef:
@@ -168,12 +194,9 @@ def project_candidate(coordinator, pending, *, store):
                         _fail('source owners disagree on one saved source range')
                     if chunk.start_cursor.split_id not in work.source_split_ids:
                         _fail('source saved material outside its original split', 'FENCED')
-                    policy = physical.chunk_policies[chunk.domain_id]
-                    if chunk.row_count > policy.max_rows or chunk.encoded_bytes > policy.max_input_bytes:
-                        _fail('reliable source representation exceeds its sealed bound', 'BUDGET_EXCEEDED')
-                    actual = material.actual(chunk.input_ref)
-                    if actual[:2] != (chunk.row_count, chunk.encoded_bytes):
-                        _fail('saved source counts differ from its actual frames')
+                    material.source(chunk, physical=physical, retained=(cut, contributions,
+                        pending.local_boundaries, pending.boundary_digests, pending.driver_completed,
+                        tuple(capture.request for capture in pending.captures.values()), source_chunks, original_chunks))
                     original = original_chunks.get(key)
                     if original is not None:
                         if not _same_range(original, chunk):
@@ -262,7 +285,7 @@ def project_candidate(coordinator, pending, *, store):
             chunk.domain_id, chunk.split_ordinal, chunk.chunk_ordinal), stage.stage_id, partition,
             (), (chunk.input_ref,), chunk)
         validate_chunk_work(value, action_id=coordinator._action.action_id, plan_revision=physical.plan_revision,
-            stages=physical.stages, splits=physical.splits, policies=physical.chunk_policies)
+            stages=physical.stages, splits=physical.splits, policies=physical.chunk_policies, bounds=bounds)
         return value
     vector = {cursor.split_id: cursor for value in contributions for cursor in value.sources}
     frontiers = {}
@@ -344,8 +367,7 @@ def verify_ranges(image, *, boundaries, completions, physical, store, bounds, co
                 key = _position(chunk)
                 if key in sources and sources[key] != chunk:
                     _fail('source range has conflicting reliable material')
-                if material.actual(chunk.input_ref)[:2] != (chunk.row_count, chunk.encoded_bytes):
-                    _fail('source range changed its actual saved body')
+                material.source(chunk, physical=physical, retained=(image, boundaries, completions, sources))
                 sources[key] = chunk
     vector = {cursor.split_id: cursor for cursor in image.source_vector}
     # 13 proved these complete drained ranges before publication. Their source
