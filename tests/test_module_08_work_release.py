@@ -7,6 +7,7 @@ import pytest
 from demiflow.execution.contracts.dataflow import ArtifactRef, WorkerEvent, WORK_COMPLETION_MEDIA
 from demiflow.execution.contracts.dataflow_codec import decode_wire, encode_wire
 from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.recovery_contract import identity
 from demiflow.execution.hosts.endpoints import _EndpointBase
 from test_runtime_v3_c import bounds
 
@@ -20,7 +21,7 @@ def test_exact_released_event_retry_preserves_the_next_work_binding(mode):
         payload['completion_digest'] = completion if type(completion) is str else None
     event = WorkerEvent(
         'demiflow.dataflow_event.v4' if mode == 'whole' else 'demiflow.dataflow_event.v5',
-        'work_released', 'release-operation', 'run', 1, 'fence', 'allocation', 'boot', 1,
+        'work_released', identity(['release-operation', mode]), 'run', 1, 'fence', 'allocation', 'boot', 1,
         'scope', 1, None, payload, 'c' * 64, 1)
     event = decode_wire(encode_wire(event, type_name='WorkerEvent', bounds=bounds()),
                         type_name='WorkerEvent', bounds=bounds())
