@@ -85,3 +85,47 @@ def test_native_fact_raw_text_cannot_escape_original_control_room(tmp_path):
             assert not any('THEN document' in text for text in statements)
         finally:
             hold.release()
+
+
+def test_write_publication_query_requires_original_child_target_and_actual_driver(tmp_path):
+    from demiflow.collect.document_library import DocumentLibrary
+    from demiflow.collect.document_library_target import DocumentLibraryTarget
+    from demiflow.execution.outputs.sinks import write_external_content_declarations
+    from demiflow.execution.hosts.configuration import verify_external_publication_domain
+    from test_module_15_external_challenge import sealed_before_external_publication
+    target = DocumentLibraryTarget(DocumentLibrary(tmp_path / 'index', tmp_path / 'objects'), 'request',
+                                   max_bytes=4096, max_document_bytes=4096, max_receipt_bytes=4096, index_cache_mb=1)
+    (tmp_path / 'objects').mkdir()
+    dataset = data.from_items([{'value': 1}]).write(target, mode='append')
+    with sealed_before_external_publication(tmp_path, dataset) as ex:
+        node = next(node for node in ex._graph.nodes if node.kernel.kind == 'WriteOp')
+        declaration, = write_external_content_declarations(node.kernel)
+        run = ex._action.context
+        args = dict(action_id=ex._action.action_id, occurrence_id=node.occurrence_id,
+                    declaration=declaration, bounds=ex._bounds)
+        with publish_external_challenge(ex._action, occurrence_id=node.occurrence_id,
+                declaration=declaration, store=ex._store, bounds=ex._bounds,
+                deadline=ex._preparation_deadline) as (challenge, observed):
+            proof = verify_external_publication_domain(declaration=declaration, challenge_ref=challenge,
+                store=ex._store, bounds=ex._bounds, deadline=ex._preparation_deadline,
+                provider=ex.services.resources.provider)
+            assert proof.namespace_digest == observed['namespace_digest']
+            run.journal.register_external_content_binding(run.fence, **args,
+                                                          challenge_ref=challenge, proof=proof)
+        scope_declaration = dict(schema='demiflow.write.v1', node_id=node.occurrence_id,
+            sink_id=node.occurrence_id, target=thaw_json(node.kernel.configuration['target']), no_effect=None)
+        run.journal.bind_commit_scope(run.fence, 'original-child', ex._action.action_id, scope_declaration)
+        query = dict(parent_action_id=ex._action.action_id, scope_action_id='original-child',
+            occurrence_id=node.occurrence_id, target_identity=scope_declaration['target'],
+            provider=declaration['provider'], store_identity=thaw_json(declaration['store_identity']),
+            host_id=proof.host_id, bounds=ex._bounds)
+        before = run.journal.path.read_bytes()
+        result = run.journal.external_publication_binding(run.fence, **query)
+        assert result['proof'] == asdict(proof)
+        assert run.journal.path.read_bytes() == before
+        with pytest.raises(TypeError):
+            result['proof']['host_id'] = 'foreign'
+        for change in ({'host_id': 'foreign'}, {'scope_action_id': ex._action.action_id},
+                       {'target_identity': {**scope_declaration['target'], 'request': 'foreign'}}):
+            with pytest.raises(DataflowError):
+                run.journal.external_publication_binding(run.fence, **(query | change))

@@ -168,10 +168,11 @@ def _source(db, source_key, maximum, *, memory_admission=None):
         raise DataflowError('CORRUPT_ARTIFACT', 'Invalid original external fact') from exc
 
 
-def _external_sealed(journal, action_id, occurrence_id, declaration, bounds):
+def _external_sealed(journal, action_id, occurrence_id, declaration, bounds, *, target_identity=None):
     from demiflow.objects import validate_external_content_declaration
     from demiflow.execution.contracts.dataflow import thaw_json
     from demiflow.execution.seal.sealed_plans import load_execution_plan
+    from demiflow.execution.outputs.sinks import write_external_content_declarations
     identifier(action_id)
     identifier(occurrence_id)
     maximum = _external_maximum(bounds)
@@ -180,15 +181,21 @@ def _external_sealed(journal, action_id, occurrence_id, declaration, bounds):
     sealed = load_execution_plan(journal.directory, action_id,
                                  _max_carrier_bytes=bounds.max_control_bytes)
     node = next((node for node in sealed['graph'].nodes if node.occurrence_id == occurrence_id), None)
-    if (node is None or node.kernel.configuration.get('material_output') is not True
-            or declared not in [thaw_json(value) for value in
-                                node.kernel.configuration.get('external_content_stores', ())]):
+    if node is None:
         raise DataflowError('FENCED', 'External content has no matching original sealed occurrence')
+    readers = (node.kernel.configuration.get('external_content_stores', ())
+               if node.kernel.configuration.get('material_output') is True else ())
+    writers = write_external_content_declarations(node.kernel)
+    if declared not in [thaw_json(value) for value in (*readers, *writers)]:
+        raise DataflowError('FENCED', 'External content has no matching original sealed occurrence')
+    if target_identity is not None and (not writers
+            or thaw_json(node.kernel.configuration['target']) != target_identity):
+        raise DataflowError('FENCED', 'External publication differs from its original sealed target')
     return declared, sealed['facts'], sealed['physical'].bounds
 
 
-def _external_current(db, action_id, facts, maximum):
-    if (_source(db, action_id + '-dataflow-sealed', maximum) != facts
+def _external_current(db, action_id, facts, maximum, *, memory_admission=None):
+    if (_source(db, action_id + '-dataflow-sealed', maximum, memory_admission=memory_admission) != facts
             or not db.execute('SELECT 1 FROM runtime_actions WHERE action_id=?', (action_id,)).fetchone()):
         raise DataflowError('FENCED', 'External content changed its original sealed action')
 
@@ -503,22 +510,96 @@ def worker_external_binding(journal, *, action_id, occurrence_id, host_id, provi
     maximum = _external_maximum(bounds)
     with journal._connection() as db:
         db.execute('BEGIN')
-        facts = _source(db, action_id + '-dataflow-sealed', bounds.max_control_bytes,
-                        memory_admission=memory_admission)
-        if facts is None or not db.execute('SELECT 1 FROM runtime_actions WHERE action_id=?', (action_id,)).fetchone():
-            raise DataflowError('FENCED', 'External binding lost its original sealed action')
-        link = _source(db, _external_link_key(action_id, occurrence_id, provider,
-            declared['store_identity'], host_id), maximum, memory_admission=memory_admission)
-        expected = dict(schema='demiflow.external_content_binding_link.v1', action_id=action_id,
-                        occurrence_id=occurrence_id, host_id=host_id, provider=provider,
-                        store_identity=declared['store_identity'], sealed_digest=identity(facts))
-        if type(link) is not dict or set(link) != {*expected, 'binding_key'} or any(
-                link[name] != value for name, value in expected.items()):
-            raise DataflowError('FENCED', 'External binding has no original occurrence and admitted host')
-        value = _external_binding(db, link['binding_key'], maximum, memory_admission=memory_admission)
-        if (value['proof']['host_id'] != host_id or value['declaration'] != declared
-                or value['action_id'] != action_id or value['sealed_digest'] != link['sealed_digest']):
-            raise DataflowError('FENCED', 'External binding differs from its original action or host')
+        value = _occurrence_external_binding(db, action_id=action_id, occurrence_id=occurrence_id,
+            host_id=host_id, declared=declared, maximum=maximum, bounds=bounds,
+            memory_admission=memory_admission)
     result = {name: value[name] for name in ('provider', 'store_identity', 'proof')}
     memory_admission.admit_value(result)
     return _freeze_json(result, 'Original worker external content binding')
+
+
+def _occurrence_external_binding(db, *, action_id, occurrence_id, host_id, declared,
+                                 maximum, bounds, memory_admission):
+    """Read the same registered occurrence/host provenance for either caller."""
+    facts = _source(db, action_id + '-dataflow-sealed', bounds.max_control_bytes,
+                    memory_admission=memory_admission)
+    if facts is None or not db.execute('SELECT 1 FROM runtime_actions WHERE action_id=?', (action_id,)).fetchone():
+        raise DataflowError('FENCED', 'External binding lost its original sealed action')
+    link = _source(db, _external_link_key(action_id, occurrence_id, declared['provider'],
+        declared['store_identity'], host_id), maximum, memory_admission=memory_admission)
+    expected = dict(schema='demiflow.external_content_binding_link.v1', action_id=action_id,
+                    occurrence_id=occurrence_id, host_id=host_id, provider=declared['provider'],
+                    store_identity=declared['store_identity'], sealed_digest=identity(facts))
+    if type(link) is not dict or set(link) != {*expected, 'binding_key'} or any(
+            link[name] != value for name, value in expected.items()):
+        raise DataflowError('FENCED', 'External binding has no original occurrence and admitted host')
+    value = _external_binding(db, link['binding_key'], maximum, memory_admission=memory_admission)
+    if (value['proof']['host_id'] != host_id or value['declaration'] != declared
+            or value['action_id'] != action_id or value['sealed_digest'] != link['sealed_digest']):
+        raise DataflowError('FENCED', 'External binding differs from its original action or host')
+    return value
+
+
+class _PublicationRead:
+    """Bound the one Driver query's retained metadata and decode workspace."""
+    def __init__(self, bounds, retained):
+        self.bounds, self.retained = bounds, retained
+
+    def _admit(self, size):
+        from demiflow.execution.contracts.record_codec import admit_workspace
+        admit_workspace(self.retained + size, self.bounds)
+
+    def reserve_raw(self, size):
+        self._admit(4096 + 6 * size)
+
+    def decode(self, raw, *, object_pairs_hook=None):
+        from demiflow.execution.contracts.record_codec import raw_workspace
+        from demiflow.execution.contracts.control_memory import json_memory
+        self._admit(6 * len(raw) + 3 * raw_workspace(raw.encode(), typed=False))
+        value = json.loads(raw, object_pairs_hook=object_pairs_hook)
+        # Keep every intermediate document charged until this bounded call
+        # returns, even when a helper can release one earlier.
+        self.retained += json_memory(value, maximum=self.bounds.max_resident_bytes)
+        self._admit(0)
+        return value
+
+    def admit_value(self, value):
+        from demiflow.execution.contracts.control_memory import json_memory
+        self._admit(3 * json_memory(value, maximum=self.bounds.max_resident_bytes))
+
+
+def external_publication_binding(journal, fence, *, parent_action_id, scope_action_id,
+                                 occurrence_id, target_identity, provider, store_identity,
+                                 host_id, bounds):
+    """Select already proved Driver content for the original WriteOp child.
+
+    14 supplies the host observed by 08 immediately before this query. A host
+    name alone grants nothing: its original occurrence/domain registration,
+    actual challenge publication, sealed target and child parent must agree.
+    No GC capability, Worker work or business factory is required or created.
+    """
+    from demiflow.execution.contracts.dataflow import thaw_json, _freeze_json
+    from demiflow.execution.contracts.control_memory import json_memory
+    maximum = _external_maximum(bounds)
+    for value in (parent_action_id, scope_action_id, occurrence_id, host_id):
+        identifier(value)
+    target_identity = thaw_json(target_identity)
+    declared, facts, _ = _external_sealed(journal, parent_action_id, occurrence_id,
+        dict(provider=provider, store_identity=store_identity, retention='provider_persistent'),
+        bounds, target_identity=target_identity)
+    original = journal.native_recovery_commit_scope(fence, scope_action_id, bounds=bounds)
+    declaration = original['declaration']
+    if (original['parent_action_id'] != parent_action_id or declaration.get('schema') != 'demiflow.write.v1'
+            or declaration.get('node_id') != occurrence_id or declaration.get('sink_id') != occurrence_id
+            or declaration.get('target') != target_identity or declaration.get('no_effect') is not None):
+        raise DataflowError('FENCED', 'External publication has no original child scope and target')
+    memory = _PublicationRead(bounds, 4096 + json_memory(original, maximum=bounds.max_resident_bytes)
+                              + json_memory(facts, maximum=bounds.max_resident_bytes))
+    memory._admit(0)
+    with journal._execution_read(fence) as db:
+        _external_current(db, parent_action_id, facts, bounds.max_control_bytes, memory_admission=memory)
+        value = _occurrence_external_binding(db, action_id=parent_action_id, occurrence_id=occurrence_id,
+            host_id=host_id, declared=declared, maximum=maximum, bounds=bounds, memory_admission=memory)
+        result = {name: value[name] for name in ('provider', 'store_identity', 'proof')}
+        memory.admit_value(result)
+        return _freeze_json(result, 'Original Driver external publication binding')

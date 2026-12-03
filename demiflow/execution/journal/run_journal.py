@@ -1675,6 +1675,21 @@ class RunJournal:
         from .artifact_domains import external_content_binding
         return external_content_binding(self, reference, bounds=bounds)
 
+    def external_publication_binding(self, fence, *, parent_action_id, scope_action_id,
+                                     occurrence_id, target_identity, provider,
+                                     store_identity, host_id, bounds):
+        """Read the original child WriteOp's registered actual Driver domain.
+
+        The actual 08 host observation and exact sealed parent/child target
+        must match original registration. This bounded query creates no
+        challenge, writer, publication, or GC authorization.
+        """
+        from .artifact_domains import external_publication_binding
+        return external_publication_binding(self, fence, parent_action_id=parent_action_id,
+            scope_action_id=scope_action_id, occurrence_id=occurrence_id,
+            target_identity=target_identity, provider=provider, store_identity=store_identity,
+            host_id=host_id, bounds=bounds)
+
     def record_request_sender(self, fence, binding, *, provider_uid=None):
         """Record one authenticated physical sender before its first share grant.
 
