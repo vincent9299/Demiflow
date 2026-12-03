@@ -355,7 +355,6 @@ def capture_boundary_facts(runner, *, sources, state_ids, chunk_mode, prefix):
         inputs.append(dict(input_id=boundary_contract.checkpoint_input_id(work.work_id, port, stream),
             port=port, stream=stream, coverage=dict(kind='source', through=source.cursor.next_sequence, complete=[]),
             cursor=cursor_json(source.cursor), state_ids=states))
-    adopted_finite = {} if work.chunk is not None else runner._finite_input.snapshot()
     for port, stream, coverage, gap in runner._finite_input.checkpoint_inputs():
         inputs.append(dict(input_id=boundary_contract.checkpoint_input_id(work.work_id, port, stream),
             port=port, stream=stream, coverage=coverage, cursor=None, state_ids=states))
@@ -365,9 +364,7 @@ def capture_boundary_facts(runner, *, sources, state_ids, chunk_mode, prefix):
         if chunk_mode and spec.chunk_domain_id is not None:
             continue
         if spec.mode == 'finite_sealed':
-            if spec.edge_id not in adopted_finite:
-                raise DataflowError('CAPACITY_PENDING', 'Finite capture awaits its original adopted seal')
-            continue
+            continue  # The original drain or finished borrower supplied exact facts above.
         edge = next(edge for edge in e._graph.edges if edge.edge_id == spec.edge_id)
         for producer in exchange_stream_producers(spec, work.partition_id):
             stream = dict(kind='edge', edge_id=edge.edge_id, producer_partition=producer,

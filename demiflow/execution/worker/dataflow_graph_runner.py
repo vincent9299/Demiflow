@@ -2834,23 +2834,8 @@ class WorkerGraphRunner:
             for spec in specs:
                 if spec.mode == 'finite_sealed':
                     from demiflow.execution.exchange.finite_boundary import project_finite_completion_coverage
-                    positions = self._finite_input.snapshot().get(spec.edge_id, {}).get('positions')
-                    if direction == 'inputs' and positions is None:
-                        edge = next(edge for edge in self.e._graph.edges if edge.edge_id == spec.edge_id)
-                        kernel = self.e._kernels.get((edge.consumer, self.partition))
-                        if (kernel is not None and kernel.accepts_finite_reference(edge.input_port)
-                                and edge.edge_id in self._finished_ports
-                                and edge.consumer in self._finished and edge.edge_id not in self._closed_inputs):
-                            # The original semantic owner finished its whole
-                            # immutable input. Mere reference adoption does not
-                            # satisfy these business completion conditions.
-                            from demiflow.execution.exchange.dataflow_channels import read_finite_seal_members
-                            seal = self.e._channels.seal_ref(spec.channel_id)
-                            members = read_finite_seal_members(seal, spec=spec, store=self.services.store,
-                                bounds=self.bounds, frame_call=self._finite_frame_call)
-                            reachable = exchange_stream_producers(spec, self.partition)
-                            positions = {member.partition_id: member.last_sequence + 1
-                                         for member in members if member.partition_id in reachable}
+                    positions = (self._finite_input.checkpoint_positions(spec)
+                                 if direction == 'inputs' else None)
                     projected = project_finite_completion_coverage(spec=spec, partition=self.partition,
                         channel_state=self.e._channels, consumed_positions=positions,
                         store=self.services.store, bounds=self.bounds, frame_call=self._finite_frame_call)

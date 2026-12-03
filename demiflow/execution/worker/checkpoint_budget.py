@@ -215,42 +215,21 @@ def _row_shape_options(graph, exchanges):
 
 
 def checkpoint_capture_cohort(graph, physical, active_partitions):
-    """Qualify only a complete original capture cohort, without issuing admission.
+    """Freeze original phase membership, independently of capture resources.
 
-    03 supplies its actual placed phase before activation; the same frozen
-    deployment descriptor reaches 09. Old deployments supply no members. A
-    finite prefix is proved separately by 13; an absent incremental peer can
-    never be replaced by a guessed consumer gap.
+    03 supplies the original sealed phase partitions, including logical members
+    served in finite waves. This descriptor does not claim simultaneous worker
+    residency or grant snapshot capability, memory, storage, or source credit.
+    Those obligations stay with the actual registered work and its own owners.
     """
     from demiflow.execution.contracts.dataflow_errors import DataflowError
-    active = frozenset(active_partitions)
+    members = tuple(active_partitions)
     known = {partition for stage in physical.stages for partition in stage.partitions}
-    if not active <= known or len(active) > physical.bounds.max_partitions:
-        raise DataflowError('INVALID_CONTRACT', 'Capture cohort contains unsealed or excess partitions')
-    if not active or physical.checkpoint_storage_bytes is None:
-        return ()
-    if len(physical.stages) == 1:
-        selected = {physical.stages[0].stage_id}
-    else:
-        windows = checkpoint_work_windows(graph, physical.stages,
-            exchanges=physical.exchanges, splits=physical.splits,
-            policy=physical.policy, bounds=physical.bounds)
-        if not windows:
-            return ()
-        selected = set(windows)
-    required = {partition for stage in physical.stages if stage.stage_id in selected
-                for partition in stage.partitions}
-    if not required <= active:
-        return ()
-    from demiflow.execution.exchange.streams import exchange_stream_targets
-    for spec in physical.exchanges:
-        if spec.mode == 'finite_sealed':
-            continue
-        for producer in spec.producer_partitions:
-            targets = set(exchange_stream_targets(spec, producer))
-            if (producer in required or targets & required) and not ({producer} | targets) <= required:
-                return ()
-    return tuple(sorted(required))
+    if (len(members) > physical.bounds.max_partitions
+            or any(type(partition) is not str or partition not in known for partition in members)
+            or len(set(members)) != len(members)):
+        raise DataflowError('INVALID_CONTRACT', 'Capture cohort contains unsealed, duplicate or excess partitions')
+    return tuple(sorted(members))
 
 
 def _chunk_stage_admission_units(graph, stages, chunk_policy, bounds):
