@@ -53,3 +53,47 @@ def test_cold_projection_rejects_unsealed_shapes(tmp_path, alter):
     alter(identity)
     with pytest.raises(DataflowError, match='CORRUPT_ARTIFACT'):
         external_content_declarations(identity)
+
+
+def test_publication_requires_binding_before_reading_rows_or_writing_content(tmp_path):
+    from test_document_publication_commit import setup
+    from test_document_write_target import target
+    from test_runtime_v3_artifact_accounting import store_fixture
+
+    class UnreadRows:
+        def __iter__(self):
+            raise AssertionError('unbound publication consumed its business input')
+
+    declared = target(tmp_path)
+    with store_fixture(tmp_path) as (_, store, port):
+        sink = setup(store, port, declared)
+        with pytest.raises(DataflowError, match='original content binding'):
+            sink.prepare(UnreadRows(), object())
+        assert sink._context is None
+        assert not Path(declared.library.index_path).exists()
+        assert not Path(declared.library.object_directory).exists()
+        sink.close()
+
+
+def test_publication_binding_failure_leaves_history_construction_cold(tmp_path):
+    from test_document_publication_commit import setup
+    from test_document_write_target import target
+    from test_runtime_v3_artifact_accounting import store_fixture
+
+    declared = target(tmp_path)
+    actual = []
+
+    def failed(content_store):
+        actual.append(content_store.recovery_identity())
+        raise DataflowError('FENCED', 'original binding refused')
+
+    with store_fixture(tmp_path) as (_, store, port):
+        sink = setup(store, port, declared)
+        assert sink._external_content is None
+        with pytest.raises(DataflowError, match='original binding refused'):
+            sink.bind_external_content(failed)
+        assert actual == [external_content_declarations(declared.recovery_identity())[0]['store_identity']]
+        assert sink._context is None and sink._external_content is None
+        assert not Path(declared.library.index_path).exists()
+        assert not Path(declared.library.object_directory).exists()
+        sink.close()
