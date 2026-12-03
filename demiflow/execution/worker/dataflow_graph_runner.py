@@ -305,9 +305,10 @@ class WorkerGraphRunner:
             cursor = None if chunk_boundary is None else chunk_boundary['chunk_state']['input_cursor']
             # Kernel state owns any admitted pending members; read position
             # must not be reset to processed position and invoke them twice.
-            self._finite_input.adopt_chunk(work,
-                restored_member=0 if cursor is None else cursor['member_index'],
-                restored_position=0 if cursor is None else cursor['frame_position'])
+            if cursor is None:
+                self._finite_input.adopt_chunk(work)
+            else:
+                self._finite_input.restore(cursor)
             if executor._output_specs:
                 from .chunk_output import ChunkOutput
                 self._chunk_output = ChunkOutput(self)

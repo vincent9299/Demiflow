@@ -41,7 +41,7 @@ class ChunkInput:
                 or spec.mode != policy.handoff_mode or work.partition_id not in spec.consumer_partitions):
             raise DataflowError('FENCED', 'Chunk input differs from the original sealed boundary')
         if (type(restored_member) is not int or not 0 <= restored_member <= len(work.input_refs)
-                or type(restored_position) is not int or restored_position < 0
+                or type(restored_position) is not int or not 0 <= restored_position < 2**63
                 or restored_member == len(work.input_refs) and restored_position != 0
                 or not work.input_refs or len(work.input_refs) > runner.bounds.max_pending_events):
             raise DataflowError('FENCED', 'Chunk member cursor exceeds its original input set')

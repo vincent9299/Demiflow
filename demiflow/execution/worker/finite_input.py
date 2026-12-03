@@ -160,6 +160,32 @@ class FiniteInputDrain:
         if (self._chunk is not None or self._states or self._entries or self._stream is not None
                 or self._active is not None or self._active_entry is not None):
             raise DataflowError('FENCED', 'Finite restore cannot replace a live input owner')
+        from demiflow.execution.contracts.chunk_boundary import INPUT_SCHEMA
+        if type(value) is dict and 'schema' in value:
+            from demiflow.execution.contracts.dataflow import PartitionWork
+            work = getattr(self._services, 'work', None)
+            if (value.get('schema') != INPUT_SCHEMA or set(value) != {
+                    'schema', 'work_id', 'input_refs', 'member_index', 'frame_position'}):
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'Unknown original chunk input cursor')
+            if (type(work) is not PartitionWork or work.chunk is None
+                    or value['work_id'] != work.work_id
+                    or any(type(ref) is not ArtifactRef for ref in work.input_refs)
+                    or type(value['input_refs']) is not list
+                    or len(value['input_refs']) != len(work.input_refs)):
+                raise DataflowError('FENCED', 'Chunk restore differs from its reliable current-work roots')
+            try:
+                refs = tuple(ArtifactRef(**ref) for ref in value['input_refs'])
+            except (TypeError, ValueError) as error:
+                raise DataflowError('FENCED', 'Chunk cursor has an invalid reliable input reference') from error
+            if refs != work.input_refs:
+                raise DataflowError('FENCED', 'Chunk restore differs from its reliable current-work roots')
+            if any(type(value[name]) is not int or not 0 <= value[name] < 2**63
+                   for name in ('member_index', 'frame_position')):
+                raise DataflowError('CORRUPT_ARTIFACT', 'Chunk cursor is not a nonnegative int63')
+            document(value, self.runner.bounds.max_state_bytes)
+            self.adopt_chunk(work, restored_member=value['member_index'],
+                             restored_position=value['frame_position'])
+            return
         if type(value) is not dict or len(value) > self.runner.bounds.max_edges:
             raise DataflowError('FENCED', 'invalid finite read frontier')
         candidate = FiniteInputDrain(self.runner, services=self._services)
@@ -178,7 +204,22 @@ class FiniteInputDrain:
 
     def snapshot(self):
         if self._chunk is not None:
-            raise DataflowError('INVALID_CONTRACT', 'Chunk cursor requires its explicitly versioned checkpoint projection')
+            from demiflow.execution.contracts.chunk_boundary import INPUT_SCHEMA
+            from demiflow.execution.contracts.dataflow import TransferBlock
+            from demiflow.execution.contracts.transport import transfer_document
+            chunk = self._chunk
+            value = dict(schema=INPUT_SCHEMA, work_id=chunk.work.work_id,
+                input_refs=[transfer_document(ref, bounds=self.runner.bounds)
+                    if type(ref) is TransferBlock else _artifact_json(ref) for ref in chunk.work.input_refs],
+                member_index=chunk.member, frame_position=chunk.position)
+            if any(type(value[name]) is not int or not 0 <= value[name] < 2**63
+                   for name in ('member_index', 'frame_position')):
+                raise DataflowError('CORRUPT_ARTIFACT', 'Chunk cursor is not a nonnegative int63')
+            # Live peers here are only immutable descriptions. The existing
+            # SnapshotHandle retains actual bodies and its saver substitutes
+            # reliable roots; restore never adopts a historical peer handle.
+            document(value, self.runner.bounds.max_state_bytes)
+            return value
         return {edge: {'seal_ref': dict(state['seal_ref']), 'positions': dict(state['positions'])}
                 for edge, state in self._states.items()}
 
