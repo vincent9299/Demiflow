@@ -1,5 +1,6 @@
 """Lower a training declaration into job value ports and finite ordinary row branches."""
 from dataclasses import replace
+from collections.abc import Mapping
 
 from ..data.native_options import parse_native_options
 from ..data.plan import CallableSpec, MapBatchesOp
@@ -11,6 +12,19 @@ from .dataflow_configuration import fixed_dataset_source
 
 FIT_CONFIGURATION_FIELDS = frozenset({'semantics', 'train_schema', 'monitor_schemas', 'media_fields',
                                       'retrain_id', 'parent'})
+
+
+def _validate_selected_steps(steps, saved):
+    if (type(steps) not in (list, tuple) or not steps
+            or any(type(step) is not int or step <= 0 or step not in saved for step in steps)
+            or len(set(steps)) != len(steps)):
+        raise DataflowError('INVALID_CONTRACT', 'Model selection must name an original saved step')
+
+
+def _validate_parent_selection(parent):
+    _validate_selected_steps(parent.steps, parent.declaration.recipe.save_steps)
+    if len(parent.steps) != 1:
+        raise DataflowError('INVALID_CONTRACT', 'A parent model must select exactly one saved step')
 
 
 def _fixed_input(capture, source, plan, path):
@@ -43,6 +57,8 @@ def _fit(capture, decl, path):
     try:
         fixed = [(name, _fixed_input(capture, source, plan, path + (name,))) for name, source, plan in decl.inputs]
         parent = decl.parent
+        if isinstance(parent, ModelSelection):
+            _validate_parent_selection(parent)
         parent_job = _fit(capture, parent.declaration, path + ("parent",)) if isinstance(parent, ModelSelection) else None
         recipe = decl.recipe
         spec = CallableSpec.create(recipe.trainer)
@@ -95,6 +111,17 @@ def validate_predict_declaration(operation, *, bounds, batch=None):
         _, batch = predict_batch_operation(operation)
     if len(operation.steps) > bounds.max_partitions:
         raise DataflowError("BUDGET_EXCEEDED", "selected model count exceeds partition bound")
+    _validate_selected_steps(operation.steps, operation.fit.recipe.save_steps)
+    from ..data.training import ModelSelection
+    declaration, visited = operation.fit, set()
+    while isinstance(declaration.parent, ModelSelection):
+        if id(declaration) in visited:
+            raise DataflowError('INVALID_CONTRACT', 'Model selection has a training dependency cycle')
+        if len(visited) >= bounds.max_depth:
+            raise DataflowError('BUDGET_EXCEEDED', 'Model selection exceeds training depth budget')
+        visited.add(id(declaration))
+        _validate_parent_selection(declaration.parent)
+        declaration = declaration.parent.declaration
     return compile_kernel_spec(batch, program_ref=None, bounds=bounds), batch
 
 
@@ -156,8 +183,16 @@ def validate_values(graph, nodes):
             raise DataflowError("INVALID_CONTRACT", "fit configuration has missing or unknown fields")
         required = {"base_model_digest", "environment_digest", "parameters", "model_format",
                     "budget", "save_steps", "topology"}
-        if set(configuration["semantics"]) != required:
+        semantics = configuration['semantics']
+        if not isinstance(semantics, Mapping) or set(semantics) != required:
             raise DataflowError("INVALID_CONTRACT", "fit semantics has missing or unknown fields")
+        saved = semantics['save_steps']
+        if (type(saved) not in (list, tuple) or not saved
+                or any(type(step) is not int or step <= 0 for step in saved)
+                or tuple(sorted(set(saved))) != tuple(saved)):
+            raise DataflowError('INVALID_CONTRACT', 'fit semantics requires increasing saved steps')
+        if not isinstance(configuration['monitor_schemas'], Mapping):
+            raise DataflowError('INVALID_CONTRACT', 'fit monitor schemas must name input roles')
     connected = {}
     for edge in graph.value_edges:
         target = edge.consumer, edge.input_port
@@ -186,12 +221,16 @@ def validate_values(graph, nodes):
     for edge in graph.value_edges:
         if edge.kind != "model_manifest":
             continue
+        producer = jobs[edge.producer]
+        _validate_selected_steps((edge.step,), producer.configuration['semantics']['save_steps'])
         if edge.consumer in jobs and edge.input_port == "parent" and jobs[edge.consumer].configuration["parent"] is None:
             continue
         node = nodes.get(edge.consumer)
         if (not node or not prediction_consumer_supported(node.kernel) or edge.input_port != "model"
                 or edge.step != node.kernel.configuration.get("predict_step")):
             raise DataflowError("INVALID_CONTRACT", "model value targets an incompatible consumer")
+        if node.kernel.configuration.get('predict_model_format') != producer.configuration['semantics']['model_format']:
+            raise DataflowError('INVALID_CONTRACT', 'Prediction model format differs from its fit producer')
 
 
 def reference_only_sources(graph):
