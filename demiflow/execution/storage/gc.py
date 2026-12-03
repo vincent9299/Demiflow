@@ -593,14 +593,6 @@ class _Trace:
             if carrier == 'legacy-root' or carrier in _STRUCTURED or carrier in _LINES:
                 return self._legacy_value(value, depth, store_id=store_id)
             raise UnprovenGC('Unknown typed root carrier')
-        if carrier == 'prepared_state':
-            from demiflow.execution.checkpoint.history import checkpoint_material_roots
-            material, evidence = checkpoint_material_roots(value, bounds=self.bounds)
-            for ref in material:
-                self.add(ref)
-            for ref in evidence:
-                self.add(ref, role='evidence')
-            return
         schema = value.get('schema')
         from demiflow.execution.contracts.dataflow import RECOVERY_IMAGE_SCHEMA
         from demiflow.execution.contracts.chunk_checkpoint import IMAGE_SCHEMA
@@ -643,6 +635,14 @@ class _Trace:
             from demiflow.execution.contracts.worker_frontier import worker_frontier_roots
             for ref in worker_frontier_roots(value, bounds=self.bounds):
                 self.add(ref)
+            return
+        if carrier == 'prepared_state':
+            from demiflow.execution.checkpoint.history import checkpoint_material_roots
+            material, evidence = checkpoint_material_roots(value, bounds=self.bounds)
+            for ref in material:
+                self.add(ref)
+            for ref in evidence:
+                self.add(ref, role='evidence')
             return
         if carrier == 'legacy-root' or carrier in _STRUCTURED or carrier in _LINES:
             return self._legacy_value(value, depth, store_id=store_id)

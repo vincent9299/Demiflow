@@ -191,6 +191,219 @@ def inspect_held_owner(path, *, original_program_owner=None):
         os.close(fd)
 
 
+class _HostWriteProbe:
+    """One original driver reservation; this handle creates no new authority."""
+    def __init__(self, store, command, inode, challenge):
+        self.store, self.command, self.inode, self.challenge = store, command, inode, challenge
+        self.completed = None
+
+
+def _probe_deadline(deadline):
+    import math
+    import time
+    if type(deadline) not in (int, float) or not math.isfinite(deadline):
+        raise DataflowError('INVALID_CONTRACT', 'Host write probe requires its original finite deadline')
+    if time.monotonic() >= deadline:
+        raise DataflowError('DEADLINE_EXCEEDED', 'Host write probe exhausted its original deadline')
+
+
+def _probe_command(store, command, *, host_id):
+    from demiflow.execution.contracts.dataflow import ArtifactRef
+    from demiflow.execution.contracts.recovery_contract import document
+    from demiflow.execution.contracts.record_codec import admit_workspace, metadata_bytes
+    from demiflow.execution.storage.lease import validate_identity
+    fields = {'schema', 'operation_id', 'host_id', 'store_id', 'root_identity', 'owner_inode', 'challenge_ref'}
+    if type(command) is not dict or set(command) != fields or command['schema'] != 'demiflow.host_write_probe.v1':
+        raise DataflowError('INVALID_CONTRACT', 'Host write probe has an unknown command')
+    admit_workspace(2 * metadata_bytes(command) + 4096, store._bounds)
+    document(command, store._bounds.max_control_bytes)
+    identifier(command['operation_id'])
+    identifier(host_id)
+    if (command['host_id'] != host_id or command['store_id'] != store.store_id
+            or type(command['root_identity']) is not list or len(command['root_identity']) != 5
+            or tuple(command['root_identity']) != store._lease_identity
+            or type(command['owner_inode']) is not int or not 0 <= command['owner_inode'] < 2**63):
+        raise DataflowError('FENCED', 'Host write probe differs from its original host or root')
+    try:
+        validate_identity(command['root_identity'])
+    except ValueError as exc:
+        raise DataflowError('FENCED', 'Host write probe requires its original physical root') from exc
+    raw = command['challenge_ref']
+    if type(raw) is not dict or set(raw) != {'digest', 'size_bytes', 'store_id', 'key', 'media_type'}:
+        raise DataflowError('INVALID_CONTRACT', 'Host write probe requires its original challenge')
+    ref = ArtifactRef(**raw)
+    if ref.store_id != store.store_id or ref.key != ref.digest or ref.size_bytes != 32 or ref.media_type != 'application/octet-stream':
+        raise DataflowError('FENCED', 'Host write probe requires the original 32-byte challenge')
+    return ref
+
+
+def prepare_host_write_probe(store, *, host_id, challenge_ref, bounds, deadline):
+    """Admit the original staging inode before handing its lock to a host."""
+    from dataclasses import asdict
+    from demiflow.execution.storage.objects import RunArtifactStore
+    from demiflow.execution.storage.lease import shared_access
+    from demiflow.execution.contracts.recovery_contract import RecoveryContractError, document
+    _probe_deadline(deadline)
+    identifier(host_id)
+    if (type(store) is not RunArtifactStore or type(store._journal) is not DriverArtifactPort
+            or store._readonly or getattr(store._journal, '_checkpoint_cut_key', None) is not None
+            or hasattr(store, '_writer_parent')
+            or bounds != store._bounds or len(store._lease_identity or ()) != 5):
+        raise DataflowError('FENCED', 'Host write probe requires the original driver store and bounds')
+    store._check_writer_open()
+    if bounds.max_spill_bytes < 32:
+        raise DataflowError('BUDGET_EXCEEDED', 'Host write challenge exceeds original staging capacity')
+    operation = store._staging_operation()
+    owner_path, _ = staging_paths(store.root, store.store_id, operation)
+    with store.file_slots(3), shared_access(store.root, store._lease_identity, require_protocol=True):
+        lease = StagingLease.create(owner_path)
+        submitted = False
+        try:
+            command = dict(schema='demiflow.host_write_probe.v1', operation_id=operation,
+                host_id=host_id, store_id=store.store_id, root_identity=list(store._lease_identity),
+                owner_inode=lease.inode[1], challenge_ref=asdict(challenge_ref))
+            challenge = _probe_command(store, command, host_id=host_id)
+            document(command, bounds.max_control_bytes)
+            _probe_deadline(deadline)
+            try:
+                submitted = True
+                reply = store.artifact(ArtifactCommand(operation, 'begin_staging', None, store.store_id, 32))
+            except RecoveryContractError:
+                submitted = False  # Definite native rejection; unknown replies retain the inode.
+                raise
+            if reply.operation_id != operation or reply.charged_bytes != 32:
+                raise DataflowError('UNKNOWN_EFFECT', 'Host write probe has no exact original staging grant')
+            _probe_deadline(deadline)
+            original = _HostWriteProbe(store, dict(command, challenge_ref=dict(command['challenge_ref']),
+                                       root_identity=list(command['root_identity'])), lease.inode, challenge)
+            return command, original
+        finally:
+            # The remote writer must acquire this same inode EX. Recovery can
+            # remove it first; a delayed writer then cannot recreate the owner.
+            try:
+                if not submitted:
+                    lease.remove()
+            finally:
+                lease.close()
+
+
+def _claim_probe_owner(store, command):
+    path, pending = staging_paths(store.root, store.store_id, command['operation_id'])
+    fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise DataflowError('CAPACITY_PENDING', 'Host write probe still has a physical owner') from exc
+        lease = StagingLease(path, fd)
+        if lease.inode[1] != command['owner_inode'] or os.fstat(fd).st_size != 0:
+            raise DataflowError('FENCED', 'Host write probe owner was replaced')
+        return lease, pending
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def execute_host_write_probe(store, command, *, host_id, deadline):
+    """Write on the authenticated target using the pre-existing real grant."""
+    import hashlib
+    from demiflow.execution.storage.objects import _sync_directory
+    from demiflow.execution.storage.lease import shared_access
+    _probe_deadline(deadline)
+    challenge = _probe_command(store, command, host_id=host_id)
+    raw = b''.join(store.read(challenge, max_bytes=32, chunk_bytes=32))
+    _probe_deadline(deadline)
+    with store.file_slots(4), shared_access(store.root, store._lease_identity, require_protocol=True) as root:
+        lease, pending = _claim_probe_owner(store, command)
+        fd = None
+        try:
+            _probe_deadline(deadline)
+            try:
+                fd = os.open(pending, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            except FileExistsError:
+                fd = os.open(pending, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            held = os.fstat(fd)
+            if (not stat.S_ISREG(held.st_mode) or held.st_nlink != 1 or not 0 <= held.st_size <= 32
+                    or os.pread(fd, held.st_size, 0) != raw[:held.st_size]):
+                raise DataflowError('CORRUPT_ARTIFACT', 'Host write probe has an unknown partial write')
+            offset = held.st_size
+            while offset < 32:
+                _probe_deadline(deadline)
+                count = os.pwrite(fd, raw[offset:], offset)
+                if count <= 0:
+                    raise OSError('Host write probe made no progress')
+                offset += count
+            os.fsync(fd)
+            _sync_directory(pending.parent)
+            _probe_deadline(deadline)
+            root.check()
+            _same_inode(lease.path, lease.fd)
+            visible, current = pending.lstat(), os.fstat(fd)
+            if ((visible.st_dev, visible.st_ino) != (current.st_dev, current.st_ino)
+                    or current.st_nlink != 1 or current.st_size != 32 or os.pread(fd, 33, 0) != raw):
+                raise DataflowError('FENCED', 'Host write probe changed during its actual write')
+            return dict(schema='demiflow.host_write_result.v1', operation_id=command['operation_id'],
+                host_id=host_id, root_identity=list(store._lease_identity), inode=current.st_ino,
+                size_bytes=32, sha256=hashlib.sha256(raw).hexdigest())
+        finally:
+            if fd is not None:
+                os.close(fd)
+            lease.close()
+
+
+def finish_host_write_probe(owner, actual_result, *, deadline):
+    """Cross-read the target's bytes, then settle through the original journal."""
+    import hashlib
+    from demiflow.execution.storage.lease import shared_access
+    _probe_deadline(deadline)
+    if type(owner) is not _HostWriteProbe:
+        raise DataflowError('FENCED', 'Host write probe has no original reservation owner')
+    command, store = owner.command, owner.store
+    _probe_command(store, command, host_id=command['host_id'])
+    fields = {'schema', 'operation_id', 'host_id', 'root_identity', 'inode', 'size_bytes', 'sha256'}
+    if (type(actual_result) is not dict or set(actual_result) != fields
+            or actual_result['schema'] != 'demiflow.host_write_result.v1'
+            or actual_result['operation_id'] != command['operation_id']
+            or actual_result['host_id'] != command['host_id']
+            or actual_result['root_identity'] != command['root_identity']
+            or type(actual_result['inode']) is not int or not 0 <= actual_result['inode'] < 2**63
+            or type(actual_result['size_bytes']) is not int or actual_result['size_bytes'] != 32
+            or actual_result['sha256'] != owner.challenge.digest):
+        raise DataflowError('FENCED', 'Host write result differs from its original challenge')
+    if owner.completed is not None:
+        if owner.completed != actual_result:
+            raise DataflowError('FENCED', 'Host write probe completion changed')
+        return owner.challenge
+    store._check_writer_open()
+    with store.file_slots(store.PUT_FILES), shared_access(store.root, store._lease_identity, require_protocol=True) as root:
+        lease, pending = _claim_probe_owner(store, command)
+        fd = None
+        try:
+            if lease.inode != owner.inode:
+                raise DataflowError('FENCED', 'Host write probe original driver inode changed')
+            fd = os.open(pending, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            held = os.fstat(fd)
+            raw = os.pread(fd, 33, 0)
+            visible = pending.lstat()
+            if (not stat.S_ISREG(held.st_mode) or held.st_nlink != 1 or held.st_size != 32
+                    or held.st_ino != actual_result['inode']
+                    or (visible.st_dev, visible.st_ino) != (held.st_dev, held.st_ino)
+                    or len(raw) != 32 or hashlib.sha256(raw).hexdigest() != owner.challenge.digest):
+                raise DataflowError('CORRUPT_ARTIFACT', 'Target write failed its original cross-host read')
+            os.close(fd)
+            fd = None
+            root.check()
+            _probe_deadline(deadline)
+            store._publish_staged(command['operation_id'], pending, owner.challenge)
+            lease.remove()
+            owner.completed = dict(actual_result, root_identity=list(actual_result['root_identity']))
+            return owner.challenge
+        finally:
+            if fd is not None:
+                os.close(fd)
+            lease.close()
+
+
 def inspect_chunk_staging_owner(action, *, store_id, reservation_id):
     """Observe the actual held writer in the original authenticated lock domain.
 
