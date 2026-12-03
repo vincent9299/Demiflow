@@ -1590,6 +1590,15 @@ class RunJournal:
             return self._control_document(db, 'runtime_sources', action_id=action_id,
                                           memory_admission=memory_admission)
 
+    def artifact_domain_proof(self, *, store_id, host_id, action_id=None,
+                              allocation_scope_id=None, max_bytes):
+        """Return one original bounded host fact, without granting physical IO."""
+        from .artifact_domains import read
+        with self._connection() as db:
+            db.execute('BEGIN')
+            return read(db, store_id=store_id, host_id=host_id, action_id=action_id,
+                        allocation_scope_id=allocation_scope_id, max_bytes=max_bytes)
+
     def record_request_sender(self, fence, binding, *, provider_uid=None):
         """Record one authenticated physical sender before its first share grant.
 

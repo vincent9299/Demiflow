@@ -69,6 +69,26 @@ def test_untyped_business_dictionary_is_not_a_material_root(tmp_path):
         store.close()
 
 
+def test_legacy_finite_carrier_uses_actual_record_frames_with_targets(tmp_path):
+    from dataclasses import replace
+    from demiflow.execution.contracts.record_codec import frame_parts
+    from demiflow.execution.storage.segments import FINITE_RECORDS_MEDIA
+    from test_runtime_v3_x import make_record
+    with store_fixture(tmp_path) as (run, store, _):
+        material = put(store, b'original finite material')
+        business = put(store, b'ordinary finite value')
+        row = replace(make_record({'business': asdict(business)}), material_refs=(material,))
+        _, parts = frame_parts(row, store._bounds, target='p0')
+        try:
+            root = store.put(parts, max_bytes=store._bounds.max_control_bytes,
+                             media_type=FINITE_RECORDS_MEDIA)
+        finally:
+            parts.close()
+        trace = _Trace(run.journal, store._bounds, typed_roots=True)
+        assert trace.walk(roots=(root,)) == {(ref.store_id, ref.digest) for ref in (root, material)}
+        store.close()
+
+
 def test_journal_state_audit_stays_opaque_until_original_prepared_role(tmp_path):
     from demiflow.execution.contracts import state_codec
     from demiflow.execution.storage.state_artifacts import StateArtifacts

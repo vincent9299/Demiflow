@@ -1722,10 +1722,10 @@ def require_gc_resource_cleanup(journal):
                 raise UnprovenGC('Original resource cleanup is not confirmed for every allocation')
 
 
-def gc_root_documents(journal, *, max_document_bytes):
+def gc_root_documents(journal, *, max_document_bytes, bounds):
     """Yield only original declared material/state roots with an explicit role."""
     from .gc_roots import documents
-    yield from documents(journal, max_document_bytes=max_document_bytes)
+    yield from documents(journal, max_document_bytes=max_document_bytes, bounds=bounds)
 
 
 def gc_owner_publications(journal, *, maximum):
