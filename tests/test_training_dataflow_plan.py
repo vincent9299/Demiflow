@@ -7,8 +7,9 @@ from demiflow.data.dataset import Dataset
 from demiflow.data.plan import LogicalPlan
 from demiflow.data.sources import ItemsSource, LanceSource
 from demiflow.data.training import PredictorSpec, TrainingRecipe
+from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction, CompileInputs
 from demiflow.execution.contracts.dataflow import (
-    ActionRequest, ArtifactRef, HostDescriptor, SourceSnapshot,
+    ArtifactRef, HostDescriptor, SourceSnapshot,
 )
 from demiflow.execution.contracts.dataflow_codec import decode_wire, encode_wire
 from demiflow.execution.contracts.dataflow_errors import DataflowError
@@ -45,9 +46,8 @@ def recipe(**kwargs):
 
 
 def capture(ds):
-    request = ActionRequest("run", ds._source, ds._plan, {}, None, (), "local",
-                            type("Action", (), {"action_id": "test"})())
-    return capture_graph(request, bounds=resolve_runtime_policy({}, {}, provider="local")[1])
+    request = CompileAction(kind='run', source=ds._source, plan=ds._plan, arguments={}, action_id='test')
+    return capture_graph(request, bounds=resolve_runtime_policy({}, {}, provider="local")[1], inputs=CompileInputs())
 
 
 def place(graph):

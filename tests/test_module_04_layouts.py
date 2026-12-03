@@ -5,8 +5,8 @@ from types import SimpleNamespace
 from demiflow.data.dataset import Dataset
 from demiflow.data.plan import LogicalPlan
 from demiflow.data.sources import ItemsSource
-from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileInputs
-from demiflow.execution.contracts.dataflow import ActionRequest, SourceSnapshot, thaw_json
+from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction, CompileInputs
+from demiflow.execution.contracts.dataflow import SourceSnapshot, thaw_json
 from demiflow.execution.sources.snapshots import _split
 from demiflow.planning.dataflow_compile import lower_action
 from demiflow.planning.dataflow_place import _fusible, _refine_source_partitions, _routing, partition_stages
@@ -15,8 +15,8 @@ from demiflow.planning.dataflow_policy import resolve_runtime_policy
 
 def compiled(dataset, **options):
     policy, bounds = resolve_runtime_policy(options, {}, provider='local')
-    request = ActionRequest('run', dataset._source, dataset._plan, {}, None, (), 'local',
-                            SimpleNamespace(action_id='m04-layout'))
+    request = CompileAction(kind='run', source=dataset._source, plan=dataset._plan,
+                            arguments={}, action_id='m04-layout')
     graph = lower_action(request, bounds=bounds, inputs=CompileInputs()).graph
     return graph, policy, bounds, partition_stages(graph, policy=policy, bounds=bounds)
 
