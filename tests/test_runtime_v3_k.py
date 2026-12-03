@@ -363,7 +363,7 @@ def services(**kw):
 
 
 def spec(kind, configuration=None, inputs=None, **kw):
-    cfg = {"occurrence_id": "occ-" + kind}
+    cfg = {"occurrence_id": rid("occ-" + kind)}
     cfg.update(configuration or {})
     values = dict(implementation_ref=None, state="none", effect="pure", resource_role="cpu",
                   profile=ResourceProfile(requests={"cpu_millis": 1000, "memory_bytes": 8 << 20}),
@@ -447,7 +447,7 @@ def test_k002():
     out = list(kdf.invoke_unary(s, rec({"v": 2}, record_id=rid("parent")),
                                 instance=lambda r: [{"i": i} for i in range(r["v"])], services=svc))
     assert rows_of(out) == [{"i": 0}, {"i": 1}]
-    assert out[0].record_id == kdf._hash_id([kdf.RECORD_DOMAIN, rid("parent"), "occ-FlatMapOp", 0])
+    assert out[0].record_id == kdf._hash_id([kdf.RECORD_DOMAIN, rid("parent"), s.configuration['occurrence_id'], 0])
 
     # flat_map amplification fails on the output budget, never truncates.
     s = spec("FlatMapOp", output_bound_bytes=10 ** 9)
@@ -843,7 +843,7 @@ def test_k018():
 # ---------------------------------------------------------------------------
 def test_k019():
     from demiflow.data.aggregate import Count
-    svc = services(programs={'occ-AggregateOp': program((Count(),), 'aggregate')})
+    svc = services(programs={rid('occ-AggregateOp'): program((Count(),), 'aggregate')})
     s = spec('AggregateOp', {'aggregate_names': ['count()']},
              inputs=[InputPort('main', 'finite_complete')])
     kernel = OperatorKernel(s, services=svc, partition_id='p0')

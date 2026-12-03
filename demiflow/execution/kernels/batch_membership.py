@@ -5,11 +5,13 @@ before invoking native effects, so a new attempt can replay the same boundary
 without repeating confirmed model requests or regrouping a published write.
 """
 import hashlib
-from demiflow.execution.contracts.dataflow_kinds import NATIVE_BATCH_SCHEMA as SCHEMA
+from demiflow.execution.contracts.dataflow_kinds import (
+    NATIVE_BATCH_SCHEMA as SCHEMA, native_batch_operation_id, validate_native_batch_membership,
+)
 from demiflow.execution.contracts.dataflow import NativeJournalCommand
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
-from demiflow.execution.contracts.recovery_contract import document, identity
+from demiflow.execution.contracts.recovery_contract import document
 
 
 def member(record, bounds):
@@ -66,17 +68,22 @@ class NativeBatchMembership:
     def _request(self,ordinal,members=None):
         self._check_request(ordinal)
         services=self.services
-        request={'schema':SCHEMA,'partition':self.partition,'ordinal':ordinal,'members':members}
+        request={'schema':SCHEMA,'work_id':self._work_binding[0].work_id,
+                 'partition':self.partition,'ordinal':ordinal,'members':members}
+        validate_native_batch_membership(request, bounds=services.bounds)
+        op=native_batch_operation_id(action_id=services.assignment.action_id,
+            node_id=self.node,work_id=request['work_id'],partition=self.partition,ordinal=ordinal,
+            operation='read' if members is None else 'bind')
         raw=document(request,services.bounds.max_control_bytes)
         ref=services.store.put(iter([raw]),max_bytes=len(raw),media_type='application/json')
-        op=identity([SCHEMA,services.assignment.action_id,self.node,self.partition,ordinal,
-                     'read' if members is None else 'bind'])
         reply=services.journal.native_request(NativeJournalCommand(op,'batch_membership',
             services.assignment.action_id,self.node,hashlib.sha256(raw).hexdigest(),ref,None,None,{}))
         if reply.operation_id!=op or reply.value_ref is not None:
             raise DataflowError('INTERNAL_PROTOCOL','Batch membership returned an unrelated fact')
         from demiflow.execution.contracts.dataflow import thaw_json
-        return thaw_json(reply.value)
+        value=thaw_json(reply.value)
+        validate_native_batch_membership({**request, 'members':value}, bounds=services.bounds)
+        return value
 
     def expected(self,ordinal):
         self._check_request(ordinal)
@@ -90,3 +97,4 @@ class NativeBatchMembership:
         bound=self._request(ordinal,value)
         if bound!=value:
             raise DataflowError('INCOMPATIBLE_HISTORY','Native batch membership differs')
+        self._cached=(ordinal,bound)

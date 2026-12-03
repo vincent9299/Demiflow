@@ -284,9 +284,6 @@ def test_partial_shared_member_keeps_other_member_and_original_resource_owner(mo
     actor, resources = Actor(), Resources()
     kernel = kernel_for(actor)
     occurrence = kernel._occurrence
-    from test_chunk_contract import work as original_work
-    kernel._services.work = original_work()
-    kernel._services.assignment_epoch = 3
     shared = SharedActor({'members': (occurrence, 'other'), 'owner': occurrence, 'state_owner': occurrence}, actor)
     other = shared.acquire('other', actor, kernel._services, timeout=None, await_calls=True, lifecycle=None)
     other.start()

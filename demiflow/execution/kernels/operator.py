@@ -91,7 +91,7 @@ def _fixed_batch_image_template():
     # is encoded by this passive query. Empty batch framing is counted here;
     # each Record fragment and its separator is added below.
     image = dict(schema_version=IMAGE_VERSION, kind=text, occurrence_id=text,
-        partition_id=text, config_digest='f' * 64, state=None, ports={}, batch=[],
+        partition_id=text, config_digest='f' * 64, native_work_id='f' * 64, state=None, ports={}, batch=[],
         batch_ordinal=maximum, batch_remaining_ms=None, groups={}, group_base={},
         timer_deadline=None, output_cursor=maximum, call_ordinal=maximum,
         worker_states=None, worker_calls=None, call_slots=[0], inflight_calls=[], aggregate_state=None)
@@ -1055,6 +1055,7 @@ class OperatorKernel:
                 or getattr(finite_services, 'assignment_epoch', None) != getattr(services, 'assignment_epoch', None)):
             raise _err('FENCED', 'Finite services differ from the kernel original work binding')
         self._spec = spec
+        self._work_binding = (work, getattr(services, 'assignment_epoch', None))
         from demiflow.execution.operator_bindings.work import resolve_operator_adapter
         self._adapter = resolve_operator_adapter(spec)
         self._instance_pool = instance_pool
@@ -1321,12 +1322,21 @@ class OperatorKernel:
                 binding['adapter_id'], binding['version'], slot)
 
     def _install_instance(self, slot, instance):
-        instance.native_scope = (self._occurrence, self._partition_id) + ((slot,) if self._worker_scope else ())
+        instance.native_scope = self._native_scope(slot)
         if self._task_rows and self._shared_actor is None and not self._worker_scope:
             instance.native_call_ordinal = self._task_call_ordinal
         self._instances[slot] = instance
         if slot == 0:
             self._instance = instance
+
+    def _native_scope(self, slot):
+        from demiflow.execution.contracts.dataflow_kinds import native_work_scope
+        work, epoch = self._work_binding
+        if (type(epoch) is not int or not 0 < epoch <= CONTROL_INT_MAX
+                or self._services.work != work or self._services.assignment_epoch != epoch):
+            raise _err('FENCED', 'Native invocation lost its original work binding')
+        return native_work_scope(self._occurrence, self._partition_id, work.work_id,
+                                 slot=slot if self._worker_scope else None)
 
     def _detach_slot(self, instance, *, deadline):
         from functools import partial
@@ -1487,6 +1497,8 @@ class OperatorKernel:
         instance = self._slot_instance(slot)
         ordinal = instance.native_call_ordinal
         following = _next_control_count(ordinal, 'call ordinal')
+        if instance.native_scope != self._native_scope(slot):
+            raise _err('FENCED', 'Native instance scope differs from its original work')
         result = _hash_id(['dataflow-call-v3', *instance.native_scope, ordinal])
         instance.native_call_ordinal = following
         return result, ordinal
@@ -2254,6 +2266,7 @@ class OperatorKernel:
         if _pure_image_spec(self._spec) and drained:
             image = {'schema_version': PURE_IMAGE_VERSION, 'kind': self._spec.kind,
                 'occurrence_id': self._occurrence, 'partition_id': self._partition_id,
+                'native_work_id': self._work_binding[0].work_id,
                 'config_digest': _hash_id([_canonical(self._spec.configuration)]),
                 'output_cursor': self._emitted, 'batch_ordinal': self._batch_ordinal,
                 'call_ordinal': self._instance.native_call_ordinal if isinstance(self._instance, AsyncInstance) else self._task_call_ordinal}
@@ -2296,6 +2309,7 @@ class OperatorKernel:
             "kind": self._spec.kind,
             "occurrence_id": self._occurrence,
             "partition_id": self._partition_id,
+            "native_work_id": self._work_binding[0].work_id,
             "config_digest": _hash_id([_canonical(self._spec.configuration)]),
             "state": None if completed_task else (worker_states[0] if worker_states else self._snapshot_state()),
             "ports": {name: port._capture_image() for name, port in self._ports.items()},
@@ -2449,6 +2463,8 @@ class OperatorKernel:
         if image.get('schema_version') == PURE_IMAGE_VERSION:
             expected = {'schema_version', 'kind', 'occurrence_id', 'partition_id', 'config_digest',
                         'output_cursor', 'batch_ordinal', 'call_ordinal'} | ({'task'} if self._task_rows else set())
+            if 'native_work_id' in image:
+                expected.add('native_work_id')
             if (not _pure_image_spec(self._spec) or set(image) != expected
                     or any(type(image[name]) is not int or not 0 <= image[name] < 2**63
                            for name in ('output_cursor', 'batch_ordinal', 'call_ordinal'))):
@@ -2508,6 +2524,13 @@ class OperatorKernel:
     def _validate_image_containers(self, image):
         """Validate kernel-owned containers before publishing any restored state."""
         self._validate_image_positions(image)
+        work_id = image.get('native_work_id')
+        if work_id is None:
+            if self._adapter.requires_instance or self._batch_membership is not None:
+                raise _err('INCOMPATIBLE_HISTORY',
+                    'Original kernel image lacks stable native work identity; start a new run')
+        elif work_id != self._work_binding[0].work_id:
+            raise _err('INCOMPATIBLE_HISTORY', 'Kernel native work differs from its authenticated contribution')
         required = {'state', 'ports', 'batch', 'groups', 'group_base', 'timer_deadline'}
         if (not required <= set(image) or type(image['ports']) is not dict
                 or set(image['ports']) != set(self._ports)
@@ -2527,6 +2550,14 @@ class OperatorKernel:
             raise _err('INCOMPATIBLE_HISTORY', 'Pending calls lack their original invocation ordinal')
         if any(type(item['ordinal']) is not int or not 0 <= item['ordinal'] <= CONTROL_INT_MAX for item in pending):
             raise _err('CORRUPT_ARTIFACT', 'Invalid original invocation ordinal')
+        for item in pending:
+            slot = item.get('slot')
+            if type(slot) is not int or not 0 <= slot < self._concurrency:
+                raise _err('CORRUPT_ARTIFACT', 'Invalid original invocation slot')
+            ceiling = image['worker_calls'][slot] if self._worker_scope else image['call_ordinal']
+            if (item['ordinal'] >= ceiling or item.get('scope') !=
+                    _hash_id(['dataflow-call-v3', *self._native_scope(slot), item['ordinal']])):
+                raise _err('INCOMPATIBLE_HISTORY', 'Pending native invocation lost its original work or ordinal')
         if image.get('aggregate_state') is not None:
             raise _err('INCOMPATIBLE_HISTORY', 'Retired partial aggregate state cannot resume computation')
         if self._worker_scope:
