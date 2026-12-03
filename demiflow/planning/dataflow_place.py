@@ -617,6 +617,15 @@ def _prove_host_groups(ordered_components, *, hosts, source_domains, transport_g
                 for host in hosts}
         demands = []
         for stage in group:
+            requests = stage.profile.requests
+            unproved = {name for name, value in requests.items()
+                        if name not in {'cpu_millis', 'memory_bytes', 'accelerators'} and value}
+            if unproved or any(device['type'] != 'gpu' for device in requests.get('accelerators', ())):
+                # HostDescriptor currently proves these three capacity units.
+                # Preserve every other declared demand, but never treat its
+                # absence from this capacity model as a zero-cost allocation.
+                raise _error('RESOURCE_INFEASIBLE', 'Declared resource has no original host capacity proof',
+                             stage_id=stage.stage_id)
             required_domains = {source_domains[occ] for occ in stage.occurrences if occ in source_domains}
             # A sealed same_host_shared edge may only run where the actual
             # 08 probe proved host-local shared memory; B rechecks the pair.
