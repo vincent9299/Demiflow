@@ -107,12 +107,14 @@ def checkpoint_storage_bound(graph, stages, *, bounds, exchanges=(), residency=N
         # publication follows those savers, but using their sum is safe for
         # both phases and includes atomic RecoveryImage/native-carrier copies.
         staging = len(members) * staging_growth_step(bounds.max_spill_bytes)
-        # Prefix completions already own their durable bodies. Adoption only
-        # writes the original bind_completion_channels wrappers, whose total
-        # per work is enforced by one shared metadata limit, plus a staging
-        # extent while that synchronous original writer is active.
+        # Prefix completions already own their durable bodies. Adoption writes
+        # both the cut-bound channel wrappers and the local v4 wrapper of the
+        # original natural boundary. The two writers enforce separate limits;
+        # their simultaneous durable bytes must both fit the same original P.
         prefix = [stage for stage in stages if stage.stage_id not in works]
-        completion_wrappers = sum(len(stage.partitions) for stage in prefix) * min(bounds.max_control_bytes, bounds.max_state_bytes)
+        channel_wrapper = min(bounds.max_control_bytes, bounds.max_state_bytes)
+        local_wrapper = min(channel_wrapper, MAX_DOCUMENT_BYTES)
+        completion_wrappers = sum(len(stage.partitions) for stage in prefix) * (channel_wrapper + local_wrapper)
         if prefix:
             staging += staging_growth_step(bounds.max_spill_bytes)
         total = (states + local + channels + gaps + publication + completion_wrappers
