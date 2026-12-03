@@ -1156,6 +1156,7 @@ def test_native_whole_v2_completion_uses_original_p_ack_and_recovery(tmp_path, s
             sink = make_adapter(service._action, physical, store)
             image = c.commit(cut.cut_id, sinks={SINK_ID: sink})
             assert image.schema == 'demiflow.dataflow_recovery_image.v7'
+            assert c.confirmed_source_window_usage(image) == ()  # This sealed work has no source splits.
             assert service._journal.execution_commit(image.commit_id)['status'] == 'acked'
             if register:
                 assert service._journal.source_binding(registered.capture_id) is None
@@ -1168,6 +1169,8 @@ def test_native_whole_v2_completion_uses_original_p_ack_and_recovery(tmp_path, s
                 completed_work={}, chunk_frontiers={}, handoff_completions={}, checkpoint_storage_bytes=storage_bytes)
             final_image = c.commit(final.cut_id, sinks={SINK_ID: sink})
             assert final_image.contributions == image.contributions
+            with pytest.raises(DataflowError, match='exact latest verified ACK'):
+                c.confirmed_source_window_usage(image)
             assert c.recover(sinks={SINK_ID: sink}) == final_image
         finally:
             c.close()
@@ -1350,3 +1353,82 @@ def test_active_finite_candidate_proves_actual_saved_seal_without_natural_comple
         with pytest.raises(DataflowError, match='frontier|EOI'):
             c._prove_local_candidate(pending)
         assert contribution.operator_states == original
+
+
+def _source_usage_capture_case():
+    from demiflow.execution.contracts.dataflow import WorkerEvent
+    from demiflow.execution.contracts.execution_shares import (
+        SourceWindowGrant, SourceWindowUsage, encode_source_window_usage)
+    from demiflow.execution.contracts.recovery_contract import identity
+    c, pending, old, _, source, before, admit, _, _, _ = _dynamic_chunk_capture_case()
+    admit(old, before)
+    registered = admit(source, before)
+    usage = (SourceWindowUsage(SourceWindowGrant('2', 4, 1024), 2, 512),
+             SourceWindowUsage(SourceWindowGrant('10', 4, 1024), 1, 256))
+    event = WorkerEvent('demiflow.dataflow_event.v7', 'checkpoint_captured', identity('source-captured'),
+        'run', 1, 'fence', 'allocation', 'boot', 0, 'scope', 1, None,
+        dict(cut_id=pending.request.cut_id, capture_id=registered.capture_id,
+             boundary_digest='a' * 64, output_frontier=dict(work_id=source.work_id, outputs=[]),
+             source_window_usage=encode_source_window_usage(usage, bounds=c._physical.bounds)), source.work_id, 3)
+    return c, pending, source, usage, event
+
+
+def test_source_stop_use_requires_original_capture_and_never_supplies_an_ack():
+    from demiflow.execution.contracts.dataflow import thaw_json
+    c, pending, work, usage, event = _source_usage_capture_case()
+    with pytest.raises(DataflowError, match='frozen stop-use fact'):
+        c.sealed_source_window_usage(pending.request.cut_id)
+    with pytest.raises(DataflowError, match='registered original owner'):
+        c.observe_captured(replace(event, assignment_epoch=4, payload=thaw_json(event.payload)))
+    assert c.observe_captured(event)['source_window_usage'] == usage
+    assert c.observe_captured(event)['source_window_usage'] == usage
+    expected_owner = ('run', 1, 'fence', 'action-1', 'allocation', 'boot', work.work_id, 3)
+    assert c.sealed_source_window_usage(pending.request.cut_id) == tuple((expected_owner, value) for value in usage)
+    assert not pending.contributions  # Original event has not proved a saved body.
+    with pytest.raises(DataflowError, match='exact latest verified ACK'):
+        c.confirmed_source_window_usage(pending.request)
+    changed = thaw_json(event.payload)
+    changed['source_window_usage'][0]['consumed_rows'] = 1
+    with pytest.raises(DataflowError, match='changed its fixed event'):
+        c.observe_captured(replace(event, payload=changed))
+
+
+def test_old_capture_has_unknown_source_usage_and_cannot_seal_a_new_grant():
+    from demiflow.execution.contracts.dataflow import thaw_json
+    c, pending, _, _, event = _source_usage_capture_case()
+    payload = thaw_json(event.payload)
+    del payload['source_window_usage']
+    c.observe_captured(replace(event, schema='demiflow.dataflow_event.v4', payload=payload))
+    with pytest.raises(DataflowError, match='INCOMPATIBLE_HISTORY'):
+        c.sealed_source_window_usage(pending.request.cut_id)
+
+
+@pytest.mark.parametrize('fault', [None, 'old', 'wrong_split', 'no_saved_boundary'])
+def test_source_usage_reader_checks_actual_frontier_bytes_and_original_membership(tmp_path, fault):
+    from types import SimpleNamespace as NS
+    from test_worker_frontier_materials import frontier
+    from demiflow.execution.contracts.execution_shares import encode_source_window_usage
+    from demiflow.execution.contracts.recovery_contract import identity, document
+    c, _, work, usage, _ = _source_usage_capture_case()
+    value = frontier()
+    value.update(splits=list(work.source_split_ids), metrics={'node': {'rows_output': 1}})
+    if fault == 'old':
+        value['schema'] = 'demiflow.worker-frontier.v6'
+    else:
+        value.update(schema='demiflow.worker-frontier.v7',
+                     source_window_usage=encode_source_window_usage(usage, bounds=c._physical.bounds))
+    if fault == 'wrong_split':
+        value['splits'] = ['foreign-split']
+    with store_fixture(tmp_path) as (_, store, _):
+        c._store = store
+        raw = document(value, c._physical.bounds.max_state_bytes)
+        ref = store.put(iter((raw,)), max_bytes=len(raw), media_type='application/json')
+        # This unit exercises only the bounded material reader. Candidate-wide
+        # local-boundary authentication is covered by the native saved tests.
+        contribution = NS(completion_ref=None, local_boundary_ref=None if fault == 'no_saved_boundary' else ref,
+                          operator_states={identity(['worker-frontier', work.partition_id]): ref})
+        if fault is None:
+            assert c._material_source_window_usage(work, contribution, ('run', 1, 'fence')) == usage
+        else:
+            with pytest.raises(DataflowError, match='INCOMPATIBLE_HISTORY|original work splits'):
+                c._material_source_window_usage(work, contribution, ('run', 1, 'fence'))
