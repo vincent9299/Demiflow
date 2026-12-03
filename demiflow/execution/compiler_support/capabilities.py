@@ -4,14 +4,24 @@ from __future__ import annotations
 VERSION = "demiflow_execution_capabilities_v1"
 
 
-def closed_range_record_bounds(*, bounds, policy):
-    """Reuse the Worker owner's original no-material Record/codec grammar."""
+def closed_range_record_bounds(snapshot, *, bounds, policy):
+    """Compose the original source payload and Worker Record/codec proofs."""
+    from dataclasses import replace
+    from demiflow.execution.sources.chunk_metadata import source_inline_payload_bound
+    from demiflow.execution.kernels.operator import finite_spool_record_bound
     from demiflow.execution.worker.checkpoint_budget import _closed_row_sizes
-    frame, body, codec, _ = _closed_row_sizes(bounds=bounds, policy=policy,
-                                             block_partition=False, material_refs=0)
-    # The complete state_codec fragment is independently capped by the actual
-    # batch window. Material memory includes codec coexistence, not just bytes.
-    return max(frame, bounds.max_batch_bytes), body + codec
+    payload = source_inline_payload_bound(snapshot, bounds=bounds)
+    if payload is None:
+        return None
+    # This restricts the same closed grammar by a hard original source fact.
+    # Runtime bounds and selected grants stay unchanged; metadata is not
+    # reduced to the source payload. The Worker owner retains its full bound.
+    _, body, codec, _ = _closed_row_sizes(bounds=replace(bounds, max_row_bytes=payload),
+        policy=policy, block_partition=False, material_refs=0)
+    record = finite_spool_record_bound(bounds=bounds, policy=policy, payload_bytes=payload)
+    if record > bounds.max_batch_bytes:
+        return None
+    return record, body + codec, payload
 
 
 def whole_source_wave_widths(stages, snapshots):
@@ -20,6 +30,13 @@ def whole_source_wave_widths(stages, snapshots):
         return {}
     from demiflow.execution.scheduler.residency import whole_source_wave_widths as query
     return query(tuple(stages), tuple(snapshots))
+
+
+def finite_input_residency(spec, *, input_bounds, bounds, memory_bytes, policy):
+    """Read the original finite kernel's retention and finish-work proof."""
+    from demiflow.execution.operator_bindings.operator_residency import finite_input_residency as query
+    return query(spec, input_bounds=input_bounds, bounds=bounds,
+                 memory_bytes=memory_bytes, policy=policy)
 
 
 def checkpoint_storage_requirement(graph, stages, *, bounds, exchanges=(), residency=None,

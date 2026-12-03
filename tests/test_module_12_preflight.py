@@ -167,3 +167,32 @@ def test_batch_first_dispatch_uses_original_sealed_predecessor_shape(tmp_path):
         sink.declaration['previous_scope'][1] = 'c' * 64
         with pytest.raises(DataflowError, match='sealed scope'):
             sink.prepare((), context)
+
+
+@pytest.mark.parametrize('version', ['v5', 'v7'])
+@pytest.mark.parametrize('fault', [None, 'stale', 'different-owner'])
+def test_completed_batch_versions_keep_original_checkpoint_authority(version, fault):
+    """Strict provider seam: version acceptance alone must not authorize replay."""
+    from demiflow.execution.outputs.write_batches import GraphWriteBatches
+    from demiflow.execution.contracts.dataflow_codec import compute_participant_id, compute_whole_work_id
+    class OriginalReaderReached(Exception):
+        pass
+    stage = SimpleNamespace(stage_id='stage', partitions=('partition',))
+    work = compute_whole_work_id('action', 0, stage.stage_id, 'partition')
+    participant = compute_participant_id(stage.stage_id, 'partition')
+    ref = ArtifactRef('a' * 64, 1, 'store', 'a' * 64, 'application/x-demiflow-work-completion-v1')
+    image = SimpleNamespace(schema='demiflow.dataflow_recovery_image.' + version,
+        cut=SimpleNamespace(final=False), completed_work={work: ref},
+        contributions=(SimpleNamespace(participant_id=participant, work_id=work if fault != 'different-owner' else 'other',
+                                       completion_ref=ref),))
+    def original_reader(received, received_stage):
+        assert received is image and received_stage is stage
+        raise OriginalReaderReached()
+    owner = GraphWriteBatches.__new__(GraphWriteBatches)
+    owner.action = SimpleNamespace(action_id='action', replaying=True)
+    owner.stage, owner.node = stage, SimpleNamespace(occurrence_id='writer')
+    owner.service = SimpleNamespace(execution=SimpleNamespace(_physical=SimpleNamespace(plan_revision=0),
+        _checkpoint=SimpleNamespace(is_latest_image=lambda value: value is image and fault != 'stale')),
+        writer_completion=original_reader)
+    with pytest.raises(OriginalReaderReached if fault is None else DataflowError):
+        owner.verify_recovery(image)
