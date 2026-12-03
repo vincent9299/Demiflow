@@ -152,6 +152,86 @@ def _closed_row_sizes(*, bounds, policy, block_partition=False, finite_target=No
     return frame, body, codec, layout_bound
 
 
+def _native_source_formats(graph, *, sources, splits, bounds):
+    """Ask the source owner about every original non-inline source split."""
+    from demiflow.execution.sources.chunk_metadata import (
+        source_native_layout_bound, source_chunk_metadata_bounds,
+        source_control_memory_bound,
+    )
+    snapshots = {source.source_id: source for source in sources}
+    if len(snapshots) != len(sources):
+        return None
+    facts = {}
+    for node in graph.nodes:
+        if node.kind != 'source' or node.kernel.kind in {'range', 'items', 'materialized'}:
+            continue
+        source = snapshots.get(node.occurrence_id)
+        members = [split for split in splits if split.source_id == node.occurrence_id]
+        if source is None or not members:
+            return None
+        for split in members:
+            layout = source_native_layout_bound(source, split, bounds=bounds)
+            metadata = source_chunk_metadata_bounds(source, split, bounds=bounds)
+            control = source_control_memory_bound(source, split, bounds=bounds)
+            if layout is None or metadata is None or control is None or split.split_id in facts:
+                return None
+            facts[split.split_id] = (layout, metadata, control)
+    return facts
+
+
+def checkpoint_row_format_bound(graph, *, exchanges, sources, splits, policy, bounds):
+    """Compose one complete source/scalar row's capture and reliable formats.
+
+    Return frame bytes, retained body bytes, codec workspace and native layout
+    ceilings, or None when the original sealed source has no closed proof.
+    Each selected native row conservatively owns its complete parent and
+    layout. Current reader/decoder state coexists with saved and restored
+    frames; logical row bytes never stand in for the parent allocation.
+    This passive query opens no source and grants no material capacity.
+    """
+    from demiflow.execution.contracts.buffer_layout import FrozenRowLayoutBound
+    from demiflow.execution.contracts.record_codec import (
+        frame_storage_bound, json_metadata_memory_bound, frozen_payload_memory_bound,
+    )
+    facts = _native_source_formats(graph, sources=sources, splits=splits, bounds=bounds)
+    if facts is None:
+        return None
+    options = _row_shape_options(graph, exchanges)
+    frame, body, codec, layout = _closed_row_sizes(bounds=bounds, policy=policy, **options)
+    scalar = _closed_record_metadata(policy=policy, block_partition=options['block_partition'],
+                                    material_refs=options['material_refs'])
+    scalar_bytes = len(document(scalar, bounds.max_control_bytes))
+    outer = dict(record_id='f' * 64, sequence=2**63 - 1)
+    if options['finite_target'] is not None:
+        outer['target'] = options['finite_target']
+    outer_bytes = len(document(outer, bounds.max_control_bytes))
+    decoded, tree = frozen_payload_memory_bound(bounds.max_row_bytes)
+    for native, (_, source_metadata), _ in facts.values():
+        # Source provenance survives scalar adapters; their added task/block
+        # sidecars coexist. The original codec enforces the control ceiling.
+        metadata_wire = min(bounds.max_control_bytes, source_metadata + scalar_bytes)
+        metadata_memory = json_metadata_memory_bound(metadata_wire)
+        source_frame = frame_storage_bound(1, bounds.max_row_bytes, bounds=bounds,
+            metadata_bytes=metadata_wire, outer_metadata_bytes=outer_bytes)
+        source_layout = FrozenRowLayoutBound(
+            min(bounds.max_control_bytes, native.encoded_bytes + metadata_wire),
+            native.metadata_bytes + metadata_memory, native.backing_bytes)
+        frame = max(frame, source_frame)
+        body = max(body, decoded + metadata_memory + 256,
+            native.backing_bytes + source_layout.metadata_bytes + 3 * source_layout.encoded_bytes + 512)
+        # Original current reader and one decoder/layout construction may
+        # overlap the capture's held parents. A reliable frame additionally
+        # owns the typed decoded row and its encoding tree until save returns.
+        codec = max(codec, 2 * (native.backing_bytes + native.metadata_bytes)
+            + 3 * metadata_memory + decoded + tree + 3 * source_frame + 1024)
+        layout = FrozenRowLayoutBound(max(layout.encoded_bytes, source_layout.encoded_bytes),
+            max(layout.metadata_bytes, source_layout.metadata_bytes),
+            max(layout.backing_bytes, source_layout.backing_bytes))
+    if max(frame, body, codec, layout.encoded_bytes, layout.metadata_bytes, layout.backing_bytes) >= 2**63:
+        return None
+    return frame, body, codec, layout
+
+
 def _capture_stage_ids(graph, stages, exchanges):
     """Static local-capable suffix; this does not certify a live finite seal.
 
@@ -345,7 +425,7 @@ def _finite_entry_counts(graph, *, bounds):
     return inputs
 
 
-def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds, chunk_policy=None):
+def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds, chunk_policy=None, sources=()):
     """Derive the same hard window from sealed facts for planning and execution.
 
     Every row entry includes its complete bounded generator and fused output
@@ -377,6 +457,9 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
         return None
     dynamic = pending_capture_limits(graph, stages, bounds) if chunk_policy is None else None
     finite_counts = _finite_entry_counts(graph, bounds=bounds) if dynamic is not None else {}
+    native_sources = _native_source_formats(graph, sources=sources, splits=splits, bounds=bounds)
+    if native_sources is None:
+        return None
     nodes = {node.occurrence_id: node for node in graph.nodes}
     chunk_units = (None if chunk_policy is None else
                    _chunk_stage_admission_units(graph, stages, chunk_policy, bounds))
@@ -393,7 +476,8 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
             if spec.kind == 'materialized':
                 if type(material_bound) is not int or material_bound not in (0, MAX_RECORD_MATERIAL_REFS):
                     return None
-            elif spec.kind not in {'range', 'items'}:
+            elif spec.kind not in {'range', 'items'} and not any(
+                    split.source_id == node.occurrence_id and split.split_id in native_sources for split in splits):
                 return None
         elif node.kind == 'terminal':
             if spec.kind not in {'take', 'take_all', 'count', 'materialize', 'iter_rows', 'iter_batches', 'run'}:
@@ -424,7 +508,8 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
               or spec.configuration.get('batch_size') not in (None, 1) and not pure_fixed_batch_image(spec)
               or any(port.requirement != 'incremental' for port in spec.inputs)):
             return None
-    if any(any(type(v) is not int or not 0 <= v < 2**63 for v in split.locator.values()) for split in splits):
+    if any(split.split_id not in native_sources and any(
+            type(v) is not int or not 0 <= v < 2**63 for v in split.locator.values()) for split in splits):
         return None
     ex = {item.edge_id: item for item in exchanges}
     cross = {edge.edge_id: edge for edge in graph.edges
@@ -521,8 +606,11 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
         entries[stage.stage_id] = MappingProxyType(values)
         units[stage.stage_id], descriptors[stage.stage_id] = size, size * per_entry
     try:
-        frame, body, _, layout = _closed_row_sizes(bounds=bounds, policy=policy,
-            **_row_shape_options(graph, exchanges))
+        row_format = checkpoint_row_format_bound(graph, exchanges=exchanges, sources=sources,
+            splits=splits, policy=policy, bounds=bounds)
+        if row_format is None:
+            return None
+        frame, body, _, layout = row_format
     except (ValueError, OverflowError, RecoveryContractError):
         return None
     result = {}
@@ -581,11 +669,14 @@ def checkpoint_work_windows(graph, stages, *, exchanges, splits, policy, bounds,
     return MappingProxyType(result)
 
 
-def checkpoint_kernel_image_bounds(graph, stage, *, exchanges, policy, bounds, stages=None):
+def checkpoint_kernel_image_bounds(graph, stage, *, exchanges, policy, bounds, stages=None, sources=(), splits=()):
     """Combine 10's original image format with the proved closed Record layout."""
     from demiflow.execution.kernels.operator import kernel_image_bound
-    frame, _, _, _ = _closed_row_sizes(bounds=bounds, policy=policy,
-        **_row_shape_options(graph, exchanges))
+    row_format = checkpoint_row_format_bound(graph, exchanges=exchanges, sources=sources,
+        splits=splits, policy=policy, bounds=bounds)
+    if row_format is None:
+        raise RecoveryContractError('Original source has no closed checkpoint row format')
+    frame, _, _, _ = row_format
     # state_codec's Record fragment and record_frames both escape the same
     # document once. The frame's named record_id/sequence envelope is larger
     # than the fragment's positional record tag/id/sequence envelope.
@@ -599,14 +690,17 @@ def checkpoint_kernel_image_bounds(graph, stage, *, exchanges, policy, bounds, s
             for occ in stage.occurrences if nodes[occ].kind not in {'source', 'terminal'}}
 
 
-def checkpoint_kernel_capture_workspace(graph, stage, *, exchanges, policy, bounds, stages=None):
+def checkpoint_kernel_capture_workspace(graph, stage, *, exchanges, policy, bounds, stages=None, sources=(), splits=()):
     """The largest sequential original image encoding, beside all retained images."""
     from demiflow.execution.kernels.operator import kernel_capture_workspace_bound
     dynamic = pending_capture_limits(graph, stages or (stage,), bounds)
     if dynamic is not None:
         return dynamic['codec']
-    frame, body, codec, _ = _closed_row_sizes(bounds=bounds, policy=policy,
-        **_row_shape_options(graph, exchanges))
+    row_format = checkpoint_row_format_bound(graph, exchanges=exchanges, sources=sources,
+        splits=splits, policy=policy, bounds=bounds)
+    if row_format is None:
+        raise RecoveryContractError('Original source has no closed checkpoint row format')
+    frame, body, codec, _ = row_format
     nodes = {node.occurrence_id: node for node in graph.nodes}
     return max((kernel_capture_workspace_bound(nodes[occ].kernel, bounds=bounds,
         buffered_record_bytes=frame, buffered_record_memory_bytes=body + codec)
@@ -691,7 +785,7 @@ class WorkSnapshotBound:
     memory: CheckpointMemory
 
 
-def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds, chunk_policy=None):
+def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds, chunk_policy=None, sources=()):
     """Compose original owner formats for the enforced scalar work windows.
 
     Unknown whole-call/image/material shapes return no proof. Every descriptor
@@ -709,7 +803,7 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds, ch
     from demiflow.execution.exchange.gap_capture import checkpoint_gap_template
     from demiflow.execution.storage.block_capture import forest_seal_storage_bound
     windows = checkpoint_work_windows(graph, stages, exchanges=exchanges,
-        splits=splits, policy=policy, bounds=bounds, chunk_policy=chunk_policy)
+        splits=splits, policy=policy, bounds=bounds, chunk_policy=chunk_policy, sources=sources)
     if windows is None:
         return None
     nodes = {node.occurrence_id: node for node in graph.nodes}
@@ -719,8 +813,12 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds, ch
     maximum = 2**63 - 1
     reference = dict(store_id=policy.store_id, key='f' * 64, digest='f' * 64,
         size_bytes=maximum, media_type='\U0010ffff' * 256)
-    frame, _, codec, _ = _closed_row_sizes(bounds=bounds, policy=policy,
-        **_row_shape_options(graph, exchanges))
+    row_format = checkpoint_row_format_bound(graph, exchanges=exchanges, sources=sources,
+        splits=splits, policy=policy, bounds=bounds)
+    native_sources = _native_source_formats(graph, sources=sources, splits=splits, bounds=bounds)
+    if row_format is None or native_sources is None:
+        return None
+    frame, _, codec, _ = row_format
     members = {}
     for stage in stages:
         if stage.stage_id not in windows:
@@ -731,14 +829,14 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds, ch
             kernels = [node for node in local_nodes if node.kind not in {'source', 'terminal'}]
             state_ids = [node.occurrence_id for node in kernels]
             images = sum(checkpoint_kernel_image_bounds(graph, stage, exchanges=exchanges,
-                policy=policy, bounds=bounds, stages=stages).values())
+                policy=policy, bounds=bounds, stages=stages, sources=sources, splits=splits).values())
             packed = images + len(kernels) * (_HEADER_BYTES + len(_MAGIC) + 3)
             incoming = [edge for edge in cross.values() if owners[edge.consumer] == stage.stage_id]
             outgoing = [edge for edge in cross.values() if owners[edge.producer] == stage.stage_id]
             inputs, pending, gaps, channels = [], [], [], []
             finite_reads = {}
             prefix = dict(inputs=[], outputs=[], output_positions=[])
-            source_bytes = 0
+            source_bytes = source_cursor_wire = source_cursor_memory = 0
             for node in local_nodes:
                 if node.kind != 'source':
                     continue
@@ -746,7 +844,18 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds, ch
                     value for value in splits if value.source_id == node.occurrence_id)
                     if stage.partitions[index % len(stage.partitions)] == partition]
                 for split in assigned_splits:
-                    offset = {'next' if node.kernel.kind == 'range' else 'index': maximum}
+                    native = native_sources.get(split.split_id)
+                    if native is None:
+                        offset = {'next' if node.kernel.kind == 'range' else 'index': maximum}
+                    else:
+                        # The source owner bounds its complete cursor grammar.
+                        # This shell contributes only common fields; add the
+                        # complete original wire/tree maxima below, not a
+                        # guessed native offset schema.
+                        offset = {}
+                        source_cursor_wire += native[1][0]
+                        source_cursor_memory += native[2]
+                        source_bytes += native[2]
                     cursor = dict(split_id='f' * 64, offset=offset, next_sequence=maximum,
                                   end_of_input=False, lease_ref=None, pending_refs=[])
                     inputs.append(dict(input_id='f' * 64,
@@ -869,7 +978,10 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds, ch
                                    for channel in channels)
             except (ValueError, OverflowError, RecoveryContractError):
                 return None
-            local_memory = _frozen_size(local)
+            local_wire += source_cursor_wire
+            if local_wire > min(bounds.max_state_bytes, bounds.max_control_bytes):
+                return None
+            local_memory = _frozen_size(local) + source_cursor_memory
             channel_memory = metadata_bytes(channels)
             dynamic = window.capture_limits
             forest = dynamic['forest'] if dynamic is not None else bounds.max_state_bytes
@@ -883,7 +995,7 @@ def work_snapshot_bounds(graph, stages, *, exchanges, splits, policy, bounds, ch
             gap_metadata = sum(len(exchange_stream_producers(specs[edge.edge_id], partition))
                 for edge in incoming if specs[edge.edge_id].mode != 'finite_sealed') * bounds.max_control_bytes
             encoding = checkpoint_kernel_capture_workspace(graph, stage, exchanges=exchanges,
-                policy=policy, bounds=bounds, stages=stages)
+                policy=policy, bounds=bounds, stages=stages, sources=sources, splits=splits)
             restored_metadata = metadata_bytes(('f' * 64, maximum,
                 {edge.edge_id: [maximum, maximum, maximum] for edge in outgoing}))
             if dynamic is not None:
@@ -1073,7 +1185,7 @@ def chunk_snapshot_overhead(graph, stages, *, exchanges, sources, splits,
     from demiflow.execution.storage.segments import chunk_storage_bound
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     windows = checkpoint_work_windows(graph, stages, exchanges=exchanges, splits=splits,
-                                      policy=policy, bounds=bounds, chunk_policy=chunk_policy)
+                                      policy=policy, bounds=bounds, chunk_policy=chunk_policy, sources=sources)
     if windows is None or set(windows) != {stage.stage_id for stage in stages}:
         return None
     source_map = {source.source_id: source for source in sources}
@@ -1094,8 +1206,11 @@ def chunk_snapshot_overhead(graph, stages, *, exchanges, sources, splits,
             return None
         if max(value[1] for value in source_bounds) > chunk_policy.source_record_metadata_bytes:
             return None
-        frame, body, codec, layout = _closed_row_sizes(bounds=bounds, policy=policy,
-                                                       **_row_shape_options(graph, exchanges))
+        row_format = checkpoint_row_format_bound(graph, exchanges=exchanges, sources=sources,
+            splits=splits, policy=policy, bounds=bounds)
+        if row_format is None:
+            return None
+        frame, body, codec, layout = row_format
         # Source, every actual boundary output, and terminal publication may
         # coexist. Count complete invocation vectors, including fused expansion.
         row_totals = [chunk_policy.max_rows]

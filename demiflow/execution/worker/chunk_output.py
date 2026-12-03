@@ -13,7 +13,7 @@ class ChunkOutput:
     releases a body already published through the instance transport table.
     """
     def __init__(self, runner):
-        from .checkpoint_budget import checkpoint_work_windows, _closed_row_sizes, _row_shape_options
+        from .checkpoint_budget import checkpoint_work_windows, checkpoint_row_format_bound
         work, epoch = runner._work_binding
         physical = runner.e._physical
         policy = physical.chunk_policies.get(work.chunk.domain_id) if work.chunk is not None else None
@@ -23,7 +23,7 @@ class ChunkOutput:
                 or epoch != runner.services.assignment_epoch):
             raise DataflowError('FENCED', 'Chunk output lacks its original work and sealed boundary')
         windows = checkpoint_work_windows(runner.e._graph, physical.stages, exchanges=physical.exchanges,
-            splits=physical.splits, policy=physical.policy, bounds=physical.bounds, chunk_policy=policy)
+            splits=physical.splits, sources=physical.sources, policy=physical.policy, bounds=physical.bounds, chunk_policy=policy)
         if windows is None or work.stage_id not in windows:
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Chunk output has no complete invocation proof')
         window = windows[work.stage_id]
@@ -32,8 +32,11 @@ class ChunkOutput:
         if not counts or not max(counts):
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Chunk output has no complete edge proof')
         self.max_rows = window.admission_units * max(counts)
-        frame, body, _, _ = _closed_row_sizes(bounds=physical.bounds, policy=physical.policy,
-            **_row_shape_options(runner.e._graph, physical.exchanges))
+        row_format = checkpoint_row_format_bound(runner.e._graph, exchanges=physical.exchanges,
+            sources=physical.sources, splits=physical.splits, policy=physical.policy, bounds=physical.bounds)
+        if row_format is None:
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Chunk output has no original row format proof')
+        frame, body, _, _ = row_format
         self.max_body_bytes, self.max_frame_bytes = self.max_rows * body, self.max_rows * frame
         self.runner, self.work, self.policy, self.spec = runner, work, policy, specs[0]
         self.records, self.rows, self.bytes = (), 0, 0

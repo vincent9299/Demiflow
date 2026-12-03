@@ -157,7 +157,7 @@ class WorkerGraphRunner:
         from demiflow.execution.worker.checkpoint_budget import checkpoint_work_windows
         from demiflow.execution.worker.checkpoint_window import CheckpointWindow
         windows = (checkpoint_work_windows(executor._graph, physical.stages,
-            exchanges=physical.exchanges, splits=physical.splits, policy=physical.policy, bounds=physical.bounds)
+            exchanges=physical.exchanges, splits=physical.splits, sources=physical.sources, policy=physical.policy, bounds=physical.bounds)
             if physical.checkpoint_storage_bytes is not None else None)
         from .delivery_blocks import DeliveryBlocks
         self._delivery_blocks = DeliveryBlocks(self, {

@@ -229,9 +229,11 @@ def capture_completion_state(runner, *, reason, channels, frontier, source_chunk
         physical = e._physical
         stage = next(value for value in physical.stages if value.stage_id == work.stage_id)
         image_bounds = checkpoint_kernel_image_bounds(e._graph, stage, exchanges=physical.exchanges,
-            policy=physical.policy, bounds=physical.bounds, stages=physical.stages)
+            policy=physical.policy, bounds=physical.bounds, stages=physical.stages,
+            sources=physical.sources, splits=physical.splits)
         encoding_workspace = checkpoint_kernel_capture_workspace(e._graph, stage,
-            exchanges=physical.exchanges, policy=physical.policy, bounds=physical.bounds, stages=physical.stages)
+            exchanges=physical.exchanges, policy=physical.policy, bounds=physical.bounds, stages=physical.stages,
+            sources=physical.sources, splits=physical.splits)
     runner._frame_call(admit_workspace, sum(image_bounds.values()) + encoding_workspace, bounds)
     images = {}
     def admit_image(workspace):
@@ -537,7 +539,7 @@ def _capture_snapshot(runner, command, *, deadline, captures):
         from demiflow.execution.worker.checkpoint_budget import work_snapshot_bounds
         physical = e._physical
         proofs = work_snapshot_bounds(e._graph, physical.stages,
-            exchanges=physical.exchanges, splits=physical.splits,
+            exchanges=physical.exchanges, splits=physical.splits, sources=physical.sources,
             policy=physical.policy, bounds=physical.bounds)
         proof = None if proofs is None else proofs.get(work.stage_id)
         if proof is None:
@@ -565,9 +567,11 @@ def _capture_snapshot(runner, command, *, deadline, captures):
         physical = e._physical
         stage = next(value for value in physical.stages if value.stage_id == work.stage_id)
         image_bounds = checkpoint_kernel_image_bounds(e._graph, stage, exchanges=physical.exchanges,
-            policy=physical.policy, bounds=physical.bounds, stages=physical.stages)
+            policy=physical.policy, bounds=physical.bounds, stages=physical.stages,
+            sources=physical.sources, splits=physical.splits)
         encoding_workspace = checkpoint_kernel_capture_workspace(e._graph, stage,
-            exchanges=physical.exchanges, policy=physical.policy, bounds=physical.bounds, stages=physical.stages)
+            exchanges=physical.exchanges, policy=physical.policy, bounds=physical.bounds, stages=physical.stages,
+            sources=physical.sources, splits=physical.splits)
     maximum = sum(image_bounds.values()) + encoding_workspace
     maximum += terminal.retained_bytes + sum(value.retained_bytes for _, value in finite)
     if dynamic is None:

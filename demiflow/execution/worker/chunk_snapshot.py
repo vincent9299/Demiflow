@@ -136,10 +136,13 @@ def persist_input(capture, *, handle):
     from demiflow.execution.contracts.chunk_boundary import INPUT_SCHEMA
     from demiflow.execution.contracts.dataflow_codec import wire_digest
     from demiflow.execution.exchange.gap_capture import borrowed_records
-    from .checkpoint_budget import _closed_row_sizes, _row_shape_options
+    from .checkpoint_budget import checkpoint_row_format_bound
     bounds, physical = handle.services.bounds, handle.physical
-    frame = _closed_row_sizes(bounds=bounds, policy=physical.policy,
-        **_row_shape_options(handle.graph, physical.exchanges))[0]
+    row_format = checkpoint_row_format_bound(handle.graph, exchanges=physical.exchanges,
+        sources=physical.sources, splits=physical.splits, policy=physical.policy, bounds=bounds)
+    if row_format is None:
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Chunk input has no original reliable frame proof')
+    frame = row_format[0]
     refs, origins = [], []
     for original, hold in zip(capture.work.input_refs, capture.holds):
         handle.check_deadline()
