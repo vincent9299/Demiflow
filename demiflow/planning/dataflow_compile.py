@@ -254,7 +254,7 @@ def compile_write(operation, *, program_ref, bounds):
                       output_bound_bytes=bounds.max_row_bytes, mergeable=False)
 
 
-def _with_operator_facts(kernel, *, operation=None, facts=None):
+def _with_operator_facts(kernel, *, operation=None, facts=None, bounds=None):
     from demiflow.execution.compiler_support.dataflow_native import operator_execution_fields
 
     fields, effect = operator_execution_fields(kernel, operation=operation, facts=facts)
@@ -277,8 +277,17 @@ def _with_operator_facts(kernel, *, operation=None, facts=None):
     if type(additional) is not int or additional < 0:
         raise _error('INVALID_CONTRACT', 'Additional instance bytes must be a finite nonnegative fact')
     if additional:
-        profile = replace(profile, requests={**profile.requests,
-                          'memory_bytes': profile.requests['memory_bytes'] + additional})
+        resources = getattr(getattr(operation, 'native_options', None), 'worker_resources', None) or {}
+        if 'memory_bytes' in resources:
+            # An explicit grant includes both work and instance residency.
+            # Reuse the same minimum calculation; auxiliary resources cannot
+            # silently increase the caller's original worker ceiling.
+            default_profile(operation, bounds=bounds, state=kernel.state,
+                concurrency=kernel.configuration.get('concurrency', 1),
+                additional_instance_bytes=additional)
+        else:
+            profile = replace(profile, requests={**profile.requests,
+                              'memory_bytes': profile.requests['memory_bytes'] + additional})
     return replace(kernel, configuration=configuration, effect=effect, profile=profile)
 
 
@@ -327,10 +336,10 @@ def compile_kernel_spec(
     declared = declaration_lowering(facts['model'])
     if declared is not None:
         selected = _lowering(declared)(operation, facts['declaration'], program_ref=program_ref, bounds=bounds)
-        return _with_operator_facts(selected, operation=operation, facts=facts)
+        return _with_operator_facts(selected, operation=operation, facts=facts, bounds=bounds)
     if definition.compiler_symbol != _GENERIC_LOWERING:
         selected = _lowering(definition.compiler_symbol)(operation, program_ref=program_ref, bounds=bounds)
-        return _with_operator_facts(selected, operation=operation, facts=facts)
+        return _with_operator_facts(selected, operation=operation, facts=facts, bounds=bounds)
     traits = (_NATIVE_TRAITS if isinstance(operation, NativeOperation) else _TRAITS).get(kind)
     if traits is None:
         raise _error("UNSUPPORTED_CAPABILITY", "operator traits are not registered: " + kind)
@@ -389,7 +398,7 @@ def compile_kernel_spec(
         output_bound_bytes=bounds.max_row_bytes,
         mergeable=mergeable,
     )
-    kernel = _with_operator_facts(kernel, operation=operation, facts=facts)
+    kernel = _with_operator_facts(kernel, operation=operation, facts=facts, bounds=bounds)
     from .dataflow_budget import bind_finite_algorithm_floor
     return bind_finite_algorithm_floor(kernel, bounds=bounds)
 

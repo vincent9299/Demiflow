@@ -249,7 +249,7 @@ def payload_workspace(bounds: Bounds, *, metadata_bytes=0) -> int:
 
 
 def default_profile(operation: LogicalOp | None, *, bounds: Bounds, state="none",
-                     codec_workspace=True, concurrency=None) -> ResourceProfile:
+                     codec_workspace=True, concurrency=None, additional_instance_bytes=0) -> ResourceProfile:
     # The run memory budget covers admitted data, separately from process RSS.
     # Reserve the same working set used by physical residency, not a fixed
     # per-stage 64 MiB allowance multiplied by pipeline length.
@@ -272,8 +272,10 @@ def default_profile(operation: LogicalOp | None, *, bounds: Bounds, state="none"
                                     "Stream fixed residency exceeds its run memory budget")
     # Fixed decoder/object workspaces coexist with payload and state. They are
     # part of both codec-window endpoints, never optional slack to redistribute.
-    working_set += fixed
-    minimum += fixed
+    if type(additional_instance_bytes) is not int or additional_instance_bytes < 0:
+        raise _error('INVALID_CONTRACT', 'Additional instance bytes must be a finite nonnegative fact')
+    working_set += fixed + additional_instance_bytes
+    minimum += fixed + additional_instance_bytes
     requests = {"cpu_millis": 1000, "memory_bytes": working_set}
     native = getattr(operation, "native_options", None) if operation is not None else None
     resources = getattr(native, "worker_resources", None) or {}
