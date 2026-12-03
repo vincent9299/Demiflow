@@ -27,11 +27,12 @@ def latest_checkpoint_image(journal, directory, action_id, *, max_bytes):
     fact = None
     with closing(journal.iter_execution_commits(action_id)) as commits:
         for current in commits:
-            if current['status'] == 'acked' and type(current['prepared']) is dict:
+            if current['status'] == 'acked':
                 fact = current
-    current = None
     if fact is None:
         return None
+    if type(fact['prepared']) is not dict:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Latest ACK has no original prepared state')
     states = fact["prepared"].get("state")
     if type(states) is not dict:
         raise DataflowError('CORRUPT_ARTIFACT', 'ACKed state references are not an object')

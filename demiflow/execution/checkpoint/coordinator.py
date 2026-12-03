@@ -703,10 +703,19 @@ class DataflowCheckpointCoordinator:
             unit_id = checkpoint_logical_unit_id(**coordinates)
             if unit_id not in pending.logical_units:
                 raise DataflowError('FENCED', 'Capture lies outside the fixed logical cut scope')
-            if (type(material_only) is not bool or not works or set(works) != set(assignments)
+            if (type(material_only) is not bool or not works or set(works) - set(completed) != set(assignments)
                     or not set(completed) <= set(works)
                     or any((work.stage_id, work.partition_id) != logical_unit for work in works.values())):
-                raise DataflowError('INVALID_CONTRACT', 'Capture requires actual works and exact original assignments')
+                raise DataflowError('INVALID_CONTRACT', 'Capture assignments must contain exactly the active original works')
+            # Completed work has no current assignment. Its immutable original
+            # evidence supplies the owner; a reused physical worker cannot do so.
+            owners, completions = dict(assignments), {}
+            for work_id, evidence in completed.items():
+                value = self._decode_completion_ref(evidence) if type(evidence) is ArtifactRef else evidence
+                if type(value) is not WorkCompletion or value.work_id != work_id:
+                    raise DataflowError('FENCED', 'Completed capture lacks its original work identity')
+                completions[work_id] = value
+                owners[work_id] = (value.allocation_id, value.boot_id, value.assignment_epoch)
             from demiflow.execution.contracts.chunk_checkpoint import CUT_SCHEMA
             global_context = pending.initial_request.schema == CUT_SCHEMA
             if global_context:
@@ -716,14 +725,14 @@ class DataflowCheckpointCoordinator:
                 if expected & {value.work_id for value in pending.inherited}:
                     raise DataflowError('FENCED', 'Inherited source cannot acquire new capture authority')
                 if (set(works) != expected or any(request.work_specs[key] != work
-                        or request.work_assignments[key] != tuple(assignments[key])
+                        or request.work_assignments[key] != tuple(owners[key])
                         for key, work in works.items())):
                     raise DataflowError('FENCED', 'Capture local membership differs from the frozen global context')
             else:
                 request = CutRequest(cut_id=cut_id, sequence=pending.request.sequence,
                     plan_revision=self._physical.plan_revision, route_epoch=self._route_epoch,
                     participants=(compute_participant_id(stage, partition),), final=pending.initial_request.final,
-                    schema='demiflow.dataflow_cut_request.v4', work_specs=works, work_assignments=assignments,
+                    schema='demiflow.dataflow_cut_request.v4', work_specs=works, work_assignments=owners,
                     chunk_frontiers={}, handoff_completions={})
             self._validate_work_membership(request)
             active, finished = [], []
@@ -731,22 +740,13 @@ class DataflowCheckpointCoordinator:
             for work_id, work in sorted(works.items()):
                 allocation, boot, epoch = request.work_assignments[work_id]
                 if work_id in completed:
-                    value = completed[work_id]
-                    if type(value) is ArtifactRef:
-                        self._read_completion(request, value)
-                        proof = {'kind': 'artifact', 'ref': asdict(value)}
-                    elif type(value) is WorkCompletion:
-                        if ((value.run_id, value.action_id, value.attempt, value.fence, value.plan_id,
-                             value.plan_revision, value.stage_id, value.partition_id, value.work_id,
-                             value.allocation_id, value.boot_id, value.assignment_epoch) !=
-                                (context.ref.run_id, self._action.action_id, context.attempt, self._fence,
-                                 self._physical.plan_id, self._physical.plan_revision, stage, partition, work_id,
-                                 allocation, boot, epoch)):
-                            raise DataflowError('FENCED', 'Inline completion differs from its original work and owner')
+                    evidence, value = completed[work_id], completions[work_id]
+                    self._validate_completion_owner(request, value)
+                    if type(evidence) is ArtifactRef:
+                        proof = {'kind': 'artifact', 'ref': asdict(evidence)}
+                    else:
                         proof = {'kind': 'inline', 'digest': wire_digest(value, 'WorkCompletion', bounds),
                                  'value': json.loads(encode_wire(value, type_name='WorkCompletion', bounds=bounds))}
-                    else:
-                        raise DataflowError('INVALID_CONTRACT', 'Completed capture lacks original WorkCompletion evidence')
                     finished.append(dict(work_id=work_id, completion=proof))
                 else:
                     scope = None
@@ -1122,6 +1122,9 @@ class DataflowCheckpointCoordinator:
             raise DataflowError('FENCED', 'Contribution sources differ from its assigned work')
 
     def _read_completion(self, request, ref):
+        return self._validate_completion_owner(request, self._decode_completion_ref(ref))
+
+    def _decode_completion_ref(self, ref):
         from demiflow.execution.contracts.dataflow import WORK_COMPLETION_MEDIA
         from demiflow.execution.contracts.dataflow_codec import decode_wire
         _validate_ref(ref, what='work completion')
@@ -1130,8 +1133,10 @@ class DataflowCheckpointCoordinator:
         bounds = self._physical.bounds
         if ref.size_bytes > bounds.max_control_bytes:
             raise DataflowError('BUDGET_EXCEEDED', 'Work completion exceeds the control envelope')
-        value = decode_wire(b''.join(self._store.read(ref, max_bytes=bounds.max_control_bytes)),
-                            type_name='WorkCompletion', bounds=bounds)
+        return decode_wire(b''.join(self._store.read(ref, max_bytes=bounds.max_control_bytes)),
+                           type_name='WorkCompletion', bounds=bounds)
+
+    def _validate_completion_owner(self, request, value):
         context = self._action.context
         work = request.work_specs.get(value.work_id) if request.work_specs is not None else None
         if (work is None or value.run_id != context.ref.run_id

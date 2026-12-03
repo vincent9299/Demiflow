@@ -371,3 +371,49 @@ def test_durable_frontier_callback_carries_only_frozen_original_work_identity(tm
             assert observed == [(cut.cut_id, work.partition_id, state, work.work_id, 3)]
         finally:
             coordinator.close()
+
+
+@pytest.mark.parametrize('invalid', [None, 'completed_assignment', 'foreign_attempt', 'wrong_work_key'])
+def test_local_capture_uses_completed_evidence_owner_without_current_assignment(tmp_path, invalid):
+    from demiflow.execution.contracts.dataflow_codec import compute_participant_id, compute_whole_work_id
+    from test_work_completion_contract import completion
+    with _bound_worker(tmp_path) as (store, service, lease, work, _, _):
+        coordinator = _coordinator(store, service, work)
+        context = service._action.context
+        try:
+            done = completion(run_id=context.ref.run_id, action_id=service._action.action_id,
+                attempt=context.attempt, fence=context.fence, plan_id=coordinator._physical.plan_id,
+                stage_id=work.stage_id, partition_id=work.partition_id, work_id=work.work_id,
+                participant_id=compute_participant_id(work.stage_id, work.partition_id),
+                allocation_id=lease.allocation_id, boot_id=lease.boot_id, assignment_epoch=3)
+            cut = coordinator.begin(final=False, checkpoint_storage_bytes=65536)
+            assignments = {}
+            if invalid == 'completed_assignment':
+                assignments[work.work_id] = (lease.allocation_id, lease.boot_id, 4)
+            elif invalid == 'foreign_attempt':
+                done = replace(done, attempt=context.attempt + 1)
+            elif invalid == 'wrong_work_key':
+                done = replace(done, action_id='another-action', work_id=compute_whole_work_id(
+                    'another-action', done.plan_revision, work.stage_id, work.partition_id))
+            def register():
+                return coordinator.register_capture(cut.cut_id,
+                    logical_unit=(work.stage_id, work.partition_id), works={work.work_id: work},
+                    assignments=assignments, completed={work.work_id: done})
+            if invalid is not None:
+                with pytest.raises(DataflowError):
+                    register()
+                assert not coordinator._pending[cut.cut_id].captures
+                return
+            registration = register()
+            assert register() is registration
+            assert registration.request.work_assignments[work.work_id] == (
+                lease.allocation_id, lease.boot_id, 3)
+            binding = service._journal.source_binding(registration.capture_id)
+            assert binding['works'] == []
+            proof, = binding['completed']
+            assert proof['work_id'] == work.work_id and proof['completion']['kind'] == 'inline'
+            # No saver or worker execution authority was created for completion.
+            assert not coordinator._pending[cut.cut_id].captured_events
+            assert not coordinator._pending[cut.cut_id].saved_captures
+        finally:
+            coordinator.close()
