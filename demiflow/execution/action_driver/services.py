@@ -26,14 +26,17 @@ def admitted_worker_host(request):
 
 
 def make_driver_services(action: "RunAction", *, policy: RuntimePolicy, bounds: Bounds,
-                         exchange_shared_min_bytes: int = 1 << 20) -> DriverServices:
+                         exchange_shared_min_bytes: int = 1 << 20, deadline=None) -> DriverServices:
     if not isinstance(policy, RuntimePolicy):
         raise DataflowError("INVALID_CONTRACT", "policy must be a RuntimePolicy")
     if not isinstance(bounds, Bounds):
         raise DataflowError("INVALID_CONTRACT", "bounds must be a Bounds")
     if type(exchange_shared_min_bytes) is not int or not 0 < exchange_shared_min_bytes < 2**63:
         raise DataflowError('INVALID_CONTRACT', 'exchange_shared_min_bytes must be a positive int63')
-    deadline = time.monotonic() + min(bounds.timeout_ms, policy.control_timeout_ms) / 1000
+    if deadline is None:
+        deadline = time.monotonic() + min(bounds.timeout_ms, policy.control_timeout_ms) / 1000
+    from demiflow.execution.hosts.endpoints import _startup_remaining
+    _startup_remaining(deadline)
     run = action.context
     port = DriverArtifactPort(action, bounds=bounds)
     store = RunArtifactStore(root=run.directory / ".dataflow-store", store_id=policy.store_id,

@@ -549,3 +549,33 @@ def test_completed_saver_preserves_failure_if_workspace_retirement_also_fails():
     assert any('hold-release-failed' in note for note in original.__notes__)
     assert execution._control_residency._auxiliary[id(hold)] is hold
     assert execution._completed_save is None and not thread.is_alive()
+
+
+def test_source_probe_uses_remaining_preparation_deadline_and_refuses_late_proof(monkeypatch):
+    from demiflow.execution.hosts import configuration, capacity
+    now, observed = [100.02], []
+    monkeypatch.setattr(driver.time, 'monotonic', lambda: now[0])
+    monkeypatch.setattr(capacity, 'source_access_bindings', lambda: None)
+    provider, original_hosts, store = object(), object(), object()
+
+    def probe(hosts, snapshots, **kwargs):
+        assert hosts is original_hosts and kwargs['provider'] is provider
+        assert kwargs['store'] is store and snapshots == ('snapshot',)
+        observed.append(kwargs['deadline_ms'])
+        now[0] = 100.11  # The original probe returned after the shared deadline.
+        return (), {'source': 'actual-domain'}
+
+    monkeypatch.setattr(configuration, 'source_access_domains', probe)
+    execution = object.__new__(driver.DataflowExecution)
+    execution._preparation_deadline = 100.1
+    execution._bounds = SimpleNamespace(timeout_ms=10000)
+    execution._policy = SimpleNamespace(control_timeout_ms=10000)
+    execution._store = store
+    execution._action = SimpleNamespace(action_id='action', context=SimpleNamespace(
+        journal=SimpleNamespace(source_binding=lambda key: None)))
+    execution._services = SimpleNamespace(hosts=original_hosts, resources=SimpleNamespace(provider=provider))
+    with pytest.raises(DataflowError) as caught:
+        execution._bind_source_access(('snapshot',))
+    assert caught.value.code == 'DEADLINE_EXCEEDED'
+    assert len(observed) == 1 and 79 <= observed[0] <= 80
+    assert execution._services.hosts is original_hosts

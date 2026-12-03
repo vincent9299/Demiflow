@@ -84,14 +84,17 @@ def execute_action(request: ActionRequest, *, policy: RuntimePolicy, bounds: Bou
     capture = current_capture()
     if capture is not None:
         capture.intercept(request, policy=policy, bounds=bounds)
+    preparation_deadline = time.monotonic() + min(bounds.timeout_ms, policy.control_timeout_ms) / 1000
     from .services import admitted_worker_host
     admitted_worker_host(request)
     configuration = request.action.context.execution
     services = make_driver_services(request.action, policy=policy, bounds=bounds,
-        exchange_shared_min_bytes=configuration.exchange_shared_min_bytes if configuration is not None else 1 << 20)
+        exchange_shared_min_bytes=configuration.exchange_shared_min_bytes if configuration is not None else 1 << 20,
+        deadline=preparation_deadline)
     execution = None
     try:
         execution = DataflowExecution(request, services=services)
+        execution._preparation_deadline = preparation_deadline
         execution.prepare()
         if check_declaration is not None:
             check_declaration(execution._graph)
@@ -195,6 +198,8 @@ class DataflowExecution:
         self._native_limits = self._policy.native_limits
         self._native_guard = NativeBudgetGuard(self._native_limits)
         self._began_at = time.monotonic()
+        self._preparation_deadline = self._began_at + min(self._bounds.timeout_ms,
+                                                        self._policy.control_timeout_ms) / 1000
         self._store = services.store
         self._state = "preparing"
         self._sealed: SealedExecution | None = None
@@ -825,6 +830,11 @@ class DataflowExecution:
         self._done.discard(lease.allocation_id)
         self._idle.discard(lease.allocation_id)
         self._source_done.discard(lease.allocation_id)
+        # Settle only the old owner's proven wait before replacing its work.
+        self._update_checkpoint_wait_clock()
+        self._checkpoint_wait_at = None
+        self._checkpoint_finite_wait.pop(lease.allocation_id, None)
+        self._checkpoint_wait_sequence.pop(lease.allocation_id, None)
         if startup_deadline is not None:
             _startup_remaining(startup_deadline)
         endpoint.assign_work(work, assignment_epoch=epoch, restore_ref=restore_ref)
@@ -873,6 +883,7 @@ class DataflowExecution:
         execution = getattr(context, 'execution', None)
         groups = execution.node_groups if execution is not None else {}
         for _ in range(self._bounds.max_nodes + 1):
+            _startup_remaining(self._preparation_deadline)
             inputs = compile_inputs(self._request,
                 control_declarations=getattr(context, 'control_declarations', {}),
                 control_replay=replay, node_groups=groups)
@@ -897,7 +908,7 @@ class DataflowExecution:
             raise DataflowError('INCOMPATIBLE_HISTORY', 'Original source deployment access binding changed')
         hosts, domains = source_access_domains(self._services.hosts, snapshots,
             store=self._store, bounds=self._bounds,
-            deadline_ms=min(self._bounds.timeout_ms, self._policy.control_timeout_ms),
+            deadline_ms=_startup_remaining(self._preparation_deadline),
             provider=self._services.resources.provider,
             access_bindings=declared)
         if historical_splits is not None:
@@ -907,6 +918,7 @@ class DataflowExecution:
                 # now consumes the freshly proved source-specific facts.
                 if split.required_domain not in ('local', domains.get(split.source_id)):
                     raise DataflowError('SOURCE_CHANGED', 'Original source access domain changed')
+        _startup_remaining(self._preparation_deadline)
         self._source_access_domains = domains
         if declared is not None:
             self._action.context.journal.bind_source(self._action.context.fence, key, thaw_json(declared))
@@ -917,6 +929,7 @@ class DataflowExecution:
             return self._sealed
         if self._closed or self._cancelled:
             raise DataflowError("CANCELLED", "execution is closed")
+        _startup_remaining(self._preparation_deadline)
         self._check_stop()
         normalize_native_options(self._request.arguments.get("native_options"),
                                  operation_kind=self._request.kind)
@@ -932,6 +945,7 @@ class DataflowExecution:
             from ..seal.plan import load_dataflow, verify_action_programs
             graph, physical, sealed = load_dataflow(self._action.context.directory,
                 self._action.action_id, store=self._store, bounds=self._bounds)
+            _startup_remaining(self._preparation_deadline)
             self._bind_source_access(physical.sources, historical_splits=physical.splits)
             replay_compiled = self._compile_execution_controls(graph)
             if self._action.record['result'] is None:
@@ -963,13 +977,16 @@ class DataflowExecution:
             for declaration in compiled.declarations:
                 if declaration.source_spec is None:
                     continue
+                _startup_remaining(self._preparation_deadline)
                 snapshot = snapshot_source(declaration.source_spec, action=self._action,
                                            store=self._store, bounds=self._bounds,
                                            source_id=declaration.occurrence_id, policy=self._policy)
                 snapshots.append(snapshot)
                 source_declarations.append(declaration)
+                _startup_remaining(self._preparation_deadline)
             self._bind_source_access(tuple(snapshots))
             for snapshot, declaration in zip(snapshots, source_declarations):
+                _startup_remaining(self._preparation_deadline)
                 source_splits = plan_source_splits(snapshot, declaration.source_spec,
                     target_partitions=self._policy.default_partitions, bounds=self._bounds,
                     required_domain=self._source_access_domains[snapshot.source_id])
@@ -985,6 +1002,7 @@ class DataflowExecution:
             constants_ref = resolve_execution_constants(
                 graph, action=self._action, store=self._store, bounds=self._bounds, policy=self._policy,
                 column_bindings=exclusion_read_bindings(graph, scan_columns))
+            _startup_remaining(self._preparation_deadline)
             from ..storage.segments import finite_spool_storage_bound
             physical = compile_physical_dataflow(
                 graph, tuple(snapshots), tuple(splits), policy=self._policy, hosts=self._services.hosts,
@@ -1019,6 +1037,7 @@ class DataflowExecution:
                     raise DataflowError('INVALID_CONTRACT', 'Report identity bindings contain duplicate node IDs')
                 bridge = build_dataflow_identity_bridge(graph,
                     report_digest=checked.report_digest, bindings=bindings)
+            _startup_remaining(self._preparation_deadline)
             sealed = seal_dataflow(self._action, graph, physical, store=self._store, identity_bridge=bridge,
                                    observation_labels=compiled.observation_labels)
         # Preserve the sealed plan; current execution budgets only intersect
@@ -1177,6 +1196,7 @@ class DataflowExecution:
                     expected_pin=expected_pin,
                     declaration=declarations.get(node.occurrence_id), store=self._store, bounds=self._bounds)
             self._verified_completed_image = image
+        _startup_remaining(self._preparation_deadline)
         self._prepared = True
         return sealed
 
