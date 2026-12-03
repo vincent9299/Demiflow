@@ -180,6 +180,16 @@ def driver_hosts(action: "RunAction", policy: RuntimePolicy, store: RunArtifactS
             or any(type(host) is not HostDescriptor for host in hosts)
             or len({host.host_id for host in hosts}) != len(hosts)):
         raise DataflowError('INVALID_CONTRACT', 'Prepared hosts exceed original unique membership bounds')
+    collector = None
+    if store.reclamation_binding is not None:
+        from .store_capabilities import collector_host_id
+        from .domain_probe import _OriginalCollectorProbe
+        actual = collector_host_id(store.reclamation_binding, deadline=deadline)
+        if not any(host.host_id == actual for host in hosts):
+            descriptor = HostDescriptor(host_id=actual, provider=policy.provider,
+                runtime_revision=revision, store_domains=(store.store_id,),
+                logical_resources={}, isolation_capabilities=())
+            collector = _OriginalCollectorProbe(descriptor, store.reclamation_binding)
     verified = []
     for host in hosts:
         if host.provider == 'ray_core':
@@ -193,28 +203,43 @@ def driver_hosts(action: "RunAction", policy: RuntimePolicy, store: RunArtifactS
                     or any(char not in '0123456789abcdef' for char in value['runtime_revision'])):
                 raise DataflowError('CODE_MISMATCH', 'Ray host has no observed installed runtime revision')
             host = replace(host, runtime_revision=value['runtime_revision'])
-        remaining(deadline)
-        original = read_domain_proof(host)
-        remaining(deadline)
-        challenge, prior = _original_domain_challenge(host, original, store=store,
-                                                      bounds=bounds, deadline=deadline)
-        proof = verify_host_domain(host, store=store, challenge=challenge, bounds=bounds,
-                                   deadline=deadline, provider=provider)
-        from .shared_capability import observe_host_shared_memory
-        shared = observe_host_shared_memory(host, store=store, bounds=bounds,
-                                           deadline=deadline, provider=provider)
-        if prior is not None and prior != proof:
-            raise DataflowError('FENCED', 'Observed host domain differs from its immutable original proof')
-        host = replace(host, shared_memory=shared,
-            online_reclamation_domains=(store.store_id,) if proof.online_reclamation else ())
-        remaining(deadline)
-        recorded = record_domain_proof(host, challenge, proof)
-        remaining(deadline)
-        if recorded is not None:
-            raise DataflowError('INVALID_CONTRACT', 'Original domain recorder returned another authority')
-        store._preparing_host_challenges.pop(host.host_id, None)
-        verified.append(host)
+        verified.append(_prepare_host_domain(host, probe=host, store=store, bounds=bounds,
+            deadline=deadline, provider=provider, read_domain_proof=read_domain_proof,
+            record_domain_proof=record_domain_proof, shared_memory=True))
+    if collector is not None:
+        _prepare_host_domain(collector.descriptor, probe=collector, store=store, bounds=bounds,
+            deadline=deadline, provider=provider, read_domain_proof=read_domain_proof,
+            record_domain_proof=record_domain_proof, shared_memory=False)
     return tuple(verified)
+
+
+def _prepare_host_domain(host, *, probe, store, bounds, deadline, provider,
+                         read_domain_proof, record_domain_proof, shared_memory):
+    from dataclasses import replace
+    from .domain_probe import remaining
+    remaining(deadline)
+    original = read_domain_proof(host)
+    remaining(deadline)
+    challenge, prior = _original_domain_challenge(host, original, store=store,
+                                                  bounds=bounds, deadline=deadline)
+    proof = verify_host_domain(probe, store=store, challenge=challenge, bounds=bounds,
+                              deadline=deadline, provider=provider)
+    shared = False
+    if shared_memory:
+        from .shared_capability import observe_host_shared_memory
+        shared = observe_host_shared_memory(probe, store=store, bounds=bounds,
+                                           deadline=deadline, provider=provider)
+    if prior is not None and prior != proof:
+        raise DataflowError('FENCED', 'Observed host domain differs from its immutable original proof')
+    host = replace(host, shared_memory=shared,
+        online_reclamation_domains=(store.store_id,) if proof.online_reclamation else ())
+    remaining(deadline)
+    recorded = record_domain_proof(host, challenge, proof)
+    remaining(deadline)
+    if recorded is not None:
+        raise DataflowError('INVALID_CONTRACT', 'Original domain recorder returned another authority')
+    store._preparing_host_challenges.pop(host.host_id, None)
+    return host
 
 
 def _original_domain_challenge(host, original, *, store, bounds, deadline):
@@ -243,7 +268,7 @@ def _original_domain_challenge(host, original, *, store, bounds, deadline):
                 or not prior.durable or challenge is not None and challenge != saved):
             raise DataflowError('FENCED', 'Original host domain fact differs from its host, root or challenge')
         challenge = saved
-    if host.host_id not in pending and len(pending) >= bounds.max_partitions:
+    if host.host_id not in pending and len(pending) >= bounds.max_partitions + 1:
         raise DataflowError('BUDGET_EXCEEDED', 'Original host challenges exceed preparation membership')
     if challenge is None:
         remaining(deadline)
