@@ -2698,7 +2698,7 @@ class OperatorKernel:
 
     def _restore_state(self, state: Any, instance=None) -> None:
         if self._shared_actor is not None:
-            self._shared_actor.restoring(self._occurrence, state)
+            self._shared_actor.validate_restore(self._occurrence, state)
         if state is None:
             return
         mode = state["mode"]
@@ -2717,6 +2717,8 @@ class OperatorKernel:
             function_slots=lambda: self._function_slots(instance), task_rows=self._task_rows,
             shared_adapter=None if self._shared_actor is None else self._shared_actor.state_adapter,
             shared_binding=None if self._shared_actor is None else self._shared_actor.binding)
+        if self._shared_actor is not None:
+            self._shared_actor.restoring(self._occurrence, state)
 
     def request_stop(self, reason=None):
         for instance in self._instances:

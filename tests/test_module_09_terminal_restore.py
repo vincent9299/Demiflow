@@ -45,6 +45,7 @@ def terminal_owner(store, *, chunked=False, mutation=None):
     runner.services = NS(store=store, bounds=limits, work=work, assignment_epoch=2,
         assignment=NS(action_id='action-1', plan_id=identity('original-plan'), plan_revision=0), check_stop=lambda: None)
     runner._work_binding = (work, 2)
+    runner._source_readers = {}
     runner._restore_contribution = contribution
     runner.e = NS(_work_binding=runner._work_binding, _restore_contribution=contribution,
         _work_restore_ref=ArtifactRef('f'*64, 1, 'store', 'restore', 'application/json'),

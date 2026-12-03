@@ -103,7 +103,8 @@ class SharedActor:
         if not self.active and self.base is not None:
             self.base.close(deadline=deadline)
 
-    def restoring(self, occurrence, state):
+    def validate_restore(self, occurrence, state):
+        """Check membership before hooks; a failed hook retains retry ownership."""
         if occurrence in self.restored or not isinstance(state, Mapping):
             raise DataflowError('INCOMPATIBLE_HISTORY', 'Shared actor restore membership is missing or duplicated')
         if occurrence == self.binding['state_owner']:
@@ -111,8 +112,12 @@ class SharedActor:
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'Shared actor authority image is absent')
         elif state != {'mode': 'shared_owner', 'owner': self.binding['state_owner']}:
             raise DataflowError('INCOMPATIBLE_HISTORY', 'Shared actor alias differs from its sealed authority')
-        self.restored.add(occurrence)
         return occurrence == self.binding['state_owner']
+
+    def restoring(self, occurrence, state):
+        owner = self.validate_restore(occurrence, state)
+        self.restored.add(occurrence)
+        return owner
 
 
 def shared_actors(specs, programs, assignment, *, graph=None, work: PartitionWork):
