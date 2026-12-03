@@ -205,12 +205,15 @@ def test_actual_state_member_bytes_are_bound_without_fabricating_active_states()
     assert done.operator_states[occurrence] == state
 
 
-def test_actual_completed_binding_enters_candidate_and_final_recovery_without_worker_event():
+@pytest.mark.parametrize('schema', ['demiflow.work_completion.v2', 'demiflow.work_completion.v3'])
+def test_actual_completed_binding_enters_candidate_and_final_recovery_without_worker_event(schema):
     from demiflow.execution.contracts.dataflow import RecoveryImage
     from demiflow.execution.exchange.boundary_proof import prove_local_boundaries, prove_confirmed_local_boundaries
     items = original()
     bounds, store, graph, physical, cut, work, facts = items
     done = completion(items, persist_completion_boundary(**facts))
+    if schema == 'demiflow.work_completion.v3':
+        done = replace(done, schema=schema, source_window_usage=())
     ref, boundary, digest = bind(items, done)
     proof = prove_local_boundaries({work.work_id: boundary}, cut=cut, graph=graph, physical=physical,
         store=store, bounds=bounds, delivery_evidence={}, terminal_evidence={}, completed_evidence={work.work_id: done})
@@ -248,6 +251,51 @@ def test_actual_completed_binding_enters_candidate_and_final_recovery_without_wo
     with pytest.raises(DataflowError, match='original natural facts'):
         prove_local_boundaries({work.work_id: altered}, cut=cut, graph=graph, physical=physical,
             store=store, bounds=bounds, delivery_evidence={}, terminal_evidence={}, completed_evidence={work.work_id: done})
+
+
+def test_actual_source_usage_is_bound_by_original_completion_bytes_without_a_second_usage_ledger():
+    from demiflow.execution.contracts.checkpoint import cursor_json
+    from demiflow.execution.contracts.dataflow import SourceSnapshot, SourceSplit, SourceCursor
+    from demiflow.execution.contracts.execution_shares import SourceWindowGrant, SourceWindowUsage
+    from demiflow.execution.exchange.boundary_proof import prove_local_boundaries
+    items = list(original())
+    bounds, store, graph, physical, cut, work, facts = items
+    source = replace(graph.nodes[0], kind='source', kernel=replace(graph.nodes[0].kernel, kind='source'))
+    snapshot = SourceSnapshot(source.occurrence_id, 'items', {'version': 'fixed'}, True, 'seek', None)
+    split = SourceSplit(sha('source-split'), snapshot.source_id, {}, {'next': 0}, None, 'local')
+    cursor = SourceCursor(split.split_id, {'next': 3}, 3, True, None, ())
+    work = replace(work, source_split_ids=(split.split_id,))
+    graph = replace(graph, nodes=(source,), sources=(snapshot.source_id,))
+    physical = replace(physical, sources=(snapshot,), splits=(split,))
+    cut = replace(cut, work_specs={work.work_id: work})
+    items[2:6] = graph, physical, cut, work
+    port = dict(occurrence_id=source.occurrence_id, input_port=None)
+    stream = dict(kind='source', source_id=source.occurrence_id, split_id=split.split_id,
+                  source_version=contract.checkpoint_source_version(snapshot))
+    covered = dict(kind='source', through=3, complete=[])
+    source_input = dict(input_id=contract.checkpoint_input_id(work.work_id, port, stream),
+        port=port, stream=stream, coverage=covered, cursor=cursor_json(cursor), state_ids=[])
+    facts.update(work=work, inputs=[source_input])
+    output = facts['outputs'][0]
+    output['input_slices'] = [dict(input_id=source_input['input_id'], coverage=covered)]
+    output['output_id'] = contract.checkpoint_output_id(output, work_id=work.work_id, bounds=bounds)
+    usage = SourceWindowUsage(SourceWindowGrant('1', 4, 64), 3, 17)
+    done = replace(completion(items, persist_completion_boundary(**facts)),
+        schema='demiflow.work_completion.v3', sources=(cursor,), source_window_usage=(usage,))
+    _, boundary, digest = bind(items, done)
+    proof = prove_local_boundaries({work.work_id: boundary}, cut=cut, graph=graph, physical=physical,
+        store=store, bounds=bounds, delivery_evidence={}, terminal_evidence={}, completed_evidence={work.work_id: done})
+    assert proof.completed_digests[work.work_id] == wire_digest(done, 'WorkCompletion', bounds)
+    assert proof.boundary_digests[work.work_id] == digest
+    assert done.source_window_usage == (usage,)
+    changed = replace(done, source_window_usage=(replace(usage, consumed_bytes=18),))
+    changed_ref, changed_boundary, changed_digest = bind(items, changed)
+    assert changed_boundary['completed_digest'] != boundary['completed_digest'] and changed_digest != digest
+    assert changed.boundary_ref == done.boundary_ref  # Same original logical and source positions.
+    with pytest.raises(DataflowError, match='original natural facts'):
+        prove_local_boundaries({work.work_id: boundary}, cut=cut, graph=graph, physical=physical,
+            store=store, bounds=bounds, delivery_evidence={}, terminal_evidence={},
+            completed_evidence={work.work_id: changed})
 
 
 def test_whole_completed_producer_and_actual_active_consumer_share_original_gap_proof():
