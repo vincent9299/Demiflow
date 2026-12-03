@@ -124,7 +124,9 @@ def test_every_key_a_reader_asks_for_is_explained():
 
 def test_keys_without_a_writer_are_one_of_two_things(graphs):
     assert set(schema.HISTORICAL_KEYS) == {'initial', 'initial_program', 'reducer_kwargs'}
-    assert set(schema.UNPRODUCED_KEYS) == {'aggregates'}
+    # The retired aggregate kernel no longer reads an unproduced aggregates
+    # field. AggregateOp keeps its actual callables in the original program.
+    assert schema.UNPRODUCED_KEYS == {}
     assert not set(schema.HISTORICAL_KEYS) & set(schema.UNPRODUCED_KEYS)
     root = Path(__file__).resolve().parents[1]
     relational = (root / 'demiflow/execution/kernels/relational.py').read_text(encoding='utf-8')
