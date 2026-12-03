@@ -24,3 +24,14 @@ class ExecutionMetadata:
     blocks_output: Optional[int] = None
     diagnostics: Mapping[str, Any] = field(default_factory=dict)
     run_ref: Any = None
+
+
+def observe_execution_metadata(observe, projection: Mapping[str, Any] | None) -> None:
+    """Deliver the original engine facts through the existing SDK observer.
+
+    The journal provides a passive projection. Constructing the SDK value and
+    invoking the user's observer belong to this API boundary; callback errors
+    remain visible to the original caller's cleanup and error handling.
+    """
+    if observe is not None and projection is not None:
+        observe(ExecutionMetadata(**projection))
