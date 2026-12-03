@@ -1315,12 +1315,8 @@ class OperatorKernel:
 
         # Only the original explicit argument graph is rebound. The business
         # factory sees these values; its target and semantic owner are unchanged.
-        # This is cold, so a factory failure owns no started resource/HTTP task.
         declaration, resources = bind_explicit_resources(declaration, spec=self._spec,
             services=self._services, occurrence=self._occurrence)
-        instance = bind(_resolve_instance(self._spec, self._services, declaration=declaration))
-        import inspect
-        owner = self._state_owner(instance)
         lifecycle = None  # Lifecycle control stays in AsyncInstance, not diagnostics.
         # A unified row map may return an awaitable dynamically even when its
         # synchronous entry runs in the original bounded thread pool. Resolve
@@ -1328,6 +1324,25 @@ class OperatorKernel:
         await_calls = (self._spec.configuration.get('row_result') == 'mapping'
                        if self._spec.kind in {'MapOp', 'BoundMapOp'} else
                        self._spec.configuration.get('execution') != 'thread')
+        partial = None
+        if self._shared_actor is None:
+            # Retain a real lifecycle owner before resource wiring, the user
+            # factory or work binding can fail. Until a target exists there is
+            # no semantic adapter to detach and no user close hook to call.
+            partial = AsyncInstance(object(), self._services, lifecycle=lifecycle,
+                timeout=self._spec.configuration.get('hard_timeout'),
+                await_calls=await_calls, resident=key is not None)
+            partial._adapter_detached = True
+            self._install_instance(slot, partial)
+            if resources is not None:
+                partial.bind_resources(resources)
+        target = _resolve_instance(self._spec, self._services, declaration=declaration)
+        if partial is not None:
+            partial.target = target
+            partial.owner = self._state_owner(target)
+            partial._adapter_detached = False
+        instance = bind(target)
+        owner = self._state_owner(instance)
         if self._shared_actor is not None:
             state_adapter = self._shared_actor.state_adapter
             if state_adapter is not None:
@@ -1339,11 +1354,8 @@ class OperatorKernel:
                 lifecycle=lifecycle, timeout=self._spec.configuration.get('hard_timeout'),
                 await_calls=await_calls, resources=resources)
         else:
-            instance = AsyncInstance(instance, self._services,
-                                     owner=owner, lifecycle=lifecycle,
-                                     timeout=self._spec.configuration.get('hard_timeout'),
-                                     await_calls=await_calls, resident=key is not None,
-                                     resources=resources)
+            partial.target, partial.owner = instance, owner
+            instance = partial
         self._install_instance(slot, instance)
         if key is not None:
             self._instance_pool.own(key, instance)
