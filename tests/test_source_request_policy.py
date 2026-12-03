@@ -2,6 +2,7 @@
 from test_runtime_v3_s import source_policy
 from dataclasses import replace
 import sqlite3
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -120,9 +121,35 @@ def test_none_keeps_actual_connector_reads(tmp_path, name):
             execution=ExecutionConfig(worker_mode='thread', resource_root=tmp_path)):
         if name == 'read_sql':
             dataset = data.read_sql('select id from rows', lambda: sqlite3.connect(path), request_policy=None)
+            # This connector needs its deployment's explicit access binding;
+            # a connection factory itself is never host reachability proof.
+            from demiflow.execution.hosts.capacity import local_capacity_domain
+            from demiflow.execution.contracts.recovery_contract import identity
+            from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction, CompileInputs
+            from demiflow.planning.dataflow_compile import capture_graph
+            from test_runtime_v3_s import make_bounds
+            graph = capture_graph(CompileAction(kind='run', source=dataset._source, plan=dataset._plan,
+                                                arguments={}, action_id='action-1'),
+                                  bounds=make_bounds(), inputs=CompileInputs()).graph
+            source_id, = graph.sources
+            domain, hosts = 'sqlite-test-deployment', ['local']
+            access = local_capacity_domain(str((tmp_path / 'capacity').resolve()), source_access_bindings={
+                source_id: {'domain_id': domain, 'host_ids': hosts,
+                            'binding_digest': identity([source_id, domain, hosts])}})
         else:
             dataset = getattr(data, name)(str(path), request_policy=None)
-        assert dataset.take_all(max_rows=1, max_bytes=65536) == expected
+            access = nullcontext()
+        with access:
+            assert dataset.take_all(max_rows=1, max_bytes=65536) == expected
+
+
+def test_sql_factory_does_not_grant_deployment_access(tmp_path):
+    with RunContext.start(tmp_path / 'run',
+            execution=ExecutionConfig(worker_mode='thread', resource_root=tmp_path)):
+        dataset = data.read_sql('select 1', forbidden_connection, request_policy=None)
+        with pytest.raises(DataflowError, match='deployment access binding') as failure:
+            dataset.take_all(max_rows=1, max_bytes=65536)
+        assert failure.value.code == 'UNSUPPORTED_CAPABILITY'
 
 
 def test_key_only_lance_projection_keeps_original_request_requirement(tmp_path):
