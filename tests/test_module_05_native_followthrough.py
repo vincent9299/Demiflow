@@ -181,6 +181,21 @@ def test_native_layout_bound_and_unsupported_type_do_not_publish_half_rows():
     assert native_source_rows(pa.record_batch([dictionary], names=['x']), reader=reader) is None
 
 
+def test_native_source_admits_entire_parent_before_publishing_a_slice():
+    from demiflow.execution.sources.source_readers import _BaseReader
+    from demiflow.execution.sources.arrow_payload import native_source_rows
+    bounds = make_bounds(max_batch_bytes=4096)
+    snapshot, split, services = fixture(RangeSource(1), bounds=bounds)
+    reader = _BaseReader(snapshot, services=services)
+    parent = pa.record_batch({'x': list(range(1024))})
+    piece = parent.slice(0, 1)
+    assert piece.nbytes == 8 and piece.get_total_buffer_size() == 8192
+    with pytest.raises(DataflowError, match='Native source backing'):
+        next(native_source_rows(piece, reader=reader))
+    assert reader._native_source_hold == 0
+    assert reader._native_source_block is None
+
+
 def test_native_memory_chunks_preserve_rows_and_capture(tmp_path):
     from demiflow.execution.contracts.dataflow import ChunkPolicy, TransportEndpoint
     from demiflow.execution.exchange.dataflow_transport import PeerBuffers
