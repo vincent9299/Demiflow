@@ -758,7 +758,7 @@ def _json_shape(value, maximum, *, depth=0, count=None):
     if size > maximum: _frame_budget_error('record metadata exceeds control byte budget')
     return size, resident
 
-def json_encoding_shape(value):
+def json_encoding_shape(value, *, max_bytes=None):
     """Python tree cost, exact compact UTF-8 length and Unicode text width."""
     def width(item):
         if type(item) is str:
@@ -770,7 +770,9 @@ def json_encoding_shape(value):
         if type(item) in (list, tuple):
             return max(map(width, item), default=1)
         return 1
-    encoded, resident = _json_shape(value, sys.maxsize)
+    if max_bytes is not None and (type(max_bytes) is not int or max_bytes < 0):
+        raise DataflowError('INVALID_CONTRACT', 'JSON byte bound must be a nonnegative integer')
+    encoded, resident = _json_shape(value, sys.maxsize if max_bytes is None else max_bytes)
     return resident, encoded, width(value)
 
 def json_copy_workspace(value):
@@ -1317,9 +1319,9 @@ class _RecordFrameParts:
             raw = b'{"document":"' + escaped + self._suffix
             if len(raw) != size:
                 raise DataflowError('CORRUPT_ARTIFACT', 'record frame differs from measured size')
+            self.close()
             return raw
         finally:
-            self.close()
             # An error may preserve this frame through its traceback. Keep
             # no additional escaped/joined copies beyond the admitted call.
             del escaped, raw
@@ -1329,6 +1331,17 @@ class _RecordFrameParts:
         if chunks is not None:
             chunks.close()
         self._record = self._raw = self._suffix = None
+
+def coalesce_frame_parts(parts, record, bounds, *, size, max_write_bytes, admit):
+    """Coalesce only the original unconsumed frame after its owner's admission.
+
+    Ineligible streams and denied admission return None without advancing or
+    closing the stream. No replacement encoding or reusable grant is created.
+    """
+    if (type(parts) is not _RecordFrameParts or type(size) is not int or size < 0
+            or type(max_write_bytes) is not int or max_write_bytes < 0):
+        return None
+    return parts.coalesce(record, bounds, size=size, max_write_bytes=max_write_bytes, admit=admit)
 
 def frame_parts(record, bounds, *, resident_bytes=None, target=None, raw=None, retained=0, newline=True):
     """Return exact size and a one-use bounded stream of the OLD JSONL bytes."""
@@ -1606,6 +1619,10 @@ def _window(bounds, assignment=None):
     # Source input + IPC encoding + authenticated read + prior yielded batch,
     # and downstream row conversion may coexist. Keep explicit finite headroom.
     return max(0, min(bounds.max_batch_bytes // 8, resident // 32))
+
+def arrow_payload_budget(bounds, assignment=None):
+    """Return the original encoded window and resident ceiling, without IO."""
+    return _window(bounds, assignment), _resident_budget(bounds, assignment)
 
 @dataclass(frozen=True)
 class ArrowPayload:
@@ -2498,3 +2515,121 @@ def _iter_record_frame_values(chunks, bounds, *, max_bytes, max_rows, resident_b
         close = getattr(source, 'close', None)
         if close is not None:
             close()
+
+
+def _unique_arrow_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            _arrow_error('duplicate Arrow metadata field')
+        result[key] = value
+    return result
+
+
+def decode_arrow_payload(raw, *, media_type, bounds, assignment=None, retained=0):
+    """Decode one original uncompressed batch with frozen authenticated metadata.
+
+    The returned batch owns its original IPC backing. It borrows no store or
+    reader; its complete buffers remain charged while the caller retains it.
+    """
+    import hashlib
+    import pyarrow as pa
+    from .dataflow import _json_map
+    window, resident = arrow_payload_budget(bounds, assignment)
+    if type(raw) is not bytes or media_type not in ARROW_MEDIA_TYPES:
+        _arrow_error('invalid Arrow payload type')
+    if len(raw) > window:
+        raise DataflowError('BUDGET_EXCEEDED', 'Arrow payload exceeds its original window')
+    admit_workspace(retained + 8 * len(raw) + window, bounds, resident_bytes=resident, retained=retained)
+    if raw[:8] != _MAGIC or len(raw) < 12:
+        _arrow_error('invalid Arrow batch framing')
+    size = _HEADER.unpack(raw[8:12])[0]
+    if size > min(8192, bounds.max_control_bytes) or 12 + size >= len(raw):
+        _arrow_error('invalid Arrow batch metadata size')
+    raw_header = raw[12:12 + size]
+    # Closed scalar fields plus one integer array; reject structural
+    # amplification before allocating JSON containers.
+    mapped = media_type == MAPPED_ARROW_MEDIA
+    if raw_header.count(b'{') != 1 or raw_header.count(b'[') != (2 if mapped else 1):
+        _arrow_error('invalid Arrow batch metadata structure')
+    try:
+        header = json.loads(raw_header, object_pairs_hook=_unique_arrow_fields)
+        expected = {'v', 'schema', 'count', 'sizes'}
+        expected.update({'members'} if mapped else {'source_id', 'split_id', 'version', 'fragment_id', 'start'})
+        if type(header) is not dict or set(header) != expected or type(header['v']) is not int or header['v'] != 1:
+            _arrow_error('unknown Arrow batch metadata')
+        if any(type(header[k]) is not int or header[k] < 0 for k in (('count',) if mapped else ('version','fragment_id','start','count'))):
+            _arrow_error('invalid Arrow batch source position')
+        if not 0 < header['count'] <= _MAX_ROWS or type(header['sizes']) is not list or len(header['sizes']) != header['count']:
+            _arrow_error('invalid Arrow batch row bounds')
+        if any(type(n) is not int or not 0 < n <= bounds.max_row_bytes for n in header['sizes']):
+            _arrow_error('invalid Arrow row byte estimate')
+        if mapped:
+            members = header['members']
+            if type(members) is not list or len(members) != header['count']:
+                _arrow_error('invalid Arrow result membership')
+            digests = [header['schema'], *members]
+        else:
+            digests = [header[key] for key in ('source_id', 'split_id', 'schema')]
+        for digest in digests:
+            if type(digest) is not str or len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest):
+                _arrow_error('invalid Arrow batch binding')
+        if mapped and len(set(members)) != len(members):
+            _arrow_error('duplicate Arrow result membership')
+        ipc_buffer = pa.py_buffer(raw).slice(12 + size)
+        _uncompressed_ipc(ipc_buffer, bounds)
+        ipc = pa.ipc.open_stream(ipc_buffer)
+        batch = ipc.read_next_batch()
+        try:
+            ipc.read_next_batch()
+        except StopIteration:
+            pass
+        else:
+            _arrow_error('Arrow artifact must contain exactly one batch')
+        if batch.num_rows != header['count'] or batch.get_total_buffer_size() > _window(bounds, assignment):
+            _arrow_error('Arrow batch rows/buffers differ from admitted metadata')
+        if hashlib.sha256(batch.schema.serialize().to_pybytes()).hexdigest() != header['schema']:
+            _arrow_error('Arrow batch schema digest differs')
+        for i, size in enumerate(header['sizes']):
+            upper = row_upper(batch, i)
+            if upper is None or not mapped and upper > bounds.max_row_bytes:
+                _arrow_error('Arrow row is outside its admitted type or byte bound')
+            expected_size = mapped_row_bytes(batch, i, bounds.max_row_bytes) if mapped else upper
+            if size != expected_size:
+                _arrow_error('Arrow row byte bounds differ from authenticated batch')
+    except (ValueError, KeyError, TypeError, pa.ArrowException, StopIteration) as exc:
+        raise DataflowError('CORRUPT_ARTIFACT', 'invalid Arrow batch encoding') from exc
+    return batch, _json_map(header, 'Arrow header')
+
+
+def arrow_payload_chunks(batch, raw_header, *, estimate, media_type):
+    """Encode the original Arrow frame within the caller's pre-admitted peak.
+
+    The caller reserves the original eight-times-estimate workspace. This
+    iterator performs no storage IO and releases IPC backing on early close.
+    """
+    import pyarrow as pa
+    if (type(estimate) is not int or not 0 < estimate <= 2**63 - 1
+            or type(raw_header) is not bytes or not 0 < len(raw_header) <= 8192
+            or media_type not in ARROW_MEDIA_TYPES or not isinstance(batch, pa.RecordBatch)):
+        raise DataflowError('INVALID_CONTRACT', 'Invalid pre-admitted Arrow encoding inputs')
+    if 12 + len(raw_header) > estimate:
+        raise DataflowError('BUDGET_EXCEEDED', 'Arrow header exceeds its pre-admitted estimate')
+    # get_record_batch_size includes its IPC metadata without constructing an
+    # encoded copy. Reject an impossible estimate before BufferOutputStream.
+    if pa.ipc.get_record_batch_size(batch) + len(raw_header) + 12 > estimate:
+        raise DataflowError('BUDGET_EXCEEDED', 'Arrow batch exceeds its pre-admitted estimate')
+    sink = pa.BufferOutputStream()
+    buffer = None
+    try:
+        with pa.ipc.new_stream(sink, batch.schema) as writer:
+            writer.write_batch(batch)
+        buffer = sink.getvalue()
+        if 12 + len(raw_header) + buffer.size > estimate:
+            raise DataflowError('BUDGET_EXCEEDED', 'Arrow IPC exceeded its pre-admitted encoding window')
+        yield _MAGIC + _HEADER.pack(len(raw_header)) + raw_header
+        for offset in range(0, buffer.size, 65536):
+            yield buffer.slice(offset, min(65536, buffer.size - offset)).to_pybytes()
+    finally:
+        buffer = None
+        sink.close()

@@ -41,7 +41,7 @@ from demiflow.resources.contracts import ResourceProfile
 
 from .dataflow_errors import DATAFLOW_ERROR_CODES, DataflowError
 from .operator_execution import HISTORICAL_KERNEL_EFFECTS, validate_execution_contract
-from .dataflow_kinds import REQUEST_SHARE_EVENTS, EXECUTION_SHARE_EVENTS
+from .dataflow_kinds import REQUEST_SHARE_EVENTS, EXECUTION_SHARE_EVENTS, CHILD_PROCESS_EVENTS
 from .execution_shares import (
     ExecutionLimits, ExecutionSlots, execution_cohort_id, freeze_control_bindings, freeze_execution_progress,
 )
@@ -91,7 +91,7 @@ _EFFECT_STATUSES = frozenset({"absent", "reserved", "sent", "confirmed", "unknow
 JOURNAL_EVENT_KINDS = frozenset({
     "effect", "artifact", "reserve", "read_action", "check_grant",
     "restrict_recovery", "native_request",
-}) | REQUEST_SHARE_EVENTS | EXECUTION_SHARE_EVENTS
+}) | REQUEST_SHARE_EVENTS | EXECUTION_SHARE_EVENTS | CHILD_PROCESS_EVENTS
 _EVENT_KINDS = JOURNAL_EVENT_KINDS | frozenset({
     "ready", "work_started", "work_finished", "work_released", "progress", "cut", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_pressure",
 })
@@ -957,6 +957,7 @@ class StageSpec:
     instance_resident_bytes: int | None = None
     work_buffer_bytes: int | None = None
     output_distributions: Mapping[str, Distribution] | None = None
+    kernel_spill_bytes: Mapping[str, int] | None = None
 
     def __post_init__(self):
         _ident(self.stage_id, "StageSpec.stage_id")
@@ -979,6 +980,13 @@ class StageSpec:
             for value in windows.values():
                 _int(value, "kernel memory window", minimum=1, maximum=CONTROL_INT_MAX)
             object.__setattr__(self, "kernel_memory_bytes", windows)
+        if self.kernel_spill_bytes is not None:
+            windows = _json_map(self.kernel_spill_bytes, 'StageSpec.kernel_spill_bytes')
+            if not windows.keys() <= set(self.occurrences):
+                raise _err('Kernel spill windows must name assigned occurrences')
+            for value in windows.values():
+                _int(value, 'Kernel spill window', maximum=CONTROL_INT_MAX)
+            object.__setattr__(self, 'kernel_spill_bytes', windows)
         if any(value is not None for value in (self.instance_resident_bytes, self.work_buffer_bytes,
                                                self.output_distributions)):
             _int(self.instance_resident_bytes, 'StageSpec.instance_resident_bytes', maximum=CONTROL_INT_MAX)
@@ -1107,6 +1115,7 @@ class ResidencyPlan:
     required_spill_bytes: int
     execution_progress: Mapping[str, Mapping[str, int]] = field(default_factory=dict)
     execution_group_progress: Mapping[str, Mapping[str, int]] = field(default_factory=dict)
+    checkpoint_workspace_bytes: int | None = None
 
     def __post_init__(self):
         groups = _tuple(self.simultaneous_groups, "ResidencyPlan.simultaneous_groups", lambda v, l: _str_tuple(v, l))
@@ -1114,6 +1123,9 @@ class ResidencyPlan:
         _int(self.control_reserved_bytes, "ResidencyPlan.control_reserved_bytes", maximum=CONTROL_INT_MAX)
         _int(self.consumer_reserved_slots, "ResidencyPlan.consumer_reserved_slots", maximum=CONTROL_INT_MAX)
         _int(self.required_spill_bytes, "ResidencyPlan.required_spill_bytes", maximum=CONTROL_INT_MAX)
+        if self.checkpoint_workspace_bytes is not None:
+            _int(self.checkpoint_workspace_bytes, 'ResidencyPlan.checkpoint_workspace_bytes',
+                 maximum=self.control_reserved_bytes)
         object.__setattr__(self, 'execution_progress', freeze_execution_progress(self.execution_progress))
         object.__setattr__(self, 'execution_group_progress', freeze_execution_progress(self.execution_group_progress))
 
@@ -1196,19 +1208,9 @@ class PhysicalDataflow:
             raise _err('Current physical plans require explicit stage resource and distribution proofs')
         if self.chunk_policies and self.checkpoint_storage_bytes is None:
             raise _err('Chunk policies require the original positive checkpoint storage proof')
-        occurrences = {occ for stage in self.stages for occ in stage.occurrences}
-        split_ids = {split.split_id for split in self.splits}
-        assigned = set()
-        for policy in self.chunk_policies.values():
-            if (not set(policy.occurrences) <= occurrences or not set(policy.source_split_ids) <= split_ids
-                    or assigned.intersection(policy.occurrences)):
-                raise _err('Chunk domains must have disjoint original occurrences and source splits')
-            assigned.update(policy.occurrences)
-        for exchange in self.exchanges:
-            if exchange.chunk_domain_id is not None:
-                policy = self.chunk_policies.get(exchange.chunk_domain_id)
-                if policy is None or policy.handoff_mode != exchange.mode:
-                    raise _err('Chunk exchange must name its original physical policy and mode')
+        from .chunk_assignment import validate_chunk_domain_membership
+        validate_chunk_domain_membership(stages=self.stages, splits=self.splits,
+            policies=self.chunk_policies, exchanges=self.exchanges, complete=True)
         _enum(self.recovery, "PhysicalDataflow.recovery", _RECOVERIES)
         object.__setattr__(self, "limitations", _tuple(self.limitations, "PhysicalDataflow.limitations", lambda v, l: _text(v, l, max_len=1024)))
         _ref(self.constants_ref, "PhysicalDataflow.constants_ref")
@@ -2253,6 +2255,9 @@ class WorkerEvent:
             validate_event_transport(self.kind, self.payload, work_id=self.work_id,
                                      assignment_epoch=self.assignment_epoch)
         _validate_worker_event_binding(self.schema, self.kind, self.payload)
+        if self.kind in CHILD_PROCESS_EVENTS:
+            from .worker_process import validate_child_process_control
+            validate_child_process_control(self.kind, self.payload, identity=vars(self))
         validate_chunk_event_shape(self.schema, self.kind, self.payload, self.payload_ref, identity=vars(self))
         if self.schema == CHUNK_EVENT_SCHEMA:
             return
@@ -2700,6 +2705,7 @@ class RuntimeServices:
     # Original admitted host facts, supplied by the host through the worker.
     # An explicit empty tuple grants no source access; there is no local default.
     host_source_domains: tuple[str, ...]
+    host_store_domains: tuple[str, ...]
 
     # Installed by the worker host. SQL and all relational semantics belong
     # to the operator; this one port supervises the process under the grant.
@@ -2730,6 +2736,7 @@ class RuntimeServices:
     # Passive original stage closure and one physical sender, never wire authority.
     request_bindings: RequestBindings | None = None
     request_control: RequestControl | None = None
+    measured_workspace: bool = False
 
     def __post_init__(self):
         if not isinstance(self.bounds, Bounds):
@@ -2741,6 +2748,17 @@ class RuntimeServices:
             _ident(domain, 'RuntimeServices.host_source_domains member')
         if domains != tuple(sorted(set(domains))):
             raise _err('RuntimeServices.host_source_domains must be unique and sorted')
+        domains = self.host_store_domains
+        if type(domains) is not tuple or len(domains) > self.bounds.max_nodes:
+            raise _err('RuntimeServices.host_store_domains requires a bounded tuple')
+        for domain in domains:
+            _ident(domain, 'RuntimeServices.host_store_domains member')
+        if domains != tuple(sorted(set(domains))):
+            raise _err('RuntimeServices.host_store_domains must be unique and sorted')
+        from .control_memory import json_memory
+        if domains:
+            json_memory(domains, maximum=self.bounds.max_control_bytes)
+        _bool(self.measured_workspace, 'RuntimeServices.measured_workspace')
         if self.execution_slots is not None:
             # Shape only: 09 still binds the actual admitted physical owner.
             # Static lookup never executes a property or a dynamic user hook.
@@ -3389,6 +3407,33 @@ def validate_take_all(max_rows, max_bytes):
         raise ValueError("Dataset.take_all max_bytes must be a positive integer")
 
 
+def validate_compile_action_fields(*, kind, action_id, arguments) -> Mapping[str, Json]:
+    """Return detached frozen consumer arguments after bounded passive validation.
+
+    Accept ordinary JSON and its original frozen representation. The original
+    1 MiB control document, 32-level and 65536-node limits apply before copying.
+    This does not receive a live plan, run, source or execution authority.
+    """
+    from types import SimpleNamespace
+    from .dataflow_codec import _Projection
+    from .recovery_contract import MAX_DOCUMENT_BYTES
+    _enum(kind, 'CompileAction.kind', _ACTION_KINDS)
+    _ident(action_id, 'CompileAction.action_id')
+    limits = SimpleNamespace(max_control_bytes=MAX_DOCUMENT_BYTES, max_depth=32)
+    checker = _Projection(limits, emit=False, exact_only=True)
+    checker.plain_map(arguments, checker.json, 1)
+    projector = _Projection(limits, emit=True, exact_only=True)
+    result = _json_map(projector.plain_map(arguments, projector.json, 1), 'CompileAction.arguments')
+    try:
+        if kind == 'take':
+            validate_take(result.get('limit', 20), result.get('format', 'rows'))
+        elif kind == 'take_all':
+            validate_take_all(result.get('max_rows'), result.get('max_bytes'))
+    except ValueError as exc:
+        raise _err(str(exc)) from exc
+    return result
+
+
 @dataclass(frozen=True, eq=False)
 class WorkerHostRef:
     """Borrow the original admitted host; equal fields never create authority.
@@ -3488,6 +3533,10 @@ class ArtifactFileWindow:
 
 @runtime_checkable
 class ArtifactStore(Protocol):
+    @property
+    def allocation_scope_id(self) -> str | None:
+        """Read this original store view's scope; None grants no scoped budget."""
+        ...
     def file_window(self, *, maximum: int) -> ArtifactFileWindow:
         """Read original file costs/free slots under the caller's finite bound."""
         ...
@@ -3502,6 +3551,25 @@ class ArtifactStore(Protocol):
 
 @runtime_checkable
 class SourceReader(Protocol):
+    def bind_frame_call(self, frame_call) -> None:
+        """Bind original frame accounting without transferring pending ownership."""
+        ...
+    @property
+    def end_of_input(self) -> bool:
+        """Whether real source EOF was read; restored pending replay may remain."""
+        ...
+    @property
+    def input_exhausted(self) -> bool:
+        """Whether real EOF and original restored pending replay are exhausted."""
+        ...
+    @property
+    def pending_record(self) -> Record | None:
+        """Borrow the original pending record; this is not consumption ACK."""
+        ...
+    @property
+    def read_sequence(self) -> int:
+        """Read the source's original sequence, never a consumer frontier."""
+        ...
     def open(self, split: SourceSplit, cursor: SourceCursor | None) -> None: ...
     def next_record(self) -> SourcePoll: ...
     def snapshot(self) -> SourceCursor: ...
@@ -3535,6 +3603,19 @@ class WorkerJournalPort(Protocol):
 class HostEndpoint(Protocol):
     @property
     def worker_identity(self) -> tuple[str, str]: ...
+
+    @property
+    def logical_worker_identity(self) -> tuple[str, int] | None:
+        """Current dispatched work/epoch; dispatch alone never proves started."""
+        ...
+
+    def binding_snapshot(self):
+        """Read one immutable EndpointBindingSnapshot without IO or installation.
+
+        The host supplies same-version physical, transport and work facts;
+        inability to obtain consistent facts fails instead of guessing defaults.
+        """
+        ...
 
     def deliver_reply(self, reply: ControlReply) -> None: ...
     def prepare(self, assignment: WorkerAssignment, *, deadline_ms: int,

@@ -836,7 +836,7 @@ def test_assignment_validate_only_checks_original_chunk_domain_membership():
     value, policy = assignment()
     payload = json.loads(wire.encode_wire(value, type_name='WorkerAssignment', bounds=bounds()))['payload']
     payload['chunk_policies'][policy.domain_id]['occurrences'] = ['f' * 64]
-    with pytest.raises(d.DataflowError, match='original assigned stage'):
+    with pytest.raises(d.DataflowError, match='original typed domain'):
         wire.validate_dataflow_record(payload, type_name='WorkerAssignment', bounds=bounds())
 
 

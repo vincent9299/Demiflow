@@ -67,6 +67,33 @@ def _validate_endpoint_fields(value):
 
 
 @dataclass(frozen=True)
+class EndpointBindingSnapshot:
+    """Passive original host facts; no grant, installation or started inference."""
+    worker_identity: tuple[str, str]
+    installed_transport: TransportEndpoint | None
+    work: tuple[str, int, str] | None
+    work_started: bool
+
+    def __post_init__(self):
+        if type(self.worker_identity) is not tuple or len(self.worker_identity) != 2:
+            _fail('Endpoint worker identity requires allocation and boot')
+        for value in self.worker_identity:
+            _text(value, 'Endpoint worker identity')
+        endpoint = self.installed_transport
+        if endpoint is not None and (type(endpoint) is not TransportEndpoint
+                or (endpoint.allocation_id, endpoint.boot_id) != self.worker_identity):
+            _fail('Installed transport differs from original worker identity')
+        if self.work is not None:
+            if type(self.work) is not tuple or len(self.work) != 3:
+                _fail('Endpoint work requires work, epoch and partition')
+            _text(self.work[0], 'Endpoint work id')
+            _integer(self.work[1], 'Endpoint work epoch')
+            _text(self.work[2], 'Endpoint partition')
+        if type(self.work_started) is not bool or self.work_started and self.work is None:
+            _fail('Started requires the exact original work')
+
+
+@dataclass(frozen=True)
 class TransportEndpoint:
     """Observed physical identity; capability offers do not authorize a reader."""
 

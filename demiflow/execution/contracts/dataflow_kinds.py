@@ -45,7 +45,9 @@ EMBEDDING_WORK_ADAPTER = 'detachable_http'
 
 SHUFFLE_ORDER_FIELD = "shuffle_order_version"
 SHUFFLE_ORDER_VERSION = "typed-multiset-v1"
-REQUEST_SHARE_EVENTS = frozenset(('request_share_request', 'request_share_return'))
+REQUEST_SHARE_EVENTS = frozenset(('request_share_request', 'request_share_return', 'request_share_cancel'))
+CHILD_PROCESS_EVENTS = frozenset(('child_process_intent', 'child_process_birth',
+                                'bind_child_request_scope', 'child_process_retired'))
 EXECUTION_SHARE_EVENTS = frozenset(('execution_share_request', 'execution_share_return', 'execution_demand'))
 ARTIFACT_CLEANUP_KINDS = frozenset(('inspect', 'settle_staging', 'release_staging', 'unpin',
                                     'release_closure', 'retire_scope'))
@@ -81,7 +83,7 @@ _MODEL_COMPILE = "demiflow.planning.dataflow_models:build_model_factory"
 _UNARY = "demiflow.execution.kernels.dataflow:invoke_unary"
 _BATCH = "demiflow.execution.kernels.dataflow:invoke_batch"
 _ORDER = "demiflow.execution.kernels.ordering:build_sort_runs"
-_REPARTITION = "demiflow.execution.exchange.dataflow_channels:repartition_records"
+_REPARTITION = "demiflow.execution.kernels.block_partition:partition_records"
 _MODEL_KERNEL = "demiflow.execution.operator_bindings.dataflow_models:bind_model_services"
 
 
@@ -240,5 +242,75 @@ TASK_KINDS = kinds_with('task')
 
 MANAGED_HTTP_DEVICES_FIELD = 'managed_http_devices'
 
-NATIVE_BATCH_SCHEMA = 'demiflow.native_batch_membership.v1'
+NATIVE_BATCH_LEGACY_SCHEMA = 'demiflow.native_batch_membership.v1'
+NATIVE_BATCH_SCHEMA = 'demiflow.native_batch_membership.v2'
 NATIVE_BATCH_KINDS = kinds_with("batch_membership")
+
+
+def validate_native_batch_membership(value, *, bounds, max_members=None, allow_legacy=False):
+    """Freeze original ordered members; v1 is explicit read-only history only."""
+    from .local_boundary import _Budget, _freeze
+    from .dataflow import _sha256, _ident, _int, CONTROL_INT_MAX
+    from .dataflow_errors import DataflowError
+    if type(allow_legacy) is not bool:
+        raise DataflowError('INVALID_CONTRACT', 'Native membership legacy mode must be explicit')
+    value = _Budget(bounds, durable=False).copy(value)
+    if type(value) is not dict:
+        raise DataflowError('INVALID_CONTRACT', 'Native membership requires a closed object')
+    legacy = value.get('schema') == NATIVE_BATCH_LEGACY_SCHEMA
+    if legacy and not allow_legacy:
+        raise DataflowError('INCOMPATIBLE_HISTORY', 'Old native batch has no original stable work proof')
+    expected = {'schema', 'partition', 'ordinal', 'members'} | (set() if legacy else {'work_id'})
+    if value.keys() != expected or value['schema'] not in (NATIVE_BATCH_SCHEMA, NATIVE_BATCH_LEGACY_SCHEMA):
+        raise DataflowError('INVALID_CONTRACT', 'Unknown native membership version or fields')
+    if not legacy:
+        _sha256(value['work_id'], 'Native batch work')
+    _ident(value['partition'], 'Native batch partition')
+    _int(value['ordinal'], 'Native batch ordinal', maximum=CONTROL_INT_MAX)
+    limit = bounds.max_nodes if max_members is None else max_members
+    _int(limit, 'Native batch member bound', minimum=1, maximum=bounds.max_nodes)
+    members = value['members']
+    if members is not None:
+        if type(members) is not list or not 1 <= len(members) <= limit:
+            raise DataflowError('INVALID_CONTRACT', 'Native batch exceeds its original member bound')
+        for member in members:
+            if type(member) is not list or len(member) != 2:
+                raise DataflowError('INVALID_CONTRACT', 'Native batch member requires record and payload digests')
+            for digest in member:
+                _sha256(digest, 'Native batch member')
+    return _freeze(value)
+
+
+def native_batch_key(*, action_id, node_id, work_id, partition, ordinal):
+    """Stable original work key shared by read/bind, independent of attempts."""
+    from .dataflow import _ident, _sha256, _int, CONTROL_INT_MAX
+    from .recovery_contract import identity
+    _ident(action_id, 'Native batch action')
+    _sha256(node_id, 'Native batch occurrence')
+    _sha256(work_id, 'Native batch work')
+    _ident(partition, 'Native batch partition')
+    _int(ordinal, 'Native batch ordinal', maximum=CONTROL_INT_MAX)
+    return identity([NATIVE_BATCH_SCHEMA, action_id, node_id, work_id, partition, ordinal])
+
+
+def native_batch_operation_id(*, action_id, node_id, work_id, partition, ordinal, operation):
+    """Identify read versus bind for the same stable original business batch."""
+    from .recovery_contract import identity
+    from .dataflow_errors import DataflowError
+    native_batch_key(action_id=action_id, node_id=node_id, work_id=work_id, partition=partition, ordinal=ordinal)
+    if type(operation) is not str or operation not in ('read', 'bind'):
+        raise DataflowError('INVALID_CONTRACT', 'Unknown native batch operation')
+    return identity([NATIVE_BATCH_SCHEMA, action_id, node_id, work_id, partition, ordinal, operation])
+
+
+def native_work_scope(occurrence, partition_id, stable_work_id, *, slot=None):
+    """Original dataflow-call-v3 scope; epoch never creates a new paid call."""
+    from .dataflow import _sha256, _ident, _int, CONTROL_INT_MAX
+    _sha256(occurrence, 'Native scope occurrence')
+    _ident(partition_id, 'Native scope partition')
+    _sha256(stable_work_id, 'Native scope work')
+    result = (occurrence, partition_id, stable_work_id)
+    if slot is not None:
+        _int(slot, 'Native scope slot', maximum=CONTROL_INT_MAX)
+        result += (slot,)
+    return result

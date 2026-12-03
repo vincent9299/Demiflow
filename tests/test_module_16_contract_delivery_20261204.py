@@ -1,0 +1,359 @@
+"""Original protocol bytes, passive admission and ownership regression evidence."""
+from dataclasses import FrozenInstanceError, replace
+import hashlib
+import json
+from types import MappingProxyType
+
+import pytest
+
+from demiflow.execution.contracts import dataflow as d, dataflow_codec as wire
+from demiflow.execution.contracts import record_codec as record, state_codec as state
+from test_runtime_v3_c import bounds, make
+
+
+def test_new_stage_and_residency_fields_preserve_legacy_bytes():
+    for name, field in [('StageSpec', 'kernel_spill_bytes'), ('ResidencyPlan', 'checkpoint_workspace_bytes')]:
+        old = make(name)
+        original = wire.encode_wire(old, type_name=name, bounds=bounds())
+        assert field not in json.loads(original)['payload']
+        value = replace(old, **{field: {} if name == 'StageSpec' else 0})
+        assert wire.decode_wire(wire.encode_wire(value, type_name=name, bounds=bounds()),
+                                type_name=name, bounds=bounds()) == value
+        assert wire.encode_wire(replace(value, **{field: None}), type_name=name, bounds=bounds()) == original
+
+
+@pytest.mark.parametrize('value', [True, -1, 2**63, 1.5])
+def test_invalid_residency_workspace_rejected_by_constructor_and_pure_wire(value):
+    base = make('ResidencyPlan')
+    with pytest.raises(d.DataflowError):
+        replace(base, checkpoint_workspace_bytes=value)
+    p = json.loads(wire.encode_wire(base, type_name='ResidencyPlan', bounds=bounds()))['payload']
+    p['checkpoint_workspace_bytes'] = value
+    with pytest.raises(d.DataflowError):
+        wire._validate_payload(p, 'ResidencyPlan')
+
+
+def test_checkpoint_workspace_cannot_exceed_original_control_reserve():
+    p = json.loads(wire.encode_wire(make('ResidencyPlan'), type_name='ResidencyPlan', bounds=bounds()))['payload']
+    p['checkpoint_workspace_bytes'] = p['control_reserved_bytes'] + 1
+    with pytest.raises(d.DataflowError):
+        wire._validate_payload(p, 'ResidencyPlan')
+
+
+def test_passive_compile_action_accepts_frozen_json_and_rejects_cycles():
+    source = MappingProxyType({'limit': 3, 'format': 'rows', 'nested': (1, MappingProxyType({'a': True}))})
+    result = d.validate_compile_action_fields(kind='take', action_id='action', arguments=source)
+    assert result['nested'][1]['a'] is True
+    with pytest.raises(TypeError):
+        result['limit'] = 4
+    cycle = {}; cycle['self'] = cycle
+    with pytest.raises(d.DataflowError):
+        d.validate_compile_action_fields(kind='take', action_id='action', arguments=cycle)
+
+
+@pytest.mark.parametrize('arguments', [{'limit': True}, {'format': 'invalid'}, {'limit': -1}, {'x': 'x' * 1048577}])
+def test_passive_action_rejects_invalid_or_unbounded_inputs(arguments):
+    with pytest.raises(d.DataflowError):
+        d.validate_compile_action_fields(kind='take', action_id='action', arguments=arguments)
+
+
+def test_runtime_store_domains_survive_all_nonwork_views():
+    services = make('RuntimeServices', bounds=bounds(), assignment=make('WorkerAssignment', bounds=bounds()), host_store_domains=('original',), measured_workspace=True)
+    for view in (services.with_source_snapshots({}), services.with_journal(object())):
+        assert view.host_store_domains == ('original',)
+        assert view.measured_workspace is True
+    with pytest.raises(d.DataflowError):
+        replace(services, measured_workspace=1)
+    for value in (['original'], ('z', 'a'), ('a', 'a'), ('',)):
+        with pytest.raises(d.DataflowError):
+            replace(services, host_store_domains=value)
+    assert replace(services, host_store_domains=()).host_store_domains == ()
+
+
+def pack(members):
+    return state._MAGIC + str(len(members)).encode() + b'\n' + b''.join(
+        state._header(occurrence, partition, body)[1] + body + b'\n'
+        for occurrence, partition, body in members)
+
+
+class Chunks:
+    def __init__(self, raw):
+        self.raw, self.closed, self.pulled = iter(raw), False, 0
+    def __iter__(self): return self
+    def __next__(self):
+        self.pulled += 1
+        return next(self.raw)
+    def close(self): self.closed = True
+
+
+def test_pack_stream_original_bytes_and_early_close():
+    body = pack([('one', 'p', b'first'), ('two', 'p', b'second')])
+    chunks = Chunks([body[i:i+3] for i in range(0, len(body), 3)])
+    assert list(state.iter_kernel_pack_members(chunks, bounds=bounds(), max_bytes=len(body))) == [
+        (('one', 'p'), b'first'), (('two', 'p'), b'second')]
+    assert chunks.closed
+    chunks = Chunks([body])
+    reader = state.iter_kernel_pack_members(chunks, bounds=bounds(), max_bytes=len(body))
+    assert next(reader)[1] == b'first'
+    reader.close()
+    assert chunks.closed
+    assert state.packed_member_storage_bound(5) >= len(body)
+
+
+@pytest.mark.parametrize('mutation', ['tail', 'truncate', 'digest', 'duplicate'])
+def test_pack_full_proof_rejects_corruption(mutation):
+    body = pack([('one', 'p', b'first'), ('one' if mutation == 'duplicate' else 'two', 'p', b'second')])
+    if mutation == 'tail': body += b'x'
+    if mutation == 'truncate': body = body[:-1]
+    if mutation == 'digest': body = body.replace(b'first', b'wrong')
+    chunks = Chunks([body])
+    with pytest.raises(d.DataflowError, match='CORRUPT_ARTIFACT'):
+        list(state.iter_kernel_pack_members(chunks, bounds=bounds(), max_bytes=len(body)))
+    assert chunks.closed
+
+
+def test_pack_preflight_rejects_before_source_pull():
+    chunks = Chunks([b'never read'])
+    with pytest.raises(d.DataflowError, match='BUDGET_EXCEEDED'):
+        list(state.iter_kernel_pack_members(chunks, bounds=bounds(), max_bytes=20, resident_bytes=1))
+    assert chunks.pulled == 0 and chunks.closed
+
+
+def test_json_shape_byte_cap_and_coalesce_denial_preserve_stream():
+    assert record.json_encoding_shape({'s': '中文'})[1] == len('{"s":"中文"}'.encode())
+    with pytest.raises(d.DataflowError, match='BUDGET_EXCEEDED'):
+        record.json_encoding_shape({'s': '中文'}, max_bytes=4)
+    b, value = bounds(), make('Record', payload_ref=None, inline={'a': 'b'}, encoded_bytes=record._typed_shape({'a': 'b'}, 10000)[0])
+    size, parts = record.frame_parts(value, b)
+    assert record.coalesce_frame_parts(parts, value, b, size=size, max_write_bytes=size, admit=lambda *_: False) is None
+    raw = b''.join(parts)
+    size, parts = record.frame_parts(value, b)
+    assert record.coalesce_frame_parts(parts, value, b, size=size, max_write_bytes=size, admit=lambda *_: True) == raw
+    assert list(parts) == []
+
+
+def arrow_fixture():
+    pa = pytest.importorskip('pyarrow')
+    batch = pa.record_batch({'v': [1, 2]})
+    header = {'v': 1, 'schema': hashlib.sha256(batch.schema.serialize().to_pybytes()).hexdigest(),
+        'count': 2, 'sizes': [record.mapped_row_bytes(batch, i, 1000000) for i in range(2)],
+        'members': ['a'*64, 'b'*64]}
+    raw = json.dumps(header, sort_keys=True, separators=(',', ':')).encode()
+    return batch, header, raw
+
+
+def test_arrow_original_frame_roundtrip_and_frozen_header():
+    batch, header, raw_header = arrow_fixture()
+    chunks = record.arrow_payload_chunks(batch, raw_header, estimate=4096, media_type=record.MAPPED_ARROW_MEDIA)
+    raw = b''.join(chunks)
+    decoded, frozen = record.decode_arrow_payload(raw, media_type=record.MAPPED_ARROW_MEDIA, bounds=bounds())
+    assert decoded.equals(batch)
+    assert d.thaw_json(frozen) == header
+    with pytest.raises(TypeError): frozen['v'] = 2
+
+
+@pytest.mark.parametrize('bad', ['schema', 'size', 'member', 'version'])
+def test_arrow_authenticated_header_tampering_rejected(bad):
+    batch, header, _ = arrow_fixture()
+    if bad == 'schema': header['schema'] = 'c'*64
+    if bad == 'size': header['sizes'][0] += 1
+    if bad == 'member': header['members'][1] = header['members'][0]
+    if bad == 'version': header['v'] = True
+    raw_header = json.dumps(header, separators=(',', ':')).encode()
+    raw = b''.join(record.arrow_payload_chunks(batch, raw_header, estimate=4096, media_type=record.MAPPED_ARROW_MEDIA))
+    with pytest.raises(d.DataflowError, match='CORRUPT_ARTIFACT'):
+        record.decode_arrow_payload(raw, media_type=record.MAPPED_ARROW_MEDIA, bounds=bounds())
+
+
+def test_binding_snapshot_distinguishes_dispatch_and_started():
+    from demiflow.execution.contracts.transport import EndpointBindingSnapshot
+    pending = EndpointBindingSnapshot(('allocation', 'boot'), None, ('work', 2, 'partition'), False)
+    assert not pending.work_started
+    assert replace(pending, work_started=True).work_started
+    with pytest.raises(d.DataflowError): replace(pending, work=None, work_started=True)
+    with pytest.raises(FrozenInstanceError): pending.work_started = True
+
+
+def birth_fixture():
+    from demiflow.execution.contracts.worker_process import ChildProcessBirth
+    return ChildProcessBirth('demiflow.child_process_birth.v1', 'run', 1, 'fence',
+        'scope', 'allocation', 'boot', 'provider', 'host', 'intent', 'machine',
+        'host-boot', 'pid-namespace', {'pid': 1, 'start': '101'}, {'pid': 2, 'start': '102'},
+        {'pid': 3, 'start': '103'}, {'device': 2, 'inode': 3}, '/original/evidence')
+
+
+def test_child_birth_and_exit_closed_roundtrip_and_binding():
+    from demiflow.execution.contracts import worker_process as process
+    from demiflow.execution.contracts.request_shares import child_request_sender_id
+    birth = birth_fixture()
+    value = process.encode_child_process_fact(birth, bounds=bounds())
+    assert process.decode_child_process_fact(value, bounds=bounds()) == birth
+    digest = process.child_process_birth_digest(birth)
+    assert digest == process.child_process_birth_digest(process.decode_child_process_fact(value, bounds=bounds()))
+    sender = child_request_sender_id(run_id='run', quota_epoch=1, scope_id='scope', allocation_id='allocation',
+        boot_id='boot', intent_id='intent', birth=birth)
+    assert len(sender) == 64
+    with pytest.raises(d.DataflowError):
+        child_request_sender_id(run_id='run', quota_epoch=1, scope_id='scope', allocation_id='allocation',
+            boot_id='new-boot', intent_id='intent', birth=birth)
+    for proof in (process.ChildExitProof('demiflow.child_process_exit.v1', 'intent', 'never_spawned', '/evidence', 10, None),
+                  process.ChildExitProof('demiflow.child_process_exit.v1', 'intent', 'tree_exited', '/evidence', 10, digest, True, True, True)):
+        encoded = process.encode_child_process_fact(proof, bounds=bounds())
+        assert process.decode_child_process_fact(encoded, bounds=bounds()) == proof
+    with pytest.raises(d.DataflowError):
+        process.ChildExitProof('demiflow.child_process_exit.v1', 'intent', 'tree_exited', '/evidence', 10, digest, True, 1, True)
+
+
+@pytest.mark.parametrize('change', [{'unknown': 1}, {'schema': 'bad'}, {'attempt': True}, {'parent': {'pid': 1, 'start': 1}}])
+def test_child_fact_rejects_unknown_and_nonoriginal_birth(change):
+    from demiflow.execution.contracts import worker_process as process
+    raw = process.encode_child_process_fact(birth_fixture(), bounds=bounds())
+    with pytest.raises(d.DataflowError):
+        process.decode_child_process_fact(dict(raw, **change), bounds=bounds())
+
+
+def test_child_control_uses_original_event_owner_and_protected_retirement():
+    from demiflow.execution.contracts import worker_process as process
+    from demiflow.execution.contracts.control_memory import control_completion
+    birth = birth_fixture()
+    payload = process.encode_child_process_control('child_process_birth', operation_id='operation',
+        intent_id='intent', birth=birth, bounds=bounds())
+    event = make('WorkerEvent', schema='demiflow.dataflow_event.v4', kind='child_process_birth',
+        work_id='a'*64, assignment_epoch=1, run_id=birth.run_id, attempt=birth.attempt, fence=birth.fence,
+        allocation_id=birth.allocation_id, boot_id=birth.boot_id, scope_id=birth.scope_id, payload_ref=None, payload=payload)
+    assert wire.decode_wire(wire.encode_wire(event, type_name='WorkerEvent', bounds=bounds()),
+                            type_name='WorkerEvent', bounds=bounds()) == event
+    with pytest.raises(d.DataflowError, match='FENCED'):
+        replace(event, boot_id='other', payload=d.thaw_json(event.payload))
+    assert control_completion('child_process_retired', {})
+    assert not control_completion('child_process_birth', payload)
+
+
+def test_ipc_requirement_cost_is_finite_and_immutable():
+    from demiflow.execution.contracts.worker_process import ProcessIORequirements
+    value = ProcessIORequirements(6, 20, 30, 10, 5)
+    assert value.resident_bytes == 65
+    for bad in (True, -1, 2**63):
+        with pytest.raises(d.DataflowError): replace(value, read_bytes=bad)
+
+
+def test_wait_v2_wire_and_child_wrapper_are_independent_versions():
+    from demiflow.execution.contracts import request_shares as shares
+    old = make('RequestShareRequest')
+    original = shares.encode_request_share_payload(old, bounds=bounds())
+    assert 'schema' not in original and 'wait_id' not in original
+    new = replace(old, schema='demiflow.request_share_request.v2', wait_id=old.operation_id, operation_id='7')
+    payload = shares.encode_worker_request_share(new, occurrence_id='a'*64, child_intent_id='child', bounds=bounds())
+    assert shares.decode_worker_request_share('request_share_request', payload, bounds=bounds()) == ('child', 'a'*64, new)
+    assert shares.decode_worker_request_share('request_share_request', {'occurrence_id': 'a'*64, 'command': original}, bounds=bounds()) == (None, 'a'*64, old)
+    for name, value in [('RequestShareRequest', new), ('RequestShareWakeup', shares.RequestShareWakeup(1, '7', '1', 'demiflow.request_share_wakeup.v2')),
+                        ('RequestShareCancel', shares.RequestShareCancel('sender', 1, '7', '1'))]:
+        assert wire.decode_wire(wire.encode_wire(value, type_name=name, bounds=bounds()), type_name=name, bounds=bounds()) == value
+    with pytest.raises(d.DataflowError): replace(new, wait_id='8')
+    with pytest.raises(d.DataflowError): replace(new, schema=None)
+
+
+def test_two_domain_assignment_preserves_unassigned_policy_without_authority():
+    from test_chunk_assignment import assignment
+    from test_chunk_contract import policy
+    first, _ = assignment()
+    second = policy(domain_id='b'*64, occurrences=('c'*64,), source_split_ids=('f'*64,))
+    value = replace(first, chunk_policies={**first.chunk_policies, second.domain_id: second})
+    assert wire.decode_wire(wire.encode_wire(value, type_name='WorkerAssignment', bounds=bounds()),
+                            type_name='WorkerAssignment', bounds=bounds()) == value
+    assert value.stages == first.stages
+    overlap = replace(second, source_split_ids=next(iter(first.chunk_policies.values())).source_split_ids)
+    with pytest.raises(d.DataflowError, match='disjoint'):
+        replace(first, chunk_policies={**first.chunk_policies, overlap.domain_id: overlap})
+
+
+def test_lease_reply_must_echo_applied_original_request():
+    from demiflow.execution.contracts import lease_control as lease
+    command = lease.encode_lease_renewal(operation_id='operation', run_id='run', attempt=1, fence='fence',
+        allocation_id='allocation', boot_id='boot', previous_expires_at_ms=10, expires_at_ms=20, bounds=bounds())
+    reply = lease.encode_lease_renewed(command, applied_expires_at_ms=20, bounds=bounds())
+    assert lease.decode_lease_renewed(reply, command=command, bounds=bounds())['applied_expires_at_ms'] == 20
+    for change in ({'boot_id': 'other'}, {'operation_id': 'other'}, {'previous_expires_at_ms': 9}, {'applied_expires_at_ms': 21}):
+        with pytest.raises(d.DataflowError, match='FENCED'):
+            lease.decode_lease_renewed(dict(reply, **change), command=command, bounds=bounds())
+    with pytest.raises(d.DataflowError):
+        lease.encode_lease_renewed(command, applied_expires_at_ms=True, bounds=bounds())
+
+
+def test_native_batch_keeps_original_work_stable_and_legacy_explicit():
+    from demiflow.execution.contracts import dataflow_kinds as kinds
+    identity = dict(action_id='action', node_id='a'*64, work_id='b'*64, partition='partition', ordinal=0)
+    key = kinds.native_batch_key(**identity)
+    assert key != kinds.native_batch_key(**dict(identity, work_id='c'*64))
+    assert kinds.native_batch_operation_id(**identity, operation='read') != kinds.native_batch_operation_id(**identity, operation='bind')
+    assert kinds.native_work_scope('a'*64, 'partition', 'b'*64, slot=2) == ('a'*64, 'partition', 'b'*64, 2)
+    request = dict(schema=kinds.NATIVE_BATCH_SCHEMA, work_id='b'*64, partition='partition', ordinal=0,
+                   members=[['d'*64, 'e'*64], ['d'*64, 'e'*64]])
+    assert len(kinds.validate_native_batch_membership(request, bounds=bounds(), max_members=2)['members']) == 2
+    legacy = dict(request, schema=kinds.NATIVE_BATCH_LEGACY_SCHEMA); del legacy['work_id']
+    with pytest.raises(d.DataflowError, match='INCOMPATIBLE_HISTORY'):
+        kinds.validate_native_batch_membership(legacy, bounds=bounds())
+    assert 'work_id' not in kinds.validate_native_batch_membership(legacy, bounds=bounds(), allow_legacy=True)
+
+
+def test_resource_isolation_and_lifecycle_are_passive_closed_facts():
+    from demiflow.resources.contracts import ResourceProfile, required_isolation, ResourceError
+    from demiflow.execution.contracts.operator_execution import validate_operator_lifecycle
+    profile = ResourceProfile({'cpu_millis': 1, 'memory_bytes': 1024}, requirements={'isolation': ['tree', 'process', 'tree']})
+    assert required_isolation(profile) == ('process', 'tree')
+    assert required_isolation(replace(profile, requirements={})) == ()
+    with pytest.raises(ResourceError): required_isolation(replace(profile, requirements={'isolation': 1}))
+    hooks = dict.fromkeys(('start', 'astart', 'astop', 'close', 'aclose'), False)
+    fact = dict(schema='demiflow.operator_lifecycle.v1', resolution='static', hooks=hooks)
+    validate_operator_lifecycle(fact)
+    with pytest.raises(d.DataflowError): validate_operator_lifecycle(dict(fact, hooks=dict(hooks, start=1)))
+    with pytest.raises(d.DataflowError): validate_operator_lifecycle(dict(fact, hooks=dict(hooks, start=None)))
+    validate_operator_lifecycle(dict(fact, resolution='after_construct', hooks=dict(hooks, start=None)))
+
+
+def test_physical_domain_cross_checks_match_constructor_and_wire():
+    from test_chunk_contract import policy
+    stages = tuple(make('StageSpec', stage_id=name, occurrences=(name*64,), partitions=(name,)) for name in ('a', 'b'))
+    splits = tuple(make('SourceSplit', source_id=name*64, split_id=split*64) for name, split in (('a', 'c'), ('b', 'd')))
+    policies = {name*64: policy(domain_id=name*64, occurrences=(source*64,), source_split_ids=(split*64,))
+                for name, source, split in (('e', 'a', 'c'), ('f', 'b', 'd'))}
+    physical = make('PhysicalDataflow', schema='demiflow.physical_dataflow.v7', stages=stages, splits=splits,
+        chunk_policies=policies, checkpoint_storage_bytes=1, exchanges=(), bounds=bounds())
+    raw = wire.encode_wire(physical, type_name='PhysicalDataflow', bounds=bounds())
+    assert wire.decode_wire(raw, type_name='PhysicalDataflow', bounds=bounds()) == physical
+    for bad in (replace(policies['e'*64], source_split_ids=('d'*64,)),
+                replace(policies['e'*64], source_split_ids=('c'*64, 'd'*64))):
+        with pytest.raises(d.DataflowError):
+            replace(physical, chunk_policies={**policies, bad.domain_id: bad})
+    payload = json.loads(raw)['payload']
+    payload['splits'][0]['source_id'] = 'b'*64
+    with pytest.raises(d.DataflowError): wire._validate_payload(payload, 'PhysicalDataflow')
+
+
+def test_all_six_historical_v3_frontier_families_preserve_only_real_roots():
+    from dataclasses import asdict
+    from demiflow.execution.contracts.worker_frontier import worker_frontier_roots
+    # Field families extracted from original writers 401a84fd,786d93ac,
+    # 5660f260,2b981523,d17fae5e,8dda9a26; never a new runtime frontier.
+    value = dict(schema='demiflow.worker-frontier.v3', nodes=[], splits=[], inputs=[], closed_inputs=[], closed_outputs=[])
+    assert worker_frontier_roots(value, bounds=bounds()) == ()
+    record_ref = make('ArtifactRef', media_type='application/x-demiflow-record-v3')
+    seal_ref = make('ArtifactRef', media_type='application/x-demiflow-finite-scope-v3')
+    delivery = dict(delivery_id='a'*64, producer_partition='p0', target_partition='p1', edge_id='b'*64,
+                    record_id='c'*64, sequence=1, route_epoch=0, route_sequence=1, ref=asdict(record_ref))
+    value.update(durable_deliveries={'a'*64: delivery}, emitted_eoi=[], metrics={'node': {'rows_input': 1, 'rows_output': 1}},
+                 event_sequence=1, consumed_deliveries=[])
+    assert worker_frontier_roots(value, bounds=bounds()) == (record_ref,)
+    for field, content in [('finished_ports', []), ('memory_frontiers', {'edge': {'producer': 1}})]:
+        value[field] = content
+        assert worker_frontier_roots(value, bounds=bounds()) == (record_ref,)
+    value['finite_reads'] = {'edge': {'seal_ref': asdict(seal_ref), 'positions': {'producer': 1}}}
+    assert worker_frontier_roots(value, bounds=bounds()) == (record_ref, seal_ref)
+    value['fixed_key_batches'] = True
+    value['consumed_deliveries'] = {'d'*64: 'channel'}
+    assert worker_frontier_roots(value, bounds=bounds()) == (record_ref, seal_ref)
+    bad = dict(value, metrics={'node': {'rows_input': 1, 'rows_output': asdict(record_ref)}})
+    with pytest.raises(d.DataflowError): worker_frontier_roots(bad, bounds=bounds())
+    with pytest.raises(d.DataflowError): worker_frontier_roots(dict(value, transport_tails={}), bounds=bounds())
+    bad = dict(value, durable_deliveries={'a'*64: dict(delivery, block=asdict(record_ref))})
+    with pytest.raises(d.DataflowError): worker_frontier_roots(bad, bounds=bounds())

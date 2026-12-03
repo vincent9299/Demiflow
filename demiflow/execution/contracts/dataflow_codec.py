@@ -45,13 +45,13 @@ from .dataflow import WORK_COMPLETION_SCHEMA_V2, WORK_COMPLETION_SCHEMA_V3, CUT_
 from .dataflow import RunResult, _validate_result_write_receipts, WorkChunk, ChunkFrontier, ChunkPolicy, DrainedDomainOutput
 from .recovery_contract import RunRef
 from .dataflow_errors import DATAFLOW_ERROR_CODES, DataflowError
-from .dataflow_kinds import REQUEST_SHARE_EVENTS, EXECUTION_SHARE_EVENTS
+from .dataflow_kinds import REQUEST_SHARE_EVENTS, EXECUTION_SHARE_EVENTS, CHILD_PROCESS_EVENTS
 from .transport import TransportEndpoint, TransferBlock
 
 from .execution_shares import (ExecutionGrant, ExecutionShareRequest, ExecutionShareReturn,
     ExecutionDemand, ExecutionShareReclaim, ExecutionShareWakeup)
 from .request_shares import (QuotaGrant, ShareWait, RequestIdentity, RequestShareRequest,
-    RequestShareReturn, RequestShareReclaim, RequestShareWakeup, RateLimit, QuotaLimit, QuotaRule,
+    RequestShareReturn, RequestShareCancel, RequestShareReclaim, RequestShareWakeup, RateLimit, QuotaLimit, QuotaRule,
     RequestResourceDeclaration, RequestPolicyDeclaration, RequestBindings)
 
 WIRE_SCHEMA = "demiflow.runtime_wire.v3"
@@ -79,7 +79,7 @@ _EFFECT_STATUSES = frozenset({"absent", "reserved", "sent", "confirmed", "unknow
 _EVENT_KINDS = frozenset({
     "ready", "progress", "cut", "effect", "artifact", "reserve", "read_action",
     "restrict_recovery", "check_grant", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_pressure", "work_started", "work_finished", "work_released",
-}) | REQUEST_SHARE_EVENTS | EXECUTION_SHARE_EVENTS
+}) | REQUEST_SHARE_EVENTS | EXECUTION_SHARE_EVENTS | CHILD_PROCESS_EVENTS
 from .checkpoint_kinds import CHECKPOINT_EVENTS
 _EVENT_KINDS |= CHECKPOINT_EVENTS
 from .checkpoint_storage_control import STORAGE_CHECKPOINT_EVENTS
@@ -168,7 +168,7 @@ _SHARE_IDENT = ('share_ident',)
 _SHARE_SEQUENCE = ('share_sequence',)
 _SHARE_HOLDER = ('share_holder',)
 _SHARE_WIRE_TYPES = frozenset(('ExecutionGrant', 'QuotaGrant', 'ShareWait', 'RequestIdentity',
-    'ExecutionShareRequest', 'ExecutionShareReturn', 'RequestShareRequest', 'RequestShareReturn',
+    'ExecutionShareRequest', 'ExecutionShareReturn', 'RequestShareRequest', 'RequestShareReturn', 'RequestShareCancel',
     'ExecutionDemand', 'ExecutionShareReclaim', 'ExecutionShareWakeup', 'RequestShareReclaim', 'RequestShareWakeup', 'RateLimit', 'QuotaLimit', 'QuotaRule',
     'RequestResourceDeclaration', 'RequestPolicyDeclaration', 'RequestBindings'))
 
@@ -236,6 +236,10 @@ _WIRE_TYPES = {
         ('sender_id', _SHARE_IDENT), ('quota_epoch', _i(1, maximum=CONTROL_INT_MAX)),
         ('operation_id', _SHARE_SEQUENCE), ('grant_id', _SHARE_SEQUENCE),
         ('idle_concurrency', _i(0, maximum=CONTROL_INT_MAX)), ('return_rate', _B))),
+    'RequestShareCancel': (RequestShareCancel, (
+        ('sender_id', _SHARE_IDENT), ('quota_epoch', _i(1, maximum=CONTROL_INT_MAX)),
+        ('operation_id', _SHARE_SEQUENCE), ('wait_id', _SHARE_SEQUENCE),
+        ('schema', ('lit', 'demiflow.request_share_cancel.v2')))),
     'DrainedDomainOutput': (DrainedDomainOutput, (
         ('schema', ('lit', 'demiflow.drained_domain_output.v1')),
         ('cut_id', _I), ('domain_id', _S), ('sink_id', _I),
@@ -889,9 +893,26 @@ def _wire_fields(type_name, payload, *, wire_schema=None, _history=False):
             schema, extra = _V4_FIELDS[type_name]
             return (('schema', ('lit', schema)), *original[1:], *extra)
         return original
-    if type_name == 'StageSpec' and payload.get('output_distributions') is not None:
-        return (*original, ('instance_resident_bytes', _i(maximum=CONTROL_INT_MAX)), ('work_buffer_bytes', _i(maximum=CONTROL_INT_MAX)),
-                ('output_distributions', ('dtomap', 'Distribution')))
+    if type_name in ('RequestShareRequest', 'RequestShareWakeup') and payload.get('schema') is not None:
+        suffix = 'request' if type_name == 'RequestShareRequest' else 'wakeup'
+        return (*original, ('wait_id', _SHARE_SEQUENCE),
+                ('schema', ('lit', 'demiflow.request_share_' + suffix + '.v2')))
+    if type_name == 'StageSpec':
+        fields = original
+        if payload.get('output_distributions') is not None:
+            fields = (*fields, ('instance_resident_bytes', _i(maximum=CONTROL_INT_MAX)),
+                      ('work_buffer_bytes', _i(maximum=CONTROL_INT_MAX)),
+                      ('output_distributions', ('dtomap', 'Distribution')))
+        if payload.get('kernel_spill_bytes') is not None:
+            fields = (*fields, ('kernel_spill_bytes', _JM))
+        return fields
+    if type_name == 'ResidencyPlan':
+        fields = original
+        if payload.get('execution_progress') or payload.get('execution_group_progress'):
+            fields = (*fields, ('execution_progress', _JMM), ('execution_group_progress', _JMM))
+        if payload.get('checkpoint_workspace_bytes') is not None:
+            fields = (*fields, ('checkpoint_workspace_bytes', _i(maximum=CONTROL_INT_MAX)))
+        return fields
     if type_name == 'ExchangeSpec' and payload.get('distribution') is not None:
         return (*original, ('distribution', _dto('Distribution')),
                 ('transport_requirement', _e({'any', 'same_process', 'same_host_shared'})),
@@ -946,8 +967,6 @@ def _wire_fields(type_name, payload, *, wire_schema=None, _history=False):
                              (('capture_cohort', _STRS),) if payload['schema'] in ('demiflow.dataflow_assignment.v7', 'demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10') else ()) + (
                              (('track_input_progress', _B),) if payload['schema'] in ('demiflow.dataflow_assignment.v8', 'demiflow.dataflow_assignment.v9', 'demiflow.dataflow_assignment.v10') else ()) + (
                              (('request_bindings', _dto('RequestBindings')),) if payload['schema'] == 'demiflow.dataflow_assignment.v10' else ())
-    if type_name == 'ResidencyPlan' and (payload.get('execution_progress') or payload.get('execution_group_progress')):
-        return (*original, ('execution_progress', _JMM), ('execution_group_progress', _JMM))
     if type_name == 'PhysicalDataflow' and payload.get('schema') in ('demiflow.physical_dataflow.v5', 'demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8'):
         fields = (('schema', ('lit', payload['schema'])), *original[1:],
                   ('jobs', _dtos('FitJobStage')), ('value_edges', _dtos('ValueEdge')),
@@ -1215,34 +1234,9 @@ def _cross_transport_assignment(payload):
         assigned = {occ for stage in payload['stages'] for occ in stage['occurrences']}
         if len(assigned) > payload['bounds']['max_nodes']:
             raise _err('Chunk assignment exceeds original node bound')
-        for key, policy in policies.items():
-            if key != policy['domain_id']:
-                raise _err('Assignment chunk policy requires its original typed domain')
-            if not assigned.intersection(policy['occurrences']):
-                raise DataflowError('FENCED', 'Chunk policy has no original assigned stage')
-        for stage in payload['stages']:
-            domains = [policy for policy in policies.values() if set(stage['occurrences']).intersection(policy['occurrences'])]
-            if len(domains) > 1 or domains and not set(stage['occurrences']) <= set(domains[0]['occurrences']):
-                raise DataflowError('FENCED', 'Chunk stage mixes original domain membership')
-            if domains and stage['occurrences'] != [occ for occ in domains[0]['occurrences'] if occ in stage['occurrences']]:
-                raise DataflowError('FENCED', 'Chunk stage changed original domain order')
-        for edge in (*payload['inputs'], *payload['outputs']):
-            domain = edge.get('chunk_domain_id')
-            attached = [stage for stage in payload['stages'] if set(stage['partitions']).intersection(
-                (*edge['producer_partitions'], *edge['consumer_partitions']))]
-            if domain is None:
-                if any(set(stage['occurrences']).intersection(policy['occurrences'])
-                       for stage in attached for policy in policies.values()):
-                    raise DataflowError('FENCED', 'Chunk stage has an undeclared ordinary boundary')
-            else:
-                policy = policies.get(domain)
-                if (policy is None or edge['mode'] != policy['handoff_mode'] or not attached
-                        or any(not set(stage['occurrences']) <= set(policy['occurrences']) for stage in attached)):
-                    raise DataflowError('FENCED', 'Chunk boundary differs from original typed domain')
-        for split in payload['source_splits']:
-            domains = [policy for policy in policies.values() if split['source_id'] in policy['occurrences']]
-            if domains and split['split_id'] not in domains[0]['source_split_ids']:
-                raise DataflowError('FENCED', 'Chunk source split differs from original domain')
+        from .chunk_assignment import validate_chunk_domain_membership
+        validate_chunk_domain_membership(stages=payload['stages'], splits=payload['source_splits'],
+            policies=policies, exchanges=(*payload['inputs'], *payload['outputs']), complete=False)
     if payload.get('schema') == 'demiflow.dataflow_assignment.v10':
         _check_request_declaration_budget(payload['request_bindings'], payload['bounds']['max_nodes'])
     if payload.get('native_limits') is not None:
@@ -1375,19 +1369,36 @@ def _cross_workerevent(p):
                 raise _err('Whole work_released has an unexpected completion media')
     if p['kind'] in REQUEST_SHARE_EVENTS | EXECUTION_SHARE_EVENTS:
         if (p['schema'] != 'demiflow.dataflow_event.v4' or type(p['payload']) is not dict
-                or p['payload'].keys() != {'occurrence_id', 'command'}):
+                or (p['payload'].keys() != {'occurrence_id', 'command'}
+                    and (p['kind'] not in REQUEST_SHARE_EVENTS
+                         or p['payload'].keys() != {'schema', 'child_intent_id', 'occurrence_id', 'command'}
+                         or p['payload']['schema'] != 'demiflow.worker_request_share.v2'))):
             raise _err('Worker share event requires an original work and a closed inline command')
         command_type = {
             'request_share_request': 'RequestShareRequest', 'request_share_return': 'RequestShareReturn',
+            'request_share_cancel': 'RequestShareCancel',
             'execution_share_request': 'ExecutionShareRequest', 'execution_share_return': 'ExecutionShareReturn',
             'execution_demand': 'ExecutionDemand',
         }[p['kind']]
         _validate_payload(p['payload']['command'], command_type)
+        if p['kind'] in REQUEST_SHARE_EVENTS:
+            from .request_shares import _identifier
+            occurrence = p['payload']['occurrence_id']
+            if p['kind'] == 'request_share_request':
+                _identifier(occurrence)
+            elif occurrence is not None:
+                raise _err('Request cleanup cannot carry a new occurrence authority')
+            if p['payload'].get('child_intent_id') is not None:
+                _identifier(p['payload']['child_intent_id'])
         if p['kind'] in EXECUTION_SHARE_EVENTS:
             occurrence = p['payload']['occurrence_id']
             _validate_field(occurrence, _OS if p['kind'] == 'execution_share_return' else _S,
                             'WorkerEvent.control_occurrence')
     elif p['kind'] in JOURNAL_EVENT_KINDS:
+        from .dataflow_kinds import CHILD_PROCESS_EVENTS
+        if p['kind'] in CHILD_PROCESS_EVENTS:
+            from .worker_process import validate_child_process_control
+            validate_child_process_control(p['kind'], p['payload'], identity=p)
         if p['schema'] == 'demiflow.dataflow_event.v4':
             if type(p['payload']) is not dict or 'operation_id' not in p['payload']:
                 raise _err('Worker journal RPC requires an inline inner operation ID')
@@ -1477,7 +1488,24 @@ def _cross_schedulechoice(p):
         raise _err("ScheduleChoice.work=None must be a bounded wait (retry_after_ms>0)")
 
 
+def _cross_request_wait(p, kind):
+    from .request_shares import _wait_version
+    _wait_version(p.get('schema'), p.get('wait_id'), p['operation_id'], kind)
+
+
+def _cross_residency(p):
+    workspace = p.get('checkpoint_workspace_bytes')
+    if workspace is not None and workspace > p['control_reserved_bytes']:
+        raise _err('Checkpoint workspace exceeds the original control reserve')
+
+
 def _cross_stagespec(p):
+    spill = p.get('kernel_spill_bytes')
+    if spill is not None:
+        if not spill.keys() <= set(p['occurrences']):
+            raise _err('Kernel spill windows must name assigned occurrences')
+        for value in spill.values():
+            _check_int(value, 'Kernel spill window', 0, CONTROL_INT_MAX)
     windows = p.get('kernel_memory_bytes')
     if windows is not None:
         if not windows or not windows.keys() <= set(p['occurrences']):
@@ -1531,18 +1559,9 @@ def _cross_physical(p):
     if schema in ('demiflow.physical_dataflow.v3', 'demiflow.physical_dataflow.v4') and (
             p['residency'].get('execution_progress') or p['residency'].get('execution_group_progress')):
         raise _err('Execution progress requires the current physical schema')
-    occurrences = {occ for stage in p['stages'] for occ in stage['occurrences']}
-    splits = {split['split_id'] for split in p['splits']}
-    assigned = set()
-    for key, policy in policies.items():
-        if key != policy['domain_id'] or not set(policy['occurrences']) <= occurrences or not set(policy['source_split_ids']) <= splits or assigned.intersection(policy['occurrences']):
-            raise _err('Chunk policies require disjoint original occurrences and source splits')
-        assigned.update(policy['occurrences'])
-    for edge in p['exchanges']:
-        if edge.get('chunk_domain_id') is not None:
-            policy = policies.get(edge['chunk_domain_id'])
-            if policy is None or policy['handoff_mode'] != edge['mode']:
-                raise _err('Chunk exchange must name its original physical policy and mode')
+    from .chunk_assignment import validate_chunk_domain_membership
+    validate_chunk_domain_membership(stages=p['stages'], splits=p['splits'],
+        policies=policies, exchanges=p['exchanges'], complete=True)
 
 
 def _cross_partitionwork(p):
@@ -2148,6 +2167,10 @@ def _cross_share_reclaim(payload):
 
 
 _CROSS_VALIDATORS = {
+    'RequestShareRequest': lambda p: _cross_request_wait(p, 'request'),
+    'RequestShareWakeup': lambda p: _cross_request_wait(p, 'wakeup'),
+    'RequestShareCancel': lambda p: _cross_request_wait(p, 'cancel'),
+    'ResidencyPlan': lambda p: _cross_residency(p),
     'DomainProof': _cross_domainproof,
     'DataflowGraph': _cross_graph,
     'PhysicalDataflow': _cross_physical,
@@ -3061,8 +3084,10 @@ def _identity_project(value):
             if not (isinstance(value, Record) and field.name == '_transport_hold')
             and not (isinstance(value, RuntimePolicy) and field.name in ("max_active_workers", "native_limits", "worker_mode")
                     and getattr(value, field.name) is None)
-            and not (isinstance(value, StageSpec) and field.name == "kernel_memory_bytes"
-                     and value.kernel_memory_bytes is None)
+            and not (isinstance(value, StageSpec) and field.name in {'kernel_memory_bytes', 'kernel_spill_bytes'}
+                     and getattr(value, field.name) is None)
+            and not (isinstance(value, ResidencyPlan) and field.name == 'checkpoint_workspace_bytes'
+                     and value.checkpoint_workspace_bytes is None)
             and not (isinstance(value, WorkerAssignment) and field.name == "native_limits"
                      and value.native_limits is None)
             and not (isinstance(value, WorkerAssignment) and field.name in {'exchange_shared_min_bytes', 'chunk_policies'}

@@ -9,7 +9,7 @@ EXECUTION_EFFECTS = frozenset({'pure', 'replayable_external', 'committing', 'unk
 HISTORICAL_KERNEL_EFFECTS = EXECUTION_EFFECTS | {'journaled'}
 _FIELDS = frozenset({'row_local', 'batch_membership', 'state_ownership', 'instance_scope',
     'input_distribution', 'field_lineage', 'output_cardinality', 'snapshot_mode', 'replay_equivalence'})
-_OPTIONAL_FIELDS = frozenset({'pending_image', 'business_wait', 'native_input'})
+_OPTIONAL_FIELDS = frozenset({'pending_image', 'business_wait', 'native_input', 'lifecycle'})
 _KEYS = ('execution_contract', 'ordered_output', 'binding_adapter')
 _INPUT_FIELDS = frozenset({'kind', 'keys', 'key_encoding_version', 'partition_function'})
 _DISTRIBUTIONS = ('unknown', 'single', 'hash', 'range', 'round_robin')
@@ -38,6 +38,8 @@ def validate_execution_contract(spec):
             or type(config['ordered_output']) is not bool
             or not isinstance(adapter, Mapping) or set(adapter) != {'adapter_id', 'version'}):
         raise _invalid('capability fields, ordered output or binding adapter')
+    if 'lifecycle' in contract:
+        validate_operator_lifecycle(contract['lifecycle'])
     if 'native_input' in contract:
         from .dataflow_kinds import kinds_with
         if (contract['native_input'] != 'preserve_backing'
@@ -131,6 +133,26 @@ def require_execution_contract(graph, *, historical=True):
         if node.kind in {'transform', 'relational'} and 'execution_contract' not in node.kernel.configuration:
             code = 'INCOMPATIBLE_HISTORY' if historical else 'INVALID_CONTRACT'
             raise DataflowError(code, 'Original graph lacks sealed operator execution capabilities')
+        if (not historical and node.kind in {'transform', 'relational'}
+                and 'lifecycle' not in node.kernel.configuration['execution_contract']):
+            raise _invalid('new execution requires explicit lifecycle facts')
+
+
+def validate_operator_lifecycle(value):
+    """Check sealed lifecycle.v1 facts without constructing or inspecting an owner.
+
+    Missing historical facts are handled by the original historical adapter.
+    Static hooks are booleans; after_construct may retain unknown hooks as None.
+    """
+    if (not isinstance(value, Mapping) or set(value) != {'schema', 'resolution', 'hooks'}
+            or value['schema'] != 'demiflow.operator_lifecycle.v1'
+            or value['resolution'] not in ('static', 'after_construct')
+            or not isinstance(value['hooks'], Mapping)
+            or set(value['hooks']) != {'start', 'astart', 'astop', 'close', 'aclose'}
+            or any(type(flag) is not bool and not (
+                value['resolution'] == 'after_construct' and flag is None)
+                for flag in value['hooks'].values())):
+        raise _invalid('closed lifecycle.v1 facts required')
 
 
 def business_wait_mode(spec):

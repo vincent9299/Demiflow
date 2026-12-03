@@ -9,6 +9,7 @@ from .recovery_contract import document, identifier
 from .transport import validate_transfer_payload
 
 WORKER_FRONTIER_V5 = 'demiflow.worker-frontier.v5'
+WORKER_FRONTIER_V3 = 'demiflow.worker-frontier.v3'
 WORKER_FRONTIER_V6 = 'demiflow.worker-frontier.v6'
 WORKER_FRONTIER_V7 = 'demiflow.worker-frontier.v7'
 _FIELDS = frozenset({'schema', 'nodes', 'splits', 'inputs', 'finished_ports',
@@ -60,6 +61,8 @@ def worker_frontier_roots(value, *, bounds):
     from .dataflow_codec import _walk_budget
     document(value, bounds.max_state_bytes)
     _walk_budget(value, bounds.max_depth)
+    if type(value) is dict and value.get('schema') == WORKER_FRONTIER_V3:
+        return _legacy_v3_roots(value, bounds=bounds)
     current = type(value) is dict and value.get('schema') == WORKER_FRONTIER_V7
     fields = _FIELDS | {'source_window_usage'} if current else _FIELDS
     if (type(value) is not dict or value.get('schema') not in (WORKER_FRONTIER_V5, WORKER_FRONTIER_V6, WORKER_FRONTIER_V7)
@@ -112,6 +115,89 @@ def worker_frontier_roots(value, *, bounds):
         for position in state['positions'].values():
             _integer(position)
     return tuple(refs)
+
+
+def _legacy_v3_roots(value, *, bounds):
+    """Read the six actual v3 writer families without inventing resume facts."""
+    from .dataflow import _sha256
+    base = {'schema', 'nodes', 'splits', 'inputs', 'closed_inputs', 'closed_outputs'}
+    durable = base | {'durable_deliveries', 'emitted_eoi', 'metrics', 'event_sequence', 'consumed_deliveries'}
+    ports = durable | {'finished_ports'}
+    memory = ports | {'memory_frontiers'}
+    finite = memory | {'finite_reads'}
+    if set(value) not in (base, durable, ports, memory, finite, finite | {'fixed_key_batches'}):
+        _bad('unknown original v3 writer field family')
+    if 'fixed_key_batches' in value and value['fixed_key_batches'] is not True:
+        _bad('original fixed-key marker must be true')
+    for name in ('nodes', 'splits', 'closed_inputs', 'closed_outputs', 'finished_ports', 'emitted_eoi'):
+        if name in value:
+            _ids(value[name])
+    inputs = value['inputs']
+    if type(inputs) is not list or any(type(pair) is not list or len(pair) != 2 for pair in inputs):
+        _bad('original v3 inputs must be pairs')
+    for pair in inputs:
+        for item in pair:
+            identifier(item)
+    if inputs != [list(pair) for pair in sorted(set(tuple(pair) for pair in inputs))]:
+        _bad('original v3 input pairs must be sorted and unique')
+    if set(value) == base:
+        return ()
+    _integer(value['event_sequence'])
+    _counters(value['metrics'])
+    if any(set(row) != {'rows_input', 'rows_output'} for row in value['metrics'].values()):
+        _bad('original v3 metrics require input and output row counters')
+    consumed = value['consumed_deliveries']
+    if type(consumed) is list:
+        _ids(consumed)
+        for delivery in consumed:
+            _sha256(delivery, 'Original consumed delivery')
+    elif 'finite_reads' in value:
+        _mapping(consumed)
+        for delivery, channel in consumed.items():
+            _sha256(delivery, 'Original consumed delivery')
+            identifier(channel)
+    else:
+        _bad('original v3 consumed deliveries require their writer representation')
+    if 'memory_frontiers' in value:
+        _counters(value['memory_frontiers'])
+    refs = {}
+    deliveries = value['durable_deliveries']
+    _mapping(deliveries)
+    if len(deliveries) > bounds.max_pending_events:
+        _bad('original durable deliveries exceed pending bound')
+    fields = {'delivery_id', 'producer_partition', 'target_partition', 'edge_id', 'record_id',
+              'sequence', 'route_epoch', 'route_sequence', 'ref'}
+    for delivery, payload in deliveries.items():
+        if type(payload) is not dict or payload.keys() != fields or payload['delivery_id'] != delivery:
+            _bad('original durable delivery requires exactly its nine fields')
+        for name in ('delivery_id', 'edge_id', 'record_id'):
+            _sha256(payload[name], 'Original durable ' + name)
+        for name in ('producer_partition', 'target_partition'):
+            identifier(payload[name])
+        for name in ('sequence', 'route_epoch', 'route_sequence'):
+            _integer(payload[name])
+        ref = _legacy_ref(payload['ref'])
+        if ref.media_type != 'application/x-demiflow-record-v3':
+            _bad('original durable delivery requires its bare record-v3 artifact')
+        refs[ref] = None
+    reads = value.get('finite_reads', {})
+    _mapping(reads)
+    if len(reads) > bounds.max_edges:
+        _bad('original finite reads exceed edge bound')
+    for state in reads.values():
+        if type(state) is not dict or state.keys() != {'seal_ref', 'positions'}:
+            _bad('original finite read requires seal and producer positions')
+        refs[_legacy_ref(state['seal_ref'])] = None
+        _mapping(state['positions'])
+        for position in state['positions'].values():
+            _integer(position)
+    return tuple(refs)
+
+
+def _legacy_ref(value):
+    if type(value) is not dict or value.keys() != {'store_id', 'key', 'digest', 'size_bytes', 'media_type'}:
+        _bad('original material requires its exact ArtifactRef fields')
+    return ArtifactRef(**value)
 
 
 def worker_frontier_source_window_usage(value, *, bounds):

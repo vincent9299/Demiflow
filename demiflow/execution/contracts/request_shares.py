@@ -458,10 +458,22 @@ class ShareWait:
 class RequestShareWakeup:
     quota_epoch: int
     operation_id: str
+    wait_id: str | None = None
+    schema: str | None = None
 
     def __post_init__(self):
         _integer(self.quota_epoch)
         request_operation_sequence(self.operation_id)
+        _wait_version(self.schema, self.wait_id, self.operation_id, 'wakeup')
+
+
+def _wait_version(schema, wait_id, operation_id, kind):
+    if schema is None and wait_id is None:
+        return  # Original single-wait protocol, never inferred as a v2 wait.
+    if schema != 'demiflow.request_share_' + kind + '.v2' or wait_id is None:
+        raise _invalid('Unknown or incomplete request wait version')
+    if request_operation_sequence(wait_id) > request_operation_sequence(operation_id):
+        raise _invalid('A wait identity cannot follow its current operation')
 
 
 def _positive(item):
@@ -477,16 +489,34 @@ class RequestShareRequest:
     identity: RequestIdentity
     desired_concurrency: int | None
     desired_rate_shares: Mapping[str, int]
+    wait_id: str | None = None
+    schema: str | None = None
 
     def __post_init__(self):
         _identifier(self.sender_id)
         _integer(self.quota_epoch)
         request_operation_sequence(self.operation_id)
+        _wait_version(self.schema, self.wait_id, self.operation_id, 'request')
         _typed(self.identity, RequestIdentity)
         if self.desired_concurrency is not None:
             _integer(self.desired_concurrency)
         object.__setattr__(self, 'desired_rate_shares', _mapping(self.desired_rate_shares,
                            'Request rate demand', _identifier, _positive))
+
+
+@dataclass(frozen=True)
+class RequestShareCancel:
+    """Retire one original wait; this never returns active HTTP quota."""
+    sender_id: str
+    quota_epoch: int
+    operation_id: str
+    wait_id: str
+    schema: str = 'demiflow.request_share_cancel.v2'
+
+    def __post_init__(self):
+        _identifier(self.sender_id)
+        _integer(self.quota_epoch)
+        _wait_version(self.schema, self.wait_id, self.operation_id, 'cancel')
 
 
 @dataclass(frozen=True)
@@ -534,6 +564,9 @@ class RequestAccess(Protocol):
     def check_active(self) -> None: ...
     def acquire(self, command: RequestShareRequest) -> tuple[QuotaGrant, ...] | ShareWait: ...
     def release(self, command: RequestShareReturn) -> None: ...
+    def cancel_wait(self, command: RequestShareCancel) -> None:
+        """Cancel only this sender/work/epoch wait, retaining active grants."""
+        ...
 
 
 class RequestControl(Protocol):
@@ -564,10 +597,13 @@ def request_control_value(value):
         return {key: request_control_value(item) for key, item in value.items()}
     if type(value) is tuple:
         return [request_control_value(item) for item in value]
-    if type(value) in (RequestIdentity, RequestShareRequest, RequestShareReturn, RequestShareReclaim, QuotaGrant,
+    if type(value) in (RequestIdentity, RequestShareRequest, RequestShareReturn, RequestShareCancel,
+                       RequestShareWakeup, RequestShareReclaim, QuotaGrant,
                        ShareWait, RateLimit, QuotaLimit, QuotaRule, RequestResourceDeclaration,
                        RequestPolicyDeclaration, RequestBindings):
-        return {part.name: request_control_value(getattr(value, part.name)) for part in fields(value)}
+        return {part.name: request_control_value(getattr(value, part.name)) for part in fields(value)
+                if not (type(value) in (RequestShareRequest, RequestShareWakeup)
+                        and value.schema is None and part.name in ('schema', 'wait_id'))}
     if type(value) in (int, float, str, bool) or value is None:
         return value
     raise _invalid('Request control payload contains an unsupported value')
@@ -581,13 +617,16 @@ def _bounded_document(value, bounds):
 
 
 def _fields(value, kind):
-    if not isinstance(value, Mapping) or value.keys() != {part.name for part in fields(kind)}:
+    expected = {part.name for part in fields(kind)}
+    if kind in (RequestShareRequest, RequestShareWakeup) and isinstance(value, Mapping) and 'schema' not in value:
+        expected -= {'schema', 'wait_id'}
+    if not isinstance(value, Mapping) or value.keys() != expected:
         raise _invalid('Unknown or missing request share payload field')
     return dict(value)
 
 
 def encode_request_share_payload(value, *, bounds):
-    if type(value) not in (RequestShareRequest, RequestShareReturn, RequestShareReclaim):
+    if type(value) not in (RequestShareRequest, RequestShareReturn, RequestShareCancel, RequestShareReclaim):
         raise _invalid('Unknown request share command')
     payload = request_control_value(value)
     _bounded_document(payload, bounds)
@@ -596,7 +635,7 @@ def encode_request_share_payload(value, *, bounds):
 
 def decode_request_share_payload(kind, payload, *, bounds):
     variants = {'request_share_request': RequestShareRequest, 'request_share_return': RequestShareReturn,
-                'share_reclaim': RequestShareReclaim}
+                'request_share_cancel': RequestShareCancel, 'share_reclaim': RequestShareReclaim}
     command = variants.get(kind) if type(kind) is str else None
     if command is None:
         raise _invalid('Unknown request share command')
@@ -741,25 +780,33 @@ def worker_request_sender_id(*, run_id, quota_epoch, scope_id, allocation_id, bo
     return identity(['native-request-sender-v1', run_id, quota_epoch, scope_id, allocation_id, boot_id])
 
 
-def encode_worker_request_share(command, *, occurrence_id, bounds):
+def encode_worker_request_share(command, *, occurrence_id, bounds, child_intent_id=None):
     if type(command) is RequestShareRequest:
         _identifier(occurrence_id)
-    elif type(command) is not RequestShareReturn or occurrence_id is not None:
+    elif type(command) not in (RequestShareReturn, RequestShareCancel) or occurrence_id is not None:
         raise _invalid('Invalid occurrence for a Worker request share command')
-    payload = {'occurrence_id': occurrence_id, 'command': encode_request_share_payload(command, bounds=bounds)}
+    if child_intent_id is not None:
+        _identifier(child_intent_id)
+    payload = {'schema': 'demiflow.worker_request_share.v2', 'child_intent_id': child_intent_id,
+               'occurrence_id': occurrence_id, 'command': encode_request_share_payload(command, bounds=bounds)}
     _bounded_document(payload, bounds)
     return payload
 
 
 def decode_worker_request_share(kind, payload, *, bounds):
-    if not isinstance(payload, Mapping) or payload.keys() != {'occurrence_id', 'command'}:
+    if not isinstance(payload, Mapping):
+        raise _invalid('Unknown or missing Worker request share field')
+    legacy = payload.keys() == {'occurrence_id', 'command'}
+    if not legacy and (payload.keys() != {'schema', 'child_intent_id', 'occurrence_id', 'command'}
+                       or payload['schema'] != 'demiflow.worker_request_share.v2'):
         raise _invalid('Unknown or missing Worker request share field')
     command = decode_request_share_payload(kind, payload['command'], bounds=bounds)
-    if type(command) not in (RequestShareRequest, RequestShareReturn):
+    if type(command) not in (RequestShareRequest, RequestShareReturn, RequestShareCancel):
         raise _invalid('Unsupported Worker request share command')
     occurrence_id = payload['occurrence_id']
-    encode_worker_request_share(command, occurrence_id=occurrence_id, bounds=bounds)
-    return occurrence_id, command
+    child_intent_id = None if legacy else payload['child_intent_id']
+    encode_worker_request_share(command, occurrence_id=occurrence_id, bounds=bounds, child_intent_id=child_intent_id)
+    return child_intent_id, occurrence_id, command
 
 
 def _worker_request_notice(binding, quota_epoch, kind):
@@ -808,10 +855,27 @@ def encode_worker_request_share_wakeup(binding, wakeup, *, bounds):
         raise _invalid('Expected a Worker request share wakeup')
     payload = _worker_request_notice(binding, wakeup.quota_epoch, 'request_share_wakeup')
     payload.update(quota_epoch=wakeup.quota_epoch, operation_id=wakeup.operation_id)
+    if wakeup.schema is not None:
+        payload.update(schema=wakeup.schema, wait_id=wakeup.wait_id)
     _bounded_document(payload, bounds)
     return payload
 
 
 def decode_worker_request_share_wakeup(payload, *, bounds):
-    _check_worker_request_notice(payload, kind='request_share_wakeup', fields={'quota_epoch', 'operation_id'}, bounds=bounds)
-    return RequestShareWakeup(payload['quota_epoch'], payload['operation_id'])
+    extra = {'schema', 'wait_id'} if isinstance(payload, Mapping) and 'schema' in payload else set()
+    _check_worker_request_notice(payload, kind='request_share_wakeup', fields={'quota_epoch', 'operation_id'} | extra, bounds=bounds)
+    return RequestShareWakeup(payload['quota_epoch'], payload['operation_id'], payload.get('wait_id'), payload.get('schema'))
+
+
+def child_request_sender_id(*, run_id, quota_epoch, scope_id, allocation_id, boot_id, intent_id, birth):
+    """Identify the actual physical child; work/epoch rebind never changes it."""
+    from .worker_process import ChildProcessBirth, child_process_birth_digest
+    for value in (run_id, scope_id, allocation_id, boot_id, intent_id):
+        _identifier(value)
+    _integer(quota_epoch)
+    if (type(birth) is not ChildProcessBirth or
+            (birth.run_id, birth.attempt, birth.scope_id, birth.allocation_id, birth.boot_id, birth.intent_id)
+            != (run_id, quota_epoch, scope_id, allocation_id, boot_id, intent_id)):
+        raise _invalid('Child sender differs from its original physical birth')
+    return identity(['native-child-request-sender-v1', run_id, quota_epoch, scope_id,
+                     allocation_id, boot_id, intent_id, child_process_birth_digest(birth)])

@@ -116,7 +116,7 @@ def control_completion(kind, payload):
     ordering notifications (including work_finished/work_released) stay FIFO.
     Their real owners still authenticate the original scope and effect facts.
     """
-    if kind in {'request_share_return', 'execution_share_return'}:
+    if kind in {'request_share_return', 'request_share_cancel', 'execution_share_return', 'child_process_retired'}:
         return True
     if _plain_mapping(payload) is None:
         return False
@@ -164,6 +164,10 @@ def journal_request_memory(event, *, maximum, shared_failures=False):
                 or type(payload['kind']) is not str or payload['kind'] not in _EFFECT_KINDS):
             return None
         completion = control_completion(event.kind, payload)
+    elif event.kind in {'child_process_intent', 'child_process_birth', 'bind_child_request_scope', 'child_process_retired'}:
+        from .worker_process import validate_child_process_control
+        validate_child_process_control(event.kind, payload, identity=vars(event))
+        completion = event.kind == 'child_process_retired'
     else:
         return None
     body = json_memory(payload, maximum=maximum)

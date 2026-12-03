@@ -136,6 +136,31 @@ def buffer_block_resident_charge(block):
     return block._transport_resident_charge
 
 
+@dataclass(frozen=True, slots=True)
+class BufferHoldingFacts:
+    """Pinned immutable backing facts for incremental local add/remove accounting.
+
+    Spans identify complete trusted parents, including overlapping views. The
+    layout is charged once per block identity. A zero body charge represents an
+    original validated producer hold, never permission to drop the owner pin.
+    This is process-local evidence and has no wire or resource-grant meaning.
+    """
+    block: object
+    identity: int
+    parent_spans: tuple[tuple[int, int], ...]
+    backing_bytes: int
+    layout_bytes: int
+    body_charge: int
+
+
+def buffer_block_holding_facts(block):
+    """Borrow this block's proven parents and layout while pinning its owner."""
+    if type(block) is not BufferBlock:
+        _fail('Holding facts require an original validated BufferBlock')
+    return BufferHoldingFacts(block, id(block), block._retained_spans,
+        block.resident_bytes, block._layout_resident_bytes, block._transport_resident_charge)
+
+
 def _owns_shared_backing(owner, buffers, physical=None):
     return (type(owner) is _SharedBackingOwner and buffers is not None
             and (physical is None or physical <= owner.backing_bytes)

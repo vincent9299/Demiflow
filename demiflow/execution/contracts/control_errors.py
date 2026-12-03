@@ -28,9 +28,11 @@ class ModelServiceConfigurationError(ModelServiceError, ValueError):
 COOPERATIVE_STOP_REASON = 'cooperative:operator_stop_file'
 COOPERATIVE_RUN_STOP_REASON = 'cooperative:run_cancelled'
 COOPERATIVE_FAILURE_STOP_REASON = 'cooperative:action_failed'
+COOPERATIVE_TERMINAL_STOP_REASON = 'cooperative:terminal_satisfied'
 _COOPERATIVE_STOPS = {COOPERATIVE_STOP_REASON: 'operator_stop_file',
                       COOPERATIVE_RUN_STOP_REASON: 'run_cancelled',
-                      COOPERATIVE_FAILURE_STOP_REASON: 'action_failed'}
+                      COOPERATIVE_FAILURE_STOP_REASON: 'action_failed',
+                      COOPERATIVE_TERMINAL_STOP_REASON: 'terminal_satisfied'}
 
 
 def cooperative_stop_error(reason):

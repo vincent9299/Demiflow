@@ -357,6 +357,110 @@ def pack_limit(bounds):
     return min(bounds.max_state_bytes // 4, bounds.max_control_bytes // 4,
                bounds.max_resident_bytes // 64, bounds.max_batch_bytes // 4, 65536)
 
+def packed_member_storage_bound(payload_bytes):
+    """Bound one original packed member or its individual-image fallback."""
+    if type(payload_bytes) is not int or not 0 <= payload_bytes <= 2**63 - 1:
+        raise DataflowError('INVALID_CONTRACT', 'Kernel payload bytes must be a nonnegative int63')
+    return payload_bytes + len(_MAGIC) + 2 + _HEADER_BYTES + 1
+
+def iter_kernel_pack_members(chunks, *, bounds, max_bytes, resident_bytes=None,
+                             retained=0, frame_call=None):
+    """Parse the original pack incrementally; only exhaustion proves the pack.
+
+    Returned bytes own their storage. The caller charges retained members on
+    later advances. Every pull reserves a possibly body-sized source chunk;
+    early close closes that same iterator and grants no complete-pack proof.
+    """
+    from .record_codec import admit_workspace
+    if (type(max_bytes) is not int or not 0 <= max_bytes <= pack_limit(bounds)
+            or type(retained) is not int or retained < 0):
+        raise DataflowError('BUDGET_EXCEEDED', 'Kernel pack exceeds its original bounded workspace')
+    iterator = iter(chunks)
+    chunk = b''
+    offset = total = 0
+    seen = set()
+
+    def admit(size):
+        admit_workspace(size, bounds, resident_bytes=resident_bytes, retained=retained)
+
+    def pull():
+        nonlocal chunk, offset, total
+        # Charge a full incoming chunk together with the previous chunk and
+        # the currently assembled member; the stream promises no chunk size.
+        admit(retained + 4 * max_bytes + 8192)
+        try:
+            chunk = next(iterator)
+        except StopIteration:
+            chunk, offset = b'', 0
+            return False
+        if type(chunk) is not bytes or total + len(chunk) > max_bytes:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Kernel pack stream exceeds its declared byte bound')
+        offset = 0
+        total += len(chunk)
+        return True
+
+    def read(size, *, line=False):
+        nonlocal offset
+        admit(retained + 4 * max_bytes + 8192)
+        value = bytearray()
+        while len(value) < size:
+            if offset == len(chunk):
+                if not pull():
+                    break
+                if not chunk:
+                    # Empty chunks cannot make progress within a byte bound.
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Empty kernel pack chunk')
+            end = min(len(chunk), offset + size - len(value))
+            if line:
+                newline = chunk.find(b'\n', offset, end)
+                if newline >= 0:
+                    end = newline + 1
+            value.extend(memoryview(chunk)[offset:end])
+            offset = end
+            if line and value[-1:] == b'\n':
+                break
+        return bytes(value)
+
+    def member():
+        value = json.loads(read(_HEADER_BYTES, line=True))
+        if (type(value) is not list or len(value) != 4
+                or type(value[0]) is not str or not 1 <= len(value[0]) <= 64
+                or type(value[1]) is not str or not 1 <= len(value[1]) <= 128
+                or type(value[2]) is not int or not 1 <= value[2] <= max_bytes
+                or type(value[3]) is not str or len(value[3]) != 64
+                or any(c not in '0123456789abcdef' for c in value[3])):
+            raise ValueError('kernel pack member header')
+        key = (value[0], value[1])
+        if key in seen:
+            raise ValueError('duplicate kernel pack member')
+        seen.add(key)
+        raw = read(value[2])
+        if (len(raw) != value[2] or hashlib.sha256(raw).hexdigest() != value[3]
+                or read(1) != b'\n'):
+            raise ValueError('kernel pack member digest/length')
+        return key, raw
+
+    try:
+        if read(len(_MAGIC), line=True) != _MAGIC:
+            raise ValueError('kernel pack version')
+        count = read(2, line=True)
+        if count not in tuple(str(n).encode() + b'\n' for n in range(2, _MAX_MEMBERS + 1)):
+            raise ValueError('kernel pack member count')
+        for _ in range(int(count)):
+            if frame_call is None:
+                yield member()
+            else:
+                yield frame_call(member, retained=retained)
+        if read(1):
+            raise ValueError('kernel pack trailing bytes')
+    except (ValueError, TypeError, UnicodeError, RecursionError) as error:
+        raise DataflowError('CORRUPT_ARTIFACT', str(error)) from error
+    finally:
+        chunk = b''
+        close = getattr(iterator, 'close', None)
+        if close is not None:
+            close()
+
 def _header(occurrence, partition, raw):
     if (type(occurrence) is not str or type(partition) is not str
             or not 1 <= len(occurrence) <= 64 or not 1 <= len(partition) <= 128):

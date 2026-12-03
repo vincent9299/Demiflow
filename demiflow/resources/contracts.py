@@ -686,6 +686,39 @@ def validate_observation(value):
     return value
 
 
+def required_isolation(profile: ResourceProfile) -> tuple[str, ...]:
+    """Project bounded isolation tokens without granting resources or querying hosts."""
+    if type(profile) is not ResourceProfile:
+        raise ResourceError('INVALID_SPEC', 'Isolation requires a ResourceProfile')
+    requirements = profile.requirements
+    if requirements is None:
+        return ()
+    _measure_document(requirements)
+    value = requirements.get('isolation')
+    if value is None and 'isolation' not in requirements:
+        return ()
+    if type(value) is str:
+        value = (value,)
+    if (type(value) not in (tuple, list) or len(value) > 256
+            or any(type(item) is not str or not item for item in value)):
+        raise ResourceError('INVALID_SPEC', 'Isolation must contain finite nonempty strings')
+    return tuple(sorted(set(value)))
+
+
+class WorkerPlacementProvider(Protocol):
+    """Read original host capabilities and birth facts; no resource mutation."""
+    def worker_argv(self, host_id) -> tuple[str, ...]:
+        """Return the original finite argv for this bound host without launching."""
+        ...
+    def verifies_running_observation(self, scope_id, allocation_id, boot_id,
+                                    observation, *, work_authority: bool) -> bool:
+        """Verify fresh physical birth and capacity; work authority also needs K3."""
+        ...
+    def device_host_feasible(self, host_id, profile) -> bool:
+        """Read verified static device feasibility, independently of current usage."""
+        ...
+
+
 class ResourceProvider(Protocol):
     def describe_and_normalize(self, binding, requirements, spec): ...
 
@@ -701,6 +734,9 @@ class ResourceProvider(Protocol):
 
 
 class ResourceState(Protocol):
+    def runtime_revision(self) -> str:
+        """Read the original resource owner's platform revision; absent proof is fenced."""
+        ...
     def accept_plan(self, context, validated_plan): ...
 
     def begin_close(self, context, close_spec): ...
