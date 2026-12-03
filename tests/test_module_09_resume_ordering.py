@@ -28,6 +28,8 @@ def test_resume_is_nonblocking_control_then_runs_at_original_business_boundary(t
             assert runner._cut_controls[-1]['kind'] == 'resume'
         item.worker.step(max_records=1, deadline_ms=50)
         assert runner._source_window.snapshot()[0].grant == grant
+        assert runner._source_window.snapshot()[0].consumed_rows == 0
+        item.worker.step(max_records=1, deadline_ms=50)
         assert runner._source_window.snapshot()[0].consumed_rows == 1
 
 
@@ -62,10 +64,14 @@ def test_resume_without_grant_never_reads_and_retry_does_not_reset_actual_use(tm
         reader = next(iter(item.worker._readers.values()))
         _send(item.worker, {'kind': 'resume', 'source_credit': None})
         item.worker.step(max_records=1, deadline_ms=50)
+        assert reader._next_sequence == 0 and not runner._source_window.can_read()
+        item.worker.step(max_records=1, deadline_ms=50)
         assert reader._next_sequence == 0 and runner._paused
         grant = SourceWindowGrant('1', 1, runner.bounds.max_row_bytes)
         credit = encode_source_window_grant(grant, bounds=runner.bounds)
         _send(item.worker, {'kind': 'resume', 'source_credit': credit})
+        item.worker.step(max_records=1, deadline_ms=50)
+        assert reader._next_sequence == 0
         item.worker.step(max_records=1, deadline_ms=50)
         assert reader._next_sequence == 1
         actual = runner._source_window.snapshot()

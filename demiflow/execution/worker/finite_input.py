@@ -289,14 +289,14 @@ class FiniteInputDrain:
                     return edge_id, entry
         return None
 
-    def step(self, *, max_records, deadline_ms):
+    def step(self, *, max_records, deadline_ms, _deadline=None):
         if (type(max_records) is not int or not 0 < max_records < 2**63
                 or type(deadline_ms) is not int or not 0 < deadline_ms < 2**63):
             raise DataflowError('INVALID_CONTRACT', 'Finite input step requires positive bounded records and deadline')
+        deadline = time.monotonic() + deadline_ms / 1000 if _deadline is None else _deadline
         if self._chunk is not None:
-            return self._chunk.step(max_records=max_records, deadline_ms=deadline_ms)
+            return self._chunk.step(max_records=max_records, deadline_ms=deadline_ms, _deadline=deadline)
         runner = self.runner
-        deadline = time.monotonic() + deadline_ms / 1000
         processed = 0
         while processed < max_records and time.monotonic() < deadline:
             if runner._cut is not None or runner._paused and not runner._park_requested:

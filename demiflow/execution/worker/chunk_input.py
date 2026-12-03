@@ -167,9 +167,10 @@ class ChunkInput:
             raise DataflowError('CORRUPT_ARTIFACT', 'Chunk input exceeds its actual declared output rows')
         return record
 
-    def step(self, *, max_records, deadline_ms):
+    def step(self, *, max_records, deadline_ms, _deadline=None):
         runner, services = self.drain.runner, self.drain._services
-        deadline, processed = time.monotonic() + deadline_ms / 1000, 0
+        deadline = time.monotonic() + deadline_ms / 1000 if _deadline is None else _deadline
+        processed = 0
         while not self.eof and processed < max_records and time.monotonic() < deadline:
             services.check_stop()
             if runner._cut is not None or runner._paused or not runner.input_ready(self.edge.consumer, self.edge.input_port):

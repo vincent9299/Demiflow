@@ -1216,7 +1216,8 @@ class WorkerGraphRunner:
         finally:
             self._step_lock.release()
 
-    def _drain_storage_pause(self, *, max_records, deadline_ms):
+    def _drain_storage_pause(self, *, max_records, deadline_ms, _deadline=None):
+        deadline = time.monotonic() + deadline_ms / 1000 if _deadline is None else _deadline
         if self._storage_pause_ready:
             return WorkerStep(processed=0, blocked=True, end_of_input=False, events=())
         processed = 0
@@ -1227,6 +1228,8 @@ class WorkerGraphRunner:
             # physical lease if that frontier cannot yet drain.
             return WorkerStep(processed=0, blocked=True, end_of_input=False, events=())
         for (occurrence, _), kernel in self.e._kernels.items():
+            if processed >= max_records or time.monotonic() >= deadline:
+                break
             previous = self._enter_node(occurrence)
             try:
                 for record in kernel.poll(allow_batch=False):
@@ -1236,9 +1239,9 @@ class WorkerGraphRunner:
                 self._leave_node(previous)
         # Existing finite folds may own a read stream across yields. Continue
         # only these admitted iterators; do not start another fold/input read.
-        if self._active_finishes:
-            processed += self._advance_input_completions(max_records=max_records,
-                                                        deadline_ms=deadline_ms, drain_only=True)
+        if self._active_finishes and processed < max_records and time.monotonic() < deadline:
+            processed += self._advance_input_completions(max_records=max_records-processed,
+                deadline_ms=deadline_ms, drain_only=True, _deadline=deadline)
         self._flush_delivery_blocks(reason='pause')
         if (not self._active_finishes and self._read_batch is None
                 and not any(kernel.physical_calls_pending for kernel in self.e._kernels.values())):
@@ -1508,20 +1511,31 @@ class WorkerGraphRunner:
         self.wake()
 
     def _step_owned(self, *, max_records, deadline_ms):
-        if max_records <= 0 or deadline_ms <= 0:
+        if (type(max_records) is not int or not 0 < max_records < 2**63
+                or type(deadline_ms) is not int or not 0 < deadline_ms < 2**63):
             raise DataflowError('INVALID_CONTRACT', 'step budgets must be positive')
+        deadline = time.monotonic() + deadline_ms / 1000
+        processed = 0
+        def remaining():
+            return processed < max_records and time.monotonic() < deadline
         # These bodies were published before the pause. Keep their producer
         # FIFO moving without executing a receiver callback or new input. A
         # later control-thread fallback must not overtake this original queue.
         transport_only = (self._storage_pause_id is not None or self._paused
                           or self._sealed_cut is not None or self._inputs_sealed
                           or self._checkpoint_window is not None)
-        processed = int(self._advance_local_delivery(material_only=True)) if transport_only else 0
+        with self._condition:
+            control_pending = self._storage_pause_id is None and bool(self._cut_controls)
+        if transport_only and not control_pending and remaining():
+            processed += int(self._advance_local_delivery(material_only=True))
         if self._storage_pause_id is not None:
-            drained = self._drain_storage_pause(max_records=max_records, deadline_ms=deadline_ms)
+            drained = self._drain_storage_pause(max_records=max_records-processed,
+                deadline_ms=deadline_ms, _deadline=deadline)
             return WorkerStep(processed + drained.processed, drained.blocked and not processed,
                               drained.end_of_input, drained.events)
         for (occurrence, _), kernel in self.e._kernels.items():
+            if not remaining():
+                break
             calls = getattr(kernel, '_calls', None)
             if calls is not None and calls._deferred_restore is not None:
                 reserve = (None if self._checkpoint_window is None else
@@ -1530,7 +1544,8 @@ class WorkerGraphRunner:
                 calls.activate_restored(reserve)
         if self.e._checkpoint_command is not None and self.e._checkpoint_handle is None:
             self._flush_delivery_blocks(reason='pause')
-        processed += int(self.e._capture_checkpoint_at_boundary(self))
+        if remaining():
+            processed += int(self.e._capture_checkpoint_at_boundary(self))
         # Once idle was reported, freeze the observed output frontier until
         # receipt/resume. Native futures may complete, but their input remains
         # in the cut and no unobserved output may cross it.
@@ -1546,6 +1561,8 @@ class WorkerGraphRunner:
                           and not (self._paused and self._idle_sent))
         if poll_ready:
             for (occurrence, _), kernel in self.e._kernels.items():
+                if not remaining():
+                    break
                 from demiflow.execution.operator_bindings.checkpoint import checkpoint_batch_rows
                 from demiflow.execution.worker.checkpoint_window import growth_scope
                 reservation, allow_batch = None, True
@@ -1576,11 +1593,11 @@ class WorkerGraphRunner:
         # original queued block is adopted per step, with no callback/frontier
         # advancement. This lets a fixed gap save complete while UDF admission
         # is stopped at the hard checkpoint window.
-        if self._checkpoint_window is not None and self._sealed_cut is None:
+        if self._checkpoint_window is not None and self._sealed_cut is None and remaining():
             processed += self._stage_checkpoint_ingress()
         reservation = None
         with self._condition:
-            head = self._next_input_command()
+            head = self._next_input_command() if remaining() else None
             reserve_data = (self._checkpoint_window is not None and head is not None
                 and head['kind'] == 'data' and not self._cut_controls
                 and self._sealed_cut is None)
@@ -1593,7 +1610,8 @@ class WorkerGraphRunner:
                     rows=head['block']['row_count'])
             head_blocked = reservation is None
         with self._condition:
-            command = (self._cut_controls.popleft() if self._cut_controls else
+            command = (None if not remaining() else
+                       self._cut_controls.popleft() if self._cut_controls else
                        head if not head_blocked and self._sealed_cut is None else None)
             self._active_command = command
             self._frame_metadata_bytes = None
@@ -1651,14 +1669,23 @@ class WorkerGraphRunner:
                 raise DataflowError('INVALID_CONTRACT', 'unknown business command')
             processed += 1
         replayed = False
-        if self._sealed_cut is None and not self._paused and not self._cut and self._replaying_checkpoint:
+        if remaining() and self._sealed_cut is None and not self._paused and not self._cut and self._replaying_checkpoint:
             count = self._checkpoint_replay.step(self)
             processed += count
             replayed = bool(count)
-        if self._sealed_cut is None and not self._paused and not self._cut and not replayed:
+        # Complete already admitted finite work before reading another source
+        # row, with the same remaining quantum and absolute deadline.
+        if (remaining() and self._sealed_cut is None and not (self._paused and self._idle_sent)
+                and (command is None or command['kind'] not in ('cut', 'receipt'))
+                and self._fixed_key_exclusion is None):
+            processed += self._advance_input_completions(max_records=max_records-processed,
+                deadline_ms=deadline_ms, _deadline=deadline)
+        if remaining() and self._sealed_cut is None and not self._paused and not self._cut and not replayed:
             if self._fixed_key_exclusion is not None:
                 processed += self._fixed_key_exclusion.step(self)
             for split_id, reader in (() if self._fixed_key_exclusion else self.e._readers.items()):
+                if not remaining():
+                    break
                 if split_id in self._finished_splits:
                     continue
                 self.services.check_stop()
@@ -1667,7 +1694,8 @@ class WorkerGraphRunner:
                     from .source_chunks import advance_source_chunk
                     source = reader.split.source_id
                     processed += advance_source_chunk(self, source, split_id, reader,
-                        max_records=max_records, deadline_ms=deadline_ms)
+                        max_records=max_records-processed,
+                        deadline_ms=max(1, int((deadline-time.monotonic()) * 1000)))
                     break
                 if not self._before_source_read():
                     break
@@ -1719,12 +1747,12 @@ class WorkerGraphRunner:
                 break
             # A partition can own no splits, e.g. more partitions than source blocks.
             for occ, node in self.e._node_specs.items():
-                if node.kind == 'source' and not any(s.source_id == occ for s in self._source_splits):
+                if not remaining():
+                    break
+                if (node.kind == 'source' and occ not in self._finished
+                        and not any(s.source_id == occ for s in self._source_splits)):
                     self._finish_node(occ)
-        if (self._sealed_cut is None and not (self._paused and self._idle_sent)
-                and (command is None or command['kind'] not in ('cut', 'receipt'))):
-            if self._fixed_key_exclusion is None:
-                processed += self._advance_input_completions(max_records=max_records, deadline_ms=deadline_ms)
+                    processed += 1
         if time.monotonic() - self._metrics_at >= .5:
             self._flush_metrics()
         done = set(self.e._node_specs).issubset(self._finished)
@@ -1777,7 +1805,8 @@ class WorkerGraphRunner:
                 'source_done': set(self.e._readers) <= self._finished_splits})
         if self.e._checkpoint_command is not None and self.e._checkpoint_handle is None:
             self._flush_delivery_blocks(reason='pause')
-        processed += int(self.e._capture_checkpoint_at_boundary(self))
+        if remaining():
+            processed += int(self.e._capture_checkpoint_at_boundary(self))
         if self._work_binding is not None:
             with self._condition:
                 self._drained_reason = (self._completion_reason()
@@ -3240,13 +3269,14 @@ class WorkerGraphRunner:
                     return processed
         return processed
 
-    def _advance_input_completions(self, *, max_records, deadline_ms, drain_only=False):
+    def _advance_input_completions(self, *, max_records, deadline_ms, drain_only=False, _deadline=None):
         # One deadline covers input reading, regions and port completion. An
         # admitted callback may return after it; that does not grant another
         # full quantum to the next independent phase.
-        deadline = time.monotonic() + deadline_ms / 1000
+        deadline = time.monotonic() + deadline_ms / 1000 if _deadline is None else _deadline
         self._park_finish_pending = False
-        processed = 0 if drain_only else self._finite_input.step(max_records=max_records, deadline_ms=deadline_ms)
+        processed = 0 if drain_only else self._finite_input.step(max_records=max_records,
+            deadline_ms=deadline_ms, _deadline=deadline)
         if self._work_binding is not None and self._work_binding[0].chunk is not None and self._finite_input.chunk_eof:
             self._chunk_closed_ports.add(self._finite_input._chunk.edge.edge_id)
         if processed >= max_records or time.monotonic() >= deadline:
