@@ -116,7 +116,8 @@ def test_publication_probes_actual_driver_without_worker_capacity(tmp_path, prov
         base.close()
 
 
-def test_owned_domain_uses_original_registered_owner_and_detects_changes(tmp_path):
+@pytest.mark.parametrize('use_worker_host', [False, True])
+def test_owned_domain_uses_original_registered_owner_and_detects_changes(tmp_path, use_worker_host):
     import hashlib
     from demiflow.execution.hosts.configuration import verify_owned_content_domain
     from demiflow.execution.hosts.store_capabilities import owned_content_namespace
@@ -128,24 +129,25 @@ def test_owned_domain_uses_original_registered_owner_and_detects_changes(tmp_pat
         namespace = run.object_namespace(logical)
         resource = object_namespace(run.ref.run_id, logical)
         assert resource in run.journal.object_roots()
-        binding = _declared_binding(base, 'local', ('local',))
+        binding = None if use_worker_host else _declared_binding(base, 'local', ('local',))
+        authority = {'worker_host': run.worker_host} if use_worker_host else {}
         with closing(RunArtifactStore(root=base.root, store_id=base.store_id, journal=port,
                 bounds=base._bounds, reclamation_binding=binding)) as store:
             before = store.open_file_slots
             proof = verify_owned_content_domain(resource=resource, store=store,
-                bounds=store._bounds, deadline=time.monotonic() + 5)
+                bounds=store._bounds, deadline=time.monotonic() + 5, **authority)
             assert proof.host_id == 'local' and proof.store_id == resource['root_id']
             assert proof.challenge_digest == hashlib.sha256(owner_bytes(resource)).hexdigest()
             assert not proof.online_reclamation and proof.root_identity is None
             assert store.open_file_slots == before
             (namespace / 'normal-file').write_bytes(b'ordinary output')
             assert verify_owned_content_domain(resource=resource, store=store,
-                bounds=store._bounds, deadline=time.monotonic() + 5) == proof
+                bounds=store._bounds, deadline=time.monotonic() + 5, **authority) == proof
             marker = namespace / '.owner'
             marker.write_bytes(b'x' * len(owner_bytes(resource)))
             with pytest.raises(DataflowError, match='marker changed'):
                 verify_owned_content_domain(resource=resource, store=store,
-                    bounds=store._bounds, deadline=time.monotonic() + 5)
+                    bounds=store._bounds, deadline=time.monotonic() + 5, **authority)
             marker.write_bytes(owner_bytes(resource))
             prior = namespace.with_name('original-root')
             namespace.rename(prior)
@@ -155,10 +157,50 @@ def test_owned_domain_uses_original_registered_owner_and_detects_changes(tmp_pat
             namespace.symlink_to(prior, target_is_directory=True)
             with pytest.raises(OSError):
                 verify_owned_content_domain(resource=resource, store=store,
-                    bounds=store._bounds, deadline=time.monotonic() + 5)
+                    bounds=store._bounds, deadline=time.monotonic() + 5, **authority)
             namespace.unlink()
             prior.rename(namespace)
             assert store.open_file_slots == before
+        base.close()
+
+
+def test_owned_domain_worker_host_rejects_conflicts_and_keeps_original_binding(tmp_path):
+    from dataclasses import replace
+    from demiflow.execution.hosts.configuration import verify_owned_content_domain
+    from demiflow.execution.storage.object_resources import object_namespace
+    from test_module_08_domain_proofs import _declared_binding
+    from test_runtime_v3_artifact_accounting import store_fixture
+    with store_fixture(tmp_path) as (run, base, port):
+        logical = tmp_path / 'output'
+        run.object_namespace(logical)
+        resource = object_namespace(run.ref.run_id, logical)
+        host = run.worker_host
+        args = dict(resource=resource, store=base, bounds=base._bounds)
+        before = base.open_file_slots
+        with pytest.raises(DataflowError, match='one original host authority'):
+            verify_owned_content_domain(**args, worker_host=host, provider=object(), deadline=time.monotonic()+5)
+        with pytest.raises(DataflowError, match='original installed Worker host'):
+            verify_owned_content_domain(**args, worker_host=replace(host, control=replace(host.control)),
+                                        deadline=time.monotonic()+5)
+        for deadline in (time.monotonic()-1, float('inf')):
+            with pytest.raises(DataflowError, match='deadline'):
+                verify_owned_content_domain(**args, worker_host=host, deadline=deadline)
+        for members in (('local',), ('foreign-host',)):
+            binding = _declared_binding(base, 'local', members)
+            with closing(RunArtifactStore(root=base.root, store_id=base.store_id, journal=port,
+                    bounds=base._bounds, reclamation_binding=binding)) as store:
+                original_slots = store.open_file_slots
+                if members == ('local',):
+                    proof = verify_owned_content_domain(resource=resource, store=store, bounds=base._bounds,
+                        worker_host=host, deadline=time.monotonic()+5)
+                    assert proof.host_id == 'local' and not proof.online_reclamation
+                else:
+                    with pytest.raises(DataflowError, match='outside the original proved membership'):
+                        verify_owned_content_domain(resource=resource, store=store, bounds=base._bounds,
+                            worker_host=host, deadline=time.monotonic()+5)
+                assert store.open_file_slots == original_slots
+        assert base.open_file_slots == before
+        assert not run.directory.with_name(run.directory.name + '-driver-resources').exists()
         base.close()
 
 

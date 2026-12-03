@@ -119,6 +119,53 @@ def test_start_failure_keeps_original_unit_reachable_until_physical_cleanup(tmp_
     assert provider.pool.snapshot()['charged'] == {'cpu_millis': 0, 'memory_bytes': 0}
 
 
+@pytest.mark.parametrize('close_fails', [False, True])
+def test_registered_unstarted_members_keep_original_allocation(tmp_path, monkeypatch, close_fails):
+    import threading
+    from demiflow.resources.capacity import track_owned_thread
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    release = threading.Event()
+    class Shell:
+        def __init__(self, *_):
+            self.members = [threading.Thread(target=release.wait, daemon=True) for _ in range(2)]
+            for member in self.members:
+                track_owned_thread(member)
+        def close(self):
+            if close_fails:
+                raise RuntimeError('cleanup is unfinished')
+    provider, control, immutable = _provider(tmp_path, monkeypatch, Shell)
+    observed = provider.ensure_present('allocation', immutable, deadline=time.monotonic()+3)
+    unit = control.units['allocation']
+    unit.ready.result(timeout=3)
+    exact = {'scope_id': 'scope', 'allocation_id': 'allocation',
+             'provider_uid': observed['provider_uid'], 'boot_id': observed['boot_id']}
+    try:
+        assert set(unit.host.members) == unit.owned
+        assert provider.ensure_absent(exact, 50)['cleanup'] == 'UNCONFIRMED'
+        assert live_thread_units(provider)
+        assert provider.pool.reservation_view('allocation')['state'] == 'BOUND'
+        with pytest.raises(DataflowError, match='cannot retire'):
+            control.retire('allocation')
+        unit.host.members[0].start()
+        assert provider.ensure_absent(exact, 50)['cleanup'] == 'UNCONFIRMED'
+        release.set()
+        unit.host.members[0].join(timeout=3)
+        # One positively finished member cannot prove the other has exited.
+        assert provider.ensure_absent(exact, 50)['cleanup'] == 'UNCONFIRMED'
+        unit.host.members[1].start()
+        unit.host.members[1].join(timeout=3)
+        assert provider.ensure_absent(exact, 500)['cleanup'] == 'CONFIRMED'
+        assert provider.pool.snapshot()['charged'] == {'cpu_millis': 0, 'memory_bytes': 0}
+        assert not live_thread_units(provider)
+    finally:
+        release.set()
+        for member in unit.host.members:
+            if member.ident is None:
+                member.start()
+            member.join(timeout=3)
+        provider.ensure_absent(exact, 1000)
+
+
 def test_historical_parent_exit_without_original_unit_cannot_confirm_descendants(tmp_path):
     from demiflow.resources.process_unit import _save
     process = subprocess.Popen([sys.executable, '-B', '-c', 'pass'])

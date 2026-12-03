@@ -634,26 +634,51 @@ def verify_external_publication_domain(*, declaration, challenge_ref, store, bou
         challenge_ref=challenge_ref, store=store, bounds=bounds, deadline=deadline, provider=provider)
 
 
-def verify_owned_content_domain(*, resource, store, bounds, deadline, provider=None):
+def _publication_worker_host(store, *, worker_host, deadline):
+    from .store_capabilities import collector_host_id
+    host_id = current_publication_host(worker_host=worker_host, deadline=deadline)
+    binding = store.reclamation_binding
+    if binding is not None:
+        if (binding['root_identity']['provider_id'] != worker_host.provider
+                or collector_host_id(binding, deadline=deadline) != host_id):
+            raise DataflowError('FENCED', 'Publication observer differs from its original collector binding')
+    return host_id
+
+
+def verify_owned_content_domain(*, resource, store, bounds, deadline, provider=None, worker_host=None):
     """Observe the actual Driver and one registered run object's physical root.
 
     No new nonce is written: the original charged owner marker is inspected.
-    Registration, typed material ownership and reclamation remain with 14/15.
+    Pass either the original admitted ``worker_host`` or installed ``provider``;
+    conflicting inputs are rejected. Both paths preserve the caller's finite
+    deadline, namespace/FD checks and optional original collector binding.
+    The returned proof grants no GC authority. Registration, typed material
+    ownership and reclamation remain with 14/15.
     """
     import hashlib
     from .domain_probe import _check_collector_probe, _check_driver_probe, _OriginalDriverProbe, remaining
     from .store_capabilities import owned_content_namespace
     from ..storage.object_resources import owner_bytes
     from ..contracts.record_codec import admit_workspace
-    observer = _publication_observer(store, deadline=deadline, provider=provider)
+    if provider is not None and worker_host is not None:
+        raise DataflowError('INVALID_CONTRACT', 'Publication requires one original host authority')
+    if worker_host is not None:
+        host_id = _publication_worker_host(store, worker_host=worker_host, deadline=deadline)
+    else:
+        observer = _publication_observer(store, deadline=deadline, provider=provider)
+        host_id = observer.host_id
     admit_workspace(8192, bounds)
     # Root + marker remain open while a second no-follow walk checks the path.
     with store.file_slots(4):
         namespace = owned_content_namespace(resource, deadline=deadline)
-    check = _check_driver_probe if type(observer) is _OriginalDriverProbe else _check_collector_probe
-    check(observer, store, deadline=deadline)
+    if worker_host is not None:
+        if _publication_worker_host(store, worker_host=worker_host, deadline=deadline) != host_id:
+            raise DataflowError('FENCED', 'Publication observer lost its original Driver identity')
+    else:
+        check = _check_driver_probe if type(observer) is _OriginalDriverProbe else _check_collector_probe
+        check(observer, store, deadline=deadline)
     remaining(deadline)
-    return DomainProof(host_id=observer.host_id, store_id=resource['root_id'],
+    return DomainProof(host_id=host_id, store_id=resource['root_id'],
         challenge_digest=hashlib.sha256(owner_bytes(resource)).hexdigest(),
         namespace_digest=namespace, durable=True)
 

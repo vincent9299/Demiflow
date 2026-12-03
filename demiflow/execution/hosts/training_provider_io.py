@@ -49,15 +49,21 @@ class ProviderCalls:
             if time.monotonic() >= deadline:
                 raise TimeoutError("Original provider call has not returned")
             yield
-        while not _TRANSPORT_LIMIT.acquire(blocking=False):
+        while True:
             if time.monotonic() >= deadline:
                 raise TimeoutError("Training provider transport capacity exhausted")
+            if _TRANSPORT_LIMIT.acquire(blocking=False):
+                break
             yield
         completion = Future()
         self.outstanding = completion
         try:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Provider operation expired before authorization")
             if before_start is not None:
                 before_start()  # Driver thread, after capacity and immediately before transport.
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Provider operation expired before transport")
             threading.Thread(name='demiflow-fit-provider', daemon=True, target=_invoke,
                              args=(completion, getattr(self.provider,method), args, deadline)).start()
         except BaseException:

@@ -16,6 +16,12 @@ from demiflow.execution.hosts.endpoints import _EndpointBase, _startup_deadline,
 from demiflow.execution.worker.runtime import validate_worker_launch
 
 
+def _member_pending(thread):
+    # Registration precedes start at some call sites. Only a started, finished
+    # thread proves exit; an unstarted member can still execute in this unit.
+    return thread.ident is None or thread.is_alive()
+
+
 class _ThreadUnit:
     def __init__(self, launch, *, spec_hash, envelope, context=None,
                  unit_fd=None, envelope_path=None, autostart=True):
@@ -44,7 +50,7 @@ class _ThreadUnit:
         with self.owned_lock:
             # Dead threads have positive exit evidence and need not accumulate
             # across task/actor rotations inside one long-lived allocation.
-            self.owned = {t for t in self.owned if t.is_alive()}
+            self.owned = {t for t in self.owned if _member_pending(t)}
             self.owned.add(thread)
 
     def _run(self):
@@ -120,10 +126,11 @@ class _ThreadUnit:
                 with self.owned_lock:
                     owned = tuple(self.owned)
                 for thread in owned:
-                    if thread is not threading.current_thread():
+                    if thread.ident is not None and thread is not threading.current_thread():
                         thread.join(timeout=max(0, deadline-time.monotonic()))
-                if any(thread.is_alive() for thread in owned):
-                    return False
+                with self.owned_lock:
+                    if any(_member_pending(thread) for thread in self.owned):
+                        return False
             else:
                 self.cleanup_error = None
         if not self._stop_sent and self.thread.is_alive():
@@ -136,11 +143,12 @@ class _ThreadUnit:
         with self.owned_lock:
             owned = tuple(self.owned)
         for thread in owned:
-            if thread is not threading.current_thread():
+            if thread.ident is not None and thread is not threading.current_thread():
                 thread.join(timeout=max(0, deadline-time.monotonic()))
-        stopped = not self.thread.is_alive() and all(not t.is_alive() for t in owned)
-        if stopped:
-            self._release_unit()
+        with self.owned_lock:
+            stopped = not self.thread.is_alive() and not any(_member_pending(t) for t in self.owned)
+            if stopped:
+                self._release_unit()
         return stopped
 
     def _release_unit(self):
@@ -215,7 +223,7 @@ class DataflowThreadConnector:
         unit = self.units.get(allocation_id)
         if unit is not None:
             with unit.owned_lock:
-                if unit.thread.is_alive() or any(thread.is_alive() for thread in unit.owned):
+                if unit.thread.is_alive() or any(_member_pending(thread) for thread in unit.owned):
                     raise DataflowError('FENCED', 'cannot retire a live thread host or owned thread')
             if getattr(unit, 'unit_fd', None) is not None:
                 raise DataflowError('FENCED', 'cannot retire a thread allocation still holding its unit')
@@ -394,7 +402,7 @@ def live_thread_units(provider):
     for unit in units:
         with unit.owned_lock:
             owned = tuple(unit.owned)
-        live |= unit.thread.is_alive() or any(thread.is_alive() for thread in owned)
+        live |= unit.thread.is_alive() or any(_member_pending(thread) for thread in owned)
         if not live and getattr(unit, 'unit_identity', None) is not None:
             from pathlib import Path
             from demiflow.resources.process_observation import unit_lock_status
