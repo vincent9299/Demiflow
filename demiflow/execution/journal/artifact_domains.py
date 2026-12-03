@@ -140,9 +140,18 @@ def _external_maximum(bounds):
     return min(bounds.max_control_bytes, bounds.max_state_bytes, 65536)
 
 
-def _source(db, source_key, maximum):
+def _source(db, source_key, maximum, *, memory_admission=None):
     """Reject large original metadata in SQLite, before materializing its text."""
     identifier(source_key)
+    if memory_admission is not None:
+        size = db.execute('SELECT length(CAST(document AS BLOB)) FROM runtime_sources WHERE action_id=?',
+                          (source_key,)).fetchone()
+        if size is None:
+            return None
+        if type(size[0]) is not int or not 0 < size[0] <= maximum:
+            raise DataflowError('BUDGET_EXCEEDED', 'Original external fact exceeds its metadata ceiling')
+        memory_admission.reserve_raw(size[0])
+        maximum = min(maximum, size[0])
     row = db.execute('SELECT length(CAST(document AS BLOB)), '
         'CASE WHEN length(CAST(document AS BLOB))<=? THEN document END '
         'FROM runtime_sources WHERE action_id=?', (maximum, source_key)).fetchone()
@@ -151,6 +160,8 @@ def _source(db, source_key, maximum):
     if row[1] is None or not 0 < row[0] <= maximum:
         raise DataflowError('BUDGET_EXCEEDED', 'Original external fact exceeds its metadata ceiling')
     try:
+        if memory_admission is not None:
+            return memory_admission.decode(row[1], object_pairs_hook=_pairs)
         return json.loads(row[1], object_pairs_hook=_pairs)
     except (ValueError, RecursionError) as exc:
         raise DataflowError('CORRUPT_ARTIFACT', 'Invalid original external fact') from exc
@@ -187,6 +198,18 @@ def _challenge_key(action_id, occurrence_id, declaration):
 
 def _publication_key(operation_id):
     return identity(['external-content-challenge-publication-v1', operation_id])
+
+
+def _challenge_reference_key(action_id, declaration, challenge_ref):
+    return identity(['external-content-challenge-reference-v1', action_id, declaration, challenge_ref])
+
+
+def _immutable_source(db, source_key, value, maximum):
+    raw = document(value, maximum).decode()
+    prior = _source(db, source_key, maximum)
+    if prior is not None and prior != value:
+        raise DataflowError('FENCED', 'Original external source identity changed')
+    db.execute('INSERT OR IGNORE INTO runtime_sources(action_id,document) VALUES (?,?)', (source_key, raw))
 
 
 def _challenge_intent(value, operation_id, maximum):
@@ -254,6 +277,8 @@ def prepare_external_challenge(journal, fence, *, action_id, occurrence_id, decl
             value = _challenge_intent(prior, operation_id, maximum)
             published = _source(db, _publication_key(operation_id), maximum)
             _challenge_charge(db, operation_id, 64 if published is None else 32)
+            _immutable_source(db, _challenge_reference_key(action_id, declared, value['challenge_ref']),
+                              dict(operation_id=operation_id), maximum)
             return _freeze_json(value, 'Original external challenge')
         if not db.execute('SELECT 1 FROM runtime_actions WHERE action_id=? AND result IS NULL',
                           (action_id,)).fetchone():
@@ -268,6 +293,8 @@ def prepare_external_challenge(journal, fence, *, action_id, occurrence_id, decl
         journal.reserve_budgets_in_transaction(db, operation_id,
             {'artifact_staging_bytes': (64, original_bounds.max_spill_bytes)})
         db.execute('INSERT INTO runtime_sources(action_id,document) VALUES (?,?)', (operation_id, raw))
+        _immutable_source(db, _challenge_reference_key(action_id, declared, value['challenge_ref']),
+                          dict(operation_id=operation_id), maximum)
     return _freeze_json(value, 'Original external challenge')
 
 
@@ -300,3 +327,156 @@ def settle_external_challenge(journal, fence, *, operation_id, bounds):
         journal._storage_usage(db)
         db.execute('INSERT INTO runtime_sources(action_id,document) VALUES (?,?)',
                    (source_key, document(value, maximum).decode()))
+
+
+def _external_proof(value):
+    from demiflow.execution.contracts.dataflow import DomainProof
+    if type(value) is not DomainProof:
+        raise DataflowError('INVALID_CONTRACT', 'External binding requires the original DomainProof')
+    if not value.durable or value.online_reclamation:
+        raise DataflowError('FENCED', 'Persistent external read proof cannot grant engine reclamation')
+    return value
+
+
+def _external_key(provider, proof):
+    return identity(['external-content-domain-proof-v1', provider, proof.store_id,
+                     proof.host_id, proof.namespace_digest, proof.challenge_digest])
+
+
+def _external_link_key(action_id, occurrence_id, provider, store_identity, host_id):
+    return identity(['external-content-occurrence-binding-v1', action_id, occurrence_id,
+                     provider, store_identity, host_id])
+
+
+def _external_binding(db, source_key, maximum, *, memory_admission=None):
+    """Read a registered provider fact, retaining its original sealed provenance."""
+    from dataclasses import asdict
+    from demiflow.objects import ObjectRef, validate_external_content_declaration
+    from demiflow.execution.contracts.dataflow import DomainProof, thaw_json
+    value = _source(db, source_key, maximum, memory_admission=memory_admission)
+    if (type(value) is not dict or set(value) != {'schema', 'action_id', 'occurrence_id', 'operation_id',
+            'provider', 'store_identity', 'declaration', 'proof', 'challenge_ref', 'sealed_digest'}
+            or value['schema'] != 'demiflow.external_content_binding.v1'):
+        raise DataflowError('FENCED', 'Missing registered original external binding')
+    declared = thaw_json(validate_external_content_declaration(value['declaration']))
+    proof = _external_proof(DomainProof(**value['proof']))
+    challenge = ObjectRef(**value['challenge_ref'])
+    if (source_key != _external_key(value['provider'], proof)
+            or value['provider'] != declared['provider'] or value['store_identity'] != declared['store_identity']
+            or proof.store_id != declared['store_identity']['store_id'] or proof.challenge_digest != challenge.sha256):
+        raise DataflowError('FENCED', 'External binding differs from its original provider identity')
+    intent = _challenge_intent(_source(db, value['operation_id'], maximum,
+        memory_admission=memory_admission), value['operation_id'], maximum)
+    published = _source(db, _publication_key(value['operation_id']), maximum, memory_admission=memory_admission)
+    if (value['action_id'] != intent['action_id'] or value['declaration'] != intent['declaration']
+            or value['challenge_ref'] != intent['challenge_ref'] or type(published) is not dict
+            or set(published) != {'schema', 'operation_id', 'declaration', 'challenge_ref',
+                                  'namespace_digest', 'physical_version', 'pending_absent'}
+            or published['schema'] != EXTERNAL_PUBLICATION or published['operation_id'] != value['operation_id']
+            or published['declaration'] != declared or published['challenge_ref'] != asdict(challenge)
+            or published['namespace_digest'] != proof.namespace_digest or published['pending_absent'] is not True):
+        raise DataflowError('FENCED', 'External binding lost its actual original challenge publication')
+    _challenge_charge(db, value['operation_id'], 32)
+    return value
+
+
+def register_external_content_binding(journal, fence, *, action_id, occurrence_id,
+                                      declaration, proof, challenge_ref, bounds):
+    """Record 08's original host result while 14 still holds the verified domain."""
+    from dataclasses import asdict
+    from demiflow.objects import ObjectRef
+    declared, facts, _ = _external_sealed(journal, action_id, occurrence_id, declaration, bounds)
+    proof = _external_proof(proof)
+    maximum = _external_maximum(bounds)
+    if (type(challenge_ref) is not ObjectRef or proof.store_id != declared['store_identity']['store_id']
+            or proof.challenge_digest != challenge_ref.sha256):
+        raise DataflowError('FENCED', 'External proof differs from its original challenge')
+    challenge = asdict(challenge_ref)
+    with journal.execution_guard(fence) as db:
+        _external_current(db, action_id, facts, bounds.max_control_bytes)
+        index = _source(db, _challenge_reference_key(action_id, declared, challenge), maximum)
+        if type(index) is not dict or set(index) != {'operation_id'}:
+            raise DataflowError('FENCED', 'External proof has no original admitted challenge')
+        operation_id = index['operation_id']
+        intent = _challenge_intent(_source(db, operation_id, maximum), operation_id, maximum)
+        if (intent['action_id'] != action_id or intent['declaration'] != declared or intent['challenge_ref'] != challenge):
+            raise DataflowError('FENCED', 'External proof changed its original challenge provenance')
+        observed = _external_observation(journal, intent, maximum)
+        if (_source(db, _publication_key(operation_id), maximum)
+                != dict(schema=EXTERNAL_PUBLICATION, operation_id=operation_id, **observed)
+                or observed['namespace_digest'] != proof.namespace_digest):
+            raise DataflowError('FENCED', 'External domain has no matching settled actual publication')
+        _challenge_charge(db, operation_id, 32)
+        source_key = _external_key(declared['provider'], proof)
+        prior = _source(db, source_key, maximum)
+        value = dict(schema='demiflow.external_content_binding.v1', action_id=action_id,
+            occurrence_id=occurrence_id, operation_id=operation_id, provider=declared['provider'],
+            store_identity=declared['store_identity'], declaration=declared, proof=asdict(proof),
+            challenge_ref=challenge, sealed_digest=identity(facts))
+        if prior is not None:
+            # Another original occurrence can use the same proved immutable
+            # domain. Its link adds provenance; the original origin stays put.
+            original = _external_binding(db, source_key, maximum)
+            if any(original[name] != value[name] for name in value if name != 'occurrence_id'):
+                raise DataflowError('FENCED', 'External domain proof changed its original provider or source')
+        else:
+            _immutable_source(db, source_key, value, maximum)
+        link = dict(schema='demiflow.external_content_binding_link.v1', action_id=action_id,
+                    occurrence_id=occurrence_id, binding_key=source_key, host_id=proof.host_id,
+                    provider=declared['provider'], store_identity=declared['store_identity'], sealed_digest=identity(facts))
+        _immutable_source(db, _external_link_key(action_id, occurrence_id,
+            declared['provider'], declared['store_identity'], proof.host_id), link, maximum)
+
+
+def external_content_binding(journal, reference, *, bounds):
+    """Locate the exact original persistent dependency; never inspect a URI."""
+    from dataclasses import asdict
+    from demiflow.execution.contracts.dataflow import ExternalContent, _freeze_json
+    if type(reference) is not ExternalContent or reference.retention != 'provider_persistent':
+        raise DataflowError('FENCED', 'External dependency requires its original persistent provider')
+    maximum = _external_maximum(bounds)
+    with journal._connection() as db:
+        db.execute('BEGIN')
+        value = _external_binding(db, _external_key(reference.provider, reference.domain), maximum)
+        facts = _source(db, value['action_id'] + '-dataflow-sealed', bounds.max_control_bytes)
+        if facts is None or identity(facts) != value['sealed_digest']:
+            raise DataflowError('FENCED', 'External dependency lost its original sealed provenance')
+    if (value['proof'] != asdict(reference.domain) or value['provider'] != reference.provider
+            or value['store_identity']['store_id'] != reference.store_id):
+        raise DataflowError('FENCED', 'External dependency differs from its original domain proof')
+    return _freeze_json(value, 'Original external content binding')
+
+
+def worker_external_binding(journal, *, action_id, occurrence_id, host_id, provider, store_identity,
+                            bounds, memory_admission):
+    """Read the binding for this authenticated work's actual lease host."""
+    from demiflow.execution.contracts.dataflow import _freeze_json, thaw_json
+    from demiflow.objects import validate_external_content_declaration
+    declaration = dict(provider=provider, store_identity=store_identity, retention='provider_persistent')
+    declared = thaw_json(validate_external_content_declaration(declaration))
+    for name in (action_id, occurrence_id, host_id):
+        identifier(name)
+    if memory_admission is None:
+        raise DataflowError('FENCED', 'External binding read requires its original control memory admission')
+    maximum = _external_maximum(bounds)
+    with journal._connection() as db:
+        db.execute('BEGIN')
+        facts = _source(db, action_id + '-dataflow-sealed', bounds.max_control_bytes,
+                        memory_admission=memory_admission)
+        if facts is None or not db.execute('SELECT 1 FROM runtime_actions WHERE action_id=?', (action_id,)).fetchone():
+            raise DataflowError('FENCED', 'External binding lost its original sealed action')
+        link = _source(db, _external_link_key(action_id, occurrence_id, provider,
+            declared['store_identity'], host_id), maximum, memory_admission=memory_admission)
+        expected = dict(schema='demiflow.external_content_binding_link.v1', action_id=action_id,
+                        occurrence_id=occurrence_id, host_id=host_id, provider=provider,
+                        store_identity=declared['store_identity'], sealed_digest=identity(facts))
+        if type(link) is not dict or set(link) != {*expected, 'binding_key'} or any(
+                link[name] != value for name, value in expected.items()):
+            raise DataflowError('FENCED', 'External binding has no original occurrence and admitted host')
+        value = _external_binding(db, link['binding_key'], maximum, memory_admission=memory_admission)
+        if (value['proof']['host_id'] != host_id or value['declaration'] != declared
+                or value['action_id'] != action_id or value['sealed_digest'] != link['sealed_digest']):
+            raise DataflowError('FENCED', 'External binding differs from its original action or host')
+    result = {name: value[name] for name in ('provider', 'store_identity', 'proof')}
+    memory_admission.admit_value(result)
+    return _freeze_json(result, 'Original worker external content binding')

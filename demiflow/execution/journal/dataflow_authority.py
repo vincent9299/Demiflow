@@ -1537,6 +1537,8 @@ class DriverJournalService:
         identifier(command.node_id)
         if command.action_id != self._action.action_id:
             raise DataflowError("FENCED", "native command belongs to another action")
+        if command.operation == 'external_content_binding':
+            return self._external_content_binding(command, lease=lease)
         if command.reservation is not None:
             from demiflow.execution.journal.request_budget import reserve
             return reserve(self, command, event=event, lease=lease)
@@ -1613,6 +1615,34 @@ class DriverJournalService:
         if command.request_ref is None:
             raise DataflowError('INVALID_CONTRACT', 'native command needs a request ref')
         return self.read_control_json(command.request_ref)
+
+    def _external_content_binding(self, command, *, lease):
+        from demiflow.execution.contracts.dataflow import thaw_json, thaw_record_value
+        from .artifact_domains import worker_external_binding
+        current = getattr(self._control_local, 'authorized_dispatch', None)
+        if current is None or current[1] != lease or lease is None:
+            raise DataflowError('FENCED', 'External binding requires its original authenticated worker dispatch')
+        event, _ = current
+        options = thaw_json(command.options)
+        if (type(options) is not dict or set(options) != {'provider', 'store_identity'}
+                or any(value is not None for value in (command.request_ref, command.value_ref, command.reservation))
+                or command.request_key != identity(['external-content-binding-query-v1',
+                                                    options['provider'], options['store_identity']])
+                or command.operation_id != identity(['external-content-binding-query-v1',
+                    command.action_id, command.node_id, command.request_key])):
+            raise DataflowError('INVALID_CONTRACT', 'External binding query changed its closed original identity')
+        payload = thaw_record_value(event.payload) if event.payload is not None else {}
+        with self._lock:
+            authorized, binding = self._authorize_worker_rpc(event, payload)
+            if (event.work_id is None or event.assignment_epoch is None or binding['work_id'] != event.work_id
+                    or authorized != lease or event.kind != 'native_request' or _native_command(payload) != command
+                    or command.node_id not in self._worker_occurrences.get((lease.allocation_id, lease.boot_id), ())):
+                raise DataflowError('FENCED', 'External binding query lacks its current original work and occurrence')
+        value = worker_external_binding(self._journal, action_id=command.action_id,
+            occurrence_id=command.node_id, host_id=lease.host_id, provider=options['provider'],
+            store_identity=options['store_identity'], bounds=self._bounds,
+            memory_admission=self.control_memory_port())
+        return NativeJournalReply(command.operation_id, value, None)
 
     def _read_action(self, action_id):
         identifier(action_id)

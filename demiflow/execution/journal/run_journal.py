@@ -1636,6 +1636,19 @@ class RunJournal:
         from .artifact_domains import settle_external_challenge
         return settle_external_challenge(self, fence, operation_id=operation_id, bounds=bounds)
 
+    def register_external_content_binding(self, fence, *, action_id, occurrence_id,
+                                          declaration, proof, challenge_ref, bounds):
+        """Bind a sealed occurrence to its actually verified persistent domain."""
+        from .artifact_domains import register_external_content_binding
+        return register_external_content_binding(self, fence, action_id=action_id,
+            occurrence_id=occurrence_id, declaration=declaration, proof=proof,
+            challenge_ref=challenge_ref, bounds=bounds)
+
+    def external_content_binding(self, reference, *, bounds):
+        """Read the original provider provenance for a typed material dependency."""
+        from .artifact_domains import external_content_binding
+        return external_content_binding(self, reference, bounds=bounds)
+
     def record_request_sender(self, fence, binding, *, provider_uid=None):
         """Record one authenticated physical sender before its first share grant.
 
