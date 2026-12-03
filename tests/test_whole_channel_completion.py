@@ -319,7 +319,8 @@ def test_stopped_output_needs_explicit_original_proof_in_both_recovery_carriers(
 
 
 def test_restored_durable_wave_uses_acknowledged_completion_and_stop_before_choosing(tmp_path):
-    from demiflow.execution.contracts.dataflow import WORK_COMPLETION_MEDIA
+    from demiflow.execution.contracts.dataflow import (
+        WORK_COMPLETION_MEDIA, CutContribution, RecoveryImage, RECOVERY_IMAGE_SCHEMA)
     from demiflow.execution.contracts.dataflow_codec import encode_wire
     from demiflow.execution.action_driver.durable_residency import DurableResidency
     from demiflow.execution.checkpoint.residency import DURABLE_SCHEMA
@@ -333,8 +334,14 @@ def test_restored_durable_wave_uses_acknowledged_completion_and_stop_before_choo
         value, _ = _snapshot(state, physical, store, _frontier(), reason='terminal_satisfied')
         wire = encode_wire(value, type_name='WorkCompletion', bounds=store._bounds)
         root = store.put(iter((wire,)), max_bytes=len(wire), media_type=WORK_COMPLETION_MEDIA)
-        typed = SimpleNamespace(participant_id=value.participant_id, work_id=value.work_id, completion_ref=root)
-        image = SimpleNamespace(cut=_cut(value), completed_work={value.work_id: root}, contributions=(typed,))
+        cut = _cut(value)
+        refs = exchange.bind_completion_channels(value, cut=cut, physical=physical, store=store, bounds=store._bounds)
+        typed = CutContribution(cut.cut_id, value.participant_id, value.boot_id, (), {},
+            {key: asdict(ref) for key, ref in refs.items()}, (), (), {}, False,
+            schema='demiflow.dataflow_cut_contribution.v4', work_id=value.work_id,
+            allocation_id=value.allocation_id, assignment_epoch=value.assignment_epoch, completion_ref=root)
+        image = RecoveryImage(identity('confirmed-stop'), cut, (typed,), {}, (), schema=RECOVERY_IMAGE_SCHEMA,
+            completed_work={value.work_id: root}, resume_work_ids=(), material_roots=(root, *refs.values()))
         prior = {'schema': DURABLE_SCHEMA, 'active_stages': [value.stage_id], 'visited_stages': [],
                  'completed_stages': [], 'phase_complete': False, 'deliveries': {}, 'edge_eoi': [],
                  'satisfied_inputs': [[spec.edge_id, 'p2']]}
@@ -347,8 +354,13 @@ def test_restored_durable_wave_uses_acknowledged_completion_and_stop_before_choo
             for producer in docs[spec.channel_id]['channel_state']['stopped']:
                 ledger.record_output_stopped(spec, producer)
 
+        def assert_original_custody(actual_image, actual_prior):
+            # This component receives an already authenticated original image.
+            # The real 13/run-entry proof is tested in module_11_cold_park_provider.
+            assert actual_image is image and actual_prior is prior
+
         restored = DurableResidency(physical, graph, ledger, bounds=store._bounds, prior=prior, image=image,
-                                    restore_outputs=restore_original_output)
+            assert_recovered_custody=assert_original_custody, restore_outputs=restore_original_output)
         assert restored.completed == {'p1'}
         assert restored.partition_groups[restored.active_index] == ('p2',)
         assert restored.final(True, completed_work_ids=frozenset(image.completed_work), chunk_frontiers={})
