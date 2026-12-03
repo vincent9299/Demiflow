@@ -26,7 +26,11 @@ def _domain(graph, stages, snapshots, splits, source_domains):
     if (len(snapshots) != 1 or snapshots[0].source_id != graph.sources[0]
             or not snapshots[0].finite or snapshots[0].replay not in ('seek', 'durable_spool')):
         return None
-    if not splits or any(split.source_id != graph.sources[0]
+    # The original driver currently launches one source work for a domain.
+    # Preserve all source work in whole mode until its multi-split cursor and
+    # one-cut owner protocol are available; a format bound alone is not an
+    # execution capability (action_driver.chunk_domains.initialize).
+    if len(splits) != 1 or any(split.source_id != graph.sources[0]
                          or split.required_domain != source_domains[split.source_id] for split in splits):
         return None
     incoming, outgoing = {}, {}

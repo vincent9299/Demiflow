@@ -63,3 +63,13 @@ def test_unknown_callback_keeps_whole_and_original_owner_proof(tmp_path):
         assert not ex._physical.chunk_policies
         assert ex._physical.checkpoint_storage_bytes > 0
         dataflow_place.validate_physical_dataflow(ex._graph, ex._physical)
+
+
+def test_source_splits_need_actual_domain_launch_support(tmp_path):
+    with prepared(tmp_path, data.range(8).select_columns(['id']), limits=LIMITS,
+                  options={'default_partitions': 2}) as ex:
+        assert len(ex._physical.splits) == 2
+        source = next(stage for stage in ex._physical.stages if ex._graph.sources[0] in stage.occurrences)
+        assert len(source.partitions) == 2
+        assert not ex._physical.chunk_policies
+        dataflow_place.validate_physical_dataflow(ex._graph, ex._physical)
