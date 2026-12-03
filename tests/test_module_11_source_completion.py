@@ -209,7 +209,7 @@ def original_source_bodies(tmp_path, *, mode='memory_incremental'):
                 stages[1].stage_id, 'c', domain, 0, chunk.chunk_ordinal), stages[1].stage_id, 'c', (),
                 (chunk.input_ref,), chunk) for chunk in chunks)
             frontier = domain_frontier(domain_id=domain, source_cursors=(cursor,), ready_work=ready,
-                                       next_split_ordinal=1, next_chunk_ordinal=0, finished=False)
+                                       next_split_ordinal=0, next_chunk_ordinal=0, finished=False)
             request = chunk_cut(work, cut_id=root['cut_id'], work_assignments={work.work_id:
                 (done.allocation_id, done.boot_id, done.assignment_epoch)}, chunk_frontiers={domain: frontier},
                 handoff_completions={work.work_id: complete_ref})
@@ -315,11 +315,12 @@ def test_original_demand_projection_binds_publishers_before_any_peer_read(tmp_pa
             raise AssertionError('binding projection cannot read original source body')
         monkeypatch.setattr(transport, 'read_peer', forbidden)
         selected = completed_source_chunks(done, **{key: args[key] for key in
-            ('cut', 'work', 'physical', 'store', 'bounds', 'frame_call')})
+            ('cut', 'work', 'physical', 'store', 'bounds', 'frame_call', 'deadline_ms')})
         assert selected == tuple(chunks)
-        moved = replace(frontier, released_position=(0, 1), ready_work=frontier.ready_work[1:])
+        moved = replace(frontier, released_position=(0, 1), next_chunk_ordinal=1,
+                        ready_work=frontier.ready_work[1:])
         selected = completed_source_chunks(done, **dict({key: args[key] for key in
-            ('work', 'physical', 'store', 'bounds', 'frame_call')},
+            ('work', 'physical', 'store', 'bounds', 'frame_call', 'deadline_ms')},
             cut=replace(args['cut'], chunk_frontiers={moved.domain_id: moved})))
         assert selected == (chunks[1],)
         assert not args['transport']._borrows
