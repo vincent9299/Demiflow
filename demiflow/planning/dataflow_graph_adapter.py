@@ -548,7 +548,8 @@ def tighten_graph_credits(graph, exchanges, *, bounds):
         if explicit or exchange.edge_id in routed else exchange for exchange in exchanges)
 
 
-def pack_graph_residency(graph, stages, exchanges, residency, *, requested, hosts, bounds, policy, source_domains=None):
+def pack_graph_residency(graph, stages, exchanges, residency, *, requested, hosts, bounds, policy,
+                         source_domains=None, source_snapshots=()):
     """Keep affordable original memory edges under the sole native solver.
 
     The fallback first proves a legal durable plan. Deterministic, bounded
@@ -583,7 +584,7 @@ def pack_graph_residency(graph, stages, exchanges, residency, *, requested, host
                 max_active_workers=policy.max_active_workers,
                 max_cpu_millis=sealed_execution_ceilings(graph).get('cpu_millis'),
                 publication_workspace_bytes=publication, publication_reservation=reservation,
-                source_domains=source_domains)
+                source_domains=source_domains, source_snapshots=source_snapshots)
         except DataflowError as error:
             if error.code != 'RESOURCE_INFEASIBLE':
                 raise

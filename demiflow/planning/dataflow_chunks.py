@@ -26,7 +26,11 @@ def _domain(graph, stages, snapshots, splits, source_domains):
     if (len(snapshots) != 1 or snapshots[0].source_id != graph.sources[0]
             or not snapshots[0].finite or snapshots[0].replay not in ('seek', 'durable_spool')):
         return None
-    if not splits or any(split.source_id != graph.sources[0]
+    # The original driver currently launches one source work for a domain.
+    # Preserve all source work in whole mode until its multi-split cursor and
+    # one-cut owner protocol are available; a format bound alone is not an
+    # execution capability (action_driver.chunk_domains.initialize).
+    if len(splits) != 1 or any(split.source_id != graph.sources[0]
                          or split.required_domain != source_domains[split.source_id] for split in splits):
         return None
     incoming, outgoing = {}, {}
@@ -160,7 +164,7 @@ def _evaluate(graph, stages, snapshots, splits, exchanges, residency, *, plan_re
                         progress_spill_bytes=progress, checkpoint_workspace_bytes=overhead.memory.additional_bytes,
                         max_active_workers=policy.max_active_workers,
                         max_cpu_millis=sealed_execution_ceilings(graph).get('cpu_millis'),
-                        publication_reservation=PublicationReservation(graph, grants, bounds))
+                        publication_reservation=PublicationReservation(graph, grants, bounds), source_snapshots=snapshots)
                     if residency.execution_progress or residency.execution_group_progress:
                         if placed.simultaneous_groups != residency.simultaneous_groups:
                             raise DataflowError('RESOURCE_INFEASIBLE', 'Chunk candidate changes the original shared-call cohort proof')
@@ -182,7 +186,7 @@ def _evaluate(graph, stages, snapshots, splits, exchanges, residency, *, plan_re
                                 progress_spill_bytes=progress, checkpoint_workspace_bytes=overhead.memory.additional_bytes,
                                 max_active_workers=policy.max_active_workers,
                                 max_cpu_millis=sealed_execution_ceilings(graph).get('cpu_millis'),
-                                publication_reservation=PublicationReservation(graph, trial, bounds))
+                                publication_reservation=PublicationReservation(graph, trial, bounds), source_snapshots=snapshots)
                             if residency.execution_progress or residency.execution_group_progress:
                                 if proof.simultaneous_groups != residency.simultaneous_groups:
                                     raise DataflowError('RESOURCE_INFEASIBLE', 'Parallel chunk stage changes the shared-call cohort proof')
@@ -238,6 +242,36 @@ def _compile_chunk_candidate(graph, whole, *, hosts, source_domains):
     from .dataflow_place import validate_physical_dataflow
     validate_physical_dataflow(graph, candidate, progress_bound=False)
     return candidate
+
+
+def prefer_chunk_candidate(graph, whole, candidate):
+    """Keep whole on a tie; compare only already proved physical facts.
+
+    This is a bounded local choice, not a latency estimate or an alternate
+    placement authority. Extra parallel work is useful only if it does not
+    add another sequential residency phase or lose other row-work slots.
+    """
+    if candidate is whole or not candidate.chunk_policies:
+        return False
+    from .dataflow_place import _parked_edges
+    if _parked_edges(candidate) < _parked_edges(whole):
+        return True
+    if len(candidate.residency.simultaneous_groups) > len(whole.residency.simultaneous_groups):
+        return False
+    if len(candidate.residency.simultaneous_groups) < len(whole.residency.simultaneous_groups):
+        return True
+    from .dataflow_place import _independent_row_work
+    def capacity(physical):
+        owners = {occ: stage for stage in physical.stages for occ in stage.occurrences}
+        windows = {occ: chunk.max_pending_chunks for chunk in physical.chunk_policies.values()
+                   for occ in chunk.occurrences}
+        return {node.occurrence_id: min(owners[node.occurrence_id].replica_max,
+                    windows[node.occurrence_id]) if node.occurrence_id in windows else
+                min(len(owners[node.occurrence_id].partitions), owners[node.occurrence_id].replica_target)
+                for node in graph.nodes if _independent_row_work(node)}
+    before, after = capacity(whole), capacity(candidate)
+    return (any(after[occ] > value for occ, value in before.items())
+            and all(after[occ] >= value for occ, value in before.items()))
 
 
 def validate_chunk_candidate(graph, physical):
