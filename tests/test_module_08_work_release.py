@@ -44,8 +44,8 @@ def test_exact_released_event_retry_preserves_the_next_work_binding(mode):
         changed['completion_digest'] = 'e' * 64
     else:
         changed['completion_ref'] = asdict(replace(completion, digest='e' * 64))
-    for invalid in (replace(event, payload=changed), replace(event, boot_id='another-boot'),
-                    replace(event, assignment_epoch=2)):
+    for invalid in (replace(event, payload=changed), replace(event, payload=payload, boot_id='another-boot'),
+                    replace(event, payload=payload, assignment_epoch=2)):
         with pytest.raises(DataflowError) as error:
             endpoint._check_event_identity(invalid)
         assert error.value.code == 'FENCED'
