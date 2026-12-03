@@ -102,7 +102,7 @@ def test_spool_capture_keeps_typed_pending_without_flushing_live_port(tmp_path):
     bounds = resolve_runtime_policy({}, {}, provider='local')[1]
     store = Files(tmp_path)
     services = SimpleNamespace(store=store, bounds=bounds, assignment=None, check_stop=lambda: None)
-    port = _SpoolPort('input', services, segment_rows=8)
+    port = _SpoolPort('input', services, segment_rows=8, memory_bytes=services.bounds.max_resident_bytes // 2, allow_spill=False)
     value = {'value': 3}
     record = Record('e' * 64, {'position': 0}, None, value,
                     row_bytes(value, max_bytes=bounds.max_row_bytes), 0)
@@ -113,7 +113,7 @@ def test_spool_capture_keeps_typed_pending_without_flushing_live_port(tmp_path):
     assert captured['pending'][0].record_id == record.record_id
     port.push(record)
     assert len(captured['pending']) == 1 and port.count == 2
-    restored = _SpoolPort('input', services, segment_rows=8)
+    restored = _SpoolPort('input', services, segment_rows=8, memory_bytes=services.bounds.max_resident_bytes // 2, allow_spill=False)
     restored.restore(captured)
     assert [item.record_id for item in restored.records()] == [record.record_id]
 
