@@ -11,7 +11,8 @@ from demiflow.execution.scheduler.residency import partition_phases, choose_dura
 
 
 class DurableResidency:
-    def __init__(self, physical, graph, exchange, *, bounds, prior, image, restore_outputs=None):
+    def __init__(self, physical, graph, exchange, *, bounds, prior, image,
+                 assert_recovered_custody=None, restore_outputs=None):
         self._bounds = bounds
         self._physical = physical
         self._sources = frozenset(graph.sources)
@@ -40,7 +41,8 @@ class DurableResidency:
         if prior is not None:
             if prior['schema'] != self.schema:
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'cannot reinterpret finite phase history as parked streaming')
-            exchange.restore_parked_channels(prior)
+            exchange.restore_parked_channels(prior, image=image,
+                assert_recovered_custody=assert_recovered_custody)
             active = member_partitions(physical, prior, 'active')
             self.visited = member_partitions(physical, prior, 'visited') | active
             claimed = member_partitions(physical, prior, 'completed')
