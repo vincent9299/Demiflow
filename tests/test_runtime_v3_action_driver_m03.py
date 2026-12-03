@@ -569,8 +569,8 @@ def test_driver_metadata_uses_original_sdk_observer_once_after_close(monkeypatch
         if primary is not None:
             raise primary
         return result
-    handle = SimpleNamespace(_execution=execution, close=execution.close, result=outcome,
-        _pump=lambda deadline: SimpleNamespace(state='succeeded'))
+    handle = SimpleNamespace(execution=execution, close=execution.close, result=outcome,
+        advance=lambda deadline: SimpleNamespace(state='succeeded'))
     policy, limits = make('RuntimePolicy'), bounds()
     monkeypatch.setattr(services, 'resolve_action_runtime', lambda request: (policy, limits))
     if entry == 'prepare':
