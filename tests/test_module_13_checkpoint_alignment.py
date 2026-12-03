@@ -35,6 +35,24 @@ def test_failed_initialization_does_not_claim_action(tmp_path, monkeypatch):
         assert coordinator.close()
 
 
+@pytest.mark.parametrize('logical', [False, True])
+def test_every_begin_path_preserves_one_owned_candidate(tmp_path, logical):
+    with _bound_worker(tmp_path) as (store, service, lease, work, _, _):
+        coordinator = _coordinator(store, service, work)
+        try:
+            membership = (dict(work_specs={work.work_id: work},
+                work_assignments={work.work_id: (lease.allocation_id, lease.boot_id, 3)},
+                completed_work={}, chunk_frontiers={}, handoff_completions={}) if logical else {})
+            original = coordinator.begin(final=False, **membership)
+            with pytest.raises(DataflowError, match='CAPACITY_PENDING'):
+                coordinator.begin(final=False, **membership)
+            assert coordinator._sequence == original.sequence
+            assert tuple(coordinator._pending) == (original.cut_id,)
+            assert coordinator._pending[original.cut_id].request is original
+        finally:
+            coordinator.close()
+
+
 @pytest.mark.parametrize('failure', ['incomplete', 'charged', 'lost_reply'])
 def test_final_root_requires_complete_retain_receipt_before_prepare_record(tmp_path, monkeypatch, failure):
     with saved_boundary(tmp_path, rows=({'value': 4},)) as (
@@ -138,6 +156,41 @@ def test_corrupt_latest_checkpoint_is_not_reported_as_absent(tmp_path):
         (run.directory / reference['path']).write_bytes(b'corrupt')
         with pytest.raises(DataflowError, match='CORRUPT_ARTIFACT'):
             history.latest_checkpoint_image(run.journal, run.directory, port._action.action_id, max_bytes=65536)
+
+
+@pytest.mark.parametrize('retired_queue', [None, {}, {'pending': ['original-unknown-effect']}])
+def test_history_rejects_retired_queue_without_erasing_original_carrier(tmp_path, retired_queue):
+    import copy
+    import json
+    from demiflow.execution.contracts.dataflow import RecoveryImage
+    from demiflow.execution.contracts.dataflow_codec import encode_wire
+    from demiflow.execution.contracts.recovery_contract import identity
+    with saved_boundary(tmp_path) as (coordinator, registration, _, _, value, _, service):
+        run, action = service._action.context, service._action
+        commit_id = identity([run.ref.run_id, action.action_id, registration.request.sequence])
+        image = RecoveryImage(commit_id, registration.request, (value,), {}, value.sources,
+            schema='demiflow.dataflow_recovery_image.v5', resume_work_ids=(value.work_id,),
+            material_roots=tuple(coordinator._contribution_roots(value)))
+        carrier = dict(schema='demiflow.dataflow_cut.v5', run_id=run.ref.run_id,
+            action_id=action.action_id, attempt=run.attempt, fence=run.fence,
+            plan_id=coordinator._physical.plan_id, native_queue=retired_queue,
+            image=json.loads(encode_wire(image, type_name='RecoveryImage', bounds=coordinator._physical.bounds)),
+            residency=None)
+        original = copy.deepcopy(carrier)
+        # A pure historical decoder test: current writers correctly refuse to
+        # create ACKs containing retired queue state, so do not bypass that gate.
+        fact = dict(status='acked', action_id=action.action_id, commit_id=commit_id,
+            sequence=registration.request.sequence, intent=dict(states=[checkpoint._CUT_STATE_KEY], sinks=[]),
+            prepared=dict(state={checkpoint._CUT_STATE_KEY: {}}, sinks={}), receipts={})
+        def read():
+            return history._sealed_image(carrier, fact, {'run_id': run.ref.run_id}, action.action_id,
+                                         coordinator._physical.bounds.max_control_bytes)
+        if retired_queue is None:
+            assert read() == image
+        else:
+            with pytest.raises(DataflowError, match='INCOMPATIBLE_HISTORY.*Retired queue'):
+                read()
+        assert carrier == original
 
 
 def test_latest_current_image_reads_only_its_original_acked_carrier(tmp_path, monkeypatch):

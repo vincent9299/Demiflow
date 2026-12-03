@@ -48,7 +48,6 @@ _CUT_STATE_KEY = "dataflow-cut-v3"
 _CUT_STATE_SCHEMA = "demiflow.dataflow_cut.v3"
 _WHOLE_CUT_STATE_SCHEMA = "demiflow.dataflow_cut.v6"
 _READABLE_WHOLE_CUT_SCHEMAS = (_WHOLE_CUT_STATE_SCHEMA, "demiflow.dataflow_cut.v5")
-_MAX_PENDING_CUTS = 8
 
 
 def checkpoint_storage_bound(graph, stages, *, bounds, exchanges=(), residency=None,
@@ -557,8 +556,8 @@ class DataflowCheckpointCoordinator:
             if final and not self.inputs_complete():
                 raise DataflowError("INVALID_CONTRACT",
                                     "final cut requires end-of-input evidence for every source")
-            if len(self._pending) >= _MAX_PENDING_CUTS:
-                raise DataflowError("BUDGET_EXCEEDED", "Too many pending cuts")
+            if self._pending:
+                raise DataflowError('CAPACITY_PENDING', 'A checkpoint candidate is still owned')
             from demiflow.execution.contracts.chunk_checkpoint import CUT_SCHEMA, participant
             chunk_cut = bool(getattr(self._physical, 'chunk_policies', None)) and work_specs is not None
             selected = ((tuple(participant(work) for work in work_specs.values()) if chunk_cut else self._participants)
@@ -573,14 +572,10 @@ class DataflowCheckpointCoordinator:
             if logical_units is not None and checkpoint_storage_bytes is None:
                 raise DataflowError('INVALID_CONTRACT', 'Logical cut scope requires an explicit planned P')
             if checkpoint_storage_bytes is not None:
-                if self._pending:
-                    raise DataflowError('CAPACITY_PENDING', 'A checkpoint candidate is still owned')
                 cut_id = _whole_cut_id(self._action.context.ref.run_id,
                     self._action.action_id, self._action.context.attempt, self._fence,
                     self._physical.plan_revision, self._route_epoch, sequence)
             if any(value is not None for value in maps):
-                if self._pending:
-                    raise DataflowError('CAPACITY_PENDING', 'A logical-work cut is already being collected')
                 if any(value is None for value in maps):
                     raise DataflowError('INVALID_CONTRACT', 'Cut requires all logical work maps')
                 if not set(completed_work) <= set(work_specs):

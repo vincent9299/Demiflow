@@ -68,6 +68,9 @@ def _sealed_image(carrier, fact, run_identity, action_id, max_bytes):
     expected = {'schema', 'run_id', 'action_id', 'attempt', 'fence', 'plan_id', 'image', 'residency'}
     if carrier['schema'] == 'demiflow.dataflow_cut.v5':
         expected.add('native_queue')
+        if carrier.get('native_queue') is not None:
+            raise DataflowError('INCOMPATIBLE_HISTORY',
+                'Retired queue state cannot resume; original confirmed results remain readable, start a new run')
     if (set(carrier) != expected or carrier['run_id'] != run_identity['run_id']
             or carrier['action_id'] != action_id or fact['action_id'] != action_id
             or type(carrier['attempt']) is not int or carrier['attempt'] < 1
